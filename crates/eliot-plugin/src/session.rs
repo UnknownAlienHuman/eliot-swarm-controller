@@ -1351,6 +1351,8 @@ pub enum MessageCommit {
     Gapped,
     /// The `message.completed` fact was acknowledged.
     Committed,
+    /// Detached commentary was durably retained but not yet acknowledged.
+    Retained,
 }
 
 /// The stream-commit half of a harness event processor: the commit sink, the
@@ -1666,6 +1668,19 @@ impl StreamSource<'_> {
         native_id: String,
         data: Value,
     ) -> Result<MessageCommit> {
+        self.record_message(native_id, data, false).await
+    }
+
+    pub async fn retain_commentary(&mut self, native_id: String, data: Value) -> Result<()> {
+        self.record_message(native_id, data, true).await.map(|_| ())
+    }
+
+    async fn record_message(
+        &mut self,
+        native_id: String,
+        data: Value,
+        commentary: bool,
+    ) -> Result<MessageCommit> {
         if data
             .get("text")
             .and_then(Value::as_str)
@@ -1680,6 +1695,36 @@ impl StreamSource<'_> {
             );
             self.record_coverage_gap(&reason, &["message"]).await?;
             return Ok(MessageCommit::Gapped);
+        }
+        if commentary {
+            if *self.writes_blocked {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    format!("{} event acknowledgement is unresolved", self.harness),
+                ));
+            }
+            let batch = self.event_batch(vec![NativeEvent {
+                kind: "message.completed".to_owned(),
+                native_id,
+                data,
+                ts: None,
+            }]);
+            return match self
+                .sink
+                .retain_agent_commentary(batch, Instant::now() + EVENT_DEADLINE)
+                .await
+            {
+                Ok(true) => Ok(MessageCommit::Retained),
+                Ok(false) => Ok(MessageCommit::Committed),
+                Err(error) => {
+                    if error.failure_where.as_deref() != Some("plugin.events.put") {
+                        *self.writes_blocked = true;
+                        *self.source_unknown = true;
+                        *self.batch_unknown = true;
+                    }
+                    Err(error)
+                }
+            };
         }
         self.commit_event("message.completed", native_id, data)
             .await?;

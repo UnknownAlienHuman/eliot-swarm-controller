@@ -442,6 +442,21 @@ impl Journal {
         .await
     }
 
+    pub(super) async fn pending_agent_prefix(
+        &self,
+        through: u64,
+    ) -> Result<Vec<(u64, [u8; 32], Batch)>> {
+        self.access(move |state| {
+            Ok(state
+                .pending
+                .range(..=through)
+                .filter(|(_, pending)| pending.producer_owned)
+                .map(|(seq, pending)| (*seq, pending.digest, pending.batch.clone()))
+                .collect())
+        })
+        .await
+    }
+
     /// An intact journal proves absence only for its own Runtime. The daemon
     /// commits the Sending frame before making the input call.
     pub async fn proves_unsent_task_input(&self, runtime: String, op_id: String) -> Result<bool> {

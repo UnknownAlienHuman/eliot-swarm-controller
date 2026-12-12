@@ -403,6 +403,7 @@ struct EventProcessor {
     host: PeerClient,
     preview: eliot_plugin::turn_preview::PreviewSender,
     sink: CommitSink,
+    publication: Option<watch::Receiver<eliot_plugin::peer::AgentPublicationState>>,
     credential: String,
     agent_id: String,
     generation: i64,
@@ -712,6 +713,7 @@ impl EventProcessor {
             host,
             preview,
             sink,
+            publication: None,
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
@@ -2504,6 +2506,12 @@ impl EventProcessor {
             item_id,
             "message.completed",
         )?;
+        if phase == Some("commentary") && self.publication.is_some() {
+            return self
+                .stream_source()
+                .retain_commentary(native_id, data)
+                .await;
+        }
         let is_final = matches!(phase, Some("final_answer") | None);
         let commit = self.stream_source().commit_message(native_id, data).await?;
         // A blank reply is no message, so it never overwrites the terminal text.
@@ -3468,11 +3476,27 @@ async fn run(
     mut controls: mpsc::Receiver<Control>,
     status_tx: watch::Sender<EventStatus>,
 ) {
+    processor.publication = processor
+        .sink
+        .start_agent_publication_if_empty(EVENT_DEADLINE)
+        .await;
     let mut input_failure_reported = false;
     let mut restart = None::<(RestartReadback, oneshot::Sender<Result<()>>)>;
     loop {
         let accept_frames = processor.accept_frames;
         tokio::select! {
+            error = async {
+                match processor.publication.as_mut() {
+                    Some(publication) => eliot_plugin::peer::AgentPublicationState::wait_for_failure(publication).await,
+                    None => std::future::pending::<Error>().await,
+                }
+            } => {
+                processor.publication = None;
+                processor.writes_blocked = true;
+                processor.status.source_unknown = true;
+                processor.status.batch_unknown |= error.failure_where.as_deref() != Some("plugin.events.put");
+                processor.status.failure.get_or_insert_with(|| (*error.message).clone());
+            }
             changed = stream.changed(), if accept_frames => {
                 let current = match changed {
                     Ok(()) => *stream.borrow_and_update(),
