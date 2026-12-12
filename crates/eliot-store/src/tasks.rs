@@ -550,6 +550,8 @@ struct ControlRecord {
     submission: Option<ControlSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adoption_claim: Option<crate::TaskClaimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field_intent_v1: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -836,6 +838,7 @@ impl<'a> TaskAdmission<'a> {
             &events,
             now,
             replay_adopt_outcome,
+            receipt.get("field_intent_v1").and_then(Value::as_str),
         )?;
         if let Some((trigger, cause)) = trigger {
             trigger.complete_tx(tx, cause, &mut events)?;
@@ -2450,7 +2453,10 @@ impl Store {
                     .edit_task_with_dependency_gate(
                         "owner",
                         &decode_control_payload(&record)?,
-                        (Ok(()), Some(record.dependency_gate)),
+                        (
+                            Ok(()),
+                            Some((record.dependency_gate, record.field_intent_v1.as_deref())),
+                        ),
                         secrets,
                         record.at,
                     )
@@ -2901,7 +2907,19 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
     }
     let record: ControlRecord =
         decode(raw).map_err(|_| control_error("invalid owner control frame"))?;
-    if record.version != 1
+    let field_shape_valid = match (record.version, record.field_intent_v1.as_deref()) {
+        (1, None) => true,
+        (2, Some(fingerprint)) => {
+            record.method == "task.edit"
+                && record.payload.get("field_intent").is_none()
+                && fingerprint.len() == 64
+                && fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        _ => false,
+    };
+    if !field_shape_valid
         || record.seq < 1
         || record.principal != "owner"
         || record.before < 0
@@ -3164,6 +3182,7 @@ pub(super) fn record_task_control_tx(
     events: &[Event],
     at: i64,
     replay_adopt_outcome: Option<&str>,
+    field_intent_v1: Option<&str>,
 ) -> Result<()> {
     let Some((before, context)) = context else {
         return Ok(());
@@ -3214,7 +3233,7 @@ pub(super) fn record_task_control_tx(
         }
     }
     let record = ControlRecord {
-        version: 1,
+        version: if field_intent_v1.is_some() { 2 } else { 1 },
         seq: previous_seq
             .checked_add(1)
             .ok_or_else(|| control_error("owner control sequence exhausted"))?,
@@ -3235,6 +3254,7 @@ pub(super) fn record_task_control_tx(
                 .any(|event| event.kind == "task.dependency_proposed"),
         submission,
         adoption_claim,
+        field_intent_v1: field_intent_v1.map(str::to_owned),
     };
     let raw = encode_json(&record)?;
     if raw.len() > MAX_CONTROL_RECORD {
