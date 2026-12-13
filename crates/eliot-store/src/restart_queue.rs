@@ -1,4 +1,4 @@
-//! Proven-undispatched direct SENDs parked until the same session reopens.
+//! Retained session restart, parked SENDs and retired instance custody.
 
 use super::*;
 use eliot_core::ErrorCode;
@@ -16,6 +16,53 @@ pub(super) const CAN_PARK: &str = "commands.verb = 'send'
         AND trim(COALESCE(a.native_scope,''))<>'' AND trim(COALESCE(a.native_ref,''))<>'')";
 
 impl Store {
+    /// Select only prior instances of the same native session after exit and
+    /// drain. Unresolved effects defer their own generation until a later resume.
+    pub fn retired_plugin_instances(&self, agent: &Agent) -> Result<Vec<core::api::ArtifactView>> {
+        self.ensure_committed_reads()?;
+        let id = parse_agent_id(&agent.id)?;
+        let mut query = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT ar.body FROM artifacts ar JOIN agents a ON a.id=ar.agent
+             JOIN custody_binding b ON b.singleton=1 AND b.namespace=a.custody_namespace
+             WHERE ar.agent=?1 AND ar.generation<?2 AND a.generation=?2
+               AND a.native_scope=?3 AND a.native_ref=?4 AND a.observe_only=0
+               AND EXISTS (SELECT 1 FROM ({}) ready
+                   WHERE ready.agent=?1 AND ready.generation=ar.generation
+                     AND ready.native_scope=?3 AND ready.native_ref=?4)
+               AND json_extract(ar.body,'$.purpose')='Swarm plugin instance directory'
+               AND json_extract(ar.body,'$.state')='registered'
+               AND NOT EXISTS (SELECT 1 FROM commands WHERE target=ar.agent
+                    AND generation=ar.generation AND state IN ('dispatched','unknown'))
+               AND NOT EXISTS (SELECT 1 FROM turns WHERE agent=ar.agent
+                    AND generation=ar.generation AND state IN ('running','unknown'))",
+                native_events::SESSION_USAGE_READY_SQL
+            ))
+            .map_err(sql_error!())?;
+        let rows = query
+            .query_map(
+                params![id, agent.generation, agent.native_scope, agent.native_ref],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sql_error!())?;
+        let mut roots = Vec::new();
+        for row in rows {
+            let body = row.map_err(sql_error!())?;
+            let root: core::api::ArtifactView = serde_json::from_str(&body)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid plugin artifact"))?;
+            if root.agent == agent.id
+                && root.generation < agent.generation
+                && root.kind == core::api::ArtifactKind::Other
+                && self.cleanup_artifact_matches_registration(&root)?
+                && self.has_owned_exit_and_reader_drain(&root.agent, root.generation)?
+            {
+                roots.push(root);
+            }
+        }
+        Ok(roots)
+    }
+
     pub fn restart_send_parked(&self, id: &str) -> Result<bool> {
         is_parked(&self.connection, id)
     }

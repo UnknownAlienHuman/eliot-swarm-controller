@@ -481,10 +481,11 @@ model** action opens the Agent's live picker without retrying the failed input.
 
 ## Context cutover
 
-New generation config roots do not install the Eliot context plugin. An
-already-running older owned server may still have it loaded, and its accepted
-or uncertain claims keep their original generation, turn and outcome. Updating
-the daemon alone neither restarts that server nor deletes its configuration.
+For a legacy Eliot-owned server, let outstanding work settle, then use
+`swarm stop <agent>` and `swarm resume <agent>` without a prompt. A daemon
+restart alone preserves the server. Exact-session resume uses a clean instance
+and retires only the verified Eliot context file from the exited instance.
+Unknown claims keep their original generation and turn pending readback.
 
 ## Agent skill delivery (`eliot-swarm`)
 

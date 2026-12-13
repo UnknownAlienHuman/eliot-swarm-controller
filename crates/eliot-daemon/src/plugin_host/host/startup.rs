@@ -327,10 +327,6 @@ impl PluginHost {
                 return Err(error);
             }
         };
-        if let Err(error) = self.repair_plugin_instance_dir(&agent, &instance_dir).await {
-            remove_empty_instance_dir(&instance_dir);
-            return Err(error);
-        }
         let binding = eliot_plugin::peer::journal::Binding {
             scope: key.execution_scope(),
             start_op_id: command.id.clone(),
@@ -598,6 +594,37 @@ impl PluginHost {
                 "Agent plugin ended before start readiness was established",
             )),
         };
+        #[cfg(any(windows, target_os = "linux"))]
+        if command.verb == "resume"
+            && !restart_fresh_native
+            && let Some(file) = HarnessCapabilities::of(&agent.harness).retired_instance_file
+            && let Ok(ready) = &result
+            && ready["state"] == "ready"
+            && ready["native_scope"].as_str() == agent.native_scope.as_deref()
+            && ready["native_ref"].as_str() == agent.native_ref.as_deref()
+        {
+            let roots = self
+                .state
+                .store
+                .lock()
+                .await
+                .retired_plugin_instances(&agent);
+            match roots {
+                Ok(roots) => {
+                    let mut key = key;
+                    for root in roots {
+                        key.generation = root.generation;
+                        self.retire_instance_file(
+                            &key,
+                            Path::new(&root.path),
+                            &root.identity,
+                            file,
+                        );
+                    }
+                }
+                Err(error) => record_plugin_instance_cleanup_error(&self.state, &key, &error),
+            }
+        }
         let millis =
             |duration: std::time::Duration| duration.as_millis().min(u128::from(u64::MAX)) as u64;
         crate::logging::record_debug(

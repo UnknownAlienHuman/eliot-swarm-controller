@@ -22,7 +22,7 @@ use eliot_store::{
     Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission,
 };
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::hash_map::Entry, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use ulid::Ulid;
 
@@ -86,6 +86,7 @@ struct TaskPluginAttachment {
     capture: eliot_plugin::StderrCapture,
     identity: eliot_core::ProcessIdentity,
     instance_dir: std::path::PathBuf,
+    retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
     journal: eliot_plugin::peer::journal::Journal,
     source_credentials: Arc<[String]>,
     credential: String,
@@ -1097,6 +1098,7 @@ impl PluginHost {
                 capture,
                 identity,
                 instance_dir: instance_dir.clone(),
+                retired_file: None,
                 journal,
                 source_credentials,
                 credential: credential.clone(),
@@ -1424,24 +1426,14 @@ impl PluginHost {
         scope: &CommandScope,
         attachment: TaskPluginAttachment,
     ) -> Result<super::PluginClient> {
-        let TaskPluginAttachment {
-            live_edits,
-            command,
-            connection,
-            capture,
-            identity,
-            instance_dir,
-            journal,
-            source_credentials,
-            credential,
-        } = attachment;
-        let client = connection.client();
+        let client = attachment.connection.client();
+        let (command, capture) = (attachment.command, attachment.capture);
         let progress_observer = command.observer();
         let endpoint = PluginEndpoint {
             client: client.clone(),
-            journal,
+            journal: attachment.journal,
             stderr: capture.view(),
-            source_credentials: Arc::clone(&source_credentials),
+            source_credentials: Arc::clone(&attachment.source_credentials),
         };
         let (drained, source_drained) = tokio::sync::watch::channel(false);
         let process = Arc::new(Mutex::new(TaskPluginProcess {
@@ -1455,30 +1447,26 @@ impl PluginHost {
         }));
         let owner = scope.execution_scope();
         {
-            use std::collections::hash_map::Entry;
             let mut running = self.state.running.lock_recover();
-            match running.0.entry(owner.clone()) {
-                Entry::Vacant(slot) => {
-                    slot.insert(RunningPlugin::Task(TaskPluginEntry {
-                        endpoint: endpoint.clone(),
-                        live_edits,
-                        process: Arc::clone(&process),
-                        identity: identity.clone(),
-                        instance_dir: instance_dir.clone(),
-                    }));
-                }
-                Entry::Occupied(_) => {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task Attempt already has an owned plugin",
-                    ));
-                }
-            }
+            let Entry::Vacant(slot) = running.0.entry(owner.clone()) else {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task Attempt already has an owned plugin",
+                ));
+            };
+            slot.insert(RunningPlugin::Task(TaskPluginEntry {
+                endpoint: endpoint.clone(),
+                live_edits: attachment.live_edits,
+                process: Arc::clone(&process),
+                identity: attachment.identity.clone(),
+                instance_dir: attachment.instance_dir,
+                retired_file: attachment.retired_file,
+            }));
         }
         match progress_observer {
             Ok(observer) => self.state.monitoring.attach_task_progress(scope, observer),
             Err(error) => crate::logging::record(
-                &eliot_core::SecretPolicy::new(source_credentials.iter()),
+                &eliot_core::SecretPolicy::new(attachment.source_credentials.iter()),
                 "task.progress_observation_unavailable",
                 &[("context_id", &scope.task)],
                 Some(&error),
@@ -1486,14 +1474,14 @@ impl PluginHost {
         }
         let process = Arc::downgrade(&process);
         tokio::spawn(super::source_intake::serve_plugin_requests(
-            connection,
+            attachment.connection,
             super::source_intake::TaskEventSource {
                 store: self.state.store.clone(),
                 bus: self.state.bus.clone(),
-                source_credentials,
+                source_credentials: attachment.source_credentials,
                 state: Arc::downgrade(&self.state),
                 runtime: scope.clone(),
-                expected_credential: credential.clone(),
+                expected_credential: attachment.credential,
                 journal: endpoint.journal.clone(),
                 drained,
             },
@@ -1515,7 +1503,7 @@ impl PluginHost {
             }
             let result = {
                 let mut store = state.store.lock().await;
-                defer_exited_task_runtime(&mut store, &runtime, &identity)
+                defer_exited_task_runtime(&mut store, &runtime, &attachment.identity)
             };
             match result {
                 Ok(events) => state.bus.publish(&events),
@@ -1656,6 +1644,13 @@ impl PluginHost {
                 connection,
                 capture,
                 identity,
+                retired_file: super::HarnessCapabilities::of(harness)
+                    .retired_instance_file
+                    .and_then(|file| {
+                        crate::platform::script_file::directory_identity(&instance_dir)
+                            .ok()
+                            .map(|id| (file, id))
+                    }),
                 instance_dir,
                 journal,
                 source_credentials,
@@ -2000,16 +1995,21 @@ impl PluginHost {
         let owner = scope.execution_scope();
         let retired = {
             let mut running = self.state.running.lock_recover();
-            if running
-                .task(&owner)
-                .is_none_or(|entry| &entry.identity != identity)
-            {
+            if running.task(&owner).map(|entry| &entry.identity) != Some(identity) {
                 return;
             }
             running.0.remove(&owner)
         };
         if let Some(RunningPlugin::Task(entry)) = retired {
             self.state.monitoring.detach_task_progress(scope);
+            #[cfg(any(windows, target_os = "linux"))]
+            if let Some((file, identity)) = entry.retired_file {
+                let key = super::AgentKey {
+                    id: task_scope_key(scope),
+                    generation: scope.r#gen,
+                };
+                self.retire_instance_file(&key, &entry.instance_dir, &identity, file);
+            }
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }

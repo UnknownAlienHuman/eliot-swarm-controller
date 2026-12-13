@@ -119,6 +119,15 @@ pub fn declaration() -> HarnessCapabilities {
         user_instruction_files: crate::instructions::USER_FILES,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::Workspace),
         native_delete: true,
+        // Verbatim native/eliot-context.ts blobs from ebece3895 and 16319c88e.
+        retired_instance_file: Some(eliot_core::api::RetiredInstanceFile {
+            directories: &["config", "opencode", "plugins"],
+            name: "eliot-context.ts",
+            sha256: &[
+                "dbd738a12f58469e4c673e887b4e8bc3b0f2aabe35839ae7c40a244ffc431290",
+                "5c8006f6cc425ea2ceca125f55562813c561de9c94a5673fb487996a99e85e7f",
+            ],
+        }),
         turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::OwnedSnapshot),
         resume_config: true,
         manifest_extra_verbs: &["models"],

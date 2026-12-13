@@ -61,6 +61,7 @@ pub(super) struct TaskPluginEntry {
     pub(super) process: Arc<AsyncMutex<TaskPluginProcess>>,
     pub(super) identity: ProcessIdentity,
     pub(super) instance_dir: PathBuf,
+    pub(super) retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
 }
 
 pub(super) struct TaskPluginProcess {

@@ -3,6 +3,14 @@ use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// A bundled file that older adapters installed under their private instance.
+#[derive(Clone, Copy, Debug)]
+pub struct RetiredInstanceFile {
+    pub directories: &'static [&'static str],
+    pub name: &'static str,
+    pub sha256: &'static [&'static str],
+}
+
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {

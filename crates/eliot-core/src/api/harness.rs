@@ -550,6 +550,7 @@ pub struct HarnessCapabilities {
     /// Failed turns backfill `native_error_message` / `effective_model` on readback.
     pub backfill_failed_turn_readback: bool,
     pub turn_history_readback: Option<TurnHistoryReadback>,
+    pub retired_instance_file: Option<super::RetiredInstanceFile>,
     pub legacy_pre_write_refusals: &'static [LegacyPreWriteRefusal],
     /// Supports `source.gap` view-projection recovery on active turns.
     pub view_projection_recovery: Option<ViewProjectionRecovery>,
@@ -749,8 +750,7 @@ impl HarnessCapabilities {
             .find_map(|(name, caps)| (*name == harness).then_some(*caps))
     }
 
-    /// Whether `stem` (lowercased executable basename without extension) belongs
-    /// to one of the supported harness executables.
+    /// Whether the lowercased executable stem belongs to a supported harness.
     pub fn is_harness_executable_stem(stem: &str) -> bool {
         Self::registered()
             .iter()

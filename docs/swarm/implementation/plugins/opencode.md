@@ -16,15 +16,19 @@ owned Runtime PID 88648 ran `serve` as child PID 53076. The Attempt recorded
 session `ses_dbdd06879ffeZOfGlfEy97hsQc` in the native default store and read
 back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family.
 
-## Целевой срез Pure Rust
+## Доставка контекста и замена старого сервера
 
-[P6 в backlog](../../backlog.md#p6-opencode-без-ts-контекстного-плагина) удаляет собственный OpenCode context plugin и связанный с ним RPC/polling bridge. Это запланированный переход, не свойство квалифицированных выше бинарников. Остаются Rust HTTP/SSE, native session/readback, prompt и поддержанные native steer/interrupt. Новый MCP tool не подменяет callback перед model call.
+[P6](../../backlog.md#p6-opencode-без-ts-контекстного-плагина) сохраняет Rust HTTP/SSE, подтверждение сессии, prompt и поддержанные native steer/interrupt. В #2170 удалены `native/eliot-context.ts`, его установка и Rust bridge.
 
 Новые поколения OpenCode объявляют NextInput без TurnSafePoint; Goal-аудитор не объявляет точек контекста. NextInput добавляет контекст только к следующему реальному SEND; завершение хода не создаёт новый prompt. Без SEND запрос остаётся queued либо истекает по своему сроку; ограниченное ожидание ответа не считается доставкой. Явный новый запрос turn_safe_point получает unsupported, soonest выбирает NextInput. Mail и background wakes сохраняют существующий durable SEND. Если attention question требует active point, адаптер не обещает её доставку внутрь живого хода; manager notice сохраняется. Возможности других адаптеров не меняются.
 
 Уже запущенные старые экземпляры и их файлы при обновлении демона не трогаются. Старые принятые requests сохраняют digest и точную turn-привязку. После terminal settlement только сохранённый fallback позволяет перейти к NextInput; explicit point получает предусмотренный исход. Dispatched claim без receipt остаётся unknown до обычной сверки. Удаление shim не даёт права объявить его прежний эффект отсутствующим или повторить ввод.
 
-Старый shim уже находится в per-Agent config root и может быть загружен живым server. Завершение миграции требует управляемого cutover только Eliot-owned экземпляра после settlement его работы, с существующей custody и exact-session resume. Удаляется только подтверждённый собственный artifact; пользовательские plugins и чужие server остаются на месте. Неопределённый исход откладывает cutover этого экземпляра. Обычный рестарт daemon продолжает сохранять native server. После P6 собственный TS/JS не остаётся ни исходником, ни генерируемой строкой, ни загружаемым старым artifact.
+Для замены дождаться известного исхода работы конкретного Agent, выполнить обычный `swarm stop <agent>`, затем `swarm resume <agent>` без ввода. Подтвердить прежние native_scope и native_ref и готовность нового поколения. Перезапуск демона сам по себе оставляет живой server на месте.
+
+После точного resume Store сверяет session.ready прежних поколений, завершение семейства процессов, закрытие источника и отсутствие неизвестных команд и ходов. Следующий точный resume повторяет сверку отложенного экземпляра. Для принятого под управление Task Runtime путь и идентичность каталога берутся при adoption, очистка выполняется после подтверждённого выхода этого процесса.
+
+Проверка на стенде должна подтвердить удаление только `config/opencode/plugins/eliot-context.ts` с одним из двух SHA-256 из декларации адаптера. Изменённый файл, соседние плагины, подменённый каталог и чужой server должны сохраниться. Путь открывается от проверенного каталога экземпляра, содержимое повторно сверяется перед удалением. Точки проверки перечислены в [карте кода](../../code-map.toml). Проверка по коду и Clippy не подтверждают обновление конкретной установки.
 
 ## Контракт API
 

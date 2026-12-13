@@ -1,38 +1,10 @@
 use super::*;
+use crate::platform::script_file::{self, Directory};
 
 impl PluginHost {
     pub(super) fn create_instance_dir(&self, key: &AgentKey) -> Result<(PathBuf, String)> {
-        let (path, credential) = self.create_instance_dir_with_policy(key, true)?;
-        let credential = credential.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Internal,
-                "standard plugin instance was created without its credential",
-            )
-        })?;
-        Ok((path, credential))
-    }
-
-    pub(super) fn create_discovery_instance_dir(&self, key: &AgentKey) -> Result<PathBuf> {
-        self.create_instance_dir_with_policy(key, false)
-            .map(|(path, _)| path)
-    }
-
-    fn create_instance_dir_with_policy(
-        &self,
-        key: &AgentKey,
-        create_credential: bool,
-    ) -> Result<(PathBuf, Option<String>)> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            self.create_instance_dir_with(key, create_credential, |path| {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            self.create_instance_dir_with(key, create_credential, |_| Ok(()))
-        }
+        let path = self.create_discovery_instance_dir(key)?;
+        Ok((path, format!("{}{}", Ulid::generate(), Ulid::generate())))
     }
 
     pub(super) async fn register_plugin_instance_dir(
@@ -41,18 +13,7 @@ impl PluginHost {
         path: &Path,
     ) -> Result<PathBuf> {
         let path = self.canonical_plugin_instance_dir(path)?;
-        let path_text = path.to_string_lossy().into_owned();
-        let identity = crate::platform::script_file::directory_identity(&path)?;
-        let mut store = self.state.store.lock().await;
-        let current = store.get_agent(&agent.id)?.ok_or_else(|| {
-            Error::new(ErrorCode::StaleGeneration, "plugin Agent generation absent")
-        })?;
-        if current.generation != agent.generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "plugin Agent generation changed before instance registration",
-            ));
-        }
+        let identity = script_file::directory_identity(&path)?;
         let artifact = ArtifactView {
             reconciliation: None,
             id: Ulid::generate().to_string(),
@@ -60,76 +21,36 @@ impl PluginHost {
             generation: agent.generation,
             project: agent.project.clone(),
             tree: Vec::new(),
-            path: path_text.clone(),
+            path: path.to_string_lossy().into_owned(),
             kind: ArtifactKind::Other,
             purpose: "Swarm plugin instance directory".to_owned(),
-            identity: identity.clone(),
+            identity,
             created_at: now_ms(),
             expires_at: None,
             state: "registered".to_owned(),
             git: None,
         };
-        store.record_known_artifact(artifact)?;
-        let Some(readback) = store.known_artifact_path(&path_text)? else {
+        // record_known_artifact checks the current generation under the same lock.
+        let mut store = self.state.store.lock().await;
+        store.record_known_artifact(artifact.clone())?;
+        if !store.cleanup_artifact_matches_registration(&artifact)? {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "plugin instance ownership was not retained",
+                "plugin instance ownership changed",
             ));
-        };
-        if readback.agent != agent.id
-            || readback.generation != agent.generation
-            || readback.kind != ArtifactKind::Other
-            || readback.purpose != "Swarm plugin instance directory"
-            || readback.identity != identity
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "plugin instance ownership readback changed",
-            ));
+        }
+        drop(store);
+        self.pinned_instance(&path, &agent.id, agent.generation, &artifact.identity)?;
+        let foreign_aces = crate::platform::repair_managed_dir_acl(&path)?;
+        if !foreign_aces.is_empty() {
+            let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
+            let policy = SecretPolicy::new(secrets);
+            self.state
+                .acl_notices
+                .report(&self.state.store, &self.state.bus, &policy, foreign_aces)
+                .await;
         }
         Ok(path)
-    }
-
-    pub(super) async fn repair_plugin_instance_dir(
-        &self,
-        agent: &Agent,
-        path: &Path,
-    ) -> Result<()> {
-        let path = self.canonical_plugin_instance_dir(path)?;
-        let path_text = path.to_string_lossy().into_owned();
-        let identity = crate::platform::script_file::directory_identity(&path)?;
-        {
-            let store = self.state.store.lock().await;
-            let Some(readback) = store.known_artifact_path(&path_text)? else {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "plugin instance ownership is absent before ACL repair",
-                ));
-            };
-            if readback.agent != agent.id
-                || readback.generation != agent.generation
-                || readback.kind != ArtifactKind::Other
-                || readback.purpose != "Swarm plugin instance directory"
-                || readback.identity != identity
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "plugin instance ownership changed before ACL repair",
-                ));
-            }
-        }
-
-        let foreign_aces = crate::platform::repair_managed_dir_acl(&path)?;
-        if foreign_aces.is_empty() {
-            return Ok(());
-        }
-        let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
-        let policy = SecretPolicy::new(secrets);
-        self.state
-            .acl_notices
-            .report(&self.state.store, &self.state.bus, &policy, foreign_aces)
-            .await;
-        Ok(())
     }
 
     fn plugin_instance_root(&self) -> Result<PathBuf> {
@@ -144,7 +65,9 @@ impl PluginHost {
             )
         })?;
         crate::git_monitor::reject_links(&plugins)?;
-        if plugins.parent() != Some(data_root.as_path()) {
+        if plugins.parent() != Some(data_root.as_path())
+            || plugins.file_name().is_none_or(|name| name != "plugins")
+        {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "plugin instance root is outside the daemon data directory",
@@ -172,65 +95,75 @@ impl PluginHost {
         Ok(path)
     }
 
-    fn create_instance_dir_with(
+    fn checked_instance_dir(&self, path: &Path, owner: &str, generation: i64) -> Result<PathBuf> {
+        let path = self.canonical_plugin_instance_dir(path)?;
+        let suffix = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(&format!("{owner}-g{generation}-")));
+        if !suffix
+            .is_some_and(|id| Ulid::from_string(id).is_ok_and(|parsed| parsed.to_string() == id))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "plugin instance generation is invalid",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn pinned_instance(
+        &self,
+        path: &Path,
+        owner: &str,
+        generation: i64,
+        identity: &str,
+    ) -> Result<Directory> {
+        let dir = Directory::open(&self.checked_instance_dir(path, owner, generation)?)?;
+        if dir.identity()? != identity {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "plugin instance directory binding changed",
+            ));
+        }
+        Ok(dir)
+    }
+
+    /// The pinned parent and byte-for-byte recheck confine retirement to one bundled file.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn retire_instance_file(
         &self,
         key: &AgentKey,
-        create_credential: bool,
-        restrict: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) -> Result<(PathBuf, Option<String>)> {
+        path: &Path,
+        identity: &str,
+        file: eliot_core::api::RetiredInstanceFile,
+    ) {
+        let retire = || -> Result<()> {
+            let mut dir = self.pinned_instance(path, &key.id, key.generation, identity)?;
+            for name in file.directories {
+                let Some(child) = dir.open_chat_child(name)? else {
+                    return Ok(());
+                };
+                dir = child;
+            }
+            if let Ok(mut handle) = dir.file(file.name) {
+                let bytes = script_file::read(&mut handle)?;
+                drop(handle);
+                let digest = eliot_core::api::inference::sha256_hex(&bytes);
+                if file.sha256.contains(&digest.as_str()) {
+                    dir.remove_file(file.name, &bytes)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = retire() {
+            record_plugin_instance_cleanup_error(&self.state, key, &error);
+        }
+    }
+
+    pub(super) fn create_discovery_instance_dir(&self, key: &AgentKey) -> Result<PathBuf> {
         let parent = self.state.data_root.join("plugins");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(&parent)
-                .map_err(|error| {
-                    Error::new(
-                        ErrorCode::PlatformIo,
-                        format!("create plugin instance root: {error}"),
-                    )
-                })?;
-            self.plugin_instance_root()?;
-            if parent.is_dir() {
-                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |error| {
-                        Error::new(
-                            ErrorCode::PlatformIo,
-                            format!("restrict plugin instance root: {error}"),
-                        )
-                    },
-                )?;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            // A new daemon-owned parent starts protected so children inherit
-            // only safe entries. An existing parent stays the timer's repair
-            // job; the canonical checks below still own admission.
-            match std::fs::symlink_metadata(&parent) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    crate::platform::windows::create_private_directory(&parent).map_err(
-                        |error| {
-                            Error::new(
-                                ErrorCode::PlatformIo,
-                                format!("create plugin instance root: {error}"),
-                            )
-                        },
-                    )?;
-                }
-                Err(error) => {
-                    return Err(Error::new(
-                        ErrorCode::PlatformIo,
-                        format!("inspect plugin instance root: {error}"),
-                    ));
-                }
-            }
-            self.plugin_instance_root()?;
-        }
-        let instance_dir = parent.join(format!(
+        let instance = parent.join(format!(
             "{}-g{}-{}",
             key.id,
             key.generation,
@@ -238,46 +171,46 @@ impl PluginHost {
         ));
         #[cfg(unix)]
         {
-            use std::os::unix::fs::DirBuilderExt;
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let io = |error| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("prepare plugin instance: {error}"),
+                )
+            };
+            let restrict = |path: &Path| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            };
             std::fs::DirBuilder::new()
                 .mode(0o700)
-                .create(&instance_dir)
-                .map_err(|error| {
-                    Error::new(
-                        ErrorCode::PlatformIo,
-                        format!("create plugin instance directory: {error}"),
-                    )
-                })?;
+                .recursive(true)
+                .create(&parent)
+                .map_err(io)?;
+            self.plugin_instance_root()?;
+            restrict(&parent).map_err(io)?;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&instance)
+                .map_err(io)?;
+            if let Err(error) = restrict(&instance) {
+                remove_empty_instance_dir(&instance);
+                return Err(io(error));
+            }
         }
         #[cfg(not(unix))]
         {
-            // Create with the explicit protected DACL so the lifecycle repair
-            // below finds nothing to remove and logs nothing. A raced
-            // existing directory is never adopted.
-            if !crate::platform::windows::create_private_directory(&instance_dir).map_err(
-                |error| {
-                    Error::new(
-                        ErrorCode::PlatformIo,
-                        format!("create plugin instance directory: {error}"),
-                    )
-                },
-            )? {
+            use crate::platform::windows::create_private_directory;
+            // Only the parent may already exist. Never adopt a raced instance.
+            create_private_directory(&parent)?;
+            self.plugin_instance_root()?;
+            if !create_private_directory(&instance)? {
                 return Err(Error::new(
                     ErrorCode::PlatformIo,
                     "plugin instance directory already exists",
                 ));
             }
         }
-        if let Err(error) = restrict(&instance_dir) {
-            remove_empty_instance_dir(&instance_dir);
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                format!("restrict plugin instance directory: {error}"),
-            ));
-        }
-        let credential =
-            create_credential.then(|| format!("{}{}", Ulid::generate(), Ulid::generate()));
-        Ok((instance_dir, credential))
+        Ok(instance)
     }
 
     /// Managed scratch for one agent generation: `<artifact-root>/scratch`.
@@ -339,52 +272,17 @@ pub(super) async fn remove_empty_instance_dir_after_generation_end(
     let Some(host_state) = state.upgrade() else {
         return;
     };
-    let Ok(data_root) = std::fs::canonicalize(&host_state.data_root) else {
+    let host = PluginHost { state: host_state };
+    let Ok(path) = host.checked_instance_dir(path, &key.id, key.generation) else {
         return;
     };
-    let plugin_root_path = host_state.data_root.join("plugins");
-    if crate::git_monitor::reject_links(&plugin_root_path).is_err() {
-        return;
-    }
-    let Ok(plugin_root) = std::fs::canonicalize(&plugin_root_path) else {
-        return;
-    };
-    if crate::git_monitor::reject_links(&plugin_root).is_err()
-        || plugin_root.parent() != Some(data_root.as_path())
-        || plugin_root.file_name().and_then(|name| name.to_str()) != Some("plugins")
-    {
-        return;
-    }
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return;
-    };
-    if crate::git_monitor::reject_links(&path).is_err()
-        || path.parent() != Some(plugin_root.as_path())
-    {
-        return;
-    }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    let prefix = format!("{}-g{}-", key.id, key.generation);
-    let Some(instance_id_text) = name.strip_prefix(&prefix) else {
-        return;
-    };
-    let Ok(instance_id) = Ulid::from_string(instance_id_text) else {
-        return;
-    };
-    if instance_id.to_string() != instance_id_text {
-        return;
-    }
     let path_text = path.to_string_lossy().into_owned();
-    let Ok(identity) = crate::platform::script_file::directory_identity(&path) else {
+    let Ok(identity) = script_file::directory_identity(&path) else {
         return;
     };
     let settle_deadline = Instant::now() + STOP_GRACE;
     loop {
-        let Some(host_state) = state.upgrade() else {
-            return;
-        };
+        let host_state = &host.state;
         let mut store = host_state.store.lock().await;
         let Ok(Some(agent)) = store.get_agent(&key.id) else {
             return;
@@ -439,44 +337,37 @@ pub(super) async fn remove_empty_instance_dir_after_generation_end(
             }
             continue;
         }
-        if crate::git_monitor::reject_links(&path).is_err()
-            || std::fs::canonicalize(&path).ok().as_deref() != Some(path.as_path())
-            || crate::platform::script_file::directory_identity(&path)
-                .ok()
-                .as_deref()
-                != Some(artifact.identity.as_str())
+        if host
+            .pinned_instance(&path, &key.id, key.generation, &identity)
+            .is_err()
         {
             return;
         }
-        match std::fs::remove_dir(&path) {
-            Ok(()) => {
-                if let Err(error) = store.settle_empty_plugin_instance_removal(&artifact) {
-                    record_plugin_instance_cleanup_error(&host_state, key, &error);
-                }
+        if let Err(error) = std::fs::remove_dir(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            if !std::fs::read_dir(&path)
+                .ok()
+                .is_some_and(|mut entries| entries.next().is_some())
+            {
+                let error = Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("remove empty plugin instance directory: {error}"),
+                );
+                record_plugin_instance_cleanup_error(host_state, key, &error);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(error) = store.settle_empty_plugin_instance_removal(&artifact) {
-                    record_plugin_instance_cleanup_error(&host_state, key, &error);
-                }
-            }
-            Err(error) => {
-                let nonempty = std::fs::read_dir(&path)
-                    .ok()
-                    .is_some_and(|mut entries| entries.next().is_some());
-                if !nonempty {
-                    let error = Error::new(
-                        ErrorCode::PlatformIo,
-                        format!("remove empty plugin instance directory: {error}"),
-                    );
-                    record_plugin_instance_cleanup_error(&host_state, key, &error);
-                }
-            }
+        } else if let Err(error) = store.settle_empty_plugin_instance_removal(&artifact) {
+            record_plugin_instance_cleanup_error(host_state, key, &error);
         }
         return;
     }
 }
 
-fn record_plugin_instance_cleanup_error(state: &HostState, key: &AgentKey, error: &Error) {
+pub(super) fn record_plugin_instance_cleanup_error(
+    state: &HostState,
+    key: &AgentKey,
+    error: &Error,
+) {
     let secrets: Vec<_> = state.secrets.lock_recover().iter().cloned().collect();
     let policy = eliot_core::SecretPolicy::new(secrets);
     let generation = key.generation.to_string();
