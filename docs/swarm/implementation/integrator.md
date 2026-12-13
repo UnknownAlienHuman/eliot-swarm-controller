@@ -20,7 +20,7 @@
 - PR create and update use the exact title and description recovered from `IntegrationStep.new_oid`. The journal stores that complete text with the operation marker and Candidate digest before the API effect.
 - Before sending a main push, prove locally with `git merge-base --is-ancestor <old_oid> <new_oid>` that the recorded update is a fast-forward. A failed ancestry check stops the step before sending. Recheck rev, gen and owner controls, then use `--force-with-lease=refs/heads/main:<old_oid>` for the server-enforced expected-old update. Main history must never be rewritten.
 - Непроверенное дерево в main не уходит; пересборка на свежий main — проверки заново.
-- Unknown решается по авторитетному источнику именно этого шага: origin для push, CheckRun для checks, локальный Git для squash, forge для PR, Workspace для cleanup. Нечитаемый origin блокирует очередь публикации этого репозитория; cleanup сверяется отдельно и не меняет terminal Task.
+- Источник сверки зависит от шага. Для push и удаления удалённой ветки это origin, для checks — CheckRun, для squash — локальный Git, для PR — forge, для локальной чистки — Workspace. Неизвестный исход публикации блокирует очередь этого репозитория. Чистка сверяется отдельно и не меняет terminal Task.
 - Один пишущий Attempt на worktree; карантин не удаляется до сверки.
 - Команды проверок берутся из main и work-truth.git, а не из ветки агента.
 
@@ -28,7 +28,7 @@
 
 **Статус.** Журнал с чтением origin проверялся в прежнем прототипе; целевое доказательство через достижимость OID и настоящий GitHub ещё требуют прогона. Подробности — [STATUS.md](../STATUS.md).
 
-**Донор:** Queue entry and check evidence: `crates/eliot-store/src/check_runs.rs:342,756` and `crates/eliot-store/src/task_integration.rs:729`. [Submission settlement](../../../crates/eliot-store/src/tasks.rs#L5412) freezes the accepted sequence. [Squash input](../../../crates/eliot-store/src/task_integration.rs#L2812) reads its executor text. A temporary SQLite and local Git run verified the submission fence and identical prepared text after reopening the transport. Current auto admission and effect boundary: `crates/eliot-store/src/task_integration.rs:474,755`. Target freeze and expected-old sender: `crates/eliot-daemon/src/git_actions/task_publication.rs:22,482`. Local versus network recovery and settlement: `crates/eliot-daemon/src/router/task_publication.rs:675` and `crates/eliot-store/src/task_integration.rs:549`. Terminal Workspace cleanup custody: `crates/eliot-daemon/src/router/cleanup.rs:3482,3692,3727`. Stage 7 cleanup decision, sending and readback: `crates/eliot-store/src/task_integration.rs:2241,2307,2399,2562` and `crates/eliot-daemon/src/workspaces/task/cleanup.rs:428`. Current owner-mode wait at `crates/eliot-store/src/task_integration.rs:1691` and push admission at `crates/eliot-store/src/task_integration.rs:696`. Legacy rule submission, admission and dispatch remain at `crates/eliot-daemon/src/router.rs:3072` and `crates/eliot-store/src/dispatch/targetless.rs:111`. Task squash text and privacy filtering: [publication_text](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L114), [squash](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L779), and [integration_squash_text_inputs](../../../crates/eliot-store/src/task_integration.rs#L1260). Frozen outgoing PR text and sender: [frozen_publication_text](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L808) and [send_task_pr](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L2056). Publication text scan and stdin: [scan_integration_range](../../../crates/eliot-daemon/src/router/task_publication.rs#L2028) and [with_publication_text](../../../crates/eliot-daemon/src/git_integration.rs#L69). Task forge qualification, retained PR and CI readback, and hardened transport are owned by `crates/eliot-daemon/src/git_actions/task_publication.rs` and its hardened transport module. The Task forge and hardened callers share helpers at `crates/eliot-daemon/src/router/task_publication.rs:897` and `crates/eliot-daemon/src/git_actions/task_publication/hardened.rs:293`. See [code-map.toml](../code-map.toml) for the cutover.
+**Донор:** Queue entry and check evidence: `crates/eliot-store/src/check_runs.rs:342,756` and `crates/eliot-store/src/task_integration.rs:729`. [Submission settlement](../../../crates/eliot-store/src/tasks.rs#L5412) freezes the accepted sequence. [Squash input](../../../crates/eliot-store/src/task_integration.rs#L2812) reads its executor text. A temporary SQLite and local Git run verified the submission fence and identical prepared text after reopening the transport. Current auto admission and effect boundary: `crates/eliot-store/src/task_integration.rs:474,755`. Target freeze and expected-old sender: `crates/eliot-daemon/src/git_actions/task_publication.rs:22,482`. Local versus network recovery and settlement: `crates/eliot-daemon/src/router/task_publication.rs:675` and `crates/eliot-store/src/task_integration.rs:549`. Terminal Workspace cleanup custody: `crates/eliot-daemon/src/router/cleanup.rs:3482,3692,3727`. Stage 7 cleanup decision, sending and readback: `crates/eliot-store/src/task_integration.rs:2241,2307,2399,2562` and `crates/eliot-daemon/src/workspaces/task/cleanup.rs:428`. Current owner-mode wait at `crates/eliot-store/src/task_integration.rs:1691` and push admission at `crates/eliot-store/src/task_integration.rs:696`. Legacy rule submission, admission and dispatch remain at `crates/eliot-daemon/src/router.rs:3072` and `crates/eliot-store/src/dispatch/targetless.rs:111`. Task squash text and privacy filtering: [publication_text](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L114), [squash](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L779), and [integration_squash_text_inputs](../../../crates/eliot-store/src/task_integration.rs#L1260). Frozen outgoing PR text and sender: [frozen_publication_text](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L808) and [send_task_pr](../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L2056). Publication text scan and stdin: [scan_integration_range](../../../crates/eliot-daemon/src/router/task_publication.rs#L2028) and [with_publication_text](../../../crates/eliot-daemon/src/git_integration.rs#L69). Task forge qualification, retained PR and CI readback, and hardened transport are owned by `crates/eliot-daemon/src/git_actions/task_publication.rs` and its hardened transport module. The Task forge and hardened callers share helpers at `crates/eliot-daemon/src/router/task_publication.rs:897` and `crates/eliot-daemon/src/git_actions/task_publication/hardened.rs:293`. See [code-map.toml](../code-map.toml) for the cutover. Remote branch cleanup [planning](../../../crates/eliot-store/src/task_integration.rs#L3440) and [readback](../../../crates/eliot-daemon/src/workspaces/task/cleanup.rs#L111).
 ---
 
 ## 6. Интегратор: ветки, squash, merge, чистка
@@ -103,7 +103,7 @@ observation run in the repository workers.
 - Красная проверка — один повтор от нестабильного теста, затем задача возвращается исполнителю.
 - Push не fast-forward — не ошибка, а новый круг от свежего main.
 - For an unknown main push, read the frozen remote ref and prove the exact sent `new_oid` is reachable, including after main advances. Store that OID as `merged_oid`. The original Candidate commit may be absent after squash. An unchanged `old_oid` proves `not_sent` only after sender closure and proof that no remote request can still apply. The current runner can establish this for an unstarted sender or a quiescent local file transport. A started network sender needs independent proof of non-application. First apply pending controls transactionally. If continuation is allowed, a proven `not_sent` re-plans with the ticket kept. A second consecutive `not_sent` yields `held(integration_failed)`. Unreadable origin keeps this repository fenced and expires to `held(integration_unknown)`; unknown outcomes retain the owner Envelope and bounded readback.
-- Неожиданный исход шага публикации (исключение, непонятный ответ) — незавершённая Task уходит в held(integration\_unexpected) без повтора. Для cleanup после terminal Task неизвестный исход удерживает Workspace в archived/quarantine и сверяется отдельно.
+- Неожиданный исход шага публикации (исключение, непонятный ответ) — незавершённая Task уходит в held(integration\_unexpected) без повтора. Неизвестный исход локальной чистки удерживает Workspace в archived/quarantine до сверки. Удалённая ветка сверяется после завершения локальной чистки.
 
 Незавершённая Task в held(integration\_\*) выходит из активного шага; integration\_unknown продолжает ограниченную сверку источника с backoff. Held\_ttl даёт уведомление владельцу, но не запускает платного разборщика только из-за недоступной сети. Ни время, ни мнение LLM не доказывают исход push. Следующая публикация пересчитывается от фактического origin/main лишь когда remote прочитан и нет неизвестного ещё выполняющегося эффекта; иначе очередь публикации этого репозитория ждёт сверки, агенты и другие репозитории работают. Reconcile cleanup не участвует в этой блокировке: он продвигает только IntegrationStep/Workspace, сохраняя terminal Task. Разбор конкретной неожиданной ошибки может предложить исправление, но переходы reconcile остаются результатом авторитетного readback интегратора.
 
@@ -159,6 +159,56 @@ Squash: принятый кандидат пересобирается на св
 
 Cleanup — операция над принадлежащим Task Workspace после того, как Task стал terminal (done или cancelled). Gate cleanup разрешает переход Workspace `archived → removed`; отказ Gate оставляет Workspace archived, а неизвестный исход — в archived/quarantine, не переоткрывая Task. Перед удалением workspace-модуль проверяет свою Workspace.id, отсутствие живого/неподтверждённого writer, принадлежность пути и сохранность нужного archive-ref; затем удаляет только свою ветку/worktree. Потерянный ответ сверяется по состоянию именно этой Workspace и её refs; если readback не решает исход, Workspace остаётся сохранённой и удаление не повторяется вслепую. Reconcile cleanup продолжает IntegrationStep/Workspace независимо от Task, который остаётся done/cancelled. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит Betterleaks и тот же forge-push. The cleanup journal records the archive, checkout removal and branch retirement. The archive pins the original branch tip, including branches whose changes were squashed during publication. An owner decision binds one archived Workspace, the exact ref and OID, the frozen writer evidence and the current policy to its Step. Each removal effect rechecks that basis. Rejection closes the Step and preserves the archive. Readback uses the original Step and refs before any further effect. See the [code map](../code-map.toml) for the Stage 7 implementation anchors.
 
+После подтверждённого слияния PR и удаления локальной ветки интегратор записывает отдельный шаг `cleanup`. Он связывает завершённые `push_branch`, PR и `push_main` одного кандидата с `Task.merged_oid` и исходным transport. Удалять можно только опубликованную этим шагом `refs/heads/swarm/<task>-g<gen>` по точному `push_branch.new_oid`. Локальный archive-ref и вершина рабочего дерева не определяют этот OID. Старые имена без поколения остаются на сервере.
+
+Перед отправкой интегратор сверяет владение и вершину через `ls-remote`, фиксирует `sending` и передаёт Git `--force-with-lease=<ref>:<oid>` и `:<ref>`. После выхода отправителя, в том числе при потере ответа или рестарте, он читает тот же ref на том же endpoint. Отсутствие ветки завершает шаг. Чужую или сдвинувшуюся ветку интегратор сохраняет и сообщает причину. При неизвестном исходе видна причина ожидания, повторяется только чтение. Task остаётся `done`, Workspace — `removed`.
+
+**Проверка C4 на локальном bare `origin`, 13.12.2026.** По наблюдению из задачи, после слияния PR #2282 осталась ветка `origin/swarm/01M9PF2QT6SXFGWPV40X9NPKWX`. Воспроизведение прежнего поведения с Git `2.56.1.windows.2` дало следующий вывод `git ls-remote --heads origin` после удаления локальной ветки `-g1`.
+
+```text
+7f9ddbd8f27e51c1c3eaadb15a31c1d619540915  refs/heads/main
+7f9ddbd8f27e51c1c3eaadb15a31c1d619540915  refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX
+```
+
+Для новых прогонов использована временная копия дерева `crates` (`git rev-parse HEAD:crates` → `d3bacf9ea0a5bedcc3088838d2723f81bcbf46a2`). Для каждого случая в отдельной SQLite заданы завершённые публикации ветки, PR и main, Task `done` и удалённый Workspace. Временный Rust-сценарий вызвал `plan_remote_cleanup` и `WorkspaceManager::cleanup_task_workspace`. Git работал с настоящим bare-репозиторием через внутреннее имя `eliot-approved`. GitHub API и демон целиком не запускались.
+
+Ниже приведены строки вывода Git и сценария. В `-g1` вершина совпала. В `-g2` другой push сдвинул её между чтением и удалением. В `-g3` процесс завершился после отправки, до сверки и записи исхода. Следующий процесс открыл ту же SQLite. В `-g4` ветка сдвинулась ещё до первого чтения. Код 2 у отдельной проверки `git ls-remote --exit-code` означает отсутствие ref. `due=false` получено от `has_due_task_cleanup` с предельным временем.
+
+```text
+case=matched ref=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g1
+git push --porcelain --no-verify --no-recurse-submodules --force-with-lease=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g1:50d9843c67094e462d4704b63f74826fe8c6af74 eliot-approved :refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g1
+push exit=Some(0) -  :refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g1  [deleted]
+settled done/remote_absent started=1 armed=0 observed=- due=false
+ls-remote --exit-code=2
+PASS matched main unchanged
+
+case=raced ref=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g2
+moved after preflight
+git push --porcelain --no-verify --no-recurse-submodules --force-with-lease=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g2:c4697d435c009c7009c4b6182d56925053088cd1 eliot-approved :refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g2
+push exit=Some(1) !  (delete):refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g2  [rejected] (stale info)
+settled cancelled/remote_tip_changed started=1 armed=0 observed=a8fd53914b3ae99f62c285ac58f2ef6b96389c4d due=false
+ls-remote --exit-code=0 a8fd53914b3ae99f62c285ac58f2ef6b96389c4d  refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g2
+PASS raced main unchanged
+
+case=lost ref=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g3
+before delete sending/- started=0 armed=0 observed=-
+git push --porcelain --no-verify --no-recurse-submodules --force-with-lease=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g3:93f9bc60b53ed4e2308cdc25026170e8e1f6eff1 eliot-approved :refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g3
+push exit=Some(0) -  :refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g3  [deleted]
+exit before readback sending/- started=1 armed=0 observed=-
+case=recover ref=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g3
+open sending/- started=1 armed=0 observed=-
+git ls-remote --heads --refs eliot-approved refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g3
+drive Ok(None)
+settled done/remote_absent started=1 armed=0 observed=- due=false
+ls-remote --exit-code=2
+PASS recover main unchanged
+
+case=moved ref=refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g4
+settled cancelled/remote_tip_changed started=0 armed=0 observed=03a55ed0648b9ca27a807b597781f0f4f67ede7e due=false
+ls-remote --exit-code=0 03a55ed0648b9ca27a807b597781f0f4f67ede7e  refs/heads/swarm/01M9PF2QT6SXFGWPV40X9NPKWX-g4
+PASS moved main unchanged
+```
+
 ## Контракт: журнал интегратора (раздел 14)
 
 ### Журнал интегратора
@@ -191,7 +241,7 @@ squash строит коммит из candidate.tree поверх origin/main т
 
 Переходы IntegrationStep, queued/integrating, pending edit/cancel/owner_stop и Gate определены только в [automata.md](automata.md). Последняя транзакция перед публикацией проверяет текущую политику, основание Gate и запреты и записывает sending шага push с разрешённым OID. Sending шага подготовки этого разрешения не даёт. Это граница допуска эффекта; команда владельца после неё записывается как pending и ждёт установления исхода. Не обещается атомарность SQLite и удалённого Git. Подтверждённый push не откатывается из-за запоздалой отмены/паузы; unknown сохраняет pending и продолжает только сверку.
 
-В таблице исходов выше чтение origin относится к push_branch/push_main. Для других шагов источник свой: CheckRun у check runner, созданный OID в локальном Git для squash, точный PR receipt у forge, состояние пути и refs у Workspace. Достижимость коммита не доказывает создание PR или завершение cleanup. Unknown cleanup оставляет terminal Task неизменным; только IntegrationStep и Workspace сверяются и продвигаются к `removed` после доказанного исхода. Для unknown не-main шага, который ещё удерживает незавершённый Task, подтверждённый done/failed порождает reconcile_step: pending сохраняются и применяются в той же транзакции до нового send, затем продолжается обычный pipeline. Само создание PR или завершение CheckRun не закрывает Task. Неизвестный необратимый шаг без авторитетного чтения не повторяется: незавершённая публикация сохраняет Task held, а cleanup — только неизвестный Step и сохранённый Workspace. Мнение analyst не заменяет receipt.
+Чтение origin относится к push_branch, push_main и удалению опубликованной ветки. Для остальных шагов источник свой — CheckRun у check runner, созданный OID в локальном Git для squash, точный PR receipt у forge, состояние пути и локальных refs у Workspace. Достижимость коммита не доказывает создание PR или завершение cleanup. Unknown cleanup оставляет terminal Task неизменным. Для unknown не-main шага, который ещё удерживает незавершённый Task, подтверждённый done/failed порождает reconcile_step. Pending сохраняются и применяются в той же транзакции до нового send, затем продолжается обычный pipeline. Само создание PR или завершение CheckRun не закрывает Task. Неизвестный необратимый шаг без авторитетного чтения не повторяется. Мнение analyst не заменяет receipt.
 
 ## Приёмка
 

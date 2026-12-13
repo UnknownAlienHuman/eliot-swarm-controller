@@ -697,6 +697,16 @@ pub(crate) enum PushReply {
 }
 
 impl PublicationGit {
+    pub(crate) async fn open_cleanup(
+        root: &Path,
+        id: &str,
+        frozen: &FrozenGitFetch,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        let deadline = operation_deadline(frozen.timeout_ms)?;
+        Self::open_transport(root, id, frozen, deadline, shutdown, false).await
+    }
+
     pub(crate) async fn open(
         root: &Path,
         step: &TaskIntegrationStep,
@@ -1325,14 +1335,14 @@ impl PublicationGit {
 
     pub(crate) async fn push_branch(
         &mut self,
-        id: &str,
+        scope: &eliot_core::CommandScope,
         full_ref: &str,
         old_oid: Option<&str>,
         new_oid: &str,
         lease: IntegrationLease,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
-        validate_publication_branch_ref_for_task(id, full_ref)?;
+        validate_publication_branch_ref_for_task(scope, full_ref)?;
         if old_oid.is_some_and(|old| !is_git_oid(old)) || !is_git_oid(new_oid) {
             return Err(not_allowed(
                 "Task branch publication requires full Git object IDs",
@@ -1344,6 +1354,24 @@ impl PublicationGit {
             ));
         }
         self.push_ref(full_ref, old_oid, new_oid, lease, policy)
+            .await
+    }
+
+    pub(crate) async fn delete_branch(
+        &mut self,
+        scope: &eliot_core::CommandScope,
+        full_ref: &str,
+        expected: &str,
+        lease: IntegrationLease,
+        policy: Arc<SecretPolicy>,
+    ) -> Result<PushReply> {
+        validate_publication_branch_ref_for_task(scope, full_ref)?;
+        if !is_git_oid(expected) {
+            return Err(not_allowed(
+                "Task branch deletion requires its published Git object ID",
+            ));
+        }
+        self.push_ref(full_ref, Some(expected), "", lease, policy)
             .await
     }
 
@@ -1481,14 +1509,33 @@ fn validate_publication_branch_ref(full_ref: &str) -> Result<Ulid> {
         .strip_prefix("refs/heads/swarm/")
         .filter(|name| !name.is_empty() && !name.contains('/'))
         .ok_or_else(|| not_allowed("Task branch publication ref is not an owned branch"))?;
-    Ulid::from_string(name)
+    // Older in-flight steps retain the unsuffixed head for readback only.
+    let task = match name.split_once("-g") {
+        Some((task, generation))
+            if generation
+                .parse::<i64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == generation) =>
+        {
+            task
+        }
+        Some(_) => return Err(not_allowed("Invalid Task publication generation")),
+        None => name,
+    };
+    Ulid::from_string(task)
         .map_err(|_| not_allowed("Task branch publication ref does not contain a valid Task ULID"))
 }
 
-fn validate_publication_branch_ref_for_task(id: &str, full_ref: &str) -> Result<()> {
-    let task = Ulid::from_string(id)
-        .map_err(|_| not_allowed("Task branch publication identity is invalid"))?;
-    if validate_publication_branch_ref(full_ref)? != task {
+fn validate_publication_branch_ref_for_task(
+    scope: &eliot_core::CommandScope,
+    full_ref: &str,
+) -> Result<()> {
+    validate_publication_branch_ref(full_ref)?;
+    if full_ref
+        != format!(
+            "refs/heads/{}",
+            scope.workspace_branch(eliot_core::AttemptRole::Executor)
+        )
+    {
         return Err(not_allowed(
             "Task branch publication ref does not match its Task identity",
         ));

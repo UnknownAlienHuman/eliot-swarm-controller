@@ -312,7 +312,13 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
               AND pending.kind IN ('start','stop','readback','revision_changed')
               AND pending.state IN ('planned','sending','unknown'))
       ))
-      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))";
+      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
+    UNION ALL
+    SELECT json_extract(input,'$.scope'),task_id,id,state,rev,
+           CASE WHEN state='planned' AND outcome IS NULL THEN updated_at ELSE updated_at+30000 END
+    FROM integration_steps
+    WHERE kind='cleanup' AND state IN ('planned','sending','unknown')
+      AND json_extract(admissions,'$.effect')='remove_remote_branch'";
 
 /// An active replacement may release its exact stopped predecessor only after
 /// the accepted restart_clean resolution, while the replacement Start remains

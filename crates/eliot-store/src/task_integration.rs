@@ -1643,9 +1643,10 @@ fn publication_policy(
 }
 
 fn owned_head(step: &TaskIntegrationStep) -> Result<String> {
-    let task = ulid::Ulid::from_string(&step.candidate.author.task)
+    let scope = &step.candidate.author;
+    ulid::Ulid::from_string(&scope.task)
         .map_err(|_| stale("The Task does not identify an owned publication branch"))?;
-    Ok(format!("swarm/{task}"))
+    Ok(scope.workspace_branch(core::AttemptRole::Executor))
 }
 
 fn candidate_digest(candidate: &TaskPublicationCandidate) -> Result<String> {
@@ -1716,13 +1717,33 @@ fn pr_plan(
 ) -> Result<TaskPrIntent> {
     let head = owned_head(step)?;
     let outgoing = outgoing_on(step)?;
+    // An upgrade may find a PR already planned for a pre-generation push.
+    let published: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(admissions,'$.forge.head_ref') FROM integration_steps
+         WHERE task_id=?1 AND kind='push_branch' AND state='done' AND outcome='published'
+           AND input=?2 AND transport=?3 AND new_oid=?4 ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![
+                step.candidate.author.task,
+                encode_json(&step.candidate)?,
+                encode_json(&step.transport)?,
+                outgoing
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    let head = published
+        .as_deref()
+        .and_then(|s| s.strip_prefix("refs/heads/"))
+        .filter(|s| *s == head || *s == format!("swarm/{}", step.candidate.author.task))
+        .ok_or_else(|| stale("The PR has no matching owned branch publication"))?
+        .to_owned();
     if repository_id == 0
         || step
             .transport
             .hardened
             .as_ref()
             .is_some_and(|binding| binding.policy.repository_id != repository_id)
-        || last_branch_oid(conn, step, &format!("refs/heads/{head}"))?.as_deref() != Some(outgoing)
     {
         return Err(stale(
             "GitHub pull request requires the published owned head for this OID",
@@ -3007,6 +3028,7 @@ mod cleanup {
         Archive,
         RemoveWorktree,
         RemoveBranch,
+        RemoveRemoteBranch,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -3039,6 +3061,7 @@ mod cleanup {
         pub archive_tip: Option<String>,
         pub tip: Option<String>,
         pub effect: TaskCleanupEffect,
+        pub remote: Option<FrozenGitFetch>,
         pub reconciling: bool,
         pub sender_boot: Option<String>,
         pub sender_armed: bool,
@@ -3184,6 +3207,14 @@ mod cleanup {
                 }
                 if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                     return Err(cleanup_integrity());
+                }
+                if effect == TaskCleanupEffect::RemoveRemoteBranch {
+                    require_remote_cleanup(tx, &step)?;
+                    db!(tx.execute(
+                        "UPDATE integration_steps SET state='sending',sender_boot=?2,outcome=NULL,updated_at=?3 WHERE id=?1",
+                        params![id,boot,now],
+                    ));
+                    return Ok(Change::without_events(true));
                 }
                 require_cleanup_workspace_tx(tx, &step, false)?;
                 require_cleanup_writers_closed(tx, &step)?;
@@ -3334,9 +3365,10 @@ mod cleanup {
                         settle_task_cleanup_workspace_tx(tx, scope, tip, true, now)?;
                         ("done", TaskCleanupEffect::RemoveBranch, "task.workspace_removed")
                     }
+                    TaskCleanupEffect::RemoveRemoteBranch => return Err(cleanup_integrity()),
                 };
                 step.admission.effect = effect;
-                step.admission.workflow_rev = None;
+                let workflow_rev = step.admission.workflow_rev.take();
                 db!(tx.execute(
                     "UPDATE integration_steps SET state=?2,admissions=?3,sender_boot=NULL,sender_armed=0,
                      sender_started=0,sender_process=NULL,outcome=CASE WHEN ?2='done' THEN 'ok' END,
@@ -3344,7 +3376,56 @@ mod cleanup {
                     params![id,state,encode_json(&step.admission)?,tip,now],
                 ));
                 super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                if state == "done" && step.workspace.attempt.role == core::AttemptRole::Executor {
+                    plan_remote_cleanup(tx, &step, workflow_rev)?;
+                }
                 Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
+            })
+        }
+
+        pub fn verify_remote_cleanup(&self, step: &TaskCleanupStep) -> Result<()> {
+            self.ensure_committed_reads()?;
+            if step.reconciling {
+                // A later workflow revision can revoke writes, not settle a past send.
+                let remote = step.remote.as_ref().ok_or_else(cleanup_integrity)?;
+                verify_publication_target(&self.connection, &step.workspace.project_id, remote)?;
+                return Ok(());
+            }
+            require_remote_cleanup(&self.connection, step)
+        }
+
+        pub fn settle_remote_cleanup(
+            &mut self,
+            id: &str,
+            observed: Option<&str>,
+            now: i64,
+        ) -> Result<Vec<Event>> {
+            self.ensure_task_control_durable()?;
+            self.task_write(|tx| {
+                let step = read_cleanup(tx, id)?;
+                if step.effect != TaskCleanupEffect::RemoveRemoteBranch
+                    || observed.is_some_and(|oid| !is_git_oid(oid))
+                {
+                    return Err(cleanup_integrity());
+                }
+                if observed.is_some() && observed == step.tip.as_deref() {
+                    return wait_cleanup_tx(tx, &step, "remote_unconfirmed", now, false);
+                }
+                let (state, outcome) = if observed.is_some() {
+                    ("cancelled", "remote_tip_changed")
+                } else {
+                    ("done", "remote_absent")
+                };
+                db!(tx.execute(
+                    "UPDATE integration_steps SET state=?2,outcome=?3,observed_oid=?4,
+                     sender_armed=0,sender_process=NULL,updated_at=?5 WHERE id=?1",
+                    params![id, state, outcome, observed, now],
+                ));
+                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                if observed.is_some() {
+                    return cleanup_wait_event(tx, &step, outcome, now);
+                }
+                Ok(Vec::new())
             })
         }
 
@@ -3358,9 +3439,80 @@ mod cleanup {
                 let Some(step) = read_active_cleanup(tx, id)? else {
                     return Ok(Vec::new());
                 };
+                if step.effect == TaskCleanupEffect::RemoveRemoteBranch && !step.reconciling && reason == "remote_unverified" {
+                    db!(tx.execute(
+                        "UPDATE integration_steps SET state='cancelled',outcome=?2,updated_at=?3 WHERE id=?1",
+                        params![id,reason,now],
+                    ));
+                    super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                    return cleanup_wait_event(tx, &step, reason, now);
+                }
                 wait_cleanup_tx(tx, &step, reason, now, false)
             })
         }
+    }
+
+    // Keep the completed local Step intact. Only a PR and main publication of
+    // the exact same frozen candidate can nominate a branch for retirement.
+    fn plan_remote_cleanup(
+        tx: &Transaction<'_>,
+        step: &TaskCleanupStep,
+        workflow_rev: Option<i64>,
+    ) -> Result<()> {
+        db!(tx.execute(
+            "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+                                          transport,new_oid,admissions,updated_at)
+             SELECT ?1,c.task_id,c.rev,c.gen,c.common_dir,'cleanup','planned',c.input,
+                    b.transport,b.new_oid,json_object('effect','remove_remote_branch','workflow_rev',?3,
+                        'local_step',c.id,'branch_step',b.id,'head_ref',json_extract(b.admissions,'$.forge.head_ref')),c.updated_at
+             FROM integration_steps c
+             JOIN tasks t ON t.id=c.task_id AND t.status='done' AND t.rev=c.rev AND t.gen=c.gen
+             JOIN integration_steps b ON b.task_id=c.task_id AND b.rev=c.rev AND b.gen=c.gen
+                AND b.common_dir=c.common_dir AND b.kind='push_branch' AND b.state='done' AND b.outcome='published'
+                AND b.new_oid=t.merged_oid
+                AND json_extract(b.input,'$.author.attempt_id')=json_extract(c.input,'$.scope.attempt_id')
+             JOIN integration_steps p ON p.task_id=b.task_id AND p.kind='pr' AND p.state='done'
+                AND p.outcome='published' AND p.input=b.input AND p.transport=b.transport AND p.new_oid=b.new_oid
+                AND json_extract(p.admissions,'$.pr_receipt.head_oid')=b.new_oid
+                AND 'refs/heads/' || json_extract(p.admissions,'$.pr_receipt.head_ref')=json_extract(b.admissions,'$.forge.head_ref')
+             JOIN integration_steps m ON m.task_id=b.task_id AND m.kind='push_main' AND m.state='done'
+                AND m.outcome='published' AND m.input=b.input AND m.transport=b.transport AND m.new_oid=b.new_oid
+             WHERE c.id=?2 ORDER BY b.updated_at DESC,b.id DESC LIMIT 1",
+            params![ulid::Ulid::generate().to_string(),step.id,workflow_rev],
+        ));
+        Ok(())
+    }
+
+    fn require_remote_cleanup(conn: &Connection, step: &TaskCleanupStep) -> Result<()> {
+        let scope = &step.workspace.scope;
+        let remote = step.remote.as_ref().ok_or_else(cleanup_integrity)?;
+        let (rev, _) = accepted_task_workflow(conn)?;
+        let head = format!(
+            "refs/heads/{}",
+            scope.workspace_branch(core::AttemptRole::Executor)
+        );
+        if step.workspace.state != "removed"
+            || step.workspace.attempt.role != core::AttemptRole::Executor
+            || step.admission.workflow_rev != Some(rev)
+            || !db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM integration_steps c
+                 JOIN tasks t ON t.id=c.task_id AND t.status='done' AND t.rev=c.rev AND t.gen=c.gen
+                 JOIN integration_steps b ON b.id=json_extract(c.admissions,'$.branch_step')
+                 JOIN integration_steps l ON l.id=json_extract(c.admissions,'$.local_step')
+                 WHERE c.id=?1 AND json_extract(c.admissions,'$.head_ref')=?2
+                   AND l.kind='cleanup' AND l.state='done' AND l.outcome='ok' AND l.input=c.input
+                   AND b.task_id=c.task_id AND b.gen=c.gen AND b.rev=c.rev AND b.new_oid=t.merged_oid
+                   AND b.kind='push_branch' AND b.state='done' AND b.outcome='published'
+                   AND json_extract(b.admissions,'$.forge.head_ref')=?2
+                   AND b.sender_started=1 AND b.sender_armed=0 AND b.sender_process IS NULL
+                   AND b.observed_oid=b.new_oid AND b.new_oid=c.new_oid AND b.transport=c.transport)",
+                params![step.id,head], |r| r.get::<_,bool>(0),
+            ))
+        {
+            return Err(cleanup_integrity());
+        }
+        verify_publication_target(conn, &step.workspace.project_id, remote)?;
+        Ok(())
     }
 
     pub(crate) fn task_cleanup_gate_on(
@@ -3505,12 +3657,14 @@ mod cleanup {
 
     fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
         let row = db!(conn.query_row(
-            "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
+            "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,transport
              FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
             [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-                row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
+                row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get::<_, String>(9)?)),
         ).optional());
-        let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
+        let Some((input, admission, state, tip, boot, armed, process, rev, common, transport)) =
+            row
+        else {
             return Ok(None);
         };
         let input: CleanupInput = decode_step(&input)?;
@@ -3535,6 +3689,7 @@ mod cleanup {
             archive_tip,
             tip,
             effect: admission.effect,
+            remote: decode_step(&transport)?,
             reconciling: state != "planned",
             sender_boot: boot,
             sender_armed: armed,
@@ -3557,6 +3712,9 @@ mod cleanup {
             return Err(cleanup_integrity());
         }
         let step = read_cleanup(conn, id)?;
+        if step.effect == TaskCleanupEffect::RemoveRemoteBranch {
+            return require_remote_cleanup(conn, &step);
+        }
         require_cleanup_workspace_tx(conn, &step, false)?;
         require_cleanup_writers_closed(conn, &step)?;
         if step.effect != TaskCleanupEffect::Archive {
@@ -3741,6 +3899,14 @@ mod cleanup {
             ));
         }
         let (next_step, owner_action) = match reason {
+            "remote_unconfirmed" | "remote_unreadable" => (
+                "Swarm will read the published branch again. An attempted deletion will not be repeated.",
+                None,
+            ),
+            "remote_unverified" => (
+                "Swarm kept the remote branch and will recheck its publication and cleanup authority.",
+                None,
+            ),
             "gate" => (
                 "Swarm will preserve the archive and recheck the cleanup policy and Workspace custody.",
                 Some("Approve Workspace removal or reject it to keep the archived Workspace."),
@@ -3782,6 +3948,15 @@ mod cleanup {
         if !absent && previous.as_deref() == Some(reason) {
             return Ok(Vec::new());
         }
+        cleanup_wait_event(tx, step, reason, now)
+    }
+
+    fn cleanup_wait_event(
+        tx: &Transaction<'_>,
+        step: &TaskCleanupStep,
+        reason: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
         let scope = &step.workspace.scope;
         Ok(vec![insert_task_event(
             tx,

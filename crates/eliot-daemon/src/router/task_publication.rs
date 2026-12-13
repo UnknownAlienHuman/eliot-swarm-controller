@@ -1541,7 +1541,7 @@ impl Router {
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let result = git
             .push_branch(
-                &step.candidate.author.task,
+                &step.candidate.author,
                 &head_ref,
                 expected_old.as_deref(),
                 &new_oid,

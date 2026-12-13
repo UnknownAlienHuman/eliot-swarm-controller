@@ -65,6 +65,33 @@ impl WorkspaceManager {
                 .await
                 .plan_task_cleanup(task, now_ms(), update_accepted)?;
         let Some(step) = step else { return Ok(false) };
+        if step.effect == Effect::RemoveRemoteBranch {
+            let result = self.drive_remote_cleanup(&step, shutdown).await;
+            let events = match result {
+                Ok(tip) => {
+                    let events = self.inner.store.lock().await.settle_remote_cleanup(
+                        &step.id,
+                        tip.as_deref(),
+                        now_ms(),
+                    )?;
+                    task_publication::cleanup(&self.inner.data_root, &step.id);
+                    events
+                }
+                Err(error) => {
+                    let reason = match error.code {
+                        ErrorCode::SourceIntegrity | ErrorCode::NotAllowed => "remote_unverified",
+                        _ => "remote_unreadable",
+                    };
+                    self.inner
+                        .store
+                        .lock()
+                        .await
+                        .defer_task_cleanup(&step.id, reason, now_ms())?
+                }
+            };
+            self.inner.bus.publish(&events);
+            return Ok(true);
+        }
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
         events.extend(match result {
@@ -88,6 +115,70 @@ impl WorkspaceManager {
         });
         self.inner.bus.publish(&events);
         Ok(true)
+    }
+
+    async fn drive_remote_cleanup(
+        &self,
+        step: &TaskCleanupStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Option<String>> {
+        self.inner.store.lock().await.verify_remote_cleanup(step)?;
+        let scope = &step.workspace.scope;
+        let head = format!(
+            "refs/heads/{}",
+            scope.workspace_branch(step.workspace.attempt.role)
+        );
+        let expected = step
+            .tip
+            .as_deref()
+            .filter(|oid| is_git_oid(oid))
+            .ok_or_else(identity_changed)?;
+        let remote = step.remote.as_ref().ok_or_else(identity_changed)?;
+        if step.reconciling {
+            require_closed_sender(step)?;
+        }
+        let mut git = task_publication::PublicationGit::open_cleanup(
+            &self.inner.data_root,
+            &step.id,
+            remote,
+            shutdown.clone(),
+        )
+        .await?;
+        if !step.reconciling {
+            let tip = git.branch_tip(&head).await?;
+            if tip.as_deref() != Some(expected) {
+                return Ok(tip);
+            }
+            let policy = Arc::new(SecretPolicy::default());
+            git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
+                .await?;
+            if *shutdown.borrow()
+                || !self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .begin_task_cleanup_effect(
+                        &step.id,
+                        step.effect,
+                        expected,
+                        &boot_id()?,
+                        now_ms(),
+                        false,
+                    )?
+                    .value
+            {
+                return Err(unknown_effect());
+            }
+            let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
+            // Even a successful send is only a hint. The exact ref is authoritative.
+            let _ = git
+                .delete_branch(scope, &head, expected, lease, policy)
+                .await;
+            let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
+            require_closed_sender(&sent)?;
+        }
+        git.branch_tip(&head).await
     }
 
     async fn drive_task_cleanup(
@@ -144,6 +235,7 @@ impl WorkspaceManager {
         let branch_tip = cleanup_branch_tip(step, &tip);
         let refs = git.refs(deadline).await?;
         let mutation = match step.effect {
+            Effect::RemoveRemoteBranch => return Err(identity_changed()),
             Effect::Archive if refs.archive.as_deref() == Some(&tip) => None,
             Effect::Archive if refs.archive.is_some() => {
                 return Err(problem(
@@ -811,19 +903,12 @@ impl TaskCleanupGit {
             .as_deref()
             .filter(|tip| is_git_oid(tip))
             .ok_or_else(identity_changed)?;
-        let boot = step.sender_boot.as_deref().ok_or_else(unknown_effect)?;
-        if !sender_closed(
-            &step.id,
-            boot,
-            step.sender_armed,
-            step.sender_process.as_ref(),
-        )? {
-            return Err(unknown_effect());
-        }
+        require_closed_sender(step)?;
         let deadline = Instant::now() + CLEANUP_TIME;
         let refs = self.refs(deadline).await?;
         let branch_tip = cleanup_branch_tip(step, tip);
         match step.effect {
+            Effect::RemoveRemoteBranch => Err(identity_changed()),
             Effect::Archive
                 if refs.archive.is_none()
                     && refs.branch.as_deref() == Some(branch_tip)
@@ -862,6 +947,19 @@ impl TaskCleanupGit {
             }
         }
     }
+}
+
+fn require_closed_sender(step: &TaskCleanupStep) -> Result<()> {
+    let boot = step.sender_boot.as_deref().ok_or_else(unknown_effect)?;
+    if !sender_closed(
+        &step.id,
+        boot,
+        step.sender_armed,
+        step.sender_process.as_ref(),
+    )? {
+        return Err(unknown_effect());
+    }
+    Ok(())
 }
 
 fn cleanup_branch_tip<'a>(step: &'a TaskCleanupStep, archive_tip: &'a str) -> &'a str {
