@@ -469,10 +469,13 @@ pub async fn diagnose(data_dir: &Path, target: &str) -> Result<DiagnoseResponse>
 }
 
 /// Why a submitted input did not start, or `None` while its command is
-/// still pending or went through. A rejected, failed or cancelled command
-/// is definite (Retry may submit again); `unknown` is not, and neither is a
-/// pending input of an Agent that has ended. A cancelled input fell with
-/// its Agent's start, so the Agent's `why` explains it.
+/// still pending or went through. A rejected or failed command is definite
+/// (Retry may submit again); `unknown` is not, and neither is a pending
+/// input of an Agent that has ended. A cancelled input fell with its
+/// Agent's start, so the Agent's `why` explains it, and it is definite only
+/// when that `why` was read and does not leave the start's own outcome
+/// uncertain: Retry of a launch starts a new task, which must not run
+/// beside a start that may have happened.
 pub async fn input_failure(
     data_dir: &Path,
     agent: &str,
@@ -483,7 +486,8 @@ pub async fn input_failure(
     let read = read_command(data_dir, command).await?;
     let (definite, target) = match read.state {
         CommandState::Rejected | CommandState::Failed => (true, command),
-        CommandState::Cancelled => (true, agent),
+        // Definite once the Agent's `why` below rules out an uncertain start.
+        CommandState::Cancelled => (false, agent),
         CommandState::Unknown => (false, command),
         CommandState::Accepted | CommandState::Queued if agent_ended => (false, agent),
         _ => return Ok(None),
@@ -514,6 +518,13 @@ pub async fn input_failure(
     if let Ok(reply) = diagnose(data_dir, target).await
         && let Some(step) = eliot_core::api::diagnosis_reason(&reply.steps)
     {
+        if read.state == CommandState::Cancelled {
+            failure.definite = !(step.kind == "command"
+                && step.code.as_deref().is_some_and(|code| {
+                    eliot_core::ErrorCode::decode_wire(code)
+                        .is_none_or(|code| crate::state::uncertain_code(&code))
+                }));
+        }
         if let Some(code) = &step.code {
             failure.code.clone_from(code);
         }

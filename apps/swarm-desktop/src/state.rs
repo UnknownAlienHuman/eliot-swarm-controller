@@ -236,9 +236,14 @@ impl MutationLedger {
 
 /// Keep the original id for readback even when a bad reply stops live reads.
 pub fn uncertain(error: &eliot_core::Error) -> bool {
+    uncertain_code(&error.code)
+}
+
+/// Whether an outcome with this code may have taken effect.
+pub fn uncertain_code(code: &eliot_core::ErrorCode) -> bool {
     use crate::live::ErrorClass;
     matches!(
-        crate::live::classify(&error.code),
+        crate::live::classify(code),
         ErrorClass::Transient | ErrorClass::Unconfirmed
     )
 }
