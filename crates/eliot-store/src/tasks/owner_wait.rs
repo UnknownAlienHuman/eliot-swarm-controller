@@ -113,30 +113,24 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     if let Some(route_wait) = core::TaskRouteWait::from_reason(reason) {
-        let route: String = db!(conn.query_row(
-            "SELECT json_extract(a.route_binding_json,'$.route_id')
+        let (route, profile, rev): (String, String, i64) = db!(conn.query_row(
+            "SELECT json_extract(a.route_binding_json,'$.route_id'),
+                    json_extract(a.route_binding_json,'$.process_profile_id'),t.rev
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id WHERE t.id=?1",
             [task],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ));
-        let (detail, action) = match route_wait {
-            core::TaskRouteWait::Missing => (
-                format!(
-                    "Retained route {route} is absent from the accepted routes. Swarm will recheck the route when the definition or qualification changes."
-                ),
-                format!(
-                    "Restore the compatible route {route} with swarm routes edit, then run swarm routes qualify {route}."
-                ),
+        wait.next_step = match route_wait {
+            core::TaskRouteWait::Missing => format!(
+                "Retained route {route} is absent from the accepted routes. Swarm will recheck it after restoration."
             ),
-            core::TaskRouteWait::Qualification => (
-                format!(
-                    "Retained route {route} needs a current qualification. Swarm will recheck the route when the qualification changes."
-                ),
-                format!("Run swarm routes qualify {route}."),
+            core::TaskRouteWait::Qualification => format!(
+                "Route {route} cannot resume with the original profile {profile}. Swarm will recheck that revision automatically. Qualifying a changed profile cannot update this Attempt."
             ),
         };
-        wait.next_step = detail;
-        wait.owner_action = Some(action);
+        wait.owner_action = Some(format!(
+            "Restore the original route {route} and profile {profile}. If only the executable changed, requalify that original route. Otherwise cancel with `swarm task cancel --task-id {task} --expected-rev {rev} --reason route-unavailable`."
+        ));
         return Ok(wait);
     }
     if matches!(reason, "cyber_policy" | "cyber_policy_route")

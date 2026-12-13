@@ -37,6 +37,39 @@ impl Store {
         latest_qualification(&self.connection, route_id)
     }
 
+    pub fn task_resume_qualification(
+        &self,
+        route: &AcceptedRouteBinding,
+    ) -> Result<Option<RouteQualification>> {
+        self.ensure_committed_reads()?;
+        qualification_for_profile(
+            &self.connection,
+            &route.route_id,
+            Some(&route.process_profile_rev),
+        )
+    }
+
+    /// The nonsecret profile is content-addressed by the Attempt's digest.
+    /// A later qualification of the same profile need not have launched yet.
+    pub fn task_resume_profile(&self, route: &AcceptedRouteBinding) -> Result<Option<Value>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT json_extract(target,'$.launch_profile') FROM route_qualifications
+             WHERE route_id=?1 AND result IS NOT NULL
+               AND json_extract(target,'$.process_profile_rev')=?2
+               AND json_type(target,'$.launch_profile')='object'
+             ORDER BY rowid DESC LIMIT 1",
+                params![route.route_id, route.process_profile_rev],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_error!())?
+            .as_deref()
+            .map(parse_definition)
+            .transpose()
+    }
+
     /// Successful executable evidence belonging to currently accepted routes.
     pub fn qualified_executables(
         &self,
@@ -520,6 +553,14 @@ pub(super) fn check_route_qualification(
     conn: &Connection,
     binding: &RouteQualificationBinding,
 ) -> Result<RouteQualificationStatus> {
+    qualification_status(conn, binding, None)
+}
+
+fn qualification_status(
+    conn: &Connection,
+    binding: &RouteQualificationBinding,
+    retained_profile_rev: Option<&str>,
+) -> Result<RouteQualificationStatus> {
     let target = &binding.target;
     match selected_route(conn, &target.route_id) {
         Ok(route) if target.matches_route(&route) => {}
@@ -529,10 +570,12 @@ pub(super) fn check_route_qualification(
         }
         Err(error) => return Err(error),
     }
-    Ok(latest_qualification(conn, &target.route_id)?
-        .map_or(RouteQualificationStatus::Stale, |record| {
-            record.status_for(binding)
-        }))
+    Ok(
+        qualification_for_profile(conn, &target.route_id, retained_profile_rev)?
+            .map_or(RouteQualificationStatus::Stale, |record| {
+                record.status_for(binding)
+            }),
+    )
 }
 
 /// Build the Agent profile snapshot that will be committed by a qualified
@@ -630,7 +673,15 @@ pub(super) fn check_task_route_qualification(
     conn: &Connection,
     binding: &RouteQualificationBinding,
 ) -> Result<RouteQualificationStatus> {
-    let status = check_route_qualification(conn, binding)?;
+    check_task_start_qualification(conn, binding, None)
+}
+
+pub(super) fn check_task_start_qualification(
+    conn: &Connection,
+    binding: &RouteQualificationBinding,
+    retained_profile_rev: Option<&str>,
+) -> Result<RouteQualificationStatus> {
+    let status = qualification_status(conn, binding, retained_profile_rev)?;
     if status == RouteQualificationStatus::Qualified
         && !binding
             .target
@@ -704,11 +755,49 @@ pub(super) fn latest_qualification(
     conn: &Connection,
     route_id: &str,
 ) -> Result<Option<RouteQualification>> {
+    qualification_for_profile(conn, route_id, None)
+}
+
+/// Pin the profile once alongside the settled doctor's private inputs. Pending
+/// targets retain their exact replay encoding. The public result never changes.
+pub(super) fn retain_task_profile(
+    tx: &Transaction<'_>,
+    route: &AcceptedRouteBinding,
+    profile: &Value,
+) -> Result<()> {
+    let revision = core::api::process_profile_revision(profile, Some(&route.process_profile_rev))?;
+    if !profile.is_object() || revision != route.process_profile_rev {
+        return Err(qualification_changed());
+    }
+    tx.execute(
+        "UPDATE route_qualifications SET target=json_insert(target,'$.launch_profile',json(?3))
+         WHERE rowid=(SELECT rowid FROM route_qualifications
+             WHERE route_id=?1 AND result IS NOT NULL AND json_extract(target,'$.process_profile_rev')=?2
+             ORDER BY rowid DESC LIMIT 1) AND json_type(target,'$.launch_profile') IS NULL",
+        params![route.route_id, route.process_profile_rev, qualification_json(profile)?],
+    ).map_err(sql_error!())?;
+    Ok(())
+}
+
+// Only settled resumes can use a previous profile revision. Take its newest
+// result, including refusals, so a later failure cannot revive an older success.
+fn qualification_for_profile(
+    conn: &Connection,
+    route_id: &str,
+    retained_profile_rev: Option<&str>,
+) -> Result<Option<RouteQualification>> {
     conn.query_row(
-        "SELECT result FROM route_qualifications WHERE route_id = ?1 AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        [route_id],
+        "SELECT result FROM route_qualifications WHERE route_id = ?1 AND result IS NOT NULL
+         AND (?2 IS NULL OR json_extract(target,'$.process_profile_rev') = ?2)
+         ORDER BY rowid DESC LIMIT 1",
+        params![route_id, retained_profile_rev],
         |row| row.get::<_, String>(0),
-    ).optional().map_err(sql_error!())?.as_deref().map(parse_definition).transpose()
+    )
+    .optional()
+    .map_err(sql_error!())?
+    .as_deref()
+    .map(parse_definition)
+    .transpose()
 }
 
 fn last_task_qualification(

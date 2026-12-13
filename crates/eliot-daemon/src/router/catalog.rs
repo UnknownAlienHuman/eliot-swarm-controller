@@ -21,7 +21,8 @@ use eliot_core::api::{
     RouteQualification, RouteQualificationBinding, RouteQualificationRefusal,
     RouteQualificationStatus, RouteQualificationTarget, RouteQualificationView,
     RouteQualifyRequest, RoutesQualificationRequest, RoutesQualificationResponse,
-    SUPPORTED_HARNESSES, TaskHookSurface, TaskRouteCapability,
+    SUPPORTED_HARNESSES, TaskHookSurface, TaskRouteCapability, process_profile_revision,
+    qualification_metadata_digest,
 };
 use eliot_core::{AcceptedRouteBinding, Agent, Error, Result};
 use eliot_plugin::protocol::ModelCatalogue;
@@ -102,6 +103,7 @@ impl Router {
                                 target: router.route_qualification_target(
                                     &route,
                                     Some(&record.binding.target),
+                                    None,
                                     deadline,
                                 )?,
                                 version: record.binding.version.clone(),
@@ -203,7 +205,7 @@ impl Router {
         let (route, target, process_profile) =
             crate::adhoc::blocking_discovery(deadline, move || {
                 let (mut target, process_profile) =
-                    router.inspect_route_profile(&route, None, deadline)?;
+                    router.inspect_route_profile(&route, None, None, deadline)?;
                 if verify_vendor.is_some()
                     && let Some(executable) = &mut target.executable
                 {
@@ -276,7 +278,7 @@ impl Router {
         let readback_deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let qualified = binding.target.clone();
         let current = crate::adhoc::blocking_discovery(readback_deadline, move || {
-            router.route_qualification_target(&route, Some(&qualified), readback_deadline)
+            router.route_qualification_target(&route, Some(&qualified), None, readback_deadline)
         })
         .await??;
         if current != binding.target {
@@ -317,10 +319,12 @@ impl Router {
         &self,
         route: &RouteDefinition,
         qualified: Option<&RouteQualificationTarget>,
+        retained_profile: Option<Value>,
         deadline: Instant,
     ) -> Result<RouteQualificationTarget> {
         let revision = qualified.and_then(|target| target.process_profile_rev.as_deref());
-        let (mut target, _) = self.inspect_route_profile(route, revision, deadline)?;
+        let (mut target, _) =
+            self.inspect_route_profile(route, revision, retained_profile, deadline)?;
         if let Some(current) = &mut target.executable
             && let Some(qualified) = qualified.and_then(|target| target.executable.as_ref())
             && current.file_revision_matches(qualified)
@@ -486,7 +490,7 @@ impl Router {
             .map(|record| record.binding.target.clone());
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let target = crate::adhoc::blocking_discovery(deadline, move || {
-            router.route_qualification_target(&selected, qualified.as_ref(), deadline)
+            router.route_qualification_target(&selected, qualified.as_ref(), None, deadline)
         })
         .await??;
         if target.executable.as_ref().is_some_and(|executable| {
@@ -619,6 +623,7 @@ impl Router {
         &self,
         route: &RouteDefinition,
         previous_revision: Option<&str>,
+        retained_profile: Option<Value>,
         deadline: Instant,
     ) -> Result<(RouteQualificationTarget, Option<HarnessProcessProfile>)> {
         let profile = route.qualification_profile();
@@ -682,7 +687,8 @@ impl Router {
             }
             return Ok((target, None));
         }
-        let snapshot = self.route_profile_snapshot(&route.harness, profile);
+        let snapshot = retained_profile
+            .map_or_else(|| self.route_profile_snapshot(&route.harness, profile), Ok);
         let process_profile = if let Ok(snapshot) = snapshot
             && snapshot["harness"].as_str() == Some(&route.harness)
         {
@@ -2856,38 +2862,6 @@ async fn check_selected_route(
         return Err(Refusal::CredentialRouteNotApplicable);
     }
     Ok(())
-}
-
-pub(super) fn process_profile_revision(snapshot: &Value, previous: Option<&str>) -> Result<String> {
-    let mut identity = snapshot.clone();
-    if let Some(fields) = identity.as_object_mut() {
-        fields.remove("capacity_scopes");
-    }
-    let revision = qualification_metadata_digest(&identity)?;
-    // An existing qualification may still pin the full pre-upgrade snapshot.
-    // Never issue that digest on a fresh qualification or trust it after drift.
-    if let Some(previous) = previous
-        && previous != revision
-        && previous == qualification_metadata_digest(snapshot)?
-    {
-        return Ok(previous.to_owned());
-    }
-    Ok(revision)
-}
-
-fn qualification_metadata_digest(value: &Value) -> Result<String> {
-    use std::fmt::Write as _;
-    let digest = eliot_core::canonical_json_sha256(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "qualification metadata could not be encoded",
-        )
-    })?;
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
 }
 
 fn qualification_credential_selector(

@@ -2573,6 +2573,7 @@ pub(super) mod runtime {
             scope: &CommandScope,
             qualification: &RouteQualificationBinding,
             executable: &RouteExecutableIdentity,
+            profile: &Value,
             now: i64,
         ) -> Result<bool> {
             scope.validate()?;
@@ -2580,7 +2581,11 @@ pub(super) mod runtime {
                 let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
                     return Ok(false);
                 };
-                begin_task_start_tx(tx, &intent, qualification, executable, now)
+                if !begin_task_start_tx(tx, &intent, qualification, executable, now)? {
+                    return Ok(false);
+                }
+                definitions::retain_task_profile(tx, &intent.attempt.route_binding, profile)?;
+                Ok(true)
             })
         }
 
@@ -2632,13 +2637,7 @@ pub(super) mod runtime {
                 Self::require_task_adoption_project_on(&self.connection, scope)?;
             }
             require_bound_executor_start_on(&self.connection, &intent)?;
-            route_qualification_is_exact(
-                &self.connection,
-                &intent.attempt.route_binding,
-                qualification,
-                executable,
-                scope,
-            )
+            route_qualification_is_exact(&self.connection, &intent, qualification, executable)
         }
 
         pub fn mark_task_start_unknown(
@@ -4886,11 +4885,11 @@ pub(super) mod runtime {
 
     fn route_qualification_is_exact(
         conn: &Connection,
-        accepted: &AcceptedRouteBinding,
+        intent: &TaskRuntimeIntent,
         qualification: &RouteQualificationBinding,
         executable: &RouteExecutableIdentity,
-        scope: &CommandScope,
     ) -> Result<bool> {
+        let accepted = &intent.attempt.route_binding;
         let target = &qualification.target;
         if !(target.route_id == accepted.route_id
             && target.harness == accepted.harness
@@ -4899,12 +4898,12 @@ pub(super) mod runtime {
             && target.process_profile_id == accepted.process_profile_id
             && target.process_profile_rev.as_deref() == Some(accepted.process_profile_rev.as_str())
             && target.executable.as_ref() == Some(executable)
-            && crate::definitions::check_task_route_qualification(conn, qualification)?
+            && intent.check_start_qualification(conn, qualification)?
                 == RouteQualificationStatus::Qualified)
         {
             return Ok(false);
         }
-        Ok(super::task_account_blocker_on(conn, accepted, Some(scope))?.is_none())
+        Ok(super::task_account_blocker_on(conn, accepted, Some(&intent.scope))?.is_none())
     }
 
     fn validate_process_identity(identity: &ProcessIdentity) -> Result<()> {
@@ -5081,13 +5080,7 @@ pub(super) mod runtime {
                 "Executor Gate basis changed before start",
             ));
         }
-        let exact = route_qualification_is_exact(
-            tx,
-            &intent.attempt.route_binding,
-            qualification,
-            executable,
-            scope,
-        )?;
+        let exact = route_qualification_is_exact(tx, intent, qualification, executable)?;
         if !exact {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -6064,6 +6057,19 @@ impl TaskRuntimeIntent {
             && self.native_ref.is_none()
             && self.initial_turn_op_id.is_none()
             && self.attempt.native_work == NativeWorkEvidence::NotObserved
+    }
+
+    fn check_start_qualification(
+        &self,
+        conn: &Connection,
+        qualification: &RouteQualificationBinding,
+    ) -> Result<RouteQualificationStatus> {
+        definitions::check_task_start_qualification(
+            conn,
+            qualification,
+            self.retained_resume
+                .then_some(self.attempt.route_binding.process_profile_rev.as_str()),
+        )
     }
 
     pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
@@ -7742,7 +7748,7 @@ impl Store {
             };
             if intent.scope != *refused
                 || !compatible
-                || crate::definitions::check_task_route_qualification(tx, qualification)?
+                || intent.check_start_qualification(tx, qualification)?
                     != RouteQualificationStatus::Qualified
             {
                 return Ok(Vec::new());

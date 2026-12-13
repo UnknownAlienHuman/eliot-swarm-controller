@@ -121,7 +121,12 @@ impl Router {
                 )
                 .into());
             }
-            let (qualification, project, prompt, _) = self.task_start_inputs(&intent).await?;
+            let super::TaskStartInputs {
+                qualification,
+                project,
+                task_md: prompt,
+                ..
+            } = self.task_start_inputs(&intent).await?;
             let cloud = CloudProject::from_registration(&project)?;
             qualify_cloud_policy(
                 &cloud.forge,

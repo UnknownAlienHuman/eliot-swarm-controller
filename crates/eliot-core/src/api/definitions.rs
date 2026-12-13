@@ -118,6 +118,42 @@ pub struct RouteQualificationTarget {
     pub restrictions: ProcessRestrictions,
 }
 
+/// Qualification binds launch policy, while capacity is checked separately at admission.
+pub fn process_profile_revision(
+    snapshot: &serde_json::Value,
+    previous: Option<&str>,
+) -> Result<String> {
+    let mut identity = snapshot.clone();
+    if let Some(fields) = identity.as_object_mut() {
+        fields.remove("capacity_scopes");
+    }
+    let revision = qualification_metadata_digest(&identity)?;
+    // An existing qualification may still pin the full pre-upgrade snapshot.
+    // Never issue that digest on a fresh qualification or trust it after drift.
+    if let Some(previous) = previous
+        && previous != revision
+        && previous == qualification_metadata_digest(snapshot)?
+    {
+        return Ok(previous.to_owned());
+    }
+    Ok(revision)
+}
+
+pub fn qualification_metadata_digest(value: &serde_json::Value) -> Result<String> {
+    use std::fmt::Write as _;
+    let digest = crate::canonical_json_sha256(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "qualification metadata could not be encoded",
+        )
+    })?;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 impl RouteQualificationTarget {
     pub fn matches_route(&self, route: &RouteDefinition) -> bool {
         self.route_id == route.id
