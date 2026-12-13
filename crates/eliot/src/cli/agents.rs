@@ -440,48 +440,15 @@ pub(crate) async fn run_launch(
     }
     let params = submit_request(id, None, "launch", args)?;
     let submitted = submit_command_at(&data_dir, &params, Some(deadline)).await?;
-    if let Some(receipt) = submitted
-        .outcome
-        .as_ref()
-        .and_then(|value| value.get("task"))
-    {
-        let task: eliot_core::api::TaskMutationResponse =
-            serde_json::from_value(receipt.clone())
-                .map_err(|_| Failure::new(4, "managed launch returned an invalid Task receipt"))?;
-        print_value(&json!(task), json_output);
-        return Ok(0);
-    }
-    let submit_exit = response_exit_code(submitted.state);
-    if matches!(submit_exit, 1 | 3 | 4) {
-        print_value(&submit_value(&submitted)?, json_output);
-        return Ok(submit_exit);
-    }
-
-    let root_id = &submitted.command_id;
-    if !wait {
-        let command = wait_for_command(&data_dir, root_id, deadline).await?;
-        let exit_code = response_exit_code(command.state);
-        print_value(&command_value(command)?, json_output);
-        return Ok(exit_code);
-    }
-
-    let (completed, exit_code) = if prompt.is_some() {
-        let linked = submitted
-            .linked_command
-            .as_deref()
-            .ok_or_else(|| Failure::new(4, "launch response omitted its linked input command"))?;
-        let turn = wait_for_linked_turn(&data_dir, root_id, linked, deadline).await?;
-        let exit_code = turn_exit_code(&turn);
-        (turn_value(turn)?, exit_code)
-    } else {
-        // Promptless launch carries no turn to judge: readiness is
-        // the root command applying, not a turn outcome.
-        let command = wait_for_command(&data_dir, root_id, deadline).await?;
-        let exit_code = response_exit_code(command.state);
-        (command_value(command)?, exit_code)
-    };
-    print_value(&completed, json_output);
-    Ok(exit_code)
+    super::support::finish_launch(
+        &data_dir,
+        submitted,
+        wait,
+        prompt.is_some(),
+        deadline,
+        json_output,
+    )
+    .await
 }
 
 pub(crate) async fn run_launch_queue(

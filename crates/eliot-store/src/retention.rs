@@ -1299,7 +1299,7 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
 }
 
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
-const WRITE_INCLUDED: &str = "method NOT LIKE 'inference.%'";
+const WRITE_INCLUDED: &str = "method NOT LIKE 'inference.%' AND method <> 'var.set.pending'";
 
 // The original writer stored JSON null before applying. A missing intent
 // cannot supply a checkout for this receipt or turn it into a known failure.

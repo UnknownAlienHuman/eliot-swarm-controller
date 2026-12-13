@@ -96,7 +96,6 @@ pub(super) struct RouterInner {
     /// budget, settings, assignment, hold clear, or admitted slot) so `stop`
     /// acceptance never wakes arbitration ahead of committed `capacity.released`.
     pub(super) launch_arbitration: watch::Sender<u64>,
-    pub(super) direct_launches: Mutex<launch_queue::DirectLaunches>,
 }
 
 pub(super) const STATUS_BLOCKER_MAX: usize = 64;
@@ -234,7 +233,6 @@ impl Router {
                 digest_sweep_end: Mutex::new(None),
                 digest_quarantine_noted: Mutex::new(HashSet::new()),
                 launch_arbitration,
-                direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
             }),
         };
         Ok((router, workspaces))

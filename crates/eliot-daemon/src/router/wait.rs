@@ -309,7 +309,15 @@ impl Router {
             let command = match store.get_command(id)? {
                 Some(command) => command,
                 None => {
-                    pending.push(leaf_entry("command", id.clone(), "not_found".to_owned()));
+                    let status = match store
+                        .direct_launch_intent(&principal_name(principal), id)?
+                        .map(|intent| intent.state)
+                    {
+                        Some(eliot_core::api::LaunchIntentState::Queued) => "still_running",
+                        Some(eliot_core::api::LaunchIntentState::Rejected) => "failed",
+                        _ => "not_found",
+                    };
+                    pending.push(leaf_entry("command", id.clone(), status.to_owned()));
                     continue;
                 }
             };

@@ -1,4 +1,5 @@
 //! Durable interactive launch intent and wait readback.
+use super::DIRECT_LAUNCH_METHOD as DIRECT;
 use super::*;
 use eliot_core::ErrorCode;
 
@@ -13,13 +14,10 @@ use std::collections::HashMap;
 
 const METHOD: &str = "launch.enqueue";
 const BUDGET_METHOD: &str = "project.budget.set";
-const MAX_INTERACTIVE_INTENTS: i64 = 1024;
-const MAX_AGENT_INTENTS: i64 = 32;
 pub struct PendingLaunch {
+    pub direct: bool,
     pub view: LaunchIntentView,
     pub principal: String,
-    pub request: SubmitCommand,
-    pub created_at: i64,
     pub route: Option<String>,
     pub owner_automation: bool,
     parent_generation: Option<i64>,
@@ -77,6 +75,51 @@ fn insert_receipt(
 }
 
 impl Store {
+    pub fn has_pending_launches(&self) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM launch_intents)", [], |row| {
+                row.get(0)
+            })
+            .map_err(sql_error!())
+    }
+
+    pub fn direct_launch_intent(
+        &self,
+        principal: &str,
+        id: &str,
+    ) -> Result<Option<LaunchIntentView>> {
+        self.ensure_committed_reads()?;
+        match write_binding(&self.connection, id)? {
+            Some((owner, method, _, result)) if method == DIRECT && owner == principal => {
+                decode(&result).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn replay_direct_launch(
+        &self,
+        principal: &str,
+        original: &SubmitCommand,
+    ) -> Result<Option<LaunchIntentView>> {
+        self.ensure_committed_reads()?;
+        let Some((owner, method, digest, result)) = write_binding(&self.connection, &original.id)?
+        else {
+            return Ok(None);
+        };
+        if method != DIRECT {
+            return Ok(None);
+        }
+        if principal != owner || admission::command_payload_digest(original)? != digest {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "direct launch id is bound to another request",
+            ));
+        }
+        decode(&result).map(Some)
+    }
+
     /// Freeze the first arbitration materialization into the already-persisted
     /// request JSON. The write is serialized with other arbitration attempts;
     /// a loser receives the winner's exact snapshot.
@@ -137,7 +180,7 @@ impl Store {
     pub fn enqueue_launch(
         &mut self,
         principal: &str,
-        original: &LaunchQueueRequest,
+        original: &SubmitCommand,
         request: SubmitCommand,
         project: &str,
         context: SubmissionContext<'_>,
@@ -146,13 +189,31 @@ impl Store {
         self.ensure_writer_healthy()?;
         context.validate(principal)?;
         let result = (|| {
-            let digest = admission::command_payload_digest(&original.command())?;
+            let digest = admission::command_payload_digest(original)?;
+            let method = if request.args["admission_mode"] == "arbitrated_direct" {
+                DIRECT
+            } else {
+                METHOD
+            };
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if let Some(view) = retained(&tx, &original.id, principal, METHOD, &digest)? {
+            if let Some(view) = retained(&tx, &original.id, principal, method, &digest)? {
                 return Ok(view);
+            }
+            if method == DIRECT {
+                validate_launch_binding(original)?;
+                validate_external_call_id(&tx, &original.id, now)?;
+                remote_managers::check_command(
+                    &tx,
+                    self.remote_manager_policy.as_deref(),
+                    principal,
+                    "launch",
+                    None,
+                    None,
+                    context.remote,
+                )?;
             }
             core::api::LaunchCommandArgs::require_current_folder_intake(&request.args)?;
             // Recheck the retained caller generation and parent authority at the writer.
@@ -169,27 +230,6 @@ impl Store {
                     &request.args,
                 )?)
             };
-            let count: i64 = tx
-                .query_row("SELECT COUNT(*) FROM launch_intents", [], |r| r.get(0))
-                .map_err(sql_error!())?;
-            if count >= MAX_INTERACTIVE_INTENTS {
-                return Err(Error::new(
-                    ErrorCode::CapacityUnavailable,
-                    "interactive launch intent queue is full",
-                ));
-            }
-            if principal != "owner" {
-                let owned: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM writes w JOIN launch_intents q ON q.id=w.id WHERE w.principal=?1",
-                    [principal], |row| row.get(0),
-                ).map_err(sql_error!())?;
-                if owned >= MAX_AGENT_INTENTS {
-                    return Err(Error::new(
-                        ErrorCode::CapacityUnavailable,
-                        "caller launch intent queue is full",
-                    ));
-                }
-            }
             let view = LaunchIntentView {
                 id: original.id.clone(),
                 project: project.to_owned(),
@@ -198,7 +238,21 @@ impl Store {
                 task_id: None,
                 reason: None,
             };
-            insert_receipt(&tx, &original.id, principal, METHOD, &digest, &view, now)?;
+            // Direct command IDs already passed the external-call age
+            // check. Only explicit enqueue uses the shorter write window.
+            if method == DIRECT {
+                insert_write_tx(
+                    &tx,
+                    &original.id,
+                    principal,
+                    method,
+                    &digest,
+                    &encode_json(&view)?,
+                    now,
+                )?;
+            } else {
+                insert_receipt(&tx, &original.id, principal, method, &digest, &view, now)?;
+            }
             tx.execute(
                 "INSERT INTO launch_intents(id,project,request,parent_generation,assignment_epoch,remote_context,owner_process,owner_automation)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -251,7 +305,9 @@ impl Store {
                 reason: None,
             });
         }
-        if method != METHOD {
+        // Converted direct reservations retain the view for launch.intent.get.
+        // Other command receipts are empty deletion tombstones.
+        if method != METHOD && method != DIRECT && !(method == COMMAND_METHOD && result != "{}") {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 "launch intent was not found",
@@ -271,20 +327,42 @@ impl Store {
         Ok(view)
     }
 
-    pub fn pending_launches(&self) -> Result<Vec<PendingLaunch>> {
+    /// Snapshot only the head and tail positions. The arbiter reads a payload
+    /// when visiting that project, never the entire backlog under the writer.
+    pub fn launch_projects(&self) -> Result<Vec<(String, i64, i64)>> {
         self.ensure_committed_reads()?;
-        let mut statement = self.connection.prepare(
-            "SELECT w.result,w.principal,q.request,w.created_at,q.route,q.parent_generation,q.assignment_epoch,q.remote_context,q.owner_process,q.owner_automation
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT q.project, MIN(w.created_at), MAX(q.rowid)
+             FROM launch_intents q JOIN writes w USING (id) GROUP BY q.project",
+            )
+            .map_err(sql_error!())?;
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sql_error!())
+    }
+
+    pub fn pending_launch(
+        &self,
+        project: &str,
+        through: i64,
+    ) -> Result<Option<(PendingLaunch, SubmitCommand)>> {
+        self.ensure_committed_reads()?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT w.result,w.principal,q.request,w.method,q.route,q.parent_generation,q.assignment_epoch,q.remote_context,q.owner_process,q.owner_automation
              FROM launch_intents q JOIN writes w USING (id)
-             ORDER BY w.created_at,q.rowid",
+             WHERE q.rowid=(SELECT MIN(rowid) FROM launch_intents WHERE project=?1 AND rowid<=?2)",
         ).map_err(sql_error!())?;
         let rows = statement
-            .query_map([], |r| {
+            .query_map(params![project, through], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get(1)?,
                     r.get::<_, String>(2)?,
-                    r.get(3)?,
+                    r.get::<_, String>(3)?,
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
@@ -299,7 +377,7 @@ impl Store {
                 view,
                 principal,
                 request,
-                created_at,
+                method,
                 route,
                 parent_generation,
                 assignment_epoch,
@@ -307,20 +385,23 @@ impl Store {
                 owner_process,
                 owner_automation,
             ) = row.map_err(sql_error!())?;
-            Ok(PendingLaunch {
-                view: decode(&view)?,
-                principal,
-                request: decode(&request)?,
-                created_at,
-                route,
-                owner_automation,
-                parent_generation,
-                assignment_epoch,
-                remote: remote.as_deref().map(decode).transpose()?,
-                owner_process: owner_process.as_deref().map(decode).transpose()?,
-            })
+            Ok((
+                PendingLaunch {
+                    direct: method == DIRECT,
+                    view: decode(&view)?,
+                    principal,
+                    route,
+                    owner_automation,
+                    parent_generation,
+                    assignment_epoch,
+                    remote: remote.as_deref().map(decode).transpose()?,
+                    owner_process: owner_process.as_deref().map(decode).transpose()?,
+                },
+                decode(&request)?,
+            ))
         })
-        .collect()
+        .next()
+        .transpose()
     }
 
     pub fn admit_launch_intent(
@@ -360,6 +441,37 @@ impl Store {
                     ));
                 }
             }
+            if intent.direct {
+                request.id.clone_from(&intent.view.id);
+                request.args["admission_mode"] = json!("arbitrated_direct");
+                if !reserved_direct_launch(&tx, &intent.principal, request)? {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "direct launch reservation changed",
+                    ));
+                }
+                submission.reserved_launch = true;
+                let admission = Self::submit_one_command_tx(
+                    &tx,
+                    self.hierarchy_limits,
+                    self.capacity_policy.as_deref(),
+                    self.remote_manager_policy.as_deref(),
+                    &intent.principal,
+                    submission,
+                    preparation,
+                    intent.remote.as_ref(),
+                    intent.owner_process.as_ref(),
+                    Some(DirectLaunchArbitration {
+                        project,
+                        blocked_scopes,
+                    }),
+                    None,
+                    now,
+                )?;
+                settle_intent(&tx, intent, &admission)?;
+                commit_transaction(tx, &self.write_faulted)?;
+                return Ok(admission);
+            }
             request.id = ulid::Ulid::generate().to_string();
             request.args["admission_mode"] = json!("arbitrated");
             if intent.owner_automation {
@@ -379,12 +491,6 @@ impl Store {
                 self.hierarchy_limits,
                 self.capacity_policy.as_deref(),
             )?;
-            if !admission.is_new {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "queued launch command id already exists",
-                ));
-            }
             capacity::reject_if_uses_blocked_scope_tx(
                 &tx,
                 admission.command.target.as_deref(),
@@ -395,12 +501,7 @@ impl Store {
                 annotate_remote_submission(&tx, &mut admission, remote, rowid)?;
             }
             annotate_owner_events(&tx, &mut admission.events, intent.owner_process.as_ref())?;
-            let mut view = intent.view.clone();
-            view.state = LaunchIntentState::Admitted;
-            view.command_id = Some(admission.command.id.clone());
-            view.reason = None;
-            write_intent_state(&tx, &view, None)?;
-            advance_cursor(&tx, &view.project)?;
+            settle_intent(&tx, intent, &admission)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(admission)
         })();
@@ -495,6 +596,70 @@ impl Store {
     }
 }
 
+fn settle_intent(
+    tx: &Transaction<'_>,
+    intent: &PendingLaunch,
+    admission: &Admission,
+) -> Result<()> {
+    if !admission.is_new {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "queued launch command id already exists",
+        ));
+    }
+    let mut view = intent.view.clone();
+    view.state = LaunchIntentState::Admitted;
+    view.command_id = Some(admission.command.id.clone());
+    view.reason = None;
+    write_intent_state(tx, &view, None)?;
+    advance_cursor(tx, &view.project)
+}
+
+/// Only the arbiter can convert a live reservation into its original
+/// command. A rejected intent or an unrelated write still fences the ID.
+fn reserved_direct_launch(
+    tx: &Transaction<'_>,
+    principal: &str,
+    request: &SubmitCommand,
+) -> Result<bool> {
+    if request.verb != "launch" || request.args["admission_mode"] != "arbitrated_direct" {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM launch_intents q JOIN writes w USING(id)
+                       WHERE q.id=?1 AND w.principal=?2 AND w.method=?3)",
+        params![request.id, principal, DIRECT],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
+pub(super) fn validate_launch_binding(request: &SubmitCommand) -> Result<()> {
+    if request.target.is_some() {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "launch does not take a target",
+        ));
+    }
+    if request.request_id.is_some() {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "launch does not take a native request id",
+        ));
+    }
+    if request.expected_turn_id.is_some()
+        || request
+            .expected_generation
+            .is_some_and(|expected| expected != 0)
+    {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "a new launch starts from generation 0",
+        ));
+    }
+    Ok(())
+}
+
 fn parent_generation(conn: &Connection, request: &SubmitCommand) -> Result<Option<i64>> {
     let Some(parent) = request.args.get("parent").and_then(Value::as_str) else {
         return Ok(None);
@@ -527,8 +692,7 @@ fn write_intent_state(
             "launch intent is no longer queued",
         ));
     }
-    record_launch_intent_write_result(tx, &view.id, &encode_json(view)?).map_err(sql_error!())?;
-    Ok(())
+    record_launch_intent_write_result(tx, view)
 }
 
 pub(super) fn check_arbitrated_project(conn: &Connection, project: &str) -> Result<()> {

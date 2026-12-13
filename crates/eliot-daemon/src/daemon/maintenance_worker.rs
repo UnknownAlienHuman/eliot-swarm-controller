@@ -341,6 +341,7 @@ async fn run_provider_maintenance(
                 if writer_faulted {
                     continue;
                 }
+                router.resume_var_writes(recovered);
                 if recovered {
                     logging::record(&policy, "store.writer_recovered", &[], None);
                     router.signal_launch_arbitration();

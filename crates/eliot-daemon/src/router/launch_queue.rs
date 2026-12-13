@@ -5,224 +5,167 @@ use eliot_core::api::{
     LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest, ManagerBudgetRequest,
 };
 use eliot_store::{DirectLaunchArbitration, PendingLaunch};
-use std::collections::VecDeque;
-use tokio::sync::oneshot;
 
-const DIRECT_LAUNCH_LIMIT: usize = 64;
-const DIRECT_LAUNCH_WAIT_MS: u64 = 20_000;
 pub(super) const PLAIN_AGENT_LAUNCH: &str = "plain_agent_launch";
 
-#[derive(Default)]
-pub(super) struct DirectLaunches {
-    projects: HashMap<String, VecDeque<DirectLaunch>>,
-    next: u64,
-}
-
-struct DirectLaunch {
-    sequence: u64,
-    created_at: i64,
-    deadline: Instant,
-    principal: String,
-    request: SubmitCommand,
-    owner_rules: Option<eliot_store::OwnerRulesSnapshot>,
-    workspace: Option<WorkspacePreparationInput>,
-    remote: Option<eliot_core::RemoteCallContext>,
-    owner_process: Option<OwnerProcess>,
-    settled: oneshot::Sender<Result<Admission>>,
+pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
+    let args = args
+        .as_object()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
+    if args.contains_key("profile_snapshot") {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "omit profile_snapshot for launch; the daemon freezes it from the named profile (Agent children reuse the parent snapshot or name a child_profiles entry)",
+        ));
+    }
+    for reserved in [
+        "registered_project",
+        eliot_core::PROJECT_CHECK_GOAL_ARG,
+        eliot_core::PROJECT_POLICY_APPLIED_ARG,
+        "admission_mode",
+        "auto_worktree",
+        PLAIN_AGENT_LAUNCH,
+        "project_assignment_launch",
+        eliot_core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG,
+        "project_transfer_launch",
+        "profile_choice",
+        "goal_audit_source",
+        "instruction_sources",
+        sources::RETAINED_SOURCE_SNAPSHOT,
+        sources::LAUNCH_OWNER_RULES,
+        eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG,
+        "source_plan",
+        "target_environment",
+        "workspace_preparation",
+        "repo_common_dir",
+        "base_oid",
+        "worktree_path",
+        "frozen_setup",
+        "setup",
+        "target_generation",
+        "switch_reuse_source_checkout",
+        // Switch-only markers the worker sets after preparation; a launch
+        // caller can never carry a verified target revision or a retained
+        // blank scope past admission.
+        SWITCH_PROJECT_REVISION_ARG,
+        SWITCH_BLANK_SCOPE_ARG,
+    ] {
+        if args.contains_key(reserved) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                format!("launch field {reserved} is resolved by the daemon"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Router {
-    // Direct RPCs retain their ordinary command ID and response. The same
-    // scheduler that visits retained intent and timer heads puts this prepared
-    // request through one fair admission decision.
-    pub(super) async fn arbitrate_direct_launch(
+    // With no older work there is no ordering decision to defer. Test this
+    // under the same writer guard as the reservation and cursor advance.
+    pub(super) async fn try_direct_launch(
         &self,
         principal: &Principal,
         submission: CommandSubmission,
         workspace: Option<WorkspacePreparationInput>,
         context: SubmissionContext<'_>,
-    ) -> Result<Admission> {
-        if self.inner.launch_arbitration.is_closed() {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "the daemon's launch arbitration worker is unavailable",
-            ));
-        }
-        let request = submission.request();
-        let project = request.args["registered_project"]
-            .as_str()
-            .or_else(|| request.args["project"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let deadline = Instant::now() + Duration::from_millis(DIRECT_LAUNCH_WAIT_MS);
-        let (settled, mut reply) = oneshot::channel();
-        let sequence = {
-            let mut queue = self.inner.direct_launches.lock_recover();
-            queue.prune();
-            if queue.projects.values().map(VecDeque::len).sum::<usize>() >= DIRECT_LAUNCH_LIMIT {
-                return Err(Error::new(
-                    ErrorCode::CapacityUnavailable,
-                    "direct launch arbitration is full",
-                ));
+    ) -> Result<Option<Admission>> {
+        let admission = {
+            let mut store = self.inner.store.lock().await;
+            if store.has_pending_launches()? {
+                return Ok(None);
             }
-            queue.next = queue.next.wrapping_add(1);
-            let sequence = queue.next;
-            queue
-                .projects
-                .entry(project.clone())
-                .or_default()
-                .push_back(DirectLaunch {
-                    sequence,
-                    created_at: now_ms(),
-                    deadline,
-                    principal: principal_name(principal),
-                    request: request.clone(),
-                    owner_rules: submission.launch_owner_rules().cloned(),
-                    workspace,
-                    remote: context.remote.cloned(),
-                    owner_process: context.owner_process.cloned(),
-                    settled,
-                });
-            sequence
-        };
-        self.signal_launch_arbitration();
-        let result = match timeout_at(deadline, &mut reply).await {
-            Ok(result) => result,
-            Err(_) => {
-                let cancelled = self
-                    .inner
-                    .direct_launches
-                    .lock_recover()
-                    .cancel(&project, sequence);
-                if cancelled {
-                    self.signal_launch_arbitration();
-                    return Err(direct_capacity_deadline());
-                }
-                // The worker claimed the request under the Store lock. Its
-                // admission decision must settle before we can answer.
-                reply.await
-            }
-        };
-        result.unwrap_or_else(|_| {
-            Err(Error::new(
-                ErrorCode::Unknown,
-                "direct launch arbitration reply was lost; retry with the same id",
-            ))
-        })
-    }
-
-    pub(crate) fn direct_launch_heads(&self) -> Vec<(String, i64, u64)> {
-        let mut queue = self.inner.direct_launches.lock_recover();
-        queue.prune();
-        queue
-            .projects
-            .iter()
-            .filter_map(|(project, jobs)| {
-                jobs.front()
-                    .map(|job| (project.clone(), job.created_at, job.sequence))
-            })
-            .collect()
-    }
-
-    pub(crate) fn refuse_direct_behind_queued(&self, project: &str, sequence: u64) {
-        let job = self
-            .inner
-            .direct_launches
-            .lock_recover()
-            .take_head(project, sequence);
-        if let Some(job) = job {
-            let _ = job.settled.send(Err(Error::new(
-                ErrorCode::CapacityUnavailable,
-                "earlier queued work has priority in this project's launch arbitration",
-            )));
-            self.signal_launch_arbitration();
-        }
-    }
-
-    pub(crate) async fn try_direct_launch_in_pass(
-        &self,
-        project: &str,
-        sequence: u64,
-        blocked_scopes: &HashSet<String>,
-    ) -> LaunchArbitrationAttempt {
-        let mut store = self.inner.store.lock().await;
-        let job = self
-            .inner
-            .direct_launches
-            .lock_recover()
-            .take_head(project, sequence);
-        let Some(job) = job else {
-            return LaunchArbitrationAttempt::Other;
-        };
-        if job.settled.is_closed() {
-            self.signal_launch_arbitration();
-            return LaunchArbitrationAttempt::Other;
-        }
-        let result = if Instant::now() >= job.deadline {
-            Err(direct_capacity_deadline())
-        } else {
-            let context = SubmissionContext {
-                remote: job.remote.as_ref(),
-                owner_process: job.owner_process.as_ref(),
-                direct_launch: Some(DirectLaunchArbitration {
-                    project,
-                    blocked_scopes,
-                }),
-                ..Default::default()
-            };
-            let result = self.admit_submission(
+            let args = &submission.request().args;
+            let project = args["registered_project"]
+                .as_str()
+                .or_else(|| args["project"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let admission = self.admit_submission(
                 &mut store,
-                &job.principal,
-                CommandSubmission::from(job.request.clone())
-                    .with_launch_owner_rules(job.owner_rules.clone()),
-                job.workspace.clone(),
-                context,
-            );
-            if let Ok(admission) = &result
-                && !admission.events.is_empty()
-            {
-                self.publish_locked(&admission.events);
-            }
-            result
+                &principal_name(principal),
+                submission,
+                workspace,
+                SubmissionContext {
+                    direct_launch: Some(DirectLaunchArbitration {
+                        project: &project,
+                        blocked_scopes: &HashSet::new(),
+                    }),
+                    ..context
+                },
+            )?;
+            self.publish_locked(&admission.events);
+            admission
         };
-        drop(store);
-        if result
-            .as_ref()
-            .is_err_and(|error| error.code == ErrorCode::ArbitrationRetry)
-        {
-            let mut queue = self.inner.direct_launches.lock_recover();
-            if Instant::now() < job.deadline {
-                queue
-                    .projects
-                    .entry(project.to_owned())
-                    .or_default()
-                    .push_front(job);
-                return LaunchArbitrationAttempt::RetryPass;
-            }
-            drop(queue);
-            let _ = job.settled.send(Err(direct_capacity_deadline()));
-            self.signal_launch_arbitration();
-            return LaunchArbitrationAttempt::Other;
+        if admission.is_new {
+            self.schedule_admission(&admission);
         }
-        if let Ok(admission) = &result
-            && admission.is_new
-        {
-            self.schedule_admission(admission);
-            self.signal_progress();
+        Ok(Some(admission))
+    }
+
+    pub(super) async fn defer_direct_launch(
+        &self,
+        original: &SubmitCommand,
+        principal: &Principal,
+        context: SubmissionContext<'_>,
+    ) -> Result<Value> {
+        reject_launch_derived_keys(&original.args)?;
+        self.reject_secret_command_args(original)?;
+        original.validate()?;
+        if original.selector.is_some() {
+            return Err(Error::new(ErrorCode::Invalid, "launch takes no selector"));
         }
-        let attempt = match &result {
-            Ok(_) => LaunchArbitrationAttempt::Admitted,
-            Err(error) if error.code == ErrorCode::CapacityUnavailable => {
-                let wait = launch_wait_reason(error, false);
-                LaunchArbitrationAttempt::CapacityWait(
-                    wait.map_or_else(|| "reservation".into(), |wait| wait.scope),
-                )
+        if let Some(text) = original.args.get("text").and_then(Value::as_str) {
+            eliot_core::validate_persisted_command_text_len(text.len())?;
+        }
+        let result = self
+            .persist_launch_intent(principal, original, original.clone(), context, true)
+            .await;
+        match result {
+            Ok(view) => self.direct_launch_result(view).await,
+            Err(error) => {
+                // A concurrent fast admission can win during project discovery.
+                let mut retry = original.clone();
+                let replay = self
+                    .replay_command_submission(&mut retry, principal, context.remote)
+                    .await;
+                super::command_admission::settle_admission_reply(error, replay)
             }
-            Err(_) => LaunchArbitrationAttempt::Other,
+        }
+    }
+
+    pub(super) async fn direct_launch_result(
+        &self,
+        view: eliot_core::api::LaunchIntentView,
+    ) -> Result<Value> {
+        use eliot_core::api::LaunchIntentState;
+        let state = match view.state {
+            LaunchIntentState::Admitted => {
+                let store = self.inner.store.lock().await;
+                let command = store.get_command(&view.id)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "retained launch command is no longer available",
+                    )
+                })?;
+                return self.retained_command_result(Admission {
+                    command,
+                    linked_command: store.get_linked_send(&view.id)?,
+                    is_new: false,
+                    events: Vec::new(),
+                });
+            }
+            LaunchIntentState::Queued => CommandState::Queued,
+            LaunchIntentState::Rejected => CommandState::Rejected,
         };
-        let _ = job.settled.send(result);
-        self.signal_launch_arbitration();
-        attempt
+        Ok(json!(CommandSubmitResponse {
+            command_id: view.id.clone(),
+            agent: None,
+            generation: None,
+            state,
+            outcome: Some(json!({"launch_intent": view})),
+            linked_command: None,
+        }))
     }
 
     pub(super) async fn enqueue_launch(
@@ -278,11 +221,25 @@ impl Router {
             let store = self.inner.store.lock().await;
             return task_intent_reply(&store);
         }
-        // Use the same workspace and authority lookup as a regular launch.
-        // Profile selection is deferred until this project is visited.
+        let view = self
+            .persist_launch_intent(principal, &original.command(), request, context, false)
+            .await?;
+        encode(view)
+    }
+
+    async fn persist_launch_intent(
+        &self,
+        principal: &Principal,
+        original: &SubmitCommand,
+        mut request: SubmitCommand,
+        context: SubmissionContext<'_>,
+        direct: bool,
+    ) -> Result<eliot_core::api::LaunchIntentView> {
+        let caller = principal_name(principal);
         if request.args.get("chat") != Some(&Value::Bool(true)) {
             let store = self.inner.store.lock().await;
             hierarchy::default_child_workspace(&store, &mut request)?;
+            drop(store);
             normalize_launch(&mut request, principal)?;
         } else {
             require_owner(principal)?;
@@ -291,14 +248,20 @@ impl Router {
         // Task classification was made at admission. A Project policy edit
         // while this waits must not reinterpret the request at dispatch.
         request.args[PLAIN_AGENT_LAUNCH] = Value::Bool(true);
+        if direct {
+            // Reserved input also makes a pre-upgrade arbiter fail closed
+            // instead of assigning a second, unrelated command ID.
+            request.args["admission_mode"] = json!("arbitrated_direct");
+        }
         let view = {
             let mut store = self.inner.store.lock().await;
+            check_binding(&store)?;
             self.check_command_admission_mode("launch")?;
-            store.enqueue_launch(&caller, &original, request, &project, context, now_ms())?
+            store.enqueue_launch(&caller, original, request, &project, context, now_ms())?
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        encode(view)
+        Ok(view)
     }
 
     pub(super) async fn read_launch_intent(
@@ -388,9 +351,10 @@ impl Router {
 
     pub(crate) async fn launch_arbitration(
         &self,
-    ) -> Result<(Option<String>, HashMap<String, u8>, Vec<PendingLaunch>)> {
+    ) -> Result<(Option<String>, HashMap<String, u8>, Vec<(String, i64, i64)>)> {
+        let limits = crate::config::load_scope_limits(&self.inner.data_root);
         let store = self.inner.store.lock().await;
-        let priorities = match crate::config::load_scope_limits(&self.inner.data_root) {
+        let priorities = match limits {
             Ok(limits) => store.arbitration_priorities(&limits)?,
             // Invalid source is reported by settings reload. Keep the timer
             // worker alive so later corrected settings can be applied.
@@ -399,8 +363,20 @@ impl Router {
         Ok((
             store.arbitration_cursor()?,
             priorities,
-            store.pending_launches()?,
+            store.launch_projects()?,
         ))
+    }
+
+    pub(crate) async fn pending_launch(
+        &self,
+        project: &str,
+        through: i64,
+    ) -> Result<Option<(PendingLaunch, SubmitCommand)>> {
+        self.inner
+            .store
+            .lock()
+            .await
+            .pending_launch(project, through)
     }
 
     async fn prepare_arbitrated_launch(
@@ -437,11 +413,11 @@ impl Router {
         .await
     }
 
-    pub(crate) async fn try_launch_intent_in_pass(
+    pub(crate) async fn prepare_launch_intent(
         &self,
         intent: &PendingLaunch,
-        blocked_scopes: &HashSet<String>,
-    ) -> Result<LaunchArbitrationAttempt> {
+        mut frozen_request: SubmitCommand,
+    ) -> Result<PreparedSubmission> {
         let principal = if intent.principal == "owner" {
             Principal::Owner
         } else {
@@ -461,55 +437,69 @@ impl Router {
                 generation,
             }
         };
-        let mut route = intent.route.clone();
-        let automatic = intent.owner_automation || matches!(principal, Principal::Agent { .. });
-        let outcome = async {
-            let mut frozen_request = intent.request.clone();
-            if frozen_request.args.get("sources").is_some()
-                && frozen_request
-                    .args
-                    .get(super::sources::RETAINED_SOURCE_SNAPSHOT)
-                    .is_none()
-            {
-                let candidate = self
-                    .capture_queued_source_snapshot(&frozen_request)
-                    .await?
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::SourceIntegrity, "source snapshot is missing")
-                    })?
-                    .to_value()?;
-                if self.secret_policy_snapshot().contains_value(&candidate) {
-                    return Err(Error::new(
-                        ErrorCode::SecretInPayload,
-                        "queued source contains a known credential",
-                    ));
-                }
-                let retained = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .retain_launch_source_snapshot(&intent.view.id, &candidate)?;
-                frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
-            }
-            let prepared = self
-                .prepare_arbitrated_launch(frozen_request, &principal, intent.owner_automation)
-                .await?;
-            let project = if prepared.request.args.get("parent").is_some() {
-                self.queued_launch_project(&prepared.request).await?
-            } else {
-                prepared.request.args["registered_project"]
-                    .as_str()
-                    .or_else(|| prepared.request.args["project"].as_str())
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            if project != intent.view.project {
+        if intent.direct
+            && let Some(args) = frozen_request.args.as_object_mut()
+        {
+            args.remove("admission_mode");
+        }
+        if frozen_request.args.get("sources").is_some()
+            && frozen_request
+                .args
+                .get(super::sources::RETAINED_SOURCE_SNAPSHOT)
+                .is_none()
+        {
+            let candidate = self
+                .capture_queued_source_snapshot(&frozen_request)
+                .await?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "source snapshot is missing")
+                })?
+                .to_value()?;
+            if self.secret_policy_snapshot().contains_value(&candidate) {
                 return Err(Error::new(
-                    ErrorCode::BadState,
-                    "queued launch project identity changed",
+                    ErrorCode::SecretInPayload,
+                    "queued source contains a known credential",
                 ));
             }
+            let retained = self
+                .inner
+                .store
+                .lock()
+                .await
+                .retain_launch_source_snapshot(&intent.view.id, &candidate)?;
+            frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
+        }
+        let prepared = self
+            .prepare_arbitrated_launch(frozen_request, &principal, intent.owner_automation)
+            .await?;
+        let project = if prepared.request.args.get("parent").is_some() {
+            self.queued_launch_project(&prepared.request).await?
+        } else {
+            prepared.request.args["registered_project"]
+                .as_str()
+                .or_else(|| prepared.request.args["project"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if project != intent.view.project {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "queued launch project identity changed",
+            ));
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) async fn try_launch_intent_in_pass(
+        &self,
+        intent: &PendingLaunch,
+        prepared: Result<PreparedSubmission>,
+        blocked_scopes: &HashSet<String>,
+    ) -> Result<LaunchArbitrationAttempt> {
+        let mut route = intent.route.clone();
+        let automatic = intent.owner_automation || intent.principal.starts_with("agent:");
+        let outcome = async {
+            let prepared = prepared?;
             route = checked_route(&prepared.request, route.as_deref(), automatic)?;
             let mut store = self.inner.store.lock().await;
             self.check_command_admission_mode("launch")?;
@@ -582,7 +572,7 @@ impl Router {
                     true,
                 )?;
                 self.signal_progress();
-                Ok(LaunchArbitrationAttempt::Other)
+                Ok(LaunchArbitrationAttempt::Rejected)
             }
             Err(error) => {
                 let mut store = self.inner.store.lock().await;
@@ -609,41 +599,8 @@ impl Router {
     }
 }
 
-impl DirectLaunches {
-    fn take_head(&mut self, project: &str, sequence: u64) -> Option<DirectLaunch> {
-        let jobs = self.projects.get_mut(project)?;
-        if jobs.front()?.sequence != sequence {
-            return None;
-        }
-        jobs.pop_front()
-    }
-
-    fn cancel(&mut self, project: &str, sequence: u64) -> bool {
-        let Some(jobs) = self.projects.get_mut(project) else {
-            return false;
-        };
-        let Some(index) = jobs.iter().position(|job| job.sequence == sequence) else {
-            return false;
-        };
-        jobs.remove(index).is_some()
-    }
-
-    fn prune(&mut self) {
-        self.projects.retain(|_, jobs| {
-            jobs.retain(|job| !job.settled.is_closed());
-            !jobs.is_empty()
-        });
-    }
-}
-
-fn direct_capacity_deadline() -> Error {
-    Error::new(
-        ErrorCode::CapacityUnavailable,
-        "direct launch was still waiting for capacity when its arbitration deadline expired",
-    )
-}
-
 pub(crate) enum LaunchArbitrationAttempt {
+    Rejected,
     Admitted,
     CapacityWait(String),
     RetryPass,

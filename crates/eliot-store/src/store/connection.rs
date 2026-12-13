@@ -470,13 +470,15 @@ impl Store {
             delegated_task_fence: None,
         };
         store.migrate()?;
-        // These partial indexes support refusal of case collisions with
-        // retained IDs. They contain only noncanonical keys and older
-        // readers can ignore them.
+        // The project-only index orders peers by rowid for FIFO head reads.
+        // The older (project, id) index orders by caller-supplied ID instead.
         store
             .connection
             .execute_batch(
-                "CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
+                "CREATE INDEX IF NOT EXISTS launch_intents_fifo ON launch_intents(project);
+             CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
+                 WHERE method='var.set.pending';
+             CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
                  WHERE length(id)=26 AND id<>upper(id);
              CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))
                  WHERE length(id)=26 AND id<>upper(id);

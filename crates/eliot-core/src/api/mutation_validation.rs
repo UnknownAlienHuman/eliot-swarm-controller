@@ -9,6 +9,31 @@ use crate::{CommandState, Error, Result, is_start_verb};
 impl CommandSubmitRequest {
     pub fn validate_response(&self, response: &CommandSubmitResponse) -> Result<()> {
         if self.verb == "launch"
+            && let Some(value) = response
+                .outcome
+                .as_ref()
+                .and_then(|value| value.get("launch_intent"))
+        {
+            let intent: super::LaunchIntentView =
+                serde_json::from_value(value.clone()).map_err(|_| binding_mismatch())?;
+            if response.command_id != self.id
+                || intent.id != self.id
+                || response.agent.is_some()
+                || response.generation.is_some()
+                || response.linked_command.is_some()
+                || intent.command_id.is_some()
+                || intent.task_id.is_some()
+                || !matches!(
+                    (response.state, intent.state),
+                    (CommandState::Queued, super::LaunchIntentState::Queued)
+                        | (CommandState::Rejected, super::LaunchIntentState::Rejected)
+                )
+            {
+                return Err(binding_mismatch());
+            }
+            return Ok(());
+        }
+        if self.verb == "launch"
             && let Some(task) = response
                 .outcome
                 .as_ref()

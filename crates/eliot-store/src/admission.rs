@@ -529,6 +529,7 @@ fn submit_head_tx(
     tx: &Transaction<'_>,
     principal: &str,
     request: &SubmitCommand,
+    reserved_launch: bool,
     now: i64,
 ) -> Result<(Vec<u8>, Option<Admission>)> {
     require_nonempty(principal, "principal")?;
@@ -572,7 +573,7 @@ fn submit_head_tx(
         core::api::LaunchCommandArgs::require_current_folder_intake(&request.args)?;
     }
     super::wakes::require_wake_delivery_command(tx, principal, request)?;
-    if write_exists(tx, &request.id)? {
+    if !reserved_launch && write_exists(tx, &request.id)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "mutation id is already used by another write",
@@ -609,7 +610,7 @@ fn submit_head_tx(
     // from the retained loss evidence, so its age is
     // the evidence's age, not a replay signal. Retained bindings still replay
     // before this check; see `commit_attention_event_applied`.
-    if request.verb != "attention.emit" {
+    if !reserved_launch && request.verb != "attention.emit" {
         validate_external_call_id(tx, &request.id, now)?;
     }
     Ok((payload_digest, None))
@@ -741,28 +742,7 @@ fn admit_launch_tx(
     linked_switch_launch: bool,
     events: &mut Vec<Event>,
 ) -> Result<Option<String>> {
-    if request.target.is_some() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "launch does not take a target",
-        ));
-    }
-    if request.request_id.is_some() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "launch does not take a native request id",
-        ));
-    }
-    if request.expected_turn_id.is_some()
-        || request
-            .expected_generation
-            .is_some_and(|expected| expected != 0)
-    {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "a new launch starts from generation 0",
-        ));
-    }
+    launch_queue::validate_launch_binding(request)?;
     let parent_link = hierarchy::resolve_launch_parent(tx, principal, &request.args)?;
     if let Some(parent) = parent_link.as_ref() {
         hierarchy::check_child_fanout(tx, parent, limits)?;
@@ -2299,6 +2279,7 @@ fn submit_tx_mode(
 ) -> Result<Admission> {
     let CommandSubmission {
         mut request,
+        reserved_launch,
         notice,
         event,
         continuation_text,
@@ -2322,7 +2303,7 @@ fn submit_tx_mode(
             "trusted review labels are reserved for linked rule results",
         ));
     }
-    let (payload_digest, replay) = submit_head_tx(tx, principal, &request, now)?;
+    let (payload_digest, replay) = submit_head_tx(tx, principal, &request, reserved_launch, now)?;
     if let Some(admission) = replay {
         return Ok(admission);
     }
@@ -2607,7 +2588,7 @@ pub(super) fn submit_manager_worktree_cleanup_tx(
     binding: (&str, &str),
     now: i64,
 ) -> Result<Admission> {
-    let (digest, replay) = submit_head_tx(tx, principal, request, now)?;
+    let (digest, replay) = submit_head_tx(tx, principal, request, false, now)?;
     if let Some(admission) = replay {
         return Ok(admission);
     }

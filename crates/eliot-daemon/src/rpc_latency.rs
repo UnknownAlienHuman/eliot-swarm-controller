@@ -250,13 +250,15 @@ impl StoreLock {
     ) -> impl Future<Output = eliot_core::Result<StoreGuard<'_>>> {
         let site = Location::caller();
         async move {
-            let _waiting = self.owner_gate_waiters.try_acquire().map_err(|_| {
+            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+            // Limit only the Gate waiters ahead of ordinary writes and journal
+            // acknowledgements. Later decisions wait here without the writer.
+            let _waiting = self.owner_gate_waiters.acquire().await.map_err(|_| {
                 eliot_core::Error::new(
                     eliot_core::ErrorCode::Unavailable,
-                    "Owner Gate admission is busy; retry the same decision ID",
+                    "Owner Gate writer reserve is closed",
                 )
             })?;
-            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
             Ok(self.guard(self.writer.lock().await, site))
         }
     }

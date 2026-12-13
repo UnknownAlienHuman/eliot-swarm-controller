@@ -75,6 +75,7 @@ const CATALOG_RETRY_MS: u64 = 10_000;
 #[derive(Clone, Debug)]
 pub(super) enum AdmittedLaunch {
     Agent(Box<LaunchOutcome>),
+    Queued(String),
     Task {
         task_id: String,
         goal: Option<client::LaunchGoal>,
@@ -203,17 +204,6 @@ pub(super) enum Dismissed {
     Resolving { intent: String, key: String },
 }
 
-/// The launch being submitted, for a Queue it after a capacity refusal.
-#[derive(Clone, Debug)]
-pub(super) struct Submission {
-    epoch: u64,
-    target: client::LaunchTarget,
-    place: client::LaunchPlace,
-    text: String,
-    goal: Option<client::LaunchGoal>,
-    launch_rev: u64,
-}
-
 /// Tries to open a popover's flyout after its render, one frame apart.
 const SHOW_TRIES: u8 = 10;
 const SHOW_RETRY_MS: u64 = 16;
@@ -305,8 +295,8 @@ pub(super) struct LaunchState {
     pub(super) row_ref: ElementRef<Button>,
     pub(super) reveal_epoch: u64,
     pub(super) reveal_after: u64,
-    /// The launch in flight (its target, place and text).
-    pub(super) submission: Option<Submission>,
+    /// Chat epoch and the draft retained until admission is confirmed.
+    pub(super) submission: Option<(u64, QueueOffer)>,
     /// A capacity refusal's Queue it offer.
     pub(super) queue_offer: Option<QueueOffer>,
     /// Intents this window queued, with their text, until the arbiter
@@ -1605,14 +1595,18 @@ impl DesktopApp {
         self.in_flight_key = Some(key);
         self.alert = None;
         self.launch.queue_offer = None;
-        self.launch.submission = Some(Submission {
-            epoch: self.chat.epoch,
-            target: target.clone(),
-            place: place.clone(),
-            text: text.clone(),
-            goal: goal.clone(),
-            launch_rev,
-        });
+        self.launch.submission = Some((
+            self.chat.epoch,
+            QueueOffer {
+                alert: String::new(),
+                target: target.clone(),
+                place: place.clone(),
+                text: text.clone(),
+                goal: goal.clone(),
+                launch_rev,
+                intent: None,
+            },
+        ));
         // Shown at once: the message and what happens now, until the
         // conversation opens (no empty pause after Send).
         self.launch.starting = Some((text.clone(), starting_label(submitted.harness.as_deref())));
@@ -1632,6 +1626,13 @@ impl DesktopApp {
                     goal.clone(),
                 )
                 .await?;
+                if reply
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|value| value.get("launch_intent").is_some())
+                {
+                    return Ok(AdmittedLaunch::Queued(reply.command_id));
+                }
                 if let Some(receipt) = reply.outcome.as_ref().and_then(|value| value.get("task")) {
                     let task: eliot_core::api::TaskMutationResponse =
                         eliot_core::api::discovery::decode_reply_payload(&mut receipt.clone())
@@ -1673,11 +1674,10 @@ impl DesktopApp {
         outcome: MutationResult<AdmittedLaunch>,
         context: &ComponentContext<Self>,
     ) {
-        let current = self
-            .launch
-            .submission
+        let sent = self.launch.submission.take();
+        let current = sent
             .as_ref()
-            .is_some_and(|sent| sent.epoch == self.chat.epoch)
+            .is_some_and(|(epoch, _)| *epoch == self.chat.epoch)
             && self.main == Main::Conversation
             && self.selected_agent_id().is_none();
         if current {
@@ -1691,6 +1691,15 @@ impl DesktopApp {
         );
         let starting = self.launch.starting.take();
         match outcome {
+            Ok(AdmittedLaunch::Queued(id)) => {
+                if let Some((_, draft)) = sent {
+                    self.clear_admitted_launch_draft(draft.launch_rev, &draft.goal);
+                    self.launch.watched.push((id.clone(), draft.text));
+                }
+                self.set_status(format!("Checking queued launch {id}."));
+                self.load_organization(context);
+                self.load_queue(context);
+            }
             Ok(AdmittedLaunch::Task {
                 task_id,
                 goal,
@@ -1707,7 +1716,6 @@ impl DesktopApp {
                 // Admission survives leaving Home. Refresh the list without
                 // making the late reply select a different conversation.
                 if !current {
-                    self.launch.submission = None;
                     self.load_agents(context, None);
                     self.load_routing_preview(context);
                     return;
@@ -1753,37 +1761,19 @@ impl DesktopApp {
                     "Start refused: {}",
                     crate::settings_model::launch_error(&error)
                 );
-                // Full capacity is not a dead end: the notice offers the
-                // same launch as a queued intent the arbiter admits when a
-                // slot frees (`launch.enqueue`); nothing retries by itself.
-                let offer = (error.code == ErrorCode::CapacityUnavailable)
-                    .then(|| self.launch.submission.take())
-                    .flatten()
-                    .map(|submission| QueueOffer {
-                        alert: format!("{text}. Queue it to start when a slot frees."),
-                        target: submission.target,
-                        place: submission.place,
-                        text: submission.text,
-                        goal: submission.goal,
-                        launch_rev: submission.launch_rev,
-                        intent: None,
-                    });
-                match offer {
-                    Some(offer) => {
-                        // The draft waits in the offer, not the composer:
-                        // no restore, so it cannot be sent as a fresh
-                        // launch too. Dismissing returns it.
-                        self.alert(offer.alert.clone());
-                        self.launch.queue_offer = Some(offer);
-                    }
-                    None => {
-                        self.restore_launch_text(starting);
-                        self.alert(text);
-                    }
+                // Older daemons may still require an explicit enqueue.
+                if error.code == ErrorCode::CapacityUnavailable
+                    && let Some((_, mut offer)) = sent
+                {
+                    offer.alert = format!("{text}. Queue it to start when a slot frees.");
+                    self.alert(offer.alert.clone());
+                    self.launch.queue_offer = Some(offer);
+                } else {
+                    self.restore_launch_text(starting);
+                    self.alert(text);
                 }
             }
         }
-        self.launch.submission = None;
     }
 
     /// Queue it: the refused launch as a durable intent with its own

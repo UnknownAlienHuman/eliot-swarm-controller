@@ -93,11 +93,15 @@ and its response; the daemon bounds that write with `RESPONSE_WRITE_TIMEOUT`
 cannot hold its connection task past the deadline. An undelivered mutation result stays
 readable by exact retry; the daemon never replays the effect to deliver it.
 
-The local daemon serves up to 128 ordinary IPC connections and reserves eight
-additional slots for bounded overload responses. Overload responders return
-typed `busy` before routing. Once both budgets are full, newly accepted
-connections close immediately. An undelivered response follows the usual
-exact-ID retry rules.
+The [IPC listener](../../crates/eliot-daemon/src/daemon.rs) routes each
+accepted connection and reaps completed handlers. The frame size and read
+and write deadlines still apply. Each contended command RPC immediately
+registers in [FIFO order](../../crates/eliot-daemon/src/rpc_latency/command_submissions.rs)
+and owns its prepared input until the writer takes it. The transaction
+size limits only how many ready inputs share one commit. Cancellation
+before selection removes the registration. After selection the caller
+can recover a lost reply by exact-ID retry. Variable writes commit a
+pending Store receipt before waiting for the worker.
 
 For local performance measurement the authentication envelope may additionally
 carry `_timing: true` (boolean only). The response then includes a nonsemantic
@@ -1550,8 +1554,10 @@ returns the retained receipt in `outcome.task`. The same opt-in on
 `launch.enqueue` returns an admitted intent with `task_id`. Read and control
 the result with `swarm task` or open its Fluent Task detail. Unsupported
 mappings return `unsupported` before Agent admission. `launch.intent.get`
-recovers the receipt by the original launch ID. Previously accepted Agent
-launches retain their exact receipts.
+recovers the receipt by the original launch ID. The [Store](../../crates/eliot-store/src/tasks.rs#L868)
+commits a ready Task before the [executor claim](../../crates/eliot-store/src/task_attempts.rs#L7452)
+checks account capacity. A full account leaves the Task waiting under that
+same ID. Previously accepted Agent launches retain their exact receipts.
 
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
@@ -1570,18 +1576,29 @@ the pending page. The queue reports the wait code, scope and actor who can
 change that scope. `project.overview` reports live harnesses, active turns, queued
 work and retained unknown reservations as distinct counts.
 
-An ordinary direct `launch` joins the same daemon-wide project arbitration
-as scheduled assignments and explicit interactive intents. The worker admits
-each request under its submitting principal and original command ID. If the
-worker is unavailable, direct launches receive an immediate `unavailable`.
-A direct request denied by capacity or earlier retained work in its project
-receives `capacity_unavailable` for that request alone, before creating a
-command, Agent, or reservation. Expiry while still waiting also gives a
-definite capacity refusal. An admission decision already in progress settles
-before the RPC replies. Use `--queue` for a durable intent and retry a lost
-reply with the same ID. An Owner can use `--owner-override` on a direct
-launch to bypass fair ordering while still checking every admission limit.
-`launch.enqueue` rejects `owner_override`.
+An ordinary direct `launch` can reserve capacity immediately when there is
+no pending launch. Otherwise the [router](../../crates/eliot-daemon/src/router/launch_queue.rs)
+commits a durable intent under the original command ID. The response has
+`state=queued`, a `launch_intent` in `outcome`, and null Agent, generation and
+linked command. This also applies when routing or reservation reports
+`capacity_unavailable`. Use `swarm launch-queue ID` to inspect the wait.
+The CLI prints the intent unless `--wait` requests settlement. Desktop
+watches the same ID. A pending `child.run` returns `still_running` without
+an Agent and can be continued by ID.
+
+The [Store](../../crates/eliot-store/src/launch_queue.rs) binds a deferred
+direct launch separately from an explicit `--queue` request. Retry the
+original method and payload. Admission atomically creates the original
+command, links its first input if supplied and [converts the reservation](../../crates/eliot-store/src/store/receipts.rs)
+to the command's method and prepared payload digest. The admitted view
+remains available through `launch.intent.get`. Exact submit replay uses the
+retained command and returns the normal command response. A rejected intent
+retains its reason and has no command. Explicit intents still allocate a
+separate command ID. Owner `--owner-override` bypasses ordering on the
+initial attempt. If routing or grouped admission finds no capacity, the
+[router](../../crates/eliot-daemon/src/router/command_admission.rs) queues
+the original request with the override intact. Explicit `launch.enqueue`
+still rejects `owner_override`.
 
 A manager uses `swarm project budget PROJECT --revision REV` with `--max-live`,
 `--priority`, `--pause` or `--resume` to apply an Owner-granted change to its current
@@ -1779,13 +1796,15 @@ Admitted launches wait for transient internal metadata-reader concurrency before
 start. Launch preparation has its own bounded 32-reader lane; interactive discovery
 keeps its four-reader lane. These bounds limit active metadata processes, not the
 Agent fleet or a burst's admitted launches. Waiting consumes no native start attempt; closing admission
-wakes waiters without starting a process. Configured capacity refusal remains
-`capacity_unavailable` and names the scope and `max_live` bound. A retained `busy`
+wakes waiters without starting a process. A direct launch awaiting configured
+capacity exposes `capacity_unavailable` and its scope on the queued intent.
+A retained `busy`
 command outcome includes a redacted `message` naming the exhausted lane or bound;
 the CLI prints its code and message, including through linked-start failure readback.
 
 Launch/resume with explicit text creates a start plus linked `<id>/send`. Without
-`--wait`, return session readiness; with it, follow the linked input to its exact terminal
+`--wait`, return the queued intent if deferred, or session readiness after
+immediate admission. With `--wait`, follow the linked input to its exact terminal
 turn. An input-created native session still reports these distinct outcomes.
 
 An Owner `launch` may set `args.chat:true` and omit `workspace`. It must also
@@ -3172,6 +3191,10 @@ plus global ones. Values are JSON of at most 16 KiB encoded. An omitted
 current version, where an absent row reads as 0, otherwise the write is
 rejected with `version_conflict` and nothing changes. Every write
 increments the version, records `set_by`, and emits `var.changed`.
+The [variable writer](../../crates/eliot-daemon/src/rpc_latency/variable_writes.rs)
+returns the final outcome. A retry with the same ID and payload joins a
+pending write or reads the retained success or rejection. After a rejected
+compare-and-swap, use a fresh ID for a new attempt.
 `var.get` takes an optional `after_version` baseline; `wait_ms` (clamped to
 30,000) requires it. The read returns at once when the version already differs,
 and otherwise long-polls for the matching `var.changed`; an absent row reads as

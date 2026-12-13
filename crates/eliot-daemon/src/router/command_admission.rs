@@ -118,6 +118,11 @@ impl Router {
         context: SubmissionContext<'_>,
         notice: Option<eliot_store::NoticeClaim>,
     ) -> Result<Value> {
+        // Only SEND can settle a claimed mail notice. Reject before any
+        // early return or deferral so the caller runs notice_release.
+        if notice.is_some() && request.verb != "send" {
+            return Err(Error::new(ErrorCode::Invalid, "mail notices require send"));
+        }
         if let Some(scope) = request.task_configure_scope()? {
             require_owner(principal)?;
             self.reject_secret_command_args(&request)?;
@@ -175,8 +180,8 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let task_intake =
-            request.verb == "launch" && take_task_launch_intake(&mut request.args, principal);
+        let launch = request.verb == "launch";
+        let task_intake = launch && take_task_launch_intake(&mut request.args, principal);
         let replay_request = request.clone();
         match self
             .replay_command_submission(&mut request, principal, remote)
@@ -195,12 +200,19 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        if request.verb == "launch"
+        // A managed Goal commits a ready Task before its executor competes
+        // for capacity. Never turn that Task into a plain Agent intent.
+        if launch
             && let Some(receipt) = self
                 .admit_managed_goal_launch(&replay_request, principal, task_intake)
                 .await?
         {
             return Ok(task_launch_submit_result(receipt));
+        }
+        let defer = || self.defer_direct_launch(&replay_request, principal, context);
+        let ordered_launch = launch && request.args["owner_override"] != true;
+        if ordered_launch && self.inner.store.lock().await.has_pending_launches()? {
+            return defer().await;
         }
         let (submission, workspace) = match async {
             if is_user_event_verb(&request.verb) {
@@ -210,7 +222,7 @@ impl Router {
                 let submission = CommandSubmission::user_event(request)?;
                 self.check_command_admission_mode(&submission.request().verb)?;
                 self.reject_secret_command_args(submission.request())?;
-                Ok((submission, None))
+                Ok::<_, Error>((submission, None))
             } else if request.verb == "resume"
                 && request
                     .args
@@ -277,6 +289,9 @@ impl Router {
                 {
                     return Ok(result);
                 }
+                if launch && error.code == ErrorCode::CapacityUnavailable {
+                    return defer().await;
+                }
                 return Err(error);
             }
         };
@@ -284,17 +299,22 @@ impl Router {
             Some(claim) => submission.with_notice(claim),
             None => submission,
         };
-        let direct_launch = submission.request().verb == "launch"
-            && submission.request().args["owner_override"] != true;
-        let submitted = if direct_launch {
-            self.arbitrate_direct_launch(principal, submission, workspace, context)
+        let submitted = if ordered_launch {
+            self.try_direct_launch(principal, submission, workspace, context)
                 .await
         } else {
             self.admit_grouped_submission(principal, submission, workspace, context)
                 .await
+                .map(Some)
         };
         let admission = match submitted {
-            Ok(admission) => admission,
+            Ok(Some(admission)) => admission,
+            Ok(None) => return defer().await,
+            // Owner overrides bypass ordering on the first attempt, but a
+            // rolled-back group item needs the same durable capacity wait.
+            Err(error) if launch && error.code == ErrorCode::CapacityUnavailable => {
+                return defer().await;
+            }
             Err(error) => {
                 let mut retry = replay_request;
                 let replay = self
@@ -303,9 +323,7 @@ impl Router {
                 return settle_admission_reply(error, replay);
             }
         };
-        // Grouped admission already published, noted, scheduled and
-        // signalled; the repeats below are idempotent, like the direct
-        // launch path that never scheduled here.
+        // Both paths publish and schedule only committed work.
         self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         crate::logging::record_debug(
@@ -431,20 +449,9 @@ impl Router {
         workspace: Option<WorkspacePreparationInput>,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
-        use eliot_store::MAX_COMMAND_SUBMIT_QUEUE;
-
         let queue = &self.inner.command_submits;
-        let immediate = {
-            let pending = queue.pending.lock_recover();
-            // Reserve the writer before unlocking the queue. A ready
-            // submission already in the FIFO always precedes this one.
-            if pending.is_empty() {
-                self.inner.store.try_lock().ok()
-            } else {
-                None
-            }
-        };
-        if let Some(mut store) = immediate {
+        let queued_at = std::time::Instant::now();
+        if let Some(mut store) = queue.try_immediate(&self.inner.store) {
             let principal = principal_name(principal);
             let admission =
                 self.admit_submission(&mut store, &principal, submission, workspace, context)?;
@@ -456,35 +463,24 @@ impl Router {
             self.signal_progress();
             return Ok(admission);
         }
-        let queued_at = std::time::Instant::now();
         // The elected leader may belong to a different RPC.
         let owner_decision = crate::rpc_latency::command_submissions::current_binding();
         let (reply, mut received) = oneshot::channel();
-        {
-            let mut pending = queue.pending.lock_recover();
-            pending.retain(|write| !write.reply.is_closed());
-            if pending.len() >= MAX_COMMAND_SUBMIT_QUEUE {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "command admission queue is full; nothing admitted",
-                ));
-            }
-            pending.push_back(PendingCommandSubmission {
-                item: eliot_store::CommandSubmitGroupItem {
-                    principal: principal_name(principal),
-                    submission,
-                    workspace,
-                    remote: context.remote.cloned(),
-                    owner_process: context.owner_process.cloned(),
-                    owner_automation: context.owner_automation,
-                    direct_command_rpc: context.direct_command_rpc,
-                    restart_send: None,
-                },
-                owner_decision,
-                queued_at: crate::rpc_latency::observes_admission().then_some(queued_at),
-                reply,
-            });
-        }
+        let _waiter = queue.register(PendingCommandSubmission {
+            item: eliot_store::CommandSubmitGroupItem {
+                principal: principal_name(principal),
+                submission,
+                workspace,
+                remote: context.remote.cloned(),
+                owner_process: context.owner_process.cloned(),
+                owner_automation: context.owner_automation,
+                direct_command_rpc: context.direct_command_rpc,
+                restart_send: None,
+            },
+            owner_decision,
+            queued_at: crate::rpc_latency::observes_admission().then_some(queued_at),
+            reply,
+        });
         loop {
             // One live RPC leads. If it is cancelled while acquiring the
             // writer, another waiter takes over with the same ready FIFO.
@@ -528,7 +524,7 @@ impl Router {
             .inner
             .store
             .flush_command_submissions(
-                Arc::clone(&self.inner.command_submits.pending),
+                &self.inner.command_submits,
                 CommandBatchContext {
                     mode: Arc::clone(&self.inner.mode),
                     restart_lease: Arc::clone(&self.inner.restart_lease),
@@ -558,7 +554,7 @@ impl Router {
         lossless_quiescing(&self.inner.mode, &self.inner.restart_lease)
     }
 
-    async fn replay_command_submission(
+    pub(super) async fn replay_command_submission(
         &self,
         request: &mut SubmitCommand,
         principal: &Principal,
@@ -602,6 +598,13 @@ impl Router {
                 "source delivery metadata is daemon-owned",
             ));
         }
+        if request.verb == "launch" {
+            reject_launch_derived_keys(&request.args)?;
+            if let Some(intent) = store.replay_direct_launch(&principal_name(principal), request)? {
+                drop(store);
+                return self.direct_launch_result(intent).await.map(Some);
+            }
+        }
         // A same-ID retry of a launch or send with `sources` replays the text
         // its first admission delivered, when that text is this request's
         // prompt plus the delivered block.
@@ -625,7 +628,6 @@ impl Router {
         }
         match request.verb.as_str() {
             "launch" => {
-                reject_launch_derived_keys(&request.args)?;
                 if let Some(retained) = retained_launch_profile(&store, request)? {
                     if request.args.get("chat") == Some(&Value::Bool(true))
                         && request.args.get("workspace").is_none()
@@ -655,7 +657,7 @@ impl Router {
             .transpose()
     }
 
-    fn retained_command_result(&self, admission: Admission) -> Result<Value> {
+    pub(super) fn retained_command_result(&self, admission: Admission) -> Result<Value> {
         let Admission {
             mut command,
             linked_command,
@@ -2981,58 +2983,6 @@ fn align_retained_workspace_alias(request: &mut SubmitCommand, stored: Option<&V
     }
 }
 
-pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
-    let args = args
-        .as_object()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
-    if args.contains_key("profile_snapshot") {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "omit profile_snapshot for launch; the daemon freezes it from the named profile (Agent children reuse the parent snapshot or name a child_profiles entry)",
-        ));
-    }
-    for reserved in [
-        "registered_project",
-        eliot_core::PROJECT_CHECK_GOAL_ARG,
-        eliot_core::PROJECT_POLICY_APPLIED_ARG,
-        "admission_mode",
-        "auto_worktree",
-        launch_queue::PLAIN_AGENT_LAUNCH,
-        "project_assignment_launch",
-        eliot_core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG,
-        "project_transfer_launch",
-        "profile_choice",
-        "goal_audit_source",
-        "instruction_sources",
-        sources::RETAINED_SOURCE_SNAPSHOT,
-        sources::LAUNCH_OWNER_RULES,
-        eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG,
-        "source_plan",
-        "target_environment",
-        "workspace_preparation",
-        "repo_common_dir",
-        "base_oid",
-        "worktree_path",
-        "frozen_setup",
-        "setup",
-        "target_generation",
-        "switch_reuse_source_checkout",
-        // Switch-only markers the worker sets after preparation; a launch
-        // caller can never carry a verified target revision or a retained
-        // blank scope past admission.
-        SWITCH_PROJECT_REVISION_ARG,
-        SWITCH_BLANK_SCOPE_ARG,
-    ] {
-        if args.contains_key(reserved) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!("launch field {reserved} is resolved by the daemon"),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_pass_env_references(
     snapshot: &serde_json::Map<String, Value>,
     required: bool,
@@ -3099,7 +3049,10 @@ pub(super) fn take_task_launch_intake(args: &mut Value, principal: &Principal) -
         && matches!(principal, Principal::Owner)
 }
 
-fn settle_admission_reply(admission_error: Error, replay: Result<Option<Value>>) -> Result<Value> {
+pub(super) fn settle_admission_reply(
+    admission_error: Error,
+    replay: Result<Option<Value>>,
+) -> Result<Value> {
     match replay {
         Ok(receipt) => receipt.ok_or(admission_error),
         // A failed read cannot resolve an unconfirmed admission.

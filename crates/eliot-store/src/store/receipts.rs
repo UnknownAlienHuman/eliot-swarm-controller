@@ -408,15 +408,95 @@ pub(crate) fn delete_expired_inference_write(
     )
 }
 
+pub(crate) const DIRECT_LAUNCH_METHOD: &str = "command.submit.launch";
+
 pub(crate) fn record_launch_intent_write_result(
     tx: &Transaction<'_>,
+    view: &core::api::LaunchIntentView,
+) -> Result<()> {
+    let result = encode_json(view)?;
+    let changed = if view.command_id.as_deref() == Some(view.id.as_str()) {
+        // Only direct launches keep the reservation ID. Take the exact
+        // prepared binding from the command inserted in this transaction.
+        tx.execute(
+            "UPDATE writes AS w SET method=c.method, payload_digest=c.payload_digest,
+                    result=?2, created_at=c.created_at
+             FROM commands AS c
+             WHERE w.id=?1 AND w.method=?3 AND c.id=w.id AND c.principal=w.principal
+               AND c.method=?4 AND c.verb='launch'",
+            params![view.id, result, DIRECT_LAUNCH_METHOD, COMMAND_METHOD],
+        )
+    } else {
+        tx.execute(
+            "UPDATE writes SET result=?2 WHERE id=?1",
+            params![view.id, result],
+        )
+    }
+    .map_err(sql_error!())?;
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "launch intent receipt does not match its admission",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) const PENDING_VAR_SET: &str = "var.set.pending";
+pub(crate) const REJECTED_VAR_SET: &str = "var.set.rejected";
+
+/// The partial index contains only pending rows, in insertion order for
+/// this one method. The payload is replaced in place by its final receipt.
+pub(crate) fn pending_var_writes(
+    conn: &Connection,
+) -> Result<Vec<(crate::GroupedVarSet, Vec<u8>)>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT id, principal, result, payload_digest FROM writes
+         WHERE method='var.set.pending' ORDER BY rowid LIMIT ?1",
+        )
+        .map_err(sql_error!())?;
+    let mut rows = statement
+        .query([crate::MAX_VAR_WRITE_GROUP as i64])
+        .map_err(sql_error!())?;
+    let mut writes = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let payload: String = row.get(2).map_err(sql_error!())?;
+        let write: crate::GroupedVarSet = decode_typed_json(&payload)?;
+        if write.request.id != row.get::<_, String>(0).map_err(sql_error!())?
+            || write.principal != row.get::<_, String>(1).map_err(sql_error!())?
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "variable intent binding changed",
+            ));
+        }
+        writes.push((write, row.get(3).map_err(sql_error!())?));
+    }
+    Ok(writes)
+}
+
+pub(crate) fn settle_var_write_tx(
+    tx: &Transaction<'_>,
     id: &str,
-    result_json: &str,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE writes SET result=?2 WHERE id=?1",
-        params![id, result_json],
-    )
+    method: &str,
+    result: &str,
+    now: i64,
+) -> Result<()> {
+    let changed = tx
+        .execute(
+            "UPDATE writes SET method=?2, result=?3, created_at=?4
+         WHERE id=?1 AND method='var.set.pending'",
+            params![id, method, result, now],
+        )
+        .map_err(sql_error!())?;
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "variable intent was not pending",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) struct WriteRetentionBatch {

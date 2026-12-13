@@ -83,30 +83,7 @@ impl Router {
                 "child.run launch reply did not match its retained id",
             ));
         }
-
-        let (launch, linked) = self.load_child_run_commands(&request.id, principal).await?;
-        if linked.is_none() && launch.state == CommandState::Applied {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "child.run launch applied without its linked first input",
-            ));
-        }
-        if linked.is_none() && !launch.state.is_terminal() && launch.state != CommandState::Unknown
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "child.run launch has no retained first input; retry with the same id",
-            ));
-        }
-        self.child_run_response(
-            &request.id,
-            &launch,
-            linked.as_ref(),
-            principal,
-            request.effective_wait_ms(),
-            request.wait_ms == Some(0),
-        )
-        .await
+        self.continue_child_run(request, principal).await
     }
 
     async fn continue_child_run(
@@ -114,24 +91,24 @@ impl Router {
         request: &eliot_core::api::ChildRunRequest,
         principal: &Principal,
     ) -> Result<RpcReply<ChildRunResponse>> {
-        let (launch, linked) = self.load_child_run_commands(&request.id, principal).await?;
-        if linked.is_none() && launch.state == CommandState::Applied {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "child.run launch applied without its linked first input",
-            ));
-        }
-        if linked.is_none() && !launch.state.is_terminal() && launch.state != CommandState::Unknown
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "child.run first input is not yet retained; retry with the same id",
-            ));
-        }
+        let (caller, _) = require_agent(principal)?;
+        let caller = caller.to_owned();
+        let expected_principal = principal_name(principal);
+        let id = request.id.clone();
+        // Start and continuation read the same committed state. Conversion
+        // replaces the reservation and creates the linked SEND atomically.
+        let (launch_state, linked) = self
+            .read_snapshot(move |store| {
+                Self::load_child_run_commands(store, &id, &caller, &expected_principal)
+            })
+            .await?;
+        let Some(linked) = linked else {
+            return unbound_child(&request.id, launch_state);
+        };
         self.child_run_response(
             &request.id,
-            &launch,
-            linked.as_ref(),
+            launch_state,
+            &linked,
             principal,
             request.effective_wait_ms(),
             request.wait_ms == Some(0),
@@ -139,75 +116,71 @@ impl Router {
         .await
     }
 
-    /// Read only a launch created by this exact Agent principal generation.
-    /// The Store owns the linked SEND identity and its generation binding.
-    async fn load_child_run_commands(
-        &self,
+    fn load_child_run_commands(
+        store: &eliot_store::Store,
         id: &str,
-        principal: &Principal,
-    ) -> Result<(Command, Option<Command>)> {
-        let (caller, _) = require_agent(principal)?;
-        let expected_principal = principal_name(principal);
-        let store = self.inner.store.lock().await;
-        store.ensure_committed_reads()?;
-        let launch = store
-            .get_command(id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "child.run operation was not found"))?;
+        caller: &str,
+        expected_principal: &str,
+    ) -> Result<(CommandState, Option<Command>)> {
+        let missing = || Error::new(ErrorCode::NotFound, "child.run operation was not found");
+        let Some(launch) = store.get_command(id)? else {
+            use eliot_core::api::LaunchIntentState;
+            return match store
+                .direct_launch_intent(expected_principal, id)?
+                .map(|view| view.state)
+            {
+                Some(LaunchIntentState::Queued) => Ok((CommandState::Queued, None)),
+                Some(LaunchIntentState::Rejected) => Ok((CommandState::Rejected, None)),
+                _ => Err(missing()),
+            };
+        };
         if launch.verb != "launch"
             || launch.target.is_none()
             || launch.principal != expected_principal
             || launch.args.get("parent").and_then(Value::as_str) != Some(caller)
         {
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "child.run operation was not found",
-            ));
+            return Err(missing());
         }
 
-        let linked = store.get_linked_send(id)?;
-        if let Some(send) = &linked
-            && (send.id != format!("{id}/send")
-                || send.verb != "send"
-                || send.principal != launch.principal
-                || send.target.is_none()
-                || send.target != launch.target
-                || send.generation.or(send.expected_generation) != Some(1))
+        let Some(send) = store.get_linked_send(id)? else {
+            if launch.state == CommandState::Applied {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "child.run launch applied without its linked first input",
+                ));
+            }
+            if !launch.state.is_terminal() && launch.state != CommandState::Unknown {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "child.run first input is not yet retained; retry with the same id",
+                ));
+            }
+            return Ok((launch.state, None));
+        };
+        if send.id != format!("{id}/send")
+            || send.verb != "send"
+            || send.principal != launch.principal
+            || send.target.is_none()
+            || send.target != launch.target
+            || send.generation.or(send.expected_generation) != Some(1)
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "child.run linked first input does not match its launch",
             ));
         }
-        Ok((launch, linked))
+        Ok((launch.state, Some(send)))
     }
 
     async fn child_run_response(
         &self,
         id: &str,
-        launch: &Command,
-        linked: Option<&Command>,
+        launch_state: CommandState,
+        linked: &Command,
         principal: &Principal,
         wait_ms: u64,
         register_zero_wait: bool,
     ) -> Result<RpcReply<ChildRunResponse>> {
-        let Some(linked) = linked else {
-            let response = ChildRunResponse {
-                id: id.to_owned(),
-                status: status_from_command(launch.state),
-                agent: None,
-                generation: None,
-                branch: None,
-                branch_error: None,
-                turn_id: None,
-                final_text: None,
-                truncated: false,
-                completion_wake: ChildRunWake::NotNeeded,
-                facts: ChildRunFacts::unobserved(),
-            };
-            response.validate()?;
-            return encode_child_run(response);
-        };
-
         let wait_request =
             SwarmWaitRequest::new(vec![linked.id.clone()], Vec::new(), "all", wait_ms);
         let wait_params = serde_json::to_value(&wait_request)
@@ -234,7 +207,7 @@ impl Router {
         })?;
 
         let mut status = status_from_wait(entry)?;
-        if launch.state == CommandState::Unknown && status == ChildRunStatus::StillRunning {
+        if launch_state == CommandState::Unknown && status == ChildRunStatus::StillRunning {
             status = ChildRunStatus::Unknown;
         }
         let hidden = matches!(
@@ -567,6 +540,24 @@ fn require_agent(principal: &Principal) -> Result<(&str, i64)> {
             "child.run requires a current Agent principal",
         )),
     }
+}
+
+fn unbound_child(id: &str, state: CommandState) -> Result<RpcReply<ChildRunResponse>> {
+    let response = ChildRunResponse {
+        id: id.to_owned(),
+        status: status_from_command(state),
+        agent: None,
+        generation: None,
+        branch: None,
+        branch_error: None,
+        turn_id: None,
+        final_text: None,
+        truncated: false,
+        completion_wake: ChildRunWake::NotNeeded,
+        facts: ChildRunFacts::unobserved(),
+    };
+    response.validate()?;
+    encode_child_run(response)
 }
 
 fn status_from_command(state: CommandState) -> ChildRunStatus {

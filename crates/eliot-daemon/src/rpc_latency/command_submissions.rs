@@ -6,9 +6,9 @@ use eliot_plugin::sync::LockExt;
 use eliot_store::{Admission, Store, SubmissionContext};
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -37,13 +37,69 @@ pub(crate) fn update_launch_refusal() -> Error {
     )
 }
 
-/// Already-prepared command submissions waiting for one grouped admission.
-/// One live RPC leads each group; no spawned worker, so shutdown needs no
-/// join: a cancelled leader leaves its ready FIFO for the next waiter.
+/// Only live RPCs own prepared inputs. The FIFO indexes them until the
+/// writer takes a group, without holding payloads after cancellation.
 #[derive(Default)]
 pub(crate) struct CommandSubmissionQueue {
-    pub(crate) pending: Arc<Mutex<VecDeque<PendingCommandSubmission>>>,
+    ready: Mutex<ReadyCommands>,
     pub(crate) flush: AsyncMutex<()>,
+}
+
+type CommandSlot = Mutex<Option<PendingCommandSubmission>>;
+
+#[derive(Default)]
+struct ReadyCommands {
+    next: u64,
+    callers: BTreeMap<u64, Weak<CommandSlot>>,
+}
+
+pub(crate) struct CommandWaiter<'a> {
+    queue: &'a CommandSubmissionQueue,
+    ticket: u64,
+    input: Arc<CommandSlot>,
+}
+
+impl Drop for CommandWaiter<'_> {
+    fn drop(&mut self) {
+        // A claimed input is already detached. Cancellation before claim
+        // removes the ticket even when no other caller is left to lead.
+        let cancelled = self.input.lock_recover().take();
+        if cancelled.is_some() {
+            self.queue.ready.lock_recover().callers.remove(&self.ticket);
+        }
+    }
+}
+
+impl CommandSubmissionQueue {
+    pub(crate) fn try_immediate<'a>(&self, store: &'a StoreLock) -> Option<super::StoreGuard<'a>> {
+        let ready = self.ready.lock_recover();
+        if ready.callers.is_empty() {
+            store.try_lock().ok()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn register(&self, pending: PendingCommandSubmission) -> CommandWaiter<'_> {
+        let input = Arc::new(Mutex::new(Some(pending)));
+        let mut ready = self.ready.lock_recover();
+        let ticket = ready.next;
+        ready.next += 1;
+        ready.callers.insert(ticket, Arc::downgrade(&input));
+        CommandWaiter {
+            queue: self,
+            ticket,
+            input,
+        }
+    }
+
+    fn take_group(&self) -> Vec<PendingCommandSubmission> {
+        let mut ready = self.ready.lock_recover();
+        std::iter::from_fn(|| ready.callers.pop_first())
+            .filter_map(|(_, input)| input.upgrade()?.lock_recover().take())
+            .take(eliot_store::MAX_COMMAND_SUBMIT_GROUP)
+            .collect()
+    }
 }
 
 pub(crate) struct PendingCommandSubmission {
@@ -301,20 +357,14 @@ impl StoreLock {
     /// item by its original id through the caller's existing readback.
     pub(crate) async fn flush_command_submissions(
         &self,
-        pending: Arc<Mutex<VecDeque<PendingCommandSubmission>>>,
+        queue: &CommandSubmissionQueue,
         context: CommandBatchContext,
     ) -> Vec<CommandSubmitDelivery> {
-        use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
-
         // Group acquisition on behalf of the batch: outside the leader's
         // own timing scope, since every item reports its own wait.
         let mut store = self.lock_for_group().await;
         let acquired_at = std::time::Instant::now();
-        let mut batch: Vec<PendingCommandSubmission> = {
-            let mut pending = pending.lock_recover();
-            let count = pending.len().min(MAX_COMMAND_SUBMIT_GROUP);
-            pending.drain(..count).collect()
-        };
+        let mut batch = queue.take_group();
         if batch.is_empty() {
             return Vec::new();
         }

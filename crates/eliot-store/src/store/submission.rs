@@ -19,9 +19,6 @@ pub const MAX_OWNER_SUBMISSION_GROUP: usize = MAX_VAR_WRITE_GROUP;
 /// body, and rare single-acquisition operations must not wait behind a long
 /// atomic group. The shared FULL-WAL COMMIT keeps most of its amortization.
 pub const MAX_COMMAND_SUBMIT_GROUP: usize = 8;
-/// Backpressure bound for submissions waiting for a group. Larger than the
-/// group cap: bursts wait for the next short group instead of failing.
-pub const MAX_COMMAND_SUBMIT_QUEUE: usize = 128;
 
 fn validate_remote_command_context(
     principal: &str,
@@ -140,6 +137,13 @@ impl Store {
                 restart_send,
                 now,
             )?;
+            // Immediate direct admission owns this transaction. Deferred
+            // launches rotate in settle_intent, together with their receipt.
+            if admission.is_new
+                && let Some(pass) = direct_launch
+            {
+                launch_queue::advance_cursor(&tx, pass.project)?;
+            }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(admission)
         })();
@@ -333,7 +337,6 @@ impl Store {
                     capacity_policy,
                     pass.blocked_scopes,
                 )?;
-                launch_queue::advance_cursor(tx, pass.project)?;
             }
             if let Some((remote, rowid)) = remote.zip(previous_command_rowid) {
                 annotate_remote_submission(tx, &mut admission, remote, rowid)?;
@@ -689,6 +692,8 @@ pub struct DirectLaunchArbitration<'a> {
 /// Keeping both private binds the validation to the original digest input.
 pub struct CommandSubmission {
     pub(crate) request: SubmitCommand,
+    // Only Store's conversion of a retained direct launch can reuse a write ID.
+    pub(crate) reserved_launch: bool,
     pub(crate) notice: Option<core::EventCause>,
     pub(crate) event: Option<core::api::UserEventCommand>,
     pub(crate) continuation_text: Option<String>,
@@ -706,6 +711,7 @@ impl CommandSubmission {
         event.validate_admission()?;
         Ok(Self {
             request,
+            reserved_launch: false,
             event: Some(event),
             notice: None,
             continuation_text: None,
@@ -723,6 +729,7 @@ impl CommandSubmission {
         core::ResumeContinuationArgs::read(&request.args)?;
         Ok(Self {
             request,
+            reserved_launch: false,
             event: None,
             continuation_text: Some(text),
             notice: None,
@@ -748,6 +755,7 @@ impl From<SubmitCommand> for CommandSubmission {
     fn from(request: SubmitCommand) -> Self {
         Self {
             request,
+            reserved_launch: false,
             event: None,
             notice: None,
             continuation_text: None,

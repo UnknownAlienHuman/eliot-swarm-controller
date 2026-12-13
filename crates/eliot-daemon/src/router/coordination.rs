@@ -264,15 +264,20 @@ impl Router {
         RpcReply::encode_internal(change.value, "mail acknowledgement could not be encoded")
     }
 
+    pub(crate) fn resume_var_writes(&self, recovered: bool) {
+        self.inner
+            .store
+            .resume_var_writes(&self.inner.bus, &self.inner.progress, recovered);
+    }
+
     pub(super) async fn var_set(
         &self,
         params: RpcParams<'_, VarSetRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
     ) -> Result<RpcReply<VarSetResponse>> {
-        // The write and its Owner audit share the worker's group commit, so
-        // this method skips the pre-dispatch audit FIFO. Refusals that never
-        // reach the worker still audit the attempt through that FIFO.
+        // New intents carry the Owner audit to the group commit. A retry
+        // audits its own attempt without changing the original intent.
         let request = match params.decode_with(|raw| {
             decode_coordination_request(
                 raw,
@@ -288,7 +293,8 @@ impl Router {
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|id| ulid::Ulid::from_string(id).is_ok());
-                self.audit_refused_var_set(mutation_id, owner_process).await;
+                self.audit_unqueued_var_set(mutation_id, owner_process)
+                    .await;
                 return Err(error);
             }
         };
@@ -301,21 +307,19 @@ impl Router {
             mutation_id: mutation_id.clone(),
             process: process.clone(),
         });
-        let queued = self.inner.store.queue_var_write(
-            &self.inner.bus,
-            &self.inner.progress,
-            name,
-            &request,
-            audit,
-        );
-        let received = match queued {
-            Ok(received) => received,
-            Err(error) => {
-                self.audit_refused_var_set(mutation_id.as_deref(), owner_process)
-                    .await;
-                return Err(error);
-            }
-        };
+        let queued = self
+            .inner
+            .store
+            .queue_var_write(&self.inner.bus, &self.inner.progress, name, request, audit)
+            .await;
+        // An uncertain admission may already carry this attempt's audit.
+        if !matches!(&queued, Ok((_, true)))
+            && !matches!(&queued, Err(error) if error.code == ErrorCode::Unknown)
+        {
+            self.audit_unqueued_var_set(mutation_id.as_deref(), owner_process)
+                .await;
+        }
+        let (received, _) = queued?;
         let response = received.await.map_err(|_| {
             Error::new(
                 ErrorCode::Unknown,
@@ -331,14 +335,11 @@ impl Router {
                 response.writer_wait,
             );
         }
-        request.validate_response(&response.value)?;
         RpcReply::encode_internal(response.value, "variable write could not be encoded")
     }
 
-    /// Audit an Owner variable write that never reached the worker queue, so
-    /// refused attempts keep their attempted-submission fact. A failure here
-    /// is logged but never masks the refusal itself.
-    async fn audit_refused_var_set(
+    /// Record a refusal or a replay separately from the original intent.
+    async fn audit_unqueued_var_set(
         &self,
         mutation_id: Option<&str>,
         owner_process: Option<&OwnerProcess>,

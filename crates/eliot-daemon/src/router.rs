@@ -93,10 +93,11 @@ pub(crate) use worker_status::WorkerReporter;
 use agent_reads::FleetObservationCache;
 use auth::{authorize_command, authorize_rpc_method};
 use command_admission::{
-    SubmissionScope, install_frozen_profile, normalize_launch, reject_launch_derived_keys,
-    take_task_launch_intake, task_launch_submit_result,
+    SubmissionScope, install_frozen_profile, normalize_launch, take_task_launch_intake,
+    task_launch_submit_result,
 };
 use events::EVENT_RESPONSE_ENTRIES_MAX_BYTES;
+use launch_queue::reject_launch_derived_keys;
 use plugin_host::PluginHost;
 use projects::{is_auto_project_id, project_logical_name, workspace_folder_name};
 use recovery::{validate_retained_resume_agent, validate_retained_resume_subject};

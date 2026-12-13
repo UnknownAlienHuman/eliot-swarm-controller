@@ -53,7 +53,8 @@ pub use command_children::{CommandChildrenPage, history_expired};
 pub use config_overlay::AgentConfig;
 pub use context::{ContextDispatch, SendInput, observe_context_digest_warnings};
 pub use coordination::{
-    GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAudit, VarSetGroupOutcome,
+    GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAdmission, VarSetAudit,
+    VarSetGroupOutcome,
 };
 pub use digests::{
     DigestRegisterOutcome, DigestRow, DigestTurn, PendingDigestRows, SkippedDigestRow,

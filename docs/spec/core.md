@@ -908,20 +908,27 @@ cause. Agent deletion also fences the writer if rollback cannot be verified. The
 is a compact view of current table shapes, not a migration script or a requirement to
 create unused subsystems. Exact schema evolution lives in numbered migrations.
 
-Already queued `var.set` writes may share one bounded Store transaction (see
-`MAX_VAR_WRITE_GROUP` in Store coordination). They execute in queue order with
-individual authority/generation, idempotency and CAS checks. A domain rejection
-rolls back only that request's savepoint; a persistence failure rolls back the
-new writes together and faults the writer. Publish ordered events and acknowledge
-each successful request only after the shared FULL-WAL commit. Exact retained
-retries remain readable after a writer fault. Grouping adds no wait timer and
-never groups native effects or changes source-batch cursor/ACK boundaries.
-The bounded queue has one owned consumer. Shutdown closes its admission and joins
-all admitted writes before replying or releasing daemon ownership. Queued Agent
-writes recheck current generation at the Store boundary; new effects also require
-nonterminal state. A retained exact retry may still return its earlier result after
-a same-generation stop. An unexpected consumer exit closes admission and reports
-undelivered outcomes as unknown, never replaying them.
+[Store coordination](../../crates/eliot-store/src/coordination.rs) reserves a
+new `var.set` ID, principal and resolved payload digest in `writes` under
+`var.set.pending`. The row carries the request and optional Owner audit.
+Retention skips pending rows. The worker reads them in insertion order, up
+to `MAX_VAR_WRITE_GROUP` per transaction, and rechecks generation, liveness,
+scope, authority and CAS. A domain rejection rolls back only the item's
+savepoint. Each intent becomes its ordinary `var.set` receipt or a retained
+`var.set.rejected` error in the same FULL-WAL commit as the audit and any
+variable change. Only then does the worker publish events and reply.
+
+The [daemon](../../crates/eliot-daemon/src/daemon.rs) drains unfinished
+groups before publishing its endpoint. On SQLite lock contention with a
+healthy writer, the worker releases the writer, yields and reads the pending
+head again. Live callers keep their reply channels. An uncertain commit
+fences the writer until recovery, which also wakes the worker. Maintenance
+resumes unfinished groups after other drain errors. A failed commit leaves
+either pending work or a final receipt, so
+recovery can never apply the same row twice. An unexpected worker exit
+closes admission and reports undelivered outcomes as unknown. Shutdown
+closes admission and joins the worker. A retained exact retry may read its
+earlier outcome after a same-generation stop or writer fault.
 
 Public numeric ids use `INTEGER PRIMARY KEY AUTOINCREMENT`. Ordinary `INTEGER PRIMARY
 KEY` can reuse a deleted high rowid and break replay cursors. Never reset sqlite_sequence

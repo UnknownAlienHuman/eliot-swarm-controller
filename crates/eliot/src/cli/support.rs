@@ -757,6 +757,104 @@ pub(crate) fn wait_deadline(seconds: u64) -> Result<Instant, Failure> {
         .ok_or_else(|| Failure::new(2, "--timeout-seconds is too large"))
 }
 
+/// A deferred launch has an intent but no linked input until arbitration.
+pub(super) async fn finish_launch(
+    data_dir: &Path,
+    submitted: CommandSubmitResponse,
+    wait: bool,
+    has_prompt: bool,
+    deadline: Instant,
+    json_output: bool,
+) -> Result<u8, Failure> {
+    if let Some(receipt) = submitted
+        .outcome
+        .as_ref()
+        .and_then(|value| value.get("task"))
+    {
+        let task: eliot_core::api::TaskMutationResponse =
+            serde_json::from_value(receipt.clone())
+                .map_err(|_| Failure::new(4, "managed launch returned an invalid Task receipt"))?;
+        print_value(&json!(task), json_output);
+        return Ok(0);
+    }
+    let submit_exit = response_exit_code(submitted.state);
+    if matches!(submit_exit, 1 | 3 | 4) {
+        print_value(&submit_value(&submitted)?, json_output);
+        return Ok(submit_exit);
+    }
+
+    let root_id = &submitted.command_id;
+    let queued = submitted
+        .outcome
+        .as_ref()
+        .and_then(|value| value.get("launch_intent"));
+    if let Some(intent) = queued {
+        if !wait {
+            print_value(intent, json_output);
+            return Ok(0);
+        }
+        let request = SwarmWaitRequest::new(vec![root_id.clone()], Vec::new(), "all", 0);
+        let settled = WaitClient::Caller(data_dir)
+            .wait_set(request, deadline)
+            .await?;
+        if !settled.is_some_and(|reply| reply.completed) {
+            return Err(super::waits::unsettled(root_id, "launch queued"));
+        }
+        let view: eliot_core::api::LaunchIntentView = wait_read(
+            eliot_client::client_call_typed(
+                data_dir,
+                "launch.intent.get",
+                &eliot_core::api::LaunchIntentGetRequest {
+                    id: root_id.clone(),
+                },
+            ),
+            deadline,
+            root_id,
+            "launch intent read unavailable",
+        )
+        .await?;
+        if view.id != *root_id {
+            return Err(Failure::new(4, "launch intent response id differs"));
+        }
+        if view.state == eliot_core::api::LaunchIntentState::Rejected {
+            print_value(&json!(view), json_output);
+            return Ok(3);
+        }
+        if view.command_id.as_ref() != Some(root_id) {
+            return Err(super::waits::unsettled(
+                root_id,
+                "launch command is not yet confirmed",
+            ));
+        }
+    }
+    if !wait {
+        let command = wait_for_command(data_dir, root_id, deadline).await?;
+        let exit_code = response_exit_code(command.state);
+        print_value(&command_value(command)?, json_output);
+        return Ok(exit_code);
+    }
+
+    let (completed, exit_code) = if has_prompt {
+        let queued_link = queued.map(|_| format!("{root_id}/send"));
+        let linked = submitted
+            .linked_command
+            .as_deref()
+            .or(queued_link.as_deref())
+            .ok_or_else(|| Failure::new(4, "launch response omitted its linked input command"))?;
+        let turn = wait_for_linked_turn(data_dir, root_id, linked, deadline).await?;
+        let exit_code = turn_exit_code(&turn);
+        (turn_value(turn)?, exit_code)
+    } else {
+        // Promptless launch carries no turn to judge: readiness is
+        // the root command applying, not a turn outcome.
+        let command = wait_for_command(data_dir, root_id, deadline).await?;
+        let exit_code = response_exit_code(command.state);
+        (command_value(command)?, exit_code)
+    };
+    print_value(&completed, json_output);
+    Ok(exit_code)
+}
+
 /// Wait server-side until the command is terminal and return its record. A
 /// command bound to a turn completes only when that turn does.
 pub(crate) async fn wait_for_command(

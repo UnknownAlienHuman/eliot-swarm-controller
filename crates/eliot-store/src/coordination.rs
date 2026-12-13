@@ -527,7 +527,7 @@ pub const MAX_VAR_WRITE_GROUP: usize = 64;
 
 /// One Owner submission audit fact travelling with a variable write so the
 /// write and its audit share a single FULL-WAL commit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VarSetAudit {
     pub method: String,
     pub mutation_id: Option<String>,
@@ -535,18 +535,23 @@ pub struct VarSetAudit {
 }
 
 /// One queued variable write with its optional Owner audit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GroupedVarSet {
     pub principal: String,
     pub request: VarSetRequest,
     pub audit: Option<VarSetAudit>,
 }
 
-/// One grouped outcome: the write's own result plus its committed audit
-/// event, if any. Refused and retained items keep an audit but no new
-/// variable event; nothing is published before the outer COMMIT.
+pub enum VarSetAdmission {
+    New,
+    Pending,
+    Retained(VarSetResponse),
+}
+
+/// Final result and events for one durable intent, after group commit.
 #[derive(Debug)]
 pub struct VarSetGroupOutcome {
+    pub id: String,
     pub result: Result<Change<VarSetResponse>>,
     pub audit: Option<Event>,
 }
@@ -1713,7 +1718,16 @@ impl Store {
         self.ensure_committed_reads()?;
         let prepared = self.prepare_var_set(principal, request)?;
         if let Some(retained) = self.replay_retained_var_set(principal, request, &prepared)? {
-            return Ok(retained);
+            return match retained {
+                VarSetAdmission::Retained(value) => Ok(Change {
+                    value,
+                    events: Vec::new(),
+                }),
+                _ => Err(Error::new(
+                    ErrorCode::AdmissionUnknown,
+                    "variable write is pending",
+                )),
+            };
         }
         self.require_var_write_live(principal)?;
         self.ensure_writer_healthy()?;
@@ -1722,142 +1736,126 @@ impl Store {
         result
     }
 
-    /// Group already ordered variable writes under one FULL-WAL commit. Each
-    /// request retains its own idempotency/CAS outcome; no result or event is
-    /// visible before the outer commit. A persistence error rolls back all new
-    /// writes and faults the writer. Retained retries remain readable when faulted.
-    ///
-    /// Every item carrying an audit records exactly one `owner.submitted`
-    /// fact in the same commit, before its own write: admitted, refused and
-    /// retained attempts are all audited once, in FIFO order, and receipts
-    /// still leave only after the commit. An unconfirmed outer commit
-    /// resolves every item by its original id.
-    pub fn var_set_group(&mut self, writes: &[GroupedVarSet], now: i64) -> Vec<VarSetGroupOutcome> {
-        if writes.is_empty() || writes.len() > MAX_VAR_WRITE_GROUP {
-            return writes
-                .iter()
-                .map(|_| VarSetGroupOutcome {
-                    result: Err(Error::new(
-                        ErrorCode::Invalid,
-                        "variable write group exceeds bound",
-                    )),
-                    audit: None,
-                })
-                .collect();
+    /// Reserve the shared mutation ID and the complete, authenticated input
+    /// before handing the request to the variable worker.
+    pub fn enqueue_var_set(&mut self, write: &GroupedVarSet, now: i64) -> Result<VarSetAdmission> {
+        self.ensure_committed_reads()?;
+        let GroupedVarSet {
+            principal, request, ..
+        } = write;
+        let prepared = self.prepare_var_set(principal, request)?;
+        if let Some(retained) = self.replay_retained_var_set(principal, request, &prepared)? {
+            return Ok(retained);
         }
-        let mut replies: Vec<Option<VarSetGroupOutcome>> = Vec::with_capacity(writes.len());
-        let mut pending = Vec::new();
-        for (index, write) in writes.iter().enumerate() {
+        self.require_var_write_live(principal)?;
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            validate_external_call_id(&tx, &request.id, now)?;
+            super::project_assignment::authorize_coordination(&tx, principal, None)?;
+            super::insert_write_tx(
+                &tx,
+                &request.id,
+                principal,
+                super::PENDING_VAR_SET,
+                &prepared.payload_digest,
+                &encode_json(write)?,
+                now,
+            )?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(VarSetAdmission::New)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    /// Both startup and the live worker consume the same durable FIFO. The
+    /// one writer rechecks authority and the resolved scope at application.
+    pub fn drain_var_write_group(&mut self, now: i64) -> Result<Vec<VarSetGroupOutcome>> {
+        self.ensure_writer_healthy()?;
+        let result = self.drain_var_write_group_inner(now);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    fn drain_var_write_group_inner(&mut self, now: i64) -> Result<Vec<VarSetGroupOutcome>> {
+        let pending = super::pending_var_writes(&self.connection)?;
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batch = Vec::with_capacity(pending.len());
+        for (write, digest) in pending {
             let prepared = self
-                .ensure_committed_reads()
-                .and_then(|()| self.prepare_var_set(&write.principal, &write.request));
-            match prepared.and_then(|prepared| {
-                let retained =
-                    self.replay_retained_var_set(&write.principal, &write.request, &prepared)?;
-                Ok((prepared, retained))
-            }) {
-                Ok((_, Some(retained))) => replies.push(Some(VarSetGroupOutcome {
-                    result: Ok(retained),
-                    audit: None,
-                })),
-                Ok((prepared, None)) => match self.require_var_write_live(&write.principal) {
-                    Ok(()) => {
-                        pending.push((index, prepared));
-                        replies.push(None);
+                .prepare_var_set(&write.principal, &write.request)
+                .and_then(|prepared| {
+                    self.require_var_write_live(&write.principal)?;
+                    if prepared.payload_digest != digest {
+                        return Err(Error::new(
+                            ErrorCode::StaleAssignment,
+                            "variable scope changed after admission",
+                        ));
                     }
-                    Err(error) => replies.push(Some(VarSetGroupOutcome {
-                        result: Err(error),
-                        audit: None,
-                    })),
-                },
-                Err(error) => replies.push(Some(VarSetGroupOutcome {
-                    result: Err(error),
-                    audit: None,
-                })),
-            }
+                    Ok(prepared)
+                });
+            batch.push((write, prepared));
         }
-        let needs_commit = !pending.is_empty() || writes.iter().any(|write| write.audit.is_some());
-        if needs_commit {
-            let result = (|| {
-                self.ensure_writer_healthy()?;
-                let tx = self
-                    .connection
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(sql_error!())?;
-                let mut changes = Vec::with_capacity(pending.len());
-                let mut audits = Vec::new();
-                let mut pending = pending.into_iter().peekable();
-                for (index, write) in writes.iter().enumerate() {
-                    // The audit lands before the item's own write and outside
-                    // its savepoint, so refused and retained attempts keep
-                    // their attempted-submission fact. An audit failure aborts
-                    // the group: a write must not commit without its audit.
-                    if let Some(audit) = &write.audit {
-                        let event = owner_submission_event_tx(
-                            &tx,
-                            &audit.method,
-                            audit.mutation_id.as_deref(),
-                            &audit.process,
-                            now,
-                        )?;
-                        audits.push((index, event));
-                    }
-                    if pending
-                        .peek()
-                        .is_some_and(|(pending_index, _)| *pending_index == index)
-                    {
-                        let (_, prepared) = pending.next().expect("a peeked pending write exists");
-                        // A rejected CAS/id binding affects only this caller. Any
-                        // persistence failure instead aborts the entire group.
-                        tx.execute_batch("SAVEPOINT variable_write")
-                            .map_err(sql_error!())?;
-                        let change =
-                            Self::var_set_tx(&tx, &write.principal, &write.request, &prepared, now);
-                        if let Err(error) = &change {
-                            if error.code == ErrorCode::Internal {
-                                return Err(error.clone());
-                            }
-                            tx.execute_batch("ROLLBACK TO variable_write")
-                                .map_err(sql_error!())?;
-                        }
-                        tx.execute_batch("RELEASE variable_write")
-                            .map_err(sql_error!())?;
-                        changes.push((index, change));
-                    }
-                }
-                commit_transaction(tx, &self.write_faulted)?;
-                Ok((changes, audits))
-            })();
-            self.fault_on_persistence_error(&result);
-            match result {
-                Ok((changes, audits)) => {
-                    for (index, change) in changes {
-                        replies[index] = Some(VarSetGroupOutcome {
-                            result: change,
-                            audit: None,
-                        });
-                    }
-                    for (index, event) in audits {
-                        replies[index]
-                            .as_mut()
-                            .expect("every audited item has an outcome")
-                            .audit = Some(event);
-                    }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        let mut outcomes = Vec::with_capacity(batch.len());
+        for (write, prepared) in batch {
+            let audit = write
+                .audit
+                .map(|audit| {
+                    owner_submission_event_tx(
+                        &tx,
+                        &audit.method,
+                        audit.mutation_id.as_deref(),
+                        &audit.process,
+                        now,
+                    )
+                })
+                .transpose()?;
+            tx.execute_batch("SAVEPOINT variable_write")
+                .map_err(sql_error!())?;
+            let result = prepared.and_then(|prepared| {
+                Self::apply_var_set_tx(&tx, &write.principal, &write.request, &prepared, now)
+            });
+            let (method, receipt) = match &result {
+                Ok(change) => (VAR_SET_METHOD, encode_json(&change.value)?),
+                Err(error)
+                    if error.is_persistence_failure()
+                        || matches!(
+                            error.code,
+                            ErrorCode::Busy
+                                | ErrorCode::Internal
+                                | ErrorCode::Unknown
+                                | ErrorCode::Unavailable
+                        ) =>
+                {
+                    return Err(error.clone());
                 }
                 Err(error) => {
-                    for reply in replies.iter_mut().filter(|reply| reply.is_none()) {
-                        *reply = Some(VarSetGroupOutcome {
-                            result: Err(error.clone()),
-                            audit: None,
-                        });
-                    }
+                    tx.execute_batch("ROLLBACK TO variable_write")
+                        .map_err(sql_error!())?;
+                    (super::REJECTED_VAR_SET, encode_json(error)?)
                 }
-            }
+            };
+            tx.execute_batch("RELEASE variable_write")
+                .map_err(sql_error!())?;
+            super::settle_var_write_tx(&tx, &write.request.id, method, &receipt, now)?;
+            outcomes.push(VarSetGroupOutcome {
+                id: write.request.id,
+                result,
+                audit,
+            });
         }
-        replies
-            .into_iter()
-            .map(|reply| reply.expect("every grouped request has an outcome"))
-            .collect()
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(outcomes)
     }
 
     /// Encoded variable scope for a principal without reading any value.
@@ -2029,7 +2027,7 @@ impl Store {
         principal: &str,
         request: &VarSetRequest,
         prepared: &PreparedVarSet,
-    ) -> Result<Option<Change<VarSetResponse>>> {
+    ) -> Result<Option<VarSetAdmission>> {
         if command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -2041,24 +2039,33 @@ impl Store {
             &request.id,
             "variable write id is already used by a completion digest",
         )?;
-        let Some(retained) = retained_write_binding(
-            &self.connection,
-            principal,
-            &request.id,
-            VAR_SET_METHOD,
-            &prepared.payload_digest,
-            "variable write id is bound to another principal, method, or payload",
-        )?
+        let Some((owner, method, digest, result)) = write_binding(&self.connection, &request.id)?
         else {
             return Ok(None);
         };
-        let value = serde_json::from_str::<VarSetResponse>(&retained)
-            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
-        request.validate_response(&value)?;
-        Ok(Some(Change {
-            value,
-            events: Vec::new(),
-        }))
+        if owner != principal
+            || digest != prepared.payload_digest
+            || !matches!(
+                method.as_str(),
+                VAR_SET_METHOD | super::PENDING_VAR_SET | super::REJECTED_VAR_SET
+            )
+            || (principal == "owner"
+                && super::remote_receipt_on(&self.connection, &request.id, &method)?)
+        {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "variable write id is bound to another principal, method, or payload",
+            ));
+        }
+        match method.as_str() {
+            super::PENDING_VAR_SET => Ok(Some(VarSetAdmission::Pending)),
+            super::REJECTED_VAR_SET => Err(super::decode_typed_json(&result)?),
+            _ => {
+                let value = super::decode_typed_json(&result)?;
+                request.validate_response(&value)?;
+                Ok(Some(VarSetAdmission::Retained(value)))
+            }
+        }
     }
 
     /// Release a claimed notice whose notice command was never admitted, so a
@@ -2870,50 +2877,31 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let change = Self::var_set_tx(&tx, principal, request, prepared, now)?;
+        validate_external_call_id(&tx, &request.id, now)?;
+        let change = Self::apply_var_set_tx(&tx, principal, request, prepared, now)?;
+        retain_write_tx(
+            &tx,
+            &request.id,
+            principal,
+            VAR_SET_METHOD,
+            &prepared.payload_digest,
+            &serde_json::to_value(&change.value)
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
+            now,
+        )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(change)
     }
 
-    fn var_set_tx(
+    fn apply_var_set_tx(
         tx: &Transaction<'_>,
         principal: &str,
         request: &VarSetRequest,
         prepared: &PreparedVarSet,
         now: i64,
     ) -> Result<Change<VarSetResponse>> {
-        let payload_digest = &prepared.payload_digest;
         let encoded_scope = &prepared.encoded_scope;
         let encoded_value = &prepared.encoded_value;
-        if command_binding(tx, &request.id)?.is_some() {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "variable write id is already used by a command",
-            ));
-        }
-        crate::ensure_no_digest_id(
-            tx,
-            &request.id,
-            "variable write id is already used by a completion digest",
-        )?;
-        if let Some(retained) = retained_write_binding(
-            tx,
-            principal,
-            &request.id,
-            VAR_SET_METHOD,
-            payload_digest,
-            "variable write id is bound to another principal, method, or payload",
-        )? {
-            let value = serde_json::from_str::<VarSetResponse>(&retained)
-                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
-            request.validate_response(&value)?;
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
-        }
-        validate_external_call_id(tx, &request.id, now)?;
-
         super::project_assignment::authorize_coordination(tx, principal, None)?;
         let definition = VarDefinitionArgs {
             scope: request.scope.clone(),
@@ -2932,16 +2920,6 @@ impl Store {
             now,
         )?;
         request.validate_response(&value)?;
-        retain_write_tx(
-            tx,
-            &request.id,
-            principal,
-            VAR_SET_METHOD,
-            payload_digest,
-            &serde_json::to_value(&value)
-                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
-            now,
-        )?;
         Ok(Change {
             value,
             events: vec![event],

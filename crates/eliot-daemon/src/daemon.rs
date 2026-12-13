@@ -51,11 +51,8 @@ fn nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
-const MAX_CLIENTS: usize = 128;
-const MAX_OVERLOAD_RESPONDERS: usize = 8;
 const ACCEPT_FAILURE_LIMIT: u32 = 20;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(35);
-const OVERLOAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound for one server-side response write. A peer that stops reading must
 /// not hold its connection task past this deadline: the task ends and finishes
 /// response bookkeeping while the committed result stays readable by retry.
@@ -467,7 +464,6 @@ struct DaemonRuntime {
 struct DaemonSupervision {
     store: crate::rpc_latency::StoreHandle,
     connections: JoinSet<()>,
-    overload_responders: JoinSet<()>,
     progress: watch::Receiver<u64>,
     workers: JoinSet<()>,
     worker_stop: watch::Sender<bool>,
@@ -747,6 +743,7 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
+    store.recover_var_writes(&bus).await?;
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_recovery::Reconcile {
@@ -1156,7 +1153,6 @@ async fn spawn_workers(
     Ok(DaemonSupervision {
         store,
         connections,
-        overload_responders: JoinSet::new(),
         progress,
         workers,
         worker_stop,
@@ -1222,7 +1218,6 @@ async fn supervise(
         cloud_mcp_tasks,
         progress,
         connections,
-        overload_responders,
         ..
     } = &mut supervision;
     let router = router.clone();
@@ -1236,6 +1231,10 @@ async fn supervise(
         .map(AclCheck::new)
         .collect();
     let outcome = 'serve: loop {
+        // Reap the whole ready set even when accept stays continuously ready.
+        while let Some(joined) = connections.try_join_next() {
+            report_connection_exit(&policy, joined);
+        }
         match router.should_exit().await {
             Ok(true) => break Ok(()),
             Ok(false) => {}
@@ -1287,17 +1286,11 @@ async fn supervise(
                     Ok(stream) => {
                         let accepted_at = Instant::now();
                         accept_failures = 0;
-                        if connections.len() < MAX_CLIENTS {
-                            let router = router.clone();
-                            let policy = Arc::clone(&policy);
-                            connections.spawn(async move {
-                                serve_connection(stream, router, policy, accepted_at).await;
-                            });
-                        } else if overload_responders.len() < MAX_OVERLOAD_RESPONDERS {
-                            // Refuse before routing. With both budgets spent,
-                            // dropping the stream closes it without a task.
-                            overload_responders.spawn(reply_overloaded(stream));
-                        }
+                        let router = router.clone();
+                        let policy = Arc::clone(&policy);
+                        connections.spawn(async move {
+                            serve_connection(stream, router, policy, accepted_at).await;
+                        });
                     }
                     Err(error) => {
                         if router.is_force_requested() {
@@ -1444,33 +1437,8 @@ async fn supervise(
                     None => {}
                 }
             }
-            joined = connections.join_next(), if !connections.is_empty() => {
-                if matches!(joined, Some(Err(_))) {
-                    let error = Error::new(
-                        ErrorCode::ConnectionTaskFailed,
-                        "RPC connection task panicked or was cancelled",
-                    );
-                    logging::record(
-                        &policy,
-                        "daemon.connection_task_failed",
-                        &[
-                            ("producer", "daemon.ipc_connection"),
-                            ("method", "rpc.connection.join"),
-                        ],
-                        Some(&error),
-                    );
-                }
-                let _ = joined;
-            }
-            joined = overload_responders.join_next(), if !overload_responders.is_empty() => {
-                if matches!(joined, Some(Err(_))) {
-                    logging::record(
-                        &policy,
-                        "daemon.ipc_overload_task_failed",
-                        &[("producer", "daemon.ipc_listener"), ("method", "ipc.overload.join")],
-                        Some(&Error::new(ErrorCode::ConnectionTaskFailed, "IPC overload responder panicked or was cancelled")),
-                    );
-                }
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                report_connection_exit(&policy, joined);
             }
             signal = tokio::signal::ctrl_c() => {
                 if let Err(error) = signal {
@@ -1561,7 +1529,6 @@ async fn shutdown_supervision(
         cloud_mcp_tasks,
         recovery,
         connections,
-        overload_responders,
         ..
     } = &mut supervision;
     let router = router.clone();
@@ -1637,9 +1604,7 @@ async fn shutdown_supervision(
     recovery.abort_all();
     while recovery.join_next().await.is_some() {}
     connections.abort_all();
-    overload_responders.abort_all();
     while connections.join_next().await.is_some() {}
-    while overload_responders.join_next().await.is_some() {}
     monitor_stop.send_replace(true);
     let shutdown = timeout(MONITOR_SHUTDOWN_GRACE, async {
         while let Some(joined) = monitor_tasks.join_next().await {
@@ -1701,44 +1666,24 @@ async fn serve_connection(
     .await;
 }
 
-/// Refuse one connection past the client limit without reading it into the
-/// Router: the frame is decoded only to echo its id back with a typed
-/// retryable error, so the caller can retry knowing nothing was admitted.
-async fn reply_overloaded(stream: IpcStream) {
-    let mut framed = Framed::new(
-        stream,
-        LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES.saturating_sub(1)),
-    );
-    let incoming = timeout_at(Instant::now() + OVERLOAD_READ_TIMEOUT, framed.next()).await;
-    let response = match incoming {
-        Ok(Some(Ok(line))) if line.len().saturating_add(1) <= MAX_RPC_FRAME_BYTES => {
-            match decode_request(&line) {
-                Ok(request) => RpcResponse::failure(
-                    request.id,
-                    RpcError {
-                        code: -32000,
-                        message: "daemon is at its connection limit; retry the call".to_owned(),
-                        data: Some(json!({"code": "busy"})),
-                    },
-                ),
-                Err((id, error)) => RpcResponse::failure(id, error),
-            }
-        }
-        Ok(Some(Ok(_))) => RpcResponse::failure(
-            Value::Null,
-            RpcError {
-                code: -32600,
-                message: "request frame exceeds the 4 MiB limit".to_owned(),
-                data: Some(json!({"code": "frame_too_large"})),
-            },
-        ),
-        _ => return,
-    };
-    let frame = match serde_json::to_string(&response) {
-        Ok(frame) if frame.len().saturating_add(1) <= MAX_RPC_FRAME_BYTES => frame,
-        _ => return,
-    };
-    send_response_frame(&mut framed, frame, RESPONSE_WRITE_TIMEOUT).await;
+fn report_connection_exit(
+    policy: &SecretPolicy,
+    joined: std::result::Result<(), tokio::task::JoinError>,
+) {
+    if joined.is_err() {
+        logging::record(
+            policy,
+            "daemon.connection_task_failed",
+            &[
+                ("producer", "daemon.ipc_connection"),
+                ("method", "rpc.connection.join"),
+            ],
+            Some(&Error::new(
+                ErrorCode::ConnectionTaskFailed,
+                "RPC connection task panicked or was cancelled",
+            )),
+        );
+    }
 }
 
 /// Resolve when the peer that sent this request goes away. A connection
