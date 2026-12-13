@@ -336,7 +336,8 @@ impl DesktopApp {
                     controls::text(
                         "Triggers create Tasks or send messages through ordinary admission. Edit the complete accepted definition as JSON. Saves use the revision shown below.",
                         tokens::text::BODY,
-                    ),
+                    )
+                    .text_wrapping(TextWrapping::Wrap),
                 )],
             ),
         ));
@@ -407,6 +408,14 @@ impl DesktopApp {
                 )
             })
             .collect();
+        let checkpoints = if checkpoints.is_empty() && self.triggers.loaded() {
+            vec![KeyedView::new(
+                "none",
+                page_ui::quiet("No accepted trigger has run or been scheduled yet."),
+            )]
+        } else {
+            checkpoints
+        };
         items.push(KeyedView::new(
             "checkpoints",
             page_ui::panel(
@@ -457,7 +466,9 @@ impl DesktopApp {
                     tokens::spacing::SM,
                     vec![KeyedView::new(
                         "text",
-                        controls::text(status, tokens::text::BODY),
+                        controls::text(status, tokens::text::BODY)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .is_text_selection_enabled(true),
                     )],
                 ),
             ));
