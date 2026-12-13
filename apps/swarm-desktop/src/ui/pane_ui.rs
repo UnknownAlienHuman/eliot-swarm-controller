@@ -1670,64 +1670,64 @@ impl DesktopApp {
         let facts = facts.join(" \u{b7} ");
 
         let whole = shown.is_ok() && !file.truncated;
-        let actions = toolbar(
-            vec![
-                KeyedView::new(
-                    "open",
-                    controls::outlined()
-                        .is_enabled(state != "Deleted")
-                        .automation_name(format!("Open {path} in Notepad"))
-                        .on_click(
-                            context.message(Message::Pane(PaneMsg::OpenFile(path.to_owned()))),
-                        )
-                        .content(controls::icon_label(
-                            controls::glyph::EXTERNAL,
-                            "Open in Notepad",
-                        ))
-                        .tooltip(if state == "Deleted" {
-                            "The file is deleted"
-                        } else {
-                            "Open as text in Windows Notepad"
-                        }),
-                ),
-                KeyedView::new(
-                    "folder",
-                    controls::text_button()
-                        .automation_name(format!("Show {path} in File Explorer"))
-                        .on_click(
-                            context.message(Message::Pane(PaneMsg::OpenFolder(path.to_owned()))),
-                        )
-                        .content(controls::icon_label(
-                            controls::glyph::OPEN_FOLDER,
-                            "Open folder",
-                        )),
-                ),
-                KeyedView::new(
-                    "copy-path",
-                    controls::text_button()
-                        .automation_name(format!("Copy the path {path}"))
-                        .on_click(
-                            context.message(Message::Pane(PaneMsg::CopyPath(path.to_owned()))),
-                        )
-                        .content(controls::icon_label(controls::glyph::COPY, "Copy path")),
-                ),
-                KeyedView::new(
-                    "copy-diff",
-                    controls::text_button()
-                        .is_enabled(whole)
-                        .automation_name(if whole {
-                            format!("Copy the diff of {path}")
-                        } else {
-                            format!("Copy diff: {path} has no whole patch here")
-                        })
-                        .on_click(
-                            context.message(Message::Pane(PaneMsg::CopyDiff(path.to_owned()))),
-                        )
-                        .content(controls::icon_label(controls::glyph::COPY, "Copy diff")),
-                ),
-            ],
-            vec![],
-        );
+        let mut buttons = vec![
+            KeyedView::new(
+                "open",
+                controls::outlined()
+                    .is_enabled(state != "Deleted")
+                    .automation_name(format!("Open {path} in Notepad"))
+                    .on_click(context.message(Message::Pane(PaneMsg::OpenFile(path.to_owned()))))
+                    .content(controls::icon_label(
+                        controls::glyph::EXTERNAL,
+                        "Open in Notepad",
+                    ))
+                    .tooltip(if state == "Deleted" {
+                        "The file is deleted"
+                    } else {
+                        "Open as text in Windows Notepad"
+                    }),
+            ),
+            KeyedView::new(
+                "folder",
+                controls::text_button()
+                    .automation_name(format!("Show {path} in File Explorer"))
+                    .on_click(context.message(Message::Pane(PaneMsg::OpenFolder(path.to_owned()))))
+                    .content(controls::icon_label(
+                        controls::glyph::OPEN_FOLDER,
+                        "Open folder",
+                    )),
+            ),
+            KeyedView::new(
+                "copy-path",
+                controls::text_button()
+                    .automation_name(format!("Copy the path {path}"))
+                    .on_click(context.message(Message::Pane(PaneMsg::CopyPath(path.to_owned()))))
+                    .content(controls::icon_label(controls::glyph::COPY, "Copy path")),
+            ),
+            KeyedView::new(
+                "copy-diff",
+                controls::text_button()
+                    .is_enabled(whole)
+                    .automation_name(if whole {
+                        format!("Copy the diff of {path}")
+                    } else {
+                        format!("Copy diff: {path} has no whole patch here")
+                    })
+                    .on_click(context.message(Message::Pane(PaneMsg::CopyDiff(path.to_owned()))))
+                    .content(controls::icon_label(controls::glyph::COPY, "Copy diff")),
+            ),
+        ];
+        // Four buttons do not fit one line of the narrow pane (the last was
+        // cut off): there the copy actions take a second line.
+        let actions: View = if self.pane_wide() {
+            toolbar(buttons, vec![])
+        } else {
+            let copies = buttons.split_off(2);
+            StackPanel::new()
+                .spacing(tokens::spacing::SM)
+                .children((toolbar(buttons, vec![]), toolbar(copies, vec![])))
+                .into()
+        };
 
         let mut parts: Vec<KeyedView> = vec![
             KeyedView::new(
