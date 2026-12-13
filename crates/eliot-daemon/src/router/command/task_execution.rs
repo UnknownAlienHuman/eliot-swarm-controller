@@ -1457,7 +1457,12 @@ impl Router {
             .task_control_journal
             .stop_committed
             .subscribe();
-        let mut send = std::pin::pin!(self.inner.plugin_host.send_task_input(&turn_op_id, &input));
+        let stop_id = card.is_none().then(operation_id);
+        let mut send = std::pin::pin!(self.inner.plugin_host.send_task_turn(
+            &turn_op_id,
+            &input,
+            stop_id.as_deref()
+        ));
         let outcome = tokio::select! {
             outcome = &mut send => outcome,
             _ = self.wait_for_task_send_end(scope, &mut events, &mut stops) => {
@@ -1481,47 +1486,29 @@ impl Router {
                     .await;
             }
         };
-        let turn_id = match outcome {
-            // New edits commit from the existing source receipt. Leave the
-            // successful transport response available only as native evidence.
-            Ok(_) if card.is_some() => return Ok(()),
-            Ok(turn_id) => turn_id,
-            Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
-            Err(error) => {
-                self.inner.store.lock().await.note_task_turn_send_failure(
-                    &input,
-                    &turn_op_id,
-                    error.code == ErrorCode::NativeNotDispatched,
-                    now_ms(),
-                )?;
-                if error.code == ErrorCode::NativeNotDispatched {
-                    return self
-                        .defer_task_intent(
-                            scope,
-                            TaskIntentWork::Dispatch,
-                            "task.revision_turn_deferred",
-                            &error,
-                        )
-                        .await;
-                }
+        match outcome {
+            Ok(_) => Ok(()),
+            Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => Ok(()),
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                self.defer_task_intent(
+                    scope,
+                    TaskIntentWork::Dispatch,
+                    "task.revision_turn_deferred",
+                    &error,
+                )
+                .await
+            }
+            Err(error) if error.code == ErrorCode::Unknown => {
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "task.revision_turn_unconfirmed",
                     &[],
                     Some(&error),
                 );
-                return Ok(());
+                Ok(())
             }
-        };
-        let change = self.inner.store.lock().await.record_task_turn(
-            scope,
-            &turn_op_id,
-            &turn_id,
-            &operation_id(),
-            now_ms(),
-        )?;
-        self.publish_locked(&change.events);
-        Ok(())
+            Err(error) => Err(error),
+        }
     }
 
     async fn defer_conflict_port(&self, scope: &CommandScope, error: &Error) -> Result<()> {

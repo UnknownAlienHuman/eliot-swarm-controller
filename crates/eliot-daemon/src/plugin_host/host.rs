@@ -12,6 +12,7 @@ mod process_exit;
 mod protocol;
 mod recovery;
 mod restart;
+mod runtime_call;
 #[cfg(any(windows, target_os = "linux"))]
 mod runtime_retirement;
 mod source_gaps;
@@ -36,10 +37,12 @@ use actor::run_agent_inner;
 use dispatch::*;
 use environment::*;
 use instance_dir::*;
-use launch::*;
+#[cfg(target_os = "linux")]
+use launch::is_retained_runtime;
 use process_exit::*;
 use protocol::*;
 use recovery::*;
+use runtime_call::read_runtime_start;
 use source_gaps::*;
 use source_intake::serve_plugin_requests;
 use source_reader::*;

@@ -346,7 +346,6 @@ fn validate_runtime_start(
     binding: Option<&eliot_plugin::peer::journal::Binding>,
     request: &RpcRequest,
 ) -> Result<()> {
-    use eliot_plugin::peer::journal::Binding;
     let Some(binding) = binding else {
         return Ok(());
     };
@@ -463,9 +462,17 @@ impl CodexPlugin {
                 json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":manifest}),
             );
         }
-        if let Some(session) = &self.task_session
-            && eliot_plugin::peer::journal::Binding::from(&session.start_scope) == offered
-        {
+        if let Some(session) = self.task_start_subject(&offered) {
+            // A pinned identity alone cannot acknowledge start or authorize input.
+            if session.event_actor.is_none() {
+                return match view {
+                    RuntimeStartView::Identity => Ok(Value::Null),
+                    RuntimeStartView::Replay => Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Codex Task thread is retained but start readiness is unconfirmed",
+                    )),
+                };
+            }
             return Ok(
                 json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir, "manifest":manifest}),
             );

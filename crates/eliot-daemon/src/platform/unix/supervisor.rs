@@ -33,6 +33,13 @@ const MAX_ENVIRONMENT: usize = 256;
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGNAL_GRACE: Duration = Duration::from_secs(10);
+const RUNTIME_CLEANUP_BOUND: Duration = Duration::from_secs(2);
+
+struct RuntimeChild {
+    child: Child,
+    group: Option<super::ProcessGroupIdentity>,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,7 +142,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
     let mut handoff: Option<Handoff> = None;
     let mut restart_budget = DaemonRestartBudget::default();
     let mut daemon: Option<Child> = None;
-    let mut runtimes: Vec<Child> = Vec::new();
+    let mut runtimes: Vec<RuntimeChild> = Vec::new();
     let mut retry_at = tokio::time::Instant::now();
     let mut restart_delay = Duration::from_millis(250);
     let mut stopping = false;
@@ -231,7 +238,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
             _ = poll.tick() => {
                 owner_stop_pending |= owner_stop_marker(&root)
                     .is_some_and(|marker| Some(marker) != prior_owner_stop);
-                reap(&mut runtimes)?;
+                reap(&mut runtimes).await;
                 if daemon.is_none() && owner_stop_pending {
                     stopping = true;
                 }
@@ -368,12 +375,13 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
             }
             // The durable owner-stop path is an explicit all-runtime stop.
             // Container shutdown itself also ends the PID namespace.
-            for child in &mut runtimes {
-                let _ = child.start_kill();
+            for runtime in &mut runtimes {
+                if let Some(group) = &runtime.group {
+                    let _ = super::terminate_process_group(group);
+                }
+                let _ = runtime.child.start_kill();
             }
-            for mut child in runtimes.drain(..) {
-                let _ = child.wait().await;
-            }
+            // Namespace shutdown owns any group still unproven here.
             return Ok(());
         }
     }
@@ -700,7 +708,7 @@ async fn launch_runtime(
     supervisor_birth: u64,
     root: &Path,
     executable: &Path,
-) -> Result<Option<Child>> {
+) -> Result<Option<RuntimeChild>> {
     let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
     if request.environment.len() > MAX_ENVIRONMENT
         || request.workspace.is_empty()
@@ -748,9 +756,16 @@ async fn launch_runtime(
     let mut child = command
         .spawn()
         .map_err(|error| io_error("spawn detached Runtime", error))?;
-    let Some(pid) = child.id() else {
+    let group = child
+        .id()
+        .and_then(|pid| super::capture_process_group_identity(pid).ok());
+    let Some(pid) = child.id().filter(|_| group.is_some()) else {
         let _ = child.start_kill();
-        return Ok(Some(child));
+        return Ok(Some(RuntimeChild {
+            child,
+            group,
+            cleanup: None,
+        }));
     };
     let bootstrapped = tokio::time::timeout_at(
         deadline,
@@ -764,12 +779,19 @@ async fn launch_runtime(
     )
     .await;
     if !matches!(bootstrapped, Ok(Ok(true))) {
-        signal_failed_runtime_family(&mut child, pid);
+        if let Some(identity) = &group {
+            let _ = super::terminate_process_group(identity);
+        }
+        let _ = child.start_kill();
     }
     // The supervisor's existing reaper owns the exact direct child, even on
     // failure. Leave its listener and restart polling free to run; this does
     // not report family closure or a successful launch to the daemon.
-    Ok(Some(child))
+    Ok(Some(RuntimeChild {
+        child,
+        group,
+        cleanup: None,
+    }))
 }
 
 async fn forward_runtime_bootstrap(
@@ -810,14 +832,6 @@ async fn forward_runtime_bootstrap(
         .await
         .map_err(|error| io_error("flush Runtime bootstrap", error))?;
     Ok(true)
-}
-
-/// Signal the exact process group before the direct child can be reaped.
-fn signal_failed_runtime_family(child: &mut Child, pid: u32) {
-    if let Ok(group) = super::capture_process_group_identity(pid) {
-        let _ = super::terminate_process_group(&group);
-    }
-    let _ = child.start_kill();
 }
 
 fn socket_address(root: &Path) -> Result<SocketAddr> {
@@ -899,20 +913,60 @@ fn valid_harness(harness: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn reap(children: &mut Vec<Child>) -> Result<()> {
+async fn reap(children: &mut Vec<RuntimeChild>) {
     let mut index = 0;
     while index < children.len() {
-        match children[index]
-            .try_wait()
-            .map_err(|error| io_error("observe detached Runtime root", error))?
+        let runtime = &mut children[index];
+        if runtime
+            .cleanup
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
         {
-            Some(_) => {
-                children.remove(index);
+            let cleanup = runtime.cleanup.take().expect("completed cleanup");
+            if cleanup.await.is_ok() && matches!(runtime.child.try_wait(), Ok(Some(_))) {
+                children.swap_remove(index);
+                continue;
             }
-            None => index += 1,
         }
+        if runtime.group.is_none() {
+            runtime.group = runtime
+                .child
+                .id()
+                .and_then(|pid| super::capture_process_group_identity(pid).ok());
+        }
+        if runtime.cleanup.is_none()
+            && let Some(group) = runtime.group
+            && matches!(
+                super::process_group_leader_exited_unreaped(&group),
+                Ok(true)
+            )
+        {
+            // The Child pins the group through every scan. After the cleanup
+            // window switch to observation only, keeping custody on error.
+            runtime.cleanup = Some(tokio::spawn(async move {
+                let until = tokio::time::Instant::now() + RUNTIME_CLEANUP_BOUND;
+                let _ = super::terminate_process_group(&group);
+                loop {
+                    if matches!(
+                        tokio::task::spawn_blocking(move || {
+                            super::process_group_empty_except_leader(&group)
+                        })
+                        .await,
+                        Ok(Ok(true))
+                    ) {
+                        return;
+                    }
+                    let delay = if tokio::time::Instant::now() < until {
+                        Duration::from_millis(50)
+                    } else {
+                        RUNTIME_CLEANUP_BOUND
+                    };
+                    tokio::time::sleep_until(tokio::time::Instant::now() + delay).await;
+                }
+            }));
+        }
+        index += 1;
     }
-    Ok(())
 }
 
 fn spawn_daemon(

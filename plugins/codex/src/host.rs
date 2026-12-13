@@ -53,6 +53,7 @@ use eliot_plugin::{
     PluginManifest, RpcRequest,
     native_transport::NATIVE_QUEUE_OVERFLOW_AT_EOF,
     native_transport::NativeFrameReceiver,
+    peer::journal::Binding,
     protocol::{
         AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeDeleteParams,
         NativeTurnEvidenceRequest, ProfileStoreParams, stream_sources,

@@ -483,28 +483,19 @@ impl Router {
                     self.settle_plugin_error(id, &error).await;
                     return false;
                 }
-                let expected_turn = value
-                    .get("turn_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let current = {
-                    let store = self.inner.store.lock().await;
-                    store.get_command(id)
-                };
-                match current {
-                    Ok(Some(command))
-                        if command.state == CommandState::Applied
-                            && command.turn_id.as_deref() == Some(expected_turn) => {}
-                    Ok(Some(command)) if command.state == CommandState::Unknown => {}
-                    Ok(Some(_)) => {
-                        let error = Error::new(
-                            ErrorCode::Unknown,
-                            "plugin returned without committed turn association",
-                        );
-                        self.settle_plugin_error(id, &error).await;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {}
+                let turn = value["turn_id"].as_str().unwrap_or_default();
+                let unbound = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .agent_send_ack_unbound(id, turn);
+                if matches!(unbound, Ok(true)) {
+                    let error = Error::new(
+                        ErrorCode::Unknown,
+                        "plugin returned without committed turn association",
+                    );
+                    self.settle_plugin_error(id, &error).await;
                 }
             }
             Err(error) => {

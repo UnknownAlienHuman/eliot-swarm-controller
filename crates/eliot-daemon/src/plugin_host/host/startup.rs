@@ -719,7 +719,7 @@ pub(super) async fn initialize_agent(
     client: &PluginClient,
 ) -> Result<Value> {
     let init = client
-        .call(
+        .runtime_call(
             "initialize",
             json!({
                 "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,

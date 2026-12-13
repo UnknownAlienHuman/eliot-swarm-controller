@@ -415,7 +415,7 @@ enum StartupStep<T> {
     Cancel(Option<Box<RuntimeMessage>>),
 }
 
-/// Drive one unbounded startup RPC while draining actor control messages.
+/// Drive the startup RPC while draining actor control messages.
 /// Command and snapshot traffic waits in `stashed` for the dispatch loop;
 /// Stop and daemon-force cancel the step so the caller unwinds. A full
 /// stash refuses further commands like the dispatch loop instead of
@@ -897,7 +897,7 @@ async fn start_with_archive_recovery(
         .journal
         .begin(actor.start_command.id.clone(), None, "agent.start", &params)
         .await?;
-    let start = client.call("agent.start", params).await?;
+    let start = client.runtime_call("agent.start", params).await?;
     if start["state"] != "native_session_archived" {
         return Ok(start);
     }
@@ -980,7 +980,7 @@ async fn start_with_archive_recovery(
         )
         .await?;
     client
-        .call("agent.start.continue", request)
+        .runtime_call("agent.start.continue", request)
         .await
         .map_err(|error| {
             if error.code == ErrorCode::NativeNotDispatched {
@@ -1280,7 +1280,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 command_pending = true;
                                 let client = client.clone();
                                 pending_steers.push(Box::pin(async move {
-                                    let result = client.call("agent.command", params).await;
+                                    let result = client.runtime_call("agent.command", params).await;
                                     PluginCommandCompletion { command, reply, result }
                                 }));
                             }

@@ -778,19 +778,14 @@ fn persist_turn_associated(
         )
     })?;
     require_effect_command(&command, agent_num, generation, "send", command_id)?;
-    if !matches!(
-        command.command.state,
-        CommandState::Dispatched | CommandState::Unknown
-    ) || !core::command_transition_allowed(command.state, CommandState::Applied)
-        || command.command.turn_id.is_some()
-        || command
-            .expected_turn_id
-            .as_deref()
-            .is_some_and(|expected| expected != turn_id)
+    if command
+        .expected_turn_id
+        .as_deref()
+        .is_some_and(|expected| expected != turn_id)
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "turn.started does not match an unresolved send command and expected turn",
+            "turn.started does not match the expected turn",
         ));
     }
     if native_event.kind == "turn.input_bound" {
@@ -888,20 +883,24 @@ fn persist_turn_associated(
             .map(Value::String)
             .unwrap_or(Value::Null);
     }
-    db!(apply_send_turn(
+    if !NativeSend::agent(&command.command).advance(
         tx,
-        turn_id,
-        &encode_json(&outcome)?,
+        CommandState::Applied,
+        Some(turn_id),
+        Some(&outcome),
         now,
-        command_id
-    ));
+    )? {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "turn.started does not match an unresolved send",
+        ));
+    }
     update_owner_rules_input_status(
         tx,
         agent_num,
         command_id,
         OwnerRulesDeliveryStatus::Delivered,
     )?;
-    handoff::refresh_parent_tx(tx, command_id, now)?;
     // Native acceptance starts the wake cooldown and acknowledges only
     // the inline deliveries bound to this input.
     db!(coordination::mark_notice_accepted_at_input(
@@ -955,7 +954,6 @@ fn persist_turn_unqueued(
             command.command.state,
             CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
         )
-        || !core::command_transition_allowed(command.state, CommandState::Rejected)
         || load_turn(tx, agent_num, generation, turn_id)?.is_some()
     {
         return Ok(Vec::new());
@@ -964,12 +962,15 @@ fn persist_turn_unqueued(
         "turn_id": turn_id,
         "reason": "native unqueued the send before launch; resend to retry",
     });
-    db!(reject_unqueued_send(
+    if !NativeSend::agent(&command.command).advance(
         tx,
-        &encode_json(&outcome)?,
+        CommandState::Rejected,
+        None,
+        Some(&outcome),
         now,
-        command_id
-    ));
+    )? {
+        return Ok(Vec::new());
+    }
     context::settle_send_claims_tx(tx, &command, CommandState::Rejected, now, provider_events)?;
     Ok(vec![PendingCommandEvent {
         command_id: command_id.to_owned(),

@@ -161,15 +161,26 @@ impl CodexPlugin {
         Ok(json!({"turn_id": turn_id}))
     }
 
-    pub(super) async fn task_turn_control(&self, raw: &Value) -> Result<Value> {
-        let command: TaskTurnCommand = decode(raw, "Codex Task turn control params are invalid")?;
-        command.validate()?;
+    pub(super) fn ready_task_session(&self) -> Result<&TaskSession> {
         let session = self.task_session.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
                 "Codex TaskAttempt session has not started",
             )
         })?;
+        if session.event_actor.is_none() {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex Task session is retained for readback and shutdown only",
+            ));
+        }
+        Ok(session)
+    }
+
+    pub(super) async fn task_turn_control(&self, raw: &Value) -> Result<Value> {
+        let command: TaskTurnCommand = decode(raw, "Codex Task turn control params are invalid")?;
+        command.validate()?;
+        let session = self.ready_task_session()?;
         validate_task_owner_scope(&session.start_scope, &command.scope)?;
         if command.runtime_id != session.start_scope.op_id {
             return Err(Error::new(
@@ -306,12 +317,7 @@ impl CodexPlugin {
             effort: String,
         }
         let request: Check = decode(raw, "Codex Task effort check binding is invalid")?;
-        let session = self.task_session.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::BadState,
-                "Codex TaskAttempt session has not started",
-            )
-        })?;
+        let session = self.ready_task_session()?;
         validate_task_owner_scope(&session.start_scope, &request.scope)?;
         if session.authorized_scope.rev != request.scope.rev {
             return Err(Error::new(
@@ -339,15 +345,10 @@ impl CodexPlugin {
         let params: TaskAttemptInitialSendParams =
             decode(raw, "Codex TaskAttempt initial-send params are invalid")?;
         params.validate()?;
+        let session = self.ready_task_session()?;
         if params.next_turn_op_id.is_some() {
             return self.task_detector_steer(params, peer, restart_by).await;
         }
-        let session = self.task_session.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::BadState,
-                "Codex TaskAttempt session has not started",
-            )
-        })?;
         let input_digest = eliot_core::api::inference::sha256_hex(
             json!([
                 params.text,

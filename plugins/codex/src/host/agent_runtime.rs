@@ -490,7 +490,7 @@ impl CodexPlugin {
         stop: Option<&CommandScope>,
         best_effort: bool,
     ) -> Result<Value> {
-        if let Some(mut session) = self.task_session.take() {
+        if let Some(session) = self.task_session.as_mut() {
             if let Some(stop) = stop
                 && let Err(error) = session.settle_turn_for_shutdown(stop).await
             {
@@ -499,8 +499,8 @@ impl CodexPlugin {
                 // terminate, but keep single-writer custody unless the
                 // process death is confirmed.
                 let until = Instant::now() + RPC_TIMEOUT;
-                if session.terminate_native(true, until).await.is_err() {
-                    self.task_session = Some(session);
+                if session.terminate_native(true, until).await.is_ok() {
+                    self.task_session = None;
                 }
                 return Err(error);
             }
@@ -514,16 +514,18 @@ impl CodexPlugin {
                     )
                 })?;
                 if let Some(actor) = session.event_actor.as_mut() {
-                    tokio::time::timeout_at(until, wait_task_events(Some(actor)))
+                    let drained = tokio::time::timeout_at(until, wait_task_events(Some(actor)))
                         .await
                         .map_err(|_| {
                             Error::new(ErrorCode::Unknown, "Task fact source did not drain")
-                        })?
-                        .map_err(|error| {
-                            Error::new(error.code, "Codex Task fact source failed during shutdown")
                         })?;
+                    session.event_actor = None;
+                    drained.map_err(|error| {
+                        Error::new(error.code, "Codex Task fact source failed during shutdown")
+                    })?;
                 }
             }
+            self.task_session = None;
         }
         eliot_plugin::session::shutdown_session(
             self.session.as_mut(),

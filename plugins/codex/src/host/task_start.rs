@@ -39,6 +39,13 @@ pub(super) struct TaskSession {
 }
 
 impl TaskSession {
+    fn matches_resume(launch: &TaskAttemptStartParams, scope: &str, thread: &str) -> bool {
+        launch
+            .native_session
+            .as_ref()
+            .is_none_or(|expected| expected.native_scope == scope && expected.native_ref == thread)
+    }
+
     pub(super) fn require_deadline_turn_authority(&self) -> Result<()> {
         if self.event_actor.is_none() || *self.deadline_dispatch_closed.borrow() {
             return Err(Error::new(
@@ -244,33 +251,30 @@ impl CodexPlugin {
         let params: TaskAttemptStartParams =
             decode(raw, "Codex TaskAttempt start params are invalid")?;
         let start_scope = params.scope.clone();
-        let session = Self::open_task_session(
-            self.initialized.as_ref(),
-            self.daemon_peer.as_ref(),
-            params,
-            &start_scope,
-            None,
-            None,
-            peer,
-        )
-        .await?;
-        let result =
-            json!({"native_scope": session.native_scope, "native_ref": session.native_ref});
-        self.task_session = Some(session);
-        Ok(result)
+        self.open_task_session(params, &start_scope, None, peer)
+            .await?;
+        let session = self.ready_task_session()?;
+        Ok(json!({"native_scope": session.native_scope, "native_ref": session.native_ref}))
     }
 
     async fn open_task_session(
-        initialized: Option<&Initialized>,
-        daemon_peer: Option<&watch::Receiver<Option<PeerClient>>>,
+        &mut self,
         params: TaskAttemptStartParams,
         start_scope: &CommandScope,
         retained_turn: Option<&str>,
-        previous: Option<&mut TaskSession>,
         peer: &PeerClient,
-    ) -> Result<TaskSession> {
+    ) -> Result<()> {
         params.validate()?;
-        let initialized = initialized.ok_or_else(|| not_initialized("Codex"))?;
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Codex"))?;
+        let daemon_peer = self.daemon_peer.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task daemon connection monitor is missing",
+            )
+        })?;
         let journal_root = Path::new(&initialized.instance_dir)
             .parent()
             .ok_or_else(|| {
@@ -543,7 +547,7 @@ impl CodexPlugin {
             },
         )
         .await?;
-        let principal = if let Some(previous) = previous {
+        let principal = if let Some(previous) = self.task_session.as_mut() {
             let principal =
                 prove_replacement_principal(&mut native, &route, previous.principal.as_ref())
                     .await?;
@@ -637,6 +641,84 @@ impl CodexPlugin {
         let response = client
             .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
             .await?;
+        let native_ref = response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if native_ref.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt thread response omitted its native ID",
+            ));
+        }
+        let matches_resume = TaskSession::matches_resume(&params, &native_scope, &native_ref);
+        // Keep a foreign response only for shutdown, never as a start receipt.
+        let retained_turn = retained_turn.filter(|_| matches_resume);
+        let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
+        // A replacement starts idle but keeps the previous transport's
+        // acknowledged terminal boundary, which was rechecked before resume.
+        let (commit_boundary, completed_turn) = watch::channel(retained_turn.map(str::to_owned));
+        let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
+        let (revoked, network_permission_revoked) = watch::channel(false);
+        let (retained, _available) = watch::channel(false);
+        let fact_sink = std::sync::Arc::new(TaskFactSink {
+            runtime: std::sync::Arc::new(TaskFactRuntime {
+                scope: params.scope.clone(),
+                limits: params.deadlines,
+                daemon_peer,
+                journal: journal.clone(),
+                secrets: SecretPolicy::new(secrets.iter()),
+                codex_home,
+                model_secrets: secrets.clone(),
+                progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
+                completed_turn: commit_boundary,
+                deadline_dispatch_closed: close_deadline_dispatch,
+                network_permission_revoked: revoked,
+            }),
+            sink: std::sync::Arc::new(eliot_plugin::CommitSink::new(
+                peer.clone(),
+                initialized.credential.clone(),
+            )),
+            credential: initialized.credential.clone(),
+            retained,
+        });
+        // Pin the exact subject before validating the rest of the reply or
+        // awaiting hooks and MCP. Only installing the fact actor opens input.
+        let mut previous = self.task_session.take().filter(|_| matches_resume);
+        let session = self.task_session.insert(TaskSession {
+            start_scope: start_scope.clone(),
+            authorized_scope: params.scope.clone(),
+            native_scope,
+            native_ref,
+            selected_model: selected.id.clone(),
+            selected_effort: selected.effort.clone(),
+            cyber_access_program,
+            native,
+            client,
+            principal,
+            network_permission_revoked,
+            resumed: previous
+                .as_ref()
+                .map_or(params.native_session.is_some(), |old| old.resumed),
+            last_turn: previous.as_mut().and_then(|old| old.last_turn.take()),
+            last_detector_steer: previous.and_then(|old| old.last_detector_steer),
+            launch: params,
+            event_turn,
+            completed_turn,
+            deadline_dispatch_closed,
+            event_actor: None,
+            fact_sink: fact_sink.clone(),
+        });
+        if !matches_resume {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt thread identity did not match its exact binding",
+            ));
+        }
+        let params = &session.launch;
+        let client = &session.client;
+        let native_ref = &session.native_ref;
         if params.native_session.is_some()
             && response
                 .get("thread")
@@ -659,8 +741,8 @@ impl CodexPlugin {
                     verify_sandbox(&readback, fields.permissions.as_str(), &workspace, &[])
                 })
         {
-            if native
-                .terminate(true, Instant::now() + RPC_TIMEOUT)
+            if session
+                .terminate_native(true, Instant::now() + RPC_TIMEOUT)
                 .await
                 .is_err()
             {
@@ -669,22 +751,11 @@ impl CodexPlugin {
                     "Task app-server cleanup is unconfirmed",
                 ));
             }
+            self.task_session = None;
             return Err(error);
         }
-        let native_ref = readback.thread.id;
-        if native_ref.trim().is_empty()
-            || params
-                .native_session
-                .as_ref()
-                .is_some_and(|expected| expected.native_ref != native_ref)
-        {
-            return Err(Error::new(
-                ErrorCode::NativeReadback,
-                "Codex TaskAttempt thread identity did not match its exact binding",
-            ));
-        }
         let hooks = if let Some(config) = &hook_config {
-            let mut hooks = TaskHooks::read(&client, &native_ref, config).await;
+            let mut hooks = TaskHooks::read(client, native_ref, config).await;
             if params.task_hook_surface == Some(CodexAppServer0174)
                 && let Some(expected) = params.task_hook_config
             {
@@ -711,8 +782,8 @@ impl CodexPlugin {
                 return Readiness::Unavailable;
             }
             let status = Self::read_mcp_status(
-                &client,
-                &native_ref,
+                client,
+                native_ref,
                 (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
                 Some(&server),
                 &["swarm_search", "swarm_run"],
@@ -735,94 +806,33 @@ impl CodexPlugin {
             );
             error.with_message(message)
         })?;
-        let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
-        // A replacement starts idle but keeps the previous transport's
-        // acknowledged terminal boundary, which was rechecked before resume.
-        let (commit_boundary, completed_turn) = watch::channel(retained_turn.map(str::to_owned));
-        let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
-        let (revoked, network_permission_revoked) = watch::channel(false);
-        let (retained, _available) = watch::channel(false);
-        let fact_sink = std::sync::Arc::new(TaskFactSink {
-            runtime: std::sync::Arc::new(TaskFactRuntime {
-                scope: params.scope.clone(),
-                limits: params.deadlines,
-                daemon_peer: daemon_peer.cloned().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task daemon connection monitor is missing",
-                    )
-                })?,
-                journal: journal.clone(),
-                secrets: SecretPolicy::new(secrets.iter()),
-                codex_home,
-                model_secrets: secrets.clone(),
-                progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
-                completed_turn: commit_boundary,
-                deadline_dispatch_closed: close_deadline_dispatch,
-                network_permission_revoked: revoked,
-            }),
-            sink: std::sync::Arc::new(eliot_plugin::CommitSink::new(
-                peer.clone(),
-                initialized.credential.clone(),
-            )),
-            credential: initialized.credential.clone(),
-            retained,
-        });
-        let event_actor = tokio::spawn(serve_task_facts(
+        session.event_actor = Some(tokio::spawn(serve_task_facts(
             frames,
-            native.stream_state(),
+            session.native.stream_state(),
             client.clone(),
             native_ref.clone(),
             turns,
             fact_sink.clone(),
             hooks,
-        ));
-        Ok(TaskSession {
-            start_scope: params.scope.clone(),
-            authorized_scope: params.scope.clone(),
-            native_scope: native_scope.clone(),
-            native_ref: native_ref.clone(),
-            selected_model: selected.id,
-            selected_effort: selected.effort,
-            cyber_access_program,
-            native,
-            client,
-            principal,
-            network_permission_revoked,
-            resumed: params.native_session.is_some(),
-            last_turn: None,
-            last_detector_steer: None,
-            launch: params,
-            event_turn,
-            completed_turn,
-            deadline_dispatch_closed,
-            event_actor: Some(event_actor),
-            fact_sink,
+        )));
+        Ok(())
+    }
+
+    pub(super) fn task_start_subject(&self, binding: &Binding) -> Option<&TaskSession> {
+        self.task_session.as_ref().filter(|s| {
+            &Binding::from(&s.start_scope) == binding
+                && TaskSession::matches_resume(&s.launch, &s.native_scope, &s.native_ref)
         })
     }
 
-    /// Return the exact native session retained by the original start scope.
-    /// A missing or mismatched binding is represented as null, never as proof
-    /// that the native session is absent.
+    /// Custody can retain an exact thread before Runtime readiness is proved.
     pub(super) fn task_start_readback(&self, raw: &Value) -> Result<Value> {
         let scope: CommandScope = decode(raw, "Codex Task start-readback scope is invalid")?;
         scope.validate()?;
-        let Some(session) = self.task_session.as_ref() else {
+        let Some(session) = self.task_start_subject(&Binding::from(&scope)) else {
             return Ok(Value::Null);
         };
-        if session.start_scope != scope {
-            return Ok(Value::Null);
-        }
-        serde_json::to_value(TaskNativeSession {
-            native_scope: session.native_scope.clone(),
-            native_ref: session.native_ref.clone(),
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Codex Task start readback could not be encoded",
-            )
-        })
+        Ok(json!({"native_scope": session.native_scope, "native_ref": session.native_ref}))
     }
 
     async fn replace_task_session(
@@ -859,47 +869,14 @@ impl CodexPlugin {
             )
         };
         launch.native_session = Some(native_session);
-        launch.validate()?;
-        // Own the previous slot so a failed replacement can release a retired
-        // previous instead of wedging it.
-        let mut previous = self
-            .task_session
-            .take()
-            .expect("previous session was checked above");
-        let mut replacement = match Self::open_task_session(
-            self.initialized.as_ref(),
-            self.daemon_peer.as_ref(),
-            launch,
-            &start_scope,
-            retained_turn.as_deref(),
-            Some(&mut previous),
-            peer,
-        )
-        .await
-        {
-            Ok(replacement) => replacement,
-            Err(error) => {
-                // A replacement retires the previous native and drops its fact
-                // actor midway (event_actor=None is only assigned there):
-                // retaining that dead slot would wedge sends and replaces,
-                // which require deadline turn authority, and would lie in
-                // start readback. A previous the failure never reached is
-                // restored with its live native.
-                if previous.event_actor.is_some() {
-                    self.task_session = Some(previous);
-                }
-                return Err(error);
-            }
-        };
-        replacement.start_scope = start_scope;
-        replacement.resumed = previous.resumed;
-        replacement.last_turn = previous.last_turn.take();
-        replacement.last_detector_steer = previous.last_detector_steer.take();
-        self.task_session = Some(replacement);
+        // Cancellation, including a replacement deadline, must not drop
+        // the original subject while waiting for thread/resume.
+        self.open_task_session(launch, &start_scope, retained_turn.as_deref(), peer)
+            .await?;
         Ok(self
             .task_session
             .as_mut()
-            .expect("replacement was just installed"))
+            .expect("replacement was installed"))
     }
 
     pub(super) async fn restart_task_for_input(

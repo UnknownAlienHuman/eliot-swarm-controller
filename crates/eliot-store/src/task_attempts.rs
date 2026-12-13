@@ -2895,14 +2895,6 @@ pub(super) mod runtime {
                 }
                 let revision_turn = intent.intent_kind == TaskIntentKind::RevisionChanged;
                 let retry = intent.initial_turn_state == Some(TaskDispatchState::ConfirmedAbsent);
-                if !retry
-                    && intent
-                        .initial_turn_op_id
-                        .as_deref()
-                        .is_some_and(|previous| !revision_turn || previous == turn_op_id)
-                {
-                    return Ok(None);
-                }
                 let dispatch_id = if retry && revision_turn {
                     Ulid::generate().to_string()
                 } else {
@@ -2936,17 +2928,7 @@ pub(super) mod runtime {
                     }
                     None => None,
                 };
-                let changed = tx.execute(
-                    "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
-                         turn_id=NULL,updated_at=?5
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND native_scope IS NOT NULL
-                       AND native_ref IS NOT NULL AND process_identity_json IS NOT NULL
-                       AND (turn_start_op_id IS NULL OR turn_start_state='confirmed_absent' OR ?6)",
-                    params![scope.task, scope.r#gen, scope.attempt_id, turn_op_id, now,
-                        revision_turn],
-                )
-                .map_err(sql_error!())?;
-                if changed != 1 {
+                if !NativeSend::Task(&intent, turn_op_id).advance(tx, CommandState::Dispatched, None, None, now)? {
                     return Ok(None);
                 }
                 db!(tx.execute(
@@ -3018,19 +3000,15 @@ pub(super) mod runtime {
                 } else {
                     turn_op_id.to_owned()
                 };
-                let changed = tx
-                    .execute(
-                        "UPDATE task_attempt_custody
-                         SET turn_start_state=CASE WHEN ?6 THEN 'confirmed_absent' ELSE 'unknown' END,
-                             turn_id=CASE WHEN ?6 AND turn_id IS NULL THEN ?7 ELSE turn_id END,
-                             updated_at=?4
-                         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_op_id=?5
-                           AND (turn_start_state='sending' OR (?6 AND turn_start_state='unknown'))",
-                        params![scope.task, scope.r#gen, scope.attempt_id, now, logical_id,
-                            not_dispatched, input.previous_turn_id],
-                    )
-                    .map_err(sql_error!())?;
-                if changed == 1 && intent.revision_input_operation.is_some() {
+                let (next, previous) = if not_dispatched {
+                    (CommandState::Rejected, input.previous_turn_id.as_deref())
+                } else {
+                    (CommandState::Unknown, None)
+                };
+                if !NativeSend::Task(&intent, &logical_id).advance(tx, next, previous, None, now)? {
+                    return Ok(false);
+                }
+                if intent.revision_input_operation.is_some() {
                     db!(tx.execute(
                         "UPDATE task_runtime_intents SET state=CASE
                             WHEN NOT ?2 THEN 'unknown'
@@ -3041,13 +3019,13 @@ pub(super) mod runtime {
                         params![scope.op_id, not_dispatched, now],
                     ));
                 }
-                if changed == 1 && not_dispatched {
+                if not_dispatched {
                     corrections::release_unsent_task_corrections_tx(tx, scope, turn_op_id)?;
                     let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
                     reason.unsent_turns.insert(turn_op_id.to_owned(), initial_turn_proof_on(tx, input)?);
                     write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
                 }
-                Ok(changed == 1)
+                Ok(true)
             })
         }
 
@@ -3117,7 +3095,7 @@ pub(super) mod runtime {
             })
         }
 
-        pub(super) fn record_task_turn_tx(
+        pub(crate) fn record_task_turn_tx(
             tx: &Transaction<'_>,
             scope: &CommandScope,
             turn_op_id: &str,
@@ -3180,22 +3158,8 @@ pub(super) mod runtime {
                     "Task turn scope has no sent start or acknowledged revision",
                 ));
             }
-            let receipt: Option<(Option<String>, Option<String>, Option<String>)> = tx
-                .query_row(
-                    "SELECT turn_id,turn_start_op_id,turn_start_state FROM task_attempt_custody
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![scope.task, scope.r#gen, scope.attempt_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            let Some((prior, stored_op, turn_state)) = receipt else {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "Task Attempt custody was not found",
-                ));
-            };
-            if stored_op.as_deref() != Some(logical_id.as_str()) {
+            let send = NativeSend::Task(&intent, &logical_id);
+            if intent.initial_turn_op_id.as_deref() != Some(&logical_id) {
                 if superseded {
                     return Ok(Change::without_events(false));
                 }
@@ -3204,7 +3168,7 @@ pub(super) mod runtime {
                     "Task turn operation does not match its committed intent",
                 ));
             }
-            if let Some(prior) = prior {
+            if let (Some(CommandState::Applied), Some(prior)) = send.receipt() {
                 if prior != turn_id {
                     return Err(Error::new(
                         ErrorCode::IdConflict,
@@ -3213,7 +3177,7 @@ pub(super) mod runtime {
                 }
                 return Ok(Change::without_events(!superseded));
             }
-            if !matches!(turn_state.as_deref(), Some("sending" | "unknown")) {
+            if !send.advance(tx, CommandState::Applied, Some(turn_id), None, now)? {
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     "Task initial turn is not awaiting a receipt",
@@ -3241,7 +3205,12 @@ pub(super) mod runtime {
                     reconcile_edited_start_on(tx, &state, attempt, scope, now, &mut events)?;
                 }
                 (false, events)
-            } else if state.status == TaskStatus::Running {
+            } else if state.status == TaskStatus::Running
+                && matches!(
+                    intent.attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running
+                )
+            {
                 if revision_turn && intent.attempt.status == AttemptStatus::Running {
                     (true, Vec::new())
                 } else {
@@ -3275,12 +3244,6 @@ pub(super) mod runtime {
                     persist_task_execution_transition_tx(tx, &transition, None, now)?,
                 )
             };
-            tx.execute(
-            "UPDATE task_attempt_custody SET turn_id=?4,turn_start_state='applied',updated_at=?5
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-               AND turn_start_op_id=?6 AND turn_id IS NULL",
-            params![scope.task, scope.r#gen, scope.attempt_id, turn_id, now, logical_id],
-        ).map_err(sql_error!())?;
             if revision_turn && turn_op_id != logical_id {
                 let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
                 if let Some(retry) = reason.retry_turn.as_mut() {
@@ -4269,7 +4232,17 @@ pub(super) mod runtime {
                                 && intent.native_ref.is_some()
                                 && intent.native_scope.is_some())
                             || (attempt.status == AttemptStatus::Starting
-                                && now >= attempt.deadline_ms))
+                                && (now >= attempt.deadline_ms
+                                    || (intent.native_ref.is_some()
+                                        && intent.native_scope.is_some()
+                                        && intent.initial_turn_op_id.is_some()
+                                        && matches!(
+                                            intent.initial_turn_state,
+                                            Some(
+                                                TaskDispatchState::Sending
+                                                    | TaskDispatchState::Unknown
+                                            )
+                                        )))))
                 }) {
                     return Ok(refused());
                 }
@@ -5922,6 +5895,25 @@ pub struct TaskRuntimeIntent {
 }
 
 impl TaskRuntimeIntent {
+    pub(super) fn write_send_receipt(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        state: &str,
+        turn: Option<&str>,
+        now: i64,
+    ) -> Result<bool> {
+        let s = &self.scope;
+        let prior = &self.initial_turn_op_id;
+        Ok(db!(tx.execute(
+            "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state=?5,turn_id=?6,updated_at=?7
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_op_id IS ?8
+               AND (?5!='sending' OR (native_scope IS NOT NULL AND native_ref IS NOT NULL
+                    AND process_identity_json IS NOT NULL AND COALESCE(turn_start_state,'') NOT IN ('sending','unknown')))",
+            params![s.task, s.r#gen, s.attempt_id, id, state, turn, now, prior]
+        )) == 1)
+    }
+
     pub fn initial_turn_proven_unsent(&self) -> bool {
         self.intent_kind == TaskIntentKind::Start
             && self.attempt.status == AttemptStatus::Starting
@@ -8169,11 +8161,12 @@ impl Store {
                     scope.validate_for(attempt).is_ok()
                         && matches!(attempt.status, AttemptStatus::Starting | AttemptStatus::Running)
                 });
-            db!(tx.execute(
-                "UPDATE task_attempt_custody SET turn_start_state='confirmed_absent',turn_id=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![scope.task, scope.r#gen, scope.attempt_id, previous, now],
-            ));
+            let intent = runtime::load_task_runtime_intent_on(tx, scope)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task revision intent missing"))?;
+            let logical_id = format!("task-turn-{}", scope.op_id);
+            if !NativeSend::Task(&intent, &logical_id).advance(tx, CommandState::Rejected, previous.as_deref(), None, now)? {
+                return Ok(false);
+            }
             db!(tx.execute(
                 "UPDATE task_runtime_intents SET state=CASE WHEN ?2 THEN 'planned' ELSE 'superseded' END,
                      updated_at=?3 WHERE op_id=?1",

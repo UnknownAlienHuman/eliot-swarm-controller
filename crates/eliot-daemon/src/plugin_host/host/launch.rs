@@ -143,25 +143,6 @@ impl StartingPlugin {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-pub(super) async fn read_runtime_start(
-    client: &PluginClient,
-    binding: &eliot_plugin::peer::journal::Binding,
-) -> Result<Value> {
-    let params = serde_json::to_value(binding)
-        .map_err(|_| Error::new(ErrorCode::Internal, "encode retained Runtime start binding"))?;
-    let result = client.call("runtime.start_readback", params).await?;
-    if result["native_ref"].as_str().is_none_or(str::is_empty)
-        || result["native_scope"].as_str().is_none_or(str::is_empty)
-    {
-        return Err(Error::new(
-            ErrorCode::NativeReadback,
-            "Runtime has no retained native session for the original start",
-        ));
-    }
-    Ok(result)
-}
-
 impl PluginHost {
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn detached_runtime_enabled(&self, harness: &str) -> bool {

@@ -28,27 +28,6 @@ use ulid::Ulid;
 
 const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report required by the Task criteria in task.done text. Swarm saves that text as the report artifact. Include the findings and evidence themselves. A link, file path, or note that the report was sent elsewhere does not deliver the report.";
 
-/// Bound a reconciliation read without cancelling the plugin's retained facts.
-/// A late reply does not prove absence of the original native effect.
-async fn read_task_reconciliation(
-    client: &PluginEndpoint,
-    method: &str,
-    params: Value,
-    message: &'static str,
-) -> Result<Value> {
-    let until = super::deadline();
-    let timed_out = || Error::new(ErrorCode::Unknown, message);
-    let value = tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(until) => return Err(timed_out()),
-        result = client.call(method, params) => result,
-    };
-    if tokio::time::Instant::now() >= until {
-        return Err(timed_out());
-    }
-    value
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct TaskAttemptRuntime {
     /// Start/Resume operation id plus the frozen TaskAttempt fence.
@@ -115,7 +94,7 @@ struct TaskPluginAttachment {
 impl PluginEndpoint {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.client
-            .call(method, params)
+            .runtime_call(method, params)
             .await
             .map_err(|error| diagnose_error(error, &self.stderr, &self.source_credentials))
     }
@@ -242,12 +221,10 @@ impl PluginHost {
             .retained_task_plugin(scope)?
             .call(
                 "task.input_ready",
-                serde_json::to_value(scope).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task input readiness scope could not be encoded",
-                    )
-                })?,
+                serde_json::to_value(scope).or_json_error(
+                    ErrorCode::Internal,
+                    "Task input readiness scope could not be encoded",
+                )?,
             )
             .await?;
         ready.get("ready").and_then(Value::as_bool).ok_or_else(|| {
@@ -440,12 +417,10 @@ impl PluginHost {
         let value = client
             .call(
                 "task.revision_readback",
-                serde_json::to_value(request).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task revision readback params could not be encoded",
-                    )
-                })?,
+                serde_json::to_value(request).or_json_error(
+                    ErrorCode::Internal,
+                    "Task revision readback params could not be encoded",
+                )?,
             )
             .await?;
         if value.is_null() {
@@ -454,8 +429,53 @@ impl PluginHost {
         Self::decode_task_revision_ack(request, value).map(Some)
     }
 
-    /// Send the frozen Task input through its original Runtime operation.
-    pub(crate) async fn send_task_input(
+    /// A revision card is acknowledged only by its committed source receipt.
+    /// All other initial inputs settle from the exact turn acknowledgement.
+    pub(crate) async fn send_task_turn(
+        &self,
+        op_id: &str,
+        input: &TaskAttemptInitialSendParams,
+        stop_id: Option<&str>,
+    ) -> Result<(String, bool)> {
+        let turn = match self.send_task_input(op_id, input).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                let mut store = self.state.store.lock().await;
+                if !store.note_task_turn_send_failure(
+                    input,
+                    op_id,
+                    error.code == ErrorCode::NativeNotDispatched,
+                    now_ms(),
+                )? && let Some(intent) = store.task_runtime_intent(&input.scope)?
+                    && intent.initial_turn_op_id.as_deref() == Some(op_id)
+                    && intent.attempt.status == AttemptStatus::Running
+                    && let Ok(Some(turn)) = intent.retained_initial_turn()
+                {
+                    return Ok((turn.to_owned(), true));
+                }
+                if error.code == ErrorCode::NativeNotDispatched
+                    || eliot_core::api::harness::is_codex_account_fence(&error)
+                {
+                    return Err(error);
+                }
+                return Err(error.with_code(ErrorCode::Unknown));
+            }
+        };
+        let Some(stop_id) = stop_id else {
+            return Ok((turn, false));
+        };
+        let change = self.state.store.lock().await.record_task_turn(
+            &input.scope,
+            op_id,
+            &turn,
+            stop_id,
+            now_ms(),
+        )?;
+        self.state.bus.publish(&change.events);
+        Ok((turn, change.value))
+    }
+
+    async fn send_task_input(
         &self,
         op_id: &str,
         request: &TaskAttemptInitialSendParams,
@@ -500,18 +520,7 @@ impl PluginHost {
             let events = store.hold_task_provider_auth(scope, now_ms())?;
             self.state.bus.publish(&events);
         }
-        let value = result?;
-        value
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .filter(|turn_id| !turn_id.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    "Task input omitted its exact turn ID",
-                )
-            })
+        decode_task_turn(&result?, "Task input")
     }
 
     /// Compose context under the same Store lock used to freeze the input.
@@ -698,31 +707,20 @@ impl PluginHost {
             return Ok(Some(turn));
         }
         let client = self.retained_task_plugin(scope)?;
-        let value = read_task_reconciliation(
-            &client,
-            "task.initial_readback",
-            serde_json::json!({
-                "scope": scope,
-                "op_id": op_id,
-                "previous_turn_id": previous_turn_id,
-            }),
-            "Task detector steer readback exceeded its deadline",
-        )
-        .await?;
+        let value = client
+            .call(
+                "task.initial_readback",
+                serde_json::json!({
+                    "scope": scope,
+                    "op_id": op_id,
+                    "previous_turn_id": previous_turn_id,
+                }),
+            )
+            .await?;
         if value.is_null() {
             return Ok(None);
         }
-        value
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .filter(|turn_id| !turn_id.trim().is_empty())
-            .map(|turn_id| Some(turn_id.to_owned()))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    "Task detector steer readback omitted its exact turn ID",
-                )
-            })
+        decode_task_turn(&value, "Task detector steer readback").map(Some)
     }
 
     /// Read the live native session for the original start scope. Lack of a
@@ -737,31 +735,15 @@ impl PluginHost {
             Some(client) => client,
             None => return Ok(None),
         };
-        let params = serde_json::to_value(scope).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task start-readback scope could not be encoded",
-            )
-        })?;
-        let value = read_task_reconciliation(
-            &client,
-            "task.start_readback",
-            params,
-            "Task start readback exceeded its deadline",
-        )
-        .await?;
+        let params = serde_json::to_value(scope).or_json_error(
+            ErrorCode::Internal,
+            "Task start-readback scope could not be encoded",
+        )?;
+        let value = client.call("task.start_readback", params).await?;
         if value.is_null() {
             return Ok(None);
         }
-        let native_scope = value
-            .get("native_scope")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let native_ref = value
-            .get("native_ref")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        task_native_session(&native_scope, &native_ref)
+        decode_task_session(&value).map(Some)
     }
 
     /// Immediately recheck the Store's current Attempt, start intent,
@@ -1121,7 +1103,7 @@ impl PluginHost {
             },
         )?;
         let manifest = client
-            .call(
+            .runtime_call(
                 "initialize",
                 serde_json::json!({
                     "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
@@ -1165,233 +1147,116 @@ impl PluginHost {
                 &request.scope,
                 &request.scope.op_id,
                 "task.start",
-                serde_json::to_value(start_params).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task plugin start params could not be encoded",
-                    )
-                })?,
+                serde_json::to_value(start_params).or_json_error(
+                    ErrorCode::Internal,
+                    "Task plugin start params could not be encoded",
+                )?,
             )
             .await;
-        let native_session = match native {
-            Ok(native) => TaskNativeSession {
-                native_scope: native
-                    .get("native_scope")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::NativeReadback, "Task start omitted native scope")
-                    })?
-                    .to_owned(),
-                native_ref: native
-                    .get("native_ref")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::NativeReadback,
-                            "Task start omitted native session ID",
-                        )
-                    })?
-                    .to_owned(),
-            },
+        let (native_session, start_error) = match native {
+            Ok(native) => (decode_task_session(&native)?, None),
             Err(error) if pre_native_auth_refusal(&error).is_some() => return Err(error),
             Err(error) => match self.read_live_task_start(&request.scope).await {
-                Ok(Some(session)) => session,
+                Ok(Some(session)) => (session, Some(error)),
                 _ => return Err(error.with_code(ErrorCode::Unknown)),
             },
         };
-        native_session.validate()?;
-        if (request.external_adoption || request.retained_adopted_workspace)
+        if (request.resume_session.is_some()
+            || request.external_adoption
+            || request.retained_adopted_workspace)
             && request.resume_session.as_ref() != Some(&native_session)
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "Task adoption returned a different native session",
+                "Task start returned a different native session",
             ));
         }
-        let revised = self
-            .record_native_session(&request.scope, &native_session)
-            .await?;
+        let scope = &request.scope;
+        let revised = self.record_native_session(scope, &native_session).await?;
         receipt.native_session = Some(native_session.clone());
+        if let Some(error) = start_error {
+            // The session can be pinned before readiness. A lost start ACK
+            // requires the original Runtime's independent readiness proof.
+            let endpoint = self.retained_task_plugin(scope)?;
+            let ready = super::read_runtime_start(&endpoint.client, &scope.into())
+                .await
+                .and_then(|value| decode_task_session(&value));
+            if ready.as_ref().ok() != Some(&native_session) {
+                return Err(error.with_code(ErrorCode::Unknown));
+            }
+        }
         if revised {
-            // The native session was started under the old frozen scope, but
-            // Store has already accepted the edited revision and scheduled its
-            // safe-boundary intent. Do not send the stale first turn.
             return Ok(());
         }
 
-        match (intent.initial_turn_state, intent.turn_id.as_deref()) {
-            (Some(eliot_store::TaskDispatchState::Applied), Some(turn_id))
-                if !turn_id.trim().is_empty() =>
-            {
-                // The Store validates that this exact stored business turn
-                // still belongs to the current Running Attempt before a
-                // resumed native endpoint can be exposed as Ready.
-                let native_session = receipt.native_session.as_ref().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Task resume omitted its persisted native session",
-                    )
-                })?;
-                let resumed = self.state.store.lock().await.record_task_resume(
-                    &request.scope,
-                    &native_session.native_scope,
-                    &native_session.native_ref,
-                    now_ms(),
-                )?;
-                self.state.bus.publish(&resumed.events);
-                if !resumed.value {
-                    // An edit may have won the race after the native session
-                    // was recorded. Re-run the exact session receipt so the
-                    // Store can reconcile the stale start and retain the new
-                    // revision intent without replaying its old turn.
-                    if self
-                        .record_native_session(&request.scope, native_session)
-                        .await?
-                    {
-                        return Ok(());
-                    }
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Task resume was not accepted for the current Attempt",
-                    ));
-                }
-                receipt.first_turn_id = Some(turn_id.to_owned());
-                return Ok(());
-            }
-            (
-                Some(
-                    eliot_store::TaskDispatchState::Sending
-                    | eliot_store::TaskDispatchState::Unknown,
-                ),
-                _,
-            ) => {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Task initial turn was previously dispatched with an unresolved outcome; it was not repeated",
-                ));
-            }
-            (Some(eliot_store::TaskDispatchState::Applied), _) => {
-                return Err(Error::new(
-                    ErrorCode::NativeReadback,
-                    "Task initial turn is marked applied but its exact turn ID is missing",
-                ));
-            }
-            _ => {}
-        }
-
-        let send = {
-            let mut store = self.state.store.lock().await;
-            let text = if request.resume_session.is_some() {
-                self.prepare_task_input_context(
-                    &store,
-                    &request.scope,
-                    &request.initial_input,
-                    None,
-                )
-            } else if intent.attempt.role == AttemptRole::Executor {
-                store
-                    .task_definition(&request.scope.task)
-                    .map(|(_, definition)| {
-                        let mut text = request.initial_input.clone();
-                        if definition.kind == TaskKind::Report {
-                            text.push_str(REPORT_SUBMISSION_GUIDANCE);
-                        }
-                        text
-                    })
-            } else {
-                Ok(request.initial_input.clone())
-            };
-            store.begin_task_initial_turn(
-                &request.scope,
-                &request.initial_turn_op_id,
-                text,
+        let result = if let Some(turn) = intent.retained_initial_turn()? {
+            let resumed = self.state.store.lock().await.record_task_resume(
+                scope,
+                &native_session.native_scope,
+                &native_session.native_ref,
                 now_ms(),
-            )?
-        };
-        let Some((turn_op_id, send)) = send else {
-            // A concurrent edit can supersede the old start after the native
-            // session is opened but before its first turn fence is claimed.
-            // Re-recording the exact native identity lets Store schedule the
-            // replacement revision and proves that no stale turn is needed.
-            if self
-                .record_native_session(&request.scope, &native_session)
-                .await?
-            {
-                return Ok(());
+            )?;
+            self.state.bus.publish(&resumed.events);
+            Ok((turn.to_owned(), resumed.value))
+        } else {
+            let send = {
+                let mut store = self.state.store.lock().await;
+                let mut text = request.initial_input.clone();
+                if request.resume_session.is_some() {
+                    text = self.prepare_task_input_context(&store, scope, &text, None)?;
+                } else if intent.attempt.role == AttemptRole::Executor
+                    && store.task_definition(&scope.task)?.1.kind == TaskKind::Report
+                {
+                    text.push_str(REPORT_SUBMISSION_GUIDANCE);
+                }
+                store.begin_task_initial_turn(
+                    scope,
+                    &request.initial_turn_op_id,
+                    Ok(text),
+                    now_ms(),
+                )?
+            };
+            match send {
+                Some((op, input)) => {
+                    self.send_task_turn(&op, &input, Some(&request.stop_op_id))
+                        .await
+                }
+                None => Err(Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Task initial turn was not admitted",
+                )),
             }
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Task initial turn was not admitted",
-            ));
         };
-        let turn = self.send_task_input(&turn_op_id, &send).await;
-        let turn = match turn {
-            Ok(turn) => turn,
+        let error = match result {
+            Ok((turn, accepted)) => {
+                receipt.first_turn_id = Some(turn);
+                if accepted {
+                    return Ok(());
+                }
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Task turn arrived after its launch fence closed",
+                )
+            }
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
                 return Err(error);
             }
-            Err(error) => {
-                let not_dispatched = error.code == ErrorCode::NativeNotDispatched;
-                if not_dispatched {
-                    self.state.store.lock().await.note_task_turn_send_failure(
-                        &send,
-                        &turn_op_id,
-                        true,
-                        now_ms(),
-                    )?;
-                }
-                if let Some(native_session) = receipt.native_session.as_ref()
-                    && self
-                        .record_native_session(&request.scope, native_session)
-                        .await?
-                {
-                    // The old scope was superseded while the transport call
-                    // was in flight. Its outcome remains a stale native turn;
-                    // the Store already owns the replacement revision.
-                    return Ok(());
-                }
-                if !not_dispatched {
-                    let _ = self.state.store.lock().await.note_task_turn_send_failure(
-                        &send,
-                        &turn_op_id,
-                        false,
-                        now_ms(),
-                    );
-                }
-                return Err(if not_dispatched {
-                    error
-                } else {
-                    error.with_code(ErrorCode::Unknown)
-                });
-            }
-        };
-        let turn_id = turn;
-        let change = self.state.store.lock().await.record_task_turn(
-            &request.scope,
-            &turn_op_id,
-            &turn_id,
-            &request.stop_op_id,
-            now_ms(),
-        )?;
-        self.state.bus.publish(&change.events);
-        receipt.first_turn_id = Some(turn_id);
-        if !change.value {
-            if let Some(native_session) = receipt.native_session.as_ref()
-                && self
-                    .record_native_session(&request.scope, native_session)
-                    .await?
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::NativeNotDispatched | ErrorCode::Unknown
+                ) =>
             {
-                // record_task_turn deliberately returns false for a stale
-                // receipt after edit. Reconcile the original native session
-                // so the old start is not reclassified as unknown.
-                return Ok(());
+                error
             }
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Task first turn was accepted by Codex after its Attempt launch fence closed",
-            ));
+            Err(error) => return Err(error),
+        };
+        // An edit can win before admission, during dispatch or before the
+        // receipt. Reconcile the exact session once for all three cases.
+        if self.record_native_session(scope, &native_session).await? {
+            return Ok(());
         }
-        Ok(())
+        Err(error)
     }
 
     /// Stop one exact TaskAttempt using its caller-owned stop operation scope.
@@ -2197,13 +2062,29 @@ fn task_session_readback(value: &Value, harness: &str) -> Result<TaskNativeSessi
         // Earlier Task Runtime readbacks omit the manifest and ran only v1.0.
         eliot_plugin::protocol::validate_plugin_protocol(eliot_plugin::protocol::PLUGIN_PROTOCOL)?;
     }
-    Ok(TaskNativeSession {
-        native_scope: value["native_scope"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        native_ref: value["native_ref"].as_str().unwrap_or_default().to_owned(),
-    })
+    decode_task_session(value)
+}
+
+fn decode_task_turn(value: &Value, source: &str) -> Result<String> {
+    value["turn_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                format!("{source} omitted its exact turn ID"),
+            )
+        })
+}
+
+fn decode_task_session(value: &Value) -> Result<TaskNativeSession> {
+    let session = TaskNativeSession {
+        native_scope: value["native_scope"].as_str().unwrap_or_default().into(),
+        native_ref: value["native_ref"].as_str().unwrap_or_default().into(),
+    };
+    session.validate()?;
+    Ok(session)
 }
 
 fn task_native_session(

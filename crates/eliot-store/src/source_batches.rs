@@ -1179,6 +1179,18 @@ impl Store {
             )?;
             if event.kind == "turn.completed" {
                 if let Some(turn_id) = event.data["turn_id"].as_str() {
+                    if scope == *runtime
+                        && !turn_id.trim().is_empty()
+                        && matches!(
+                            event.data["outcome"].as_str(),
+                            Some("success" | "failure" | "interrupted")
+                        )
+                        && refused.binary_search(&index).is_err()
+                    {
+                        observation_events.extend(native_send::settle_first_terminal(
+                            &tx, runtime, turn_id, now,
+                        )?);
+                    }
                     coordination::sync_owner_wait_tx(
                         &tx,
                         &turn_recovery::task_stall_subject(&runtime.op_id, turn_id),

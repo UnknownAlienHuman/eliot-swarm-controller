@@ -168,32 +168,6 @@ pub(crate) fn bind_owner_stop_to_send_turn(
     )
 }
 
-pub(crate) fn apply_send_turn(
-    c: &Connection,
-    turn_id: &str,
-    outcome: &str,
-    updated_at: i64,
-    id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET state = 'applied', turn_id = ?1, outcome = ?2,
-                             updated_at = ?3 WHERE id = ?4",
-        params![turn_id, outcome, updated_at, id],
-    )
-}
-
-pub(crate) fn reject_unqueued_send(
-    c: &Connection,
-    outcome: &str,
-    updated_at: i64,
-    id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
-        params![outcome, updated_at, id],
-    )
-}
-
 pub(crate) fn promote_deferred_sends(
     tx: &Transaction<'_>,
     agent: i64,
@@ -876,14 +850,28 @@ pub(crate) fn update_command_state(
     generation: Option<i64>,
     now: i64,
 ) -> Result<()> {
-    let previous: String = tx
-        .query_row("SELECT state FROM commands WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })
+    let (previous, send): (String, bool) = tx
+        .query_row(
+            "SELECT state,verb='send' FROM commands WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
         .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "command state row was not found"))?;
     let previous: CommandState = parse_enum(&previous, "command state")?;
+    use CommandState::{Dispatched, Failed, Rejected, Unknown};
+    // Stop and restart report loss through this same command boundary.
+    if send
+        && state != previous
+        && generation.is_none()
+        && matches!(state, Dispatched | Unknown | Failed | Rejected)
+    {
+        return NativeSend::Agent(id, previous, None)
+            .advance(tx, state, None, outcome, now)?
+            .then_some(())
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "invalid send settlement"));
+    }
     if !core::command_transition_allowed(previous, state) {
         return Err(Error::new(
             ErrorCode::BadState,
