@@ -620,6 +620,8 @@ impl DesktopApp {
                             wrapped(evidence),
                         ));
                     }
+                    // One group's choices side by side, as a toolbar row.
+                    let mut buttons = Vec::new();
                     for action in &group.choices {
                         let key = group.item.clone();
                         let chosen = action.clone();
@@ -630,7 +632,7 @@ impl DesktopApp {
                         if let Some(gate) = action.args["gate_id"].as_str() {
                             label.push_str(&format!(" ({gate})"));
                         }
-                        controls.push(KeyedView::new(
+                        buttons.push(KeyedView::new(
                             format!("{}:{}", group.item.subject, action.choice),
                             controls::outlined()
                                 .is_enabled(
@@ -641,6 +643,15 @@ impl DesktopApp {
                                     TaskMsg::Choose(key, chosen),
                                 ))))
                                 .content(controls::label(&label)),
+                        ));
+                    }
+                    if !buttons.is_empty() {
+                        controls.push(KeyedView::new(
+                            format!("{}:choices", group.item.subject),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(tokens::spacing::SM)
+                                .keyed_children(buttons),
                         ));
                     }
                 }
