@@ -11,49 +11,95 @@ impl PluginHost {
     }
 
     #[cfg(windows)]
-    async fn force_detached_agents(&self) -> Result<()> {
-        let mut after = None;
-        loop {
-            let (agents, _) = self
-                .state
-                .store
-                .lock()
-                .await
-                .list_agents(after.as_deref(), 64)?;
-            if agents.is_empty() {
-                return Ok(());
-            }
-            after = agents.last().map(|agent| agent.id.clone());
-            for agent in agents {
-                if agent.observe_only || agent.generation == 0 {
-                    continue;
+    async fn force_detached_agents(
+        &self,
+        attached: &HashMap<AgentKey, mpsc::Sender<RuntimeMessage>>,
+        until: Instant,
+    ) {
+        use futures_util::{StreamExt, stream};
+
+        // Only the inventory cursor is serial. A pending stop or source drain
+        // must not hold up later pages, or take over a snapshot reader's drain.
+        stream::unfold(None::<String>, |after| async move {
+            let page = match timeout_at(until, self.state.store.lock()).await {
+                Ok(store) if Instant::now() < until => store.list_agents(after.as_deref(), 64),
+                _ => Err(Error::new(
+                    ErrorCode::Busy,
+                    "daemon force inventory timed out",
+                )),
+            };
+            match page {
+                Ok((agents, _)) => {
+                    let after = agents.last()?.id.clone();
+                    Some((agents, Some(after)))
                 }
-                if let Err(error) = self.force_detached_agent(&agent).await {
+                Err(error) => {
                     crate::logging::record(
                         &SecretPolicy::default(),
-                        "daemon.detached_agent_stop_unconfirmed",
-                        &[("agent", &agent.id)],
+                        "daemon.detached_agent_inventory_failed",
+                        &[],
                         Some(&error),
                     );
+                    None
                 }
             }
+        })
+        .flat_map(stream::iter)
+        .for_each_concurrent(None, |agent| async move {
+            if agent.observe_only || agent.generation == 0 {
+                return;
+            }
+            let key = AgentKey {
+                id: agent.id.clone(),
+                generation: agent.generation,
+            };
+            if !attached.contains_key(&key) {
+                self.force_windows_agent(&key, Some(agent), until).await;
+            }
+        })
+        .await;
+    }
+
+    #[cfg(windows)]
+    async fn force_windows_agent(&self, key: &AgentKey, detached: Option<Agent>, until: Instant) {
+        let stop = async {
+            if let Some(agent) = detached {
+                return self.force_detached_agent(key, &agent).await;
+            }
+            // The attached actor waits for the recorded root to exit and
+            // owns its source drain. Stop only this exact generation first.
+            let agent = self.state.store.lock().await.get_agent(&key.id)?;
+            if let Some(agent) = agent
+                && !agent.observe_only
+                && agent.generation == key.generation
+            {
+                self.stop_recorded_agent_runtime(&agent).await?;
+            }
+            Ok(())
+        };
+        if let Err(error) = timeout_at(until, stop).await.unwrap_or_else(|_| {
+            Err(Error::new(
+                ErrorCode::Unknown,
+                "daemon force runtime stop timed out",
+            ))
+        }) {
+            crate::logging::record(
+                &SecretPolicy::default(),
+                "daemon.detached_agent_stop_unconfirmed",
+                &[
+                    ("agent", &key.id),
+                    ("generation", &key.generation.to_string()),
+                ],
+                Some(&error),
+            );
         }
     }
 
     #[cfg(windows)]
-    async fn force_detached_agent(&self, agent: &Agent) -> Result<()> {
-        let key = AgentKey {
-            id: agent.id.clone(),
-            generation: agent.generation,
-        };
-        let attached = self.controls_generation(&key.id, key.generation);
+    async fn force_detached_agent(&self, key: &AgentKey, agent: &Agent) -> Result<()> {
         let Some(identity) = self.stop_recorded_agent_runtime(agent).await? else {
             return Ok(());
         };
-        if attached {
-            // The attached reader has the exact source and owns its drain.
-            return Ok(());
-        }
         let replay = replay_agent_source(
             &self.state,
             &key.id,
@@ -88,7 +134,7 @@ impl PluginHost {
 
     pub(crate) async fn force_all(&self, restart: bool) {
         self.close_startup_admission();
-        let entries: Vec<_> = {
+        let entries: HashMap<_, _> = {
             let _startup = self.state.startup_gate.lock().await;
             self.state
                 .running
@@ -97,41 +143,44 @@ impl PluginHost {
                 .map(|(key, entry)| (key, entry.sender.clone()))
                 .collect()
         };
-        #[cfg(windows)]
-        if !restart && let Err(error) = self.force_detached_agents().await {
-            crate::logging::record(
-                &SecretPolicy::default(),
-                "daemon.detached_agent_inventory_failed",
-                &[],
-                Some(&error),
-            );
-        }
-        if !self.cancel_discoveries().await {
+        let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE;
+        let signals = entries.iter().map(|(key, sender)| async move {
+            #[cfg(windows)]
+            if !restart {
+                self.force_windows_agent(key, None, until).await;
+            }
+            match await_daemon_force_reply(sender, restart, until).await {
+                Ok(()) => {}
+                Err(error) if error.code == ErrorCode::TransportClosed => {
+                    self.mark_reader_unavailable(key).await;
+                }
+                Err(error) => crate::logging::record(
+                    &SecretPolicy::default(),
+                    "daemon.force_mailbox_unsettled",
+                    &[
+                        ("agent", &key.id),
+                        ("generation", &key.generation.to_string()),
+                    ],
+                    Some(&error),
+                ),
+            }
+        });
+        let (_, closed, ()) = tokio::join!(
+            futures_util::future::join_all(signals),
+            self.cancel_discoveries(),
+            async {
+                #[cfg(windows)]
+                if !restart {
+                    self.force_detached_agents(&entries, until).await;
+                }
+            },
+        );
+        if !closed {
             crate::logging::record(
                 &SecretPolicy::default(),
                 "daemon.metadata_reader_cleanup_unconfirmed",
                 &[("source", "discovery")],
                 None,
-            );
-        }
-        for (key, sender) in entries {
-            let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE;
-            let error = match await_daemon_force_reply(&sender, restart, until).await {
-                Ok(()) => continue,
-                Err(error) if error.code == ErrorCode::TransportClosed => {
-                    self.mark_reader_unavailable(&key).await;
-                    continue;
-                }
-                Err(error) => error,
-            };
-            crate::logging::record(
-                &SecretPolicy::default(),
-                "daemon.force_mailbox_unsettled",
-                &[
-                    ("agent", &key.id),
-                    ("generation", &key.generation.to_string()),
-                ],
-                Some(&error),
             );
         }
     }
