@@ -10,6 +10,10 @@ impl DesktopApp {
             // is available."
             let now = std::iter::once(match headline.strip_prefix("Routing picks ") {
                 Some(pick) => format!("Right now Auto picks {pick}."),
+                // On this page: point at the roles below, not at the page.
+                None if decision.profile.is_none() && decision.skipped.is_empty() => {
+                    "Right now no model is set: add a profile to a role below.".to_owned()
+                }
                 None => {
                     let mut chars = headline.chars();
                     let first = chars.next().map(|c| c.to_lowercase().to_string());
