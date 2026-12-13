@@ -99,6 +99,13 @@ Source references are under `crates/eliot-store/src/` at the candidate. The prob
 
 Строка таблицы без даты наблюдения и команды или файла, которым проверено, считается гипотезой. Производительность «измерено» только с указанием данных, машины и числа прогонов (ADA SYS-D70, SYS-D71).
 
+### CORE-3 / NEW-3 — batch publication deadline, 2026-12-13 UTC
+
+- **Windows sandbox.** A temporary Rust peer answered every `events.put` with `Unavailable` tagged `store.writer_recovering`. Each path used a real `CommitSink`, a temporary file journal, a 1,550 ms budget and a 2,450 ms watchdog. This exercised the transport without inducing a live Store failure.
+- **Before (`87508bd66`).** The loops in `crates/eliot-plugin/src/peer.rs:825–861,894–908` renewed the budget. Synchronous Agent, FIFO Agent and Task each sent three requests and were still waiting when the watchdog fired.
+- **After (`c538b30ea`).** The same paths at `peer.rs:764,652,898` call `publish_with_recovery` at line 810. Attachment, dispatch and retry use one cutoff (825, 835, 839, 860). Each path sent twice, returned the tagged error in 1,014 / 1,009 / 1,010 ms respectively and kept one pending frame. An exact ACK on the second send cleared each journal.
+- **Late attachment.** With a 400 ms deadline and attachment at 650 ms, both Agent paths timed out, sent nothing and retained the frame. The intermediate `b5dfff4b0` sent once after expiry. The final Rust diff against the base is +47/−56 lines (net −9).
+
 ### Приватный стенд Windows, установленный релиз 88082b0c (07.12.2026)
 
 Три отдельных стенда на Windows 10.0.26300.0 созданы командой `swarm stand up --root <stand> --binary <installed-swarm> --json` без профиля харнесса. `swarm status --json` подтвердил `swarm 0.2.0-dev+g88082b0c`, Git SHA `88082b0cc0c7261d1d05d8f62ff87b3af33be067`, SHA-256 бинарника `42ca6b8b40479d7e92ca7185088aa46f7bf7d693925f4b06599d84ff6a6876c6`. Все команды замера ниже, кроме `stand up/down`, использовали `swarm --data-dir <stand>`; `swarm stand down <stand> --json` вернул `removed` для каждого стенда, и все три корня отсутствуют.

@@ -647,14 +647,9 @@ impl CommitSink {
                         "Runtime Agent journal batch digest changed",
                     ));
                 }
+                let deadline = Instant::now() + wire_budget;
                 let ack = self
-                    .publish_producer_agent_batch(
-                        source,
-                        frame,
-                        digest,
-                        params,
-                        Instant::now() + wire_budget,
-                    )
+                    .publish_with_recovery(Some((source, frame)), digest, params, deadline)
                     .await;
                 match ack {
                     Ok(ack) => {
@@ -766,7 +761,7 @@ impl CommitSink {
                 let (frame, digest, params) =
                     Self::retain_producer_agent_batch(source, batch).await?;
                 let ack = self
-                    .publish_producer_agent_batch(source, frame, digest, params, deadline)
+                    .publish_with_recovery(Some((source, frame)), digest, params, deadline)
                     .await?;
                 (ack, Some((&source.journal, frame, digest)))
             }
@@ -812,52 +807,60 @@ impl CommitSink {
         Ok((frame, digest, params))
     }
 
-    async fn publish_producer_agent_batch(
+    async fn publish_with_recovery(
         &self,
-        source: &AgentJournalSource,
-        frame: u64,
+        agent: Option<(&AgentJournalSource, u64)>,
         digest: [u8; 32],
         mut params: Value,
         deadline: Instant,
     ) -> Result<BatchAck> {
-        params["runtime_source_frame"] = Value::from(frame);
-        let mut daemon = source.daemon.clone();
-        let wire_budget = deadline.saturating_duration_since(Instant::now());
-        let mut pending_child_gap_retries = 0;
+        let mut daemon = agent.map(|(source, frame)| {
+            params["runtime_source_frame"] = Value::from(frame);
+            source.daemon.clone()
+        });
+        let mut retry_child_gap = agent.is_some();
+        let attached = |peer: &Option<PeerClient>| peer.as_ref().is_some_and(|p| !p.is_retired());
         loop {
-            // The Runtime's daemon-loss bound owns offline retirement. Keep
-            // this frame pending and give its Store RPC a wire deadline only
-            // when an authenticated attachment is available.
-            let client = daemon
-                .wait_for(|peer| peer.as_ref().is_some_and(|client| !client.is_retired()))
-                .await
-                .map_err(|_| Error::new(ErrorCode::TransportClosed, "Runtime attachment closed"))?
-                .clone()
-                .expect("matched attached peer");
-            match client
-                .put_prepared_batch(
-                    &self.credential,
-                    params.clone(),
-                    digest,
-                    Instant::now() + wire_budget,
-                )
+            let client = match &mut daemon {
+                Some(daemon) => timeout_at(deadline, daemon.wait_for(attached))
+                    .await
+                    .map_err(|_| timeout_error("Runtime attachment deadline elapsed"))?
+                    .map_err(|_| {
+                        Error::new(ErrorCode::TransportClosed, "Runtime attachment closed")
+                    })?
+                    .clone()
+                    .expect("matched attached peer"),
+                None => self.client.clone(),
+            };
+            if Instant::now() >= deadline {
+                return Err(timeout_error("event batch publication deadline elapsed"));
+            }
+            let error = match client
+                .put_prepared_batch(&self.credential, params.clone(), digest, deadline)
                 .await
             {
                 Ok(ack) => return Ok(ack),
-                Err(error) if store_writer_recovering(&error) => {
-                    crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
+                Err(error) if store_writer_recovering(&error) => error,
+                Err(error) if retry_child_gap && child_gap_pending(&error) => {
+                    retry_child_gap = false;
+                    error
                 }
-                Err(error) if child_gap_pending(&error) && pending_child_gap_retries == 0 => {
-                    pending_child_gap_retries += 1;
-                    crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
-                }
-                Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
-                    source.journal.reject(frame, digest).await?;
+                Err(error) => {
+                    if let Some((source, frame)) = agent {
+                        if error.failure_where.as_deref() == Some("plugin.events.put") {
+                            source.journal.reject(frame, digest).await?;
+                        } else if error.code == ErrorCode::TransportClosed && client.is_retired() {
+                            continue;
+                        }
+                    }
                     return Err(error);
                 }
-                Err(_) if client.is_retired() => continue,
-                Err(error) => return Err(error),
+            };
+            let wake = Instant::now() + STORE_RECOVERY_RETRY;
+            if wake >= deadline {
+                return Err(error);
             }
+            crate::retry::wait_until(Some(wake)).await;
         }
     }
 
@@ -891,21 +894,9 @@ impl CommitSink {
             ));
         }
         let cursor = batch.cursor.clone();
-        let wire_budget = deadline.saturating_duration_since(Instant::now());
-        let mut deadline = deadline;
-        let ack = loop {
-            match self
-                .client
-                .put_prepared_batch(&self.credential, params.clone(), digest, deadline)
-                .await
-            {
-                Err(error) if store_writer_recovering(&error) => {
-                    crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
-                    deadline = Instant::now() + wire_budget;
-                }
-                result => break result?,
-            }
-        };
+        let ack = self
+            .publish_with_recovery(None, digest, params, deadline)
+            .await?;
         if ack.cursor != cursor
             || ack.first_seq < 0
             || ack.last_seq < ack.first_seq
