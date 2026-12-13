@@ -11,7 +11,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 
 const READ_INTERVAL: Duration = Duration::from_millis(HARNESS_READ_TTL_MS);
-// Covers the metadata reader slot wait, plugin startup and the native read.
+// Covers plugin startup and the native read.
 const READ_BUDGET: Duration = Duration::from_secs(35);
 const MAX_CLOCK_LEAD_MS: i64 = 30_000;
 const MAX_ACCOUNTS: usize = 256;

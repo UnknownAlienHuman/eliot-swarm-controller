@@ -1387,7 +1387,7 @@ the `workspace` path or the harness (`agent_search_predicate` in
 [`fleet.rs`](../../crates/eliot-store/src/fleet.rs)); rows, `total` and
 `state_totals` apply it alike, combined with the other filters by
 conjunction, in either order with the same cursors. It rides no index: a
-searched page scans the fleet once under the Store lock.
+searched page scans the fleet in a committed read snapshot.
 `project_scope` matches the effective
 authorization scope (`COALESCE(project_scope, project)`), the namespace
 `swarm.reparent` and `swarm.handoff` compare, so one read reaches legacy rows
@@ -1404,8 +1404,8 @@ These counts apply the same caller scope, archived selection and non-state
 filters, ignoring the state set and cursor; the selected states' counts sum
 to the page's `total`. They count persisted lifecycle state, not observed-child
 activity. No totals outside the caller's scope are exposed. Without `states`,
-`state_totals` is absent. Rows and counts are captured under the same Store
-lock; joined observations retain the generation checks below.
+`state_totals` is absent. Rows and counts share a committed Store snapshot.
+Joined observations retain the generation checks below.
 
 The desktop sidebar requests `order: "recent"` and makes one `agent.list` read per
 poll: normally the first recent page with every state named (so `state_totals`
@@ -1792,14 +1792,12 @@ Generation-changing dispatch follows [core](core.md#generation-fence): advance a
 revoke before native I/O, no rollback, no replay after unknown. Terminal settlement
 revokes the token even if degraded Unix custody reports possible escaped descendants.
 
-Admitted launches wait for transient internal metadata-reader concurrency before native
-start. Launch preparation has its own bounded 32-reader lane; interactive discovery
-keeps its four-reader lane. These bounds limit active metadata processes, not the
-Agent fleet or a burst's admitted launches. Waiting consumes no native start attempt; closing admission
-wakes waiters without starting a process. A direct launch awaiting configured
+Admitted launches wait for one of 32 launch-preparation readers before native
+start. Interactive discovery runs independently. Waiting consumes no native
+start attempt. Closing admission wakes waiters without starting a process.
+A direct launch awaiting configured
 capacity exposes `capacity_unavailable` and its scope on the queued intent.
-A retained `busy`
-command outcome includes a redacted `message` naming the exhausted lane or bound;
+A retained `busy` command outcome includes a redacted `message` naming the exhausted lane or bound;
 the CLI prints its code and message, including through linked-start failure readback.
 
 Launch/resume with explicit text creates a start plus linked `<id>/send`. Without
@@ -2916,10 +2914,9 @@ carry their own selection and do not borrow ad-hoc hold or quota evidence.
 sources remain `unsupported` with a concrete reason. Native JSON-RPC method-not-found
 (`-32601`) remains `unsupported`, naming the checked native method. The HTTP transport disables
 redirects, bounds each HTTP request to eight seconds and each response to 1 MiB;
-credential reads are bounded to 256 KiB. Quota calls wait at most eight seconds
-for one of the existing four metadata-reader permits, so a five-harness Usage
-refresh can complete without an arbitrary fifth-read rejection. The wait starts
-no process; shutdown/capacity failure remains an environment error. OpenCode's
+credential reads are bounded to 256 KiB. Quota reads for independent sources
+run concurrently with catalogue reads. A reader retains its verified source
+until cleanup is confirmed. Shutdown remains an environment error. OpenCode's
 native Console operation may refresh its active connection while resolving it.
 
 Muse uses [native `usage --json`](../harnesses/muse.md#subscription-allowance).

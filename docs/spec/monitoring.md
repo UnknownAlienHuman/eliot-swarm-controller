@@ -1549,10 +1549,10 @@ briefly for the marker writer before attempting its own distinct file.
 `daemon.status` also exposes retention and drain information. Its blockers
 and drain report share one read of the nonterminal Agent page, unsettled
 commands excluding retained unknowns, and process custody. Shutdown decisions
-read fresh blockers, including current readers and workers. Compact
-`agent.list` reads and history-derived attention thresholds use SQLite read
-snapshots outside the Store writer lock. Compact list requests wait for a reader
-slot before scheduling blocking work, with up to four snapshots active at once.
+read fresh blockers, including current readers and workers. `agent.get`,
+`agent.result`, `agent.list` and history-derived attention thresholds use SQLite
+read snapshots outside the Store writer lock. Fleet observation batches run
+concurrently and emit rows in page order up to the response byte limit.
 Debug logs include attention sweep duration and Store timing for retention
 and native event batches. In `store.source_batch`, `events` counts newly
 committed Store rows, `native_events` counts submitted native records and

@@ -23,7 +23,6 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     sync::{Mutex, atomic::Ordering},
-    time::Duration,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, oneshot, watch},
@@ -33,33 +32,16 @@ use ulid::Ulid;
 
 mod retained;
 
-pub(super) const MAX_READERS: usize = 4;
 // Launch preparation is independent of interactive discovery. Bound active
 // read-only helpers while admitted commands wait fairly instead of refusing.
 pub(super) const MAX_LAUNCH_READERS: usize = 32;
-/// How long a catalogue or quota read waits for an interactive reader slot.
-const DISCOVERY_SLOT_WAIT: Duration = Duration::from_secs(8);
 const MAX_CURSOR_BYTES: usize = 16 * 1024;
 const MAX_PAGE_BYTES: usize = 900 * 1024;
 
-/// The interactive readers are at their in-flight bound.
-fn readers_busy() -> Error {
-    Error::new(
-        ErrorCode::Busy,
-        "metadata_readers in-flight bound reached (limit=4)",
-    )
-    .with_where("router.dispatch.discovery_readers")
-    .with_origin(
-        eliot_core::FailureOrigin::Swarm,
-        "discovery readers at their in-flight bound",
-    )
-}
-
 pub(super) struct Reader {
-    _slot: OwnedSemaphorePermit,
+    _launch_slot: Option<OwnedSemaphorePermit>,
     stop: watch::Sender<Option<Instant>>,
     done: watch::Receiver<ReaderCleanup>,
-    quota_source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,7 +313,6 @@ impl PluginHost {
         // passed the Router check immediately before its admission mode changed.
         let _readers = self.state.readers.lock_recover();
         self.state.discovery_closed.store(true, Ordering::SeqCst);
-        self.state.reader_slots.close();
         self.state.launch_reader_slots.close();
     }
 
@@ -344,7 +325,6 @@ impl PluginHost {
         let readers = {
             let readers = self.state.readers.lock_recover();
             self.state.discovery_closed.store(true, Ordering::SeqCst);
-            self.state.reader_slots.close();
             self.state.launch_reader_slots.close();
             readers
                 .values()
@@ -713,10 +693,8 @@ impl PluginHost {
         environment: Value,
         deadline: Instant,
     ) -> Result<Option<[u8; 32]>> {
-        let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
-            .await
-            .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let registration = self.register_metadata_reader_slot(slot, None)?;
+        require_read_time(deadline)?;
+        let registration = self.register_metadata_reader()?;
         self.spawn_metadata_reader(registration, move |host, mut stop| async move {
             const METHOD: &str = "task.hooks.qualify";
             let harness = profile["harness"].as_str().unwrap_or_default();
@@ -794,10 +772,8 @@ impl PluginHost {
             part: ModelListPart::Models,
             qualify_cyber_access_program,
         };
-        let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
-            .await
-            .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let registration = self.register_metadata_reader_slot(slot, None)?;
+        require_read_time(deadline)?;
+        let registration = self.register_metadata_reader()?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_model_catalogue(request, stop_rx).await
         })
@@ -834,20 +810,7 @@ impl PluginHost {
                 "harness.quota needs a supported native profile",
             ));
         }
-        let conflict = || {
-            quota_source.as_deref().and_then(|source| {
-                quota_reader_conflict(&self.state.readers.lock_recover(), source)
-            })
-        };
-        if let Some(error) = conflict() {
-            return Err(error);
-        }
-        let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
-            .await
-            .map_err(|_| crate::adhoc::discovery_timeout())
-            .and_then(std::convert::identity)
-            .map_err(|error| conflict().unwrap_or(error))?;
-        let registration = self.register_metadata_reader_slot(slot, quota_source)?;
+        let registration = self.register_reader(None, quota_source)?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_quota(profile, environment, deadline, stop_rx)
                 .await
@@ -877,7 +840,7 @@ impl PluginHost {
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
-        if let Err(error) = require_quota_read_time(deadline) {
+        if let Err(error) = require_read_time(deadline) {
             return MetadataRead {
                 result: Err(error),
                 cleanup: ReaderCleanup::Confirmed,
@@ -914,7 +877,7 @@ impl PluginHost {
                 environment,
             })
             .map_err(|_| Error::new(ErrorCode::Internal, "quota.read params encoding failed"))?;
-            require_quota_read_time(deadline)?;
+            require_read_time(deadline)?;
             let value = reader.client.call("quota.read", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "quota.read")?;
             let details = value
@@ -939,7 +902,7 @@ impl PluginHost {
             Ok(value)
         };
         // Bound the native RPCs, not the opener or close: once a process
-        // exists the reader still owns its cleanup and interactive slot.
+        // exists the reader still owns its cleanup and verified quota source.
         let result = bounded_quota_rpc(deadline, &mut stop, read).await;
         let result = result.map_err(|error| {
             let message = error.message.clone();
@@ -1073,7 +1036,7 @@ impl PluginHost {
     ) -> MetadataRead<ModelCatalogue> {
         // OpenCode's two CLI operations must never share a reader lifetime:
         // closing the first Job proves its standalone server is gone before
-        // starting the metadata command. Retain one admission slot throughout.
+        // starting the metadata command. Both belong to the same registration.
         let separate_variant_reader = request.profile["harness"].as_str().is_some_and(|harness| {
             HarnessCapabilities::of(harness)
                 .model_reader
@@ -1215,41 +1178,8 @@ impl PluginHost {
         }
     }
 
-    /// One metadata slot for catalogue, quota, qualification or presence reads. The
-    /// desktop asks every harness's quota and the unified catalogue together
-    /// when it connects, so a read waits briefly for a slot within the
-    /// four-reader bound instead of failing a transient full pool (the
-    /// catalogue then lacked whole harnesses). After the wait it refuses
-    /// `busy`, naming `metadata_readers` and its limit.
-    async fn discovery_slot(&self) -> Result<OwnedSemaphorePermit> {
-        match tokio::time::timeout(
-            DISCOVERY_SLOT_WAIT,
-            self.state.reader_slots.clone().acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(slot)) => Ok(slot),
-            Ok(Err(_)) => Err(Error::new(
-                ErrorCode::Unavailable,
-                "discovery admission is closed",
-            )),
-            Err(_) => Err(readers_busy()),
-        }
-    }
-
     fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
-        let slot = self
-            .state
-            .reader_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|error| match error {
-                tokio::sync::TryAcquireError::Closed => {
-                    Error::new(ErrorCode::Unavailable, "discovery admission is closed")
-                }
-                tokio::sync::TryAcquireError::NoPermits => readers_busy(),
-            })?;
-        self.register_metadata_reader_slot(slot, None)
+        self.register_reader(None, None)
     }
 
     // Admitted launches wait fairly before opening any metadata process. The
@@ -1263,15 +1193,20 @@ impl PluginHost {
             .acquire_owned()
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery admission is closed"))?;
-        self.register_metadata_reader_slot(slot, None)
+        self.register_reader(Some(slot), None)
     }
 
-    fn register_metadata_reader_slot(
+    fn register_reader(
         &self,
-        slot: OwnedSemaphorePermit,
+        launch_slot: Option<OwnedSemaphorePermit>,
         quota_source: Option<String>,
     ) -> Result<ReaderRegistration> {
-        let id = Ulid::generate().to_string();
+        // Index verified sources directly so registration never scans unrelated
+        // readers under the shutdown lock. Other reads have unique ULID keys.
+        let id = match quota_source {
+            Some(source) => format!("quota:{source}"),
+            None => Ulid::generate().to_string(),
+        };
         let (stop_tx, stop_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(ReaderCleanup::Pending);
         let mut readers = self.state.readers.lock_recover();
@@ -1281,19 +1216,15 @@ impl PluginHost {
                 "discovery admission is closed",
             ));
         }
-        if let Some(error) = quota_source
-            .as_deref()
-            .and_then(|source| quota_reader_conflict(&readers, source))
-        {
+        if let Some(error) = quota_reader_conflict(&readers, &id) {
             return Err(error);
         }
         readers.insert(
             id.clone(),
             Reader {
-                _slot: slot,
+                _launch_slot: launch_slot,
                 stop: stop_tx,
                 done: done_rx,
-                quota_source,
             },
         );
         Ok((id, stop_rx, done_tx))
@@ -1303,7 +1234,7 @@ impl PluginHost {
     // and reap its process and settle custody before replying. When the
     // caller future itself goes away (launch cancel, shutdown), fire the
     // reader stop so the read aborts instead of running unbounded, then
-    // release the slot once its cleanup settles.
+    // remove the registration only after confirmed cleanup.
     fn spawn_metadata_reader<T, F>(
         &self,
         (id, stop_rx, done_tx): ReaderRegistration,
@@ -1705,7 +1636,7 @@ fn history_environment(profile: &Value) -> Value {
     Value::Object(environment)
 }
 
-fn require_quota_read_time(deadline: Instant) -> Result<()> {
+fn require_read_time(deadline: Instant) -> Result<()> {
     (Instant::now() < deadline)
         .then_some(())
         .ok_or_else(crate::adhoc::discovery_timeout)
@@ -1717,14 +1648,14 @@ async fn bounded_quota_rpc(
     read: impl Future<Output = Result<Value>>,
 ) -> Result<Value> {
     let read = async {
-        require_quota_read_time(deadline)?;
+        require_read_time(deadline)?;
         read.await
     };
     tokio::select! {
         biased;
         _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
         _ = tokio::time::sleep_until(deadline) => Err(crate::adhoc::discovery_timeout()),
-        result = read => require_quota_read_time(deadline).and(result),
+        result = read => require_read_time(deadline).and(result),
     }
 }
 
@@ -1737,10 +1668,8 @@ fn cleanup_state(cleanup_confirmed: bool) -> ReaderCleanup {
 }
 
 // Registration owns the source through native cleanup, even after cache invalidation.
-fn quota_reader_conflict(readers: &HashMap<String, Reader>, source: &str) -> Option<Error> {
-    let reader = readers
-        .values()
-        .find(|reader| reader.quota_source.as_deref() == Some(source))?;
+fn quota_reader_conflict(readers: &HashMap<String, Reader>, id: &str) -> Option<Error> {
+    let reader = readers.get(id)?;
     let unconfirmed =
         *reader.done.borrow() == ReaderCleanup::Unknown || reader.done.has_changed().is_err();
     Some(if unconfirmed {
@@ -1853,6 +1782,7 @@ fn valid_text(value: &str, max: usize) -> bool {
 mod quota_deadline_tests {
     use super::*;
     use std::future::{pending, ready};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn quota_source_and_slot_remain_owned_after_unknown_cleanup() {
@@ -1868,10 +1798,9 @@ mod quota_deadline_tests {
             readers.lock_recover().insert(
                 source.to_owned(),
                 Reader {
-                    _slot: slot,
+                    _launch_slot: Some(slot),
                     stop,
                     done: seen,
-                    quota_source: Some(source.to_owned()),
                 },
             );
             done

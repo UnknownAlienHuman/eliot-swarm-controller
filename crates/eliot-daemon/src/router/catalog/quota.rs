@@ -462,12 +462,6 @@ fn quota_source_changed() -> Error {
     )
 }
 
-/// Outer bound for one `models.catalog` aggregate rebuild across all
-/// installed harnesses. Version probes, reader slots and native processes
-/// are each bounded, but a full pass over five harnesses still needs an
-/// outer deadline so one listing cannot hold the coalescing lock
-/// indefinitely. Harness reads past the deadline fail open into the partial
-/// aggregate, which the next first-page listing rebuilds.
 pub(in crate::router) fn quota_read_error(
     response: &mut HarnessQuotaResponse,
     error: eliot_core::Error,

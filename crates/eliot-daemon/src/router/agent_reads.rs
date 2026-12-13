@@ -246,29 +246,18 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentGetResponse>> {
         let request: AgentGetRequest = params.decode()?;
         request.validate()?;
-        let permit = self
-            .inner
-            .agent_readers
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "Agent readers are closed"))?;
         let scope =
             matches!(principal, Principal::RemoteAccess(..)).then(|| params.as_value().clone());
         let principal = principal.clone();
         let router = self.clone();
-        let readers = Arc::clone(&self.inner.projection_readers);
-        let mut response = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            readers.read(|store| {
+        let mut response = self
+            .read_snapshot(move |store| {
                 if let Some(scope) = scope.as_ref() {
                     router.reauthorize_remote_on(store, &principal, "agent.get", scope)?;
                 }
                 router.read_agent_get(store, &principal, &request.id)
             })
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Agent detail reader failed"))??;
+            .await?;
         display_agent_get_response(&mut response);
         let mut value = RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "Agent view could not be encoded"))?;
@@ -729,22 +718,22 @@ impl Router {
                 now_ms(),
             )
         };
-        let page = {
-            let permit = self
-                .inner
-                .agent_readers
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::new(ErrorCode::Unavailable, "agent list readers are closed"))?;
-            let readers = Arc::clone(&self.inner.projection_readers);
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                readers.read(read_page)
-            })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "agent list reader failed"))??
+        // Bracket the summary and observations without waiting for the writer.
+        // A missing stamp disables cache reuse or publication.
+        let current_revision = || {
+            self.inner
+                .store
+                .try_lock()
+                .ok()
+                .and_then(|store| store.projection_revision().ok())
         };
+        let revision =
+            if observations && request.states.is_some() && matches!(principal, Principal::Owner) {
+                current_revision()
+            } else {
+                None
+            };
+        let page = self.read_snapshot(read_page).await?;
         if !observations {
             return RpcReply::encode(AgentListResponse {
                 state_totals: page.state_totals,
@@ -763,15 +752,6 @@ impl Router {
             })
             .map_err(|_| Error::new(ErrorCode::Internal, "Agent list could not be encoded"));
         }
-        let revision = if request.states.is_some() && matches!(principal, Principal::Owner) {
-            self.inner
-                .store
-                .try_lock()
-                .ok()
-                .and_then(|store| store.projection_revision().ok())
-        } else {
-            None
-        };
         let cached = self
             .inner
             .fleet_observations
@@ -791,13 +771,7 @@ impl Router {
             )
             .await?;
         if let Some(revision) = revision {
-            let current = self
-                .inner
-                .store
-                .try_lock()
-                .ok()
-                .and_then(|store| store.projection_revision().ok());
-            if current == Some(revision) {
+            if current_revision() == Some(revision) {
                 *self.inner.fleet_observations.lock_recover() = Some(FleetObservationCache {
                     revision,
                     facts: Arc::new(std::mem::take(&mut observed.facts)),
@@ -828,9 +802,8 @@ impl Router {
         Ok(response)
     }
 
-    /// Read observations in small ordered batches on the existing bounded
-    /// reader pool. Each batch rechecks the Agent and generation captured by
-    /// the summary page, and the wire byte limit still selects the same prefix.
+    /// Schedule every snapshot batch on this page concurrently. Consume them
+    /// in summary order so the wire byte limit selects the same cursor prefix.
     async fn agent_list_observations(
         &self,
         summaries: Vec<AgentSummary>,
@@ -839,33 +812,23 @@ impl Router {
         cached: Arc<FleetObservationFacts>,
         remote_scope: Option<Arc<(Principal, Value)>>,
     ) -> Result<ObservedFleetPage> {
-        use futures_util::{StreamExt, stream};
+        use futures_util::{StreamExt, stream::FuturesOrdered};
 
         let mut summaries = summaries.into_iter();
         let batches = std::iter::from_fn(move || {
             let batch: Vec<_> = summaries.by_ref().take(8).collect();
             (!batch.is_empty()).then_some(batch)
         });
-        let reads = stream::iter(batches)
+        let mut reads = batches
             .map(|batch| {
                 let cached = Arc::clone(&cached);
                 let remote_scope = remote_scope.clone();
                 async move {
-                    let permit = self
-                        .inner
-                        .agent_readers
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| {
-                            Error::new(ErrorCode::Unavailable, "agent list readers are closed")
-                        })?;
                     let readers = Arc::clone(&self.inner.projection_readers);
                     let monitoring = self.inner.monitoring.clone();
                     let router = self.clone();
                     let mut read = tokio::task::JoinSet::new();
                     read.spawn_blocking(move || {
-                        let _permit = permit;
                         let all_cached = batch
                             .iter()
                             .all(|summary| fleet_observation(&cached, summary).is_some());
@@ -917,8 +880,7 @@ impl Router {
                         })?
                 }
             })
-            .buffered(4);
-        futures_util::pin_mut!(reads);
+            .collect::<FuturesOrdered<_>>();
         let mut page = ObservedFleetPage {
             rows: Vec::new(),
             next: None,
@@ -1035,15 +997,7 @@ impl Router {
         let principal = principal.clone();
         let router = self.clone();
         let readers = Arc::clone(&self.inner.projection_readers);
-        let permit = self
-            .inner
-            .agent_readers
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "Agent readers are closed"))?;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             let response = readers.read(|store| {
                 if let Some(scope) = scope.as_ref() {
                     router.reauthorize_remote_on(store, &principal, "agent.result", scope)?;

@@ -73,31 +73,31 @@ impl Router {
         .await
     }
 
-    // Keep a page of IDs and at most one reader pool of work in flight.
-    // Refill on each completion, even when a sibling from an earlier page is slow.
+    // Page only the inventory. Keep polling earlier work while fetching the
+    // next snapshot, without making later IDs wait for a slow native process.
     pub(in crate::router) async fn recover_custody_pages<
-        K: Default + Copy,
+        K: Default + Copy + Send + 'static,
         F: Future<Output = ()>,
     >(
         &self,
         shutdown: &tokio::sync::watch::Receiver<bool>,
-        page: impl Fn(&eliot_store::Store, K, usize) -> Result<Vec<(K, String)>>,
+        page: impl Fn(&eliot_store::Store, K, usize) -> Result<Vec<(K, String)>> + Copy + Send + 'static,
         recover: impl Fn(String) -> F,
     ) -> Result<()> {
-        let readers = crate::router::plugin_host::PluginHost::SESSION_READERS;
         let mut after = K::default();
         let mut pending = futures_util::stream::FuturesUnordered::new();
         while !*shutdown.borrow() {
-            let rows = {
-                let store = self.inner.store.lock().await;
-                page(&store, after, readers)?
+            let next = self.read_snapshot(move |store| page(store, after, PAGE_MAX));
+            tokio::pin!(next);
+            let rows = loop {
+                tokio::select! {
+                    rows = &mut next => break rows?,
+                    _ = pending.next(), if !pending.is_empty() => {}
+                }
             };
             let Some((last, _)) = rows.last() else { break };
             after = *last;
             for (_, id) in rows {
-                if pending.len() == readers {
-                    pending.next().await;
-                }
                 if *shutdown.borrow() {
                     break;
                 }

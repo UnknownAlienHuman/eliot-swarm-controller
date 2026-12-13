@@ -61,14 +61,13 @@ including JSON escaping. Error serialization reserves space for its primary code
 message within the 64 KiB encoded Error bound. Do not serialize free-form error messages,
 request arguments or environment values into the log record.
 
-The host keeps four interactive metadata-reader slots and an independent 32-slot
-launch-preparation lane. A launch's `profile.store` waits fairly for its own slot
-before opening a reader, rather than refusing a transient full pool.
-Only confirmed reader custody cleanup releases its slot; unknown cleanup retains it.
-Shutdown closes slot admission and wakes waiting launches. Catalogue (`model.list`) and
-quota reads wait up to 8 s for an interactive slot (a desktop asks every harness at once
-when it connects); after that wait, and for other explicit discovery reads at once, they
-refuse `busy` with a message naming `metadata_readers` and its limit.
+The host registers each interactive metadata reader for shutdown and cleanup.
+Catalogue (`model.list`) and quota reads use dedicated processes and can run
+concurrently. A verified quota source remains registered until cleanup is
+confirmed, even if the caller disconnects. Launch preparation has a separate
+32-slot lane. A launch's `profile.store` waits for its own slot before opening
+a reader and releases it only after confirmed cleanup. Shutdown closes
+registration and wakes waiting launches.
 
 Catalogue requests use [`ModelListParams`](../../crates/eliot-plugin/src/protocol.rs).
 An adapter declares how to derive a provider label from native model IDs.
@@ -76,8 +75,8 @@ Shared catalogue and desktop reads use that declaration with the original ID.
 For retained turns that predate typed outcomes, Store uses the adapter's legacy
 status decoder when one is declared. Newly reported outcomes use the universal
 turn vocabulary.
-OpenCode reads ids and model metadata (names and variants) in separate reader lifetimes, sharing one admission
-slot and read deadline. Each phase closes its owned family before the next starts
+OpenCode reads ids and model metadata (names and variants) in separate reader
+processes under one registration and deadline. Each phase closes its owned family before the next starts
 or a result is returned. The host joins metadata by exact `provider/model` ID.
 Optional metadata failures permit ids-only output only after
 confirmed cleanup; cancellation or unconfirmed closure never becomes success.

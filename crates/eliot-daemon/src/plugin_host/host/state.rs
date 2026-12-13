@@ -217,7 +217,6 @@ pub(super) struct HostState {
     pub(super) readers: Mutex<HashMap<String, native_queries::Reader>>,
     pub(super) turn_history_unsupported: Mutex<active_turn_recovery::TurnHistoryUnsupported>,
     pub(super) discovery_closed: AtomicBool,
-    pub(super) reader_slots: Arc<Semaphore>,
     pub(super) launch_reader_slots: Arc<Semaphore>,
 }
 
@@ -332,7 +331,6 @@ impl PluginHost {
                 readers: Mutex::new(HashMap::new()),
                 turn_history_unsupported: Mutex::default(),
                 discovery_closed: AtomicBool::new(false),
-                reader_slots: Arc::new(Semaphore::new(native_queries::MAX_READERS)),
                 launch_reader_slots: Arc::new(Semaphore::new(native_queries::MAX_LAUNCH_READERS)),
             }),
         }
