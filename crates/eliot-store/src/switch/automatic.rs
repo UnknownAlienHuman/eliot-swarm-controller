@@ -1,4 +1,4 @@
-//! Bounded selection and reservation of the daemon's own handoffs. Selection
+//! Selection and reservation of the daemon's own handoffs. Selection
 //! reads committed facts; the reservation rechecks them in one transaction.
 use super::*;
 use eliot_core::ErrorCode;
@@ -15,9 +15,6 @@ const REFUSED_RETRY_MS: i64 = 60 * 60 * 1_000;
 const LOSS_GRACE_MS: i64 = 20_000;
 /// A candidate with no eligible successor is evaluated at most this often.
 const WAITING_RETRY_MS: i64 = 60_000;
-const HELD_SCAN_LIMIT: i64 = 256;
-const LOST_SCAN_LIMIT: i64 = 64;
-const WITHHELD_SCAN_LIMIT: i64 = 64;
 const WITHHELD_ROUTE_HISTORY_LIMIT: i64 = 32;
 const WITHHELD_ROUTE_TTL_MS: i64 = 60 * 60 * 1_000;
 const WITHHELD_FRESH_SESSION_WINDOW_MS: i64 = 30 * 60 * 1_000;
@@ -577,6 +574,28 @@ pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -
         .any(|hold| hold.held_since == held_since))
 }
 
+fn source_state_matches(
+    conn: &Connection,
+    id: i64,
+    agent: &Agent,
+    reason: HandoffReason,
+) -> Result<bool> {
+    let lost = matches!(agent.state, AgentState::Lost | AgentState::Failed);
+    Ok(match reason {
+        HandoffReason::ProviderHold => agent.state == AgentState::Idle,
+        HandoffReason::ProviderResponseWithheld => lost || agent.state == AgentState::Idle,
+        HandoffReason::CyberPolicy => {
+            lost || agent.state == AgentState::Idle
+                || (agent.state == AgentState::Stopped && cyber_policy_failed_switch(conn, agent)?)
+        }
+        HandoffReason::SessionLost => lost,
+        HandoffReason::SessionBroken => {
+            super::super::native_session_failure::is_broken(conn, id, agent.generation)?
+        }
+        HandoffReason::Request | HandoffReason::Routing => false,
+    })
+}
+
 /// The refused turn, while it is still the latest failed send of this generation.
 fn current_refused_turn(
     connection: &Connection,
@@ -952,142 +971,46 @@ impl Store {
             .transpose()
     }
 
-    /// Latest-turn cyber-policy refusals of idle or ended project Agents
-    /// outside chats. The daemon decides the one allowed hop and records a
-    /// waiting reason otherwise.
-    fn cyber_policy_handoff_candidates(
-        &self,
-        now: i64,
-        limit: usize,
-        refused_agents: &mut Vec<i64>,
-        candidates: &mut Vec<AutomaticHandoff>,
-    ) -> Result<()> {
-        let mut refused = self
-            .connection
-            .prepare_cached(
-                "SELECT a.id, e.seq
-                 FROM events e INDEXED BY events_kind
-                 JOIN agents a ON a.id = e.agent AND a.generation = e.generation
-                 JOIN turns t ON t.agent = a.id AND t.generation = a.generation
-                   AND t.turn_id = json_extract(e.data, '$.turn_id')
-                 WHERE e.kind = ?2 AND e.source = 'daemon'
-                   AND a.state IN ('idle','lost','failed','stopped') AND a.chat = 0
-                   AND a.observe_only = 0 AND a.archived = 0 AND a.project <> ''
-                   AND NOT EXISTS(SELECT 1 FROM agent_successors s
-                                  WHERE s.agent = a.id AND s.generation = a.generation)
-                   AND t.insertion_seq = (
-                       SELECT MAX(latest.insertion_seq) FROM turns latest
-                       WHERE latest.agent = t.agent AND latest.generation = t.generation
-                   )
-                 ORDER BY e.seq DESC LIMIT ?1",
-            )
-            .map_err(sql_error!())?;
-        let refused = refused
-            .query_map(
-                params![WITHHELD_SCAN_LIMIT, PROVIDER_CYBER_POLICY_REFUSED],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        for (id, event_seq) in refused {
-            if candidates.len() == limit || refused_agents.contains(&id) {
-                continue;
-            }
-            refused_agents.push(id);
-            let Some(agent) = load_agent_by_num(&self.connection, id)? else {
-                continue;
-            };
-            let reason = HandoffReason::CyberPolicy;
-            if agent.state == AgentState::Stopped
-                && !cyber_policy_failed_switch(&self.connection, &agent)?
-            {
-                continue;
-            }
-            let Some(turn_id) = current_refused_turn(&self.connection, &agent, event_seq, reason)?
-            else {
-                continue;
-            };
-            if agent.is_terminal()
-                && handoff::session_exit_blocker(&self.connection, &agent)?.is_some()
-            {
-                continue;
-            }
-            if let Some(parent) = agent.parent.as_deref()
-                && load_agent_by_num(&self.connection, parse_agent_id(parent)?)?
-                    .is_none_or(|parent| parent.is_terminal())
-            {
-                continue;
-            }
-            let (waited, waited_seq): (Option<i64>, Option<i64>) = self
-                .connection
-                .query_row(
-                    "SELECT MAX(ts), MAX(seq) FROM events INDEXED BY events_kind
-                     WHERE kind = ?1 AND agent = ?2 AND generation = ?3
-                       AND json_extract(data, '$.reason') = ?4",
-                    params![HANDOFF_WAITING, id, agent.generation, reason.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(sql_error!())?;
-            // An Agent that is itself the one reroute ends final; record that once.
-            let hop_used = agent.profile_choice.as_ref().is_some_and(|choice| {
-                choice
-                    .skipped
-                    .iter()
-                    .any(|skip| skip.reason == core::RouteSkipReason::CyberPolicy)
-            });
-            if waited.is_some_and(|ts| ts + WAITING_RETRY_MS > now)
-                || (hop_used && waited_seq.is_some_and(|seq| seq > event_seq))
-            {
-                continue;
-            }
-            if owed_work(
-                &self.connection,
-                &agent,
-                reason,
-                Some(&turn_id),
-                self.hierarchy_limits,
-                self.startup_recovery,
-                now,
-            )?
-            .is_some()
-            {
-                candidates.push(AutomaticHandoff {
-                    agent,
-                    reason,
-                    kind: None,
-                    held_since: None,
-                    refusal_event_seq: Some(event_seq),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Select withheld responses first. Ordinary held/lost handoffs are included
-    /// only when the router's automatic-handoff policy allows them.
-    pub fn automatic_handoff_candidates(
+    /// Choose the highest priority reason per Agent. Keep the scan to
+    /// identities and evidence so routing can start without hydrating the fleet.
+    pub fn automatic_handoff_sources(
         &self,
         losses_since: i64,
         now: i64,
-        limit: usize,
         include_ordinary: bool,
-        held_after_id: &mut i64,
-        lost_after_id: &mut i64,
-    ) -> Result<Vec<AutomaticHandoff>> {
+    ) -> Result<Vec<AutomaticHandoffSource>> {
         self.ensure_committed_reads()?;
-        let mut candidates = Vec::new();
-        let mut refused_agents = Vec::new();
-        let mut withheld = self
-            .connection
-            .prepare_cached(
-                "SELECT a.id, e.seq
+        let mut sources = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut collect = |reason, sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<()> {
+            let mut statement = self.connection.prepare_cached(sql).map_err(sql_error!())?;
+            let rows = statement
+                .query_map(params, |row| {
+                    Ok(AutomaticHandoffSource {
+                        agent: row.get(0)?,
+                        generation: row.get(1)?,
+                        reason,
+                        refusal_event_seq: row.get(2)?,
+                    })
+                })
+                .map_err(sql_error!())?;
+            for row in rows {
+                let source = row.map_err(sql_error!())?;
+                if seen.insert(source.agent) {
+                    sources.push(source);
+                }
+            }
+            Ok(())
+        };
+        collect(
+            HandoffReason::ProviderResponseWithheld,
+                "SELECT a.id, a.generation, e.seq
                  FROM events e INDEXED BY events_kind
                  JOIN agents a ON a.id = e.agent AND a.generation = e.generation
                  JOIN turns t ON t.agent = a.id AND t.generation = a.generation
                    AND t.turn_id = json_extract(e.data, '$.turn_id')
                  WHERE e.kind = 'provider.response_withheld' AND e.source = 'daemon'
-                   AND COALESCE(json_extract(e.data, '$.reset_at'), e.ts + ?2) > ?3
+                   AND COALESCE(json_extract(e.data, '$.reset_at'), e.ts + ?1) > ?2
                    AND NOT EXISTS (
                        SELECT 1 FROM events restored
                        WHERE restored.kind='provider.response_restored' AND restored.source='daemon'
@@ -1115,156 +1038,60 @@ impl Store {
                        SELECT MAX(latest.insertion_seq) FROM turns latest
                        WHERE latest.agent = t.agent AND latest.generation = t.generation
                    )
-                 ORDER BY e.seq DESC LIMIT ?1",
-            )
-            .map_err(sql_error!())?;
-        let withheld = withheld
-            .query_map(
-                params![WITHHELD_SCAN_LIMIT, WITHHELD_ROUTE_TTL_MS, now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        for (id, event_seq) in withheld {
-            if !refused_agents.contains(&id) {
-                refused_agents.push(id);
-            }
-            if candidates.len() == limit {
-                break;
-            }
-            let Some(agent) = load_agent_by_num(&self.connection, id)? else {
-                continue;
-            };
-            let Some(turn_id) = current_refused_turn(
-                &self.connection,
-                &agent,
-                event_seq,
-                HandoffReason::ProviderResponseWithheld,
-            )?
-            else {
-                continue;
-            };
-            if agent.is_terminal()
-                && handoff::session_exit_blocker(&self.connection, &agent)?.is_some()
-            {
-                continue;
-            }
-            // A lost worker of an ended manager moves with that manager's successor.
-            if let Some(parent) = agent.parent.as_deref()
-                && load_agent_by_num(&self.connection, parse_agent_id(parent)?)?
-                    .is_none_or(|parent| parent.is_terminal())
-            {
-                continue;
-            }
-            let waited: Option<i64> = self
-                .connection
-                .query_row(
-                    "SELECT MAX(ts) FROM events INDEXED BY events_kind
-                     WHERE kind = ?1 AND agent = ?2 AND generation = ?3
-                       AND json_extract(data, '$.reason') = ?4",
-                    params![
-                        HANDOFF_WAITING,
-                        id,
-                        agent.generation,
-                        HandoffReason::ProviderResponseWithheld.as_str()
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if waited.is_some_and(|ts| ts + WAITING_RETRY_MS > now) {
-                continue;
-            }
-            if owed_work(
-                &self.connection,
-                &agent,
-                HandoffReason::ProviderResponseWithheld,
-                Some(&turn_id),
-                self.hierarchy_limits,
-                self.startup_recovery,
-                now,
-            )?
-            .is_some()
-            {
-                candidates.push(AutomaticHandoff {
-                    agent,
-                    reason: HandoffReason::ProviderResponseWithheld,
-                    kind: None,
-                    held_since: None,
-                    refusal_event_seq: Some(event_seq),
-                });
-            }
-        }
-        if candidates.len() < limit {
-            self.cyber_policy_handoff_candidates(now, limit, &mut refused_agents, &mut candidates)?;
-        }
-        if !include_ordinary || candidates.len() == limit {
-            return Ok(candidates);
-        }
-        let mut broken = self
-            .connection
-            .prepare_cached(
-                "SELECT a.id FROM broken_native_sessions b
-             JOIN agents a ON a.id=b.agent AND a.generation=b.generation
-             WHERE a.chat=0 AND a.observe_only=0 AND a.archived=0 AND a.project<>''
-               AND NOT EXISTS (SELECT 1 FROM agent_successors s
-                   WHERE s.agent=b.agent AND s.generation=b.generation)
-             ORDER BY b.recorded_at DESC LIMIT ?1",
-            )
-            .map_err(sql_error!())?;
-        let broken = broken
-            .query_map([LOST_SCAN_LIMIT], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    None,
-                    None,
-                    HandoffReason::SessionBroken,
-                ))
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        let mut agent_ids = self
-            .connection
-            .prepare_cached(
-                "SELECT a.id FROM agents a
-                 WHERE a.id > ?2 AND a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
+                 ORDER BY e.seq DESC",
+            params![WITHHELD_ROUTE_TTL_MS, now],
+        )?;
+        collect(
+            HandoffReason::CyberPolicy,
+            "SELECT a.id, a.generation, e.seq
+                 FROM events e INDEXED BY events_kind
+                 JOIN agents a ON a.id = e.agent AND a.generation = e.generation
+                 JOIN turns t ON t.agent = a.id AND t.generation = a.generation
+                   AND t.turn_id = json_extract(e.data, '$.turn_id')
+                 WHERE e.kind = ?1 AND e.source = 'daemon'
+                   AND a.state IN ('idle','lost','failed','stopped') AND a.chat = 0
+                   AND a.observe_only = 0 AND a.archived = 0 AND a.project <> ''
+                   AND NOT EXISTS(SELECT 1 FROM agent_successors s
+                                  WHERE s.agent = a.id AND s.generation = a.generation)
+                   AND t.insertion_seq = (
+                       SELECT MAX(latest.insertion_seq) FROM turns latest
+                       WHERE latest.agent = t.agent AND latest.generation = t.generation
+                   )
+                 ORDER BY e.seq DESC",
+            params![PROVIDER_CYBER_POLICY_REFUSED],
+        )?;
+        if include_ordinary {
+            collect(
+                HandoffReason::SessionBroken,
+                "SELECT a.id, a.generation, NULL FROM broken_native_sessions b
+                 JOIN agents a ON a.id=b.agent AND a.generation=b.generation
+                 WHERE a.chat=0 AND a.observe_only=0 AND a.archived=0 AND a.project<>''
+                   AND NOT EXISTS (SELECT 1 FROM agent_successors s
+                       WHERE s.agent=b.agent AND s.generation=b.generation)
+                 ORDER BY b.recorded_at DESC",
+                &[],
+            )?;
+            collect(
+                HandoffReason::ProviderHold,
+                "SELECT a.id, a.generation, NULL FROM agents a
+                 WHERE a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
                    AND a.archived = 0 AND a.project <> ''
                    AND EXISTS(SELECT 1 FROM provider_holds
                               WHERE kind IN (SELECT value FROM json_each(?1)))
-                 ORDER BY a.id LIMIT ?3",
-            )
-            .map_err(sql_error!())?;
-        let held = agent_ids
-            .query_map(
-                params![
-                    encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?,
-                    *held_after_id,
-                    HELD_SCAN_LIMIT
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        None,
-                        None,
-                        HandoffReason::ProviderHold,
-                    ))
-                },
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        let mut lost = self
-            .connection
-            .prepare_cached(concat!(
-                "SELECT id FROM agents
-                 WHERE id > ?5 AND state IN ('lost','failed') AND chat = 0 AND observe_only = 0
+                 ORDER BY a.id",
+                params![encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?],
+            )?;
+            collect(
+                HandoffReason::SessionLost,
+                concat!(
+                "SELECT id, generation, NULL FROM agents
+                 WHERE state IN ('lost','failed') AND chat = 0 AND observe_only = 0
                    AND archived = 0 AND project <> '' AND (
                        updated_at BETWEEN ?1 AND ?2
                        OR EXISTS (
                            SELECT 1 FROM events loss INDEXED BY events_agent_lost
                            WHERE loss.agent = agents.id AND loss.generation = agents.generation
-                             AND loss.kind = 'agent.lost' AND loss.seq <= ?4
+                             AND loss.kind = 'agent.lost' AND loss.seq <= ?3
                              AND json_extract(loss.data, '$.reason') IN (",
                 capacity::restart_loss_reasons!(),
                 ")
@@ -1272,7 +1099,7 @@ impl Store {
                        OR EXISTS (
                            SELECT 1 FROM events blocked INDEXED BY events_diagnose_resume_blocked
                            WHERE blocked.agent = agents.id AND blocked.generation = agents.generation
-                             AND blocked.kind = 'agent.restart_resume_blocked' AND blocked.seq > ?4
+                             AND blocked.kind = 'agent.restart_resume_blocked' AND blocked.seq > ?3
                        )
                        OR EXISTS (
                            SELECT 1 FROM commands c
@@ -1294,129 +1121,117 @@ impl Store {
                                    AND json_extract(e.data, '$.command_id') = c.id)
                        )
                    )
-                 ORDER BY id LIMIT ?3",
-            ))
-            .map_err(sql_error!())?;
-        let lost = lost
-            .query_map(
-                params![
-                    losses_since,
-                    now - LOSS_GRACE_MS,
-                    LOST_SCAN_LIMIT,
-                    self.startup_recovery.map(|startup| startup.through),
-                    *lost_after_id,
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        None,
-                        None,
-                        HandoffReason::SessionLost,
-                    ))
-                },
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        let last_lost_id = lost.last().map(|row| row.0);
-        let last_lost_page = lost.len() < LOST_SCAN_LIMIT as usize;
-        let last_held_id = held.last().map(|row| row.0);
-        let last_held_page = held.len() < HELD_SCAN_LIMIT as usize;
-        let mut inspected_held_id = None;
-        let mut inspected_lost_id = None;
-        for (id, kind, held_since, reason) in broken.into_iter().chain(held).chain(lost) {
-            if candidates.len() == limit {
-                break;
-            }
-            if reason == HandoffReason::SessionLost {
-                inspected_lost_id = Some(id);
-            }
-            if reason == HandoffReason::ProviderHold {
-                inspected_held_id = Some(id);
-            }
-            if refused_agents.contains(&id) {
-                continue;
-            }
-            let Some(agent) = load_agent_by_num(&self.connection, id)? else {
-                continue;
+                 ORDER BY id",
+                ),
+                params![losses_since, now - LOSS_GRACE_MS, self.startup_recovery.map(|startup| startup.through)],
+            )?;
+        }
+        Ok(sources)
+    }
+
+    pub fn automatic_handoff_candidate(
+        &self,
+        source: AutomaticHandoffSource,
+        now: i64,
+    ) -> Result<Option<AutomaticHandoff>> {
+        self.ensure_committed_reads()?;
+        let AutomaticHandoffSource {
+            agent: id,
+            generation,
+            reason,
+            refusal_event_seq,
+        } = source;
+        let Some(agent) = load_agent_by_num(&self.connection, id)?
+            .filter(|agent| agent.generation == generation && !agent.archived)
+        else {
+            return Ok(None);
+        };
+        if !source_state_matches(&self.connection, id, &agent, reason)? {
+            return Ok(None);
+        }
+        let refused_turn = if let Some(seq) = refusal_event_seq {
+            let Some(turn) = current_refused_turn(&self.connection, &agent, seq, reason)? else {
+                return Ok(None);
             };
-            let (kind, held_since) = if reason == HandoffReason::ProviderHold {
-                let Some(hold) = provider_holds::handoff_provider_holds(&self.connection, &agent)?
-                    .into_iter()
-                    .min_by_key(|hold| hold.held_since)
-                else {
-                    continue;
-                };
-                (Some(hold.kind), Some(hold.held_since))
-            } else {
-                (kind, held_since)
-            };
+            Some(turn)
+        } else {
             if reason != HandoffReason::SessionBroken
                 && super::super::native_session_failure::is_broken(
                     &self.connection,
                     id,
-                    agent.generation,
+                    generation,
                 )?
             {
-                continue;
+                return Ok(None);
             }
-            if agent.is_terminal()
-                && handoff::session_exit_blocker(&self.connection, &agent)?.is_some()
-            {
-                continue;
-            }
-            // A lost worker of an ended manager moves with that manager's successor.
-            if let Some(parent) = agent.parent.as_deref()
-                && load_agent_by_num(&self.connection, parse_agent_id(parent)?)?
-                    .is_none_or(|parent| parent.is_terminal())
-            {
-                continue;
-            }
-            let waited: Option<i64> = self
-                .connection
-                .query_row(
-                    "SELECT MAX(ts) FROM events INDEXED BY events_kind
-                     WHERE kind = ?1 AND agent = ?2 AND generation = ?3
-                       AND json_extract(data, '$.reason') = ?4",
-                    params![HANDOFF_WAITING, id, agent.generation, reason.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if waited.is_some_and(|ts| ts + WAITING_RETRY_MS > now) {
-                continue;
-            }
-            if owed_work(
-                &self.connection,
-                &agent,
-                reason,
-                None,
-                self.hierarchy_limits,
-                self.startup_recovery,
-                now,
-            )?
-            .is_some()
-            {
-                candidates.push(AutomaticHandoff {
-                    agent,
-                    reason,
-                    kind,
-                    held_since,
-                    refusal_event_seq: None,
-                });
-            }
+            None
+        };
+        let (kind, held_since) = if reason == HandoffReason::ProviderHold {
+            let Some(hold) = provider_holds::handoff_provider_holds(&self.connection, &agent)?
+                .into_iter()
+                .min_by_key(|hold| hold.held_since)
+            else {
+                return Ok(None);
+            };
+            (Some(hold.kind), Some(hold.held_since))
+        } else {
+            (None, None)
+        };
+        if agent.is_terminal() && handoff::session_exit_blocker(&self.connection, &agent)?.is_some()
+        {
+            return Ok(None);
         }
-        // Advance past ineligible rows too, but retain an unconsumed page tail.
-        if last_held_page && inspected_held_id == last_held_id {
-            *held_after_id = 0;
-        } else if let Some(id) = inspected_held_id {
-            *held_after_id = id;
+        // A lost worker of an ended manager moves with that manager's successor.
+        if let Some(parent) = agent.parent.as_deref()
+            && load_agent_by_num(&self.connection, parse_agent_id(parent)?)?
+                .is_none_or(|parent| parent.is_terminal())
+        {
+            return Ok(None);
         }
-        if last_lost_page && inspected_lost_id == last_lost_id {
-            *lost_after_id = 0;
-        } else if let Some(id) = inspected_lost_id {
-            *lost_after_id = id;
+        let (waited, waited_seq): (Option<i64>, Option<i64>) = self
+            .connection
+            .query_row(
+                "SELECT MAX(ts), MAX(seq) FROM events INDEXED BY events_handoff_generation
+                 WHERE kind IN ('handoff.queued', 'handoff.settled', 'handoff.waiting')
+                   AND kind = ?1 AND agent = ?2 AND generation = ?3
+                   AND json_extract(data, '$.reason') = ?4",
+                params![HANDOFF_WAITING, id, generation, reason.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql_error!())?;
+        if waited.is_some_and(|ts| ts + WAITING_RETRY_MS > now) {
+            return Ok(None);
         }
-        Ok(candidates)
+        // An Agent that is itself the one reroute ends final; record that once.
+        if reason == HandoffReason::CyberPolicy
+            && waited_seq
+                .zip(refusal_event_seq)
+                .is_some_and(|(wait, refusal)| wait > refusal)
+            && agent.profile_choice.as_ref().is_some_and(|choice| {
+                choice
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.reason == core::RouteSkipReason::CyberPolicy)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(owed_work(
+            &self.connection,
+            &agent,
+            reason,
+            refused_turn.as_deref(),
+            self.hierarchy_limits,
+            self.startup_recovery,
+            now,
+        )?
+        .map(|_| AutomaticHandoff {
+            agent,
+            reason,
+            kind,
+            held_since,
+            refusal_event_seq,
+        }))
     }
 
     /// Reserve the ordinary switch after rechecking the source in one
@@ -1465,33 +1280,12 @@ impl Store {
             } else {
                 None
             };
-            let source_matches = match candidate.reason {
-                HandoffReason::ProviderHold => {
-                    agent.state == AgentState::Idle
-                        && candidate
-                            .held_since
-                            .map_or(Ok(false), |since| hold_is_current(&tx, &agent, since))?
-                }
-                HandoffReason::ProviderResponseWithheld => matches!(
-                    agent.state,
-                    AgentState::Idle | AgentState::Lost | AgentState::Failed
-                ),
-                HandoffReason::CyberPolicy => {
-                    matches!(
-                        agent.state,
-                        AgentState::Idle | AgentState::Lost | AgentState::Failed
-                    ) || (agent.state == AgentState::Stopped
-                        && cyber_policy_failed_switch(&tx, &agent)?)
-                }
-                HandoffReason::SessionLost => {
-                    matches!(agent.state, AgentState::Lost | AgentState::Failed)
-                }
-                HandoffReason::SessionBroken => {
-                    super::super::native_session_failure::is_broken(&tx, num, agent.generation)?
-                }
-                HandoffReason::Request | HandoffReason::Routing => false,
-            };
-            if !source_matches {
+            if !source_state_matches(&tx, num, &agent, candidate.reason)?
+                || (candidate.reason == HandoffReason::ProviderHold
+                    && !candidate
+                        .held_since
+                        .map_or(Ok(false), |since| hold_is_current(&tx, &agent, since))?)
+            {
                 return Ok(none());
             }
             let Some(owed) = owed_work(

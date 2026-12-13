@@ -7370,11 +7370,7 @@ impl Store {
 }
 
 impl Store {
-    pub fn maintain_task_provider_holds(
-        &mut self,
-        now: i64,
-        available: usize,
-    ) -> Result<Vec<core::Event>> {
+    pub fn maintain_task_provider_holds(&mut self, now: i64) -> Result<Vec<core::Event>> {
         self.ensure_committed_reads()?;
         let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
         let waiting: bool = self
@@ -7410,7 +7406,12 @@ impl Store {
                         auxiliary_route,
                     }) => {
                         events.extend(enter_task_cyber_policy_tx(
-                            tx, &scope, turn, *seq, auxiliary_route.as_deref(), now,
+                            tx,
+                            &scope,
+                            turn,
+                            *seq,
+                            auxiliary_route.as_deref(),
+                            now,
                         )?);
                     }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
@@ -7457,65 +7458,62 @@ impl Store {
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }
             provider_holds::refresh_unknown_task_probes_tx(tx)?;
-            let tasks = {
-                let [now, ceiling, cutoff] = provider_holds::probe_times(now);
-                let mut stmt = tx
-                    .prepare_cached(&format!(
-                        "SELECT t.id,h.scope,CASE WHEN h.scope IS NULL THEN a.route_binding_json END,
-                            CASE WHEN h.scope IS NULL THEN (
-                              SELECT probe.scope FROM provider_holds probe
-                              JOIN task_runtime_intents i ON i.op_id=probe.task_probe_op
-                              WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
-                              ORDER BY probe.scope LIMIT 1) END
-                     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-                        AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
-                     LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
-                     WHERE t.status='held' AND t.held_reason='provider'
-                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?5
-                       AND (h.scope IS NULL OR (h.task_only=1
-                         AND {}))
-                     ORDER BY h.next_probe_at,t.updated_at,t.id LIMIT ?4", provider_holds::PROBE_DUE)
-                    )
-                    .map_err(sql_error!())?;
-                stmt.query_map(
-                    params![now, ceiling, cutoff, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
-                              row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
-                )
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?
-            };
-            let mut selected = std::collections::HashSet::new();
-            for (task, hold, unlinked_route, pending_probe) in tasks {
-                if let Some(raw) = unlinked_route {
-                    let active_hold = match pending_probe {
-                        Some(scope) => Some(scope),
-                        None => provider_holds::task_route_hold_on(
-                            tx, &runtime::decode_runtime_json(&raw)?, None,
-                        )?.map(|(scope, _)| scope),
-                    };
-                    if let Some(scope) = active_hold {
-                        super::tasks::set_provider_wait_tx(tx, &task, Some(&scope))?;
-                        events.push(insert_task_event(tx, now, "task.provider_wait_relinked", &task, json!({"task_id":task,"hold_scope":scope}))?);
-                        continue;
-                    }
-                }
-                if available == 0 || hold
-                    .as_ref()
-                    .is_some_and(|scope| selected.contains(scope) || selected.len() >= available)
-                {
-                    continue;
-                }
-                let changed = continue_task_provider_tx(tx, &task, hold.as_deref(), now)?;
-                if !changed.is_empty()
-                    && let Some(scope) = hold
-                {
-                    selected.insert(scope);
-                }
-                events.extend(changed);
-            }
             Ok(events)
+        })
+    }
+
+    pub fn continue_due_provider_task(
+        &mut self,
+        task: &str,
+        hold: Option<&str>,
+        reactions_enabled: bool,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            let [now, ceiling, cutoff] = provider_holds::probe_times(now);
+            let row: Option<(String, Option<String>)> = db!(tx
+                .query_row(
+                    &format!(
+                        "SELECT a.route_binding_json, CASE WHEN h.scope IS NULL THEN (
+                    SELECT probe.scope FROM provider_holds probe
+                    JOIN task_runtime_intents i ON i.op_id=probe.task_probe_op
+                    WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
+                    ORDER BY probe.scope LIMIT 1) END
+                    {} AND t.id=?5 AND h.scope IS ?6",
+                        provider_holds::parked_provider_tasks()
+                    ),
+                    params![now, ceiling, cutoff, CYBER_POLICY_WAIT, task, hold],
+                    |row| Ok((row.get(0)?, row.get(1)?))
+                )
+                .optional());
+            let Some((raw, pending_probe)) = row else {
+                return Ok(Vec::new());
+            };
+            if hold.is_none() {
+                let active_hold = match pending_probe {
+                    Some(scope) => Some(scope),
+                    None => provider_holds::task_route_hold_on(
+                        tx,
+                        &runtime::decode_runtime_json(&raw)?,
+                        None,
+                    )?
+                    .map(|(scope, _)| scope),
+                };
+                if let Some(scope) = active_hold {
+                    super::tasks::set_provider_wait_tx(tx, task, Some(&scope))?;
+                    return Ok(vec![insert_task_event(
+                        tx,
+                        now,
+                        "task.provider_wait_relinked",
+                        task,
+                        json!({"task_id":task,"hold_scope":scope}),
+                    )?]);
+                }
+            }
+            if !reactions_enabled {
+                return Ok(Vec::new());
+            }
+            continue_task_provider_tx(tx, task, hold, now)
         })
     }
 }

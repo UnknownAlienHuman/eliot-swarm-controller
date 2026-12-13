@@ -45,6 +45,18 @@ pub(super) fn probe_times(now: i64) -> [i64; 3] {
     ]
 }
 
+// Recheck the same eligibility at claim time after releasing the scan lock.
+pub(super) fn parked_provider_tasks() -> String {
+    format!(
+        "FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
+             LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
+             WHERE t.status='held' AND t.held_reason='provider'
+               AND a.status='parked' AND t.provider_wait_scope IS NOT ?4
+               AND (h.scope IS NULL OR (h.task_only=1 AND {PROBE_DUE}))"
+    )
+}
+
 fn background_probe_due(conn: &Connection, scope: &str, now: i64) -> Result<bool> {
     let [now, ceiling, cutoff] = probe_times(now);
     conn.query_row(
@@ -2085,74 +2097,49 @@ impl Store {
         })
     }
 
-    /// Return a bounded ordered page of unknown-reset holds due for an
-    /// automatic native probe. The Store transaction that admits each
-    /// linked probe SEND claims the scope before any process is spawned.
-    pub fn due_provider_probes(
-        &self,
-        now: i64,
-        limit: usize,
-    ) -> Result<Vec<ProviderProbeCandidate>> {
+    pub fn due_provider_tasks(&self, now: i64) -> Result<Vec<(String, Option<String>)>> {
         self.ensure_committed_reads()?;
-        let limit = limit.min(super::PROVIDER_PROBE_BATCH_LIMIT);
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let routes_by_scope = standalone_probe_routes(&self.connection)?;
         let [now, ceiling, cutoff] = probe_times(now);
-        let mut statement = self
-            .connection
-            .prepare(&format!(
-                "SELECT scope, probe_profile, task_only FROM provider_holds h
-                 WHERE {PROBE_DUE} AND kind!='auth'
-                   AND ((task_only=0 AND probe_profile IS NOT NULL)
-                     OR (task_only=1 AND scope IN (SELECT key FROM json_each(?5))))
-                 ORDER BY next_probe_at, scope LIMIT ?4"
-            ))
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(
-                params![
-                    now,
-                    ceiling,
-                    cutoff,
-                    limit as i64,
-                    encode_json(&routes_by_scope)?
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, bool>(2)?,
-                    ))
-                },
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(scope, profile, task_only)| {
-                let route = routes_by_scope
-                    .get(&scope)
-                    .filter(|binding| {
-                        task_only || profile.as_deref() == Some(binding.process_profile_id.as_str())
-                    })
-                    .cloned();
-                let profile = if task_only {
-                    route
-                        .as_ref()
-                        .map(|binding| binding.process_profile_id.clone())
-                } else {
-                    profile
-                }?;
-                Some(ProviderProbeCandidate {
-                    scope,
-                    profile,
-                    route,
-                })
-            })
-            .collect())
+        let mut stmt = db!(self.connection.prepare_cached(&format!(
+            "SELECT t.id,h.scope {} ORDER BY h.next_probe_at,t.updated_at,t.id",
+            parked_provider_tasks()
+        )));
+        let rows = db!(stmt.query_map(
+            params![now, ceiling, cutoff, super::tasks::CYBER_POLICY_WAIT],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        ));
+        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+    }
+
+    /// Linked SEND admission claims the exact Hold before launch dispatch.
+    pub fn due_provider_probes(&self, now: i64) -> Result<Vec<ProviderProbeCandidate>> {
+        self.ensure_committed_reads()?;
+        let mut routes_by_scope = standalone_probe_routes(&self.connection)?;
+        let [now, ceiling, cutoff] = probe_times(now);
+        let mut statement = db!(self.connection.prepare_cached(&format!(
+            "SELECT scope, probe_profile, task_only FROM provider_holds h
+             WHERE {PROBE_DUE} AND kind!='auth' AND (task_only=1 OR probe_profile IS NOT NULL)
+             ORDER BY next_probe_at, scope"
+        )));
+        let mut rows = db!(statement.query(params![now, ceiling, cutoff]));
+        let mut due = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            let scope: String = db!(row.get(0));
+            let route = routes_by_scope.remove(&scope);
+            let profile = if db!(row.get::<_, bool>(2)) {
+                let Some(binding) = &route else { continue };
+                binding.process_profile_id.clone()
+            } else {
+                db!(row.get::<_, String>(1))
+            };
+            let route = route.filter(|binding| binding.process_profile_id == profile);
+            due.push(ProviderProbeCandidate {
+                scope,
+                profile,
+                route,
+            });
+        }
+        Ok(due)
     }
 
     /// Find an exact retained Agent route without relying on provider event retention.

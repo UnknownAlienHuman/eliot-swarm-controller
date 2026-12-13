@@ -10,9 +10,9 @@ use eliot_core::{Result, SecretPolicy};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-/// Known provider resets and due probes are serviced within one second.
+/// Cadence for scanning provider resets and due probes.
 const PROVIDER_HOLD_INTERVAL: Duration = Duration::from_secs(1);
-/// A held or lost session waits at most this long for its successor.
+/// Cadence for discovering automatic handoffs.
 const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
 /// Cadence of the power poll that re-asserts the request while work is in
 /// flight and releases it once the Store reads idle.
@@ -300,18 +300,37 @@ async fn run_provider_maintenance(
 ) -> Result<()> {
     let mut provider_ticker = tokio::time::interval(PROVIDER_HOLD_INTERVAL);
     provider_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut provider_probe_tasks = tokio::task::JoinSet::new();
     let mut handoff_ticker = tokio::time::interval(AUTOMATIC_HANDOFF_INTERVAL);
     handoff_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut held_after_id = 0;
-    let mut lost_after_id = 0;
-    loop {
+    // Track preparation as well as dispatch. A slow quota read, route check
+    // or probe cleanup can overlap later ticks without duplicating its work.
+    let mut workers = tokio::task::JoinSet::new();
+    let mut probes = std::collections::HashMap::<_, tokio::task::AbortHandle>::new();
+    let mut handoffs = std::collections::HashMap::<i64, tokio::task::AbortHandle>::new();
+    while !*shutdown.borrow() {
         tokio::select! {
             _ = handoff_ticker.tick() => {
-                if let Err(error) = router.run_automatic_handoffs(&mut held_after_id, &mut lost_after_id).await {
-                    logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error));
+                handoffs.retain(|_, task| !task.is_finished());
+                match router.automatic_handoff_sources().await {
+                    Ok(sources) => {
+                        for source in sources {
+                            handoffs.entry(source.agent).or_insert_with(|| {
+                                let router = router.clone();
+                                let shutdown = shutdown.clone();
+                                let policy = Arc::clone(&policy);
+                                workers.spawn(async move {
+                                    if !*shutdown.borrow()
+                                        && let Err(error) = router.admit_automatic_handoff(source).await
+                                    {
+                                        logging::record(&policy, "daemon.automatic_handoff_failed", &[], Some(&error));
+                                    }
+                                    Ok(())
+                                })
+                            });
+                        }
+                    }
+                    Err(error) => logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error)),
                 }
-                continue;
             }
             _ = provider_ticker.tick() => {
                 let (recovered, writer_faulted) = {
@@ -329,16 +348,16 @@ async fn run_provider_maintenance(
                 if let Err(error) = router.expire_next_input_contexts().await {
                     logging::record(&policy, "daemon.context_expiry_failed", &[], Some(&error));
                 }
-                let available = eliot_store::PROVIDER_PROBE_BATCH_LIMIT
-                    .saturating_sub(provider_probe_tasks.len());
-                let available = if reactions_enabled { available } else { 0 };
-                match router.maintain_provider_holds(available).await {
-                    Ok(work) => {
-                        for work in work {
-                            let probe_router = router.clone();
-                            let probe_shutdown = shutdown.clone();
-                            provider_probe_tasks.spawn(async move {
-                                probe_router.finish_provider_probe(work, probe_shutdown).await
+                probes.retain(|_, task| !task.is_finished());
+                match router.maintain_provider_holds(reactions_enabled).await {
+                    Ok(due) => {
+                        for (key, work) in due {
+                            probes.entry(key.clone()).or_insert_with(|| {
+                                let router = router.clone();
+                                let shutdown = shutdown.clone();
+                                workers.spawn(async move {
+                                    router.run_provider_probe(key, work, reactions_enabled, shutdown).await
+                                })
                             });
                         }
                     }
@@ -359,49 +378,36 @@ async fn run_provider_maintenance(
                 {
                     logging::record(&policy, "daemon.provider_notice_failed", &[], Some(&error));
                 }
-                continue;
             }
-            joined = provider_probe_tasks.join_next(), if !provider_probe_tasks.is_empty() => {
-                match joined {
-                    Some(Ok(Err(error))) => {
-                        logging::record(
-                            &policy,
-                            "daemon.provider_probe_cleanup_failed",
-                            &[
-                                ("producer", "daemon.provider_probe"),
-                                ("method", "provider.probe.cleanup"),
-                            ],
-                            Some(&error),
-                        );
-                    }
-                    Some(Err(error)) => {
-                        let error = maintenance_join_error("provider probe cleanup", &error);
-                        logging::record(
-                            &policy,
-                            "daemon.provider_probe_cleanup_task_failed",
-                            &[
-                                ("producer", "daemon.provider_probe"),
-                                ("method", "provider.probe.cleanup.join"),
-                            ],
-                            Some(&error),
-                        );
-                    }
-                    _ => {}
-                }
-                continue;
+            Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                record_maintenance_result(&policy, joined);
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    while let Some(joined) = provider_probe_tasks.join_next().await {
-                        if let Ok(Err(error)) = joined {
-                            logging::record(&policy, "daemon.provider_probe_cleanup_failed", &[], Some(&error));
-                        }
-                    }
-                    return Ok(());
+                    break;
                 }
-                continue;
             }
         }
+    }
+    while let Some(joined) = workers.join_next().await {
+        record_maintenance_result(&policy, joined);
+    }
+    Ok(())
+}
+
+fn record_maintenance_result(
+    policy: &SecretPolicy,
+    joined: std::result::Result<Result<()>, tokio::task::JoinError>,
+) {
+    if let Err(error) =
+        joined.unwrap_or_else(|error| Err(maintenance_join_error("provider maintenance", &error)))
+    {
+        logging::record(
+            policy,
+            "daemon.provider_maintenance_task_failed",
+            &[],
+            Some(&error),
+        );
     }
 }
 

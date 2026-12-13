@@ -19,7 +19,6 @@ use eliot_core::api::MAX_TASK_SOURCES;
 const MAX_TASK_SOURCE_BYTES: u64 = 256 * 1024;
 /// A task text this short is a pointer: the file it names is the task.
 const MAX_POINTER_TASK_BYTES: usize = 512;
-const HANDOFF_BATCH: usize = 16;
 
 pub(crate) async fn run_work_truth(
     router: Router,
@@ -809,39 +808,42 @@ impl Router {
 
     /// Move owed work off a held or ended session or a withheld response.
     /// Nothing is reserved until a successor is actually eligible.
-    pub(crate) async fn run_automatic_handoffs(
+    pub(crate) async fn automatic_handoff_sources(
         &self,
-        held_after_id: &mut i64,
-        lost_after_id: &mut i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<eliot_store::AutomaticHandoffSource>> {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let routing = crate::config::load_routing_config(&self.inner.data_root)?;
-        let candidates = self.inner.store.lock().await.automatic_handoff_candidates(
+        let mut sources = self.inner.store.lock().await.automatic_handoff_sources(
             self.inner.started_at_ms,
             now_ms(),
-            HANDOFF_BATCH,
             routing.auto_handoff(),
-            held_after_id,
-            lost_after_id,
         )?;
-        for candidate in candidates {
-            let enabled = match candidate.reason {
-                HandoffReason::ProviderHold => self.inner.attention.provider_refusal.enabled,
-                // Check the route even when automation is disabled so the
-                // Owner sees the outstanding provider decision.
-                HandoffReason::ProviderResponseWithheld | HandoffReason::CyberPolicy => true,
-                _ => self.inner.attention.agent_lost.enabled,
-            };
-            if enabled && let Err(error) = self.admit_automatic_handoff(&candidate).await {
-                self.log_work_truth_error("daemon.automatic_handoff_failed", &error);
-            }
-        }
-        Ok(())
+        sources.retain(|source| match source.reason {
+            HandoffReason::ProviderHold => self.inner.attention.provider_refusal.enabled,
+            // Check the route even when automation is disabled so the
+            // Owner sees the outstanding provider decision.
+            HandoffReason::ProviderResponseWithheld | HandoffReason::CyberPolicy => true,
+            _ => self.inner.attention.agent_lost.enabled,
+        });
+        Ok(sources)
     }
 
-    async fn admit_automatic_handoff(&self, candidate: &AutomaticHandoff) -> Result<()> {
+    pub(crate) async fn admit_automatic_handoff(
+        &self,
+        source: eliot_store::AutomaticHandoffSource,
+    ) -> Result<()> {
+        let Some(candidate) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .automatic_handoff_candidate(source, now_ms())?
+        else {
+            return Ok(());
+        };
+        let candidate = &candidate;
         let mut route = HandoffRoute {
             reason: candidate.reason,
             kind: candidate.kind,

@@ -5,6 +5,7 @@ use super::*;
 use crate::harness_capabilities::HarnessCapabilities;
 use eliot_core::ErrorCode;
 use eliot_store::ProviderProbeCandidate;
+use std::collections::HashMap;
 use tokio::sync::watch;
 
 const PROVIDER_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -13,6 +14,19 @@ const PROBE_CLEANUP_WAIT: Duration = Duration::from_secs(5);
 pub(crate) struct ProviderProbeWork {
     send_command_id: Option<String>,
     agent_id: String,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum RecoveryKey {
+    Hold(String),
+    // No shared Hold remains. Each parked Task can resume independently.
+    Task(String),
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderRecovery {
+    parked: Vec<String>,
+    standalone: Option<(ProviderProbeCandidate, eliot_core::ProviderHold)>,
 }
 
 impl Router {
@@ -169,15 +183,14 @@ impl Router {
         Ok(())
     }
 
-    /// Lift due known resets and admit at most `available` unknown-reset
-    /// probes. Store admission claims the hold before launch dispatch can
-    /// spawn a native process.
+    /// Give parked Tasks first claim on their exact Hold. Standalone
+    /// probes use ordinary launch capacity and claim the Hold with the SEND.
     pub(crate) async fn maintain_provider_holds(
         &self,
-        available: usize,
-    ) -> Result<Vec<ProviderProbeWork>> {
+        reactions_enabled: bool,
+    ) -> Result<HashMap<RecoveryKey, ProviderRecovery>> {
         let now = now_ms();
-        let (candidates, holds) = {
+        let (tasks, candidates, mut holds) = {
             let mut store = self.inner.store.lock().await;
             let events = store.release_expired_provider_holds(now, 64)?;
             self.publish_locked(&events);
@@ -201,9 +214,9 @@ impl Router {
                 }
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Ok(Vec::new());
+                return Ok(HashMap::new());
             }
-            let task_events = store.maintain_task_provider_holds(now, available)?;
+            let task_events = store.maintain_task_provider_holds(now)?;
             self.publish_locked(&task_events);
             if !task_events.is_empty() {
                 self.signal_progress();
@@ -214,86 +227,116 @@ impl Router {
             if !recovery.is_empty() {
                 self.signal_progress();
             }
-            let candidates = store
-                .due_provider_probes(now, available.min(eliot_store::PROVIDER_PROBE_BATCH_LIMIT))?;
+            let tasks = store.due_provider_tasks(now)?;
+            let candidates = if reactions_enabled {
+                store.due_provider_probes(now)?
+            } else {
+                Vec::new()
+            };
             let scopes = candidates
                 .iter()
                 .map(|candidate| candidate.scope.clone())
                 .collect::<Vec<_>>();
             let holds = store.provider_holds_for_scopes(&scopes)?;
-            (candidates, holds)
+            (tasks, candidates, holds)
         };
 
-        let mut started = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let Some(hold) = holds.get(&candidate.scope) else {
-                continue;
+        let mut due = HashMap::<_, ProviderRecovery>::new();
+        for (task, scope) in tasks {
+            let key = match scope {
+                Some(scope) if reactions_enabled => RecoveryKey::Hold(scope),
+                Some(_) => continue,
+                None => RecoveryKey::Task(task.clone()),
             };
-            if hold.uses_passive_quota_readback() {
-                // Match retained account evidence or the model that actually
-                // exhausted quota. Other Holds use the native SEND probe.
-                let reason = match self.recheck_quota_hold(hold).await {
-                    Ok(Some(true)) => continue,
-                    Ok(Some(false)) => "quota_unavailable",
-                    Ok(None) => "quota_target_unavailable",
-                    Err(error) => {
-                        crate::logging::record(
-                            &self.secret_policy_snapshot(),
-                            "provider.quota_hold_read_failed",
-                            &[("scope", &hold.scope)],
-                            Some(&error),
-                        );
-                        "quota_unavailable"
-                    }
-                };
-                let mut store = self.inner.store.lock().await;
-                let deferred = store.defer_provider_probe(hold, now_ms(), reason)?;
-                self.publish_locked(&deferred);
-                if !deferred.is_empty() {
-                    self.signal_progress();
-                }
-                continue;
+            due.entry(key).or_default().parked.push(task);
+        }
+        for candidate in candidates {
+            if let Some(hold) = holds.remove(&candidate.scope) {
+                let key = RecoveryKey::Hold(candidate.scope.clone());
+                due.entry(key).or_default().standalone = Some((candidate, hold));
             }
-            if hold
-                .source
-                .as_ref()
-                .is_some_and(|source| !HarnessCapabilities::of(&source.harness).provider_probe)
-            {
-                let mut store = self.inner.store.lock().await;
-                let deferred = store.defer_provider_probe(hold, now_ms(), "probe_unsupported")?;
-                self.publish_locked(&deferred);
-                if !deferred.is_empty() {
-                    self.signal_progress();
-                }
-                continue;
+        }
+        Ok(due)
+    }
+
+    pub(crate) async fn run_provider_probe(
+        &self,
+        key: RecoveryKey,
+        work: ProviderRecovery,
+        reactions_enabled: bool,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let scope = match &key {
+            RecoveryKey::Hold(scope) => Some(scope.as_str()),
+            RecoveryKey::Task(_) => None,
+        };
+        for task in work.parked {
+            let mut store = self.inner.store.lock().await;
+            if *shutdown.borrow() || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Ok(());
             }
-            match self.start_provider_probe(&candidate, hold).await {
-                Ok(work) => started.push(work),
+            let events =
+                store.continue_due_provider_task(&task, scope, reactions_enabled, now_ms())?;
+            if !events.is_empty() {
+                self.publish_locked(&events);
+                self.signal_progress();
+                self.signal_launch_arbitration();
+                return Ok(());
+            }
+        }
+        let Some((candidate, hold)) = work.standalone else {
+            return Ok(());
+        };
+        if *shutdown.borrow() || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Ok(());
+        }
+        let reason = if hold.uses_passive_quota_readback() {
+            match self.recheck_quota_hold(&hold).await {
+                Ok(Some(true)) => return Ok(()),
+                Ok(Some(false)) => "quota_unavailable",
+                Ok(None) => "quota_target_unavailable",
                 Err(error) => {
-                    let reason = match error.code.as_str() {
-                        "not_found" | "unavailable" => "profile_unavailable",
-                        "unsupported" => "probe_unsupported",
-                        "not_allowed" | "secret_in_payload" | "invalid" => "unsafe_profile",
-                        _ => "probe_admission_failed",
-                    };
-                    {
-                        let mut store = self.inner.store.lock().await;
-                        let deferred = store.defer_provider_probe(hold, now_ms(), reason)?;
-                        self.publish_locked(&deferred);
-                        if !deferred.is_empty() {
-                            self.signal_progress();
-                        }
-                    }
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "provider.quota_hold_read_failed",
+                        &[("scope", &hold.scope)],
+                        Some(&error),
+                    );
+                    "quota_unavailable"
+                }
+            }
+        } else if hold
+            .source
+            .as_ref()
+            .is_some_and(|source| !HarnessCapabilities::of(&source.harness).provider_probe)
+        {
+            "probe_unsupported"
+        } else {
+            match self.start_provider_probe(&candidate, &hold).await {
+                Ok(work) => return self.finish_provider_probe(work, shutdown).await,
+                Err(error) => {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "provider.hold_probe_deferred",
                         &[("scope", candidate.scope.as_str())],
                         Some(&error),
                     );
+                    match error.code.as_str() {
+                        "not_found" | "unavailable" => "profile_unavailable",
+                        "unsupported" => "probe_unsupported",
+                        "not_allowed" | "secret_in_payload" | "invalid" => "unsafe_profile",
+                        _ => "probe_admission_failed",
+                    }
                 }
             }
+        };
+        let mut store = self.inner.store.lock().await;
+        let deferred = store.defer_provider_probe(&hold, now_ms(), reason)?;
+        self.publish_locked(&deferred);
+        if !deferred.is_empty() {
+            self.signal_progress();
         }
-        Ok(started)
+        Ok(())
     }
 
     /// None means the retained source no longer identifies a quota target.
