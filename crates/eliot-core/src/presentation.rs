@@ -305,7 +305,9 @@ pub fn reason_words(code: &str) -> String {
         "task_claim_blocked_scope" => "Another Task holds the same scope",
         "task_claim_blocked_capacity" => "Launch capacity is full",
         "task_claim_blocked_hold" => "The provider is on hold",
-        "task_claim_blocked_queue_pressure" => "Too many Tasks are waiting to start",
+        // The code is persisted; since the integration queue gate was removed
+        // its only producer is the daemon's disk-reserve check.
+        "task_claim_blocked_queue_pressure" => "Free disk space is below the reserve",
         _ => return code.replace(['_', '.'], " "),
     };
     words.to_owned()
