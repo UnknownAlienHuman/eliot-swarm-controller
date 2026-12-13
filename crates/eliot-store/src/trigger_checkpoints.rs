@@ -402,7 +402,13 @@ fn lineage_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
             (Some(value), None) | (None, Some(value)) => value.as_str(),
             _ => None,
         },
-        "task.step_merged" | "task.step_rejected" | "task.created" => data["task_id"].as_str(),
+        "task.step_merged"
+        | "task.step_rejected"
+        | "task.step_lease_lost"
+        | "task.step_unexpected"
+        | "task.step_not_sent_exhausted"
+        | "task.integration_not_sent"
+        | "task.created" => data["task_id"].as_str(),
         _ => None,
     }?;
     validate_ulid(task).ok().map(|_| task)
@@ -412,7 +418,7 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
     let evidence: Option<(String, Option<String>, String, String)> = tx
         .query_row(
             "SELECT source,cause,kind,
-                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.done_submitted','task.step_merged','task.step_rejected','task.created','task.result_change','task.result_no_change','task.result_report','task.false_done','task.result_unavailable') THEN data ELSE '' END
+                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.done_submitted','task.step_merged','task.step_rejected','task.step_lease_lost','task.step_unexpected','task.step_not_sent_exhausted','task.integration_not_sent','task.created','task.result_change','task.result_no_change','task.result_report','task.false_done','task.result_unavailable') THEN data ELSE '' END
              FROM events WHERE seq=?1",
             [seq],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -428,6 +434,10 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
                         | "task.done_submitted"
                         | "task.step_merged"
                         | "task.step_rejected"
+                        | "task.step_lease_lost"
+                        | "task.step_unexpected"
+                        | "task.step_not_sent_exhausted"
+                        | "task.integration_not_sent"
                         | "task.created"
                         | "task.result_change"
                         | "task.result_no_change"
