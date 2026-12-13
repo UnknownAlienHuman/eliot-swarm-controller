@@ -4,7 +4,7 @@ use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::git_integration::{
-    IntegrationLease, PreparedSecretScan, boot_id, prepare_secret_scan, sender_closed,
+    IntegrationLease, PreparedSecretScan, boot_id, prepare_secret_scan_bound, sender_closed,
 };
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
@@ -1999,9 +1999,15 @@ impl Router {
         oid: &str,
         publication_text: Option<&TaskPublicationText>,
     ) -> Option<(PreparedSecretScan, std::sync::Arc<eliot_core::SecretPolicy>)> {
-        let mut scan = prepare_secret_scan(&step.transport.canonical_checkout, base, tree, oid)
-            .await
-            .ok()?;
+        let mut scan = prepare_secret_scan_bound(
+            &step.transport.canonical_checkout,
+            Some(&step.transport.common_dir),
+            base,
+            tree,
+            oid,
+        )
+        .await
+        .ok()?;
         let policy = self.secret_policy_snapshot();
         if let Some(text) = publication_text {
             let rendered = format!("{}\n\n{}", text.title, text.description);
