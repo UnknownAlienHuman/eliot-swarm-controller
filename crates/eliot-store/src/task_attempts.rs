@@ -5228,21 +5228,11 @@ mod workspaces {
             {
                 return Ok(false);
             }
-            let mut statement = db!(self.connection.prepare(
-                "SELECT json_extract(workspace_json,'$.worktree_path') FROM task_attempt_custody
-                 WHERE workspace_json IS NOT NULL AND workspace_state<>'removed'
-                   AND (task_id,gen,attempt_id)<>(?1,?2,?3)"
-            ));
-            let paths = db!(statement.query_map(
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |record| record.get::<_, String>(0),
-            ));
-            for other in paths {
-                if workspace::workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(!workspace::overlaps_task_workspace(
+                &self.connection,
+                path,
+                Some(&scope.attempt_id),
+            )?)
         }
 
         pub fn task_workspace_predecessor(
@@ -5371,6 +5361,9 @@ mod workspaces {
                 ))?;
                 Ok::<_, Error>(retained.worktree_identity)
             }).transpose()?.flatten();
+            // A bound predecessor relinquishes its path above in this same transaction.
+            crate::work_truth::require_workspace_agents_idle(tx, &input.worktree_path, None)?;
+            workspace::require_no_task_workspace(tx, &input.worktree_path)?;
             let stored = StoredTaskWorkspace {
                 preparation: input.clone(),
                 handoff: handoff.cloned(),
@@ -6961,13 +6954,6 @@ fn edit_task_execution_tx(
     let task_id = &request.task_id;
     let state = load_task_execution_state_on(tx, task_id)?;
     let active = matches!(state.status, TaskStatus::Claimed | TaskStatus::Running);
-    let scope_conflict = if active && unmet_dependency.is_none() {
-        task_writer_scope_blockers_on(tx, task_id, definition)?
-            .into_iter()
-            .next()
-    } else {
-        None
-    };
     let runtime = if state.status == TaskStatus::Held {
         let aggregate = definition.mode == TaskMode::Aggregate;
         let legacy_scope_repaired = !aggregate
@@ -6991,7 +6977,7 @@ fn edit_task_execution_tx(
             resume,
             stop_op_id: format!("edit-stop-{}", request.id),
         })
-    } else if active && unmet_dependency.is_none() && scope_conflict.is_none() {
+    } else if active && unmet_dependency.is_none() {
         state
             .current_attempt
             .as_ref()
@@ -7025,7 +7011,6 @@ fn edit_task_execution_tx(
         &TaskExecutionEvent::Edit {
             expected_rev: request.expected_rev,
             unmet_dependency,
-            scope_conflict,
             runtime,
         },
     )
@@ -7329,8 +7314,7 @@ pub(super) fn task_held_resume_on(
             AttemptStatus::Parked | AttemptStatus::Stopped
         ) && !(attempt.status == AttemptStatus::Lost
             && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
-    }) || !task_writer_scope_blockers_on(tx, &state.task_id, definition)?.is_empty()
-    {
+    }) {
         return Ok(None);
     }
     let blocked: bool = db!(tx.query_row(
@@ -7488,48 +7472,6 @@ fn validate_task_credential_digest(digest: &str) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn task_writer_scope_blockers_on(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    definition: &TaskDefinition,
-) -> Result<Vec<String>> {
-    let mut statement = tx.prepare_cached(
-        "SELECT DISTINCT t.id,p.definition FROM tasks t JOIN task_attempts a ON a.task_id=t.id
-         JOIN export_pending p ON p.task_id=t.id AND p.rev=a.authorized_rev
-         LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-         WHERE t.project_id=?1 AND t.id<>?2
-           AND (a.status IN ('starting','running','stopping','lost')
-                AND NOT (a.native_work='confirmed_absent')
-                OR c.workspace_state IN ('reserved','unknown'))
-         ORDER BY t.id",
-    ).map_err(sql_error!())?;
-    let rows = statement
-        .query_map(params![definition.project_id, task_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(sql_error!())?;
-    let mut blockers = Vec::new();
-    for row in rows {
-        let (other_id, raw) = row.map_err(sql_error!())?;
-        let other: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "stored active Task definition is invalid",
-            )
-        })?;
-        if definition.scope.iter().any(|left| {
-            other
-                .scope
-                .iter()
-                .any(|right| eliot_core::api::claim_globs_overlap(left, right).unwrap_or(true))
-        }) && blockers.last() != Some(&other_id)
-        {
-            blockers.push(other_id);
-        }
-    }
-    Ok(blockers)
 }
 
 pub(crate) fn task_account_blocker_on(
@@ -8010,19 +7952,7 @@ fn continue_parked_task_tx(
         params![task, attempt.id, adopted.is_some()],
         |row| row.get(0)
     ));
-    if blocked {
-        return Ok(Vec::new());
-    }
-    let definition: String = db!(tx.query_row(
-        "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
-        params![task, state.rev],
-        |row| row.get(0)
-    ));
-    let definition = serde_json::from_str(&definition)
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Task definition is invalid"))?;
-    if !task_writer_scope_blockers_on(tx, task, &definition)?.is_empty()
-        || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some()
-    {
+    if blocked || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some() {
         return Ok(Vec::new());
     }
     let scope = CommandScope {
@@ -10175,55 +10105,6 @@ impl Store {
                     None,
                 );
             }
-        }
-        let scope_blockers = task_writer_scope_blockers_on(tx, &input.task_id, &definition)?;
-        if !scope_blockers.is_empty() {
-            push_blocker(
-                &mut blockers,
-                ClaimBlockerReason::Scope,
-                scope_blockers,
-                "Task scope overlaps active Task work",
-                None,
-            );
-        }
-        let active_agent_scopes: Vec<(i64, i64, String, i64)> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT a.id,a.generation,c.glob,c.expires_at FROM agents a JOIN claims c
-         ON c.agent=a.id AND c.generation=a.generation
-         JOIN project_registrations pr ON pr.id=?1 AND pr.checkout=a.project
-         WHERE c.expires_at>?2 AND a.archived=0 AND a.observe_only=0",
-                )
-                .map_err(sql_error!())?;
-            statement
-                .query_map(params![definition.project_id, now], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?
-        };
-        let mut agent_scope_blockers = Vec::new();
-        let mut next_scope_expiry: Option<i64> = None;
-        for (agent, generation, glob, expires_at) in active_agent_scopes {
-            if definition
-                .scope
-                .iter()
-                .any(|scope| eliot_core::api::claim_globs_overlap(scope, &glob).unwrap_or(true))
-            {
-                agent_scope_blockers.push(format!("agent:{agent}#{generation}"));
-                next_scope_expiry =
-                    Some(next_scope_expiry.map_or(expires_at, |prior| prior.min(expires_at)));
-            }
-        }
-        if !agent_scope_blockers.is_empty() {
-            push_blocker(
-                &mut blockers,
-                ClaimBlockerReason::Scope,
-                agent_scope_blockers,
-                "Task scope overlaps an active Agent writer",
-                next_scope_expiry,
-            );
         }
         if definition.kind == core::api::TaskKind::Change
             && let Some(pressure) = integration_queue_pressure_on(tx, &definition.project_id, now)?

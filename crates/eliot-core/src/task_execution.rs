@@ -439,6 +439,7 @@ pub enum ClaimBlockerReason {
     RouteQualification,
     PriorCustody,
     Dependencies,
+    /// Retained for readback of earlier claim receipts.
     Scope,
     Capacity,
     Hold,
@@ -617,7 +618,6 @@ pub enum TaskExecutionEvent {
     Edit {
         expected_rev: i64,
         unmet_dependency: Option<String>,
-        scope_conflict: Option<String>,
         runtime: Option<TaskEditRuntime>,
     },
     LaunchApplied {
@@ -1659,7 +1659,6 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::Edit {
             expected_rev,
             unmet_dependency,
-            scope_conflict,
             runtime,
         } => {
             if *expected_rev != state.rev {
@@ -1677,12 +1676,6 @@ pub fn reduce_task_execution(
                     format!(
                         "Task edit is blocked by unmet dependency {dependency}. Wait for it to finish or stop this Attempt before editing."
                     ),
-                ));
-            }
-            if let Some(task_id) = scope_conflict {
-                return Err(Error::new(
-                    ErrorCode::ScopeConflict,
-                    format!("Task edit conflicts with active writer Task {task_id}"),
                 ));
             }
             let next_rev = state

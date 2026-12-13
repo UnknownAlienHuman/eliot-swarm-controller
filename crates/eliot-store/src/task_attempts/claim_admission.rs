@@ -740,7 +740,7 @@ pub(super) fn blocker_next_step(blocker: &ClaimBlocker) -> String {
             ClaimBlockerReason::Dependencies => "The scheduler will retry when the listed dependencies finish.".into(),
             ClaimBlockerReason::PriorCustody => "The scheduler will retry after prior Attempt custody is proven closed.".into(),
             ClaimBlockerReason::Definition => "The scheduler will retry after the Task definition or Project registration is corrected.".into(),
-            ClaimBlockerReason::Scope => "The scheduler will retry when the overlapping work releases its scope.".into(),
+            ClaimBlockerReason::Scope => "The scheduler will recheck this earlier claim on its next pass.".into(),
             ClaimBlockerReason::Capacity => "The scheduler will retry when capacity is available.".into(),
             ClaimBlockerReason::Hold => "The scheduler will retry when the provider hold clears.".into(),
             ClaimBlockerReason::QueuePressure => "The scheduler will retry after queue pressure drops.".into(),

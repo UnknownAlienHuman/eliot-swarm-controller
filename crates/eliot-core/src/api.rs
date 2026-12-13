@@ -132,8 +132,8 @@ pub use coordination::{
     VarListCursor, VarListEntry, VarListRequest, VarListResponse, VarScope, VarSetRequest,
     VarSetResponse, WhoRequest, WhoResponse, WhoSharedWorkspace, WhoTaskCommit,
     WhoTaskCommitEvidence, WhoWorker, advisory_claim_matches, claim_glob_matches,
-    claim_glob_matches_normalized, claim_globs_overlap, claim_globs_overlap_normalized,
-    normalize_claim_glob, parse_var_scope,
+    claim_glob_matches_normalized, claim_globs_overlap_normalized, normalize_claim_glob,
+    parse_var_scope,
 };
 pub use digests::{
     DIGEST_THREAD_PREFIX, SwarmDigestRequest, SwarmDigestResponse, digest_mode_completed,

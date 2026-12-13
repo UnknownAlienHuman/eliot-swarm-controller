@@ -1166,19 +1166,7 @@ pub fn advisory_claim_matches(pattern: &str, path: &str) -> bool {
 /// and `**` realigns either side across directories — so `src/**` overlaps
 /// both `src/*.rs` and `src/lib/**`. A false positive only adds an
 /// advisory notice; a false negative would hide one.
-pub fn claim_globs_overlap(left: &str, right: &str) -> Result<bool> {
-    let left = normalize_claim_glob(left)?;
-    let right = normalize_claim_glob(right)?;
-    Ok(claim_globs_overlap_normalized(&left, &right))
-}
-
-/// `claim_globs_overlap` for already-normalized globs. The Store's
-/// conflict scan holds normalized globs on both sides, so it calls this
-/// once per candidate instead of re-normalizing per comparison. Both
-/// inputs must be `normalize_claim_glob` output (as stored at admission):
-/// unnormalized input — duplicate slashes, `.` segments, absolute paths —
-/// may compare wrong, so callers with raw input must use
-/// `claim_globs_overlap` instead.
+/// Both inputs must already be normalized by `normalize_claim_glob`.
 pub fn claim_globs_overlap_normalized(left: &str, right: &str) -> bool {
     #[cfg(windows)]
     let folded = (left.to_lowercase(), right.to_lowercase());

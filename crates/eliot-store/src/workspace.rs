@@ -1154,7 +1154,37 @@ pub(super) fn workspace_paths_overlap(first: &str, second: &str) -> bool {
     managed_path_contains(first, second) || managed_path_contains(second, first)
 }
 
+pub(super) fn overlaps_task_workspace(
+    connection: &Connection,
+    path: &str,
+    except_attempt: Option<&str>,
+) -> Result<bool> {
+    let mut statement = db!(connection.prepare_cached(
+        "SELECT json_extract(workspace_json,'$.worktree_path') FROM task_attempt_custody
+         WHERE workspace_json IS NOT NULL AND workspace_state<>'removed'
+           AND attempt_id IS NOT ?1"
+    ));
+    let paths = db!(statement.query_map([except_attempt], |row| row.get::<_, String>(0)));
+    for other in paths {
+        if workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn require_no_task_workspace(connection: &Connection, path: &str) -> Result<()> {
+    if overlaps_task_workspace(connection, path, None)? {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Workspace overlaps a retained Task worktree",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) -> Result<()> {
+    require_no_task_workspace(connection, path)?;
     require_managed_path_ready_for(connection, path, None)
 }
 
