@@ -155,7 +155,7 @@ async fn force_stop_stand(
                         return Err(outcome.err().unwrap_or(exit_error));
                     }
                     check_same_daemon(data_dir, daemon)?;
-                    eliot_daemon::operator::stop_published_candidate(daemon)
+                    eliot_daemon::operator::stop_stand_daemon(data_dir, daemon)
                         .map_err(Failure::for_read)?;
                 }
                 #[cfg(not(windows))]
@@ -769,20 +769,12 @@ async fn wait_for_ready(
             if publication_only {
                 return Ok(current);
             }
-            // `stand up` binds its registration to the owner token the
-            // daemon it just started minted, before any owner call.
-            if use_stand_owner
-                && !eliot_daemon::operator::bind_stand_owner_token(data_dir)
-                    .map_err(Failure::for_read)?
-            {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "The stand operator waits for its new daemon to mint the owner token"
-                )]
-                sleep(PROBE_INTERVAL).await;
-                continue;
-            }
+            // Check the published birth against the live process before binding
+            // the token that will authorize teardown across daemon replacements.
             if daemon_alive(&current).map_err(Failure::for_read)?
+                && (!use_stand_owner
+                    || eliot_daemon::operator::bind_stand_owner_token(data_dir)
+                        .map_err(Failure::for_read)?)
                 && status_inner(data_dir, use_stand_owner)
                     .await
                     .is_ok_and(|status| status.admission == "open" && !status.store_write_faulted)

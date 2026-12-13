@@ -34,8 +34,12 @@ pub struct ObservedDetachedProcess {
 
 fn windows_launch_filetime() -> u64 {
     let mut now = windows_sys::Win32::Foundation::FILETIME::default();
+    // The coarse clock can still show the pre-dispatch tick when GetProcessTimes
+    // already reports a later creation time for the running child.
     // SAFETY: the OS writes one FILETIME to this initialized stack slot.
-    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(&mut now)
+    };
     eliot_client::platform::windows::filetime_ticks(now)
 }
 
@@ -48,25 +52,28 @@ fn observe_detached_process(
         filetime_ticks, observed_process_state, open_observed_process,
     };
 
-    let uncertain = || {
-        Error::new(
-            ErrorCode::Unknown,
-            "WMI returned a PID but the launch image and birth could not be confirmed",
-        )
-    };
-    let (process, created, _, _) = open_observed_process(pid).map_err(|_| uncertain())?;
+    let uncertain = |detail: &str| unknown(&format!("WMI returned PID {pid}: {detail}"));
+    let (process, created, _, _) =
+        open_observed_process(pid).map_err(|error| uncertain(&error.message))?;
     let birth = filetime_ticks(created);
-    let image = super::process_image_path(process.raw()).ok_or_else(uncertain)?;
+    let observed_at = windows_launch_filetime();
+    if !(not_before..=observed_at).contains(&birth) {
+        return Err(uncertain(&format!(
+            "creation FILETIME {birth} outside launch interval {not_before}..={observed_at}"
+        )));
+    }
+    let image = super::process_image_path(process.raw())
+        .ok_or_else(|| uncertain("could not read the process image path"))?;
     let image = eliot_core::display_path(&image);
-    if birth < not_before
-        || birth > windows_launch_filetime()
-        || !eliot_client::identity_data_dirs_equal(Path::new(&image), Path::new(executable))
-        || !matches!(
-            observed_process_state(&process),
-            Ok(eliot_core::ProcessState::Running)
-        )
+    if !eliot_client::identity_data_dirs_equal(Path::new(&image), Path::new(executable)) {
+        return Err(uncertain(
+            "process image differs from the requested executable",
+        ));
+    }
+    if observed_process_state(&process).map_err(|error| uncertain(&error.message))?
+        != eliot_core::ProcessState::Running
     {
-        return Err(uncertain());
+        return Err(uncertain("process exited before launch confirmation"));
     }
     Ok(ObservedDetachedProcess {
         pid,

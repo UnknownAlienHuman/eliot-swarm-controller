@@ -399,6 +399,30 @@ pub fn stop_published_candidate(info: &DaemonInfo) -> Result<()> {
     stop_candidate(info.pid, birth_time(info, "windows-creation-filetime:")?)
 }
 
+/// Once IPC has closed, a stopped log and a live PID in daemon.json alone
+/// cannot tie the process to this stand. Both stand up and daemon update
+/// launch a foreground daemon with an explicit root, even when the image moves.
+#[cfg(windows)]
+pub fn stop_stand_daemon(root: &Path, info: &DaemonInfo) -> Result<()> {
+    let birth = birth_time(info, "windows-creation-filetime:")?;
+    let argv = crate::platform::windows::recorded_process_argv(info.pid, birth)?;
+    if let [_, flag, path, command, mode, ..] = argv.as_slice()
+        && flag == "--data-dir"
+        && command == "daemon"
+        && mode == "--foreground"
+        && Path::new(path).is_absolute()
+        && Path::new(path)
+            .canonicalize()
+            .is_ok_and(|path| data_dirs_match(root, &path))
+    {
+        return stop_candidate(info.pid, birth);
+    }
+    Err(Error::new(
+        ErrorCode::ProcessIdentity,
+        "cannot confirm the recorded process is this stand's foreground daemon",
+    ))
+}
+
 /// Preserve the directory spelling given to the old process. On Windows a
 /// verbatim path can be the same directory while retaining a different native
 /// session scope in a legacy adapter.
