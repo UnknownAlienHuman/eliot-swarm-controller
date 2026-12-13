@@ -223,9 +223,8 @@ impl Router {
                 store.integration_check_work(&step.id)?,
             )
         };
-        // At most two CheckRuns. Finishing the exact checked tree does not
-        // consume a run, even if the last pass came from retained evidence.
-        for turn in 0..=2 {
+        // Finish the checked tree here, but yield the slot before another run.
+        loop {
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
@@ -358,7 +357,9 @@ impl Router {
             work = store.integration_check_work(&current.id)?;
             match &work {
                 TaskCheckStep::Empty => {}
-                TaskCheckStep::Run(next) if turn == 0 && !next.running => {}
+                TaskCheckStep::Run(next) if !next.running => {
+                    return Ok(PublicationProgress::CheckReady);
+                }
                 _ => break,
             }
         }

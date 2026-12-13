@@ -77,6 +77,7 @@ fn committed_rebuild_for(
 
 enum PublicationProgress {
     Idle,
+    CheckReady,
     Released,
     NextStep(String),
     RebuiltReady(i64),
@@ -85,6 +86,8 @@ enum PublicationProgress {
 enum PublicationExit {
     NoProof,
     Unadmitted,
+    CheckReady(String),
+    Rebuilt(String, i64),
     Released(String),
 }
 
@@ -92,6 +95,35 @@ impl PublicationExit {
     fn after_step(step: Option<String>) -> Self {
         step.map_or(Self::NoProof, Self::Released)
     }
+
+    fn next_head(
+        &self,
+        store: &eliot_store::Store,
+        repository: &str,
+    ) -> Result<Option<PublicationHint>> {
+        let next = match self {
+            Self::Released(step) => store.publication_after_released_step(repository, step)?,
+            Self::Unadmitted => store.publication_after_unadmitted_wake(repository)?,
+            Self::Rebuilt(step, ticket) => store
+                .publication_after_rebuild(step, repository, *ticket)?
+                .map(|(project, candidate)| (project, candidate, *ticket)),
+            Self::NoProof | Self::CheckReady(_) => None,
+        };
+        Ok(next.map(|(_, candidate, ticket)| (candidate, ticket)))
+    }
+}
+
+#[derive(Default)]
+struct PublicationSchedule {
+    last_repository: Option<String>,
+    last_recovery_repository: Option<String>,
+    // Between polls remember only the proof needed to revisit a repository.
+    // NoProof keeps unrelated advances from repeating an external probe.
+    exits: HashMap<String, PublicationExit>,
+    refill: bool,
+    recovery_due: bool,
+    // Saturation can defer one durable hint. Re-read its proof on admission.
+    saturated_wake: Option<SaturatedWake>,
 }
 
 struct PublicationSlot {
@@ -178,13 +210,10 @@ impl Router {
     ) -> Result<()> {
         let mut workers = JoinSet::new();
         let mut running: HashMap<String, PublicationSlot> = HashMap::new();
-        let mut last_repository = None;
-        let mut last_recovery_repository = None;
+        let mut schedule = PublicationSchedule::default();
         let mut next_check = Instant::now();
         let mut events = self.inner.bus.subscribe();
         let mut events_open = true;
-        // Saturation can defer one durable hint, not cached work or a new queue.
-        let mut saturated_wake = None;
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         let recovered = self
             .inner
@@ -197,19 +226,29 @@ impl Router {
             // Don't let a steady stream of deferred candidates steal every
             // vacancy from the periodic scan (including origin recovery).
             if let Some(wake) = take_saturated_wake(
-                &mut saturated_wake,
+                &mut schedule.saturated_wake,
                 running.len(),
-                Instant::now() >= next_check,
+                schedule.recovery_due || Instant::now() >= next_check,
             ) {
                 self.admit_publication_wake(
                     wake.event,
                     false,
-                    &mut saturated_wake,
+                    &mut schedule.saturated_wake,
                     &shutdown,
                     &mut workers,
                     &mut running,
                 )
                 .await;
+            }
+            if schedule.refill && running.len() < MAX_REPOSITORIES && Instant::now() < next_check {
+                self.schedule_publication(
+                    &shutdown,
+                    &mut workers,
+                    &mut running,
+                    &mut schedule,
+                    false,
+                )
+                .await?;
             }
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -232,49 +271,17 @@ impl Router {
                         && work.repository_and_recovery().0 == repository
                         && !publication_stopping(&shutdown)
                     {
-                        consume_dispatched_merge_wake(&mut saturated_wake, &work);
+                        consume_dispatched_merge_wake(&mut schedule.saturated_wake, &work);
                         self.spawn_publication_work(work, None, &shutdown, &mut workers, &mut running);
                         continue;
                     }
-                    if slot.recovering {
-                        continue;
-                    }
-                    let released = match exit {
-                        PublicationExit::Released(step) => Some(step),
-                        PublicationExit::Unadmitted if slot.fifo_wake => None,
-                        _ => continue,
+                    let exit = match exit {
+                        _ if slot.recovering => PublicationExit::NoProof,
+                        PublicationExit::Unadmitted if !slot.fifo_wake => PublicationExit::NoProof,
+                        exit => exit,
                     };
-                    let next = {
-                        let store = self.inner.store.lock().await;
-                        match released {
-                            Some(step) => store.publication_after_released_step(&repository, &step),
-                            None => store.publication_after_unadmitted_wake(&repository),
-                        }
-                    };
-                    match next {
-                        Ok(Some((project_id, candidate, ticket))) if !publication_stopping(&shutdown) => {
-                            // Each proven release can advance the FIFO again. At
-                            // capacity give the free slot to the normal rotation.
-                            if running.len() + 1 == MAX_REPOSITORIES {
-                                next_check = Instant::now();
-                                continue;
-                            }
-                            let work = TaskPublicationWork::Candidate {
-                                task_id: candidate.author.task.clone(),
-                                project_id,
-                                common_dir: repository,
-                            };
-                            self.spawn_publication_work(work, Some((candidate, ticket)),
-                                &shutdown, &mut workers, &mut running);
-                        }
-                        Err(error) => crate::logging::record(
-                            &self.secret_policy_snapshot(),
-                            "task.publication_failed",
-                            &[("operation", &repository)],
-                            Some(&error),
-                        ),
-                        _ => {}
-                    }
+                    schedule.refill |= !matches!(exit, PublicationExit::NoProof);
+                    schedule.exits.insert(repository, exit);
                 }
                 received = events.recv(), if events_open => match received {
                     Ok(event) if matches!(
@@ -282,7 +289,7 @@ impl Router {
                         "task.review_accepted" | "task.checks_green" | "task.owner_resumed" | "task.gate_approved"
                     ) && event.source == "daemon" && !publication_stopping(&shutdown) => {
                         self.admit_publication_wake(
-                            event, true, &mut saturated_wake, &shutdown, &mut workers, &mut running,
+                            event, true, &mut schedule.saturated_wake, &shutdown, &mut workers, &mut running,
                         ).await;
                     }
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
@@ -290,8 +297,7 @@ impl Router {
                 },
                 () = tokio::time::sleep_until(next_check) => {
                     self.schedule_publication(
-                        &shutdown, &mut workers, &mut running, &mut last_repository,
-                        &mut last_recovery_repository, &mut saturated_wake,
+                        &shutdown, &mut workers, &mut running, &mut schedule, true,
                     ).await?;
                     next_check = Instant::now() + RECHECK_INTERVAL;
                 }
@@ -380,50 +386,95 @@ impl Router {
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
-        last_repository: &mut Option<String>,
-        last_recovery_repository: &mut Option<String>,
-        saturated_wake: &mut Option<SaturatedWake>,
+        schedule: &mut PublicationSchedule,
+        periodic: bool,
     ) -> Result<()> {
-        let (recovery, work) = {
-            let mut store = self.inner.store.lock().await;
-            let now = now_ms();
-            let events = store.release_expired_integration_review_reservations(now)?;
+        let mut store = self.inner.store.lock().await;
+        if periodic {
+            schedule.exits.clear();
+            let events = store.release_expired_integration_review_reservations(now_ms())?;
             self.publish_locked(&events);
-            // One expired-origin probe can make progress under load while
-            // leaving the other slots available for regular publication.
-            let recovery = if running.values().any(|slot| slot.recovering) {
-                None
-            } else {
-                store.expired_origin_step(now, last_recovery_repository.as_deref())?
-            };
-            (
-                recovery,
-                store.task_publication_work(last_repository.as_deref())?,
-            )
-        };
-        for work in recovery.into_iter().chain(work) {
-            if publication_stopping(shutdown) || running.len() >= MAX_REPOSITORIES {
-                break;
-            }
-            let (repository, recovering) = work.repository_and_recovery();
-            // Rotation must advance even if this Step cannot be decoded or its
-            // repository already has a worker.
-            if recovering {
-                *last_recovery_repository = Some(repository.to_owned());
-            }
-            if running.contains_key(repository) {
-                continue;
-            }
-            // Move past every regular dispatch, including a Step that only
-            // checks a blocker. The reserved origin probe is outside the rotation.
-            if !recovering {
-                *last_repository = Some(repository.to_owned());
-            }
-            // This worker now owns the exact Step, even if it makes no progress.
-            consume_dispatched_merge_wake(saturated_wake, &work);
-            self.spawn_publication_work(work, None, shutdown, workers, running);
+            schedule.recovery_due = !running.values().any(|slot| slot.recovering);
         }
-        Ok(())
+        // Keep a due periodic probe for the next vacancy under sustained load.
+        schedule.refill = running.len() >= MAX_REPOSITORIES;
+        if schedule.refill {
+            return Ok(());
+        }
+        let mut recovery = if std::mem::take(&mut schedule.recovery_due) {
+            store.expired_origin_step(now_ms(), schedule.last_recovery_repository.as_deref())?
+        } else {
+            None
+        };
+        let start = schedule.last_repository.clone();
+        let mut after = start.clone();
+        let mut first = None;
+        loop {
+            let work = store.task_publication_work(after.as_deref())?;
+            if work.is_empty() && recovery.is_none() {
+                return Ok(());
+            }
+            for work in recovery.take().into_iter().chain(work) {
+                if publication_stopping(shutdown) {
+                    return Ok(());
+                }
+                let (repository, recovering) = work.repository_and_recovery();
+                if recovering {
+                    schedule.last_recovery_repository = Some(repository.to_owned());
+                } else {
+                    // Store pages wrap around. Skip blocked repositories even
+                    // across page boundaries, stopping after one full rotation.
+                    if first.as_deref() == Some(repository) {
+                        return Ok(());
+                    }
+                    first.get_or_insert_with(|| repository.to_owned());
+                    after = Some(repository.to_owned());
+                }
+                if running.contains_key(repository) {
+                    continue;
+                }
+                if running.len() >= MAX_REPOSITORIES {
+                    schedule.refill = true;
+                    return Ok(());
+                }
+                let hint = match schedule.exits.get(repository) {
+                    None => None,
+                    Some(PublicationExit::NoProof) => continue,
+                    Some(PublicationExit::CheckReady(step)) => {
+                        if !matches!(&work, TaskPublicationWork::Step { id, .. } if id == step) {
+                            continue;
+                        }
+                        None
+                    }
+                    Some(exit) => {
+                        let TaskPublicationWork::Candidate { task_id, .. } = &work else {
+                            continue;
+                        };
+                        match exit.next_head(&store, repository) {
+                            Ok(Some(hint)) if hint.0.author.task == *task_id => Some(hint),
+                            Ok(_) => continue,
+                            Err(error) => {
+                                crate::logging::record(
+                                    &self.secret_policy_snapshot(),
+                                    "task.publication_failed",
+                                    &[("operation", repository)],
+                                    Some(&error),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if !recovering {
+                    schedule.last_repository = Some(repository.to_owned());
+                }
+                consume_dispatched_merge_wake(&mut schedule.saturated_wake, &work);
+                self.spawn_publication_work(work, hint, shutdown, workers, running);
+            }
+            if after == start {
+                return Ok(());
+            }
+        }
     }
 
     fn spawn_publication_work(
@@ -646,53 +697,18 @@ impl Router {
         repository: &str,
         shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationExit> {
-        // One rebuild, then merge test -> squash -> branch -> PR -> main push.
-        // A second movement of main must yield this worker's slot.
-        const MAX_IMMEDIATE_HANDOFFS: usize = 5;
         let mut scan = PublicationScan::default();
-        for handoffs in 0..=MAX_IMMEDIATE_HANDOFFS {
-            if handoffs != 0 && publication_stopping(&shutdown) {
-                break;
-            }
+        // Only forward, same-publication phase edges stay in this worker.
+        // A new check or rebuilt head competes for a slot through the scheduler.
+        while !publication_stopping(&shutdown) {
             let id = match self
                 .advance_publication_step(&step, shutdown.clone(), &mut scan)
                 .await?
             {
                 PublicationProgress::NextStep(id) => id,
+                PublicationProgress::CheckReady => return Ok(PublicationExit::CheckReady(step.id)),
                 PublicationProgress::RebuiltReady(ticket) => {
-                    if handoffs != 0 || publication_stopping(&shutdown) {
-                        break;
-                    }
-                    let next = self
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .publication_after_rebuild(&step.id, repository, ticket)?;
-                    let Some((project, candidate)) = next else {
-                        break;
-                    };
-                    if publication_stopping(&shutdown) {
-                        break;
-                    }
-                    // The rebuilt Candidate needs fresh target preflight and
-                    // atomic admission against the same repository head.
-                    step = match self
-                        .prepare_publication(
-                            &candidate,
-                            &project,
-                            repository,
-                            Some(ticket),
-                            &shutdown,
-                        )
-                        .await
-                    {
-                        Ok(Some(next)) => next,
-                        Ok(None) => return Ok(PublicationExit::Unadmitted),
-                        Err(error) if publication_preflight_wait(&error) => break,
-                        Err(error) => return Err(error),
-                    };
-                    continue;
+                    return Ok(PublicationExit::Rebuilt(step.id, ticket));
                 }
                 PublicationProgress::Released => return Ok(PublicationExit::Released(step.id)),
                 PublicationProgress::Idle => {
@@ -707,7 +723,7 @@ impl Router {
                     ));
                 }
             };
-            if handoffs == MAX_IMMEDIATE_HANDOFFS || publication_stopping(&shutdown) {
+            if publication_stopping(&shutdown) {
                 break;
             }
             let next = match self.inner.store.lock().await.integration_step(&id) {
