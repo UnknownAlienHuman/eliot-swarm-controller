@@ -5,7 +5,9 @@ use eliot_core::{ErrorCode, ExecutionScope};
 use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
+    params,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -34,6 +36,105 @@ pub struct BackupBoundary {
 }
 
 impl Store {
+    /// Compare the live receipts used by one journal against its pinned proof
+    /// snapshot. Event metadata covers batches older than the last source ACK.
+    /// Never read event bodies or rehash journal payloads under the writer.
+    pub fn runtime_retirement_revision(
+        &self,
+        scope: &ExecutionScope,
+        start: &str,
+        commands: &BTreeSet<String>,
+        sources: &BTreeMap<(String, i64, String), BTreeSet<String>>,
+    ) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        self.ensure_committed_reads()?;
+        let mut hash = Sha256::new();
+        let mut include = |sql: &str, keys: &[&dyn rusqlite::ToSql]| -> Result<()> {
+            let mut query = self.connection.prepare_cached(sql).map_err(sql_error!())?;
+            let mut rows = query.query(keys).map_err(sql_error!())?;
+            while let Some(row) = rows.next().map_err(sql_error!())? {
+                let receipt: String = row.get(0).map_err(sql_error!())?;
+                hash.update(receipt.as_bytes());
+                hash.update(b"\n");
+            }
+            Ok(())
+        };
+        match scope {
+            ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => {
+                let agent = super::parse_agent_id(agent_id)?;
+                for id in commands {
+                    include(
+                        "SELECT json_array(id,verb,state,outcome,hex(payload_digest),turn_id)
+                         FROM commands WHERE id=?1 AND target=?2 AND generation=?3",
+                        params![id, agent, generation],
+                    )?;
+                }
+                for ((owner, gen_id, source), native_ids) in sources {
+                    let child = super::parse_agent_id(owner)?;
+                    if child != agent {
+                        super::native_children::require_retained_grant(
+                            &self.connection,
+                            (agent_id, *generation),
+                            (owner, *gen_id),
+                            source,
+                        )?;
+                    }
+                    include(
+                        "SELECT json_array(agent,generation,source,state,cursor,last_batch_id,
+                                hex(last_batch_digest),last_batch_first_seq,last_batch_last_seq)
+                         FROM source_state WHERE agent=?1 AND generation=?2 AND source=?3",
+                        params![child, gen_id, source],
+                    )?;
+                    for native_id in native_ids {
+                        include(
+                            "SELECT json_array(agent,generation,source,seq,native_id,cursor,hex(payload_digest))
+                             FROM events WHERE agent=?1 AND generation=?2 AND source=?3 AND native_id=?4",
+                            params![child, gen_id, source, native_id],
+                        )?;
+                    }
+                }
+            }
+            ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen,
+                attempt_id,
+            } => {
+                include(
+                    "SELECT json_array(process_identity_json,stop_proof_json,native_ref,
+                            turn_id,turn_start_op_id,turn_start_state)
+                     FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    params![task_id, r#gen, attempt_id],
+                )?;
+                for id in commands {
+                    include(
+                        "SELECT json_array(op_id,scope_json,kind,state,reason,source_runtime_id,
+                                source_state,source_cursor,source_last_batch_id,hex(source_last_batch_digest),
+                                source_last_batch_first_seq,source_last_batch_last_seq)
+                         FROM task_runtime_intents WHERE op_id=?1 AND task_id=?2 AND gen=?3 AND attempt_id=?4",
+                        params![id, task_id, r#gen, attempt_id],
+                    )?;
+                    include(
+                        "SELECT json_array(id,principal,method,receipt) FROM task_admissions
+                         WHERE id=?1 AND task_id=?2",
+                        params![id, task_id],
+                    )?;
+                }
+                for native_id in sources.values().flatten() {
+                    include(
+                        "SELECT json_array(seq,native_id,kind,task_rev,cursor,hex(payload_digest))
+                         FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+                           AND runtime_id=?4 AND native_id=?5",
+                        params![task_id, r#gen, attempt_id, start, native_id],
+                    )?;
+                }
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
     pub fn runtime_source_watermarks(&self) -> Result<Vec<RuntimeSourceWatermark>> {
         runtime_source_watermarks(&self.connection, self.recorded_schema_version()?)
     }

@@ -325,7 +325,7 @@ fn settle_journal_retention(
         .and_then(|metadata| metadata.modified())
         .ok();
     let wait = match retire_chain(root, plugins, name, last_part, store) {
-        Ok(mut store) => return store.sync_runtime_retention_wait(name, None, now_ms()),
+        Ok(()) => return Ok(()),
         Err(error) if error.code == ErrorCode::OperatorBusy => return Err(error),
         Err(error) if error.code == ErrorCode::Busy => return Ok(()),
         Err(error) if retained_since.is_none_or(|since| {
@@ -403,54 +403,117 @@ fn retention_entries(plugins: &Path, after: Option<&str>) -> Result<RetentionEnt
     Ok(selected)
 }
 
-fn restore_point_ids(root: &Path) -> Result<Vec<String>> {
+fn restore_points(root: &Path) -> Result<BTreeMap<String, [PartIdentity; 2]>> {
     let entries =
         fs::read_dir(root).map_err(|error| io_error("list Store restore points", error))?;
-    let mut ids = Vec::new();
+    let mut ids = BTreeMap::new();
     for entry in entries {
         let entry = entry.map_err(|error| io_error("enumerate Store restore points", error))?;
         let file = entry.file_name();
         let Some(id) = file.to_str().and_then(update_backup_id) else {
             continue;
         };
-        if update_backup_path(root, id).is_err() {
+        let Ok(path) = update_backup_path(root, id) else {
             continue;
-        }
+        };
         if ids.len() == MAX_RESTORE_POINTS {
             return Err(restore_gap(format!(
                 "Restore point {id} exceeds the cleanup proof budget"
             )));
         }
-        ids.push(id.to_owned());
+        require_detached_backup(&path)?;
+        let identity = |path: PathBuf| {
+            if !existing_store_file(&path)? {
+                return Err(restore_gap(format!("Restore point {id} is incomplete")));
+            }
+            let file = File::open(&path).map_err(|e| io_error("inspect restore point", e))?;
+            file_stamp(&file, path)
+        };
+        ids.insert(
+            id.to_owned(),
+            [
+                identity(path)?,
+                identity(root.join(backup_manifest_name(id)))?,
+            ],
+        );
     }
     if ids.is_empty() {
         return Err(restore_gap(
             "No completed Store restore point covers the journal",
         ));
     }
-    ids.sort_unstable();
     Ok(ids)
 }
 
-// Run under the Store writer. Publishing a restore point during the proof
-// need not change SQLite.
-fn require_same_restore_points(root: &Path, backup_ids: &[String]) -> Result<()> {
-    if restore_point_ids(root)?.as_slice() != backup_ids {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "Store restore points changed during Runtime cleanup proof",
-        ));
-    }
-    Ok(())
+#[derive(Default)]
+struct ReceiptKeys {
+    commands: BTreeSet<String>,
+    sources: BTreeMap<(String, i64, String), BTreeSet<String>>,
+    task_commands: Vec<journal::Sending>,
 }
 
-fn retire_chain<'a>(
+impl ReceiptKeys {
+    fn record_batch(&mut self, batch: &Batch) {
+        let (owner, generation, source, events) = match batch {
+            Batch::Agent { batch, .. } | Batch::Child { batch, .. } => (
+                &batch.agent_id,
+                batch.generation,
+                batch.source.as_str(),
+                &batch.events,
+            ),
+            Batch::Task(batch) => {
+                self.commands.insert(batch.scope.op_id.clone());
+                (
+                    &batch.scope.task,
+                    batch.scope.r#gen,
+                    "runtime",
+                    &batch.events,
+                )
+            }
+        };
+        self.sources
+            .entry((owner.clone(), generation, source.to_owned()))
+            .or_default()
+            .extend(events.iter().map(|event| event.native_id.clone()));
+    }
+
+    fn revision(&self, store: &Store, binding: &Binding) -> Result<[u8; 32]> {
+        store.runtime_retirement_revision(
+            &binding.scope,
+            &binding.start_op_id,
+            &self.commands,
+            &self.sources,
+        )
+    }
+
+    fn recheck(&self, store: &Store, binding: &Binding, revision: [u8; 32]) -> Result<()> {
+        let start = require_runtime_exit(store, binding)?;
+        let changed = || {
+            Error::new(
+                ErrorCode::Busy,
+                "Runtime receipts changed during cleanup proof",
+            )
+        };
+        if self.revision(store, binding)? != revision {
+            return Err(changed());
+        }
+        // Turn control can depend on a terminal fact outside the start's own source.
+        for command in &self.task_commands {
+            if !prove_runtime_command(store, binding, start.as_ref(), command, true)? {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn retire_chain(
     root: &Path,
     plugins: &Path,
     name: &str,
     last_part: Option<u64>,
-    writer: &'a StoreHandle,
-) -> Result<StoreGuard<'a>> {
+    writer: &StoreHandle,
+) -> Result<()> {
     // Do not start a new proof during an update. This probe grants no
     // authority to mutate; every append and retirement enters separately.
     drop(lock_retention(root)?);
@@ -467,21 +530,15 @@ fn retire_chain<'a>(
     let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let existing = read_receipt(plugins, name)?;
     let resuming = existing.is_some();
-    let backup_ids = {
+    let coverage = {
         let _store = retention_writer(writer)?;
-        restore_point_ids(root)?
+        restore_points(root)?
     };
-    let enter = |store: &Store, revision: Option<_>, expected: Option<&RetirementReceipt>| {
+    let enter = |expected: Option<&RetirementReceipt>| {
         let operator = lock_retention(root)?;
-        require_same_restore_points(root, &backup_ids)?;
-        // The writer revision covers all live receipts.
-        if revision.is_some() && revision != Some(store.usage_revision()?) {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "Store changed during Runtime cleanup proof",
-            ));
-        }
-        if existing_store_file(&plugins.join(format!("{name}.quarantine")))?
+        // Publishing or replacing a sealed image need not change SQLite.
+        if restore_points(root)? != coverage
+            || existing_store_file(&plugins.join(format!("{name}.quarantine")))?
             || read_receipt(plugins, name)?.as_ref() != expected
         {
             return Err(Error::new(
@@ -491,10 +548,10 @@ fn retire_chain<'a>(
         }
         Ok(operator)
     };
-    let (receipt, revision) = if let Some(receipt) = existing {
-        for id in &backup_ids {
+    let (receipt, live) = if let Some(receipt) = existing {
+        for id in coverage.keys() {
             let point = RuntimeRestorePoint::open(root, id.clone())?;
-            require_receipt_coverage(&receipt, &point.id, &point.manifest)?;
+            require_receipt_coverage(&receipt, id, &point.manifest, &point.store)?;
         }
         (receipt, None)
     } else {
@@ -506,32 +563,28 @@ fn retire_chain<'a>(
         // Reject uncovered chains before reading full backup images. Keep the
         // live Store snapshot short so verification cannot hold back its WAL.
         {
-            let backups = backup_ids
-                .iter()
+            let backups = coverage
+                .keys()
                 .map(|id| RuntimeRestorePoint::open_unverified(root, id.clone()))
                 .collect::<Result<Vec<_>>>()?;
             readers
                 .read(|store| prove_retirement(plugins, name, store, &backups, last_part, None))?;
         }
-        let backups = backup_ids
-            .iter()
+        let backups = coverage
+            .keys()
             .cloned()
             .map(|id| RuntimeRestorePoint::open(root, id))
             .collect::<Result<Vec<_>>>()?;
         // Backup verification may take seconds. Sample a new live snapshot
         // only after it finishes and repeat the custody and receipt checks.
-        let revision = {
-            let store = retention_writer(writer)?;
-            require_same_restore_points(root, &backup_ids)?;
-            store.usage_revision()?
-        };
-        let begin_repair = || {
+        let begin_repair = |binding: &Binding, keys: &ReceiptKeys, revision| {
             let store = writer
                 .try_lock()
                 .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))?;
-            enter(&store, Some(revision), None)
+            keys.recheck(&store, binding, revision)?;
+            enter(None)
         };
-        let Some(binding) = readers.read(|store| {
+        let Some((binding, keys, revision)) = readers.read(|store| {
             prove_retirement(
                 plugins,
                 name,
@@ -542,7 +595,7 @@ fn retire_chain<'a>(
             )
         })?
         else {
-            return retention_writer(writer);
+            return retention_writer(writer)?.sync_runtime_retention_wait(name, None, now_ms());
         };
         let receipt = RetirementReceipt {
             version: 1,
@@ -553,7 +606,7 @@ fn retire_chain<'a>(
                 .collect(),
             part_hashes: hashes,
         };
-        (receipt, Some(revision))
+        (receipt, Some((keys, revision)))
     };
     let mut lock = existing_store_file(&path)?
         .then(|| lock_base(&path))
@@ -561,8 +614,12 @@ fn retire_chain<'a>(
     let proof = Some((&mut budget, lock.as_mut()));
     let identities = verify_parts(plugins, last_part, &receipt, resuming, proof)?;
     let store = retention_writer(writer)?;
-    let _operator = enter(&store, revision, resuming.then_some(&receipt))?;
-    require_runtime_exit(&store, &receipt.binding)?;
+    if let Some((keys, revision)) = live.as_ref() {
+        keys.recheck(&store, &receipt.binding, *revision)?;
+    } else {
+        require_runtime_exit(&store, &receipt.binding)?;
+    }
+    let operator = enter(resuming.then_some(&receipt))?;
     if verify_parts(plugins, last_part, &receipt, resuming, None)? != identities {
         return Err(restore_gap(
             "Runtime journal changed after retirement proof",
@@ -573,9 +630,19 @@ fn retire_chain<'a>(
             .map_err(|_| restore_gap("Runtime retirement receipt cannot be encoded"))?;
         replace_file_atomically(plugins, &format!("{name}{RETIREMENT_SUFFIX}"), &raw, true)?;
     }
-    unlink_parts(plugins, name, &marker, &receipt)?;
-    Ok(store)
+    // Publish the marker and retire the locked base name as one transition.
+    // Later backups see a closed Runtime. Rollback checks the durable marker
+    // before opening any chain, even if the base rename did not survive.
+    stage_part(plugins, name, 0)?;
+    drop(operator);
+    drop(store);
+    // Persist the base rename (also on retry) before deleting any payload.
+    sync_directory(plugins)?;
+    drop(lock);
+    unlink_parts(plugins, name, &marker, &receipt, writer)
 }
+
+type BeginRepair<'a> = dyn Fn(&Binding, &ReceiptKeys, [u8; 32]) -> Result<OperatorLock> + 'a;
 
 fn prove_retirement(
     plugins: &Path,
@@ -583,11 +650,13 @@ fn prove_retirement(
     store: &Store,
     backups: &[RuntimeRestorePoint],
     last_part: u64,
-    begin_repair: Option<&dyn Fn() -> Result<OperatorLock>>,
-) -> Result<Option<Binding>> {
+    begin_repair: Option<&BeginRepair<'_>>,
+) -> Result<Option<(Binding, ReceiptKeys, [u8; 32])>> {
     let path = plugins.join(name);
     let mut start = None;
-    let mut witness = None;
+    let witness = std::cell::OnceCell::new();
+    let keys = std::cell::RefCell::new(ReceiptKeys::default());
+    let mut revision = None;
     let mut repaired_ack = false;
     Journal::reconcile_restore_guarded(
         &path,
@@ -606,7 +675,10 @@ fn prove_retirement(
                         require_runtime_exit(&backup.store, binding)
                             .map_err(|error| backup_blocker(backup, error))?;
                     }
-                    witness = Some(binding.clone());
+                    keys.borrow_mut()
+                        .commands
+                        .insert(binding.start_op_id.clone());
+                    witness.set(binding.clone()).expect("one journal binding");
                 }
                 RestoreRecord::Command(command) => {
                     let require = |store| {
@@ -621,6 +693,13 @@ fn prove_retirement(
                     require(store)?;
                     for backup in backups {
                         require(&backup.store).map_err(|error| backup_blocker(backup, error))?;
+                    }
+                    if begin_repair.is_some() {
+                        let mut keys = keys.borrow_mut();
+                        keys.commands.insert(command.op_id.clone());
+                        if start.is_some() {
+                            keys.task_commands.push(command.clone());
+                        }
                     }
                 }
                 RestoreRecord::Source { batch, receipt } => {
@@ -661,6 +740,9 @@ fn prove_retirement(
                             return Err(backup_blocker(backup, missing()));
                         }
                     }
+                    if begin_repair.is_some() {
+                        keys.borrow_mut().record_batch(batch);
+                    }
                     // A rejection settles delivery only. Covered copies still
                     // need the normal Store proof, and only pending frames
                     // can be repaired with an ACK.
@@ -672,10 +754,28 @@ fn prove_retirement(
             }
             Ok(None)
         },
-        || begin_repair.expect("only a verified proof queues ACKs")(),
+        || {
+            // Journal calls this only after visiting every command and batch.
+            let binding = witness.get().expect("verified start");
+            let keys = keys.borrow();
+            if revision.is_none() {
+                revision = Some(keys.revision(store, binding)?);
+            }
+            begin_repair.expect("only a verified proof queues ACKs")(
+                binding,
+                &keys,
+                revision.expect("snapshot revision"),
+            )
+        },
     )?;
     // ACK repair changes the sealed bytes and requires another sweep.
-    Ok((!repaired_ack).then(|| witness.expect("Runtime start was verified")))
+    if repaired_ack || begin_repair.is_none() {
+        return Ok(None);
+    }
+    let binding = witness.into_inner().expect("Runtime start was verified");
+    let keys = keys.into_inner();
+    let revision = keys.revision(store, &binding)?;
+    Ok(Some((binding, keys, revision)))
 }
 
 fn require_runtime_exit(store: &Store, binding: &Binding) -> Result<Option<CommandScope>> {
@@ -723,10 +823,22 @@ fn require_receipt_coverage(
     receipt: &RetirementReceipt,
     id: &str,
     manifest: &BackupControlManifest,
+    store: &Store,
 ) -> Result<()> {
-    if receipt.covered_backups.get(id) != Some(&manifest.backup_hash) {
+    if !receipt.covered_backups.contains_key(id) {
+        // An update admitted after the marker can seal another backup before
+        // cleanup completes. Apply the same closed-start check on both paths.
+        let binding = &receipt.binding;
+        let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
+        let (_, closed) = restore_runtime_binding(store, binding, &identity)?;
+        if !closed {
+            return Err(restore_gap(format!(
+                "Restore point {id} does not prove the Runtime was already retired"
+            )));
+        }
+    } else if receipt.covered_backups.get(id) != Some(&manifest.backup_hash) {
         return Err(restore_gap(format!(
-            "Restore point {id} is absent from the Runtime retirement receipt"
+            "Restore point {id} differs from the Runtime retirement receipt"
         )));
     }
     Ok(())
@@ -743,18 +855,7 @@ pub(super) fn verify_restored_retirement(
     let Some(receipt) = read_receipt(plugins, name)? else {
         return Ok(false);
     };
-    if !receipt.covered_backups.contains_key(id) {
-        let binding = &receipt.binding;
-        let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
-        let (_, closed) = restore_runtime_binding(store, binding, &identity)?;
-        if !closed {
-            return Err(restore_gap(format!(
-                "Restore point {id} does not prove the Runtime was already retired"
-            )));
-        }
-    } else {
-        require_receipt_coverage(&receipt, id, manifest)?;
-    }
+    require_receipt_coverage(&receipt, id, manifest, store)?;
     let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let proof = Some((&mut budget, None));
     verify_parts(plugins, last_part, &receipt, true, proof).map(|_| true)
@@ -820,6 +921,17 @@ fn lock_base(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn file_stamp(file: &File, path: PathBuf) -> Result<PartIdentity> {
+    let inspect = |error| io_error("inspect Runtime retirement evidence", error);
+    let metadata = file.metadata().map_err(inspect)?;
+    Ok((
+        path,
+        file_identity(file).map_err(inspect)?,
+        metadata.len(),
+        metadata.modified().map_err(inspect)?,
+    ))
+}
+
 fn verify_parts(
     plugins: &Path,
     last_part: u64,
@@ -862,13 +974,7 @@ fn verify_parts(
                 &opened
             }
         };
-        let metadata = file.metadata().map_err(journal_io)?;
-        identities.push((
-            path.clone(),
-            file_identity(file).map_err(journal_io)?,
-            metadata.len(),
-            metadata.modified().map_err(journal_io)?,
-        ));
+        identities.push(file_stamp(file, path.clone())?);
         if let Some((budget, _)) = &mut proof {
             validate_runtime_journal(&path)?;
             charge_bytes(&path, budget)?;
@@ -884,32 +990,36 @@ fn verify_parts(
     Ok(identities)
 }
 
+fn stage_part(plugins: &Path, name: &str, part: u64) -> Result<()> {
+    let path = part_path(plugins, name, part);
+    if existing_store_file(&path)? {
+        let staged = staged_path(plugins, name, part);
+        require_absent(&staged)?;
+        replace_file(&path, &staged)?;
+    }
+    Ok(())
+}
+
 fn unlink_parts(
     plugins: &Path,
     name: &str,
     marker: &Path,
     receipt: &RetirementReceipt,
+    writer: &StoreHandle,
 ) -> Result<()> {
     for part in 0..receipt.part_hashes.len() as u64 {
-        let path = part_path(plugins, name, part);
+        if part != 0 {
+            stage_part(plugins, name, part)?;
+        }
         let staged = staged_path(plugins, name, part);
-        if existing_store_file(&path)? {
-            require_absent(&staged)?;
-            // Use the platform's durable replacement before removing the
-            // payload, so the journal namespace stays retired after a crash.
-            replace_file(&path, &staged)?;
-        }
-        if part == 0 {
-            // Startup opens the chain by its base. Persist its removal from
-            // that name, including on retry, before unlinking any later part.
-            sync_directory(plugins)?;
-        }
         if existing_store_file(&staged)? {
             fs::remove_file(staged)
                 .map_err(|error| io_error("remove covered Runtime journal segment", error))?;
         }
     }
     sync_directory(plugins)?;
+    // A writer timeout must leave a discoverable marker to retry settlement.
+    retention_writer(writer)?.sync_runtime_retention_wait(name, None, now_ms())?;
     fs::remove_file(marker)
         .map_err(|error| io_error("finish Runtime journal retirement", error))?;
     sync_directory(plugins)
