@@ -288,11 +288,9 @@ impl DesktopApp {
         if rows.is_empty() {
             rows.push(KeyedView::new(
                 "none",
-                controls::secondary(
-                    "No projects yet. Opening Swarm in a Git checkout registers it here.",
-                )
-                .text_wrapping(TextWrapping::Wrap)
-                .margin(Thickness::uniform(tokens::spacing::SM)),
+                controls::secondary("No projects yet. Add a checkout folder below.")
+                    .text_wrapping(TextWrapping::Wrap)
+                    .margin(Thickness::uniform(tokens::spacing::SM)),
             ));
         }
         let remove_label = if selected.is_empty() {
