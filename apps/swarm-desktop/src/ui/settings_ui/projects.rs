@@ -89,6 +89,7 @@ impl DesktopApp {
             .map(|(_, id)| id.clone())
             .collect();
         let all = !ids.is_empty() && selected.len() == ids.len();
+        let idle = !self.settings.busy() && self.bulk.is_none();
         let mut rows: Vec<KeyedView> = Vec::new();
         for (name, id) in &ids {
             let (name, id) = (name.clone(), id.clone());
@@ -269,10 +270,16 @@ impl DesktopApp {
                                 0.0,
                             ))
                             .automation_name(format!("Remove project {name}"))
-                            .on_click(context.message(Message::Settings(
-                                SettingsMsg::ProjectRemoved(id.clone()),
-                            )))
-                            .content(controls::label("Remove project"))
+                            .is_enabled(idle)
+                            // The same reviewed removal as the bulk actions:
+                            // its plan, one confirmation naming what stays,
+                            // and the checked remove (§17.3).
+                            .on_click(context.message(Message::Bulk(BulkMsg::Start(
+                                BulkOp::RemoveProjects,
+                                Pick::Selected(vec![id.clone()]),
+                                name.clone(),
+                            ))))
+                            .content(controls::label("Remove project…"))
                             .into(),
                     ),
                 ]));
@@ -288,7 +295,6 @@ impl DesktopApp {
                 .margin(Thickness::uniform(tokens::spacing::SM)),
             ));
         }
-        let idle = !self.settings.busy() && self.bulk.is_none();
         let remove_label = if selected.is_empty() {
             "Remove selected".to_owned()
         } else {

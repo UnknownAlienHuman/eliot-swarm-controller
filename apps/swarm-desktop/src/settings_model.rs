@@ -548,10 +548,6 @@ pub fn add_project(
     Ok(())
 }
 
-pub fn remove_entry(draft: &mut Value, key: &str) {
-    object(draft).remove(key);
-}
-
 /// A Cloud MCP field's text.
 pub fn cloud_field(draft: &Value, key: &str) -> String {
     draft
