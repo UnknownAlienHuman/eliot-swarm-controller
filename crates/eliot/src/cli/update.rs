@@ -99,6 +99,18 @@ fn print_update_value(value: &Value, json_output: bool) {
         }
         if let Some(state) = value["startup_health"]["state"].as_str() {
             outln!("Startup health: {state}");
+            let exclusions = &value["startup_health"]["exclusions"];
+            if let Some(code) = exclusions["unavailable"].as_str() {
+                outln!("  Drain exclusions unavailable ({code})");
+            }
+            for (key, reason) in [
+                ("terminal", "terminal Agent state"),
+                ("workspace_removed", "workspace removal settled"),
+            ] {
+                if let Some(count) = exclusions[key]["count"].as_u64().filter(|n| *n > 0) {
+                    outln!("  {count} excluded at drain ({reason})");
+                }
+            }
             if let Some(omitted) = value["startup_health"]["omitted"].as_u64()
                 && omitted > 0
             {
@@ -331,11 +343,12 @@ async fn run_update(
     )
     .map_err(Failure::for_read)?;
     check_same_daemon(&data_dir, &old)?;
-    let mut before = agents(&data_dir).await?.into_values()
-        .filter(|agent| !agent.state.is_terminal())
+    let mut roster = agents(&data_dir).await?;
+    roster.retain(|_, agent| !agent.state.is_terminal());
+    let previous_health = Box::pin(health::capture_previous(&data_dir, &roster)).await;
+    let mut before = roster.into_values()
         .map(|agent| json!({"agent": agent.id, "generation": agent.generation, "state": agent.state}))
         .collect::<Vec<_>>();
-    let previous_health = Box::pin(health::capture_previous(&data_dir)).await;
     check_same_daemon(&data_dir, &old)?;
     let mut prepare = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::PrepareRestart);
     prepare.drain_seconds = Some(wait_seconds);
@@ -627,6 +640,7 @@ async fn run_update(
     }
     let startup_health = Box::pin(health::assess_update(
         &startup_path,
+        backup.id,
         previous_health,
         &stopped,
     ))

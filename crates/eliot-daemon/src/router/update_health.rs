@@ -101,8 +101,8 @@ impl Router {
                 }
             }
             UpdateHealthRequest::AdapterProbe { subject: expected } => {
-                let agent = self.inner.store.lock().await.get_agent(&expected.agent)?;
-                let Some(agent) = agent else {
+                let store = self.inner.store.lock().await;
+                let Some(agent) = store.get_agent(&expected.agent)? else {
                     return Err(Error::new(
                         ErrorCode::StaleGeneration,
                         "update readiness Agent disappeared",
@@ -117,28 +117,28 @@ impl Router {
                         "update readiness subject changed",
                     ));
                 }
-                // D41: a removed worktree leaves nothing to resume or validate.
-                // Probing it would refuse with profile_error and fail startup
-                // health for a healthy terminal state, so record the skip with
-                // its reason instead of dispatching the adapter.
-                let workspace_removed = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .get_workspace(&agent.id)?
-                    .is_some_and(|workspace| {
-                        workspace.phase == eliot_core::WorkspacePhase::Removed
-                    });
-                if workspace_removed {
-                    let message = match expected.kind {
+                // Older updaters can send historical samples. Recheck under
+                // the same lock as the binding, before opening an adapter.
+                let removed = store.get_workspace(&agent.id)?.is_some_and(|workspace| {
+                    workspace.target_generation == agent.generation
+                        && workspace.phase == eliot_core::WorkspacePhase::Removed
+                });
+                drop(store);
+                let skipped = if removed {
+                    Some(match expected.kind {
                         UpdateProbeKind::Resume => {
                             "workspace removed; the retained generation has nothing to resume"
                         }
                         UpdateProbeKind::Launch => {
                             "workspace removed; no start plan can be validated until a workspace is prepared"
                         }
-                    };
+                    })
+                } else if agent.is_terminal() {
+                    Some("Agent generation is terminal. No readiness probe was dispatched.")
+                } else {
+                    None
+                };
+                if let Some(message) = skipped {
                     UpdateHealthResponse::AdapterProbe {
                         evidence: UpdateStartEvidence {
                             subject: expected,

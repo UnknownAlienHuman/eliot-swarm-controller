@@ -1,9 +1,9 @@
 use eliot_core::api::{
-    UPDATE_HEALTH_MAX_SUBJECTS, UpdateHealthRequest, UpdateHealthResponse, UpdateStartEvidence,
-    UpdateStartState, UpdateStartSubject, UpdateStartSummary,
+    AgentSummary, UPDATE_HEALTH_MAX_SUBJECTS, UpdateHealthRequest, UpdateHealthResponse,
+    UpdateStartEvidence, UpdateStartState, UpdateStartSubject, UpdateStartSummary,
 };
 use serde::Serialize;
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::{
     task::JoinSet,
     time::{Instant, sleep_until, timeout, timeout_at},
@@ -34,11 +34,10 @@ pub(super) async fn readiness(path: &Path) -> Result<(String, bool), Failure> {
     }
 }
 
-#[derive(Default)]
 pub(super) struct PreviousHealth {
     samples: Vec<UpdateStartSubject>,
     accepted: Vec<UpdateStartSubject>,
-    observed: bool,
+    fallback: Option<BTreeMap<String, i64>>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +47,7 @@ pub(super) struct HealthReport {
     coverage_complete: bool,
     requested: usize,
     omitted: usize,
+    exclusions: serde_json::Value,
     evidence: Vec<UpdateStartEvidence>,
     previously_accepted: Vec<UpdateStartSubject>,
     summary: UpdateStartSummary,
@@ -158,19 +158,58 @@ async fn probes(
     evidence
 }
 
-pub(super) async fn capture_previous(path: &Path) -> PreviousHealth {
+pub(super) async fn capture_previous(
+    path: &Path,
+    roster: &BTreeMap<String, AgentSummary>,
+) -> PreviousHealth {
     let deadline = Instant::now() + PROBE_FOR;
+    let live_generation = |agent: &AgentSummary| match agent.state {
+        super::AgentState::Starting
+        | super::AgentState::Idle
+        | super::AgentState::Busy
+        | super::AgentState::Waiting => Some(agent.generation),
+        _ => None,
+    };
     let Some(UpdateHealthResponse::Inventory {
-        mut live, samples, ..
+        mut live,
+        mut samples,
+        truncated,
     }) = read(path, &UpdateHealthRequest::Inventory, deadline).await
     else {
-        return PreviousHealth::default();
+        let at_drain = roster
+            .values()
+            .filter_map(|agent| Some((agent.id.clone(), live_generation(agent)?)))
+            .collect();
+        return PreviousHealth {
+            samples: Vec::new(),
+            accepted: Vec::new(),
+            fallback: Some(at_drain),
+        };
     };
-    for sample in &samples {
-        if !live.contains(sample) {
-            live.push(sample.clone());
+    // A legacy daemon ranked all retained sessions. Only the live inventory
+    // (or the full pre-drain roster beyond its cap) can vouch for a sample.
+    samples.retain_mut(|sample| {
+        if live.contains(sample) {
+            return true;
         }
-    }
+        if truncated
+            && roster.get(&sample.agent).and_then(live_generation) == Some(sample.generation)
+        {
+            live.push(sample.clone());
+            return true;
+        }
+        diag!(
+            "Skipping update sample {} generation {} outside the live drain roster",
+            sample.agent,
+            sample.generation
+        );
+        // A terminal session could outrank a live one on the old daemon.
+        let Some(replacement) = live.iter().find(|agent| agent.harness == sample.harness) else {
+            return false;
+        };
+        *sample = replacement.clone();
+        true
+    });
     PreviousHealth {
         samples,
         accepted: probes(path, live, deadline)
@@ -179,12 +218,13 @@ pub(super) async fn capture_previous(path: &Path) -> PreviousHealth {
             .filter(|row| row.state == UpdateStartState::Ready)
             .map(|row| row.subject)
             .collect(),
-        observed: true,
+        fallback: None,
     }
 }
 
 pub(super) async fn assess_update(
     path: &Path,
+    backup_id: &str,
     previous: PreviousHealth,
     stopped: &[StoppedAgent],
 ) -> HealthReport {
@@ -220,10 +260,8 @@ pub(super) async fn assess_update(
             let probe_deadline = Instant::now() + PROBE_FOR;
             // Use the same subjects the previous daemon selected. When it
             // lacked the API, collect candidate evidence without a baseline.
-            let samples = if previous.observed {
-                previous.samples
-            } else {
-                let Some(UpdateHealthResponse::Inventory { samples, .. }) =
+            let samples = if let Some(at_drain) = previous.fallback {
+                let Some(UpdateHealthResponse::Inventory { mut samples, .. }) =
                     read(path, &UpdateHealthRequest::Inventory, probe_deadline).await
                 else {
                     break (
@@ -234,7 +272,10 @@ pub(super) async fn assess_update(
                         UpdateStartSummary::default(),
                     );
                 };
+                samples.retain(|sample| at_drain.get(&sample.agent) == Some(&sample.generation));
                 samples
+            } else {
+                previous.samples
             };
             let count = samples.len();
             // The exact generations this update stopped are covered by the
@@ -275,12 +316,16 @@ pub(super) async fn assess_update(
         last_summary = summary;
         sleep_until((Instant::now() + Duration::from_millis(200)).min(deadline)).await;
     };
+    // Keep drain diagnostics out of the attempt totals used for rollback.
+    let exclusions = eliot_daemon::operator::update_readiness_exclusions(path, backup_id)
+        .unwrap_or_else(|error| serde_json::json!({"unavailable": error.code.as_str()}));
     let mut result = HealthReport {
         state: "unknown",
         source,
         coverage_complete: complete,
         requested,
         omitted: requested.saturating_sub(evidence.len()),
+        exclusions,
         evidence,
         previously_accepted: previous.accepted,
         summary,

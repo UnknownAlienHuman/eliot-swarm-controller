@@ -724,6 +724,16 @@ const UPDATE_HEALTH_RETAINED: usize = 3;
 const UPDATE_HEALTH_PREFIX: &str = "update-health-";
 const UPDATE_HEALTH_SUFFIX: &str = ".json";
 
+/// Read the exact pre-seal roster even when the old daemon predates
+/// exclusion reporting. Boot recovery can already have changed the live Store.
+pub fn update_readiness_exclusions(root: &Path, backup_id: &str) -> Result<serde_json::Value> {
+    require_local_store_owner("read update readiness exclusions")?;
+    let dir = DataDir::open_existing(root)?;
+    let backup = update_backup_path(dir.path(), backup_id)?;
+    validate_private_file(&backup)?;
+    Store::open_read_only(&backup)?.update_readiness_exclusions()
+}
+
 /// Persist one update decision independently of the replaceable Store.
 pub fn record_update_health_decision(
     path: &Path,

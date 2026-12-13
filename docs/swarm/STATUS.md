@@ -26,6 +26,41 @@ Elapsed time starts at first dispatch. The driver allowed a second dispatch at 5
 
 **Nonempty checks (C4).** Each run planned all four steps on ticket 7 and ended with one published main push. Git readback showed exactly one added commit containing both changes. The code head required no redispatch even when elapsed time exceeded 5 s. These worker timings do not measure a live daemon or a fixed speedup.
 
+### Update readiness C3 — two-Agent private stand, 2026-12-13 UTC
+
+**Windows, historical failure reproduced.** On a private stand running `87508bd6`, stopped Codex a1 generation 1 and removed its clean worktree with Git. The Git operation bypassed Swarm’s removal command. Updating to `1c45e341` returned `partial` (restart `01M9QHN4J5W1Q13VCDPNGFJD89`). The sole resume was refused with `profile_error`, “Codex workspace must be an existing directory”. The stored decision matched the response. Updating that stand again from `1c45e341` to `1686bbbea` returned `ready` with zero probes and one `workspace_removed` exclusion (restart `01M9QHX27ZG0EX6M7VQ42YBHAR`).
+
+**Windows, merged build, 11:16–11:19 UTC.** A separate hidden stand ran `ec8fcc89709baaa5470a771389f828065241f03b`. Launched two promptless Codex CLI 0.174.0 Agents with the `codex-luna` profile (`gpt-6-luna`) and `--workspace <scratch-repo> --worktree --wait`. Both reached idle. After `stop a1` settled and the quiet period elapsed, `worktree remove a1 --generation 1` returned `applied` (command `01M9QHQAQGZVEPXTGZS21WHG2X`, result `removed`, `branch_retained=true`). Git listed only the scratch repository and a2's checkout.
+
+Ran the candidate CLI with `--data-dir <stand> daemon update <candidate> --wait-seconds 90 --json`. The replacement reported `1686bbbea5d7c7f5c91bca40d99ac34a9ff90451` and SHA-256 `57047a220fa62c43aa181e6d8d462e4ccf27ae9406413c401782943ccf075a77`, matching the built executable. The saved `daemon update --health-decision 01M9QHX0GC0Q3JP6D66E40QVG0 --json` and update response agreed on the full `startup_health` object. Selected response fields follow.
+
+```json
+{
+  "restart_id": "01M9QHX0GC0Q3JP6D66E40QVG0",
+  "state": "ready",
+  "startup_health": {
+    "source": "readiness_probes", "state": "ready", "coverage_complete": true, "requested": 1, "omitted": 0,
+    "evidence": [{"state":"ready","subject":{"agent":"a2","binding":"55a89b0e7c0da9f46dbde7cc0cc524bf8b31abaf8f6515ddfa2acb52785a2025","generation":1,"harness":"codex","kind":"resume"}}],
+    "exclusions": {
+      "terminal": {"count": 0, "examples": []},
+      "workspace_removed": {"count": 1, "examples": [{"agent": "a1", "generation": 1}]}
+    },
+    "summary": {"ready": 1, "refused": 0, "unknown": 0, "not_dispatched": 0}
+  }
+}
+```
+
+Both `ls --json` reads returned `total=2` and `truncated=false`. Directory checks agreed with Git before and after the update.
+
+| Agent | Before update | After update | Worktree before and after |
+|---|---|---|---|
+| a1, generation 1 | stopped | stopped | absent |
+| a2, generation 1 | idle | idle | present |
+
+During shutdown the old daemon logged SQLite code 8 and stayed alive after logging `daemon.stopped`. The updater completed without manual intervention after about two minutes. Replacement `status --json` showed `running`, admission `open` and `store_write_faulted=false`. Both private stands returned `removed` on teardown and their directories were absent. No model turn was sent.
+
+The earlier two-Agent run from `78160d4e` to `16b1e696` also returned `ready` (08:39–08:43 UTC, restart `01M9Q90CM50NBY381TY445X5T1`).
+
 ### UI-1. Исход мутации в desktop, 2026-12-13 UTC
 
 - **Воспроизведено на Windows.** На main `282e3caef` и `b9fa800d7` после `busy`, `timeout` или `internal` ledger выдавал новый ID для того же ключа, а команда считалась завершённой. В `8f32277f9` все четыре пути сохраняли ID после отказа `frame_too_large`. На `b9fa800d7` и `ab458813e` только Inbox продолжал ждать после `unsupported`, `stale_revision`, `stale_generation` или `stale_turn`.

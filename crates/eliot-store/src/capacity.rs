@@ -166,6 +166,13 @@ const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
       AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id)
 )";
 
+const UPDATE_ROSTER: &str = "FROM agents a
+    LEFT JOIN workspaces w ON w.agent = a.id AND w.target_generation = a.generation
+        AND w.phase = 'removed'
+    WHERE a.observe_only=0 AND a.archived=0 AND a.generation>0
+    AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
+    AND json_extract(a.profile_snapshot,'$._provider_probe') IS NOT 1";
+
 // A handoff or a definitive pre-dispatch refusal visible in Owner Inbox
 // leaves no automatic Resume to try.
 const RESTART_CHECKOUT_ELIGIBLE: &str = concat!(
@@ -1126,29 +1133,19 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Active managed Agents plus the latest reusable subject in each harness.
-    /// Read only the bounded roster. Probe/check Agents and observers are excluded.
+    /// Rank harness samples within the live roster, before applying either
+    /// limit. A historical session is not evidence of a restart request.
     pub fn update_readiness_agents(&self) -> Result<(Vec<Agent>, Vec<Agent>)> {
-        const MANAGED: &str = "observe_only=0 AND archived=0 AND generation>0
-            AND json_type(profile_snapshot,'$._harness_check') IS NULL
-            AND json_extract(profile_snapshot,'$._provider_probe') IS NOT 1";
-        let live_sql = format!(
-            "SELECT id FROM agents WHERE {MANAGED} AND state IN ('starting','idle','busy','waiting')
-             ORDER BY id LIMIT ?1"
+        let live = format!(
+            "{UPDATE_ROSTER} AND a.state IN ('starting','idle','busy','waiting')
+             AND w.agent IS NULL"
         );
-        // D41: a removed worktree leaves nothing to resume or validate, so a
-        // pruned Agent must never be its harness reuse sample: probing it
-        // refuses with profile_error and fails startup health for a healthy
-        // terminal state. Agents without a managed worktree row stay eligible;
-        // the adapter still guards their start plan.
+        let live_sql = format!("SELECT a.id {live} ORDER BY a.id LIMIT ?1");
         let sample_sql = format!(
             "SELECT id FROM (
-               SELECT id, row_number() OVER(PARTITION BY harness ORDER BY
-                 (native_scope IS NOT NULL AND native_ref IS NOT NULL) DESC, updated_at DESC, id DESC) AS rank
-                FROM agents a WHERE {MANAGED}
-                  AND {RESTART_CHECKOUT_ELIGIBLE}
-                 AND NOT EXISTS (SELECT 1 FROM workspaces w
-                                  WHERE w.agent = a.id AND w.phase = 'removed')
+               SELECT a.id, row_number() OVER(PARTITION BY a.harness ORDER BY
+                 (a.native_scope IS NOT NULL AND a.native_ref IS NOT NULL) DESC, a.updated_at DESC, a.id DESC) AS rank
+               {live} AND {RESTART_CHECKOUT_ELIGIBLE}
              ) WHERE rank=1 ORDER BY id LIMIT ?1"
         );
         let read = |sql: &str, limit: usize| {
@@ -1172,6 +1169,38 @@ impl Store {
             read(&live_sql, core::api::UPDATE_HEALTH_MAX_SUBJECTS + 1)?,
             read(&sample_sql, core::api::SUPPORTED_HARNESSES.len())?,
         ))
+    }
+
+    /// Project the drain snapshot without materializing historical Agents.
+    /// Removal takes precedence over terminal state. Keep a separate bound
+    /// per reason so a large terminal history cannot hide a removed checkout.
+    pub fn update_readiness_exclusions(&self) -> Result<Value> {
+        let sql = format!(
+            "SELECT a.id, a.generation, w.agent IS NOT NULL {UPDATE_ROSTER}
+               AND (a.state IN ('stopped','failed','lost') OR w.agent IS NOT NULL)
+             ORDER BY a.id DESC"
+        );
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
+        let mut rows = statement.query([]).map_err(sql_error!())?;
+        let mut terminal = (0usize, Vec::new());
+        let mut removed = (0usize, Vec::new());
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let (count, examples) = if row.get::<_, bool>(2).map_err(sql_error!())? {
+                &mut removed
+            } else {
+                &mut terminal
+            };
+            *count += 1;
+            if examples.len() < core::api::UPDATE_HEALTH_MAX_SUBJECTS {
+                let agent = format_agent_id(row.get(0).map_err(sql_error!())?);
+                let generation: i64 = row.get(1).map_err(sql_error!())?;
+                examples.push(json!({"agent": agent, "generation": generation}));
+            }
+        }
+        Ok(json!({
+            "terminal": {"count": terminal.0, "examples": terminal.1},
+            "workspace_removed": {"count": removed.0, "examples": removed.1},
+        }))
     }
 
     /// Commit custody closure that the daemon verified outside the Store lock,
