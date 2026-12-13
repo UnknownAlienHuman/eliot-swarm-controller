@@ -27,6 +27,7 @@ pub(crate) use analysis::accepted_code_review_on;
 mod corrections;
 mod detector;
 mod infra;
+pub(crate) use infra::schedule_local_retry_tx;
 mod owner_control;
 mod remote;
 mod rework;
@@ -3256,6 +3257,7 @@ pub(super) mod runtime {
             self.task_write(|tx| {
             let auth_required = auth_process_exit.is_some();
             let provider_failure = match refusal {
+                _ if auth_required => Some(core::ProviderRestrictionKind::Auth),
                 TaskLaunchRefusal::Provider(kind) => Some(kind),
                 _ => None,
             };
@@ -3497,6 +3499,11 @@ pub(super) mod runtime {
                         kind,
                         now,
                     )?;
+                    if kind == core::ProviderRestrictionKind::Auth {
+                        crate::auth_login::bind_task_auth_holds_tx(
+                            tx, &intent.attempt.route_binding.harness, Some(&hold.value),
+                        )?;
+                    }
                     if transition.state.held_reason.as_deref() == Some("provider") {
                         super::super::tasks::set_provider_wait_tx(tx, &scope.task, Some(&hold.value))?;
                     }
@@ -6411,6 +6418,72 @@ pub(super) fn owner_inbox_task_waits(
         .collect()
 }
 
+/// Upgrade the active wait or the one covered by an Owner pause before dispatch.
+/// A later pause rewrites both Task and Attempt timestamps, but not Start receipts.
+pub(super) fn recover_legacy_waits_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    let waits = {
+        let mut statement = db!(tx.prepare(
+            "SELECT t.id,CASE WHEN t.held_reason='blocked:owner_stop'
+                 THEN t.held_reason_before ELSE t.held_reason END AS legacy,
+                 a.route_binding_json,COALESCE((
+                     SELECT MAX(i.updated_at) FROM task_runtime_intents i
+                     WHERE i.attempt_id=a.attempt_id AND i.task_id=t.id AND i.gen=t.gen
+                       AND i.rev=t.rev AND i.kind='start' AND i.state='refused'
+                 ),a.updated_at)
+             FROM tasks t LEFT JOIN task_attempts a
+               ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+               AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
+               AND ((a.status='lost' AND a.native_work='confirmed_absent')
+                 OR (a.status='parked' AND a.native_work='observed'))
+             WHERE t.status='held' AND legacy IN ('auth_required','integration_failed')"
+        ));
+        let rows = db!(statement.query_map([], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))));
+        db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+    };
+    for (task, legacy, raw, refused_at) in waits {
+        let (reason, scope) = if legacy == "integration_failed" {
+            let state = load_task_execution_state_on(tx, &task)?;
+            if !tasks::task_has_open_integration_tx(tx, &task)?
+                && Store::publication_resume_target_on(tx, &state)? == TaskStatus::Queued
+            {
+                schedule_local_retry_tx(
+                    tx,
+                    &task,
+                    state.rev,
+                    tasks::InfraRetryKind::Integration,
+                    now,
+                )?;
+                ("infra", None)
+            } else {
+                // Preserve the Owner's publication recovery when evidence is incomplete.
+                ("integration_unexpected", None)
+            }
+        } else if let Some((route, refused_at)) = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AcceptedRouteBinding>(s).ok())
+            .zip(refused_at)
+        {
+            let scope =
+                crate::auth_login::recover_task_auth_scope_tx(tx, &route, refused_at, now, events)?;
+            ("provider", scope)
+        } else {
+            // No exact route to probe. Keep recovery visible and custody-fenced.
+            (core::TaskBlocker::Access.reason(), None)
+        };
+        tasks::replace_legacy_wait_tx(tx, &task, reason, scope.as_deref(), now)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn load_task_execution_state_on(
     conn: &Connection,
     task_id: &str,
@@ -7500,7 +7573,7 @@ impl Store {
                     WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
                     ORDER BY probe.scope LIMIT 1) END
                     {} AND t.id=?5 AND h.scope IS ?6",
-                        provider_holds::parked_provider_tasks()
+                        provider_holds::recoverable_provider_tasks()
                     ),
                     params![now, ceiling, cutoff, CYBER_POLICY_WAIT, task, hold],
                     |row| Ok((row.get(0)?, row.get(1)?))
@@ -7654,7 +7727,7 @@ impl Store {
                 return Ok(Vec::new());
             }
             let state = load_task_execution_state_on(tx, &refused.task)?;
-            continue_parked_task_tx(tx, &state, &intent.attempt, None, Some(qualification), now)
+            continue_settled_task_tx(tx, &state, &intent.attempt, None, Some(qualification), now)
         })
     }
 }
@@ -7768,17 +7841,22 @@ pub(super) fn continue_task_provider_tx(
     let Some(attempt) = state.current_attempt.as_ref() else {
         return Ok(Vec::new());
     };
-    if state.status != TaskStatus::Held
-        || state.held_reason.as_deref() != Some("provider")
-        || attempt.status != AttemptStatus::Parked
-        || attempt.native_work != core::NativeWorkEvidence::Observed
+    if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("provider") {
+        return Ok(Vec::new());
+    }
+    let absent = probe_hold.is_none()
+        && attempt.status == AttemptStatus::Lost
+        && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
+    if !absent
+        && (attempt.status != AttemptStatus::Parked
+            || attempt.native_work != NativeWorkEvidence::Observed)
     {
         return Ok(Vec::new());
     }
-    continue_parked_task_tx(tx, &state, attempt, probe_hold, None, now)
+    continue_settled_task_tx(tx, &state, attempt, probe_hold, None, now)
 }
 
-fn continue_parked_task_tx(
+fn continue_settled_task_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
     attempt: &TaskAttempt,
@@ -7812,7 +7890,12 @@ fn continue_parked_task_tx(
         params![task, attempt.id, adopted.is_some()],
         |row| row.get(0)
     ));
-    if blocked || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some() {
+    // A lost, absent start returns to Ready. Normal claim admission rechecks
+    // dependencies and capacity and does not require a prior native session.
+    if attempt.status != AttemptStatus::Lost
+        && (blocked
+            || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some())
+    {
         return Ok(Vec::new());
     }
     let scope = CommandScope {
@@ -7862,7 +7945,7 @@ fn continue_parked_task_tx(
             params![task, attempt.id, encode_json(qualification)?],
         ));
     }
-    if provider_hold.is_some() {
+    if provider_hold.is_some() || transition.state.status == TaskStatus::Ready {
         return Ok(events);
     }
     if let Some(hold) = probe_hold {

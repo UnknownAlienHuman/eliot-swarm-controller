@@ -45,14 +45,19 @@ pub(crate) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
         WHEN 'checking' THEN t.held_reason='infra'
         WHEN 'analysis' THEN t.held_reason='analysis'
         WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
-        WHEN 'integration' THEN t.held_reason GLOB 'integration_*'
+        WHEN 'integration' THEN t.held_reason='infra' OR t.held_reason GLOB 'integration_*'
         ELSE 0 END";
 
-pub(crate) const TASK_INTEGRATION_RETRY_READY: &str = "EXISTS(
+// An unsent publication has closed its step. Auxiliary restart recovery
+// instead needs the original step to remain open for reconciliation.
+pub(crate) const TASK_INTEGRATION_RETRY_READY: &str = "CASE WHEN t.held_reason='infra' THEN
+    t.result IS NOT NULL AND NOT EXISTS(SELECT 1 FROM integration_steps s
+      WHERE s.task_id=t.id AND s.kind<>'cleanup' AND s.state IN ('sending','unknown','planned'))
+    ELSE EXISTS(
     SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
      AND s.state IN ('sending','unknown','planned')
     ) AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.task_id=t.id
-      AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned'))";
+      AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned')) END";
 
 pub(crate) const LEGACY_LOCAL_INFRA_KIND: &str = "CASE
     WHEN t.held_reason='infra' AND t.prev_status='checking' AND t.result IS NOT NULL THEN 'checking'
@@ -377,19 +382,11 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Inspect the Task integration events and restore the recorded Git inputs or required CheckRun evidence before readmitting publication.",
             ),
         ),
-        "integration_failed" => (
-            "Origin confirmed that both publication attempts left main unchanged.",
-            Some("Inspect the Git transport before re-admitting the change."),
-        ),
         "gate" => (
             "The saved report waits for its Owner acceptance gate. Report approval becomes available in Stage 4.",
             None,
         ),
         "provider" => ("Recheck this Task when its provider Hold is lifted.", None),
-        "auth_required" => (
-            "The selected provider needs an Owner sign-in before this Task can launch. Resume the Task after sign-in completes.",
-            Some("Sign in to the selected provider, then resume this Task."),
-        ),
         "infra" => (
             "Swarm will keep the Task held until the recorded infrastructure failure is resolved.",
             None,

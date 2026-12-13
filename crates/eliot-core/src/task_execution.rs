@@ -450,7 +450,8 @@ pub enum ClaimBlockerReason {
     Scope,
     Capacity,
     Hold,
-    QueuePressure,
+    #[serde(alias = "queue_pressure")]
+    DiskReserve,
 }
 
 /// A stable blocker projection; notices compare reason and blocking IDs.
@@ -504,7 +505,6 @@ impl TaskExecutionState {
         matches!(
             reason,
             "integration_unexpected"
-                | "integration_failed"
                 | "integration_preflight"
                 | "integration_target_configuration"
                 | "integration_ci_configuration"
@@ -937,9 +937,9 @@ pub enum TaskExecutionFact {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskLaunchFailureClass {
+    #[serde(alias = "authentication")]
     Route,
     LocalRoute,
-    Authentication,
     Other,
     GateSuperseded,
 }
@@ -1038,13 +1038,11 @@ lifecycle_rules! {
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Ready);
-        LAUNCH_AUTH: [Claimed] "launch_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
         LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_RETRY: [Claimed] "launch_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         LAUNCH_LIMIT: [Claimed] "launch_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
-        RESUME_AUTH: [Running] "resume_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         RESUME_RETRY: [Running] "resume_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
         ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held);
@@ -1054,6 +1052,7 @@ lifecycle_rules! {
         ROUTE_WAIT_PROVIDER: [Held] "route_provider_wait" ["retained_route_current_and_provider_held"] => Some(TaskStatus::Held), "provider";
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
+        PROVIDER_RECLAIM: [Held] "hold_lifted" ["provider_absent_start"] => Some(TaskStatus::Ready);
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         RESULT_BLOCKED: [Running] "blocked" ["executor_blocked"] => Some(TaskStatus::Held);
@@ -1079,6 +1078,7 @@ lifecycle_rules! {
         INFRA_READY: [Held] "infra_fixed" ["infra_ready"] => Some(TaskStatus::Ready);
         INFRA_CHECKING: [Held] "infra_fixed" ["infra_checking"] => Some(TaskStatus::Checking);
         INFRA_REVIEW: [Held] "infra_fixed" ["infra_review"] => Some(TaskStatus::Review);
+        INFRA_QUEUED: [Held] "infra_fixed" ["infra_queued"] => Some(TaskStatus::Queued);
         INFRA_RUNNING: [Held] "infra_fixed" ["infra_running"] => Some(TaskStatus::Running);
         INFRA_ANALYSIS: [Held] "infra_fixed" ["infra_analysis"] => None;
         INFRA_CHILDREN: [Held] "infra_fixed" ["infra_children"] => None;
@@ -1091,7 +1091,7 @@ lifecycle_rules! {
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
         INTEGRATION_CHECKS_RECOVERED: [Held] "rebuild_check_recovered" ["settled_check_custody"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
-        INTEGRATION_RETRY_EXHAUSTED: [Integrating] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "integration_failed";
+        INTEGRATION_RETRY_EXHAUSTED: [Integrating,Held] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
@@ -1312,11 +1312,8 @@ pub fn reduce_task_execution(
                 (IntegrationTaskOutcome::Unexpected, true) => {
                     state.held_reason = Some("integration_unexpected".to_owned());
                 }
-                (IntegrationTaskOutcome::RetryExhausted, false) => {
+                (IntegrationTaskOutcome::RetryExhausted, _) => {
                     INTEGRATION_RETRY_EXHAUSTED.apply_task(&mut state)?
-                }
-                (IntegrationTaskOutcome::RetryExhausted, true) => {
-                    state.held_reason = Some("integration_failed".to_owned());
                 }
                 (IntegrationTaskOutcome::Unknown, true)
                 | (IntegrationTaskOutcome::NotSent, false) => {}
@@ -1333,6 +1330,7 @@ pub fn reduce_task_execution(
                 (TaskStatus::Ready | TaskStatus::Running, None) => INFRA_READY,
                 (TaskStatus::Checking, None) => INFRA_CHECKING,
                 (TaskStatus::Review, None) => INFRA_REVIEW,
+                (TaskStatus::Queued, None) => INFRA_QUEUED,
                 (TaskStatus::Running, Some((scope, continuation))) => {
                     intents.push(check_continuation(&mut state, scope, continuation)?);
                     INFRA_RUNNING
@@ -1987,12 +1985,19 @@ pub fn reduce_task_execution(
                 ));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
-            ATTEMPT_PROVIDER_RESUME.apply(&mut attempt.status)?;
-            PROVIDER_CONTINUE.apply_task(&mut state)?;
+            if !trial
+                && attempt.status == AttemptStatus::Lost
+                && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+            {
+                PROVIDER_RECLAIM.apply_task(&mut state)?;
+            } else {
+                ATTEMPT_PROVIDER_RESUME.apply(&mut attempt.status)?;
+                PROVIDER_CONTINUE.apply_task(&mut state)?;
+                intents.push(TaskExecutionIntent::Start {
+                    scope: scope.clone(),
+                });
+            }
             state.held_reason = None;
-            intents.push(TaskExecutionIntent::Start {
-                scope: scope.clone(),
-            });
             facts.push(TaskExecutionFact::ProviderContinued {
                 scope: scope.clone(),
                 trial: *trial,
@@ -2361,6 +2366,7 @@ pub fn reduce_task_execution(
             gate_superseded,
         } => {
             let proven_absent = *native_work == NativeWorkEvidence::ConfirmedAbsent;
+            let route_failure = *route_failure || *auth_required;
             let resuming = RESUME_ROUTE.applies(state.status);
             let role = validate_current_attempt(&state, scope)?.role;
             if gate_superseded.is_some()
@@ -2406,27 +2412,19 @@ pub fn reduce_task_execution(
                 }
                 .apply_task(&mut state)?;
             } else if role == AttemptRole::Executor {
-                if !route_failure && !auth_required {
+                if !route_failure {
                     state.launch_failures = state.launch_failures.saturating_add(1);
                 }
                 let at_limit = *permanent || state.launch_infra_trial || state.launch_failures >= 3;
-                if *auth_required && !*route_failure {
-                    if resuming {
-                        RESUME_AUTH.apply_task(&mut state)?;
-                    } else {
-                        LAUNCH_AUTH.apply_task(&mut state)?;
-                    }
-                } else {
-                    match (resuming, *route_failure, at_limit) {
-                        (false, true, _) => LAUNCH_ROUTE,
-                        (false, false, false) => LAUNCH_RETRY,
-                        (false, false, true) => LAUNCH_LIMIT,
-                        (true, true, _) => RESUME_ROUTE,
-                        (true, false, false) => RESUME_RETRY,
-                        (true, false, true) => RESUME_LIMIT,
-                    }
-                    .apply_task(&mut state)?;
+                match (resuming, route_failure, at_limit) {
+                    (false, true, _) => LAUNCH_ROUTE,
+                    (false, false, false) => LAUNCH_RETRY,
+                    (false, false, true) => LAUNCH_LIMIT,
+                    (true, true, _) => RESUME_ROUTE,
+                    (true, false, false) => RESUME_RETRY,
+                    (true, false, true) => RESUME_LIMIT,
                 }
+                .apply_task(&mut state)?;
             }
             if let Some(stop_scope) = stop_scope {
                 intents.push(TaskExecutionIntent::Readback {
@@ -2441,10 +2439,8 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
                 class: if gate_superseded.is_some() {
                     TaskLaunchFailureClass::GateSuperseded
-                } else if *route_failure {
+                } else if route_failure {
                     TaskLaunchFailureClass::Route
-                } else if *auth_required {
-                    TaskLaunchFailureClass::Authentication
                 } else {
                     TaskLaunchFailureClass::Other
                 },
@@ -2578,8 +2574,7 @@ pub fn reduce_task_execution(
             held_reason,
             resume,
         } => {
-            let executor_wait =
-                state.executor_blocked() || state.held_reason.as_deref() == Some("auth_required");
+            let executor_wait = state.executor_blocked();
             let publication = state
                 .held_reason
                 .as_deref()

@@ -197,16 +197,6 @@ pub(crate) fn task_owner_wait_on(
         );
         return Ok(wait);
     }
-    if reason == "auth_required" {
-        let has_resume = db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held' AND held_reason='auth_required')",
-            [task],
-            |row| row.get::<_, bool>(0),
-        ));
-        if !has_resume {
-            wait.owner_action = None;
-        }
-    }
     if eliot_core::TaskExecutionState::publication_verdict(reason) {
         let summary = task_summary(conn, task)?;
         if summary.held_reason.as_deref() == Some(reason) {
@@ -215,7 +205,7 @@ pub(crate) fn task_owner_wait_on(
                 "{action} After correction run `swarm task resume --task-id {task} --expected-rev {}` to recheck the Candidate. If its result or evidence is missing, resume returns the Task to an executor.",
                 summary.rev
             ));
-            wait.next_step = if matches!(reason, "integration_unexpected" | "integration_failed") {
+            wait.next_step = if reason == "integration_unexpected" {
                 "Only this Task is held. Resume revalidates publication before any send."
             } else {
                 "Only this Task is held. A workflow or project registration change triggers fresh admission."
@@ -250,6 +240,7 @@ pub(crate) fn task_owner_wait_on(
             wait.owner_action = None;
             wait.next_step = match retry.kind {
                 InfraRetryKind::Checking => "Swarm will retry the outstanding checks on the same frozen result after prior custody closes.",
+                InfraRetryKind::Integration => "Publication was not sent. Swarm will recheck custody and queue the saved candidate for fresh publication checks.",
                 _ => "Swarm will recheck admission for one bounded launch after prior custody closes.",
             }.to_owned();
         }

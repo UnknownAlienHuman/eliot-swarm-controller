@@ -494,31 +494,9 @@ fn project_task_controls(
     let args = json!({"task_id": task_id, "expected_rev": task.rev});
     let mut choices = Vec::new();
     let resumable = task.held_reason.as_deref().is_some_and(|reason| {
-        matches!(reason, "blocked:owner_stop" | "auth_required")
-            || eliot_core::TaskBlocker::is_hold(reason)
+        reason == "blocked:owner_stop" || eliot_core::TaskBlocker::is_hold(reason)
     });
     let pause_pending = task_pending_kind_tx(db, task_id, "owner_stop")?;
-    if task.held_reason.as_deref() == Some("auth_required") {
-        let harness: Option<String> = db
-            .query_row(
-                "SELECT json_extract(a.route_binding_json,'$.harness')
-                 FROM tasks t JOIN task_attempts a
-                   ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
-                 WHERE t.id=?1",
-                [task_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .flatten();
-        if let Some(harness) = harness {
-            choices.push(action(
-                "sign_in_provider",
-                "auth.login",
-                json!({"harness":harness,"revision":null}),
-            ));
-        }
-    }
     let resumable = resumable
         || (task
             .held_reason
@@ -2416,7 +2394,7 @@ fn project_holds(
                 .map_err(|_| {
                     crate::Error::new(ErrorCode::Corrupt, "invalid provider Hold source")
                 })?;
-            let mut wait = super::provider_holds::hold_owner_wait(&eliot_core::ProviderHold {
+            let hold = eliot_core::ProviderHold {
                 scope: scope.clone(),
                 kind,
                 source,
@@ -2428,13 +2406,28 @@ fn project_holds(
                 held_since: since,
                 automatic_probes: u32::try_from(attempts).unwrap_or_default(),
                 probe_outcome_unknown: unknown,
-            });
+            };
+            let mut wait = super::provider_holds::hold_owner_wait(&hold);
+            let mut choices = vec![action("inspect", "provider.holds", json!({}))];
             if let Some(task_hold_wait) = task_hold_wait {
                 let retained: eliot_core::api::OwnerWait = serde_json::from_str(&task_hold_wait)
                     .map_err(|_| {
                         crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
                     })?;
                 wait.owner_action = retained.owner_action;
+                if kind == eliot_core::ProviderRestrictionKind::Auth
+                    && state == eliot_core::ProviderHoldState::Held
+                    && !unknown
+                    && !task_probe
+                    && next_probe.is_none()
+                    && let Some(source) = hold.source.as_ref()
+                {
+                    choices.push(action(
+                        "sign_in_provider",
+                        "auth.login",
+                        json!({"harness":source.harness,"revision":null}),
+                    ));
+                }
             }
             if task_probe && !unknown {
                 wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
@@ -2448,7 +2441,7 @@ fn project_holds(
                 since,
                 &wait.reason,
                 None,
-                vec![action("inspect", "provider.holds", json!({}))],
+                choices,
             );
             projected.outcome_unknown = unknown;
             apply_owner_wait(db, &mut projected, delivery, wait)?;

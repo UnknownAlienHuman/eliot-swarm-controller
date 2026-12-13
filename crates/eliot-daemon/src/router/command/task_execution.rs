@@ -2203,7 +2203,7 @@ impl Router {
         };
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
-                reason: ClaimBlockerReason::QueuePressure,
+                reason: ClaimBlockerReason::DiskReserve,
                 blocking_ids: Vec::new(),
                 retry_at_ms: Some(now_ms().saturating_add(30_000)),
                 detail: Some(detail),

@@ -178,16 +178,7 @@ impl Store {
                     .map_err(sql_error!())?;
                 }
                 if supported {
-                    tx.execute(
-                        "INSERT INTO harness_auth_holds(harness,scope,updated_at)
-                         SELECT ?1,scope,updated_at FROM provider_holds
-                         WHERE kind='auth' AND state='held' AND task_only=1
-                           AND task_probe_op IS NULL AND probe_outcome_unknown=0
-                           AND next_probe_at IS NULL AND json_extract(source,'$.harness')=?1
-                         ON CONFLICT(harness,scope) DO UPDATE SET updated_at=excluded.updated_at",
-                        [harness],
-                    )
-                    .map_err(sql_error!())?;
+                    bind_task_auth_holds_tx(&tx, harness, None)?;
                 }
                 commit_transaction(tx, &self.write_faulted)?;
                 Ok(status)
@@ -514,10 +505,61 @@ impl Store {
     }
 }
 
+/// Reuse a live restriction without replacing its evidence or probe reservation.
+pub(super) fn recover_task_auth_scope_tx(
+    tx: &Transaction<'_>,
+    route: &core::AcceptedRouteBinding,
+    refused_at: i64,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<Option<String>> {
+    if let Some((scope, _)) = provider_holds::task_route_hold_on(tx, route, None)? {
+        bind_task_auth_holds_tx(tx, &route.harness, Some(&scope))?;
+        return Ok(Some(scope));
+    }
+    let signed_in: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_auth WHERE harness=?1 AND resolved=1 AND first_seen>=?2)",
+        params![route.harness, refused_at], |row| row.get(0)
+    ));
+    if signed_in {
+        return Ok(None);
+    }
+    let hold = provider_holds::record_task_launch_hold_tx(
+        tx,
+        route,
+        core::ProviderRestrictionKind::Auth,
+        now,
+    )?;
+    bind_task_auth_holds_tx(tx, &route.harness, Some(&hold.value))?;
+    events.extend(hold.events);
+    Ok(Some(hold.value))
+}
+
+/// A login already in progress must settle Holds created after it was requested.
+pub(super) fn bind_task_auth_holds_tx(
+    tx: &Transaction<'_>,
+    harness: &str,
+    scope: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "INSERT INTO harness_auth_holds(harness,scope,updated_at)
+         SELECT a.harness,h.scope,h.updated_at FROM harness_auth a JOIN provider_holds h
+           ON json_extract(h.source,'$.harness')=a.harness
+         WHERE a.harness=?1 AND a.resolved=0 AND (?2 IS NULL OR h.scope=?2)
+           AND h.kind='auth' AND h.state='held' AND h.next_probe_at IS NULL
+           AND h.task_only=1 AND h.task_probe_op IS NULL AND h.probe_outcome_unknown=0
+         ON CONFLICT(harness,scope) DO UPDATE SET updated_at=excluded.updated_at",
+        params![harness, scope]
+    ));
+    Ok(())
+}
+
 fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Vec<Event>> {
-    let mut events = super::provider_holds::arm_task_auth_probes_tx(tx, harness, now)?;
+    // An absent first start has no retained session to trial. Release its exact
+    // verified Hold before arming trials changes the evidence timestamp.
     let scopes =
         super::provider_holds::delete_verified_auth_holds_tx(tx, harness).map_err(sql_error!())?;
+    let mut events = super::provider_holds::arm_task_auth_probes_tx(tx, harness, now)?;
     tx.execute("DELETE FROM harness_auth_holds WHERE harness=?1", [harness])
         .map_err(sql_error!())?;
     for scope in scopes {

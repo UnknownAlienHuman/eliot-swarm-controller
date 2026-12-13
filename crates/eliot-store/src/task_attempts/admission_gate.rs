@@ -1417,12 +1417,11 @@ impl Store {
             let Some(proposal) = replacement_context_on(tx, &task.task_id)? else {
                 return Ok(Vec::new());
             };
-            // The daemon supplies external QueuePressure for disk reserve.
             if task.held_reason.as_deref() == Some(REPLACE_WAIT)
                 && let Some(blocker) = input
                     .external_blockers
                     .iter()
-                    .find(|blocker| blocker.reason == ClaimBlockerReason::QueuePressure)
+                    .find(|blocker| blocker.reason == ClaimBlockerReason::DiskReserve)
             {
                 let wait = core::api::OwnerWait {
                     reason: TASK_REPLACEMENT_DISK_WAIT.into(),

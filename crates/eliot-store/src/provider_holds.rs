@@ -47,14 +47,15 @@ pub(super) fn probe_times(now: i64) -> [i64; 3] {
 }
 
 // Recheck the same eligibility at claim time after releasing the scan lock.
-pub(super) fn parked_provider_tasks() -> String {
+pub(super) fn recoverable_provider_tasks() -> String {
     format!(
         "FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                 AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
              LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
              WHERE t.status='held' AND t.held_reason='provider'
-               AND a.status='parked' AND t.provider_wait_scope IS NOT ?4
-               AND (h.scope IS NULL OR (h.task_only=1 AND {PROBE_DUE}))"
+               AND t.provider_wait_scope IS NOT ?4
+               AND ((a.status='parked' AND (h.scope IS NULL OR (h.task_only=1 AND {PROBE_DUE})))
+                 OR (a.status='lost' AND a.native_work='confirmed_absent' AND h.scope IS NULL))"
     )
 }
 
@@ -89,8 +90,14 @@ pub(super) fn delete_verified_auth_holds_tx(
 ) -> rusqlite::Result<Vec<String>> {
     let mut statement = tx.prepare(
         "DELETE FROM provider_holds WHERE kind='auth' AND state='held'
-                 AND task_only=0
-                 AND probe_command IS NULL AND probe_outcome_unknown=0
+                 AND (task_only=0 OR EXISTS (
+                     SELECT 1 FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                     WHERE t.provider_wait_scope=provider_holds.scope AND t.status='held'
+                       AND (t.held_reason='provider' OR (t.held_reason='blocked:owner_stop'
+                            AND t.held_reason_before='provider'))
+                       AND a.status='lost' AND a.native_work='confirmed_absent'
+                       AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'))
+                 AND probe_command IS NULL AND task_probe_op IS NULL AND probe_outcome_unknown=0
                  AND json_extract(source, '$.harness')=?1
                  AND (scope, updated_at) IN
                      (SELECT scope, updated_at FROM harness_auth_holds WHERE harness=?1)
@@ -193,6 +200,12 @@ fn sync_hold_wait_tx(
             route.route_id, hold.scope,
         ));
     } else if let Some(route) = route {
+        if hold.kind == ProviderRestrictionKind::Auth && wait.owner_action.is_some() {
+            wait.owner_action = Some(format!(
+                "Sign in through {}. Swarm will recheck the route after sign-in is verified.",
+                route.harness,
+            ));
+        }
         wait.next_step = format!(
             "{} account `{}`, route `{}`. {}",
             route.harness, route.account_id, route.route_id, wait.next_step,
@@ -2175,7 +2188,7 @@ impl Store {
         let [now, ceiling, cutoff] = probe_times(now);
         let mut stmt = db!(self.connection.prepare_cached(&format!(
             "SELECT t.id,h.scope {} ORDER BY h.next_probe_at,t.updated_at,t.id",
-            parked_provider_tasks()
+            recoverable_provider_tasks()
         )));
         let rows = db!(stmt.query_map(
             params![now, ceiling, cutoff, super::tasks::CYBER_POLICY_WAIT],

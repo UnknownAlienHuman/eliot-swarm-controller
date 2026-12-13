@@ -679,7 +679,7 @@ pub(super) fn blocker_next_step(blocker: &ClaimBlocker) -> String {
             ClaimBlockerReason::Scope => "The scheduler will recheck this earlier claim on its next pass.".into(),
             ClaimBlockerReason::Capacity => "The scheduler will retry when capacity is available.".into(),
             ClaimBlockerReason::Hold => "The scheduler will retry when the provider hold clears.".into(),
-            ClaimBlockerReason::QueuePressure => "The scheduler will retry after queue pressure drops.".into(),
+            ClaimBlockerReason::DiskReserve => "The scheduler will retry when free disk space reaches the configured reserve.".into(),
         },
     }
 }

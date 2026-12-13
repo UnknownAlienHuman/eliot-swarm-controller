@@ -1,5 +1,27 @@
 use super::*;
 
+// Arm the retry before projecting the wait, including for each train member.
+pub(super) fn apply_publication_outcome_tx(
+    tx: &Transaction<'_>,
+    state: &core::TaskExecutionState,
+    outcome: IntegrationTaskOutcome,
+    now: i64,
+) -> Result<TaskStatus> {
+    let transition =
+        reduce_task_execution(state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
+    if outcome == IntegrationTaskOutcome::RetryExhausted {
+        crate::task_attempts::schedule_local_retry_tx(
+            tx,
+            &state.task_id,
+            state.rev,
+            crate::tasks::InfraRetryKind::Integration,
+            now,
+        )?;
+    }
+    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    Ok(transition.state.status)
+}
+
 pub(super) fn settle_integration_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -185,7 +207,12 @@ pub(super) fn settle_integration_tx(
         gate_events.extend(finish_cancelled_preparation(tx, &step, now)?);
         return Ok(gate_events);
     }
-    let settlement = if outcome == Red {
+    let mut data = json!({"task_id":task,"step_id":id});
+    if let Some(detail) = detail.or((outcome == Conflict).then_some("merge_test conflict")) {
+        data["detail"] = json!(detail);
+    }
+    let event = insert_task_event(tx, now, event_kind, task, data)?;
+    let status = if outcome == Red {
         let (_, definition) = crate::tasks::task_definition_on(tx, task)?;
         let resume = crate::task_attempts::task_held_resume_on(
             tx,
@@ -197,32 +224,24 @@ pub(super) fn settle_integration_tx(
                 detail.unwrap_or_default()
             ),
         )?;
-        TaskExecutionEvent::IntegrationChecksRejected { resume }
-    } else {
-        TaskExecutionEvent::IntegrationSettled { outcome: result }
-    };
-    let transition = reduce_task_execution(&state, &settlement)?;
-    let mut data = json!({"task_id":task,"step_id":id});
-    if let Some(detail) = detail.or((outcome == Conflict).then_some("merge_test conflict")) {
-        data["detail"] = json!(detail);
-    }
-    let event = insert_task_event(tx, now, event_kind, task, data)?;
-    if outcome == Red {
+        let transition = reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::IntegrationChecksRejected { resume },
+        )?;
         gate_events.extend(crate::task_attempts::persist_task_result_transition_tx(
             tx,
             &transition,
             now,
         )?);
+        transition.state.status
     } else {
-        apply_task_execution_state_tx(tx, &transition.state, now)?;
-    }
+        apply_publication_outcome_tx(tx, &state, result, now)?
+    };
     if outcome == AccessUnknown {
         sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
     }
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-    if result == IntegrationTaskOutcome::NotSent
-        && transition.state.status == TaskStatus::Integrating
-    {
+    if result == IntegrationTaskOutcome::NotSent && status == TaskStatus::Integrating {
         insert_step(
             tx,
             &ulid::Ulid::generate().to_string(),
@@ -233,7 +252,7 @@ pub(super) fn settle_integration_tx(
             now,
         )?;
     } else {
-        let ticket = if transition.state.status == TaskStatus::Queued {
+        let ticket = if status == TaskStatus::Queued {
             event.seq
         } else {
             0

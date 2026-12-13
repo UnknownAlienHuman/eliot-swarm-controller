@@ -24,7 +24,7 @@ pub(super) fn launch_trial(counters: &Value, rev: i64) -> Result<bool> {
     Ok(retry.rev == rev && retry.kind == InfraRetryKind::Launch && retry.next_at.is_none())
 }
 
-pub(super) fn schedule_local_retry_tx(
+pub(crate) fn schedule_local_retry_tx(
     tx: &Transaction<'_>,
     task: &str,
     rev: i64,
@@ -281,10 +281,10 @@ impl Store {
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
                     receipt: admission_response(&response)?,
+                    requeue: response.status == TaskStatus::Queued,
                     response,
                     event_kind,
                     events: Vec::new(),
-                    requeue: false,
                 })
             })
         })
@@ -386,13 +386,17 @@ impl Store {
                 expected_rev: retry.rev,
             };
             let response = recover_task_infra_tx(tx, &request, Some(retry.kind), now)?;
-            Ok(vec![insert_task_event(
+            let event = insert_task_event(
                 tx,
                 now,
                 TASK_INFRA_FIXED_METHOD,
                 task,
                 json!({"task_id":task,"rev":retry.rev,"status":response.status,"probe":retry.kind}),
-            )?])
+            )?;
+            if response.status == TaskStatus::Queued {
+                super::super::tasks::record_task_queue_ticket_tx(tx, task, event.seq)?;
+            }
+            Ok(vec![event])
         })
     }
 }
@@ -403,7 +407,9 @@ fn local_retry_matches(state: &TaskExecutionState, kind: InfraRetryKind) -> bool
             (InfraRetryKind::Launch | InfraRetryKind::Checking, Some("infra")) => true,
             (InfraRetryKind::Analysis, Some("analysis")) => true,
             (InfraRetryKind::Children, Some("children")) => true,
-            (InfraRetryKind::Integration, Some(reason)) => reason.starts_with("integration_"),
+            (InfraRetryKind::Integration, Some(reason)) => {
+                reason == "infra" || reason.starts_with("integration_")
+            }
             _ => false,
         }
 }
@@ -524,7 +530,23 @@ fn recover_task_infra_tx(
         }
         TaskResult::Report { .. } => false,
     });
-    let previous = match (probe, saved.as_deref()) {
+    let publication = task_infra_retry_on(tx, task)?
+        .filter(|retry| retry.next_at.is_some() && retry.kind == InfraRetryKind::Integration);
+    let previous = match (
+        probe.or(publication.map(|retry| retry.kind)),
+        saved.as_deref(),
+    ) {
+        (Some(InfraRetryKind::Integration), _) => {
+            if crate::tasks::task_has_open_integration_tx(tx, task)?
+                || Store::publication_resume_target_on(tx, &state)? != TaskStatus::Queued
+            {
+                return Err(Error::new(
+                    ErrorCode::StaleSubject,
+                    "Publication retry requires the current candidate and closed sender custody",
+                ));
+            }
+            TaskStatus::Queued
+        }
         (Some(InfraRetryKind::Launch), _) => TaskStatus::Ready,
         (Some(InfraRetryKind::Checking), _) if !current_check => {
             return Err(Error::new(

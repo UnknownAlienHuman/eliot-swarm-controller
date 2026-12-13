@@ -402,13 +402,9 @@ pub(super) fn settle_train_tx(
         } else {
             outcome
         };
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::IntegrationSettled { outcome: result },
-        )?;
-        apply_task_execution_state_tx(tx, &transition.state, now)?;
-        retry |= transition.state.status == TaskStatus::Integrating && result == NotSent;
-        let ticket = match transition.state.status {
+        let status = settlement::apply_publication_outcome_tx(tx, &state, result, now)?;
+        retry |= status == TaskStatus::Integrating && result == NotSent;
+        let ticket = match status {
             TaskStatus::Queued if matches!(result, Rebased { .. }) => member.ticket,
             TaskStatus::Queued => event.seq,
             TaskStatus::Integrating => member.ticket,
