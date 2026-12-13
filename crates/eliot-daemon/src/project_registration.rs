@@ -8,87 +8,59 @@ use crate::{
     git_monitor::{endpoint::validate_approved_endpoint, reject_links},
     workspace_git::WorkspaceGit,
 };
-use eliot_core::ErrorCode;
 use eliot_core::{
-    Error, Result,
+    Error, ErrorCode, Result,
     api::{ProjectGitView, ProjectRegistrationView},
 };
+use eliot_store::ProjectRegistrationInput;
 use std::{fs, io::ErrorKind, path::Path};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RegistrationSnapshot {
-    pub id: String,
-    pub checkout: String,
-    pub repo_common_dir: String,
-    pub profiles: Vec<String>,
-    pub actions: Vec<String>,
-    pub git: Option<ProjectGitView>,
-}
-
-async fn resolve_registrations(
+/// Settings edits require every checkout to resolve. Background reconciliation
+/// can retain an unavailable registration without granting it new authority.
+pub(crate) async fn resolve_registrations(
     configured: Vec<ProjectRegistrationConfig>,
-) -> Result<Vec<RegistrationSnapshot>> {
+    mut unavailable: impl FnMut(String, Error) -> Result<()>,
+) -> Result<Vec<ProjectRegistrationInput>> {
     if configured.is_empty() {
         return Ok(Vec::new());
     }
-
     let git = WorkspaceGit::new()?;
-    let mut registrations = Vec::with_capacity(configured.len());
+    let mut inputs = Vec::with_capacity(configured.len());
     for project in configured {
-        let registration = resolve_registration(&git, project).await?;
-        registrations.push(registration);
+        match resolve_registration(&git, &project).await {
+            Ok(input) => inputs.push(input),
+            Err(error) => unavailable(project.id, error)?,
+        }
     }
-    Ok(registrations)
-}
-
-pub(crate) async fn check_project_overlays(data_root: &Path) -> Result<()> {
-    let configured = config::load_project_registration_config(data_root)?;
-    for registration in resolve_registrations(configured).await? {
-        let checkout = Path::new(&registration.checkout);
-        reject_links(checkout)?;
-        reject_unsupported_project_overlay(checkout)?;
-    }
-    Ok(())
-}
-
-/// Re-read owner policy and Git identity before registration-dependent dispatch.
-/// A changed or invalid registration fails closed; callers compare this snapshot
-/// with the Store readback/revision before allowing an effect.
-async fn verify_registration(data_root: &Path, expected: &RegistrationSnapshot) -> Result<()> {
-    let configured = config::load_project_registration_config(data_root)?;
-    let project = configured
-        .into_iter()
-        .find(|project| project.id == expected.id)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "project registration is no longer approved",
-            )
-        })?;
-    let git = WorkspaceGit::new()?;
-    let current = resolve_registration(&git, project).await?;
-    if current != *expected {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration or approved authority changed",
-        ));
-    }
-    Ok(())
+    Ok(inputs)
 }
 
 async fn resolve_registration(
     git: &WorkspaceGit,
-    project: ProjectRegistrationConfig,
-) -> Result<RegistrationSnapshot> {
+    project: &ProjectRegistrationConfig,
+) -> Result<ProjectRegistrationInput> {
     let (checkout, repo_common_dir) = git.repository_identity(&project.path).await?;
-    Ok(RegistrationSnapshot {
-        id: project.id,
+    check_project_checkout(Path::new(&checkout))?;
+    validate_project_git_endpoints(project.git.as_ref())?;
+    Ok(ProjectRegistrationInput {
+        id: project.id.clone(),
         checkout,
         repo_common_dir,
-        profiles: project.profiles,
-        actions: project.actions,
-        git: project.git,
+        profiles: project.profiles.clone(),
+        actions: project.actions.clone(),
+        git: project.git.clone(),
     })
+}
+
+pub(crate) fn check_project_checkout(checkout: &Path) -> Result<()> {
+    reject_links(checkout)?;
+    fs::read_dir(checkout).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "project checkout is missing or unreadable",
+        )
+    })?;
+    reject_unsupported_project_overlay(checkout)
 }
 
 fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
@@ -107,29 +79,12 @@ fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
     }
 }
 
-fn project_registration_input(
-    registration: &RegistrationSnapshot,
-) -> eliot_store::ProjectRegistrationInput {
-    eliot_store::ProjectRegistrationInput {
-        id: registration.id.clone(),
-        checkout: registration.checkout.clone(),
-        repo_common_dir: registration.repo_common_dir.clone(),
-        git: registration.git.clone(),
-        profiles: registration.profiles.clone(),
-        actions: registration.actions.clone(),
-    }
-}
-
-/// Load the canonical project registrations represented by `projects.*` in
-/// config.toml for a settings.save reconciliation. Keep this on the same
-/// resolver path used by daemon startup and automation reloads. It runs
-/// before anything is written, so a candidate that cannot be resolved (a
-/// missing folder, no Git) is a definite `invalid`, never `unavailable`:
-/// clients read that code as an unknown outcome.
+/// A settings candidate is checked before the write. Report definite rejection
+/// as invalid because clients interpret unavailable as an unknown outcome.
 pub(crate) async fn project_registration_inputs(
     configured: Vec<ProjectRegistrationConfig>,
-) -> Result<Vec<eliot_store::ProjectRegistrationInput>> {
-    let registrations = resolve_registrations(configured)
+) -> Result<Vec<ProjectRegistrationInput>> {
+    resolve_registrations(configured, |_, error| Err(error))
         .await
         .map_err(|mut error| {
             if error.code == ErrorCode::Unavailable {
@@ -137,18 +92,13 @@ pub(crate) async fn project_registration_inputs(
                 *error.message = format!("project checkout cannot be used: {}", error.message);
             }
             error
-        })?;
-    for registration in &registrations {
-        validate_project_git_endpoints(registration.git.as_ref())?;
-    }
-    Ok(registrations
-        .iter()
-        .map(project_registration_input)
-        .collect())
+        })
 }
 
-fn project_registration_snapshot(registration: &ProjectRegistrationView) -> RegistrationSnapshot {
-    RegistrationSnapshot {
+pub(crate) fn project_registration_snapshot(
+    registration: &ProjectRegistrationView,
+) -> ProjectRegistrationInput {
+    ProjectRegistrationInput {
         id: registration.id.clone(),
         checkout: registration.checkout.clone(),
         repo_common_dir: registration.repo_common_dir.clone(),
@@ -158,13 +108,30 @@ fn project_registration_snapshot(registration: &ProjectRegistrationView) -> Regi
     }
 }
 
+/// Re-read owner policy and Git identity before registration-dependent dispatch.
+/// A retained Store row alone never authorizes an effect.
 pub(crate) async fn verify_project_registration(
     data_root: &Path,
     registration: &ProjectRegistrationView,
 ) -> Result<()> {
     registration.validate()?;
-    validate_project_git_endpoints(registration.git.as_ref())?;
-    verify_registration(data_root, &project_registration_snapshot(registration)).await
+    let project = config::load_project_registration_config(data_root)?
+        .into_iter()
+        .find(|project| project.id == registration.id)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "project registration is no longer approved",
+            )
+        })?;
+    let current = resolve_registration(&WorkspaceGit::new()?, &project).await?;
+    if current != project_registration_snapshot(registration) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "project registration or approved authority changed",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_project_git_endpoints(git: Option<&ProjectGitView>) -> Result<()> {

@@ -2268,6 +2268,27 @@ impl Router {
             registration.policy_usage = store.project_policy_usage(&registration.id, now_ms())?;
             registration
         };
+        // project.list retains the row for the desktop's missing-folder view.
+        // On project.get, check the specific checkout before consulting shared
+        // Git observations: a deleted worktree can still have a healthy common dir.
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await
+        .map_err(|error| {
+            if error.code == ErrorCode::Unavailable {
+                Error::new(
+                    ErrorCode::WorkspaceUnavailable,
+                    format!(
+                        "project {} checkout is missing or unavailable: {}",
+                        registration.id, error.message
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
         let mut registrations = [registration];
         self.project_git_readbacks(&mut registrations, true, request.include_git_state)
             .await;
@@ -2384,7 +2405,8 @@ impl Router {
 
     pub(crate) async fn reconcile_configured_projects(
         &self,
-        inputs: &[ProjectRegistrationInput],
+        mut inputs: Vec<ProjectRegistrationInput>,
+        unavailable: &[String],
         expected_revision: Option<&str>,
     ) -> Result<Vec<ProjectRegistrationView>> {
         let change = {
@@ -2397,7 +2419,16 @@ impl Router {
                     "project settings changed during reconciliation",
                 ));
             }
-            let change = store.reconcile_project_registrations("owner", inputs, now_ms())?;
+            // Reconciliation removes omitted IDs. Keep the last verified row
+            // for a configured but unavailable checkout so it stays visible.
+            for id in unavailable {
+                if let Some(existing) = store.get_project_registration("owner", id)? {
+                    inputs.push(crate::project_registration::project_registration_snapshot(
+                        &existing,
+                    ));
+                }
+            }
+            let change = store.reconcile_project_registrations("owner", &inputs, now_ms())?;
             self.publish_locked(&change.events);
             change
         };

@@ -246,14 +246,10 @@ impl Router {
                     "manager launch profile is not approved for this project",
                 ));
             }
-            let git = crate::workspace_git::WorkspaceGit::new()?;
-            let (checkout, common_dir) = git.repository_identity(&registration.checkout).await?;
-            if checkout != registration.checkout || common_dir != registration.repo_common_dir {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "registered repository identity changed",
-                ));
-            }
+            crate::project_registration::verify_project_registration(
+                &self.inner.data_root,
+                &registration,
+            ).await?;
             // A manager launch always runs in a project worktree. Without an
             // explicit adoption the daemon prepares a fresh standard worktree
             // (`<project>/<agent>-manager`) from the frozen base OID and runs
@@ -265,6 +261,7 @@ impl Router {
             // with no setup side effects.
             let preparation = if request.adopt_worktree.is_some() {
                 let canonical = required_text(&launch.args, "workspace")?;
+                let git = crate::workspace_git::WorkspaceGit::new()?;
                 let (adopt_checkout, adopt_common) = git.repository_identity(canonical).await?;
                 if adopt_checkout != canonical || adopt_common != registration.repo_common_dir {
                     return Err(Error::new(

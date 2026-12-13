@@ -141,6 +141,11 @@ async fn matching_project(
             "multiple project registrations match the checkout",
         ));
     }
+    if let Some((_, registered_checkout, _)) = &best
+        && !same_git_path(registered_checkout, checkout)
+    {
+        crate::project_registration::check_project_checkout(Path::new(registered_checkout))?;
+    }
     Ok(best)
 }
 
@@ -169,7 +174,10 @@ async fn workspace_identity(workspace: &Path) -> Result<Option<(String, String, 
         Err(error) => return Err(error),
     };
     match git.discover_repository_identity(path).await {
-        Ok(identity) => Ok(Some(identity)),
+        Ok(identity) => {
+            crate::project_registration::check_project_checkout(Path::new(&identity.0))?;
+            Ok(Some(identity))
+        }
         Err(error) if error.code == ErrorCode::Unavailable => Ok(None),
         Err(error) => Err(error),
     }

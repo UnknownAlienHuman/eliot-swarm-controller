@@ -537,6 +537,43 @@ impl Router {
                     return false;
                 }
             }
+            // Queued and inherited launches can outlive checkout availability.
+            // Unregistered children inherit a workspace path as their scope.
+            if let Some(project) = command
+                .args
+                .get("registered_project")
+                .and_then(Value::as_str)
+                && !project.is_empty()
+                && !std::path::Path::new(project).is_absolute()
+            {
+                let registration = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .get_project_registration("owner", project);
+                let result = match registration {
+                    Ok(Some(registration)) => {
+                        crate::project_registration::verify_project_registration(
+                            &self.inner.data_root,
+                            &registration,
+                        )
+                        .await
+                    }
+                    Ok(None) => Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "project registration is unavailable",
+                    )),
+                    Err(error) => {
+                        self.abandon_unreadable_command(id, &error).await;
+                        return false;
+                    }
+                };
+                if let Err(error) = result {
+                    self.reject_undispatched_error(id, &error).await;
+                    return false;
+                }
+            }
         }
         if command.verb == "launch" && command.args.get("chat") == Some(&Value::Bool(true)) {
             let prepared = self.prepare_chat_directory(command).await;

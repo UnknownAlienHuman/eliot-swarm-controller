@@ -1,7 +1,7 @@
 use crate::{
     bus::Bus,
     logging,
-    project_registration::project_registration_inputs,
+    project_registration::resolve_registrations,
     router::{Router, launch_queue::LaunchArbitrationAttempt},
 };
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
@@ -225,7 +225,19 @@ async fn reconcile_project_configuration(
         *last_error = None;
         return;
     }
-    let inputs = match project_registration_inputs(configured).await {
+    let mut unavailable = Vec::new();
+    let inputs = match resolve_registrations(configured, |id, error| {
+        logging::record(
+            policy,
+            "daemon.project_registration_reconciliation_failed",
+            &[("project", &id)],
+            Some(&error),
+        );
+        unavailable.push(id);
+        Ok(())
+    })
+    .await
+    {
         Ok(inputs) => inputs,
         Err(error) => {
             report_project_configuration_error(policy, last_error, error);
@@ -233,7 +245,7 @@ async fn reconcile_project_configuration(
         }
     };
     match router
-        .reconcile_configured_projects(&inputs, revision.as_deref())
+        .reconcile_configured_projects(inputs, &unavailable, revision.as_deref())
         .await
     {
         Ok(_) => {

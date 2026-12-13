@@ -615,7 +615,9 @@ async fn initialize_runtime(
     }
     store.retire_completed_review_assignments()?;
     crate::config::load_automation_config(data_dir.path())?;
-    crate::project_registration::check_project_overlays(data_dir.path()).await?;
+    // Validate owner policy here. Project operations resolve each checkout
+    // independently, and dispatch rechecks the selected registration.
+    crate::config::load_project_registration_config(data_dir.path())?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
