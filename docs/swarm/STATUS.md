@@ -8,6 +8,24 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### P7d — local rebuild and publication, 2026-12-13
+
+**Compilation on Windows.** At `d51a574fcbbe19282e0edf894a82b6787ddabbd4`, Rust 1.100.1 passed `cargo build --locked -p eliot-daemon` and `cargo clippy --locked -p eliot-daemon --all-targets -- -D warnings` in fresh target directories. The worker source is identical to `a00c1d07f`. The change removed the base revision’s call to `start_publication` at line 557. The [rebuild branch](../../crates/eliot-daemon/src/router/task_publication.rs#L633) awaits `prepare_publication` at line 652 and continues the bounded loop at line 666.
+
+**Measured on Windows, Git 2.56.1.windows.2.** A disposable Rust driver called the [publication worker](../../crates/eliot-daemon/src/router/task_publication.rs#L615) on the same machine at base `77bfe1bcbb309859a9d10407c06e58ff7a06c97e` and code head `a00c1d07f47309f4c7fa2c9ef8fa37e17eda3dbd`. Each run used a fresh SQLite Store, checkout and local bare origin. The driver seeded an accepted candidate on FIFO ticket 7, advanced main independently by one commit and ran `git --version` for each required rebuild check. No Forge or model ran.
+
+Elapsed time starts at first dispatch. The driver allowed a second dispatch at 5 s. Each cell records one run, including Git and scan time.
+
+| Required checks | Base after dispatch 1 | Base after dispatch 2 | Code head after dispatch 1 |
+| --- | --- | --- | --- |
+| 1 | Passed, `merge_test` still sending at 2.201 s | Published at 8.154 s | Published at 5.197 s |
+| 2 | Both passed, `merge_test` still sending at 3.385 s | Published at 8.312 s | Published at 6.965 s |
+| 0 | Prepared, still integrating at 0.569 s | Review at 6.192 s | Review at 1.762 s |
+
+**Zero checks (C3).** With task review disabled and matching patch IDs, [rebuild settlement](../../crates/eliot-store/src/task_integration.rs#L957) emitted `task.step_rebased` with `review_required=true` and `carried_review=null` on both revisions. SQLite recorded `planned_tickets=7` then `status=review, queue_ticket=7`. Only the secret scan ran. There was no squash or push step. The bare main OID stayed unchanged in each run.
+
+**Nonempty checks (C4).** Each run planned all four steps on ticket 7 and ended with one published main push. Git readback showed exactly one added commit containing both changes. The code head required no redispatch even when elapsed time exceeded 5 s. These worker timings do not measure a live daemon or a fixed speedup.
+
 ### UI-1. Исход мутации в desktop, 2026-12-13 UTC
 
 - **Воспроизведено на Windows.** На main `282e3caef` и `b9fa800d7` после `busy`, `timeout` или `internal` ledger выдавал новый ID для того же ключа, а команда считалась завершённой. В `8f32277f9` все четыре пути сохраняли ID после отказа `frame_too_large`. На `b9fa800d7` и `ab458813e` только Inbox продолжал ждать после `unsupported`, `stale_revision`, `stale_generation` или `stale_turn`.
