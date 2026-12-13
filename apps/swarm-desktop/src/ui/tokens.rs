@@ -180,6 +180,9 @@ pub mod layout {
     /// The conversation and composer column.
     pub const READING_WIDTH: f64 = 720.0;
     pub const HOME_WIDTH: f64 = 760.0;
+    /// What Home's full-width composer leaves its chips on the line beside
+    /// "+" and Start task with its menu (measured at 100% text size).
+    pub const HOME_CHIP_ROOM: f64 = 520.0;
     pub const HOME_TOP: f64 = 168.0;
     /// The main card's distance from the window's edges.
     pub const CARD_GAP: f64 = super::spacing::SM;
