@@ -789,7 +789,7 @@ callers = ["src/monitor.rs", "src/plugin_host/host/source_intake.rs", "src/route
 
 [[table]]
 name = "export_pending"
-owner = "src/tasks.rs"
+owner = "src/tasks/export.rs"
 legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/work_truth.rs"]
 
@@ -843,7 +843,7 @@ callers = ["src/router/command/task_execution/cloud.rs", "src/router/task_record
 
 [[table]]
 name = "task_admissions"
-owner = "src/tasks.rs"
+owner = "src/tasks/admission.rs"
 legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/folder_intake.rs"]
 
@@ -861,7 +861,7 @@ callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
 
 [[table]]
 name = "tasks"
-owner = "src/tasks.rs"
+owner = "src/tasks/transitions.rs"
 legacy_writers = []
 callers = ["src/router/task_records.rs"]
 
