@@ -1089,7 +1089,7 @@ impl Router {
                     .await;
             }
         }
-        let (qualification, project, task_md, resume_session) =
+        let (qualification, project, mut task_md, resume_session) =
             match self.task_start_inputs(&intent).await {
                 Ok(inputs) => inputs,
                 Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
@@ -1105,7 +1105,7 @@ impl Router {
         let workspace = match self
             .inner
             .workspaces
-            .prepare_task_workspace(&intent, &project, &task_md, false, shutdown)
+            .prepare_task_workspace(&intent, &project, &mut task_md, false, shutdown)
             .await
         {
             Ok(workspace) => workspace,
@@ -1545,10 +1545,10 @@ impl Router {
                     )
                     .await;
             }
-            let card = self.task_card_for_intent(&intent).await?;
+            let mut card = self.task_card_for_intent(&intent).await?;
             self.inner
                 .workspaces
-                .refresh_task_workspace_card(&intent, &card)
+                .refresh_task_workspace_card(&intent, &mut card)
                 .await?;
             return self
                 .send_task_revision_initial_turn(scope, Some(&card))

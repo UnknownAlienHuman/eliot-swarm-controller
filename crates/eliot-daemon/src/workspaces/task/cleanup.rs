@@ -15,7 +15,12 @@ struct TaskRemovalPreflight {
 }
 
 impl WorkspaceManager {
-    async fn matches_retained_task_card(&self, scope: &CommandScope, bytes: &[u8]) -> Result<bool> {
+    async fn matches_retained_task_card(
+        &self,
+        workspace: &TaskWorkspaceCustody,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let scope = &workspace.scope;
         // Use the card's revision only as a lookup key. The exact Attempt's
         // retained definition must reproduce all of the bytes before removal.
         let revision = std::str::from_utf8(bytes)
@@ -38,7 +43,11 @@ impl WorkspaceManager {
         };
         let expected =
             crate::work_truth::render_task_definition(&scope.task, revision, &definition)?;
-        Ok(bytes == expected.as_bytes())
+        Ok(crate::work_truth::matches_workspace_card(
+            workspace,
+            expected.as_bytes(),
+            bytes,
+        ))
     }
 
     pub(crate) async fn cleanup_task_workspace(
@@ -776,8 +785,13 @@ impl TaskCleanupGit {
         )?;
         let parent = Directory::open(&parent)?;
         let bytes = crate::platform::script_file::read(&mut parent.file("task.md")?)?;
-        if bytes != authorized_card.as_bytes()
-            && !manager.matches_retained_task_card(scope, &bytes).await?
+        if !crate::work_truth::matches_workspace_card(
+            &step.workspace,
+            authorized_card.as_bytes(),
+            &bytes,
+        ) && !manager
+            .matches_retained_task_card(&step.workspace, &bytes)
+            .await?
         {
             return Err(problem(
                 ErrorCode::Dirty,

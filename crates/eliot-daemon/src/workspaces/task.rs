@@ -325,13 +325,14 @@ impl WorkspaceManager {
     /// Integration rework has a separate, explicitly recorded publication base.
     /// Local submission inspects the executor worktree; cloud import inspects
     /// the Project repository holding the pinned commit.
-    pub(crate) async fn task_result_includes_newer_main(
+    pub(crate) async fn task_result_newer_main_commits(
         &self,
         root: &Path,
         base_oid: &str,
         commit: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let git = GitProbe::new()?;
+        let mut tips = Vec::new();
         for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
             let main = git
                 .workspace_command(
@@ -386,7 +387,7 @@ impl WorkspaceManager {
                 )
                 .await?;
             match newer.code {
-                0 => return Ok(true),
+                0 => tips.push(common.to_owned()),
                 1 => {}
                 _ => {
                     return Err(problem(
@@ -396,7 +397,15 @@ impl WorkspaceManager {
                 }
             }
         }
-        Ok(false)
+        if tips.is_empty() {
+            return Ok(None);
+        }
+        // Local and remote main can differ. Walk the union once, excluding the
+        // frozen history, so neither Task-only commits nor later main tips appear.
+        tips.dedup();
+        newer_main_history(&git, root, base_oid, &tips)
+            .await
+            .map(Some)
     }
 
     pub(crate) async fn reconcile_revoked_task_workspace(
@@ -439,7 +448,7 @@ impl WorkspaceManager {
         &self,
         intent: &TaskRuntimeIntent,
         registration: &ProjectRegistrationView,
-        task_md: &str,
+        task_md: &mut String,
         fetch_cloud_base: bool,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
@@ -655,13 +664,8 @@ impl WorkspaceManager {
             }
             require_task_git_verified(retained)?;
         }
-        let path = PathBuf::from(&preparation.worktree_path);
-        let copy_path = path.clone();
-        let contents = task_md.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || copy_task_definition(&copy_path, &contents))
-            .await
-            .map_err(|_| problem(ErrorCode::Internal, "Task definition copy did not complete"))??;
-        Ok((path, handoff))
+        write_task_card(&preparation, handoff.as_ref(), role, task_md).await?;
+        Ok((PathBuf::from(preparation.worktree_path), handoff))
     }
 
     pub(crate) async fn probe_task_infra(
@@ -863,7 +867,7 @@ impl WorkspaceManager {
     pub(crate) async fn refresh_task_workspace_card(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
-        task_md: &str,
+        task_md: &mut String,
     ) -> Result<()> {
         intent.scope.validate()?;
         let workspace = intent.workspace.as_ref().ok_or_else(|| {
@@ -889,17 +893,13 @@ impl WorkspaceManager {
         })?;
         let preparation = task_git_preparation(&workspace.scope, input);
         require_task_git_verified(WorkspaceGit::new()?.inspect_retained(&preparation).await)?;
-        let path = PathBuf::from(&preparation.worktree_path);
-        let contents = task_md.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || copy_task_definition(&path, &contents))
-            .await
-            .map_err(|_| {
-                problem(
-                    ErrorCode::Internal,
-                    "Task definition refresh did not complete",
-                )
-            })??;
-        Ok(())
+        write_task_card(
+            &preparation,
+            workspace.handoff.as_ref(),
+            workspace.attempt.role,
+            task_md,
+        )
+        .await
     }
 
     async fn create_task_worktree(
@@ -1271,6 +1271,84 @@ fn require_task_git_verified(outcome: WorkspaceCreationOutcome) -> Result<()> {
             )
         })),
     }
+}
+
+async fn newer_main_history(
+    git: &GitProbe,
+    root: &Path,
+    base: &str,
+    tips: &[String],
+) -> Result<String> {
+    // Bound each Git capture even for SHA-256 repositories. Page over the same
+    // immutable tips, never over moving main refs.
+    const PAGE: usize = 8192;
+    let limit = format!("--max-count={PAGE}");
+    let deadline = Instant::now() + GIT_TIME;
+    let mut history = String::new();
+    let mut count = 0;
+    loop {
+        let skip = format!("--skip={count}");
+        let mut page = None;
+        for command in [
+            &["rev-list"][..],
+            &[
+                "log",
+                "--format=%H",
+                "--no-notes",
+                "--no-show-signature",
+                "--no-color",
+            ],
+        ] {
+            let mut args = command.to_vec();
+            args.extend([limit.as_str(), skip.as_str()]);
+            args.extend(tips.iter().map(String::as_str));
+            args.extend(["--not", base, "--"]);
+            if let Ok(output) = git.workspace_command(root, &args, deadline).await
+                && output.code == 0
+                && let Ok(text) = String::from_utf8(output.stdout)
+                && (count > 0 || !text.is_empty())
+                && text
+                    .lines()
+                    .all(|oid| oid.len() == base.len() && eliot_core::api::is_git_oid(oid))
+            {
+                page = Some(text);
+                break;
+            }
+        }
+        let Some(page) = page else {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "Task result includes newer main commits after its frozen base {base}. \
+                 Verified common commits: {}. Git could not read the complete history.",
+                    tips.join(", ")
+                ),
+            ));
+        };
+        let rows = page.lines().count();
+        history.push_str(&page);
+        count += rows;
+        if rows < PAGE {
+            return Ok(history);
+        }
+    }
+}
+
+async fn write_task_card(
+    preparation: &WorkspacePreparation,
+    handoff: Option<&TaskWorkspaceHandoff>,
+    role: eliot_core::AttemptRole,
+    task_md: &mut String,
+) -> Result<()> {
+    let base = handoff.map_or(preparation.base_oid.as_str(), |handoff| {
+        &handoff.comparison_base
+    });
+    task_md.push_str(&crate::work_truth::workspace_card_guidance(role, base));
+    let path = PathBuf::from(&preparation.worktree_path);
+    let contents = task_md.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || copy_task_definition(&path, &contents))
+        .await
+        .map_err(|_| problem(ErrorCode::Internal, "Task definition copy did not complete"))?
 }
 
 fn copy_task_definition(path: &Path, bytes: &[u8]) -> Result<()> {

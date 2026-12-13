@@ -3100,7 +3100,7 @@ async fn remove_guarded_stand_worktree(
 ) -> GuardedOutcome {
     #[cfg(not(windows))]
     let _ = guard;
-    let task_markdown = match task_workspace_markdown(rec) {
+    let mut task_markdown = match task_workspace_markdown(rec) {
         Ok(markdown) => markdown,
         Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
     };
@@ -3145,7 +3145,7 @@ async fn remove_guarded_stand_worktree(
     // A Task's one-way metadata file is the only unmerged leaf admitted by
     // stand cleanup. Check every candidate before deleting any one of them so
     // an unexpected sibling cannot leave a partially cleaned worktree.
-    if let Some(expected) = task_markdown.as_deref() {
+    if let (Some(expected), Some(custody)) = (&mut task_markdown, &rec.task_custody) {
         for candidate in &files {
             if !is_task_metadata_path(&rec.preparation, candidate) {
                 return GuardedOutcome::Kept("task_workspace_scratch_retained".to_owned());
@@ -3162,7 +3162,11 @@ async fn remove_guarded_stand_worktree(
                 Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
             };
             match read_stand_scratch_file(&verified) {
-                Ok(actual) if actual == expected => {}
+                Ok(actual)
+                    if crate::work_truth::matches_workspace_card(custody, expected, &actual) =>
+                {
+                    *expected = actual;
+                }
                 Ok(_) => return GuardedOutcome::Kept("task_definition_changed".to_owned()),
                 Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
             }

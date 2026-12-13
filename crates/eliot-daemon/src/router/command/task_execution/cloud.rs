@@ -19,6 +19,7 @@ use tokio::sync::watch;
 
 pub(super) const HARNESS: &str = "copilot";
 const VENDOR: &str = "github-copilot-agent-tasks";
+const MAX_PROMPT_BYTES: usize = 32_000;
 const ACTIVE_POLL_MS: i64 = 5_000;
 const UNCONFIRMED_POLL_MS: i64 = 20_000;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(155);
@@ -130,7 +131,9 @@ impl Router {
                 shutdown.clone(),
             )
             .await?;
-            if prompt.len() > 32_000 || self.secret_policy_snapshot().contains_text(&prompt) {
+            if prompt.len() > MAX_PROMPT_BYTES
+                || self.secret_policy_snapshot().contains_text(&prompt)
+            {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "The Task card exceeds the cloud prompt bound or contains a secret",
@@ -140,7 +143,7 @@ impl Router {
             Ok::<_, super::TaskStartInputError>((qualification, project, prompt, cloud))
         }
         .await;
-        let (qualification, project, prompt, cloud) = match ready {
+        let (qualification, project, mut prompt, cloud) = match ready {
             Ok(input) => input,
             Err(failure) => return self.refuse_task_start_input(scope, failure).await,
         };
@@ -153,7 +156,7 @@ impl Router {
         if let Err(error) = self
             .inner
             .workspaces
-            .prepare_task_workspace(&intent, &project, &prompt, true, shutdown.clone())
+            .prepare_task_workspace(&intent, &project, &mut prompt, true, shutdown.clone())
             .await
         {
             if transient_admission_change(&error) {
@@ -161,6 +164,20 @@ impl Router {
             }
             return self
                 .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
+                .await;
+        }
+        // Preparation adds the frozen Workspace base to the remote prompt.
+        if prompt.len() > MAX_PROMPT_BYTES {
+            return self
+                .refuse_task_start(
+                    scope,
+                    TaskLaunchRefusal::Other,
+                    None,
+                    &Error::new(
+                        ErrorCode::NotAllowed,
+                        "The Task card exceeds the cloud prompt bound",
+                    ),
+                )
                 .await;
         }
         let marker = format!(

@@ -32,6 +32,22 @@ Elapsed time starts at first dispatch. The driver allowed a second dispatch at 5
 - **Проверено запуском на `650518d4e`.** Временная Rust-проба без сети проверила 20 кодов, отсутствие квитанции и восемь состояний команды. При первой отправке ledger, команда, Inbox и Task признали все пять отказов окончательными. Запрос в 4 МиБ до добавления перевода строки отклонён до отправки (`crates/eliot-client/src/rpc.rs:1158-1167`). При недоставленном ответе (`unknown`, `crates/eliot-daemon/src/daemon.rs:1998-2004`), `busy`, `timeout` и `internal` все четыре пути сохранили ID.
 - **Граница проверки.** Проба использовала общий классификатор `apps/swarm-desktop/src/live.rs:104-117`, `state.rs:230-255` и ветви ошибок из `ui/inbox_ui.rs:147-160` и `ui/task_ui.rs:286-295`. Ошибка чтения квитанции оставила Inbox и Task в ожидании. При повторе Task с прежним ID четыре отказа из ревью также не сняли ожидание. WinUI и демон не запускались, повтор внешнего эффекта на стенде не проверялся.
 
+### Frozen Task base and refusal evidence, 2026-12-13
+
+- **Measured on Windows with Git 2.56.1.windows.2.** A throwaway Rust caller used a temporary SQLite Store and Git repository. The Task branch merged two commits after its frozen base. Local main advanced again, while origin/main pointed to the first included commit.
+- **Before.** At `77bfe1bcb`, the generated card omitted the base. The refusal read “Task result includes newer main commits after its frozen base. Reapply only the Task changes onto the frozen base before submitting done.”
+- **After.** At `c940225b4`, throwaway Task `01M9PY2H2SH5YGZYNYAYTSPDQG` retained its comparison base through handoff and card refresh. [The workspace writer](../../crates/eliot-daemon/src/workspaces/task.rs#L1337) produced this section in `.swarm/task.md` in the linked worktree.
+
+> Frozen base: `db45bd07b00a0aa039d6b368bc3efce2717a32ca`
+>
+> Do not merge newer main into this branch or rebase onto newer main. The integrator rebuilds the result on fresh main. If the integrator requests rework, integrate only the exact main commit it specifies.
+
+[The refusal](../../crates/eliot-daemon/src/router/task_records.rs#L1616) for merge `3c75f510` listed each included main commit once.
+
+> Task result includes newer main commits after its frozen base db45bd07b00a0aa039d6b368bc3efce2717a32ca. Extra commits: e6dc575b26675f0e3f842b1c2f298c3078bdf0c6, 89cfc99b89f8c19ab63070a26e360e0f02fece58. Reapply only the Task changes onto the frozen base before submitting done.
+
+The clean Task commit and explicit integration rework passed the gate. Forcing `rev-list` to exit 129 in the throwaway build yielded all 513 expected OIDs inline via `git log`. For 8,193 commits, the saved evidence blob `19a0bfd7f3ab9d278b94a79584d77ef6ae3d8a25` matched the full Git list after private repository garbage collection. These runs exercised daemon functions directly. Live providers and production recovery remain unverified.
+
 ### CORE-1 — native stdin, 2026-12-12
 
 - **Measured on Windows.** A throwaway Rust probe ran the `NativeWriter` implementation from each revision with `LinesCodec` and an inert `AsyncWrite` replacing `ChildStdin`. It accepted `abc` from `abcdef\n`, then blocked until the 80 ms send deadline. After `Unknown`, the probe restored writability and called `close_input` through a clone, then `shutdown_input`.
