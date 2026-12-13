@@ -24,6 +24,43 @@ pub(crate) struct NewerMainCommits {
 }
 
 impl WorkspaceManager {
+    pub(crate) async fn local_rework_instructions(
+        workspace: &Path,
+        rework: &TaskIntegrationRework,
+    ) -> Result<String> {
+        let Some((port, mut instructions)) = rework.port_instructions() else {
+            return Ok(format!(
+                "The integrator rejected Task commit {} against publication main at {}. \
+                 Keep the Task's changes on this Workspace branch. Merge that exact main commit \
+                 (or rebase the Task changes onto it), resolve the integration failure, and \
+                 commit the corrected result before submitting done.",
+                rework.rejected_commit, rework.required_base,
+            ));
+        };
+        let reference = if port.repository_id.is_some() {
+            let pin = cloud_task_result_ref(&rework.source);
+            instructions.push_str(&format!(" The provider tip is pinned locally at {pin}."));
+            pin
+        } else {
+            format!("refs/heads/{}", port.branch)
+        };
+        let commit = format!("{reference}^{{commit}}");
+        if read_task_result_ref(&GitProbe::new()?, workspace, &commit)
+            .await?
+            .as_deref()
+            != Some(&port.tip)
+        {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "Conflict port blocked: restore local ref {reference} at {} before retrying",
+                    port.tip,
+                ),
+            ));
+        }
+        Ok(instructions)
+    }
+
     /// Read the dedicated cloud Task pin. The presence of the object alone is
     /// not evidence that this generation pinned it.
     pub(crate) async fn cloud_task_result_is_pinned(
@@ -42,7 +79,7 @@ impl WorkspaceManager {
         let reference = cloud_task_result_ref(scope);
         let root = Path::new(&input.repo_path);
         let git = GitProbe::new()?;
-        let existing = read_cloud_task_result_pin(&git, root, &reference).await?;
+        let existing = read_task_result_ref(&git, root, &reference).await?;
         match existing {
             None => Ok(false),
             Some(existing) if existing == oid => Ok(true),
@@ -85,7 +122,7 @@ impl WorkspaceManager {
                 "Pinned cloud result commit is unavailable in the registered Project",
             ));
         }
-        let existing = read_cloud_task_result_pin(&git, root, &reference).await?;
+        let existing = read_task_result_ref(&git, root, &reference).await?;
         if let Some(existing) = existing {
             if existing != oid {
                 return Err(problem(
@@ -98,7 +135,7 @@ impl WorkspaceManager {
                 .workspace_command(root, &["update-ref", &reference, oid, ""], deadline)
                 .await?;
             if created.code != 0
-                && read_cloud_task_result_pin(&git, root, &reference)
+                && read_task_result_ref(&git, root, &reference)
                     .await?
                     .as_deref()
                     != Some(oid)
@@ -1008,7 +1045,7 @@ fn cloud_task_result_ref(scope: &CommandScope) -> String {
     format!("refs/swarm/cloud/{}-g{}", scope.task, scope.r#gen)
 }
 
-async fn read_cloud_task_result_pin(
+async fn read_task_result_ref(
     git: &GitProbe,
     root: &Path,
     reference: &str,
@@ -1026,14 +1063,14 @@ async fn read_cloud_task_result_pin(
     if pin.code != 0 {
         return Err(problem(
             ErrorCode::Unavailable,
-            "Cloud result pin could not be read",
+            "Task result ref could not be read",
         ));
     }
     let oid = String::from_utf8_lossy(&pin.stdout).trim().to_owned();
     if !eliot_core::api::is_git_oid(&oid) {
         return Err(problem(
             ErrorCode::SourceIntegrity,
-            "Cloud result pin does not resolve to an object",
+            "Task result ref does not resolve to an object",
         ));
     }
     Ok(Some(oid))

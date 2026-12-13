@@ -796,15 +796,11 @@ impl Router {
         {
             return self.reconcile_edited_task_start(&intent).await;
         }
-        if intent.attempt.role == AttemptRole::Executor
-            && intent.dispatch_state == TaskDispatchState::Planned
-        {
-            let gate_current = self
-                .inner
-                .store
-                .lock()
-                .await
-                .executor_start_gate_current(&intent)?;
+        let store = &self.inner.store;
+        let planned = intent.dispatch_state == TaskDispatchState::Planned;
+        let executor = intent.attempt.role == AttemptRole::Executor;
+        if executor && planned {
+            let gate_current = store.lock().await.executor_start_gate_current(&intent)?;
             if !gate_current {
                 let error = Error::new(
                     ErrorCode::ProfileError,
@@ -825,7 +821,6 @@ impl Router {
             Ok(inputs) => inputs,
             Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
         };
-        let planned = intent.dispatch_state == TaskDispatchState::Planned;
         if planned
             && let Some(detail) = self
                 .disk_reserve_blocker(Some(Path::new(&project.checkout)))
@@ -833,6 +828,16 @@ impl Router {
         {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
+        let rework = if executor {
+            let result = store.lock().await.task_integration_rework(&scope);
+            match result {
+                Ok(rework) => rework,
+                Err(error) => return self.defer_conflict_port(&scope, &error).await,
+            }
+        } else {
+            None
+        };
+        let fresh_start = intent.continuation.is_none() && resume_session.is_none();
         let workspace = match self
             .inner
             .workspaces
@@ -875,12 +880,7 @@ impl Router {
         // between checking the Attempt and waiting for its event. Dropping
         // profile.store closes the caller reply and stops its owned reader.
         let mut events = self.inner.bus.subscribe();
-        let mut stops = self
-            .inner
-            .store
-            .task_control_journal
-            .stop_committed
-            .subscribe();
+        let mut stops = store.task_control_journal.stop_committed.subscribe();
         let request = tokio::select! {
             request = self.task_attempt_runtime(
                 intent, qualification, executable, workspace, resume_session, retained_profile,
@@ -893,7 +893,7 @@ impl Router {
         if !self.task_start_preparation_active(&scope).await? {
             return Ok(());
         }
-        let (request, snapshot) = match request {
+        let (mut request, snapshot) = match request {
             Ok(request) => request,
             Err(error) => {
                 return self
@@ -901,12 +901,23 @@ impl Router {
                     .await;
             }
         };
+        if let Some(rework) = rework
+            && (fresh_start || !rework.starts_on_main())
+        {
+            let port = WorkspaceManager::local_rework_instructions(&request.workspace, &rework);
+            let instructions = match port.await {
+                Ok(text) => text,
+                Err(error) => return self.defer_conflict_port(&scope, &error).await,
+            };
+            request.initial_input.push_str("\n\n");
+            request.initial_input.push_str(&instructions);
+        }
         if planned && let Some(detail) = self.disk_reserve_blocker(Some(&request.workspace)).await?
         {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
         let sending = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = store.lock().await;
             store.ensure_task_control_durable()?;
             store.begin_task_start(
                 &scope,
@@ -1506,6 +1517,12 @@ impl Router {
         Ok(())
     }
 
+    async fn defer_conflict_port(&self, scope: &CommandScope, error: &Error) -> Result<()> {
+        let work = TaskIntentWork::Dispatch;
+        self.defer_task_intent(scope, work, "task.dispatch_blocked", error)
+            .await
+    }
+
     async fn defer_task_disk_reserve(&self, scope: &CommandScope, detail: String) -> Result<()> {
         self.defer_task_intent(
             scope,
@@ -1788,26 +1805,6 @@ impl Router {
                 handoff.tip,
                 handoff.comparison_base,
             ));
-        }
-        if intent.attempt.role == AttemptRole::Executor
-            && let Some(rework) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_integration_rework(&intent.scope)?
-            && (fresh_start || !rework.starts_on_main())
-        {
-            initial_input.push_str("\n\n");
-            initial_input.push_str(&rework.port_instructions().unwrap_or_else(|| {
-                format!(
-                    "The integrator rejected Task commit {} against publication main at {}. \
-                     Keep the Task's changes on this Workspace branch. Merge that exact main commit \
-                     (or rebase the Task changes onto it), resolve the integration failure, and \
-                     commit the corrected result before submitting done.",
-                    rework.rejected_commit, rework.required_base,
-                )
-            }));
         }
         let request = TaskAttemptRuntime {
             scope: intent.scope,
