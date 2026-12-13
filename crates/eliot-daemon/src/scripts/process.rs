@@ -382,10 +382,10 @@ pub(crate) struct CheckProcessLease {
 pub(crate) enum CheckProcessOwner {
     Policy(Arc<eliot_store::TaskCheckRun>),
     LocalScan {
-        retry: Arc<eliot_store::LocalSecretScanRetry>,
+        launch: Arc<eliot_store::ScanLaunch>,
         key: Arc<eliot_core::api::SecretScanKey>,
-        #[cfg(windows)]
-        job_id: String,
+        receipt: Arc<eliot_store::TaskCheckReceipt>,
+        publication: bool,
     },
 }
 
@@ -406,14 +406,19 @@ impl CheckProcessOwner {
                     .expect("the runner has committed its CheckRun receipt")
                     .job_id
             }
-            Self::LocalScan { job_id, .. } => job_id,
+            Self::LocalScan { receipt, .. } => &receipt.job_id,
         }
     }
 
     fn arm(&self, store: &mut eliot_store::Store) -> eliot_core::Result<()> {
         match self {
             Self::Policy(run) => store.arm_task_check(run),
-            Self::LocalScan { retry, key, .. } => store.arm_local_secret_scan(retry, key),
+            Self::LocalScan {
+                launch,
+                key,
+                receipt,
+                publication,
+            } => store.arm_local_secret_scan(launch, key, publication.then_some(receipt.as_ref())),
         }
     }
 
@@ -425,8 +430,8 @@ impl CheckProcessOwner {
     ) -> eliot_core::Result<()> {
         match self {
             Self::Policy(run) => store.record_task_check_process(run, process),
-            Self::LocalScan { retry, key, .. } => {
-                store.record_local_secret_scan_process(retry, key, process)
+            Self::LocalScan { launch, key, .. } => {
+                store.record_local_secret_scan_process(launch, key, process)
             }
         }
     }

@@ -7324,6 +7324,42 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/check_runs/scan_scope.rs"
+fate = "keep"
+stage = 12
+target = "plugins/checks.md"
+take = "Validate first scanner and retry authority against the frozen Task result."
+why = "P9g keeps scanner custody with the existing CheckRun writer."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/tasks/owner_wait.rs"
+fate = "keep"
+stage = 12
+target = "plugins/checks.md"
+take = "Task Owner wait projection and pending scanner lookup."
+why = "P9g keeps scanner custody with the existing Task reader."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/git_integration/secret_scan.rs"
+fate = "keep"
+stage = 12
+target = "plugins/checks.md"
+take = "Frozen Git range and publication text scanner execution."
+why = "P9g keeps scanner custody with the existing Git process runner."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/task_records/secret_scan.rs"
+fate = "keep"
+stage = 12
+target = "plugins/checks.md"
+take = "Task scanner admission, process lease and result dispatch."
+why = "P9g keeps scanner custody with the existing Task result driver."
+src = "checked"
+
+[[entry]]
 path = "build/swarm-dev/"
 fate = "keep"
 stage = 12

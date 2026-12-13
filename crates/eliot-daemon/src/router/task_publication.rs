@@ -9,9 +9,9 @@ use crate::git_integration::{
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
-    SecretScanWork, TaskCheckStep, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
-    TaskPushAdmission, TaskPushTarget,
+    TaskCheckStep, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep,
+    TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork, TaskPushAdmission,
+    TaskPushTarget,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -2017,38 +2017,8 @@ impl Router {
             .lock()
             .await
             .integration_scan_scope(&step.id)?;
-        let attempt_id = Ulid::generate().to_string();
-        let work = self.inner.store.lock().await.begin_secret_scan(
-            &scope,
-            &scan.key,
-            &attempt_id,
-            now_ms(),
-        )?;
-        let unfinished = || {
-            Error::new(
-                ErrorCode::CustodyUnproven,
-                "The previous secret scanner has no confirmed process exit",
-            )
-        };
-        let passed = match work {
-            Some(SecretScanWork::Settled(outcome)) => outcome == SecretScanOutcome::Passed,
-            Some(SecretScanWork::Run(id)) => {
-                let outcome = scan
-                    .run_with_custody(policy, shutdown, None)
-                    .await
-                    .ok_or_else(unfinished)?;
-                let saved = self.inner.store.lock().await.settle_secret_scan(
-                    &scope,
-                    &scan.key,
-                    &id,
-                    outcome,
-                    now_ms(),
-                )?;
-                saved && outcome == SecretScanOutcome::Passed
-            }
-            Some(SecretScanWork::Interrupted(_)) => return Err(unfinished()),
-            None => false,
-        };
+        let passed = self.run_task_scan(&scope, &scan, policy, shutdown).await?
+            == Some(SecretScanOutcome::Passed);
         Ok(passed.then_some(scan.key))
     }
 

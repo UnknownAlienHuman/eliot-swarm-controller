@@ -18,9 +18,11 @@ use eliot_store::{
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
+mod secret_scan;
+
 enum TaskSecretScan {
     Passed(SecretScanKey),
-    Unavailable,
+    Unavailable(Option<String>),
     Finding,
 }
 
@@ -1238,12 +1240,29 @@ impl Router {
                 store.local_secret_scan_retry(task_id)?,
             )
         };
-        if let Some(writer) = scan_writer {
+        if scan_writer.is_some() {
+            let _active = self.scan_lane(task_id).lock_owned().await;
+            let Some(writer) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .retained_local_scan_writer(task_id)?
+            else {
+                return Ok(());
+            };
             // A restored image can predate the arming write. In that
             // case the old unarmed bit is not absence proof.
             let mut receipt = writer.receipt.clone();
             receipt.armed |= writer.restored_unknown;
-            if !self.check_writer_stopped(&receipt, None).await? {
+            let stopped = self.check_writer_stopped(&receipt, None).await;
+            if !matches!(stopped, Ok(true)) {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .set_check_custody_wait(&writer.id, true, now_ms())?;
+                stopped?;
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,
                     "Scanner process custody is unresolved",
@@ -1313,6 +1332,7 @@ impl Router {
             .workspaces
             .check_lock(&retry.input.repo_common_dir);
         let _scan = lane.lock().await;
+        let _active = self.scan_lane(&scope.task).lock_owned().await;
         if *shutdown.borrow()
             || !self
                 .inner
@@ -1354,19 +1374,7 @@ impl Router {
             }
         };
         let now = now_ms();
-        let receipt = std::sync::Arc::new(eliot_store::TaskCheckReceipt {
-            job_id: ulid::Ulid::generate().to_string(),
-            boot_id: crate::git_integration::boot_id()?,
-            deadline_at: now.saturating_add(
-                i64::try_from(crate::git_integration::SECRET_SCAN_TIMEOUT.as_millis())
-                    .unwrap_or(i64::MAX),
-            ),
-            cargo_cache_key: None,
-            cleanup_pending: false,
-            armed: false,
-            process: None,
-            completed: None,
-        });
+        let receipt = crate::git_integration::PreparedSecretScan::receipt(now)?;
         if *shutdown.borrow()
             || !self
                 .inner
@@ -1377,16 +1385,10 @@ impl Router {
         {
             return Ok(());
         }
-        let lease = crate::scripts::process::ProcessLease::Check(
-            crate::scripts::process::CheckProcessLease {
-                store: self.inner.store.clone(),
-                owner: crate::scripts::process::CheckProcessOwner::LocalScan {
-                    retry: std::sync::Arc::new(retry.clone()),
-                    key: std::sync::Arc::new(prepared.key.clone()),
-                    #[cfg(windows)]
-                    job_id: receipt.job_id.clone(),
-                },
-            },
+        let lease = prepared.lease(
+            self.inner.store.clone(),
+            eliot_store::ScanLaunch::Retry(Box::new(retry.clone())),
+            receipt,
         );
         let (cancel, cancellation) = tokio::sync::watch::channel(*shutdown.borrow());
         let execution =
@@ -1591,7 +1593,9 @@ impl Router {
         {
             Some(TaskSecretScan::Passed(key)) => key,
             Some(TaskSecretScan::Finding) => return Ok(Some(SecretScanOutcome::Finding)),
-            Some(TaskSecretScan::Unavailable) => return Ok(Some(SecretScanOutcome::Unavailable)),
+            Some(TaskSecretScan::Unavailable(_)) => {
+                return Ok(Some(SecretScanOutcome::Unavailable));
+            }
             None => return Ok(None),
         };
         let change = self.inner.store.lock().await.record_remote_task_result(
@@ -1857,94 +1861,6 @@ impl Router {
         self.publish_locked(&events);
         Ok(())
     }
-
-    pub(super) async fn ensure_task_secret_scan(
-        &self,
-        scope: &eliot_core::CommandScope,
-        input: &eliot_core::WorkspacePreparationInput,
-        tree: &str,
-        tip: &str,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<SecretScanKey>> {
-        let outcome = match self
-            .read_task_secret_scan(scope, input, tree, tip, shutdown)
-            .await
-        {
-            Ok(Some(TaskSecretScan::Passed(key))) => return Ok(Some(key)),
-            Ok(Some(TaskSecretScan::Unavailable)) => SecretScanOutcome::Unavailable,
-            Ok(Some(TaskSecretScan::Finding)) => SecretScanOutcome::Finding,
-            Ok(None) => return Ok(None),
-            Err(error) if error.code == ErrorCode::CustodyUnproven => {
-                SecretScanOutcome::Unavailable
-            }
-            Err(error) => return Err(error),
-        };
-        let mut store = self.inner.store.lock().await;
-        let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
-        self.publish_locked(&events);
-        Ok(None)
-    }
-
-    async fn read_task_secret_scan(
-        &self,
-        scope: &eliot_core::CommandScope,
-        input: &eliot_core::WorkspacePreparationInput,
-        tree: &str,
-        tip: &str,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<TaskSecretScan>> {
-        // Serialize receipt lookup and scanner execution in the repository's
-        // existing check lane so simultaneous Tasks can reuse the receipt.
-        let scan_lock = self.inner.workspaces.check_lock(&input.repo_common_dir);
-        let _scan = scan_lock.lock().await;
-        let prepared = match crate::git_integration::prepare_secret_scan(
-            &input.worktree_path,
-            &input.base_oid,
-            tree,
-            tip,
-        )
-        .await
-        {
-            Ok(prepared) => prepared,
-            Err(_) => return Ok(Some(TaskSecretScan::Unavailable)),
-        };
-        let work = self.inner.store.lock().await.begin_secret_scan(
-            scope,
-            &prepared.key,
-            &ulid::Ulid::generate().to_string(),
-            now_ms(),
-        )?;
-        let unfinished = || {
-            Error::new(
-                ErrorCode::CustodyUnproven,
-                "The previous secret scanner has no confirmed process exit",
-            )
-        };
-        let (outcome, receipt) = match work {
-            None => return Ok(None),
-            Some(SecretScanWork::Settled(outcome)) => (outcome, None),
-            Some(SecretScanWork::Interrupted(_)) => return Err(unfinished()),
-            Some(SecretScanWork::Run(id)) => (
-                prepared
-                    .run_with_custody(self.secret_policy_snapshot(), shutdown, None)
-                    .await
-                    .ok_or_else(unfinished)?,
-                Some(id),
-            ),
-        };
-        let mut store = self.inner.store.lock().await;
-        if let Some(id) = receipt
-            && !store.settle_secret_scan(scope, &prepared.key, &id, outcome, now_ms())?
-        {
-            return Ok(None);
-        }
-        Ok(Some(match outcome {
-            SecretScanOutcome::Passed => TaskSecretScan::Passed(prepared.key),
-            SecretScanOutcome::Finding => TaskSecretScan::Finding,
-            SecretScanOutcome::Unavailable => TaskSecretScan::Unavailable,
-        }))
-    }
-
     fn safe_task_check_error(&self, error: &Error) -> String {
         let detail = self.secret_policy_snapshot().redact_text(&error.message);
         eliot_core::api::truncate_bytes(&detail, 4096).0.to_owned()

@@ -38,7 +38,7 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Workspace custody, and version 7 supports both capabilities. The two
 /// single-capability readers are deliberately not interchangeable. Reader 8
 /// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
-pub const CONTROL_READER_VERSION: u8 = 10;
+pub const CONTROL_READER_VERSION: u8 = 11;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1141,7 +1141,7 @@ pub(crate) fn recover_runtime_restore(
     };
     // Fence retries already inside the restored image before clearing
     // the startup guard. Journal replay only sees admissions after its cut.
-    store.quarantine_restored_local_scan_retries()?;
+    store.quarantine_restored_local_scans()?;
     store.sync_runtime_restore_wait(None, crate::common::now_ms())?;
     fs::remove_file(marker).map_err(|error| io_error("finish Runtime restore", error))?;
     sync_directory(root)?;
@@ -1877,7 +1877,7 @@ struct FrozenControlSubmission {
 /// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
     // Scanner receipts change the Store reader, not the journal frame grammar.
-    let reader = if reader == 10 { 9 } else { reader };
+    let reader = if matches!(reader, 10 | 11) { 9 } else { reader };
     let reads_v1 = match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
@@ -2143,13 +2143,13 @@ impl RollbackReaderCheck {
 }
 
 fn verify_rollback_store_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
-    if reader < 10
-        && let Some(task) = store.pending_local_scanner_task()?
+    if reader < 11
+        && let Some(task) = store.pending_local_scanner_task(reader)?
     {
         return Err(Error::new(
             ErrorCode::RollbackHeld,
             format!(
-                "Task {task} has a retained local scanner process receipt; rollback target control reader {reader} cannot finish it (requires compatibility version 10)"
+                "Task {task} has a retained scanner process receipt that rollback target control reader {reader} cannot finish"
             ),
         ));
     }

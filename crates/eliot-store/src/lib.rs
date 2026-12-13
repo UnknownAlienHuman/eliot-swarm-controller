@@ -182,7 +182,7 @@ pub use switch::{
 mod check_runs;
 mod swarm_usage;
 pub use check_runs::{
-    ExternalCiObservation, ExternalCiState, LocalScanWriter, LocalSecretScanRetry,
+    ExternalCiObservation, ExternalCiState, LocalScanWriter, LocalSecretScanRetry, ScanLaunch,
     SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun,
     TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
 };

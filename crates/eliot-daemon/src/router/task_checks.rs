@@ -80,7 +80,7 @@ impl Router {
             let target = self.lock_check_cargo_target(key).await?;
             let mut store = self.inner.store.lock().await;
             if store.cargo_check_target_has_writer(&target.key)? {
-                store.set_check_custody_wait(run, true, now_ms())?;
+                store.set_check_custody_wait(&run.id, true, now_ms())?;
                 return match phase {
                     CheckPhase::Initial(_) => Err(Error::new(
                         ErrorCode::CustodyUnproven,
@@ -89,7 +89,7 @@ impl Router {
                     CheckPhase::Rebuild(_) => Ok(None),
                 };
             }
-            store.set_check_custody_wait(run, false, now_ms())?;
+            store.set_check_custody_wait(&run.id, false, now_ms())?;
             Some(target)
         } else {
             None
@@ -427,7 +427,7 @@ impl Router {
             .store
             .lock()
             .await
-            .set_check_custody_wait(run, true, now_ms())?;
+            .set_check_custody_wait(&run.id, true, now_ms())?;
         Ok(None)
     }
 
@@ -492,7 +492,7 @@ impl Router {
             return Ok(None);
         }
         store.finish_local_check_cleanup(run)?;
-        store.set_check_custody_wait(run, false, now_ms())?;
+        store.set_check_custody_wait(&run.id, false, now_ms())?;
         Ok(Some(outcome))
     }
 
