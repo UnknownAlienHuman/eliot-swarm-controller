@@ -57,6 +57,7 @@ fn local_identity() -> Vec<String> {
             .and_then(|home| Path::new(&home).file_name()?.to_str().map(str::to_owned)),
     )
     .filter(|value| !value.trim().is_empty())
+    .map(|value| value.to_lowercase())
     .collect()
 }
 
@@ -98,12 +99,11 @@ fn changed_paths_title(paths: &[String]) -> String {
     )
 }
 
-fn automatic_title(paths: &[String], policy: &SecretPolicy) -> String {
+fn automatic_title(paths: &[String], local_identity: &[String], policy: &SecretPolicy) -> String {
     let title = changed_paths_title(paths);
     if fits_title(&title)
         && !CLOSING_REFERENCE.is_match(&title)
-        && !title.chars().any(|c| c.is_control() || is_bidi_control(c))
-        && !policy.contains_native_secret(&title)
+        && public_prose(&title, local_identity, policy).is_some()
     {
         title
     } else if paths.len() == 1 {
@@ -136,7 +136,7 @@ fn publication_text(
         .map(|goal| CLOSING_REFERENCE.replace_all(goal, "Refs $1"))
         .filter(|goal| fits_title(goal))
         .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|| automatic_title(paths, policy));
+        .unwrap_or_else(|| automatic_title(paths, &local_identity, policy));
     let mut description = match goal {
         Some(goal) => format!("{goal}. {file_summary}"),
         None => file_summary,
@@ -252,7 +252,11 @@ fn is_bidi_control(c: char) -> bool {
 fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) -> Option<String> {
     static PRIVATE_SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)[a-z0-9]\.[a-z0-9]|\b(?:host|hostname|machine|desktop|laptop|workstation|",
+            // Absolute paths, addresses and private DNS suffixes.
+            r"(?i)(?:^|[^\w./-])[/\\]\S|[a-z]:[/\\]|",
+            r"[\w.+-]+@[\w.-]+|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|",
+            r"\b[\w.-]+\.(?:local|localdomain|lan|internal|corp)\b|",
+            r"\b(?:host|hostname|machine|desktop|laptop|workstation|",
             r"account|username|user|tenant|customer|server)[_-][a-z0-9]|",
             r"\b(?:host|hostname|machine|account|username|user|tenant|customer|server)\s*(?::|\bnamed\b)|",
             r"\b(?:on|as|under|for|from)\s+(?:the\s+)?",
@@ -260,9 +264,6 @@ fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) ->
         ))
         .expect("fixed publication privacy pattern")
     });
-    // Safe Unicode prose: at least one letter, no control characters and no
-    // bidirectional overrides, plus the sensitive-shape, native-secret and
-    // local-identity screens below. Punctuation, symbols and emoji pass.
     if text.trim_start().starts_with("<!-- swarm-pr:")
         || !text.chars().any(|c| c.is_alphabetic())
         || text.chars().any(|c| c.is_control() || is_bidi_control(c))
@@ -271,13 +272,11 @@ fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) ->
     {
         return None;
     }
-    let has_local_identity = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .any(|word| {
-            local_identity
-                .iter()
-                .any(|identity| word.eq_ignore_ascii_case(identity))
-        });
+    let lower = text.to_lowercase();
+    let separator = |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let has_local_identity = local_identity.iter().any(|id| {
+        (id.contains(separator) && lower.contains(id)) || lower.split(separator).any(|w| w == id)
+    });
     (!has_local_identity).then(|| text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
