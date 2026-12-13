@@ -3372,12 +3372,10 @@ fn build_setup_environment(
             "setup requires an exact Agent and positive target generation",
         ));
     }
-    let mut environment = crate::config::build_process_environment(profile)?;
-    crate::config::verify_stand_native_route(
+    let mut environment = crate::config::build_verified_process_environment(
         stand_store_root,
         profile["harness"].as_str().unwrap_or_default(),
         profile,
-        Some(&environment),
     )?;
     crate::update_backup::apply_runtime_temp_environment(&mut environment, runtime_temp);
     environment.insert("ELIOT_AGENT_ID".to_owned(), Value::String(agent.to_owned()));

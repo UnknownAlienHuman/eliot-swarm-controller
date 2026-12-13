@@ -316,10 +316,18 @@ pub(crate) fn verify_stand_native_route(
     profile: &Value,
     environment: Option<&JsonMap<String, Value>>,
 ) -> core::Result<()> {
+    let stand_native_store = profile["stand_native_store"] == true;
     let Some((root, native)) =
         stand_home.zip(core::api::HarnessCapabilities::of(harness).frozen_store_environment)
     else {
-        return Ok(());
+        return if stand_native_store {
+            Err(core::Error::new(
+                ErrorCode::NotAllowed,
+                "stand native store requires a stand home and a supported harness",
+            ))
+        } else {
+            Ok(())
+        };
     };
     let home =
         canonical_stand_native_home(&root.join(native.private_directory), native.display_name)?;
@@ -352,7 +360,7 @@ pub(crate) fn verify_stand_native_route(
         })
     };
     let adopted_proxy = profile["route_binding"].is_object();
-    if profile["stand_native_store"] == true
+    if stand_native_store
         && native.selectors.iter().all(|&name| {
             let selected = environment.and_then(|env| env.get(name));
             if adopted_proxy || name == native.state_selector {
@@ -1765,6 +1773,16 @@ fn scope_managed_secret_refs(config: &FileConfig, snapshot: &mut Value) {
 
 pub(crate) fn build_process_environment(profile: &Value) -> core::Result<JsonMap<String, Value>> {
     prepare_process_environment(profile).map(|(environment, _)| environment)
+}
+
+pub(crate) fn build_verified_process_environment(
+    stand_home: Option<&Path>,
+    harness: &str,
+    profile: &Value,
+) -> core::Result<JsonMap<String, Value>> {
+    let environment = build_process_environment(profile)?;
+    verify_stand_native_route(stand_home, harness, profile, Some(&environment))?;
+    Ok(environment)
 }
 
 /// A prepared metadata reader uses the same private environment that was

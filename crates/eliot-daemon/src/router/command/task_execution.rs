@@ -2188,12 +2188,10 @@ impl Router {
             .await?;
         }
         let profile = self.task_process_profile(&binding, executable)?;
-        let environment = crate::config::build_process_environment(&profile)?;
-        crate::config::verify_stand_native_route(
+        crate::config::build_verified_process_environment(
             self.inner.stand_store_root.as_deref(),
             &binding.harness,
             &profile,
-            Some(&environment),
         )?;
         crate::proxy::check_profile_ready(&profile).await?;
         self.inner
