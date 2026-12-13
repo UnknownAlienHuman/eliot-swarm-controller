@@ -2164,6 +2164,14 @@ impl Router {
                 Ok((observed, false)) if observed == step.candidate.base && absence_proven => {
                     (NotSent, Some(observed))
                 }
+                // The push carries a lease on the frozen base. Once main has
+                // moved to another tip without the candidate, that lease can
+                // never match again (main is never rewound), so the send is
+                // final once the sender has exited: re-check the candidate on
+                // the new main.
+                Ok((observed, false)) if observed != step.candidate.base && gone => {
+                    (LeaseLost, Some(observed))
+                }
                 Ok((observed, false)) => (Unknown, Some(observed)),
                 Err(error) if error.code == ErrorCode::AuthenticationFailed => {
                     (AccessUnknown, None)

@@ -1432,7 +1432,7 @@ impl Store {
             let step = read_step(tx, id)?;
             match (outcome, step.phase) {
                 (Published | NotSent | Unknown | OriginUnreadable | AccessUnknown, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
-                | (LeaseLost, IntegrationPhase::PushPlanned | IntegrationPhase::PushSending)
+                | (LeaseLost, IntegrationPhase::PushPlanned | IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
                 | (Unexpected | Rejected, IntegrationPhase::MergeTestPlanned | IntegrationPhase::MergeTestSending
                     | IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending | IntegrationPhase::PushPlanned
                     | IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned) => {}
