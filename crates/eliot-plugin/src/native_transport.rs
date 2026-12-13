@@ -1605,7 +1605,7 @@ impl NativeWriter {
         if self.reader_closed() {
             return Err(self.reader_closed_error());
         }
-        let Some(writer) = writer.as_mut() else {
+        let Some(framed) = writer.as_mut() else {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 format!(
@@ -1623,12 +1623,9 @@ impl NativeWriter {
                 ),
             ));
         }
-        match timeout_at(deadline, writer.send(encoded)).await {
+        match timeout_at(deadline, framed.send(encoded)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} write outcome is unknown", self.labels.server),
-            )),
+            Ok(Err(_)) | Err(_) => Err(self.discard_partial_write(&mut writer)),
         }
     }
 
@@ -1681,20 +1678,21 @@ impl NativeWriter {
         };
         match sent {
             Some(Ok(())) => Ok(()),
-            Some(Err(_)) => Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} write outcome is unknown", self.labels.server),
-            )),
-            None => {
-                // The line may have been partly written. Drop its buffered
-                // remainder so cleanup cannot flush it to a surviving child.
-                *writer = None;
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} write outcome is unknown", self.labels.server),
-                ))
-            }
+            Some(Err(_)) | None => Err(self.discard_partial_write(&mut writer)),
         }
+    }
+
+    fn discard_partial_write(
+        &self,
+        writer: &mut Option<FramedWrite<ChildStdin, LinesCodec>>,
+    ) -> Error {
+        // Drop the buffered remainder under the lock so neither close nor a
+        // later send can finish a line whose dispatch is already uncertain.
+        *writer = None;
+        Error::new(
+            ErrorCode::Unknown,
+            format!("{} write outcome is unknown", self.labels.server),
+        )
     }
 
     fn process_exited_error(&self) -> Error {

@@ -8,6 +8,13 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### CORE-1 — native stdin, 2026-12-12
+
+- **Measured on Windows.** A throwaway Rust probe ran the `NativeWriter` implementation from each revision with `LinesCodec` and an inert `AsyncWrite` replacing `ChildStdin`. It accepted `abc` from `abcdef\n`, then blocked until the 80 ms send deadline. After `Unknown`, the probe restored writability and called `close_input` through a clone, then `shutdown_input`.
+- **Before.** At `87508bd66` and `0c5c1aac6`, close completed the line (3 → 7 bytes, newline received). Blocking from byte zero gave 0 → 7. Injecting a write error in either send path reproduced both results.
+- **After.** At `d0393cf17`, all three cases returned `Unknown` and dropped the writer. The receiver stayed at 3 → 3 or 0 → 0 through shutdown, with no newline. A subsequent send returned `NativeNotDispatched`. A deadline before dispatch left a fresh writer usable. Live harness effects remain unverified.
+- **Source.** In [native_transport.rs](../../crates/eliot-plugin/src/native_transport.rs#L1628), `send` (1628) and `send_wait` (1681) replaced separate failure branches with `discard_partial_write` (1685) under the same lock (+17/−19 Rust lines, net −2). Stdio, ACP and Claude already called these methods.
+
 ### OpenPhoneUse, 2026-12-10
 
 - **Сообщено владельцем:** приложение опробовано и оценено положительно. Это практическое качественное основание использовать его для мобильных сценариев; версия установленного APK, выбранная модель и количественные результаты не сообщены.
