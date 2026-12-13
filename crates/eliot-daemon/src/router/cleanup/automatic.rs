@@ -9,6 +9,12 @@ const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
 const TRANSIENT_SCRATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+fn transient_scratch_error(error: &Error) -> bool {
+    // canonical_root reports a missing checkout as Unavailable. Observe it
+    // like other refusals until the workspace changes, even on the first pass.
+    error.code == ErrorCode::Unavailable && error.message.as_str() != "workspace cannot be resolved"
+}
+
 #[derive(Default)]
 pub(in crate::router) struct AutomaticCleanupState {
     reported_observations: HashMap<String, ([u8; 32], Instant)>,
@@ -694,9 +700,7 @@ impl Router {
                 .reclaim_terminal_scratch(&workspace)
                 .await;
             let retry = attempts <= TRANSIENT_SCRATCH_RETRIES
-                && outcome
-                    .as_ref()
-                    .is_err_and(|error| error.code == ErrorCode::Unavailable);
+                && outcome.as_ref().is_err_and(transient_scratch_error);
             if !retry {
                 break outcome;
             }
@@ -712,7 +716,7 @@ impl Router {
                 // Transient preflight failures stay out of the refusal map
                 // even after the retry: only proven persistent refusals earn
                 // change-based suppression.
-                if error.code != ErrorCode::Unavailable {
+                if !transient_scratch_error(&error) {
                     let diagnostic = (
                         error.code.clone(),
                         Sha256::digest(error.message.as_bytes()).into(),
