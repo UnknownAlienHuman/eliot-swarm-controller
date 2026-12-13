@@ -85,8 +85,10 @@ pub(super) enum AssignMsg {
     SuccessorPicked(ChoiceStamp, Successor),
     BriefChanged(u64, String),
     Transfer(ChoiceStamp, Step, Option<Successor>),
-    /// A transfer action settled: the project, its ledger key, the step.
+    /// A transfer action settled: the dialog's epoch, the project, its
+    /// ledger key, the step.
     TransferSettled(
+        u64,
         String,
         String,
         Step,
@@ -135,8 +137,10 @@ pub(super) struct AssignState {
     ledger: MutationLedger,
     /// Actions running (their ledger keys).
     running: HashSet<String>,
-    /// The last assignment or transfer outcome by project (words, error).
-    outcomes: HashMap<String, (String, bool)>,
+    /// The last assignment or transfer outcome by project (words, error),
+    /// with the epoch of the dialog whose action produced it (none for the
+    /// page's own actions): a dialog shows only its own outcome.
+    outcomes: HashMap<String, (String, bool, Option<u64>)>,
     /// The last transfer result by project.
     transfers: HashMap<String, ProjectTransferResult>,
 }
@@ -401,7 +405,9 @@ impl DesktopApp {
                     ),
                     Err(error) => (format!("{words}: {}", error.user_message()), true),
                 };
-                self.assignment.outcomes.insert(id, outcome);
+                self.assignment
+                    .outcomes
+                    .insert(id, (outcome.0, outcome.1, None));
                 self.reread_assignment(context);
             }
             AssignMsg::TransferOpened => {
@@ -446,7 +452,7 @@ impl DesktopApp {
                     self.run_transfer(step, chosen, context);
                 }
             }
-            AssignMsg::TransferSettled(id, key, step, result) => {
+            AssignMsg::TransferSettled(dialog_epoch, id, key, step, result) => {
                 self.assignment.running.remove(&key);
                 self.assignment.ledger.settle(&key, &result);
                 let outcome = match *result {
@@ -468,7 +474,9 @@ impl DesktopApp {
                     ),
                     Err(error) => (format!("{}: {}", step.words(), error.user_message()), true),
                 };
-                self.assignment.outcomes.insert(id, outcome);
+                self.assignment
+                    .outcomes
+                    .insert(id, (outcome.0, outcome.1, Some(dialog_epoch)));
                 self.reread_assignment(context);
             }
             AssignMsg::NoteOpened(project_epoch) => {
@@ -891,6 +899,7 @@ impl DesktopApp {
             return;
         }
         self.assignment.outcomes.remove(&project);
+        let dialog_epoch = self.dialog.epoch;
         let id = self.assignment.ledger.id_for(&key);
         let request = ProjectTransferRequest {
             id,
@@ -901,6 +910,7 @@ impl DesktopApp {
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(client::project_transfer(&data_dir, &request));
             Message::Project(ProjectMsg::Assign(AssignMsg::TransferSettled(
+                dialog_epoch,
                 project,
                 key,
                 step,
@@ -1078,7 +1088,11 @@ impl DesktopApp {
                 .map(|assignment| (project.to_owned(), assignment.epoch)),
             can_transfer: occupied && (active || intent.is_some()),
             busy,
-            outcome: self.assignment.outcomes.get(project).cloned(),
+            outcome: self
+                .assignment
+                .outcomes
+                .get(project)
+                .map(|(text, error, _)| (text.clone(), *error)),
             team,
             capacity,
             read_error: match self.assignment.read.get(project) {
@@ -1528,7 +1542,12 @@ impl DesktopApp {
                 .text_wrapping(TextWrapping::Wrap),
             ));
         }
-        if let Some((text, error)) = self.assignment.outcomes.get(project) {
+        if let Some((text, error, _)) = self
+            .assignment
+            .outcomes
+            .get(project)
+            .filter(|(_, _, epoch)| *epoch == Some(self.dialog.epoch))
+        {
             let line = controls::secondary(text.clone())
                 .text_wrapping(TextWrapping::Wrap)
                 .is_text_selection_enabled(true);
