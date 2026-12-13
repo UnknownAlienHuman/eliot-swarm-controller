@@ -33,15 +33,8 @@ pub(super) struct Member {
 }
 
 impl TaskPublicationCandidate {
-    pub fn train_pr_text(&self) -> Option<TaskPublicationText> {
-        let count = self.train.as_ref()?.members.len();
-        Some(TaskPublicationText {
-            title: format!("Integrate {count} Tasks"),
-            description: format!(
-                "This FIFO batch contains {count} squashed changes through {}. Each commit identifies its Task and generation.",
-                self.commit
-            ),
-        })
+    pub fn train_len(&self) -> Option<usize> {
+        self.train.as_ref().map(|train| train.members.len())
     }
 
     pub fn has_checks(&self) -> bool {
@@ -248,11 +241,12 @@ impl Store {
     pub fn integration_train(
         &self,
         step: &TaskIntegrationStep,
-    ) -> Result<Vec<(i64, TaskPublicationCandidate)>> {
+    ) -> Result<(TaskPublicationMode, Vec<(i64, TaskPublicationCandidate)>)> {
         self.ensure_committed_reads()?;
         let conn = &self.connection;
+        let mode = publication_policy(conn, step)?.task_publication;
         if workflow_asks_owner(conn)?.1 {
-            return Ok(Vec::new());
+            return Ok((mode, Vec::new()));
         }
         let head = &step.candidate;
         let ticket = ticket_on(conn, &head.author.task)?;
@@ -266,7 +260,7 @@ impl Store {
         let mut bytes = member_bytes(head, &proof, true)?;
         if bytes > MAX_TOOL_GROUP_BYTES {
             // A large singleton still has the ordinary publication path.
-            return Ok(Vec::new());
+            return Ok((mode, Vec::new()));
         }
         let mut members = vec![(ticket, head.clone())];
         let mut statement = db!(conn.prepare_cached(
@@ -323,7 +317,7 @@ impl Store {
         if end.is_none() && members.len() == 1 {
             members.clear();
         }
-        Ok(members)
+        Ok((mode, members))
     }
 
     pub fn train_squash_inputs(

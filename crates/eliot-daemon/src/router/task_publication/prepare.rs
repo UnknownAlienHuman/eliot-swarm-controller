@@ -12,11 +12,14 @@ impl Router {
         // the writer while scanning tickets and checking each source receipt.
         let readers = self.inner.projection_readers.clone();
         let id = step.id.clone();
-        let prefix = tokio::task::spawn_blocking(move || {
+        let (mode, prefix) = tokio::task::spawn_blocking(move || {
             readers.read(|store| store.integration_train(&store.integration_step(&id)?))
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Publication FIFO reader failed"))??;
+        // Leave room for the operation marker under GitHub's 65,536 character
+        // limit. Keep whole Tasks in FIFO order instead of cutting a PR body.
+        let mut pr_bytes_left = 65_536usize - 128;
         let mut members = Vec::new();
         let mut parent = base.to_owned();
         for (ticket, candidate) in prefix {
@@ -47,7 +50,7 @@ impl Router {
             if !self.member_in_scope(git, &candidate, &rebuilt).await? {
                 break;
             }
-            rebuilt.commit = git
+            let (commit, message_bytes) = git
                 .squash_member(
                     step,
                     &candidate,
@@ -56,6 +59,13 @@ impl Router {
                     &self.secret_policy_snapshot(),
                 )
                 .await?;
+            if mode == eliot_core::api::TaskPublicationMode::PullRequest {
+                if !members.is_empty() && message_bytes > pr_bytes_left {
+                    break;
+                }
+                pr_bytes_left = pr_bytes_left.saturating_sub(message_bytes);
+            }
+            rebuilt.commit = commit;
             parent.clone_from(&rebuilt.commit);
             members.push((ticket, candidate, rebuilt));
         }

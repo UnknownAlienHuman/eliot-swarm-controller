@@ -604,11 +604,12 @@ impl Router {
             Ok(id) => id,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         };
-        let plan = self.inner.store.lock().await.integration_pr_plan(
-            &step.id,
-            repository_id,
-            step.candidate.train_pr_text().unwrap_or(text),
-        );
+        let plan = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_pr_plan(&step.id, repository_id, text);
         let intent = match plan {
             Ok(plan) => plan,
             Err(error) => {

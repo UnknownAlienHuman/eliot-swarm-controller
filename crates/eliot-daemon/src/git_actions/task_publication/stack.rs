@@ -57,7 +57,7 @@ impl PublicationGit {
         rebuilt: &IntegrationRebuildInput,
         prose: (TaskDefinition, Option<String>, Vec<String>),
         policy: &SecretPolicy,
-    ) -> Result<String> {
+    ) -> Result<(String, usize)> {
         if !is_git_oid(&rebuilt.base)
             || !is_git_oid(&rebuilt.tree)
             || !is_git_oid(&rebuilt.commit)
@@ -78,8 +78,11 @@ impl PublicationGit {
             candidate.author.task, candidate.author.r#gen
         );
         let message = format!("{}\n\n{}\n\n{}\n", text.title, text.description, trailers);
-        self.commit_tree(&step.id, &rebuilt.tree, &rebuilt.base, message.as_bytes())
-            .await
+        let oid = self
+            .commit_tree(&step.id, &rebuilt.tree, &rebuilt.base, message.as_bytes())
+            .await?;
+        // The trailers cost more than the PR heading and section separator.
+        Ok((oid, message.len()))
     }
 
     pub(crate) async fn frozen_publication_text(
@@ -92,21 +95,34 @@ impl PublicationGit {
             .as_deref()
             .filter(|oid| is_git_oid(oid))
             .ok_or_else(invalid)?;
-        let Some(mut text) = step.candidate.train_pr_text() else {
+        let Some(count) = step.candidate.train_len() else {
             return self.frozen_member_text(oid, &step.candidate, None).await;
         };
-        if oid != step.candidate.commit {
+        if count == 0 || oid != step.candidate.commit {
             return Err(invalid());
         }
-        // Scan both the PR summary and every outgoing commit message.
+        // Keep the screened checks and issue directives with their own Task.
+        // This same text goes to both the scanner and the journaled PR intent.
+        let mut description = String::new();
         for (candidate, rebuilt) in step.candidate.train_members() {
             let message = self
                 .frozen_member_text(&rebuilt.commit, candidate, Some(rebuilt))
                 .await?;
-            text.description
-                .push_str(&format!("\n\n{}\n\n{}", message.title, message.description));
+            if count == 1 {
+                return Ok(message);
+            }
+            if !description.is_empty() {
+                description.push_str("\n\n");
+            }
+            description.push_str("## ");
+            description.push_str(&message.title);
+            description.push_str("\n\n");
+            description.push_str(&message.description);
         }
-        Ok(text)
+        Ok(TaskPublicationText {
+            title: format!("Merge train ({count} tasks)"),
+            description,
+        })
     }
 
     async fn frozen_member_text(
