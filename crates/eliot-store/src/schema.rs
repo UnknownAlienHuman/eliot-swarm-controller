@@ -133,11 +133,11 @@ fn checked_schema_version(connection: &Connection) -> Result<i64> {
                   FROM schema_migrations ORDER BY version",
         )
         .map_err(sql_error!())?;
-    let versions = statement
+    let mut versions = statement
         .query_map([], |row| row.get::<_, i64>(0))
         .map_err(sql_error!())?;
     let mut current = 0;
-    for version in versions {
+    while let Some(version) = versions.next() {
         let version = version.map_err(sql_error!())?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(Error::new(
@@ -155,10 +155,20 @@ fn checked_schema_version(connection: &Connection) -> Result<i64> {
         }
         // The migration sequence skips 89 -> 91, 92 -> 94 and 176 -> 178.
         if let Some(missing) = (current + 1..version).find(|v| !matches!(v, 90 | 93 | 177)) {
+            // The receipt shape from #1579 can guide recovery, never authorize replay.
+            let advice = if missing == NATIVE_FOLLOWUP_SCHEMA_VERSION
+                && version == SWITCH_CHILD_ID_RESERVATIONS_VERSION
+                && versions
+                    .eq((version + 1..=TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION).map(Ok))
+            {
+                "For a confirmed interrupted v172 initialization (#1579) only, follow docs/swarm/implementation/operations.md to run build 9aca9ace9 with --operator-check-store on a private copy. Otherwise restore a complete Store backup."
+            } else {
+                "Restore a complete Store backup before retrying."
+            };
             return Err(Error::new(
                 ErrorCode::InvalidStore,
                 format!(
-                    "Store migration receipt {missing} is missing before version {version}. Restore a complete Store backup before retrying."
+                    "Store migration receipt {missing} is missing before version {version}. {advice}"
                 ),
             ));
         }
