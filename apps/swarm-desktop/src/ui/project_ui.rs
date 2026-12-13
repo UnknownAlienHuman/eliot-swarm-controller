@@ -108,8 +108,8 @@ pub(super) struct ProjectState {
     pub(super) key: String,
     pub(super) id: String,
     pub(super) checkout: String,
-    /// Tags reads: a reply for an older project or refresh is dropped.
-    epoch: u64,
+    /// Tags reads and actions so events from an earlier project are dropped.
+    pub(super) epoch: u64,
     tasks: TaskPage,
     lists: [GroupList; 4],
     /// Who works where, as last read.
@@ -600,6 +600,7 @@ impl DesktopApp {
             name: self.place_title(&state.checkout),
             checkout: state.checkout.clone(),
             key: state.key.clone(),
+            project_epoch: state.epoch,
             missing: registered.is_some_and(|project| project.missing),
             refreshing,
             can_launch: self.can_launch_here(&state.checkout),
@@ -768,6 +769,7 @@ pub(super) struct ProjectInput {
     name: String,
     checkout: String,
     key: String,
+    project_epoch: u64,
     missing: bool,
     /// The project's Git metadata is refreshing (`git_refreshing`).
     refreshing: bool,
@@ -1144,7 +1146,11 @@ fn check_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> 
 fn who_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> View {
     let note: View = controls::text_button()
         .automation_name("Note to project agents")
-        .on_click(context.message(Message::Project(ProjectMsg::Assign(AssignMsg::NoteOpened))))
+        .on_click(
+            context.message(Message::Project(ProjectMsg::Assign(AssignMsg::NoteOpened(
+                input.project_epoch,
+            )))),
+        )
         .content(controls::label("Note to project agents"))
         .into();
     let mut rows = vec![KeyedView::new(

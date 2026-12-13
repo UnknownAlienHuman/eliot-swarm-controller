@@ -92,9 +92,9 @@ pub(super) enum AssignMsg {
         Step,
         Box<MutationResult<ProjectTransferResult>>,
     ),
-    NoteOpened,
-    NoteChanged(String),
-    NoteSend,
+    NoteOpened(u64),
+    NoteChanged(u64, String),
+    NoteSend(u64),
     /// The note settled: the project, its ledger key.
     NoteSent(
         String,
@@ -120,6 +120,7 @@ pub(super) enum Dialog {
         brief: String,
     },
     Note {
+        project: String,
         text: String,
     },
 }
@@ -475,23 +476,39 @@ impl DesktopApp {
                 self.assignment.outcomes.insert(id, outcome);
                 self.reread_assignment(context);
             }
-            AssignMsg::NoteOpened => {
+            AssignMsg::NoteOpened(project_epoch) => {
+                if project_epoch != self.project.epoch || self.assignment.dialog.is_some() {
+                    return;
+                }
                 self.assignment.notes.remove(&project);
                 self.assignment.dialog = Some(Dialog::Note {
+                    project,
                     text: String::new(),
                 });
             }
-            AssignMsg::NoteChanged(value) => {
-                if let Some(Dialog::Note { text }) = &mut self.assignment.dialog
+            AssignMsg::NoteChanged(dialog_epoch, value) => {
+                if dialog_epoch == self.dialog.epoch
+                    && let Some(Dialog::Note {
+                        project: bound,
+                        text,
+                    }) = &mut self.assignment.dialog
+                    && *bound == project
                     && *text != value
                 {
                     *text = value;
                 }
             }
-            AssignMsg::NoteSend => {
-                let Some(Dialog::Note { text }) = &self.assignment.dialog else {
+            AssignMsg::NoteSend(dialog_epoch) => {
+                let Some(Dialog::Note {
+                    project: bound,
+                    text,
+                }) = &self.assignment.dialog
+                else {
                     return;
                 };
+                if dialog_epoch != self.dialog.epoch || bound != &project {
+                    return;
+                }
                 let text = text.clone();
                 if text.trim().is_empty() {
                     return;
@@ -1196,7 +1213,12 @@ impl DesktopApp {
             } => {
                 return Some(self.transfer_dialog(successor.as_ref(), brief, busy, context));
             }
-            Dialog::Note { text } => {
+            Dialog::Note {
+                project: bound,
+                text,
+            } => {
+                let dialog_epoch = self.dialog.epoch;
+                let current = bound.as_str() == project;
                 let key = format!("{project}:note:{}", note_digest(text));
                 let sending = self.assignment.running.contains(&key);
                 let working: Vec<String> = self
@@ -1232,12 +1254,17 @@ impl DesktopApp {
                             .accepts_return(true)
                             .text_wrapping(TextWrapping::Wrap)
                             .min_height(tokens::layout::GOAL_TEXT_MIN_HEIGHT)
-                            .is_enabled(!sending)
+                            .is_enabled(current && !sending)
                             .placeholder_text("Note")
                             .automation_name("Note to project agents")
-                            .on_text_changed(crate::views::text_edits(context.callback(|text| {
-                                Message::Project(ProjectMsg::Assign(AssignMsg::NoteChanged(text)))
-                            }))),
+                            .on_text_changed(crate::views::text_edits(context.callback(
+                                move |text| {
+                                    Message::Project(ProjectMsg::Assign(AssignMsg::NoteChanged(
+                                        dialog_epoch,
+                                        text,
+                                    )))
+                                },
+                            ))),
                     ),
                 ];
                 match self.assignment.notes.get(project) {
@@ -1290,10 +1317,10 @@ impl DesktopApp {
                         View::from(
                             controls::filled()
                                 .element_ref(&self.dialog.primary)
-                                .is_enabled(!sending && !text.trim().is_empty())
+                                .is_enabled(current && !sending && !text.trim().is_empty())
                                 .automation_name("Send note")
                                 .on_click(context.message(Message::Project(ProjectMsg::Assign(
-                                    AssignMsg::NoteSend,
+                                    AssignMsg::NoteSend(dialog_epoch),
                                 ))))
                                 .content(controls::label(if sending {
                                     "Sending…"
