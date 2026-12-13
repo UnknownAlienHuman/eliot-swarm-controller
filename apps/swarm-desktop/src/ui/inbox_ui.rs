@@ -36,8 +36,8 @@ pub(super) enum InboxMsg {
     /// Decide an item: its reference as shown, the choice (`recommended`,
     /// an offered choice or `snooze`) and the button's words.
     Decide(OwnerInboxItemRef, String, String),
-    /// Edit the reason for abandoning a retained reservation.
-    AbandonReason(OwnerInboxItemRef, String),
+    /// Edit the Owner's reason for an item whose choices leave it open.
+    Reason(OwnerInboxItemRef, String),
     /// Queue the shown harness sign-in directly through `auth.login`.
     AuthLogin(String, String),
     /// The direct sign-in result for one inbox revision.
@@ -217,8 +217,9 @@ pub(super) struct InboxState {
     /// One mutation id per item revision and choice, kept after an
     /// uncertain outcome so choosing it again retries the same decision.
     ledger: MutationLedger,
-    /// Reason entered for each exact revision, frozen while its decision ID is retained.
-    abandon_reasons: HashMap<String, String>,
+    /// The Owner's reason per exact item revision (`cursor@revision`),
+    /// frozen while a decision that carries it keeps its ID.
+    reasons: HashMap<String, String>,
     /// Items (cursors) whose decision is running.
     deciding: HashSet<String>,
     /// Harness and revision pairs whose direct sign-in call is running.
@@ -374,6 +375,19 @@ fn cursor(item: &OwnerInboxItemRef) -> String {
     format!("{}/{}", item.kind.as_str(), item.subject)
 }
 
+/// A choice the Owner must explain: the daemon leaves its `reason` open
+/// (`command.resolve`, `turn.resolve`, `task.cancel`).
+fn needs_reason(action: &eliot_core::api::OwnerAction) -> bool {
+    action
+        .args
+        .get("reason")
+        .is_some_and(serde_json::Value::is_null)
+}
+
+fn reason_ok(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= 1024
+}
+
 impl DesktopApp {
     /// The audit cycles a blocked Goal's project allows: its launch
     /// policy's `budget.max_audits`, else the default.
@@ -509,16 +523,26 @@ impl DesktopApp {
                 let Ok(data_dir) = self.data_dir.clone() else {
                     return;
                 };
-                let args = if choice == "abandon_reservation" {
+                let needs = self
+                    .inbox
+                    .items
+                    .iter()
+                    .find(|shown| shown.cursor() == at && shown.revision == item.revision)
+                    .and_then(|shown| match choice.as_str() {
+                        RECOMMENDED => shown.recommended.as_ref(),
+                        choice => shown.choices.iter().find(|action| action.choice == choice),
+                    })
+                    .is_some_and(needs_reason);
+                let args = if needs {
                     let Some(reason) = self
                         .inbox
-                        .abandon_reasons
-                        .get(&key)
-                        .filter(|reason| !reason.trim().is_empty() && reason.len() <= 1024)
+                        .reasons
+                        .get(&format!("{at}@{}", item.revision))
+                        .filter(|reason| reason_ok(reason))
                     else {
                         return;
                     };
-                    Some(serde_json::json!({ "confirm": true, "reason": reason }))
+                    Some(serde_json::json!({ "reason": reason }))
                 } else {
                     None
                 };
@@ -537,11 +561,10 @@ impl DesktopApp {
                     Message::Inbox(InboxMsg::Decided(key, at, choice, words, Box::new(result)))
                 });
             }
-            InboxMsg::AbandonReason(item, reason) => {
-                let at = cursor(&item);
-                let key = format!("{at}@{}:abandon_reservation", item.revision);
-                if !self.inbox.ledger.contains(&key) {
-                    self.inbox.abandon_reasons.insert(key, reason);
+            InboxMsg::Reason(item, reason) => {
+                let key = format!("{}@{}", cursor(&item), item.revision);
+                if !self.reason_frozen(&key) {
+                    self.inbox.reasons.insert(key, reason);
                 }
             }
             InboxMsg::AuthLogin(harness, revision) => {
@@ -602,7 +625,9 @@ impl DesktopApp {
                 inbox.ledger.settle(&key, &result);
                 let outcome = match *result {
                     Ok(reply) => {
-                        inbox.abandon_reasons.remove(&key);
+                        if let Some((revision, _)) = key.rsplit_once(':') {
+                            inbox.reasons.remove(revision);
+                        }
                         let text = if reply.snoozed {
                             "Snoozed until something new happens on it.".to_owned()
                         } else {
@@ -774,6 +799,28 @@ impl DesktopApp {
                 .map_err(|error| error.user_message());
             ShellMsg::Inbox(InboxMsg::Status(read))
         });
+    }
+
+    /// The reason of `key` (`cursor@revision`) is frozen while a decision
+    /// that carries it keeps its ID: a retry resends the same arguments.
+    fn reason_frozen(&self, key: &str) -> bool {
+        self.inbox
+            .items
+            .iter()
+            .filter(|item| format!("{}@{}", item.cursor(), item.revision) == key)
+            .flat_map(|item| {
+                let recommended = item
+                    .recommended
+                    .as_ref()
+                    .filter(|action| needs_reason(action))
+                    .map(|_| RECOMMENDED);
+                item.choices
+                    .iter()
+                    .filter(|action| needs_reason(action))
+                    .map(|action| action.choice.as_str())
+                    .chain(recommended)
+            })
+            .any(|choice| self.inbox.ledger.contains(&format!("{key}:{choice}")))
     }
 
     pub(super) fn decision_waiting(&self, item: &OwnerInboxItemRef, choice: &str) -> bool {
@@ -996,10 +1043,8 @@ impl DesktopApp {
                 SNOOZE if !item.has_unknown_outcome() => Some(SNOOZE),
                 RECOMMENDED => item.recommended.as_ref().and_then(|action| {
                     (action.confirmation.is_none()
-                        && !matches!(
-                            action.choice.as_str(),
-                            "answer" | "sign_in" | "abandon_reservation"
-                        ))
+                        && !needs_reason(action)
+                        && !matches!(action.choice.as_str(), "answer" | "sign_in"))
                     .then_some(action.choice.as_str())
                 }),
                 "approve" => task_approval(item).map(|action| action.choice.as_str()),
@@ -1386,13 +1431,15 @@ impl DesktopApp {
                 (reference.clone(), choice.to_owned(), words.to_owned());
             context.message(Message::Inbox(InboxMsg::Decide(reference, choice, words)))
         };
-        let abandon_key = format!("{at}@{}:abandon_reservation", item.revision);
-        let abandon_reason = inbox
-            .abandon_reasons
-            .get(&abandon_key)
-            .cloned()
-            .unwrap_or_default();
-        let reason_ok = !abandon_reason.trim().is_empty() && abandon_reason.len() <= 1024;
+        let reason_key = format!("{at}@{}", item.revision);
+        let owner_reason = inbox.reasons.get(&reason_key).cloned().unwrap_or_default();
+        let explained = reason_ok(&owner_reason);
+        let open_reason = |choice: &str| {
+            item.choices
+                .iter()
+                .chain(item.recommended.as_ref())
+                .any(|action| action.choice == choice && needs_reason(action))
+        };
 
         // The main action: the recommended one, else the restore commands'
         // Copy, else the first choice.
@@ -1416,9 +1463,6 @@ impl DesktopApp {
                     format!("{words}…"),
                     context.message(Message::Inbox(InboxMsg::OpenAgent(agent.to_owned()))),
                 ),
-                (_, "abandon_reservation", _) => {
-                    ("Confirm abandonment".to_owned(), decide(choice, &words))
-                }
                 _ if Some(choice) == recommended => (words.clone(), decide(RECOMMENDED, &words)),
                 _ => (words.clone(), decide(choice, &words)),
             }
@@ -1438,7 +1482,7 @@ impl DesktopApp {
         });
         if let Some(choice) = primary {
             let (label, click) = main_click(choice);
-            let enabled = !busy && (choice != "abandon_reservation" || reason_ok);
+            let enabled = !busy && (explained || !open_reason(choice));
             actions.push(KeyedView::new(
                 format!("main:{choice}"),
                 // The recommended action is the accent button; without a
@@ -1487,7 +1531,7 @@ impl DesktopApp {
                 .map(|choice| {
                     let (label, _) = main_click(choice);
                     let key = format!("{at}@{}\u{1f}{choice}", item.revision);
-                    if busy || (*choice == "abandon_reservation" && !reason_ok) {
+                    if busy || (open_reason(choice) && !explained) {
                         MenuItem::disabled(key, label)
                     } else {
                         MenuItem::item(key, label)
@@ -1495,7 +1539,7 @@ impl DesktopApp {
                 })
                 .collect();
             actions.push(KeyedView::new(
-                format!("menu:{}:{busy}:{reason_ok}", menu_choices.join(",")),
+                format!("menu:{}:{busy}:{explained}", menu_choices.join(",")),
                 controls::icon_button()
                     .automation_name(format!("Other options: {subject}"))
                     .content(controls::icon(controls::glyph::CHEVRON_DOWN))
@@ -1620,18 +1664,19 @@ impl DesktopApp {
         if item
             .choices
             .iter()
-            .any(|choice| choice.choice == "abandon_reservation")
+            .chain(item.recommended.as_ref())
+            .any(needs_reason)
         {
             text.push(KeyedView::new(
-                "abandon",
+                "reason-field",
                 controls::field()
-                    .text(abandon_reason)
-                    .is_enabled(!inbox.ledger.contains(&abandon_key))
-                    .placeholder_text("Reason for releasing the reservation")
-                    .automation_name(format!("Reason to abandon reservation: {subject}"))
+                    .text(owner_reason)
+                    .is_enabled(!self.reason_frozen(&reason_key))
+                    .placeholder_text("Why you choose this outcome (required)")
+                    .automation_name(format!("Reason for your decision: {subject}"))
                     .on_text_changed(crate::views::text_edits(context.callback({
                         let reference = reference.clone();
-                        move |text| Message::Inbox(InboxMsg::AbandonReason(reference.clone(), text))
+                        move |text| Message::Inbox(InboxMsg::Reason(reference.clone(), text))
                     }))),
             ));
         }
