@@ -194,7 +194,7 @@ impl WorkspaceManager {
             ));
         }
         let workspace = &step.workspace;
-        let input = workspace.preparation.clone().ok_or_else(identity_changed)?;
+        let input = workspace.git_preparation()?;
         let (branch, bound) = self
             .task_workspace_branch(&workspace.scope, workspace.attempt.role)
             .await?;
@@ -212,7 +212,7 @@ impl WorkspaceManager {
         }
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
             .await?;
-        let mut preparation = task_git_preparation(&workspace.scope, input);
+        let mut preparation = input;
         preparation.phase = WorkspacePhase::Removing;
         let git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         if step.reconciling {

@@ -177,7 +177,7 @@ impl Store {
                     CASE WHEN c.workspace_state='ready' THEN json_extract(c.workspace_json,'$.worktree_path') END,
                     json_extract(c.workspace_json,'$.base_oid'),a.role,t.status,t.held_reason
              {}
-             LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+             LEFT JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
              WHERE (?1 IS NULL OR t.project_id=?1)
              ORDER BY t.id LIMIT ?2", super::coordination::TASK_PEERS
         )).map_err(sql_error!())?;
@@ -321,7 +321,7 @@ impl Store {
                 "SELECT i.gen,json_extract(i.wip_json,'$.commit'),
                             json_extract(c.workspace_json,'$.repo_common_dir')
                  FROM task_runtime_intents i
-                 JOIN task_attempt_custody c USING (task_id, gen, attempt_id)
+                 JOIN task_custody_with_workspace c USING (task_id, gen, attempt_id)
                  WHERE i.task_id=?1 AND i.kind='stop' AND i.state='confirmed_absent'
                    AND i.wip_json IS NOT NULL AND c.workspace_json IS NOT NULL
                  ORDER BY i.gen DESC,i.updated_at DESC,i.op_id DESC LIMIT 1",

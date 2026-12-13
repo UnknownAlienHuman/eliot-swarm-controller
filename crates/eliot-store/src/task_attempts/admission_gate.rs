@@ -853,7 +853,7 @@ fn prior_executor_row_on(
                    AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
                  ORDER BY i.updated_at DESC,i.op_id LIMIT 1),
                 c.workspace_json
-         FROM task_attempts a JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
+         FROM task_attempts a JOIN task_custody_with_workspace c USING(task_id,gen,attempt_id)
          WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role='executor'",
         params![task,attempt], |r| Ok(PriorExecutorRow {
             route:r.get(0)?,status:r.get(1)?,native_work:r.get(2)?,workspace:r.get(3)?,
@@ -879,6 +879,15 @@ fn prior_executor_on(
     else {
         return Ok(None);
     };
+    // The gate digest includes the serialized string. Re-encode the typed
+    // projection in the original field order, omitting absent optional fields.
+    let workspace_identity = workspace_identity
+        .as_deref()
+        .map(decode_runtime_json::<TaskWorkspaceReadback>)
+        .transpose()?
+        .as_ref()
+        .map(encode_json)
+        .transpose()?;
     let unresolved = pending_operation.is_some();
     let settled = !unresolved
         && (matches!(status.as_str(), "stopped" | "parked") && stop.is_some()

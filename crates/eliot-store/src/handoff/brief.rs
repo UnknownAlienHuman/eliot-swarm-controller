@@ -818,7 +818,7 @@ fn store_facts(
     let branch: Option<(String, String)> = match &workspace {
         Some(path) => tx
             .query_row(
-                "SELECT requested_branch, base_oid FROM workspaces WHERE worktree_path = ?1",
+                "SELECT requested_branch, base_oid FROM workspaces WHERE agent IS NOT NULL AND worktree_path = ?1",
                 [path],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

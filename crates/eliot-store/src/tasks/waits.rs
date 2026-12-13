@@ -25,7 +25,7 @@ pub(crate) struct InfraRetry {
 // A queued retry may race with later custody evidence. The transaction that
 // consumes the retry repeats this predicate immediately before admission.
 pub(crate) const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
-    SELECT 1 FROM task_attempts a LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+    SELECT 1 FROM task_attempts a LEFT JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
     WHERE a.attempt_id=t.current_attempt_id AND a.task_id=t.id AND (
         a.status IN ('starting','running','stopping')
         OR (a.status='lost' AND a.native_work<>'confirmed_absent')
@@ -108,7 +108,7 @@ pub(crate) const TASK_INFRA_PROBES: &str = "
                  (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned'))) AS closed
     FROM tasks t JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
       AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev AND a.role='executor'
-    JOIN task_attempt_custody c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
+    JOIN task_custody_with_workspace c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
     JOIN task_runtime_intents i ON i.op_id=(
         SELECT newest.op_id FROM task_runtime_intents newest
         WHERE newest.task_id=t.id AND newest.gen=t.gen AND newest.attempt_id=a.attempt_id

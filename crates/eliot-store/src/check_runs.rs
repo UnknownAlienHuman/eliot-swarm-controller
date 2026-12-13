@@ -1596,14 +1596,14 @@ pub(crate) fn task_scope_workspace_on(
 ) -> Result<WorkspacePreparationInput> {
     let raw: Option<String> = db!(conn
         .query_row(
-            "SELECT workspace_json FROM task_attempt_custody
+            "SELECT workspace_json FROM task_custody_with_workspace
              WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
             params![scope.task, scope.r#gen, scope.attempt_id],
             |row| row.get(0),
         )
         .optional())
     .flatten();
-    let stored: super::task_attempts::StoredTaskWorkspace = decode(
+    let stored: super::task_attempts::TaskWorkspaceReadback = decode(
         &raw.ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task Workspace is unavailable"))?,
     )?;
     let mut preparation = stored.preparation;

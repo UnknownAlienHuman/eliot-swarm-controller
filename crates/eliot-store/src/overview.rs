@@ -277,7 +277,7 @@ pub(super) fn overview_manager_view(
                 Some(path) => conn
                     .query_row(
                         "SELECT requested_branch FROM workspaces
-                         WHERE worktree_path = ?1 AND phase <> 'removed'",
+                         WHERE agent IS NOT NULL AND worktree_path = ?1 AND phase <> 'removed'",
                         [path],
                         |row| row.get::<_, String>(0),
                     )
@@ -386,7 +386,7 @@ fn project_dirty(
                              AND json_type(e.data,'$.dirty') = 'array'
                            THEN json_array_length(e.data,'$.dirty') > 0 END
                FROM agents a
-               LEFT JOIN workspaces w ON w.worktree_path = a.workspace
+               LEFT JOIN workspaces w ON w.agent IS NOT NULL AND w.worktree_path = a.workspace
                LEFT JOIN source_state gs ON gs.agent = a.id AND gs.generation = a.generation
                                           AND gs.source = 'git'
                LEFT JOIN events e ON e.seq = (

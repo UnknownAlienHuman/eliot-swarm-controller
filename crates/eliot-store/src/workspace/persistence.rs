@@ -396,6 +396,135 @@ pub(crate) fn reconcile_no_write_removal_tx(
     Ok(Some((record, state, marker)))
 }
 
+/// Both launch authorities reserve the same live path and branch. A removed
+/// Task row is historical evidence for its start, WIP and cleanup journal.
+pub(crate) fn reserve_workspace(
+    tx: &Transaction<'_>,
+    owner: core::ExecutionScope,
+    start: &str,
+    input: &WorkspacePreparationInput,
+    phase: WorkspacePhase,
+    outcome: Value,
+    now: i64,
+) -> Result<WorkspacePreparation> {
+    let (id, agent) = match &owner {
+        core::ExecutionScope::AgentGeneration { agent_id, .. } => {
+            let number = parse_agent_id(agent_id)?;
+            (format!("agent:{number}"), Some(number))
+        }
+        core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
+            (format!("task:{attempt_id}"), None)
+        }
+    };
+    crate::work_truth::require_workspace_agents_idle(tx, &input.worktree_path, agent)?;
+    cleanup::require_workspace_unreserved(tx, &input.worktree_path, Some(&input.repo_common_dir))?;
+    let mut statement = db!(tx.prepare_cached(
+        "SELECT worktree_path, repo_common_dir=?1 AND requested_branch=?2
+         FROM workspaces WHERE phase<>'removed'"
+    ));
+    let mut rows = db!(statement.query(params![input.repo_common_dir, input.requested_branch]));
+    while let Some(row) = db!(rows.next()) {
+        if workspace_paths_overlap(&input.worktree_path, &db!(row.get::<_, String>(0))) {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Workspace overlaps a retained worktree",
+            ));
+        }
+        if db!(row.get::<_, bool>(1)) {
+            return Err(Error::new(
+                ErrorCode::AlreadyExists,
+                "workspace branch is already reserved by a managed worktree in this repository",
+            ));
+        }
+    }
+    let mut workspace = input.clone().bind(owner, start, phase, now);
+    workspace.outcome = Some(outcome);
+    if encode_json(&workspace)?.len() > MAX_PAGE_BYTES {
+        return Err(Error::new(
+            ErrorCode::FrameTooLarge,
+            "workspace row exceeds readback bound",
+        ));
+    }
+    db!(tx.execute(
+        "INSERT INTO workspaces(id,agent,target_generation,start_command_id,project,repo_path,repo_common_dir,
+             requested_branch,base_ref,base_oid,worktree_path,frozen_setup,phase,outcome,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        params![id,agent,workspace.target_generation,agent.map(|_| start),input.project,input.repo_path,input.repo_common_dir,
+            input.requested_branch,input.base_ref,input.base_oid,input.worktree_path,encode_json(&input.frozen_setup)?,
+            workspace_phase_name(phase),encode_json(&workspace.outcome)?,now],
+    ));
+    Ok(workspace)
+}
+
+/// The Attempt owner authorizes the transition in the same transaction.
+/// Match its exact reference even for a cleanup of an older generation.
+pub(crate) fn workspace_mutator(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+    prior: Option<&core::ProcessIdentity>,
+    next: Option<&core::ProcessIdentity>,
+    now: i64,
+) -> Result<()> {
+    require_workspace_change(tx.execute(
+        "UPDATE workspaces SET process_json=?4,updated_at=?5
+         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
+           AND phase='creating' AND process_json IS ?6",
+        params![scope.task,scope.r#gen,scope.attempt_id,next.map(encode_json).transpose()?,now,
+            prior.map(encode_json).transpose()?],
+    ))
+}
+
+pub(crate) fn settle_task_creation(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+    identity: Option<&str>,
+    present: bool,
+    revoked: bool,
+    now: i64,
+) -> Result<()> {
+    if identity.is_some_and(|id| id.trim().is_empty()) {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Workspace identity is empty",
+        ));
+    }
+    require_workspace_change(tx.execute(
+        "UPDATE workspaces SET phase=?4,updated_at=?5,
+             outcome=CASE WHEN ?6 IS NULL THEN outcome ELSE json_set(outcome,'$.worktree_identity',?6) END
+         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
+           AND phase IN ('creating','unknown') AND (?7 OR process_json IS NOT NULL)
+           AND (?6 IS NULL OR json_extract(outcome,'$.worktree_identity') IS NULL
+                OR json_extract(outcome,'$.worktree_identity')=?6)",
+        params![scope.task,scope.r#gen,scope.attempt_id,if present {"ready"} else {"removed"},now,identity,revoked],
+    ))
+}
+
+pub(crate) fn settle_task_cleanup_workspace_tx(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+    tip: Option<&str>,
+    removed: bool,
+    now: i64,
+) -> Result<()> {
+    require_workspace_change(tx.execute(
+        "UPDATE workspaces SET archive_oid=coalesce(?4,archive_oid),updated_at=?5,
+             phase=CASE WHEN ?6 THEN 'removed' ELSE phase END
+         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
+           AND phase='ready' AND (?4 IS NULL OR archive_oid IS NULL OR archive_oid=?4)",
+        params![scope.task,scope.r#gen,scope.attempt_id,tip,now,removed],
+    ))
+}
+
+fn require_workspace_change(result: rusqlite::Result<usize>) -> Result<()> {
+    if db!(result) != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Workspace custody changed",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn admit_workspace_preparation(
     tx: &Transaction<'_>,
     request: &SubmitCommand,
@@ -426,55 +555,23 @@ pub(crate) fn admit_workspace_preparation(
             Some(naming) => finalize_generated_naming(tx, input, &agent.id, naming)?,
             None => (input.requested_branch.clone(), input.worktree_path.clone()),
         };
-        cleanup::require_workspace_unreserved(tx, &worktree_path, Some(&input.repo_common_dir))?;
-        let branch_reserved = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspaces
-             WHERE repo_common_dir = ?1 AND requested_branch = ?2 AND phase <> 'removed')",
-                params![input.repo_common_dir, requested_branch],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error!())?;
-        if branch_reserved {
-            return Err(Error::new(
-                ErrorCode::AlreadyExists,
-                "workspace branch is already reserved by a managed worktree in this repository",
-            ));
-        }
-        let workspace = WorkspacePreparation {
-            agent: agent.id,
-            target_generation: target,
-            start_command_id: request.id.clone(),
-            project: input.project.clone(),
-            repo_path: input.repo_path.clone(),
-            repo_common_dir: input.repo_common_dir.clone(),
+        let input = WorkspacePreparationInput {
             requested_branch,
-            base_ref: input.base_ref.clone(),
-            base_oid: input.base_oid.clone(),
             worktree_path,
-            frozen_setup: input.frozen_setup.clone(),
-            phase: WorkspacePhase::Creating,
-            setup_index: 0,
-            outcome: Some(json!({
-                "stage": "creation",
-                "reuse": false,
-                "native_git_write_dispatched": false,
-            })),
-            updated_at: now,
+            ..input.clone()
         };
-        if encode_json(&workspace)?.len() > MAX_PAGE_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "workspace row exceeds readback bound",
-            ));
-        }
-        db!(tx.execute(
-            "INSERT INTO workspaces(agent,target_generation,start_command_id,project,repo_path,repo_common_dir,requested_branch,base_ref,base_oid,
-             worktree_path,frozen_setup,phase,setup_index,outcome,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'creating',0,?12,?13)",
-            params![agent_num, target, workspace.start_command_id, workspace.project, workspace.repo_path, workspace.repo_common_dir,
-                workspace.requested_branch, workspace.base_ref, workspace.base_oid, workspace.worktree_path, encode_json(&workspace.frozen_setup)?,
-                workspace.outcome.as_ref().map(encode_json).transpose()?, now],
-        ));
+        let workspace = reserve_workspace(
+            tx,
+            core::ExecutionScope::AgentGeneration {
+                agent_id: agent.id,
+                generation: target,
+            },
+            &request.id,
+            &input,
+            WorkspacePhase::Creating,
+            json!({"stage":"creation","reuse":false,"native_git_write_dispatched":false}),
+            now,
+        )?;
         if input.generated.is_some() {
             // The admitted Agent row still carries the frozen placeholder;
             // rebind it to the finalized standard worktree so the dispatch

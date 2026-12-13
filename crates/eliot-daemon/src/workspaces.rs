@@ -155,6 +155,15 @@ struct RunResult {
     code: &'static str,
 }
 
+#[derive(Clone, Copy)]
+enum CheckoutOwner<'a> {
+    Agent(&'a Arc<Slot>),
+    Attempt(
+        &'a eliot_core::CommandScope,
+        Option<&'a eliot_core::ProcessIdentity>,
+    ),
+}
+
 enum WorkspaceRun<'a> {
     Ordinary,
     Retirement(&'a str),
@@ -629,7 +638,9 @@ impl WorkspaceManager {
             match current.phase {
                 WorkspacePhase::Ready => {
                     if verified_ready.as_ref() != Some(&current)
-                        && let Err(error) = self.verify_ready_start(&git, &current).await
+                        && let Err(error) = self
+                            .prepare_checkout(&git, &current, CheckoutOwner::Agent(&slot))
+                            .await
                     {
                         if agent.generation > 0 {
                             return Err(error);
@@ -652,103 +663,16 @@ impl WorkspaceManager {
                         .and_then(|value| value.get("reuse"))
                         .and_then(Value::as_bool)
                         == Some(true);
-                    let mut created_here = false;
-                    let outcome = if reuse {
-                        self.inspect_resume_git(&git, &current).await
+                    let (outcome, created_here) = if reuse {
+                        (self.inspect_resume_git(&git, &current).await, false)
                     } else {
-                        // A stand records the creation externally before
-                        // any Git effect; a refused record dispatches nothing.
-                        match git.prepare_create(&current).await.and_then(|command| {
-                            crate::stand_cleanup::record_stand_worktree(
-                                &self.inner.data_root,
-                                &current,
-                            )?;
-                            Ok(command)
-                        }) {
-                            Ok(command) => {
-                                let gate = slot.gate.clone().lock_owned().await;
-                                self.require_current(&current, WorkspacePhase::Creating)
-                                    .await?;
-                                let mut progress = self.inner.progress.subscribe();
-                                let observed_progress = *progress.borrow_and_update();
-                                let reservation = {
-                                    let mut store = self.inner.store.lock().await;
-                                    store.begin_workspace_git_effect(
-                                        command_id,
-                                        &current,
-                                        None,
-                                        now_ms(),
-                                    )?
-                                };
-                                match reservation {
-                                    WorkspaceGitReservation::Reserved => {
-                                        let result = self
-                                            .run_owned(
-                                                &slot,
-                                                command,
-                                                Instant::now() + GIT_TIME,
-                                                gate,
-                                                WorkspaceProcessContext::new(
-                                                    &current,
-                                                    command_id,
-                                                    "workspace_create",
-                                                    None,
-                                                ),
-                                                WorkspaceRun::Ordinary,
-                                            )
-                                            .await;
-                                        let outcome = self
-                                            .finish_workspace_create(&git, &slot, &current, result)
-                                            .await?;
-                                        created_here = matches!(
-                                            &outcome,
-                                            WorkspaceCreationOutcome::Verified { .. }
-                                        );
-                                        outcome
-                                    }
-                                    WorkspaceGitReservation::Deferred => {
-                                        drop(gate);
-                                        wait_for_git_write_progress(
-                                            &mut progress,
-                                            observed_progress,
-                                        )
-                                        .await;
-                                        continue;
-                                    }
-                                    WorkspaceGitReservation::OverlappingAgent => {
-                                        creation_unknown("workspace_git_reservation_mismatch")
-                                    }
-                                    WorkspaceGitReservation::MayHaveBegun => {
-                                        drop(gate);
-                                        if workspace_git_effect_quiescent(&slot) {
-                                            git.inspect(&current).await
-                                        } else {
-                                            creation_unknown("workspace_git_custody_unknown")
-                                        }
-                                    }
-                                }
-                            }
-                            Err(error)
-                                if self.git_write_never_dispatched(&slot, &current).await? =>
-                            {
-                                if error.code == ErrorCode::AlreadyExists {
-                                    target_exists_refusal(&error)
-                                } else {
-                                    WorkspaceCreationOutcome::Failed {
-                                        code: error.code.as_str().to_owned(),
-                                        message: *error.message,
-                                        failure_where: Some(
-                                            "store.dispatch.workspace_gate".to_owned(),
-                                        ),
-                                        origin: Some(eliot_core::FailureOrigin::Swarm),
-                                        origin_evidence: Some(
-                                            "Git creation did not dispatch".to_owned(),
-                                        ),
-                                    }
-                                }
-                            }
-                            Err(_) => git.inspect(&current).await,
-                        }
+                        let Some(result) = self
+                            .prepare_checkout(&git, &current, CheckoutOwner::Agent(&slot))
+                            .await?
+                        else {
+                            continue;
+                        };
+                        result
                     };
                     let _gate = slot.gate.clone().lock_owned().await;
                     self.require_current(&current, WorkspacePhase::Creating)
@@ -953,10 +877,187 @@ impl WorkspaceManager {
         result
     }
 
+    /// Unknown Task custody permits readback after mutator exit, never another
+    /// create. Only a revoked start can settle an absent checkout as removed.
+    async fn prepare_checkout(
+        &self,
+        git: &WorkspaceGit,
+        current: &WorkspacePreparation,
+        owner: CheckoutOwner<'_>,
+    ) -> Result<Option<(WorkspaceCreationOutcome, bool)>> {
+        let (outcome, created) = match (current.phase, owner) {
+            (WorkspacePhase::Ready, _) => {
+                return Ok(Some((self.verify_ready_start(git, current).await?, false)));
+            }
+            (WorkspacePhase::Creating, _) => {
+                let Some(result) = self.create_workspace(git, current, owner).await? else {
+                    return Ok(None);
+                };
+                result
+            }
+            (WorkspacePhase::Unknown, CheckoutOwner::Attempt(_, prior)) => {
+                let readback = git.inspect(current).await;
+                if prior.is_none() || !matches!(readback, WorkspaceCreationOutcome::Verified { .. })
+                {
+                    return Err(problem(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Task Workspace needs verified creation and mutator custody",
+                    ));
+                }
+                (readback, false)
+            }
+            _ => {
+                return Err(problem(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Workspace needs reconciliation",
+                ));
+            }
+        };
+        if let CheckoutOwner::Attempt(scope, _) = owner {
+            let (_, identity) = verified_checkout(&outcome)?;
+            self.inner
+                .store
+                .lock()
+                .await
+                .confirm_task_workspace(scope, identity, now_ms())?;
+        }
+        Ok(Some((outcome, created)))
+    }
+
+    /// A single create/readback boundary. Agent commands reserve the repository
+    /// lane and can roll back an unverified checkout. Task starts instead keep
+    /// the exact mutator in durable custody for stop/restart reconciliation.
+    async fn create_workspace(
+        &self,
+        git: &WorkspaceGit,
+        current: &WorkspacePreparation,
+        owner: CheckoutOwner<'_>,
+    ) -> Result<Option<(WorkspaceCreationOutcome, bool)>> {
+        let command_id = &current.start_command_id;
+        if let CheckoutOwner::Attempt(scope, prior) = owner {
+            match git.inspect(current).await {
+                WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => {
+                    if let Some(identity) = prior {
+                        self.inner.store.lock().await.clear_task_workspace_process(
+                            scope,
+                            identity,
+                            now_ms(),
+                        )?;
+                    }
+                }
+                outcome => return Ok(Some((outcome, false))),
+            }
+        }
+        // Command construction has no Git write. Register the stand worktree
+        // before either owner can dispatch the mutator.
+        let command = match git.prepare_create(current).await.and_then(|command| {
+            crate::stand_cleanup::record_stand_worktree(&self.inner.data_root, current)?;
+            Ok(command)
+        }) {
+            Ok(command) => command,
+            Err(error) => {
+                let CheckoutOwner::Agent(slot) = owner else {
+                    return Err(error);
+                };
+                let outcome = if !self.git_write_never_dispatched(slot, current).await? {
+                    git.inspect(current).await
+                } else if error.code == ErrorCode::AlreadyExists {
+                    target_exists_refusal(&error)
+                } else {
+                    WorkspaceCreationOutcome::Failed {
+                        code: error.code.as_str().to_owned(),
+                        message: *error.message,
+                        failure_where: Some("store.dispatch.workspace_gate".to_owned()),
+                        origin: Some(eliot_core::FailureOrigin::Swarm),
+                        origin_evidence: Some("Git creation did not dispatch".to_owned()),
+                    }
+                };
+                return Ok(Some((outcome, false)));
+            }
+        };
+        let (slot, result) = match owner {
+            CheckoutOwner::Agent(slot) => {
+                let gate = slot.gate.clone().lock_owned().await;
+                self.require_current(current, WorkspacePhase::Creating)
+                    .await?;
+                let mut progress = self.inner.progress.subscribe();
+                let observed_progress = *progress.borrow_and_update();
+                let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
+                    command_id,
+                    current,
+                    None,
+                    now_ms(),
+                )?;
+                match reservation {
+                    WorkspaceGitReservation::Reserved => {
+                        let result = self
+                            .run_owned(
+                                slot,
+                                command,
+                                Instant::now() + GIT_TIME,
+                                gate,
+                                WorkspaceProcessContext::new(
+                                    current,
+                                    command_id,
+                                    "workspace_create",
+                                    None,
+                                ),
+                                WorkspaceRun::Ordinary,
+                            )
+                            .await;
+                        (Some(slot), result)
+                    }
+                    WorkspaceGitReservation::Deferred => {
+                        drop(gate);
+                        wait_for_git_write_progress(&mut progress, observed_progress).await;
+                        return Ok(None);
+                    }
+                    WorkspaceGitReservation::OverlappingAgent => {
+                        return Ok(Some((
+                            creation_unknown("workspace_git_reservation_mismatch"),
+                            false,
+                        )));
+                    }
+                    WorkspaceGitReservation::MayHaveBegun => {
+                        drop(gate);
+                        let outcome = if workspace_git_effect_quiescent(slot) {
+                            git.inspect(current).await
+                        } else {
+                            creation_unknown("workspace_git_custody_unknown")
+                        };
+                        return Ok(Some((outcome, false)));
+                    }
+                }
+            }
+            CheckoutOwner::Attempt(scope, _) => {
+                self.run_attempt_mutator(
+                    scope,
+                    #[cfg(windows)]
+                    command_id,
+                    command,
+                )
+                .await?;
+                (
+                    None,
+                    RunResult {
+                        state: RunState::Exited(0),
+                        quiescent: true,
+                        code: "workspace_create",
+                    },
+                )
+            }
+        };
+        let outcome = self
+            .finish_workspace_create(git, slot, current, result)
+            .await?;
+        let created = matches!(outcome, WorkspaceCreationOutcome::Verified { .. });
+        Ok(Some((outcome, created)))
+    }
+
     async fn finish_workspace_create(
         &self,
         git: &WorkspaceGit,
-        slot: &Arc<Slot>,
+        slot: Option<&Arc<Slot>>,
         preparation: &WorkspacePreparation,
         result: RunResult,
     ) -> Result<WorkspaceCreationOutcome> {
@@ -972,16 +1073,16 @@ impl WorkspaceManager {
             WorkspaceCreationOutcome::Unknown { message, .. } => Some(message.clone()),
             _ => None,
         };
-        // Git created the directory with inherited ACLs. Claim it with the
-        // protected DACL now so the lifecycle repair below logs nothing. A
-        // directory that cannot be secured fails closed through the same
-        // rollback as a failed verification.
-        if verification_error.is_none()
-            && matches!(outcome, WorkspaceCreationOutcome::Verified { .. })
+        // Both owners protect the new directory before confirming it. Only
+        // Agent commands own rollback. An Attempt retains custody on error.
+        if matches!(outcome, WorkspaceCreationOutcome::Verified { .. })
             && let Err(error) = crate::platform::data_dir::protect_new_managed_dir(Path::new(
                 &preparation.worktree_path,
             ))
         {
+            if slot.is_none() {
+                return Err(error);
+            }
             verification_error = Some(format!(
                 "the created worktree could not be secured: {}",
                 error.message
@@ -998,6 +1099,9 @@ impl WorkspaceManager {
                     .is_ok_and(|current| &current == expected)
             });
         }
+        // An Attempt with unknown Git readback stays reserved. Its journal
+        // must settle before any rollback or other mutator is considered.
+        let Some(slot) = slot else { return Ok(outcome) };
         if let Some(verification) = verification_error.as_deref() {
             let worktree = match git.prepare_created_worktree_rollback(preparation).await {
                 Ok(command) => command,
@@ -2121,7 +2225,7 @@ impl WorkspaceManager {
         &self,
         git: &WorkspaceGit,
         preparation: &WorkspacePreparation,
-    ) -> Result<()> {
+    ) -> Result<WorkspaceCreationOutcome> {
         let recorded_drift = preparation
             .outcome
             .as_ref()
@@ -2135,7 +2239,9 @@ impl WorkspaceManager {
         } else {
             git.inspect_retained(preparation).await
         };
-        if let Some(error) = workspace_creation_error(&readback) {
+        if recorded_drift.is_none() {
+            verified_checkout(&readback)?;
+        } else if let Some(error) = workspace_creation_error(&readback) {
             return Err(error);
         }
         if let Some(recorded) = recorded_drift {
@@ -2158,7 +2264,7 @@ impl WorkspaceManager {
                 ));
             }
         }
-        Ok(())
+        Ok(readback)
     }
 
     async fn pending_start(&self, preparation: &WorkspacePreparation) -> Result<bool> {
@@ -2234,7 +2340,7 @@ impl WorkspaceManager {
                     } else {
                         self.finish_workspace_create(
                             &git,
-                            &slot,
+                            Some(&slot),
                             preparation,
                             RunResult {
                                 state: RunState::Interrupted,
@@ -3465,6 +3571,22 @@ fn creation_rollback_failed(
         message,
         failure_where: Some("store.dispatch.workspace_gate".to_owned()),
         origin: Some(eliot_core::FailureOrigin::Swarm),
+    }
+}
+
+fn verified_checkout(outcome: &WorkspaceCreationOutcome) -> Result<(&str, Option<&str>)> {
+    match outcome {
+        WorkspaceCreationOutcome::Verified {
+            head,
+            worktree_identity,
+            ..
+        } => Ok((head, worktree_identity.as_deref())),
+        other => Err(workspace_creation_error(other).unwrap_or_else(|| {
+            problem(
+                ErrorCode::Unknown,
+                "Workspace branch identity is unconfirmed",
+            )
+        })),
     }
 }
 

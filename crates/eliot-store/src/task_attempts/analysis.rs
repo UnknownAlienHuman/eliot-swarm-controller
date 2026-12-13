@@ -1926,7 +1926,7 @@ pub(super) fn split_plan_drained_on(
     }
     Ok(db!(conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM task_attempts a JOIN task_attempt_custody c
+            SELECT 1 FROM task_attempts a JOIN task_custody_with_workspace c
               ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
             WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role IN ('executor','reviewer')
               AND a.status IN ('parked','stopped')
@@ -2297,7 +2297,7 @@ fn analysis_resume_on(
 ) -> Result<Option<(TaskAttempt, core::TaskCheckContinuation)>> {
     let raw: Option<String> = db!(tx.query_row(
         "SELECT i.scope_json FROM task_runtime_intents i
-         JOIN task_attempt_custody c ON c.attempt_id=i.attempt_id
+         JOIN task_custody_with_workspace c ON c.attempt_id=i.attempt_id
          WHERE i.task_id=?1 AND i.rev=?2 AND i.gen=?3 AND i.attempt_id=?4 AND i.kind='start'
            AND c.stop_proof_json IS NOT NULL AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL
            AND c.workspace_ready=1

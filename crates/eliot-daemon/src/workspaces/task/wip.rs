@@ -32,7 +32,12 @@ pub(crate) async fn prepare_task_wip(
         ));
     }
 
-    let preparation = task_git_preparation(scope, input.clone());
+    let preparation = input.clone().bind(
+        scope.execution_scope(),
+        &scope.op_id,
+        WorkspacePhase::Ready,
+        0,
+    );
     let WorkspaceCreationOutcome::Verified { head, .. } =
         WorkspaceGit::new()?.inspect_retained(&preparation).await
     else {

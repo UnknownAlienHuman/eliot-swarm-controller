@@ -252,7 +252,7 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
            CASE WHEN j.id IS NULL THEN c.updated_at
                 WHEN j.state='planned' AND j.outcome IS NULL THEN j.updated_at
                 ELSE j.updated_at+30000 END AS deadline
-    FROM task_attempt_custody c
+    FROM task_custody_with_workspace c
     JOIN tasks t ON t.id=c.task_id
     JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
     JOIN task_runtime_intents i ON i.op_id=(
@@ -273,7 +273,7 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
         JOIN task_runtime_intents next_start ON next_start.task_id=successor.task_id
           AND next_start.gen=successor.gen AND next_start.attempt_id=successor.attempt_id
           AND next_start.kind='start' AND next_start.state='planned' AND next_start.rev=t.rev
-        JOIN task_attempt_custody successor_c ON successor_c.task_id=successor.task_id
+        JOIN task_custody_with_workspace successor_c ON successor_c.task_id=successor.task_id
           AND successor_c.gen=successor.gen AND successor_c.attempt_id=successor.attempt_id
         JOIN task_admissions launch ON launch.id=t.id AND launch.task_id=t.id
           AND launch.method='task.create_from_bound_launch'
@@ -1953,7 +1953,7 @@ pub(super) mod runtime {
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-             JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+             JOIN task_custody_with_workspace c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
              LEFT JOIN task_adoption_receipts ar ON ar.task_id=i.task_id
                  AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id
              LEFT JOIN export_pending w ON w.task_id=i.task_id AND w.rev=a.authorized_rev
@@ -2070,7 +2070,7 @@ pub(super) mod runtime {
         }
         let workspace = workspace_json
             .map(|workspace_json| {
-                let stored: StoredTaskWorkspace = decode_runtime_json(&workspace_json)?;
+                let stored: TaskWorkspaceReadback = decode_runtime_json(&workspace_json)?;
                 let workspace_scope = original_start_scope_json
                     .as_deref()
                     .map(decode_runtime_json)
@@ -3367,9 +3367,9 @@ pub(super) mod runtime {
                          updated_at=?5
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                        AND process_identity_json=?6
-                       AND workspace_state IN ('not_reserved','ready','removed')
-                       AND (workspace_process_json IS NULL
-                            OR workspace_state IN ('ready','removed'))",
+                       AND (workspace_id IS NULL OR EXISTS (
+                         SELECT 1 FROM workspaces w WHERE w.id=task_attempt_custody.workspace_id
+                           AND w.phase IN ('ready','removed')))",
                     params![
                         scope.task,
                         scope.r#gen,
@@ -3434,7 +3434,7 @@ pub(super) mod runtime {
                            AND NOT (?5=1 AND ?6=1 AND ?7 IS NOT NULL AND ?8 IS NOT NULL
                              AND c.native_ref=?7 AND c.native_scope=?8)
                        )
-                     FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+                     FROM task_custody_with_workspace c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
                     params![scope.task,scope.r#gen,scope.attempt_id,intent.retained_resume,
                         auth_required, intent.attempt.native_work == NativeWorkEvidence::Observed,
                         intent.native_ref, intent.native_scope],
@@ -3722,7 +3722,7 @@ pub(super) mod runtime {
                                 AND s.kind='stop' AND s.state='confirmed_absent' AND s.updated_at<=i.created_at)))
                      FROM task_runtime_intents i JOIN task_attempts a
                        ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-                     JOIN task_attempt_custody c
+                     JOIN task_custody_with_workspace c
                        ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
                      WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
                      ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
@@ -5004,7 +5004,7 @@ mod workspaces {
         ) -> Result<Option<String>> {
             let encoded: Option<String> = db!(
                 self.connection.query_row(
-                    "SELECT workspace_json FROM task_attempt_custody
+                    "SELECT workspace_json FROM task_custody_with_workspace
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                        AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
                     params![task, generation, attempt],
@@ -5014,7 +5014,7 @@ mod workspaces {
             let Some(encoded) = encoded else {
                 return Ok(None);
             };
-            let workspace: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            let workspace: TaskWorkspaceReadback = runtime::decode_runtime_json(&encoded)?;
             Ok(workspace
                 .worktree_identity
                 .filter(|_| workspace.preparation.worktree_path == path))
@@ -5133,7 +5133,6 @@ mod workspaces {
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
-            crate::cleanup::require_workspace_unreserved(tx, &input.worktree_path, Some(&input.repo_common_dir))?;
             let launch = if intent.attempt.role == AttemptRole::Executor {
                 workspace_binding_on(tx, scope)?
             } else {
@@ -5217,35 +5216,25 @@ mod workspaces {
                         "Previous Task Workspace cleanup must settle before handoff"));
                 }
                 let raw: String = tx.query_row(
-                    "SELECT workspace_json FROM task_attempt_custody
+                    "SELECT workspace_json FROM task_custody_with_workspace
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
                     params![source.task, source.r#gen, source.attempt_id],
                     |row| row.get(0),
                 ).map_err(sql_error!())?;
-                let retained: StoredTaskWorkspace = runtime::decode_runtime_json(&raw)?;
+                let retained: TaskWorkspaceReadback = runtime::decode_runtime_json(&raw)?;
                 // Keep the original Workspace record for readback, but release its
                 // cleanup and writer custody in the same commit as the successor.
-                require_workspace_change(tx.execute(
-                    "UPDATE task_attempt_custody SET workspace_state='removed',workspace_ready=0,updated_at=?4
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
-                    params![source.task, source.r#gen, source.attempt_id, now],
-                ))?;
+                workspace::settle_task_cleanup_workspace_tx(tx, source, None, true, now)?;
                 Ok::<_, Error>(retained.worktree_identity)
             }).transpose()?.flatten();
             // A bound predecessor relinquishes its path above in this same transaction.
-            crate::work_truth::require_workspace_agents_idle(tx, &input.worktree_path, None)?;
-            workspace::require_no_task_workspace(tx, &input.worktree_path)?;
-            let stored = StoredTaskWorkspace {
-                preparation: input.clone(),
-                handoff: handoff.cloned(),
-                worktree_identity,
-            };
-            let ready = copy_from.is_some();
-            let state = if ready { "ready" } else { "reserved" };
+            workspace::reserve_workspace(tx, scope.execution_scope(), &scope.op_id, input,
+                if copy_from.is_some() { core::WorkspacePhase::Ready } else { core::WorkspacePhase::Creating },
+                json!({"handoff":handoff,"worktree_identity":worktree_identity}),now)?;
             require_workspace_change(tx.execute(
-                "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state=?5,workspace_ready=?6,updated_at=?7
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, state, ready, now],
+                "UPDATE task_attempt_custody SET workspace_id='task:'||attempt_id,updated_at=?4
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_id IS NULL",
+                params![scope.task,scope.r#gen,scope.attempt_id,now],
             ))?;
             super::super::coordination::sync_owner_wait_tx(
                 tx, &format!("task-workspace:{}", scope.task), None, now,
@@ -5278,18 +5267,7 @@ mod workspaces {
             }
             self.task_write(|tx| {
                 require_unstarted_workspace(planned_workspace_intent(tx, scope, now)?)?;
-                require_workspace_change(tx.execute(
-                    "UPDATE task_attempt_custody SET workspace_process_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'
-                   AND workspace_process_json IS NULL",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_json(identity)?,
-                        now
-                    ],
-                ))
+                workspace::workspace_mutator(tx, scope, None, Some(identity), now)
             })
         }
 
@@ -5328,18 +5306,7 @@ mod workspaces {
         ) -> Result<()> {
             self.task_write(|tx| {
                 planned_workspace_intent(tx, scope, now)?;
-                require_workspace_change(tx.execute(
-                    "UPDATE task_attempt_custody SET workspace_process_json=NULL,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'
-                   AND workspace_process_json=?4",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_json(identity)?,
-                        now
-                    ],
-                ))
+                workspace::workspace_mutator(tx, scope, Some(identity), None, now)
             })
         }
 
@@ -5352,49 +5319,21 @@ mod workspaces {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
             let workspace = intent.workspace.ok_or_else(stale_workspace)?;
-            let encoded: String = db!(tx.query_row(
-                "SELECT workspace_json FROM task_attempt_custody
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NOT NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| row.get(0),
-            ));
-            let mut stored: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
             if workspace.ready {
-                if worktree_identity.is_some_and(|identity| {
-                    stored.worktree_identity.as_deref() != Some(identity)
-                }) {
-                    return Err(Error::new(
-                        ErrorCode::IdentityChanged,
-                        "Task Workspace identity cannot be replaced after confirmation",
+                if let Some(identity) = worktree_identity {
+                    let retained: Option<String> = db!(tx.query_row(
+                        "SELECT json_extract(outcome,'$.worktree_identity') FROM workspaces
+                         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE attempt_id=?1)",
+                        [&scope.attempt_id], |row| row.get(0),
                     ));
+                    if retained.as_deref() != Some(identity) {
+                        return Err(Error::new(ErrorCode::IdentityChanged,
+                            "Task Workspace identity cannot be replaced after confirmation"));
+                    }
                 }
                 return Ok(());
             }
-            if let Some(identity) = worktree_identity {
-                if identity.trim().is_empty()
-                    || stored
-                        .worktree_identity
-                        .as_deref()
-                        .is_some_and(|prior| prior != identity)
-                {
-                    return Err(Error::new(
-                        ErrorCode::IdentityChanged,
-                        "Task Workspace identity changed before confirmation",
-                    ));
-                }
-                stored.worktree_identity = Some(identity.to_owned());
-                require_workspace_change(tx.execute(
-                    "UPDATE task_attempt_custody SET workspace_json=?4,updated_at=?5
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'",
-                    params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
-                ))?;
-            }
-            require_workspace_change(tx.execute(
-                "UPDATE task_attempt_custody SET workspace_state='ready',workspace_ready=1,updated_at=?4
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'
-                   AND workspace_json IS NOT NULL AND workspace_process_json IS NOT NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, now],
-            ))
+            workspace::settle_task_creation(tx, scope, worktree_identity, true, false, now)
         })
         }
 
@@ -5423,12 +5362,7 @@ mod workspaces {
                 {
                     return Err(stale_workspace());
                 }
-                let state = if present { "ready" } else { "removed" };
-                require_workspace_change(tx.execute(
-                "UPDATE task_attempt_custody SET workspace_state=?4,workspace_ready=?5,updated_at=?6
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'",
-                params![stop.task, stop.r#gen, stop.attempt_id, state, present, now],
-            ))
+                workspace::settle_task_creation(tx, stop, None, present, true, now)
             })
         }
     }
@@ -5446,7 +5380,7 @@ mod workspaces {
                  SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id
                    AND i.state IN ('sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
-             FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+             FROM task_custody_with_workspace c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
             params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
         let terminal_status = matches!(
@@ -5467,23 +5401,6 @@ mod workspaces {
         Ok((custody, archive, quiescent))
     }
 
-    pub(crate) fn settle_task_cleanup_workspace_tx(
-        tx: &Transaction<'_>,
-        scope: &CommandScope,
-        tip: &str,
-        removed: bool,
-        now: i64,
-    ) -> Result<()> {
-        require_workspace_change(tx.execute(
-            "UPDATE task_attempt_custody SET workspace_archive_oid=?4,updated_at=?5,
-               workspace_state=CASE WHEN ?6 THEN 'removed' ELSE workspace_state END,
-               workspace_ready=CASE WHEN ?6 THEN 0 ELSE workspace_ready END
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'
-               AND (workspace_archive_oid IS NULL OR workspace_archive_oid=?4)",
-            params![scope.task, scope.r#gen, scope.attempt_id, tip, now, removed],
-        ))
-    }
-
     pub(crate) fn task_workspace_custody_page_on(
         conn: &Connection,
         after: Option<(&str, i64, &str)>,
@@ -5495,7 +5412,7 @@ mod workspaces {
         "SELECT (SELECT i.scope_json FROM task_runtime_intents i
                  WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
                  ORDER BY i.created_at,i.op_id LIMIT 1)
-         FROM task_attempt_custody c JOIN tasks t ON t.id=c.task_id
+         FROM task_custody_with_workspace c JOIN tasks t ON t.id=c.task_id
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
            AND (?4 IS NULL OR t.project_id=?4)
            AND EXISTS (SELECT 1 FROM task_runtime_intents i
@@ -5537,23 +5454,26 @@ mod workspaces {
         let bound_branch = workspace_binding_on(conn, scope)?
             .and_then(|binding| binding.branch)
             .is_some();
-        let source: Option<(i64, Option<String>, bool)> = db!(conn.query_row(
-            "SELECT a.gen,
+        let source: Option<(i64, Option<String>, bool)> = db!(conn
+            .query_row(
+                "SELECT a.gen,
                     (SELECT i.scope_json FROM task_runtime_intents i
                      WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
                        AND i.kind='start' ORDER BY i.created_at,i.rev,i.op_id LIMIT 1),
                     EXISTS(SELECT 1 FROM task_runtime_intents i
                       WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
-                        AND i.kind IN ('start','stop') AND i.state IN ('planned','sending','unknown'))
-             FROM task_attempts a JOIN task_attempt_custody c
+                        AND (i.state IN ('sending','unknown')
+                            OR (i.kind IN ('start','stop') AND i.state='planned')))
+             FROM task_attempts a JOIN task_custody_with_workspace c
                USING(task_id,gen,attempt_id)
              WHERE a.task_id=?1 AND a.gen<?2 AND a.role='executor'
                AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
                AND (?3=1 OR c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
              ORDER BY a.gen DESC,a.n DESC LIMIT 1",
-            params![scope.task, scope.r#gen, bound_branch],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional());
+                params![scope.task, scope.r#gen, bound_branch],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional());
         let Some((generation, source_scope, has_open_effect)) = source else {
             return Ok(None);
         };
@@ -5738,9 +5658,7 @@ mod workspaces {
         )
     }
 }
-pub(crate) use workspaces::{
-    settle_task_cleanup_workspace_tx, task_cleanup_workspace_on, task_workspace_custody_page_on,
-};
+pub(crate) use workspaces::{task_cleanup_workspace_on, task_workspace_custody_page_on};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5779,7 +5697,7 @@ pub enum TaskDispatchState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StoredTaskWorkspace {
+pub(crate) struct TaskWorkspaceReadback {
     #[serde(flatten)]
     pub(crate) preparation: WorkspacePreparationInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7167,7 +7085,7 @@ pub(super) fn task_held_resume_on(
     }
     let raw: Option<String> = db!(tx.query_row(
         "SELECT i.scope_json FROM task_attempts a
-         JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+         JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
          JOIN task_runtime_intents i ON i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
          WHERE a.task_id=?1 AND a.gen=?2 AND a.role='executor' AND a.status='parked'
            AND a.native_work='observed' AND c.stop_proof_json IS NOT NULL

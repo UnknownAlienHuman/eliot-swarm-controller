@@ -39,11 +39,7 @@ pub(crate) fn restore_reservation(
     let mut linked = db
         .prepare_cached(
             "SELECT worktree_path, repo_common_dir FROM workspaces WHERE phase<>'removed'
-             UNION ALL SELECT checkout, repo_common_dir FROM project_registrations
-             UNION ALL SELECT json_extract(workspace_json,'$.worktree_path'),
-                              json_extract(workspace_json,'$.repo_common_dir')
-               FROM task_attempt_custody WHERE workspace_json IS NOT NULL
-                 AND workspace_state NOT IN ('removed','not_reserved')",
+             UNION ALL SELECT checkout, repo_common_dir FROM project_registrations",
         )
         .map_err(sql_error!())?;
     let mut checkouts = linked.query([]).map_err(sql_error!())?;

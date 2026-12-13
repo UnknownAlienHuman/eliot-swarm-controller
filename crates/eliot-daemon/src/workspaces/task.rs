@@ -255,7 +255,7 @@ impl WorkspaceManager {
             .lock()
             .await
             .ensure_task_control_durable()?;
-        let preparation = task_git_preparation(&workspace.scope, input.clone());
+        let preparation = workspace.git_preparation()?;
         retain_task_wip(&preparation, &wip).await?;
         Ok(Some(wip))
     }
@@ -285,7 +285,12 @@ impl WorkspaceManager {
                 "Task result Workspace is outside its reservation",
             ));
         }
-        let preparation = task_git_preparation(scope, input.clone());
+        let preparation = input.clone().bind(
+            scope.execution_scope(),
+            &scope.op_id,
+            WorkspacePhase::Ready,
+            0,
+        );
         let WorkspaceCreationOutcome::Verified { head: commit, .. } =
             WorkspaceGit::new()?.inspect_retained(&preparation).await
         else {
@@ -470,19 +475,13 @@ impl WorkspaceManager {
         if saved.ready || matches!(saved.state.as_str(), "not_reserved" | "removed") {
             return Ok(());
         }
-        let input = saved.preparation.clone().ok_or_else(|| {
-            problem(
-                ErrorCode::SourceIntegrity,
-                "Revoked Task Workspace preparation is missing",
-            )
-        })?;
+        let preparation = saved.git_preparation()?;
         prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref()).await?;
-        let preparation = task_git_preparation(&saved.scope, input);
         let outcome = WorkspaceGit::new()?.inspect(&preparation).await;
         let present = match outcome {
             WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => false,
             other => {
-                require_task_git_verified(other)?;
+                verified_checkout(&other)?;
                 true
             }
         };
@@ -528,26 +527,8 @@ impl WorkspaceManager {
                 "Task Project checkout differs from its launch binding",
             ));
         }
-        let (input, git_scope, ready, prior_process, handoff) = if let Some(saved) =
-            intent.workspace.clone()
-        {
-            let input = saved.preparation.ok_or_else(|| {
-                problem(
-                    ErrorCode::SourceIntegrity,
-                    "Task Workspace preparation is missing",
-                )
-            })?;
-            if !saved.ready {
-                prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref())
-                    .await?;
-            }
-            (
-                input,
-                saved.scope,
-                saved.ready,
-                saved.workspace_process,
-                saved.handoff,
-            )
+        let saved = if let Some(saved) = intent.workspace.as_ref() {
+            saved.clone()
         } else {
             let predecessor = self
                 .inner
@@ -650,17 +631,20 @@ impl WorkspaceManager {
                     "Task Project registration changed before reserving its Workspace",
                 ));
             }
-            let saved = store.reserve_task_workspace(scope, &input, handoff.as_ref(), now_ms())?;
-            (input, saved.scope, saved.ready, None, handoff)
+            store.reserve_task_workspace(scope, &input, handoff.as_ref(), now_ms())?
         };
+        let input = saved.preparation.as_ref().ok_or_else(|| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "Task Workspace preparation is missing",
+            )
+        })?;
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
                 != eliot_core::workspace_path_key(&registration.repo_common_dir)
             || launch.as_ref().is_some_and(|binding| {
-                let base = handoff
-                    .as_ref()
-                    .map_or(input.base_oid.as_str(), |handoff| &handoff.comparison_base);
-                !binding.matches_workspace(&input, base)
+                let base = saved.comparison_base().unwrap_or(&input.base_oid);
+                !binding.matches_workspace(input, base)
             })
         {
             return Err(problem(
@@ -668,54 +652,41 @@ impl WorkspaceManager {
                 "Task repository registration changed",
             ));
         }
-        let preparation = task_git_preparation(&git_scope, input);
-        let mut created_identity = None;
-        if !ready {
-            match git.inspect(&preparation).await {
-                WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => {
-                    if let Some(identity) = prior_process {
-                        self.inner.store.lock().await.clear_task_workspace_process(
-                            scope,
-                            &identity,
-                            now_ms(),
-                        )?;
-                    }
-                    let identity = self.create_task_worktree(&git, scope, &preparation).await?;
-                    require_task_git_verified(git.inspect(&preparation).await)?;
-                    #[cfg(windows)]
-                    let identity = identity.filter(|expected| {
-                        crate::workspace_git::worktree_directory_identity(&preparation)
-                            .is_ok_and(|current| &current == expected)
-                    });
-                    created_identity = identity;
-                }
-                outcome => require_task_git_verified(outcome)?,
-            }
-            self.inner.store.lock().await.confirm_task_workspace(
-                scope,
-                created_identity.as_deref(),
-                now_ms(),
-            )?;
-        } else {
-            let retained = git.inspect_retained(&preparation).await;
-            if let (Some(base), WorkspaceCreationOutcome::Verified { head, .. }) = (
-                launch
-                    .as_ref()
-                    .and_then(|binding| binding.base_oid.as_deref()),
-                &retained,
-            ) {
-                require_task_seed_ancestry(
-                    &preparation.repo_path,
-                    &preparation.repo_common_dir,
-                    base,
-                    head,
-                )
-                .await?;
-            }
-            require_task_git_verified(retained)?;
+        let preparation = saved.git_preparation()?;
+        if preparation.phase == WorkspacePhase::Unknown
+            || (preparation.phase == WorkspacePhase::Creating
+                && (intent.workspace.is_some() || saved.workspace_process.is_some()))
+        {
+            // A live or unproven Git writer defers dispatch. Refusing the
+            // native start would incorrectly claim confirmed absence.
+            prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref())
+                .await
+                .map_err(|error| error.with_code(ErrorCode::ProcessCustodyUnproven))?;
         }
-        write_task_card(&preparation, handoff.as_ref(), role, task_md).await?;
-        Ok((PathBuf::from(preparation.worktree_path), handoff))
+        let (verified, _) = self
+            .prepare_checkout(
+                &git,
+                &preparation,
+                CheckoutOwner::Attempt(scope, saved.workspace_process.as_ref()),
+            )
+            .await?
+            .ok_or_else(|| problem(ErrorCode::Busy, "Workspace creation deferred"))?;
+        if saved.ready
+            && let Some(base) = launch
+                .as_ref()
+                .and_then(|binding| binding.base_oid.as_deref())
+        {
+            let (head, _) = verified_checkout(&verified)?;
+            require_task_seed_ancestry(
+                &preparation.repo_path,
+                &preparation.repo_common_dir,
+                base,
+                head,
+            )
+            .await?;
+        }
+        write_task_card(&preparation, saved.handoff.as_ref(), role, task_md).await?;
+        Ok((PathBuf::from(preparation.worktree_path), saved.handoff))
     }
 
     pub(crate) async fn probe_task_infra(
@@ -853,12 +824,7 @@ impl WorkspaceManager {
                 )
             })?
             .to_owned();
-        let input = source.preparation.clone().ok_or_else(|| {
-            problem(
-                ErrorCode::SourceIntegrity,
-                "Previous Task Workspace preparation is missing",
-            )
-        })?;
+        let input = source.git_preparation()?;
         let (branch, bound) = self
             .task_workspace_branch(&source.scope, source.attempt.role)
             .await?;
@@ -881,7 +847,7 @@ impl WorkspaceManager {
             ));
         }
         prove_task_workspace_mutator_exit(&source.scope, source.workspace_process.as_ref()).await?;
-        let preparation = task_git_preparation(&source.scope, input);
+        let preparation = input;
         let WorkspaceCreationOutcome::Verified { head, .. } =
             git.inspect_retained(&preparation).await
         else {
@@ -936,14 +902,9 @@ impl WorkspaceManager {
                 "Task Workspace is not ready for this Attempt",
             ));
         }
-        let input = workspace.preparation.clone().ok_or_else(|| {
-            problem(
-                ErrorCode::SourceIntegrity,
-                "Task Workspace preparation is missing",
-            )
-        })?;
-        let preparation = task_git_preparation(&workspace.scope, input);
-        require_task_git_verified(WorkspaceGit::new()?.inspect_retained(&preparation).await)?;
+        let preparation = workspace.git_preparation()?;
+        self.verify_ready_start(&WorkspaceGit::new()?, &preparation)
+            .await?;
         write_task_card(
             &preparation,
             workspace.handoff.as_ref(),
@@ -953,18 +914,16 @@ impl WorkspaceManager {
         .await
     }
 
-    async fn create_task_worktree(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The Workspace owner hands a prepared command to Task process custody."
+    )]
+    pub(super) async fn run_attempt_mutator(
         &self,
-        git: &WorkspaceGit,
         scope: &CommandScope,
-        preparation: &WorkspacePreparation,
-    ) -> Result<Option<String>> {
-        crate::stand_cleanup::record_stand_worktree(&self.inner.data_root, preparation)?;
-        #[expect(
-            clippy::disallowed_types,
-            reason = "The Task workspace owner passes the prepared Git mutator to OS custody."
-        )]
-        let mut command: Command = git.prepare_create(preparation).await?;
+        #[cfg(windows)] start: &str,
+        mut command: Command,
+    ) -> Result<()> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -974,10 +933,9 @@ impl WorkspaceManager {
             let mut store = self.inner.store.lock().await;
             store.require_task_workspace_creation(scope, now_ms())?;
             #[cfg(windows)]
-            let child =
-                OwnedChild::spawn_integration(command, &preparation.start_command_id, |identity| {
-                    store.record_task_workspace_process(scope, identity, now_ms())
-                });
+            let child = OwnedChild::spawn_integration(command, start, |identity| {
+                store.record_task_workspace_process(scope, identity, now_ms())
+            });
             #[cfg(not(windows))]
             let child = OwnedChild::spawn_report(command);
             let child = child.map_err(crate::platform::custody::AgentSpawnError::into_error)?;
@@ -1019,11 +977,7 @@ impl WorkspaceManager {
                         "Task workspace Git family is still live",
                     ));
                 }
-                #[cfg(windows)]
-                let identity = crate::workspace_git::worktree_directory_identity(preparation).ok();
-                #[cfg(not(windows))]
-                let identity = None;
-                Ok(identity)
+                Ok(())
             }
             Ok(_) => Err(problem(
                 ErrorCode::Unknown,
@@ -1242,29 +1196,6 @@ async fn require_task_seed_ancestry(
     Ok(())
 }
 
-fn task_git_preparation(
-    scope: &CommandScope,
-    input: WorkspacePreparationInput,
-) -> WorkspacePreparation {
-    WorkspacePreparation {
-        agent: scope.attempt_id.clone(),
-        target_generation: scope.r#gen,
-        start_command_id: scope.op_id.clone(),
-        project: input.project,
-        repo_path: input.repo_path,
-        repo_common_dir: input.repo_common_dir,
-        requested_branch: input.requested_branch,
-        base_ref: input.base_ref,
-        base_oid: input.base_oid,
-        worktree_path: input.worktree_path,
-        frozen_setup: input.frozen_setup,
-        phase: WorkspacePhase::Creating,
-        setup_index: 0,
-        outcome: None,
-        updated_at: now_ms(),
-    }
-}
-
 async fn prove_task_workspace_mutator_exit(
     scope: &CommandScope,
     identity: Option<&ProcessIdentity>,
@@ -1310,18 +1241,6 @@ async fn prove_task_workspace_mutator_exit(
         ErrorCode::Unknown,
         "Task workspace Git custody needs readback",
     ))
-}
-
-fn require_task_git_verified(outcome: WorkspaceCreationOutcome) -> Result<()> {
-    match outcome {
-        WorkspaceCreationOutcome::Verified { .. } => Ok(()),
-        other => Err(workspace_creation_error(&other).unwrap_or_else(|| {
-            problem(
-                ErrorCode::Unknown,
-                "Task workspace Git identity is unconfirmed",
-            )
-        })),
-    }
 }
 
 async fn newer_main_history(

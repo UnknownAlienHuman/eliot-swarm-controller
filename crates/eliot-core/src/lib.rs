@@ -392,6 +392,45 @@ pub struct WorkspacePreparation {
     pub updated_at: i64,
 }
 
+impl WorkspacePreparationInput {
+    /// Bind frozen Git inputs to the execution that owns this operation.
+    /// The Git port uses the Attempt id in the subject field for Task work.
+    pub fn bind(
+        self,
+        owner: ExecutionScope,
+        start: &str,
+        phase: WorkspacePhase,
+        updated_at: i64,
+    ) -> WorkspacePreparation {
+        let (agent, target_generation) = match owner {
+            ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => (agent_id, generation),
+            ExecutionScope::TaskAttempt {
+                attempt_id, r#gen, ..
+            } => (attempt_id, r#gen),
+        };
+        WorkspacePreparation {
+            agent,
+            target_generation,
+            start_command_id: start.to_owned(),
+            project: self.project,
+            repo_path: self.repo_path,
+            repo_common_dir: self.repo_common_dir,
+            requested_branch: self.requested_branch,
+            base_ref: self.base_ref,
+            base_oid: self.base_oid,
+            worktree_path: self.worktree_path,
+            frozen_setup: self.frozen_setup,
+            phase,
+            setup_index: 0,
+            outcome: None,
+            updated_at,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WorkspaceCreationOutcome {

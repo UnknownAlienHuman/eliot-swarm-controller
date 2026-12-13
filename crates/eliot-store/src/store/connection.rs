@@ -1,5 +1,19 @@
 use super::*;
 
+/// Stand cleanup and rollback checks read older Stores without migration.
+/// Install the connection-local projection before enabling SQLite query_only.
+pub(crate) fn prepare_offline_workspace_reader(connection: &Connection) -> Result<()> {
+    if db!(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_attempt_custody') WHERE name='workspace_json')",
+        [], |row| row.get::<_,bool>(0),
+    )) {
+        db!(connection.execute_batch(
+            "CREATE TEMP VIEW task_custody_with_workspace AS SELECT * FROM main.task_attempt_custody;"
+        ));
+    }
+    Ok(())
+}
+
 /// A read-only connection to a stopped daemon's Store, or `None` when the
 /// file or the named table does not exist yet.
 pub(crate) fn open_stopped_store_table(db_path: &Path, table: &str) -> Result<Option<Connection>> {
@@ -301,6 +315,7 @@ impl Store {
         connection
             .busy_timeout(Duration::from_secs(1))
             .map_err(sql_error!())?;
+        prepare_offline_workspace_reader(&connection)?;
         connection
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;

@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_MAIL_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = WORKSPACE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -99,6 +99,7 @@ const AGENT_JOURNAL_CURSOR_VERSION: i64 = 206;
 const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
 const SESSION_USAGE_SUBJECT_VERSION: i64 = 208;
 const TASK_MAIL_VERSION: i64 = 209;
+const WORKSPACE_VERSION: i64 = 210;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -504,6 +505,9 @@ impl Store {
             commit_transaction(tx, &self.write_faulted)?;
         }
         self.migrate_after_146(current)?;
+        if current < WORKSPACE_VERSION {
+            self.migrate_workspaces()?;
+        }
         Ok(())
     }
 
@@ -523,6 +527,133 @@ impl Store {
             .map_err(sql_error!())?;
         }
         tx.commit().map_err(sql_error!(@ "COMMIT"))
+    }
+
+    fn migrate_workspaces(&mut self) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        // Keep the Agent command FK and its original preparation across switches.
+        // Auxiliary Task Attempts can start at generation zero. Their start is
+        // already journaled in task_runtime_intents, never in commands.
+        tx.execute_batch(
+            "CREATE TEMP TABLE old_agent_workspaces AS SELECT * FROM workspaces;
+             DROP TABLE workspaces;
+             CREATE TABLE workspaces (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 agent INTEGER UNIQUE REFERENCES agents(id),
+                 target_generation INTEGER NOT NULL CHECK(target_generation >= 0),
+                 start_command_id TEXT REFERENCES commands(id),
+                 project TEXT NOT NULL, repo_path TEXT NOT NULL, repo_common_dir TEXT NOT NULL,
+                 requested_branch TEXT NOT NULL, base_ref TEXT, base_oid TEXT NOT NULL,
+                 worktree_path TEXT NOT NULL, frozen_setup TEXT NOT NULL,
+                 phase TEXT NOT NULL CHECK(phase IN ('creating','setup_ready','setup_running','ready','unknown','failed','removing','removed')),
+                 setup_index INTEGER NOT NULL DEFAULT 0 CHECK(setup_index >= 0),
+                 outcome TEXT, updated_at INTEGER NOT NULL, original_preparation TEXT,
+                 branch_reservation INTEGER NOT NULL DEFAULT 1 CHECK(branch_reservation IN (0,1)),
+                 process_json TEXT CHECK(process_json IS NULL OR json_valid(process_json)),
+                 archive_oid TEXT,
+                 CHECK ((agent IS NOT NULL AND target_generation>0 AND start_command_id IS NOT NULL)
+                     OR (agent IS NULL AND start_command_id IS NULL AND id LIKE 'task:%'
+                         AND phase IN ('creating','ready','unknown','removed')))
+             );
+             INSERT INTO workspaces(id,agent,target_generation,start_command_id,project,repo_path,
+                 repo_common_dir,requested_branch,base_ref,base_oid,worktree_path,frozen_setup,
+                 phase,setup_index,outcome,updated_at,original_preparation,branch_reservation)
+             SELECT 'agent:'||agent,agent,target_generation,start_command_id,project,repo_path,
+                 repo_common_dir,requested_branch,base_ref,base_oid,worktree_path,frozen_setup,
+                 phase,setup_index,outcome,updated_at,original_preparation,branch_reservation
+             FROM old_agent_workspaces;
+             DROP TABLE old_agent_workspaces;
+             CREATE INDEX workspaces_git_repo ON workspaces(repo_common_dir);
+             CREATE INDEX workspaces_start_command ON workspaces(start_command_id);
+             CREATE UNIQUE INDEX workspaces_agent_path ON workspaces(worktree_path) WHERE agent IS NOT NULL;
+             CREATE UNIQUE INDEX workspaces_live_path ON workspaces(worktree_path) WHERE phase<>'removed';
+             CREATE UNIQUE INDEX workspaces_live_branch_reservation
+                 ON workspaces(repo_common_dir, requested_branch)
+                 WHERE phase <> 'removed' AND branch_reservation = 1;
+             ALTER TABLE task_attempt_custody ADD COLUMN workspace_id TEXT REFERENCES workspaces(id)
+                 CHECK(workspace_id IS NULL OR workspace_id='task:'||attempt_id);
+             INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+                 requested_branch,base_ref,base_oid,worktree_path,frozen_setup,phase,
+                 outcome,updated_at,process_json,archive_oid)
+             SELECT 'task:'||attempt_id,gen,json_extract(workspace_json,'$.project'),
+                 json_extract(workspace_json,'$.repo_path'),json_extract(workspace_json,'$.repo_common_dir'),
+                 json_extract(workspace_json,'$.requested_branch'),json_extract(workspace_json,'$.base_ref'),
+                 json_extract(workspace_json,'$.base_oid'),json_extract(workspace_json,'$.worktree_path'),
+                 json_extract(workspace_json,'$.frozen_setup'),
+                 CASE workspace_state WHEN 'reserved' THEN 'creating' ELSE workspace_state END,
+                 json_object('handoff',json_extract(workspace_json,'$.handoff'),
+                             'worktree_identity',json_extract(workspace_json,'$.worktree_identity')),
+                 updated_at,workspace_process_json,workspace_archive_oid
+             FROM task_attempt_custody WHERE workspace_json IS NOT NULL;
+             UPDATE task_attempt_custody SET workspace_id='task:'||attempt_id WHERE workspace_json IS NOT NULL;
+             CREATE VIEW task_workspace_readback AS
+                 SELECT id, json_object('project',project,'repo_path',repo_path,
+                     'repo_common_dir',repo_common_dir,'requested_branch',requested_branch,
+                     'base_ref',base_ref,'base_oid',base_oid,'worktree_path',worktree_path,
+                     'frozen_setup',json(frozen_setup),'handoff',json_extract(outcome,'$.handoff'),
+                     'worktree_identity',json_extract(outcome,'$.worktree_identity')) AS workspace_json,
+                     phase='ready' AS workspace_ready,
+                     CASE phase WHEN 'creating' THEN 'reserved' ELSE phase END AS workspace_state,
+                     process_json AS workspace_process_json,archive_oid AS workspace_archive_oid
+                 FROM workspaces WHERE agent IS NULL;"
+        ).map_err(sql_error!())?;
+        // Compare the same typed projection used by launch and adoption before
+        // dropping any custody columns. A partial record rolls back the cutover.
+        {
+            let mut stmt = db!(tx.prepare(
+                "SELECT c.workspace_json,w.workspace_json,
+                    c.workspace_ready=coalesce(w.workspace_ready,0)
+                    AND c.workspace_state=coalesce(w.workspace_state,'not_reserved')
+                    AND c.workspace_process_json IS w.workspace_process_json
+                    AND c.workspace_archive_oid IS w.workspace_archive_oid
+                 FROM task_attempt_custody c LEFT JOIN task_workspace_readback w ON w.id=c.workspace_id"
+            ));
+            let mut rows = db!(stmt.query([]));
+            while let Some(row) = db!(rows.next()) {
+                let invalid = || {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task Workspace migration readback failed",
+                    )
+                };
+                let decode =
+                    |column: usize| -> Result<Option<task_attempts::TaskWorkspaceReadback>> {
+                        db!(row.get::<_, Option<String>>(column))
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| invalid())
+                    };
+                if !db!(row.get::<_, bool>(2)) || decode(0)? != decode(1)? {
+                    return Err(invalid());
+                }
+            }
+        }
+        tx.execute_batch(
+            "ALTER TABLE task_attempt_custody DROP COLUMN workspace_json;
+             ALTER TABLE task_attempt_custody DROP COLUMN workspace_ready;
+             ALTER TABLE task_attempt_custody DROP COLUMN workspace_state;
+             ALTER TABLE task_attempt_custody DROP COLUMN workspace_process_json;
+             ALTER TABLE task_attempt_custody DROP COLUMN workspace_archive_oid;
+             CREATE VIEW task_custody_with_workspace AS
+                 SELECT c.*,w.workspace_json,coalesce(w.workspace_ready,0) AS workspace_ready,
+                        coalesce(w.workspace_state,'not_reserved') AS workspace_state,
+                        w.workspace_process_json,w.workspace_archive_oid
+                 FROM task_attempt_custody c LEFT JOIN task_workspace_readback w ON w.id=c.workspace_id;"
+        ).map_err(sql_error!())?;
+        // Existing membership views were compiled when all paths belonged
+        // to Agents. Task history must never classify a chat or its children.
+        db!(tx.execute_batch("DROP VIEW organization_membership_source;"));
+        db!(tx.execute_batch(&organization::membership_source()));
+        db!(tx.execute_batch(&organization::workspace_triggers()));
+        db!(tx.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?1)",
+            [WORKSPACE_VERSION]
+        ));
+        commit_transaction(tx, &self.write_faulted)
     }
 
     fn migrate_task_plan_replay_proof(&mut self) -> Result<()> {

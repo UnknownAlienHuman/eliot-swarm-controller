@@ -291,9 +291,8 @@ pub(crate) fn overlaps_task_workspace(
     except_attempt: Option<&str>,
 ) -> Result<bool> {
     let mut statement = db!(connection.prepare_cached(
-        "SELECT json_extract(workspace_json,'$.worktree_path') FROM task_attempt_custody
-         WHERE workspace_json IS NOT NULL AND workspace_state<>'removed'
-           AND attempt_id IS NOT ?1"
+        "SELECT worktree_path FROM workspaces
+         WHERE agent IS NULL AND phase<>'removed' AND id IS NOT ('task:'||?1)"
     ));
     let paths = db!(statement.query_map([except_attempt], |row| row.get::<_, String>(0)));
     for other in paths {
@@ -304,7 +303,7 @@ pub(crate) fn overlaps_task_workspace(
     Ok(false)
 }
 
-pub(crate) fn require_no_task_workspace(connection: &Connection, path: &str) -> Result<()> {
+fn require_no_task_workspace(connection: &Connection, path: &str) -> Result<()> {
     if overlaps_task_workspace(connection, path, None)? {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -333,7 +332,7 @@ fn require_managed_path_ready_for(
                      OR (phase = 'unknown' AND json_extract(outcome, '$.stage') = 'removal')
                      THEN 1 ELSE 0 END
              FROM workspaces
-             WHERE (phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1)
+             WHERE agent IS NOT NULL AND (phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1)
                AND (?1 IS NULL OR agent <> ?1)",
         )
         .map_err(sql_error!())?;

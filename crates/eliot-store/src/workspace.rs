@@ -19,14 +19,14 @@ pub(super) use git_effect::{
 pub(super) use legacy_restore::{reconcile_checkpoint_restores, restore_reservation};
 pub(super) use persistence::{
     admit_workspace_preparation, delete_agent_tree_workspaces_tx, persist_workspace,
-    reconcile_no_write_removal_tx, record_work_commit_outcome_tx, resolve_legacy_removal_tx,
-    transfer_workspace_custody, workspace_event,
+    reconcile_no_write_removal_tx, record_work_commit_outcome_tx, reserve_workspace,
+    resolve_legacy_removal_tx, settle_task_cleanup_workspace_tx, settle_task_creation,
+    transfer_workspace_custody, workspace_event, workspace_mutator,
 };
 pub(super) use preparation::{
     gate_workspace_start, launch_snapshot_with_native_store, managed_path_contains,
     overlaps_task_workspace, require_absolute_workspace_path, require_managed_path_ready,
-    require_no_task_workspace, settle_preparation_command, validate_workspace_input,
-    workspace_paths_overlap,
+    settle_preparation_command, validate_workspace_input, workspace_paths_overlap,
 };
 pub use queries::{
     MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,

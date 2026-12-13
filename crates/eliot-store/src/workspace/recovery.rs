@@ -327,12 +327,12 @@ pub(crate) fn recover_workspaces(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let mut statement = tx.prepare(&format!(
-        "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE phase IN ('creating','setup_running','removing')
+        "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE agent IS NOT NULL AND (phase IN ('creating','setup_running','removing')
          OR (phase IN ('setup_ready','ready') AND
              CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.cancel_requested') = 1 END)
          OR (phase = 'unknown' AND CASE WHEN json_valid(outcome) THEN
              json_extract(outcome, '$.reuse') = 1
-             AND json_extract(outcome, '$.native_git_write_dispatched') = 0 END)"
+             AND json_extract(outcome, '$.native_git_write_dispatched') = 0 END))"
     )).map_err(sql_error!())?;
     let rows = statement
         .query_map([], workspace_from_row)
@@ -416,7 +416,7 @@ pub(crate) fn recover_workspace_cancellations(
     let mut statement = tx
         .prepare(&format!(
             "SELECT {WORKSPACE_COLUMNS} FROM workspaces
-             WHERE phase = 'unknown' AND CASE WHEN json_valid(outcome) THEN
+             WHERE agent IS NOT NULL AND phase = 'unknown' AND CASE WHEN json_valid(outcome) THEN
                  json_extract(outcome, '$.stage') = 'creation'
                  AND json_extract(outcome, '$.cancel_requested') = 1
                  AND json_extract(outcome, '$.native_git_write_dispatched') = 0

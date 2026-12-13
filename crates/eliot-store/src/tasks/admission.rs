@@ -876,8 +876,8 @@ impl TaskControlReader<'_> {
 
     pub fn transferred_workspace_task(&self) -> Result<Option<String>> {
         self.0.query_row(
-                "SELECT successor.task_id FROM task_attempt_custody successor
-             JOIN task_attempt_custody prior ON prior.task_id=successor.task_id
+                "SELECT successor.task_id FROM task_custody_with_workspace successor
+             JOIN task_custody_with_workspace prior ON prior.task_id=successor.task_id
                AND prior.gen=json_extract(successor.workspace_json,'$.handoff.source.gen')
                AND prior.attempt_id=json_extract(successor.workspace_json,'$.handoff.source.attempt_id')
              WHERE successor.workspace_state='ready' AND prior.workspace_state='removed'
@@ -947,6 +947,7 @@ pub fn read_task_control_store<T>(
     let mut connection =
         Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error!())?;
+    prepare_offline_workspace_reader(&connection)?;
     let snapshot = connection.transaction().map_err(sql_error!())?;
     read(TaskControlReader(&snapshot))
 }

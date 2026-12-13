@@ -3035,9 +3035,8 @@ impl Store {
             return Ok(true);
         }
 
-        // Task Attempts and their worktree/runtime effects live in the Task
-        // custody tables rather than Agent processes/workspaces. A private
-        // stand may be removed only after the Attempt is stopped, its native
+        // Read Workspace and native custody together. A private stand may
+        // be removed only after the Attempt is stopped, its native
         // work has a settled readback, and no Task runtime intent remains in
         // flight. Older Stores without Task execution tables have no such rows.
         let task_tables: Vec<bool> = [
@@ -3068,7 +3067,7 @@ impl Store {
                 .query_row(
                     "SELECT EXISTS(
                        SELECT 1 FROM task_attempts a
-                       LEFT JOIN task_attempt_custody c
+                       LEFT JOIN task_custody_with_workspace c
                          ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
                        WHERE a.status <> 'stopped'
                           OR a.native_work='unknown'
@@ -3084,7 +3083,7 @@ impl Store {
                       OR EXISTS(SELECT 1 FROM task_runtime_intents
                                 WHERE state IN ('planned','sending','unknown'))
                       OR EXISTS(
-                         SELECT 1 FROM task_attempt_custody c
+                         SELECT 1 FROM task_custody_with_workspace c
                          LEFT JOIN task_attempts a
                            ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
                          WHERE a.task_id IS NULL
@@ -3885,7 +3884,7 @@ fn open_task_attempt_holds_path(connection: &Connection, path: &str) -> Result<b
         .prepare(
             "SELECT DISTINCT json_extract(c.workspace_json,'$.worktree_path')
              FROM task_attempts a
-             JOIN task_attempt_custody c
+             JOIN task_custody_with_workspace c
                ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
              WHERE a.status <> 'stopped'
                AND c.workspace_state NOT IN ('not_reserved','removed')

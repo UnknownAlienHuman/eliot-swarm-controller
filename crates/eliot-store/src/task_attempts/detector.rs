@@ -594,7 +594,7 @@ fn capture_boundary_on(
     conn.query_row(
         "SELECT c.turn_start_op_id,json_extract(c.workspace_json,'$.worktree_path'),t.project_id
          FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-         JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+         JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
          JOIN task_runtime_intents r ON r.op_id=?6 AND r.attempt_id=a.attempt_id
          WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND a.attempt_id=?4 AND a.authorized_rev=t.rev
            AND t.status IN ('claimed','running') AND a.role='executor'

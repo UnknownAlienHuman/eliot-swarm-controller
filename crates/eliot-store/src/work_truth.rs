@@ -611,7 +611,7 @@ impl Store {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
-                "SELECT requested_branch, base_oid FROM workspaces WHERE worktree_path = ?1",
+                "SELECT requested_branch, base_oid FROM workspaces WHERE agent IS NOT NULL AND worktree_path = ?1",
                 [workspace],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -634,7 +634,7 @@ impl Store {
             .connection
             .query_row(
                 "SELECT agent, original_preparation FROM workspaces
-                 WHERE worktree_path = ?1 AND phase = 'ready'",
+                 WHERE agent IS NOT NULL AND worktree_path = ?1 AND phase = 'ready'",
                 [workspace],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -696,7 +696,7 @@ impl Store {
                           THEN json_extract(outcome, '$.result.branch') END,
                      requested_branch) END
                  FROM workspaces
-                 WHERE worktree_path = ?1 AND phase = 'ready'",
+                 WHERE agent IS NOT NULL AND worktree_path = ?1 AND phase = 'ready'",
                 [workspace],
                 |row| row.get(0),
             )

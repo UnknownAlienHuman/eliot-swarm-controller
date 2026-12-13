@@ -20,7 +20,7 @@ use eliot_core::api::{
 use std::collections::BTreeMap;
 
 mod membership;
-pub(super) use membership::membership_index_migration;
+pub(super) use membership::{membership_index_migration, membership_source, workspace_triggers};
 
 pub(super) const CHAT_ATTACH_METHOD: &str = "chat.attach";
 pub(super) const CHAT_DETACH_METHOD: &str = "chat.detach";
@@ -308,7 +308,7 @@ fn legacy_project_matches(agent: &str) -> String {
          SELECT r.id FROM workspaces w
          CROSS JOIN project_registrations r INDEXED BY organization_registration_common
             ON {registered_common}={common}
-         WHERE w.worktree_path={agent}.workspace"
+         WHERE w.agent IS NOT NULL AND w.worktree_path={agent}.workspace"
     )
 }
 

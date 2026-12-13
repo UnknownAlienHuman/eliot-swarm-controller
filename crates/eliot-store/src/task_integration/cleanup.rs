@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::task_attempts::{
-    TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
-    settle_task_cleanup_workspace_tx, task_cleanup_workspace_on,
+    TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization, task_cleanup_workspace_on,
 };
+use crate::workspace::settle_task_cleanup_workspace_tx;
 use eliot_core::api::{
     OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView, is_git_oid,
 };
@@ -345,7 +345,7 @@ impl Store {
             }
             if authority_invalid && step.effect != TaskCleanupEffect::RemoveBranch {
                 if step.effect == TaskCleanupEffect::Archive {
-                    settle_task_cleanup_workspace_tx(tx, scope, tip, false, now)?;
+                    settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
                 }
                 close_invalid_cleanup_tx(tx, params![id, tip, now])?;
                 super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
@@ -359,7 +359,7 @@ impl Store {
             }
             let (state, effect, event) = match step.effect {
                 TaskCleanupEffect::Archive => {
-                    settle_task_cleanup_workspace_tx(tx, scope, tip, false, now)?;
+                    settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
                     (
                         "planned",
                         TaskCleanupEffect::RemoveWorktree,
@@ -372,7 +372,7 @@ impl Store {
                     "task.workspace_checkout_removed",
                 ),
                 TaskCleanupEffect::RemoveBranch => {
-                    settle_task_cleanup_workspace_tx(tx, scope, tip, true, now)?;
+                    settle_task_cleanup_workspace_tx(tx, scope, Some(tip), true, now)?;
                     (
                         "done",
                         TaskCleanupEffect::RemoveBranch,

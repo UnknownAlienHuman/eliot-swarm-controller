@@ -24,10 +24,16 @@ fn refresh_related(changed: &str) -> String {
     ))
 }
 
-pub(crate) fn membership_index_migration() -> String {
-    let all = refresh("1");
-    let agent_new = refresh_related("SELECT NEW.id");
-    let agent_old = refresh_related("SELECT OLD.id");
+pub(crate) fn membership_source() -> String {
+    format!(
+        "CREATE VIEW organization_membership_source AS
+             SELECT a.id AS agent, {} AS project
+             FROM agents a LEFT JOIN chat_organization o ON o.agent = a.id;",
+        organization_group()
+    )
+}
+
+pub(crate) fn workspace_triggers() -> String {
     let workspace_new = refresh_related(
         "SELECT NEW.agent UNION SELECT id FROM agents WHERE workspace = NEW.worktree_path",
     );
@@ -38,19 +44,35 @@ pub(crate) fn membership_index_migration() -> String {
         "SELECT OLD.agent UNION SELECT NEW.agent
          UNION SELECT id FROM agents WHERE workspace IN (OLD.worktree_path, NEW.worktree_path)",
     );
+    format!(
+        "CREATE TRIGGER organization_workspace_insert AFTER INSERT ON workspaces WHEN NEW.agent IS NOT NULL
+             BEGIN {workspace_new} END;
+         CREATE TRIGGER organization_workspace_update
+             AFTER UPDATE OF agent, worktree_path, repo_common_dir ON workspaces
+             WHEN OLD.agent IS NOT NEW.agent OR OLD.worktree_path IS NOT NEW.worktree_path
+               OR OLD.repo_common_dir IS NOT NEW.repo_common_dir
+             BEGIN {workspace_changed} END;
+         CREATE TRIGGER organization_workspace_delete AFTER DELETE ON workspaces
+             BEGIN {workspace_old} END;"
+    )
+}
+
+pub(crate) fn membership_index_migration() -> String {
+    let all = refresh("1");
+    let agent_new = refresh_related("SELECT NEW.id");
+    let agent_old = refresh_related("SELECT OLD.id");
+    let triggers = workspace_triggers();
     let overlay_new = refresh("agent = NEW.agent");
     let overlay_old = refresh("agent = OLD.agent");
     let overlay_changed = refresh("agent IN (OLD.agent, NEW.agent)");
     format!(
-        "CREATE VIEW organization_membership_source AS
-             SELECT a.id AS agent, {} AS project
-             FROM agents a LEFT JOIN chat_organization o ON o.agent = a.id;
-         CREATE TABLE organization_membership (
+        "CREATE TABLE organization_membership (
              agent INTEGER PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
              project TEXT
          ) WITHOUT ROWID;
          CREATE INDEX organization_membership_project ON organization_membership(project, agent);
          CREATE INDEX organization_workspace_borrowers ON agents(workspace) WHERE workspace IS NOT NULL;
+         {}
          {all}
          CREATE TRIGGER organization_agent_insert AFTER INSERT ON agents
              BEGIN {agent_new} END;
@@ -61,15 +83,7 @@ pub(crate) fn membership_index_migration() -> String {
              BEGIN {agent_new} END;
          CREATE TRIGGER organization_agent_delete AFTER DELETE ON agents
              BEGIN {agent_old} END;
-         CREATE TRIGGER organization_workspace_insert AFTER INSERT ON workspaces
-             BEGIN {workspace_new} END;
-         CREATE TRIGGER organization_workspace_update
-             AFTER UPDATE OF agent, worktree_path, repo_common_dir ON workspaces
-             WHEN OLD.agent IS NOT NEW.agent OR OLD.worktree_path IS NOT NEW.worktree_path
-               OR OLD.repo_common_dir IS NOT NEW.repo_common_dir
-             BEGIN {workspace_changed} END;
-         CREATE TRIGGER organization_workspace_delete AFTER DELETE ON workspaces
-             BEGIN {workspace_old} END;
+         {triggers}
          CREATE TRIGGER organization_overlay_insert AFTER INSERT ON chat_organization
              BEGIN {overlay_new} END;
          CREATE TRIGGER organization_overlay_update AFTER UPDATE OF agent, project_link ON chat_organization
@@ -86,6 +100,6 @@ pub(crate) fn membership_index_migration() -> String {
              BEGIN {all} END;
          CREATE TRIGGER organization_registration_delete AFTER DELETE ON project_registrations
              BEGIN {all} END;",
-        organization_group()
+        membership_source()
     )
 }

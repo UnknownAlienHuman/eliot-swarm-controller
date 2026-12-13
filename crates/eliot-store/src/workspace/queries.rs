@@ -1,5 +1,32 @@
 use super::*;
 
+impl TaskWorkspaceCustody {
+    /// Project the retained start and phase for Git and offline stand cleanup.
+    pub fn git_preparation(&self) -> Result<WorkspacePreparation> {
+        let input = self.preparation.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task Workspace preparation is missing",
+            )
+        })?;
+        let phase = match (self.state.as_str(), self.ready) {
+            ("reserved", false) => WorkspacePhase::Creating,
+            ("ready", true) => WorkspacePhase::Ready,
+            ("removed", _) => WorkspacePhase::Removed,
+            ("unknown", _) | ("reserved", true) | ("ready", false) => WorkspacePhase::Unknown,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task Attempt workspace state is invalid",
+                ));
+            }
+        };
+        Ok(input
+            .clone()
+            .bind(self.scope.execution_scope(), &self.scope.op_id, phase, 0))
+    }
+}
+
 pub(super) const WORKSPACE_COLUMNS: &str =
     "agent, target_generation, start_command_id, project, repo_path,
     repo_common_dir, requested_branch, base_ref, base_oid, worktree_path, frozen_setup,
@@ -113,7 +140,7 @@ pub(crate) fn load_workspace_by_path(
 ) -> Result<Option<WorkspacePreparation>> {
     connection
         .prepare_cached(&format!(
-            "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE worktree_path = ?1"
+            "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE agent IS NOT NULL AND worktree_path = ?1"
         ))
         .map_err(sql_error!())?
         .query_row([path], workspace_from_row)
@@ -235,7 +262,7 @@ impl Store {
         let total: i64 = self
             .connection
             .query_row(
-                "SELECT COUNT(*) FROM workspaces WHERE phase <> 'removed'",
+                "SELECT COUNT(*) FROM workspaces WHERE agent IS NOT NULL AND phase <> 'removed'",
                 [],
                 |row| row.get(0),
             )
@@ -394,7 +421,7 @@ impl Store {
                 .prepare(&format!(
                     "SELECT {WORKSPACE_COLUMNS},
                         (SELECT a.profile_snapshot FROM agents a WHERE a.id = workspaces.agent)
-                 AS profile_snapshot FROM workspaces ORDER BY agent"
+                 AS profile_snapshot FROM workspaces WHERE agent IS NOT NULL ORDER BY agent"
                 ))
                 .map_err(sql_error!())?;
             let mut rows = statement.query([]).map_err(sql_error!())?;
@@ -424,10 +451,8 @@ impl Store {
             }
         }
 
-        // Task Attempt worktrees are stored with the Attempt, not in the
-        // Agent-owned `workspaces` table. Read them through their owner module
-        // on this same read-only connection so private-stand cleanup sees the
-        // exact custody that admitted the stand worktree.
+        // Materialize Task start, stop and WIP evidence for the same Workspace rows.
+        prepare_offline_workspace_reader(&connection)?;
         let task_tables_exist = ["task_attempts", "task_attempt_custody"]
             .into_iter()
             .map(|table| {
@@ -530,37 +555,7 @@ impl Store {
                             "Task Attempt workspace definition does not match its custody",
                         ));
                     }
-                    let phase = match (custody.state.as_str(), custody.ready) {
-                        ("reserved", false) => WorkspacePhase::Creating,
-                        ("ready", true) => WorkspacePhase::Ready,
-                        ("removed", _) => WorkspacePhase::Removed,
-                        ("unknown", _) | ("reserved", true) | ("ready", false) => {
-                            WorkspacePhase::Unknown
-                        }
-                        _ => {
-                            return Err(Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "Task Attempt workspace state is invalid",
-                            ));
-                        }
-                    };
-                    let preparation = WorkspacePreparation {
-                        agent: custody.scope.attempt_id.clone(),
-                        target_generation: custody.scope.r#gen,
-                        start_command_id: custody.scope.op_id.clone(),
-                        project: input.project.clone(),
-                        repo_path: input.repo_path.clone(),
-                        repo_common_dir: input.repo_common_dir.clone(),
-                        requested_branch: input.requested_branch.clone(),
-                        base_ref: input.base_ref.clone(),
-                        base_oid: input.base_oid.clone(),
-                        worktree_path: input.worktree_path.clone(),
-                        frozen_setup: input.frozen_setup.clone(),
-                        phase,
-                        setup_index: 0,
-                        outcome: None,
-                        updated_at: 0,
-                    };
+                    let preparation = custody.git_preparation()?;
                     records.push(StandWorkspaceRecord {
                         preparation,
                         scratch: vec![".swarm".to_owned()],

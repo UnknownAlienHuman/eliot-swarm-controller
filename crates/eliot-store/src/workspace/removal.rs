@@ -313,23 +313,28 @@ pub(crate) fn require_workspace_removable(
             "worktree has not been quiet for the required removal period",
         ));
     }
+    // Exclude only the owner. Task workspaces have a NULL agent.
     let mut sources = connection
-        .prepare("SELECT agent,repo_path FROM workspaces WHERE agent <> ?1 AND phase <> 'removed' ORDER BY agent")
+        .prepare(
+            "SELECT agent,repo_path FROM workspaces
+             WHERE agent IS NOT ?1 AND phase <> 'removed' ORDER BY agent",
+        )
         .map_err(sql_error!())?;
     let sources = sources
         .query_map([parse_agent_id(&agent.id)?], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(sql_error!())?;
     for source in sources {
         let (dependent, source) = source.map_err(sql_error!())?;
         if managed_path_contains(&workspace.worktree_path, &source) {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                format!(
+            let message = match dependent {
+                Some(dependent) => format!(
                     "another retained worktree depends on this source repository; preserve its work and run swarm worktree remove a{dependent} first"
                 ),
-            ));
+                None => "A retained Task workspace depends on this source repository. Wait for Task workspace cleanup before removing this worktree.".to_owned(),
+            };
+            return Err(Error::new(ErrorCode::Busy, message));
         }
     }
     let mut inputs = connection
