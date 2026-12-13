@@ -3,7 +3,9 @@ use super::*;
 use context::{UNDISPATCHED_SWARM_NOTE_SQL, withdraw_swarm_notes_tx};
 use eliot_core::ErrorCode;
 use eliot_core::NativeChildActivityState;
-use eliot_core::api::{AgentTreeResponse, CleanupApplyRequest, CleanupPlan};
+use eliot_core::api::{AgentTreeResponse, CleanupApplyRequest, CleanupApplyResponse, CleanupPlan};
+
+type AgentDeleteAttempt = (CleanupApplyRequest, CleanupApplyResponse, Arc<Vec<String>>);
 
 fn delete_sql_error(error: rusqlite::Error, statement: &'static str) -> Error {
     if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
@@ -478,8 +480,9 @@ impl Store {
         outcome
     }
 
-    /// Recheck the inspected tree and reserve its agent.delete write before
-    /// the manager dispatches native or worktree cleanup.
+    /// Reserve the tree and admit its cleanup together. Before commit a
+    /// crash leaves neither receipt, so the original ID can start over.
+    /// After commit a retry must prove every effect from the frozen binding.
     pub fn reserve_agent_delete(
         &mut self,
         id: &str,
@@ -488,7 +491,7 @@ impl Store {
         expected: &[Agent],
         plan: &CleanupPlan,
         now: i64,
-    ) -> Result<Option<CleanupApplyRequest>> {
+    ) -> Result<Option<AgentDeleteAttempt>> {
         self.ensure_committed_reads()?;
         let payload = agent_delete_payload(agent, native_subtree_generation);
         if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
@@ -524,7 +527,7 @@ impl Store {
         plan: &CleanupPlan,
         now: i64,
         payload: &Value,
-    ) -> Result<Option<CleanupApplyRequest>> {
+    ) -> Result<Option<AgentDeleteAttempt>> {
         let digest = canonical::digest(payload)?;
         let tx = self
             .connection
@@ -564,8 +567,34 @@ impl Store {
         };
         let result = encode_json(&agent_delete_pending_value(&binding))?;
         insert_write_tx(&tx, id, "owner", "agent.delete", &digest, &result, now)?;
+        let attempt = if let Some(request) = binding.cleanup.into_request() {
+            request.validate()?;
+            validate_external_call_id(&tx, &request.id, now)?;
+            if write_exists(&tx, &request.id)? || command_binding(&tx, &request.id)?.is_some() {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "cleanup id is already in use",
+                ));
+            }
+            Self::retain_cleanup_plan_tx(&tx, "owner", plan, None, now)?;
+            let response = Self::admit_cleanup_apply_tx(
+                &tx,
+                "owner",
+                &request,
+                plan,
+                None,
+                now,
+                cleanup::CleanupAdmission::Explicit,
+            )?;
+            Some((request, response))
+        } else {
+            None
+        };
         commit_transaction(tx, &self.write_faulted)?;
-        Ok(binding.cleanup.into_request())
+        Ok(attempt.map(|(request, response)| {
+            let paths = self.track_cleanup_attempt(plan, &response);
+            (request, response, paths)
+        }))
     }
 
     /// Finish a reserved delete after external cleanup. The retained write,

@@ -4267,6 +4267,15 @@ why = "Cache and scratch cleanup share per-workspace custody with apply and work
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/cleanup/replay.rs"
+fate = "keep"
+stage = 0
+target = "store.md"
+take = "Frozen deletion binding and proof-only worktree reconciliation shared by both replay paths."
+why = "Reconcile frozen Agent deletion and cleanup receipts from the exact applied worktree command without admitting effects."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/command_children.rs"
 fate = "keep"
 stage = 0

@@ -24,8 +24,7 @@ impl Router {
         let plan = self
             .plan_agent_deletion(&agents, request.native_subtree)
             .await?;
-        let mut store = self.inner.store.lock().await;
-        let apply = store.reserve_agent_delete(
+        let started = self.inner.store.lock().await.reserve_agent_delete(
             &request.id,
             &request.agent,
             request.native_subtree_generation,
@@ -33,22 +32,13 @@ impl Router {
             &plan,
             now_ms(),
         )?;
-        let started = apply
-            .map(|apply| -> Result<_> {
-                store.retain_cleanup_plan("owner", &plan, now_ms())?;
-                let (_, response, attempt) =
-                    store.begin_cleanup_apply("owner", &apply, now_ms(), false)?;
-                Ok((apply, response, attempt))
-            })
-            .transpose();
-        drop(store);
 
         // After reserving the write, settle the operation even if the client
         // disconnects. The durable receipts fence effects across daemon exit.
         let router = self.clone();
         let outcome = tokio::spawn(async move {
             let result = async {
-                if let Some((apply, mut response, _attempt)) = started? {
+                if let Some((apply, mut response, _attempt)) = started {
                     router
                         .apply_cleanup_artifacts(
                             "owner",

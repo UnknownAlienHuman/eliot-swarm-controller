@@ -1,0 +1,179 @@
+//! Exact cleanup readback. Neither replay path can admit a fresh effect.
+use super::*;
+
+/// The outer delete owns only the identity of the work. The consumed plan
+/// and its existing apply receipt remain the authority for every effect.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AgentDeleteCleanup {
+    Empty,
+    Apply {
+        request: CleanupApplyRequest,
+        plan_digest: Vec<u8>,
+    },
+}
+
+pub(crate) fn unproven_agent_delete() -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        "Agent deletion has no matching settled cleanup proof",
+    )
+}
+
+impl AgentDeleteCleanup {
+    pub(crate) fn freeze(plan: &CleanupPlan) -> Result<Self> {
+        if plan.items.is_empty() {
+            return Ok(Self::Empty);
+        }
+        Ok(Self::Apply {
+            request: CleanupApplyRequest {
+                id: Ulid::generate().to_string(),
+                plan_id: plan.plan_id.clone(),
+                delete_remote: false,
+                artifacts: None,
+            },
+            plan_digest: canonical::digest_serializable(plan)?,
+        })
+    }
+
+    pub(crate) fn into_request(self) -> Option<CleanupApplyRequest> {
+        match self {
+            Self::Empty => None,
+            Self::Apply { request, .. } => Some(request),
+        }
+    }
+
+    /// A missing binding may be a legacy reservation or a restored snapshot.
+    /// Never infer non-admission from absence, or call begin_cleanup_apply here.
+    pub(crate) fn require_settled(&self, tx: &Transaction<'_>) -> Result<()> {
+        let Self::Apply {
+            request,
+            plan_digest,
+        } = self
+        else {
+            return Ok(());
+        };
+        let raw: String = tx
+            .query_row(
+                "SELECT body FROM cleanup_plans WHERE principal='owner' AND id=?1 AND apply_id=?2",
+                params![request.plan_id, request.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?
+            .ok_or_else(unproven_agent_delete)?;
+        let plan: CleanupPlan = serde_json::from_str(&raw).map_err(|_| unproven_agent_delete())?;
+        let mut response: CleanupApplyResponse = replay_cleanup_write(
+            tx,
+            "owner",
+            &request.id,
+            "cleanup.apply",
+            &canonical::digest_serializable(request)?,
+        )
+        .map_err(|error| match error.code {
+            ErrorCode::IdConflict | ErrorCode::SourceIntegrity => unproven_agent_delete(),
+            _ => error,
+        })?
+        .ok_or_else(unproven_agent_delete)?;
+        if request.delete_remote
+            || request.artifacts.is_some()
+            || plan.plan_id != request.plan_id
+            || plan.items.is_empty()
+            || plan.truncated
+            || canonical::digest_serializable(&plan)? != *plan_digest
+            || response.plan_id != request.plan_id
+            || response.id.is_some()
+            || response.state.is_some()
+            || response.items.len() != plan.items.len()
+        {
+            return Err(unproven_agent_delete());
+        }
+        reconcile_worktrees(tx, "owner", request, &plan, &mut response).map_err(
+            |error| match error.code {
+                ErrorCode::BadState | ErrorCode::SourceIntegrity => unproven_agent_delete(),
+                _ => error,
+            },
+        )?;
+        for (item, outcome) in plan.items.iter().zip(&response.items) {
+            if item.verdict != "safe"
+                || item.artifact.id != outcome.artifact_id
+                || outcome.outcome != "removed"
+                || confirmed_native_effects(
+                    item.native_cascade.as_deref().unwrap_or_default(),
+                    outcome,
+                )
+                .is_err()
+            {
+                return Err(unproven_agent_delete());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Only the exact Applied command and the matching removed workspace can
+/// close an unknown worktree item. Native items have no such command proof.
+pub(super) fn reconcile_worktrees(
+    tx: &Transaction<'_>,
+    principal: &str,
+    request: &CleanupApplyRequest,
+    plan: &CleanupPlan,
+    response: &mut CleanupApplyResponse,
+) -> Result<()> {
+    for (index, candidate) in plan.items.iter().enumerate() {
+        if candidate.artifact.kind != ArtifactKind::Worktree
+            || !response.items.get(index).is_some_and(|item| {
+                item.artifact_id == candidate.artifact.id
+                    && item.outcome == "unknown"
+                    && item.native_effects.is_empty()
+            })
+        {
+            continue;
+        }
+        let artifact = &candidate.artifact;
+        let id = cleanup_worktree_command_id(&request.id, &artifact.id)?;
+        // Resume advances the Agent and its workspace together, but leaves
+        // the artifact at its creation generation. Only the exact removal
+        // marker can bridge that gap. Older unmarked rows need an exact
+        // generation match, as before.
+        let applied: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM commands c
+                    JOIN agents a ON a.id=c.target AND a.generation=c.generation
+                    JOIN workspaces w ON w.agent=a.id AND w.target_generation=c.generation
+                    WHERE c.id=?1 AND c.principal=?2 AND c.target=?3
+                      AND c.verb='worktree.remove' AND c.state='applied'
+                      AND c.generation>=?4 AND w.worktree_path=?5 AND w.phase='removed'
+                      AND CASE WHEN json_valid(w.outcome) THEN
+                          json_extract(w.outcome,'$.command_id')=c.id
+                          OR (c.generation=?4 AND json_type(w.outcome,'$.command_id') IS NULL
+                              AND json_type(w.outcome,'$.stage') IS NULL)
+                      END
+                )",
+                params![
+                    id,
+                    principal,
+                    parse_agent_id(&artifact.agent)?,
+                    artifact.generation,
+                    artifact.path
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !applied {
+            continue;
+        }
+        let settled = CleanupItemOutcome {
+            native_effects: Vec::new(),
+            artifact_id: artifact.id.clone(),
+            outcome: "removed".to_owned(),
+            reason: None,
+            detail: None,
+            bytes_reclaimed: 0,
+        };
+        response.items[index] = settled.clone();
+        Store::settle_cleanup_item_tx(tx, principal, request, response, artifact, &settled)?;
+    }
+    Ok(())
+}

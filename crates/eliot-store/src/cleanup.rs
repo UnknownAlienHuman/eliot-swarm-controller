@@ -13,6 +13,13 @@ pub(crate) use reservations::{
 
 type ReservedCleanup = (CleanupPlan, CleanupApplyResponse, Option<Arc<Vec<String>>>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CleanupAdmission {
+    Explicit,
+    Job,
+    Automatic,
+}
+
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
 const MAX_CLEANUP_PLANS: i64 = 1_024;
@@ -259,108 +266,8 @@ pub enum CleanupJobReceipt {
     Bulk(CleanupJobStatus),
 }
 
-/// The outer delete owns only the identity of the work. The consumed plan
-/// and its existing apply receipt remain the authority for every effect.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum AgentDeleteCleanup {
-    Empty,
-    Apply {
-        request: CleanupApplyRequest,
-        plan_digest: Vec<u8>,
-    },
-}
-
-pub(super) fn unproven_agent_delete() -> Error {
-    Error::new(
-        ErrorCode::Unknown,
-        "Agent deletion has no matching settled cleanup proof",
-    )
-}
-
-impl AgentDeleteCleanup {
-    pub(super) fn freeze(plan: &CleanupPlan) -> Result<Self> {
-        if plan.items.is_empty() {
-            return Ok(Self::Empty);
-        }
-        Ok(Self::Apply {
-            request: CleanupApplyRequest {
-                id: Ulid::generate().to_string(),
-                plan_id: plan.plan_id.clone(),
-                delete_remote: false,
-                artifacts: None,
-            },
-            plan_digest: canonical::digest_serializable(plan)?,
-        })
-    }
-
-    pub(super) fn into_request(self) -> Option<CleanupApplyRequest> {
-        match self {
-            Self::Empty => None,
-            Self::Apply { request, .. } => Some(request),
-        }
-    }
-
-    /// Read only. begin_cleanup_apply also admits new work on a miss.
-    pub(super) fn require_settled(&self, tx: &Transaction<'_>) -> Result<()> {
-        let Self::Apply {
-            request,
-            plan_digest,
-        } = self
-        else {
-            return Ok(());
-        };
-        let raw: String = tx
-            .query_row(
-                "SELECT body FROM cleanup_plans WHERE principal='owner' AND id=?1 AND apply_id=?2",
-                params![request.plan_id, request.id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(unproven_agent_delete)?;
-        let plan: CleanupPlan = serde_json::from_str(&raw).map_err(|_| unproven_agent_delete())?;
-        let response: CleanupApplyResponse = replay_cleanup_write(
-            tx,
-            "owner",
-            &request.id,
-            "cleanup.apply",
-            &canonical::digest_serializable(request)?,
-        )
-        .map_err(|error| match error.code {
-            ErrorCode::IdConflict | ErrorCode::SourceIntegrity => unproven_agent_delete(),
-            _ => error,
-        })?
-        .ok_or_else(unproven_agent_delete)?;
-        if request.delete_remote
-            || request.artifacts.is_some()
-            || plan.plan_id != request.plan_id
-            || plan.items.is_empty()
-            || plan.truncated
-            || canonical::digest_serializable(&plan)? != *plan_digest
-            || response.plan_id != request.plan_id
-            || response.id.is_some()
-            || response.state.is_some()
-            || response.items.len() != plan.items.len()
-        {
-            return Err(unproven_agent_delete());
-        }
-        for (item, outcome) in plan.items.iter().zip(&response.items) {
-            if item.verdict != "safe"
-                || item.artifact.id != outcome.artifact_id
-                || outcome.outcome != "removed"
-                || confirmed_native_effects(
-                    item.native_cascade.as_deref().unwrap_or_default(),
-                    outcome,
-                )
-                .is_err()
-            {
-                return Err(unproven_agent_delete());
-            }
-        }
-        Ok(())
-    }
-}
+mod replay;
+pub(super) use replay::{AgentDeleteCleanup, unproven_agent_delete};
 
 /// An apply can read back its exact workspace command even after a crash
 /// between native removal and cleanup receipt settlement.
@@ -2451,6 +2358,21 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        Self::retain_cleanup_plan_tx(&tx, principal, plan, listing, now)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
+    pub(super) fn retain_cleanup_plan_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        plan: &CleanupPlan,
+        listing: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
         if plan.items.len()
             + plan
                 .items
@@ -2461,17 +2383,13 @@ impl Store {
         {
             return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
         let mut count: i64 = tx
             .query_row("SELECT COUNT(*) FROM cleanup_plans", [], |r| r.get(0))
             .map_err(sql_error!())?;
         if count >= MAX_CLEANUP_PLANS {
-            count -= prune_reclaimable_cleanup_plans_tx(&tx, now)?;
+            count -= prune_reclaimable_cleanup_plans_tx(tx, now)?;
             if count >= MAX_CLEANUP_PLANS {
-                let stranded = count_stranded_consumed_plans_tx(&tx)?;
+                let stranded = count_stranded_consumed_plans_tx(tx)?;
                 return Err(Error::new(
                     ErrorCode::Unavailable,
                     if stranded > 0 {
@@ -2484,7 +2402,7 @@ impl Store {
                 ));
             }
         }
-        let assignment_binding = project_assignment::coordination_binding(&tx, principal)?;
+        let assignment_binding = project_assignment::coordination_binding(tx, principal)?;
         let mut body = serde_json::to_value(plan)
             .map_err(|_| Error::new(ErrorCode::Internal, "cleanup plan cannot encode"))?;
         if let Some(listing) = listing {
@@ -2500,7 +2418,7 @@ impl Store {
             ],
         )
         .map_err(sql_error!())?;
-        commit_transaction(tx, &self.write_faulted)
+        Ok(())
     }
 
     pub fn cleanup_plan(&self, principal: &str, id: &str) -> Result<CleanupPlan> {
@@ -2578,7 +2496,12 @@ impl Store {
         now: i64,
         job: bool,
     ) -> Result<ReservedCleanup> {
-        self.reserve_cleanup_apply(principal, request, now, job, false)
+        let mode = if job {
+            CleanupAdmission::Job
+        } else {
+            CleanupAdmission::Explicit
+        };
+        self.reserve_cleanup_apply(principal, request, now, mode)
     }
 
     pub fn begin_automatic_cleanup_apply(
@@ -2586,7 +2509,7 @@ impl Store {
         request: &CleanupApplyRequest,
         now: i64,
     ) -> Result<ReservedCleanup> {
-        self.reserve_cleanup_apply("owner", request, now, false, true)
+        self.reserve_cleanup_apply("owner", request, now, CleanupAdmission::Automatic)
     }
 
     fn reserve_cleanup_apply(
@@ -2594,8 +2517,7 @@ impl Store {
         principal: &str,
         request: &CleanupApplyRequest,
         now: i64,
-        job: bool,
-        automatic: bool,
+        mode: CleanupAdmission,
     ) -> Result<ReservedCleanup> {
         self.ensure_writer_healthy()?;
         request.validate()?;
@@ -2625,35 +2547,13 @@ impl Store {
                 },
                 Err(error) => return Err(error),
             };
-            for (index, candidate) in plan.items.iter().enumerate() {
-                if candidate.artifact.kind != ArtifactKind::Worktree
-                    || response.items[index].outcome != "unknown"
-                {
-                    continue;
-                }
-                let artifact = &candidate.artifact;
-                let id = cleanup_worktree_command_id(&request.id, &artifact.id)?;
-                let Some(command) = self.get_command(&id)? else {
-                    continue;
-                };
-                if command.verb != "worktree.remove"
-                    || command.principal != principal
-                    || command.target.as_deref() != Some(artifact.agent.as_str())
-                    || command.generation != Some(artifact.generation)
-                    || command.state != CommandState::Applied
-                {
-                    continue;
-                }
-                let settled = CleanupItemOutcome {
-                    native_effects: Vec::new(),
-                    artifact_id: artifact.id.clone(),
-                    outcome: "removed".to_owned(),
-                    reason: None,
-                    detail: None,
-                    bytes_reclaimed: 0,
-                };
-                response.items[index] = settled.clone();
-                self.settle_cleanup_item(principal, request, &response, artifact, &settled)?;
+            if response.items.iter().any(|item| item.outcome == "unknown") {
+                let tx = self
+                    .connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sql_error!())?;
+                replay::reconcile_worktrees(&tx, principal, request, &plan, &mut response)?;
+                commit_transaction(tx, &self.write_faulted)?;
             }
             return Ok((plan, response, None));
         }
@@ -2671,6 +2571,27 @@ impl Store {
             plan.items = self.cleanup_listing_selection(principal, &plan, selected)?;
             selected_plan = Some(encode_json(&plan)?);
         }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        let response =
+            Self::admit_cleanup_apply_tx(&tx, principal, request, &plan, selected_plan, now, mode)?;
+        commit_transaction(tx, &self.write_faulted)?;
+        let paths = self.track_cleanup_attempt(&plan, &response);
+        Ok((plan, response, Some(paths)))
+    }
+
+    pub(super) fn admit_cleanup_apply_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        plan: &CleanupPlan,
+        selected_plan: Option<String>,
+        now: i64,
+        mode: CleanupAdmission,
+    ) -> Result<CleanupApplyResponse> {
+        let job = mode == CleanupAdmission::Job;
         let attempted =
             |item: &CleanupCandidate| item.verdict == "safe" && request.selects(&item.artifact.id);
         let mut response = CleanupApplyResponse {
@@ -2707,10 +2628,6 @@ impl Store {
                 })
                 .collect(),
         };
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
         let retained_binding: Option<String> = tx
             .query_row(
                 "SELECT assignment_binding FROM cleanup_plans WHERE id=?1",
@@ -2718,7 +2635,7 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql_error!())?;
-        if retained_binding != project_assignment::coordination_binding(&tx, principal)? {
+        if retained_binding != project_assignment::coordination_binding(tx, principal)? {
             return Err(Error::new(
                 ErrorCode::StaleAssignment,
                 "project assignment changed after cleanup planning",
@@ -2739,12 +2656,12 @@ impl Store {
         for (index, item) in plan.items.iter().enumerate() {
             if attempted(item)
                 && let Err(error) = require_workspace_unreserved(
-                    &tx,
+                    tx,
                     &item.artifact.path,
                     item.artifact.git.as_ref().map(|git| git.common.as_str()),
                 )
             {
-                if !automatic || error.code != ErrorCode::Busy {
+                if mode != CleanupAdmission::Automatic || error.code != ErrorCode::Busy {
                     return Err(error);
                 }
                 response.items[index].outcome = "skipped".to_owned();
@@ -2761,7 +2678,7 @@ impl Store {
                             "project cleanup requires Owner",
                         ));
                     }
-                    if prior_project_cleanup(&tx, &request.id, &item.artifact)? {
+                    if prior_project_cleanup(tx, &request.id, &item.artifact)? {
                         response.items[index].outcome = "skipped".to_owned();
                         response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
                     }
@@ -2787,9 +2704,9 @@ impl Store {
             // Fence every attempted artifact across new plans and daemon restarts.
             if attempted(item) {
                 if item.artifact.kind == ArtifactKind::Worktree
-                    && let Some(preparation) = workspace::load_workspace(&tx, agent)?
+                    && let Some(preparation) = workspace::load_workspace(tx, agent)?
                     && cleanup_path(&preparation.worktree_path) == cleanup_path(&item.artifact.path)
-                    && workspace::workspace_removal_fence_tx(&tx, agent, &preparation)?.is_some()
+                    && workspace::workspace_removal_fence_tx(tx, agent, &preparation)?.is_some()
                 {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
@@ -2838,7 +2755,7 @@ impl Store {
                         | ArtifactKind::DataDir
                         | ArtifactKind::Temp
                         | ArtifactKind::Other
-                ) && cleanup_root_has_descendants(&tx, &current)?
+                ) && cleanup_root_has_descendants(tx, &current)?
                 {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("registered_descendants".to_owned());
@@ -2874,7 +2791,7 @@ impl Store {
                         } else {
                             "unknown"
                         };
-                        transition_native_cascade_artifact(&tx, artifact, &artifact.state, after)?;
+                        transition_native_cascade_artifact(tx, artifact, &artifact.state, after)?;
                     }
                 }
                 if item.artifact.kind != ArtifactKind::Worktree {
@@ -2889,16 +2806,23 @@ impl Store {
             }
         }
         retain_write_tx(
-            &tx,
+            tx,
             &request.id,
             principal,
             "cleanup.apply",
-            &canonical::digest(&payload)?,
+            &canonical::digest_serializable(request)?,
             &serde_json::to_value(&response)
                 .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup response cannot encode"))?,
             now,
         )?;
-        commit_transaction(tx, &self.write_faulted)?;
+        Ok(response)
+    }
+
+    pub(super) fn track_cleanup_attempt(
+        &mut self,
+        plan: &CleanupPlan,
+        response: &CleanupApplyResponse,
+    ) -> Arc<Vec<String>> {
         let paths = Arc::new(
             plan.items
                 .iter()
@@ -2910,7 +2834,7 @@ impl Store {
         self.cleanup_attempts
             .retain(|attempt| attempt.strong_count() != 0);
         self.cleanup_attempts.push(Arc::downgrade(&paths));
-        Ok((plan, response, Some(paths)))
+        paths
     }
 
     /// Retirement planning gate for one artifact: quiescence first, then
@@ -3204,9 +3128,21 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        update_cleanup_receipt(&tx, principal, request, response)?;
+        Self::settle_cleanup_item_tx(&tx, principal, request, response, artifact, outcome)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
+    fn settle_cleanup_item_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        response: &CleanupApplyResponse,
+        artifact: &ArtifactView,
+        outcome: &CleanupItemOutcome,
+    ) -> Result<()> {
+        update_cleanup_receipt(tx, principal, request, response)?;
         if artifact.kind == ArtifactKind::NativeSession {
-            settle_native_cascade(&tx, principal, request, artifact, outcome)?;
+            settle_native_cascade(tx, principal, request, artifact, outcome)?;
         }
         if artifact.kind != ArtifactKind::Worktree || outcome.outcome == "removed" {
             let mut updated = artifact.clone();
@@ -3272,7 +3208,7 @@ impl Store {
                 ));
             }
         }
-        commit_transaction(tx, &self.write_faulted)
+        Ok(())
     }
 }
 

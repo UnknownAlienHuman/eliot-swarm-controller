@@ -221,6 +221,34 @@ An unknown process and an open runtime stream each kept the checkout with the sa
 
 ---
 
+### Agent deletion recovery
+
+**Windows recheck on 2026-12-13 after the restore fence landed.** A temporary Rust probe ran 18 SQLite restart cases on `58037531b` and 23 on the port (Store blobs `faa4eeb09`, `7e65d2457`, `96c6e48de` for the files below). Both early exits rolled back on the port. The original ID was admitted once and the next process kept the unresolved attempt fenced. Five cases returned `deleted` twice and 15 retained the Agent with `Unknown` twice. The additional restore check used a different checkout sharing the reserved Git common directory. Both attempts returned `Busy` without leaving a deletion receipt or plan. Swarm notes `01M9R9NXVRQN69PDBCAMMGDA31` (780725) and `01M9R9RHFATTWBB1D2DY7R62VJ` (780905) record the baseline and port results.
+
+**Measured on Windows, 2026-12-13, #2322 and #2323.** Temporary Rust probes ran six cases on base `8e4abb11ab5d71d7f0250199040c6dfaecd740ad` and 27 on the port. Each case used its own SQLite file, a stopped Agent and a registered artifact. After the first process exited, two successive processes reopened the Store and called `inspect_agent_delete` with the original ID and payload. Line references below use the port in `crates/eliot-store/src/` (Git blobs `73a598161` for agent_lifecycle.rs, `e66775dce` for cleanup.rs and `96c6e48de` for cleanup/replay.rs).
+
+| Interruption point | Base on reopen | Implementation on reopen |
+| --- | --- | --- |
+| Outer pending insert, before retaining the plan (`agent_lifecycle.rs:569`) | `Unknown`, no apply receipt | Forced exit 77. A fresh process found zero writes and zero plans, with the artifact still registered. Store admitted the original ID once. |
+| Plan retained, before inner admission (`agent_lifecycle.rs:579–581`) | `Unknown`, no apply receipt | Forced exit 78. The same zero-row and artifact checks passed and Store admitted the original ID once. In both exit cases, another restart after admission returned `Unknown` for the unresolved attempt. |
+| Exact `worktree.remove` Applied, workspace removed, inner item still unknown | `Unknown`, item unchanged | `deleted` on both reads. The original inner item became `removed` and the Agent row was gone. |
+| Inner item settled by `settle_cleanup_item`, before outer finish (#2279) | `deleted`, item removed | Same result on both reads. |
+
+On the base, exits 77 and 78 followed separate commits. The port used temporary exit hooks inside the transaction that commits at `agent_lifecycle.rs:593`. Both retries that admitted work returned a path reservation and left two receipts and one consumed plan. The other cases used exit 79 after preparing durable state, including seeded command and workspace rows where applicable.
+
+Five of the 27 cases returned `deleted` twice. In addition to the two above, ordinary `cleanup.apply` replay repaired the item without returning a new attempt token, a resumed Agent matched its generation 2 removal marker despite a generation 1 artifact, and a legacy unmarked workspace matched the artifact generation. Both callers use the same proof (`cleanup.rs:2555`, `cleanup/replay.rs:91,116–178`).
+
+All 20 controls retained the Agent and returned `Unknown` twice. The missing command and wrong generation also stayed unresolved on the base.
+
+| Negative controls | Cases |
+| --- | ---: |
+| Missing command or wrong derived ID, principal, generation, target, verb or state | 7 |
+| Wrong workspace branch, command marker, target generation or path, stale command after resume or resume without a marker | 6 |
+| Missing apply receipt, missing plan, changed plan digest, unresolved native item or admitted work without a result | 5 |
+| Pending snapshot with no inner evidence or with an unconsumed plan and no apply receipt | 2 |
+
+Swarm task notes record the base reproduction in `01M9R46R2SM73ZTR8P187J612V` (764490) and the port results in `01M9R49G36EBJ5Y4K9XM0DC5C8` (764724). The earlier run on `2944e4aa2` is recorded in `01M9QJ0MQPRSYG7RRNQ2X7SWHB` (730238) and `01M9QJ9PN0T9EREQJ2GK9JPHD1` (730596). These are Store restart measurements. No live harness, Git removal or production backup restore ran.
+
 ### Store open and migration receipts (STORE-2/6/7), 2026-12-12
 
 Measured on Windows with rusqlite 0.43.0 and SQLite 3.54.1. A temporary Rust probe ran against frozen base `87508bd66` and candidate `a4af6ccb1`. The base's `Store::open` migrated a fresh file to v208 in WAL mode with 205 receipts (90, 93 and 177 are unused). After setting the retention watermark to 17 and closing SQLite, each run used separate copies of that same file. Each deletion removed one row from `schema_migrations`, leaving 204 receipts and a maximum of 208.
