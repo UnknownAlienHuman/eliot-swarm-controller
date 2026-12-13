@@ -245,15 +245,6 @@ async fn run_with_update(
     let daemon_lock = data_dir.acquire_daemon_lock()?;
     #[cfg(windows)]
     drop(startup);
-    if let Some(attempt) = attempt {
-        crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
-        let identity = crate::build_identity::current();
-        crate::update_backup::record_update_candidate_attempt(
-            data_dir.path(),
-            attempt,
-            identity.executable_sha256.as_deref(),
-        )?;
-    }
     removed.extend(crate::skill::materialize(data_dir.path())?);
     // The log must be initialized before the periodic checks can report.
     // Plugin and worktree parents can wait for the first live check.
@@ -267,6 +258,7 @@ async fn run_with_update(
         &data_dir,
         &daemon_lock,
         build_identity.executable_sha256.as_deref(),
+        attempt,
     )
     .map_err(|error| {
         Error::new(
@@ -275,6 +267,14 @@ async fn run_with_update(
         )
         .with_where("update.rollback.store_replacement")
     })?;
+    if let Some(attempt) = attempt {
+        crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
+        crate::update_backup::record_update_candidate_attempt(
+            data_dir.path(),
+            attempt,
+            build_identity.executable_sha256.as_deref(),
+        )?;
+    }
     // Reclaim sealed update backups no pending restore or retained rollback
     // can consume. A leftover backup must never gate startup, so sweep
     // failures are only logged.
@@ -435,7 +435,14 @@ async fn run_owned(
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
-    let runtime = initialize_runtime(data_dir, policy, daemon_config, agent_mcp_url).await?;
+    let runtime = initialize_runtime(
+        data_dir,
+        policy,
+        daemon_config,
+        agent_mcp_url,
+        attempt.is_some(),
+    )
+    .await?;
     runtime
         .router
         .report_acl_repairs(&runtime.policy, removed)
@@ -447,6 +454,7 @@ async fn run_owned(
 
 /// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
+    conversion_backup: Option<String>,
     store: crate::rpc_latency::StoreHandle,
     router: Router,
     workspaces: crate::workspaces::WorkspaceManager,
@@ -489,6 +497,7 @@ async fn initialize_runtime(
     policy: Arc<SecretPolicy>,
     daemon_config: crate::config::DaemonConfig,
     agent_mcp_url: Option<String>,
+    rollback: bool,
 ) -> Result<DaemonRuntime> {
     let store_path = data_dir.path().join("eliot.db");
     crate::platform::data_dir::validate_store_files(data_dir.path())?;
@@ -496,15 +505,32 @@ async fn initialize_runtime(
     // Open and migrate SQLite on a blocking worker before starting admission.
     let open_path = store_path.clone();
     let open_policy = policy.clone();
-    let mut store = tokio::task::spawn_blocking(move || {
-        eliot_store::Store::open_with_observer(&open_path, |phase| {
-            let code = match phase {
-                eliot_store::StoreOpenPhase::ConnectionOpened => "daemon.store_connection_opened",
-                eliot_store::StoreOpenPhase::PragmasApplied => "daemon.store_pragmas_applied",
-                eliot_store::StoreOpenPhase::Migrated => "daemon.store_migrated",
-            };
-            logging::record(&open_policy, code, &[], None);
-        })
+    let root = data_dir.path().to_owned();
+    let (mut store, conversion_backup) = tokio::task::spawn_blocking(move || {
+        let mut backup = None;
+        let store = eliot_store::Store::open_with_observer(
+            &open_path,
+            |phase| {
+                let code = match phase {
+                    eliot_store::StoreOpenPhase::ConnectionOpened => {
+                        "daemon.store_connection_opened"
+                    }
+                    eliot_store::StoreOpenPhase::PragmasApplied => "daemon.store_pragmas_applied",
+                    eliot_store::StoreOpenPhase::Migrated => "daemon.store_migrated",
+                };
+                logging::record(&open_policy, code, &[], None);
+            },
+            |store, source| {
+                let plan = crate::update_backup::UpdatePlan::new(
+                    source,
+                    eliot_store::Store::SCHEMA_VERSION,
+                    rollback,
+                )?;
+                backup = plan.before_migration(&root, store)?;
+                Ok(())
+            },
+        )?;
+        Ok::<_, Error>((store, backup))
     })
     .await
     .map_err(|error| {
@@ -600,7 +626,8 @@ async fn initialize_runtime(
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
     store.require_legacy_journal_drained()?;
-    let converted = crate::work_truth::retire_legacy_agent_journals(data_dir.path()).await?;
+    let converted =
+        crate::work_truth::legacy_agent_journal_conversion(data_dir.path(), true).await?;
     if converted != 0 {
         logging::record(
             &policy,
@@ -779,6 +806,7 @@ async fn initialize_runtime(
         store.set_hierarchy_limits(daemon_config.limits)?;
     }
     Ok(DaemonRuntime {
+        conversion_backup,
         store,
         router,
         workspaces,
@@ -800,6 +828,7 @@ async fn spawn_workers(
     attempt: Option<&str>,
 ) -> Result<DaemonSupervision> {
     let DaemonRuntime {
+        conversion_backup,
         store,
         router,
         workspaces,
@@ -826,6 +855,16 @@ async fn spawn_workers(
         )?
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
+    if let Some(id) = conversion_backup
+        && let Err(error) = crate::update_backup::discard_update_backup(data_dir.path(), &id)
+    {
+        logging::record(
+            &policy,
+            "daemon.conversion_backup_retained",
+            &[("id", &id)],
+            Some(&error),
+        );
+    }
 
     let cloud_mcp_shutdown = CancellationToken::new();
     let mut cloud_mcp_tasks = JoinSet::new();

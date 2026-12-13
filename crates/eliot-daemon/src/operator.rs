@@ -32,7 +32,7 @@ pub use crate::stand_cleanup::{
 pub use crate::update_backup::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION,
     LEGACY_WORKTREE_ACL_READER_BYTES, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, check_rollback_readers, check_update_store_copy,
+    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, check_rollback_readers, check_update_store_copy,
     copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
     lock_update_publication, restore_update_backup, update_backup_path, verify_update_backup,
     verify_update_unpublished,
@@ -47,13 +47,27 @@ pub use eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES;
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
 pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = Store::RESTART_CONTINUATION_BRIEF_SCHEMA;
 
-/// Before quiescing, check the live Store and any backups needed by journal conversion.
-pub async fn require_update_journal_drain(root: &Path) -> Result<()> {
-    let data = DataDir::open_existing(root)?;
-    ProjectionReaders::new(data.path().join("eliot.db"))
-        .read(Store::require_legacy_journal_drained)
-        .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
-    crate::work_truth::check_legacy_agent_journal_backups(data.path()).await
+impl UpdatePlan {
+    /// Plan against the serving Store while the old daemon can still drain it.
+    pub async fn upgrade(root: &Path, previous: i64, candidate: i64) -> Result<Self> {
+        let data = DataDir::open_existing(root)?;
+        let plan = ProjectionReaders::new(data.path().join("eliot.db"))
+            .read(|store| {
+                let source = store.recorded_schema_version()?;
+                if source != previous {
+                    return Err(Error::new(
+                        ErrorCode::InvalidStore,
+                        "running release and Store schema disagree",
+                    ));
+                }
+                let plan = Self::new(source, candidate, true)?;
+                store.require_legacy_journal_drained()?;
+                Ok(plan)
+            })
+            .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
+        crate::work_truth::legacy_agent_journal_conversion(data.path(), false).await?;
+        Ok(plan)
+    }
 }
 
 pub fn continue_after_restart(path: &Path) -> Result<bool> {
@@ -160,16 +174,6 @@ pub fn data_dirs_match(left: &Path, right: &Path) -> bool {
 
 pub fn lock_offline(path: &Path) -> Result<DaemonLock> {
     DataDir::open_existing(path)?.acquire_offline_daemon_lock()
-}
-
-/// Convert drained journal refs while the Store is offline, for preflight before deployment.
-pub async fn retire_legacy_agent_journals(path: &Path) -> Result<usize> {
-    require_local_store_owner("retire legacy Agent journals")?;
-    let data = DataDir::open_existing(path)?;
-    let _lock = data.acquire_offline_daemon_lock()?;
-    crate::platform::data_dir::validate_store_files(data.path())?;
-    Store::open_read_only(&data.path().join("eliot.db"))?.require_legacy_journal_drained()?;
-    crate::work_truth::retire_legacy_agent_journals(data.path()).await
 }
 
 #[cfg(windows)]

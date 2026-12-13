@@ -30,6 +30,12 @@ pub(crate) struct RestartLease {
     pub(crate) deadline: tokio::time::Instant,
 }
 
+impl RestartLease {
+    pub(crate) fn active(&self, now: Instant) -> bool {
+        now < self.expires
+    }
+}
+
 pub(crate) fn update_launch_refusal() -> Error {
     Error::new(
         ErrorCode::DaemonUpdateInProgress,
@@ -209,7 +215,7 @@ pub(crate) fn preflight_command_submission(
             && restart_lease.lock_recover().as_ref().is_some_and(|lease| {
                 preparation.as_str() == Some(lease.id.as_str())
                     && lease.lossless
-                    && lease.expires > Instant::now()
+                    && lease.active(Instant::now())
             }))
     {
         return Err(Error::new(
@@ -280,7 +286,7 @@ fn restart_send_preparation(
     restart_lease
         .lock_recover()
         .as_ref()
-        .filter(|lease| lease.lossless)
+        .filter(|lease| lease.lossless && lease.active(Instant::now()))
         .map(|lease| lease.id.clone())
 }
 

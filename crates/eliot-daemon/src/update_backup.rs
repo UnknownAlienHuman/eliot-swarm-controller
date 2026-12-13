@@ -774,6 +774,70 @@ pub(crate) fn copy_store_to_private_root(
     update_backup_path(target.path(), id)
 }
 
+/// A replacement can roll back before publication even at the same schema.
+/// A direct start only needs a new snapshot for an existing Store conversion.
+pub enum UpdatePlan {
+    Start,
+    Convert,
+    Replace { schema_conversion: bool },
+}
+
+impl UpdatePlan {
+    pub(crate) fn new(source: i64, target: i64, rollback: bool) -> Result<Self> {
+        if source > target {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Store downgrade refused: replacement schema {target} is older than current schema {source}"
+                ),
+            ));
+        }
+        let schema_conversion = source != 0 && source < target;
+        Ok(if rollback {
+            if source == 0 {
+                return Err(restore_gap(
+                    "update candidate cannot initialize an empty Store",
+                ));
+            }
+            Self::Replace { schema_conversion }
+        } else if schema_conversion {
+            Self::Convert
+        } else {
+            Self::Start
+        })
+    }
+
+    pub fn schema_conversion(&self) -> bool {
+        matches!(
+            self,
+            Self::Convert
+                | Self::Replace {
+                    schema_conversion: true
+                }
+        )
+    }
+
+    pub fn needs_backup(&self) -> bool {
+        !matches!(self, Self::Start)
+    }
+
+    // The updater owns its sealed pair through health settlement. A direct
+    // conversion owns a temporary pair through endpoint publication.
+    pub(crate) fn before_migration(&self, root: &Path, store: &Store) -> Result<Option<String>> {
+        if !matches!(self, Self::Convert) {
+            return Ok(None);
+        }
+        if existing_store_file(&root.join(RUNTIME_RESTORE))? {
+            return Err(restore_gap(
+                "finish Runtime restore with the original release before migrating the Store",
+            ));
+        }
+        let id = ulid::Ulid::generate().to_string();
+        create(root, &id, store)?;
+        Ok(Some(id))
+    }
+}
+
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
     point.verify_config_backup(root)
@@ -2196,11 +2260,13 @@ pub(crate) fn resume_store_replacement(
     data: &DataDir,
     lock: &DaemonLock,
     release_sha256: Option<&str>,
+    attempt: Option<&str>,
 ) -> Result<()> {
     data.check_lock(lock)?;
     let root = data.path();
     if let Some(intent) = read_store_replacement(root)? {
-        if !eliot_core::is_lowercase_hex(&intent.previous_release_sha256, 64)
+        if attempt.is_some()
+            || !eliot_core::is_lowercase_hex(&intent.previous_release_sha256, 64)
             || release_sha256 != Some(intent.previous_release_sha256.as_str())
         {
             return Err(restore_gap(
@@ -2211,6 +2277,11 @@ pub(crate) fn resume_store_replacement(
     }
     let marker = root.join(RUNTIME_RESTORE);
     if existing_store_file(&marker)? {
+        if attempt.is_some() {
+            return Err(restore_gap(
+                "finish the pending Runtime restore before starting another update",
+            ));
+        }
         let id = read_runtime_restore_id(&marker)?;
         if existing_store_file(&update_backup_path(root, &id)?)? {
             return Err(restore_gap(

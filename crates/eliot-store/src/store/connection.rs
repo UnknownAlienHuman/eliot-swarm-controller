@@ -300,7 +300,7 @@ pub enum StoreOpenPhase {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_observer(path, |_| {})
+        Self::open_with_observer(path, |_| {}, |_, _| Ok(()))
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -366,7 +366,11 @@ impl Store {
         })
     }
 
-    pub fn open_with_observer<F>(path: &Path, mut on_phase: F) -> Result<Self>
+    pub fn open_with_observer<F>(
+        path: &Path,
+        mut on_phase: F,
+        before_migration: impl FnOnce(&Store, i64) -> Result<()>,
+    ) -> Result<Self>
     where
         F: FnMut(StoreOpenPhase),
     {
@@ -469,7 +473,7 @@ impl Store {
             remote_access_grant_policy: None,
             delegated_task_fence: None,
         };
-        store.migrate()?;
+        store.migrate(before_migration)?;
         // The project-only index orders peers by rowid for FIFO head reads.
         // The older (project, id) index orders by caller-supplied ID instead.
         store

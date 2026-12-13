@@ -6,6 +6,10 @@ const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
 impl RestartLease {
+    fn holds(&self, id: &str, now: tokio::time::Instant) -> bool {
+        self.id == id && self.active(now)
+    }
+
     fn new(id: String, drain_seconds: Option<u64>) -> Self {
         let now = tokio::time::Instant::now();
         let deadline = now
@@ -23,7 +27,7 @@ impl RestartLease {
     }
 
     fn refresh(&mut self, now: tokio::time::Instant) {
-        if self.lossless && now < self.expires {
+        if self.lossless && self.active(now) {
             self.expires = (now + RESTART_LEASE).min(self.deadline);
         }
     }
@@ -280,8 +284,7 @@ impl Router {
                 .as_mut()
                 .filter(|lease| {
                     self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
-                        && lease.id == restart_id
-                        && now < lease.expires
+                        && lease.holds(restart_id, now)
                 })
                 .ok_or_else(|| {
                     Error::new(
@@ -388,7 +391,7 @@ impl Router {
             {
                 let now = tokio::time::Instant::now();
                 lease.refresh(now);
-                lease.lossless && now < lease.expires
+                lease.lossless && lease.active(now)
             } else {
                 false
             }
@@ -426,11 +429,14 @@ impl Router {
         let mut lease = self.inner.restart_lease.lock_recover();
         let mode = self.inner.mode.load(Ordering::SeqCst);
         let action = request.mode;
+        let holds_preparation = || {
+            mode == MODE_QUIESCE
+                && lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.holds(&request.id, tokio::time::Instant::now()))
+        };
         if action == ShutdownMode::PrepareRestart {
-            if mode != MODE_OPEN
-                && !(mode == MODE_QUIESCE
-                    && lease.as_ref().is_some_and(|lease| lease.id == request.id))
-            {
+            if mode != MODE_OPEN && !holds_preparation() {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "daemon admission is already closed",
@@ -440,7 +446,7 @@ impl Router {
             || lease.as_ref().is_none_or(|lease| {
                 request.restart_id.as_deref() != Some(lease.id.as_str())
                     || (action == ShutdownMode::Restart
-                        && tokio::time::Instant::now() >= lease.expires)
+                        && !lease.active(tokio::time::Instant::now()))
             })
         {
             return Err(Error::new(
@@ -516,13 +522,7 @@ impl Router {
         };
         // A retained preparation receipt proves only the original mutation.
         // Do not report a live fence after expiry, cancellation, or restart.
-        if action == ShutdownMode::PrepareRestart
-            && !admission.is_new
-            && (mode != MODE_QUIESCE
-                || lease.as_ref().is_none_or(|lease| {
-                    lease.id != request.id || tokio::time::Instant::now() >= lease.expires
-                }))
-        {
+        if action == ShutdownMode::PrepareRestart && !admission.is_new && !holds_preparation() {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "the retained restart preparation no longer holds the admission fence; use a new preparation ID",
@@ -577,7 +577,7 @@ impl Router {
             let Some(lease) = current.as_ref().filter(|lease| lease.id == id) else {
                 return;
             };
-            if tokio::time::Instant::now() < lease.expires {
+            if lease.active(tokio::time::Instant::now()) {
                 expires = lease.expires;
                 continue;
             }

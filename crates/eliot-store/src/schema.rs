@@ -57,8 +57,8 @@ const TASK_DEFINITIONS_VERSION: i64 = 163;
 const ROUTE_QUALIFICATION_VERSION: i64 = 164;
 const TASK_EXECUTION_VERSION: i64 = 165;
 const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
-const TASK_CONTROL_LOG_VERSION: i64 = 167;
-const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
+pub(super) const TASK_CONTROL_LOG_VERSION: i64 = 167;
+pub(super) const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
 const TASK_BUDGET_VERSION: i64 = 170;
 const TASK_CHECK_RUNS_VERSION: i64 = 171;
@@ -102,7 +102,7 @@ const TASK_MAIL_VERSION: i64 = 209;
 const WORKSPACE_VERSION: i64 = 210;
 const PUBLICATION_GATE_VERSION: i64 = 211;
 
-pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
+pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema
@@ -113,17 +113,19 @@ pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(sql_error!())?;
-    if !has_versions
-        || checked_schema_version(connection)
+    let version = if has_versions {
+        checked_schema_version(connection)
             .map_err(|error| error.with_where("store.open_read_only.schema"))?
-            == 0
-    {
+    } else {
+        0
+    };
+    if version == 0 {
         return Err(Error::new(
             ErrorCode::InvalidStore,
             "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
         ).with_where("store.open_read_only.schema"));
     }
-    Ok(())
+    Ok(version)
 }
 
 // Only a verified prefix can drive the ordered migration steps. A missing receipt
@@ -195,7 +197,15 @@ impl Store {
 
     pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = RESTART_CONTINUATION_BRIEF_VERSION;
 
-    pub(super) fn migrate(&mut self) -> Result<()> {
+    pub fn recorded_schema_version(&self) -> Result<i64> {
+        self.ensure_committed_reads()?;
+        checked_schema_version(&self.connection)
+    }
+
+    pub(super) fn migrate(
+        &mut self,
+        before_migration: impl FnOnce(&Store, i64) -> Result<()>,
+    ) -> Result<()> {
         self.connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -203,7 +213,9 @@ impl Store {
                  );",
             )
             .map_err(sql_error!())?;
-        let current = checked_schema_version(&self.connection)?;
+        let current = self.recorded_schema_version()?;
+        // Use the same verified receipt prefix for the restore point and the SQL.
+        before_migration(self, current)?;
         macro_rules! migrate {
             ($version:ident => $sql:expr $(,)?) => {
                 if current < $version {
