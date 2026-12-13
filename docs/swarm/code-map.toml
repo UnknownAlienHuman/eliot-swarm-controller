@@ -3922,7 +3922,7 @@ target = "runtime.md"
 take = "Verify exact session and idle state with adapter-proven terminal evidence; unresolved native input stays fenced."
 why = "Codex and Muse use the existing helper during native session recovery."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse ResumePreflight verification after proven family exit. Preserve exact native session compatibility and avoid automatic reuse of unresolved native input.", refs = ["crates/eliot-plugin/src/resume.rs:25", "crates/eliot-plugin/src/resume.rs:62", "plugins/codex/src/host.rs:4801", "plugins/muse/src/host.rs:2885"] }]
+edits = [{ stage = 6, what = "Reuse ResumePreflight verification after proven family exit. Preserve exact native session compatibility and avoid automatic reuse of unresolved native input.", refs = ["crates/eliot-plugin/src/resume.rs:25", "crates/eliot-plugin/src/resume.rs:62", "plugins/codex/src/host.rs:4801", "plugins/muse/src/host/history.rs:208"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/settle.rs"
@@ -6589,6 +6589,15 @@ src = "checked"
 
 [[entry]]
 path = "plugins/muse/src/host.rs"
+fate = "rewrite"
+stage = 12
+target = "plugins/muse-code.md"
+take = "Muse host module wiring and existing entry points"
+why = "Keep the host boundary while replacing the Muse-specific adapter at stage 12"
+src = "checked"
+
+[[entry]]
+path = "plugins/muse/src/host/"
 fate = "rewrite"
 stage = 12
 target = "plugins/muse-code.md"
