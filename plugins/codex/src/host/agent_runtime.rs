@@ -236,24 +236,13 @@ pub(super) fn runtime_connection_closed(_: watch::error::RecvError) -> Error {
 }
 
 impl CodexPlugin {
-    pub(super) async fn start_agent_runtime_monitor(
+    pub(super) fn start_agent_runtime_monitor(
         &self,
         params: &AgentStartParams,
-        retained: Option<eliot_plugin::peer::journal::Journal>,
-    ) -> Result<Option<AgentDeadlineGuard>> {
-        let Some(limits) = params.deadlines else {
-            return Ok(None);
-        };
-        let journal = match retained {
-            Some(journal) => journal,
-            None => self.open_agent_runtime_journal(params).await?,
-        };
-        let daemon = self.daemon_peer.clone().ok_or_else(|| {
-            Error::new(
-                ErrorCode::TransportClosed,
-                "Codex daemon connection monitor is missing",
-            )
-        })?;
+        journal: eliot_plugin::peer::journal::Journal,
+        daemon: watch::Receiver<Option<PeerClient>>,
+    ) -> Option<AgentDeadlineGuard> {
+        let limits = params.deadlines?;
         let (activity, observed) = watch::channel(events::AgentDeadlineActivity::Idle);
         let (closed, dispatch_closed) = watch::channel(false);
         let start_op_id = params.command_id.clone();
@@ -263,11 +252,11 @@ impl CodexPlugin {
             closed.send_replace(true);
             result
         });
-        Ok(Some(AgentDeadlineGuard {
+        Some(AgentDeadlineGuard {
             activity,
             dispatch_closed,
             worker,
-        }))
+        })
     }
 
     pub(super) async fn open_agent_runtime_journal(

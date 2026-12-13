@@ -171,6 +171,7 @@ struct AgentOffer {
 
 #[derive(Clone, Default)]
 pub struct AgentPublicationState {
+    acknowledged: u64,
     receipt: Option<(u64, Result<BatchAck>)>,
     failure: Option<Error>,
 }
@@ -506,9 +507,9 @@ impl CommitSink {
         });
     }
 
-    /// Select publication once, before this Agent starts reading source events.
-    /// Older pending frames stay under the original synchronous path.
-    pub async fn start_agent_publication_if_empty(
+    /// Start the sole FIFO before reading native frames. Never bypass an
+    /// unresolved journal prefix by switching to synchronous publication.
+    pub fn start_agent_publication(
         &mut self,
         wire_budget: std::time::Duration,
     ) -> Option<watch::Receiver<AgentPublicationState>> {
@@ -516,12 +517,6 @@ impl CommitSink {
             return Some(publication.state.clone());
         }
         let source = self.agent_journal.as_ref()?.clone();
-        if !matches!(
-            tokio::time::timeout(wire_budget, source.journal.is_settled()).await,
-            Ok(Ok(true))
-        ) {
-            return None;
-        }
         let sink = Self::new(self.client.clone(), self.credential.clone());
         let (offer, offers) = watch::channel(AgentOffer::default());
         let (state, report) = watch::channel(AgentPublicationState::default());
@@ -541,19 +536,45 @@ impl CommitSink {
         Some(report)
     }
 
-    /// A well-formed commentary message may be acknowledged later. Other
-    /// batches, including control/terminal frames, must wait for their receipt.
-    pub(crate) async fn retain_agent_commentary(
+    /// Capture a prefix for a command caller without stalling the native reader.
+    pub fn publication_barrier(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        let target = self
+            .agent_publication
+            .as_ref()
+            .map(|publisher| (publisher.offer.borrow().through, publisher.state.clone()));
+        async move {
+            let Some((through, mut state)) = target else {
+                return Ok(());
+            };
+            let report = state
+                .wait_for(|report| report.acknowledged >= through || report.failure.is_some())
+                .await
+                .map_err(|_| Error::new(ErrorCode::Unknown, "Runtime source publisher closed"))?;
+            if report.acknowledged >= through {
+                Ok(())
+            } else {
+                Err(report
+                    .failure
+                    .clone()
+                    .expect("publisher failed before the barrier"))
+            }
+        }
+    }
+
+    /// An observation carries no inline decision. Only the journal owns its bytes.
+    pub(crate) async fn record_agent_batch(
         &mut self,
         mut batch: SourceBatch,
         deadline: Instant,
-    ) -> Result<bool> {
-        if !is_agent_commentary(&batch) {
-            return Err(Error::new(ErrorCode::Internal, "not a commentary batch"));
-        }
-        let (Some(source), Some(publication)) = (&self.agent_journal, &self.agent_publication)
-        else {
-            return require_no_refused_fields(&self.commit(batch, deadline).await?).map(|()| false);
+    ) -> Result<Option<BatchAck>> {
+        let (Some(source), Some(publication), true) = (
+            &self.agent_journal,
+            &self.agent_publication,
+            is_agent_observation(&batch),
+        ) else {
+            let ack = self.commit(batch, deadline).await?;
+            require_no_refused_fields(&ack)?;
+            return Ok(Some(ack));
         };
         if let Some(error) = publication.state.borrow().failure.clone() {
             return Err(error);
@@ -564,7 +585,7 @@ impl CommitSink {
             through: frame,
             wait: None,
         });
-        Ok(true)
+        Ok(None)
     }
 
     async fn retain_for_publication(
@@ -630,7 +651,7 @@ impl CommitSink {
                         ));
                     }
                     expected
-                } else if is_agent_commentary(&batch) {
+                } else if is_agent_observation(&batch) {
                     AgentAckExpectation::from_batch(&batch)
                 } else {
                     // A prior process did not retain the pre-redaction
@@ -647,9 +668,14 @@ impl CommitSink {
                         "Runtime Agent journal batch digest changed",
                     ));
                 }
-                let deadline = Instant::now() + wire_budget;
                 let ack = self
-                    .publish_with_recovery(Some((source, frame)), digest, params, deadline)
+                    .publish_with_recovery(
+                        Some((source, frame)),
+                        digest,
+                        params,
+                        Instant::now() + wire_budget,
+                        Some(wire_budget),
+                    )
                     .await;
                 match ack {
                     Ok(ack) => {
@@ -666,11 +692,15 @@ impl CommitSink {
                             }
                             return Err(error);
                         }
-                        if waiting {
-                            state.send_modify(|state| state.receipt = Some((frame, Ok(ack))));
-                        } else {
+                        if !waiting {
                             require_no_refused_fields(&ack)?;
                         }
+                        state.send_modify(|state| {
+                            state.acknowledged = frame;
+                            if waiting {
+                                state.receipt = Some((frame, Ok(ack)));
+                            }
+                        });
                     }
                     Err(error)
                         if waiting
@@ -738,16 +768,19 @@ impl CommitSink {
                 through: frame,
                 wait: Some((digest, expected)),
             });
-            let state = state
-                .wait_for(|state| {
+            let state = timeout_at(
+                deadline,
+                state.wait_for(|state| {
                     state
                         .receipt
                         .as_ref()
                         .is_some_and(|(delivered, _)| *delivered == frame)
                         || state.failure.is_some()
-                })
-                .await
-                .map_err(|_| Error::new(ErrorCode::Unknown, "Runtime source publisher closed"))?;
+                }),
+            )
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unknown, "Runtime source barrier timed out"))?
+            .map_err(|_| Error::new(ErrorCode::Unknown, "Runtime source publisher closed"))?;
             return match &state.receipt {
                 Some((delivered, receipt)) if *delivered == frame => receipt.clone(),
                 _ => Err(Error::new(
@@ -761,7 +794,7 @@ impl CommitSink {
                 let (frame, digest, params) =
                     Self::retain_producer_agent_batch(source, batch).await?;
                 let ack = self
-                    .publish_with_recovery(Some((source, frame)), digest, params, deadline)
+                    .publish_with_recovery(Some((source, frame)), digest, params, deadline, None)
                     .await?;
                 (ack, Some((&source.journal, frame, digest)))
             }
@@ -793,6 +826,12 @@ impl CommitSink {
             if policy.contains_native_secret(&event.native_id)
                 || policy.contains_native_secret(&event.kind)
                 || policy.contains_native_key(&event.data)
+                || (event.kind == "request.opened"
+                    && ["request_id", "turn_id"].iter().any(|key| {
+                        event.data[*key]
+                            .as_str()
+                            .is_some_and(|id| policy.contains_native_secret(id))
+                    }))
             {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -813,6 +852,7 @@ impl CommitSink {
         digest: [u8; 32],
         mut params: Value,
         deadline: Instant,
+        background_budget: Option<Duration>,
     ) -> Result<BatchAck> {
         let mut daemon = agent.map(|(source, frame)| {
             params["runtime_source_frame"] = Value::from(frame);
@@ -822,16 +862,25 @@ impl CommitSink {
         let attached = |peer: &Option<PeerClient>| peer.as_ref().is_some_and(|p| !p.is_retired());
         loop {
             let client = match &mut daemon {
-                Some(daemon) => timeout_at(deadline, daemon.wait_for(attached))
-                    .await
-                    .map_err(|_| timeout_error("Runtime attachment deadline elapsed"))?
+                Some(daemon) => {
+                    let connected = daemon.wait_for(attached);
+                    // Only the FIFO can outlive a caller's request deadline.
+                    // Daemon downtime never consumes its next wire attempt.
+                    match background_budget {
+                        Some(_) => connected.await,
+                        None => timeout_at(deadline, connected)
+                            .await
+                            .map_err(|_| timeout_error("Runtime attachment deadline elapsed"))?,
+                    }
                     .map_err(|_| {
                         Error::new(ErrorCode::TransportClosed, "Runtime attachment closed")
                     })?
                     .clone()
-                    .expect("matched attached peer"),
+                    .expect("matched attached peer")
+                }
                 None => self.client.clone(),
             };
+            let deadline = background_budget.map_or(deadline, |budget| Instant::now() + budget);
             if Instant::now() >= deadline {
                 return Err(timeout_error("event batch publication deadline elapsed"));
             }
@@ -849,7 +898,14 @@ impl CommitSink {
                     if let Some((source, frame)) = agent {
                         if error.failure_where.as_deref() == Some("plugin.events.put") {
                             source.journal.reject(frame, digest).await?;
-                        } else if error.code == ErrorCode::TransportClosed && client.is_retired() {
+                        } else if client.is_retired()
+                            && (error.code == ErrorCode::TransportClosed
+                                || (background_budget.is_some()
+                                    && matches!(
+                                        error.code,
+                                        ErrorCode::Unknown | ErrorCode::TransportWrite
+                                    )))
+                        {
                             continue;
                         }
                     }
@@ -857,7 +913,7 @@ impl CommitSink {
                 }
             };
             let wake = Instant::now() + STORE_RECOVERY_RETRY;
-            if wake >= deadline {
+            if background_budget.is_none() && wake >= deadline {
                 return Err(error);
             }
             crate::retry::wait_until(Some(wake)).await;
@@ -895,7 +951,7 @@ impl CommitSink {
         }
         let cursor = batch.cursor.clone();
         let ack = self
-            .publish_with_recovery(None, digest, params, deadline)
+            .publish_with_recovery(None, digest, params, deadline, None)
             .await?;
         if ack.cursor != cursor
             || ack.first_seq < 0
@@ -1038,9 +1094,11 @@ impl AgentAckExpectation {
     }
 }
 
-fn is_agent_commentary(batch: &SourceBatch) -> bool {
-    matches!(batch.events.as_slice(), [event]
-        if event.kind == "message.completed" && event.data["phase"].as_str() == Some("commentary"))
+fn is_agent_observation(batch: &SourceBatch) -> bool {
+    batch.events.iter().all(|event| {
+        !matches!(event.kind.as_str(), "session.ready" | "session.ended")
+            && !(event.kind == "turn.started" && event.data["native_trigger"].is_string())
+    })
 }
 
 fn require_no_refused_fields(ack: &BatchAck) -> Result<()> {

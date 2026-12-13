@@ -350,6 +350,7 @@ async fn dispatch_agent_request(
     let result = if !matches!(
         method.as_str(),
         "events.put"
+            | journal::CAPACITY_REPORT
             | "usage.sample"
             | PUT_PREVIEW
             | "runtime.progress"
@@ -377,6 +378,24 @@ async fn dispatch_agent_request(
             Err(error) => return (Err(error), false),
         };
         match method.as_str() {
+            journal::CAPACITY_REPORT => match journal {
+                Some(journal) => {
+                    report_journal_full(
+                        store,
+                        journal,
+                        &eliot_core::ExecutionScope::AgentGeneration {
+                            agent_id: agent_id.to_owned(),
+                            generation,
+                        },
+                        request_deadline,
+                    )
+                    .await
+                }
+                None => Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Agent Runtime journal is unavailable",
+                )),
+            },
             "runtime.progress" => runtime_progress_turn(&params).map(|turn| {
                 monitoring.note_agent_turn_progress(agent_id, generation, turn);
                 Value::Bool(true)
@@ -735,7 +754,13 @@ async fn dispatch_task_request(
     let result = match params {
         Err(error) => Err(error),
         Ok(_) if method == journal::CAPACITY_REPORT => {
-            report_task_journal_full(source, request_deadline).await
+            report_journal_full(
+                &source.store,
+                &source.journal,
+                &source.runtime.execution_scope(),
+                request_deadline,
+            )
+            .await
         }
         Ok(params) if method == "runtime.progress" => note_task_runtime_progress(source, &params),
         Ok(_) if method != "events.put" => Err(Error::new(
@@ -787,14 +812,19 @@ fn note_task_runtime_progress(source: &TaskEventSource, params: &Value) -> Resul
     Ok(Value::Bool(true))
 }
 
-async fn report_task_journal_full(source: &TaskEventSource, until: Instant) -> Result<Value> {
-    if !source.journal.near_capacity().await? {
+async fn report_journal_full(
+    store: &StoreHandle,
+    journal: &journal::Journal,
+    scope: &eliot_core::ExecutionScope,
+    until: Instant,
+) -> Result<Value> {
+    if !journal.near_capacity().await? {
         return Err(Error::new(
             ErrorCode::Conflict,
-            "Task Runtime journal has capacity",
+            "Runtime journal has capacity",
         ));
     }
-    record_journal_full(&source.store, &source.runtime.execution_scope(), until).await?;
+    record_journal_full(store, scope, until).await?;
     Ok(Value::Bool(true))
 }
 

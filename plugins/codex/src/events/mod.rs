@@ -33,6 +33,7 @@ use eliot_plugin::{
     },
     usage::{FirstCallUsage, call_input_tokens},
 };
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -293,10 +294,10 @@ pub(crate) struct EventConfig {
     pub codex_home: Option<std::path::PathBuf>,
     pub publish_account_quota: bool,
     pub deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
-    pub runtime_source: Option<(
+    pub runtime_source: (
         eliot_plugin::peer::journal::Journal,
         watch::Receiver<Option<PeerClient>>,
-    )>,
+    ),
 }
 
 pub(crate) struct EventHandle {
@@ -320,7 +321,7 @@ enum Control {
         context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<BoxFuture<'static, Result<()>>>>,
     },
     CurrentStatus {
         reply: oneshot::Sender<EventStatus>,
@@ -547,15 +548,26 @@ impl EventHandle {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<()> {
-        self.send(|reply| Control::AssociateTurn {
-            command_id,
-            turn_id,
-            context,
-            model,
-            effort,
-            reply,
-        })
-        .await
+        let deadline = Instant::now() + EVENT_DEADLINE;
+        let receipt = self
+            .actor
+            .call_by(deadline, |reply| Control::AssociateTurn {
+                command_id,
+                turn_id,
+                context,
+                model,
+                effort,
+                reply,
+            })
+            .await??;
+        tokio::time::timeout_at(deadline, receipt)
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Codex turn association receipt timed out",
+                )
+            })?
     }
 
     pub async fn begin_compaction(
@@ -694,14 +706,13 @@ impl EventHandle {
 impl EventProcessor {
     fn new(native: NativeClient, mut host: PeerClient, config: EventConfig) -> Self {
         let mut sink = CommitSink::new(host.clone(), config.credential.clone());
-        if let Some((journal, attachment)) = config.runtime_source {
-            sink.bind_agent_journal(
-                journal,
-                attachment.clone(),
-                SecretPolicy::new(config.secrets.iter()),
-            );
-            host = host.following(attachment);
-        }
+        let (journal, attachment) = config.runtime_source;
+        sink.bind_agent_journal(
+            journal,
+            attachment.clone(),
+            SecretPolicy::new(config.secrets.iter()),
+        );
+        host = host.following(attachment);
         let preview = eliot_plugin::turn_preview::PreviewSender::new(
             host.clone(),
             config.credential.clone(),
@@ -1276,7 +1287,7 @@ impl EventProcessor {
         context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<BoxFuture<'static, Result<()>>> {
         if !self.status.ready
             || self.status.thread_id.is_none()
             || command_id.trim().is_empty()
@@ -1331,7 +1342,11 @@ impl EventProcessor {
             &next_input_outcomes(&context, &command_id),
         );
         self.commit_event("turn.started", native_id, data).await?;
-        self.flush_buffer().await
+        // SEND waits for this exact prefix on the command side. Later facts
+        // can already be retained while the daemon is disconnected.
+        let receipt = self.sink.publication_barrier();
+        self.flush_buffer().await?;
+        Ok(Box::pin(receipt))
     }
 
     fn begin_compaction(
@@ -2506,16 +2521,10 @@ impl EventProcessor {
             item_id,
             "message.completed",
         )?;
-        if phase == Some("commentary") && self.publication.is_some() {
-            return self
-                .stream_source()
-                .retain_commentary(native_id, data)
-                .await;
-        }
         let is_final = matches!(phase, Some("final_answer") | None);
         let commit = self.stream_source().commit_message(native_id, data).await?;
         // A blank reply is no message, so it never overwrites the terminal text.
-        if commit == MessageCommit::Committed && is_final {
+        if matches!(commit, MessageCommit::Committed | MessageCommit::Retained) && is_final {
             self.final_text = Some(text);
         }
         Ok(())
@@ -2900,7 +2909,7 @@ impl EventProcessor {
         )?;
         self.close_open_tools(&notification.turn.id, &command_id)
             .await?;
-        let terminal_committed = match self.commit_event("turn.completed", native_id, data).await {
+        let terminal_recorded = match self.commit_event("turn.completed", native_id, data).await {
             Ok(()) => true,
             Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
                 // The host owns the gap. The terminal notification still proves
@@ -2910,7 +2919,7 @@ impl EventProcessor {
             }
             Err(error) => return Err(error),
         };
-        if terminal_committed {
+        if terminal_recorded {
             self.late_turn_usage = Some((notification.turn.id.clone(), turn_usage_snapshot));
             self.status.network_permission_revoked |= notification.turn.status
                 == NativeTurnStatus::Failed
@@ -2952,7 +2961,7 @@ impl EventProcessor {
         });
         self.status.active_turn_id = None;
         self.status.active_command_id = None;
-        if terminal_committed
+        if terminal_recorded
             && self.session_usage_turn.as_deref() == Some(completed_turn_id.as_str())
             && let Some(usage) = self.session_usage.clone()
         {
@@ -3476,10 +3485,7 @@ async fn run(
     mut controls: mpsc::Receiver<Control>,
     status_tx: watch::Sender<EventStatus>,
 ) {
-    processor.publication = processor
-        .sink
-        .start_agent_publication_if_empty(EVENT_DEADLINE)
-        .await;
+    processor.publication = processor.sink.start_agent_publication(EVENT_DEADLINE);
     let mut input_failure_reported = false;
     let mut restart = None::<(RestartReadback, oneshot::Sender<Result<()>>)>;
     loop {

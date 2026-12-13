@@ -271,6 +271,15 @@ impl CodexPlugin {
             environment: plan.environment.clone(),
         };
         let launch = crate::discovery::pinned_launch_for_binding(&launch, &plan.frozen_store)?;
+        // Both stdio and detached Agents have the host's start-bound journal.
+        // Establish the source before spawning a process that can emit facts.
+        let journal = self.open_agent_runtime_journal(params).await?;
+        let attachment = self.daemon_peer.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::TransportClosed,
+                "Codex daemon connection monitor is missing",
+            )
+        })?;
         let mut native = NativeProcess::spawn_backpressured(
             launch.clone(),
             SecretPolicy::new(plan.secrets.iter().cloned()),
@@ -279,14 +288,8 @@ impl CodexPlugin {
         let frames = native.take_frames()?;
         let stream = native.stream_state();
         let native_client = native.client();
-        let journal = if self.detached {
-            Some(self.open_agent_runtime_journal(params).await?)
-        } else {
-            None
-        };
-        let deadlines = self
-            .start_agent_runtime_monitor(params, journal.clone())
-            .await?;
+        let deadlines =
+            self.start_agent_runtime_monitor(params, journal.clone(), attachment.clone());
         let events = events::spawn(
             frames,
             stream,
@@ -301,7 +304,7 @@ impl CodexPlugin {
                 codex_home: None,
                 publish_account_quota: matches!(&plan.route, CodexRoute::Direct),
                 deadline_activity: deadlines.as_ref().map(|deadline| deadline.activity.clone()),
-                runtime_source: journal.zip(self.daemon_peer.clone()),
+                runtime_source: (journal, attachment),
             },
         );
         let mut session = AgentSession {

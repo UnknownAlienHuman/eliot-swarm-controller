@@ -10,7 +10,6 @@ pub(super) struct CodexPlugin {
     pub(super) failed_start: Option<FailedStart>,
     pub(super) task_session: Option<TaskSession>,
     pub(super) daemon_peer: Option<watch::Receiver<Option<PeerClient>>>,
-    pub(super) detached: bool,
 }
 
 pub(super) struct Initialized {
@@ -93,7 +92,6 @@ pub(crate) async fn run_attached(
     let detached = binding.is_some();
     let mut plugin = CodexPlugin {
         daemon_peer: Some(daemon_peer.clone()),
-        detached,
         ..Default::default()
     };
     let mut completed_shutdown = false;

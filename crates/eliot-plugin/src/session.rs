@@ -1351,7 +1351,7 @@ pub enum MessageCommit {
     Gapped,
     /// The `message.completed` fact was acknowledged.
     Committed,
-    /// Detached commentary was durably retained but not yet acknowledged.
+    /// The message was durably retained but not yet acknowledged.
     Retained,
 }
 
@@ -1428,11 +1428,15 @@ impl StreamSource<'_> {
         )
     }
 
-    /// Send one native record and wait for the host's outcome.
+    /// Record one native fact. A journal publisher settles observations in order.
     pub async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
-        self.commit_event_ack(kind, native_id, data)
-            .await
-            .map(|_| ())
+        let batch = self.event_batch(vec![NativeEvent {
+            kind: kind.to_owned(),
+            native_id,
+            data,
+            ts: None,
+        }]);
+        self.record_batch(batch).await.map(|_| ())
     }
 
     /// Commit contiguous tool facts from one native frame in order. These
@@ -1516,7 +1520,7 @@ impl StreamSource<'_> {
         native_id: String,
         data: Value,
         nonce: &str,
-    ) -> Result<eliot_core::BatchAck> {
+    ) -> Result<()> {
         let batch = self.singleton_batch(
             vec![NativeEvent {
                 kind: kind.to_owned(),
@@ -1526,15 +1530,7 @@ impl StreamSource<'_> {
             }],
             nonce,
         );
-        let ack = self.commit_batch_ack(batch).await?;
-        if !ack.refused_native_fields.is_empty() {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Store refused an unbindable native event field",
-            )
-            .with_where("plugin.events.put"));
-        }
-        Ok(ack)
+        self.record_batch(batch).await.map(|_| ())
     }
 
     /// Commit one exact native permission ask and return the daemon refusal,
@@ -1623,19 +1619,48 @@ impl StreamSource<'_> {
         }
     }
 
+    async fn record_batch(&mut self, batch: SourceBatch) -> Result<bool> {
+        self.write_batch(batch, false)
+            .await
+            .map(|ack| ack.is_none())
+    }
+
     async fn commit_batch_ack(&mut self, batch: SourceBatch) -> Result<eliot_core::BatchAck> {
+        self.write_batch(batch, true)
+            .await
+            .map(|ack| ack.expect("control requires an inline receipt"))
+    }
+
+    async fn write_batch(
+        &mut self,
+        batch: SourceBatch,
+        control: bool,
+    ) -> Result<Option<eliot_core::BatchAck>> {
         if *self.writes_blocked {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 format!("{} event acknowledgement is unresolved", self.harness),
             ));
         }
-        let ack = match self
-            .sink
-            .commit(batch, Instant::now() + EVENT_DEADLINE)
-            .await
-        {
+        let deadline = Instant::now() + EVENT_DEADLINE;
+        let result = if control {
+            self.sink.commit(batch, deadline).await.map(Some)
+        } else {
+            self.sink.record_agent_batch(batch, deadline).await
+        };
+        let ack = match result {
             Ok(ack) => ack,
+            Err(error)
+                if error.code == ErrorCode::PlatformIo
+                    || error.failure_where.as_deref()
+                        == Some(crate::peer::journal::CAPACITY_LOCATION) =>
+            {
+                *self.writes_blocked = true;
+                *self.source_unknown = true;
+                *self.batch_unknown = true;
+                *self.failure = Some((*error.message).clone());
+                return Err(error);
+            }
             Err(error) if crate::is_definite_batch_rejection(error.code.as_str()) => {
                 if error.failure_where.as_deref() != Some("plugin.events.put") {
                     self.note_event_failure(&error, "native batch could not reach Store")
@@ -1668,19 +1693,6 @@ impl StreamSource<'_> {
         native_id: String,
         data: Value,
     ) -> Result<MessageCommit> {
-        self.record_message(native_id, data, false).await
-    }
-
-    pub async fn retain_commentary(&mut self, native_id: String, data: Value) -> Result<()> {
-        self.record_message(native_id, data, true).await.map(|_| ())
-    }
-
-    async fn record_message(
-        &mut self,
-        native_id: String,
-        data: Value,
-        commentary: bool,
-    ) -> Result<MessageCommit> {
         if data
             .get("text")
             .and_then(Value::as_str)
@@ -1696,39 +1708,17 @@ impl StreamSource<'_> {
             self.record_coverage_gap(&reason, &["message"]).await?;
             return Ok(MessageCommit::Gapped);
         }
-        if commentary {
-            if *self.writes_blocked {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} event acknowledgement is unresolved", self.harness),
-                ));
-            }
-            let batch = self.event_batch(vec![NativeEvent {
-                kind: "message.completed".to_owned(),
-                native_id,
-                data,
-                ts: None,
-            }]);
-            return match self
-                .sink
-                .retain_agent_commentary(batch, Instant::now() + EVENT_DEADLINE)
-                .await
-            {
-                Ok(true) => Ok(MessageCommit::Retained),
-                Ok(false) => Ok(MessageCommit::Committed),
-                Err(error) => {
-                    if error.failure_where.as_deref() != Some("plugin.events.put") {
-                        *self.writes_blocked = true;
-                        *self.source_unknown = true;
-                        *self.batch_unknown = true;
-                    }
-                    Err(error)
-                }
-            };
-        }
-        self.commit_event("message.completed", native_id, data)
-            .await?;
-        Ok(MessageCommit::Committed)
+        let batch = self.event_batch(vec![NativeEvent {
+            kind: "message.completed".to_owned(),
+            native_id,
+            data,
+            ts: None,
+        }]);
+        Ok(if self.record_batch(batch).await? {
+            MessageCommit::Retained
+        } else {
+            MessageCommit::Committed
+        })
     }
 
     /// Record a native loss reported by the adapter.
