@@ -52,16 +52,25 @@ impl StartingPlugin {
         }
     }
 
+    pub(super) fn take_stderr(&mut self) -> Result<Box<dyn tokio::io::AsyncRead + Send + Unpin>> {
+        let pipe = match self {
+            Self::Owned(child) => child.take_stderr(),
+            #[cfg(windows)]
+            Self::Detached { child, .. } => child.stderr.take(),
+            #[cfg(target_os = "linux")]
+            Self::Supervised { .. } => return Ok(Box::new(tokio::io::empty())),
+        };
+        Ok(Box::new(pipe.ok_or_else(|| {
+            Error::new(ErrorCode::ProcessPipes, "Plugin did not expose stderr")
+        })?))
+    }
+
     pub(super) async fn attach(
         self,
         custodies: &AgentCustodies,
         custody_key: &str,
         crash_nonce: &str,
-    ) -> Result<(
-        OwnedChild,
-        PluginConnection,
-        Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-    )> {
+    ) -> Result<(OwnedChild, PluginConnection)> {
         let missing_pipe = || {
             Error::new(
                 ErrorCode::ProcessPipes,
@@ -74,13 +83,8 @@ impl StartingPlugin {
             Self::Owned(mut child) => {
                 let mut stdin = child.take_stdin().ok_or_else(missing_pipe)?;
                 let stdout = child.take_stdout().ok_or_else(missing_pipe)?;
-                let stderr = child.take_stderr().ok_or_else(missing_pipe)?;
                 write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
-                Ok((
-                    child,
-                    PluginConnection::new(stdout, stdin),
-                    Box::new(stderr),
-                ))
+                Ok((child, PluginConnection::new(stdout, stdin)))
             }
             #[cfg(windows)]
             Self::Detached {
@@ -89,7 +93,6 @@ impl StartingPlugin {
                 bootstrap,
             } => {
                 let mut stdin = child.stdin.take().ok_or_else(missing_pipe)?;
-                let stderr = child.stderr.take().ok_or_else(missing_pipe)?;
                 write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
                 bootstrap.send(&mut stdin).await?;
                 drop(stdin);
@@ -99,11 +102,7 @@ impl StartingPlugin {
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
                 let (reader, writer) = tokio::io::split(stream);
-                Ok((
-                    owned,
-                    PluginConnection::new(reader, writer),
-                    Box::new(stderr),
-                ))
+                Ok((owned, PluginConnection::new(reader, writer)))
             }
             #[cfg(target_os = "linux")]
             Self::Supervised {
@@ -138,11 +137,7 @@ impl StartingPlugin {
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
                 let (reader, writer) = tokio::io::split(stream);
-                Ok((
-                    owned,
-                    PluginConnection::new(reader, writer),
-                    Box::new(tokio::io::empty()),
-                ))
+                Ok((owned, PluginConnection::new(reader, writer)))
             }
         }
     }

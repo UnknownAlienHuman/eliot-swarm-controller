@@ -66,6 +66,8 @@ pub(super) struct TaskPluginEntry {
 pub(super) struct TaskPluginProcess {
     pub(super) child: OwnedChild,
     pub(super) stderr: Option<StderrCapture>,
+    pub(super) launch_error: Option<Error>,
+    pub(super) shutdown_requested: bool,
     pub(super) exit: Option<ProcessExit>,
     pub(super) family_closed: bool,
     pub(super) source_drained: watch::Receiver<bool>,
@@ -155,7 +157,29 @@ impl TaskPluginProcess {
             ..
         } = scope
         {
-            let diagnostic = Error::new(ErrorCode::Unavailable, "Task plugin process exited")
+            let diagnostic = self.launch_error.take().unwrap_or_else(|| {
+                if self.shutdown_requested && exit_code == Some(0) {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "Task plugin exited after requested shutdown",
+                    )
+                } else if snapshot.text.trim().is_empty() {
+                    Error::new(
+                        ErrorCode::PluginRuntime,
+                        "Task plugin exited without a failure reason",
+                    )
+                    .with_origin(
+                        eliot_core::FailureOrigin::Swarm,
+                        "Missing Task plugin exit diagnostic",
+                    )
+                } else {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "Task plugin exited with stderr diagnostics",
+                    )
+                }
+            });
+            let diagnostic = diagnostic
                 .with_exit(exit_code)
                 .with_stderr(StderrSource::Plugin, snapshot);
             crate::logging::record(

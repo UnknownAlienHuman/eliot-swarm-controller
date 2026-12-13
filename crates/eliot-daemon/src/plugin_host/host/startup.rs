@@ -391,7 +391,7 @@ impl PluginHost {
         let spawned = self
             .spawn_plugin(&agent, binding, Some(scratch.as_str()))
             .await;
-        let starting = match spawned {
+        let mut starting = match spawned {
             Ok(child) => {
                 *may_have_spawned = true;
                 child
@@ -440,7 +440,8 @@ impl PluginHost {
         if let Some(source_state) = source_state.as_mut() {
             crate::redaction::redact_value(source_state, &source_credentials);
         }
-        let (child, connection, stderr) = starting
+        let stderr = starting.take_stderr()?;
+        let (child, connection) = starting
             .attach(&self.state.agent_custodies, &agent.id, &crash_nonce)
             .await?;
         let observer = match child.observer() {

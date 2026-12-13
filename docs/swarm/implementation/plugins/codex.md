@@ -21,6 +21,31 @@ Control::Ready { native_scope: "new", thread_id: "t1", effective: {"model":"fixt
 both       failed=false outcome=Ok(()) session.ready=1 ready=true scope=new thread=Some("t1") model=Some("fixture")
 ```
 
+**Parallel Task launches (Windows, 2026-12-13).** Private stands used Codex 0.174.0 and isolated homes. Each burst submitted independent direct Tasks concurrently to one qualified route. In the original comparison on the same host, the controller still limited dispatch to four workers. Running Attempts overlapped across dispatches. The delayed comparison used a loopback Responses endpoint and added 6.4 s only before the managed `mcp --require-attempt` bridge started on both builds. The ordinary bursts had no injected delay.
+
+| Build and bridge | Concurrent submissions | Task list observations before cancellation | Plugin exits during launch |
+| --- | ---: | --- | ---: |
+| `5f8373a7`, ordinary | 23 in 298 ms | 23 running at 16.5 s | 0 |
+| `5f8373a7`, delayed | 16 in 178 ms | 16 claimed, 0 running at 27.4 s and 74.1 s | 0 |
+| `513863676` readiness change, delayed | 16 in 181 ms | 4 running at 12.8 s, 8 at 22.0 s, 12 at 28.8 s, 16 at 38.4 s | 0 |
+| `513863676` candidate, ordinary | 23 in 332 ms | 23 running at 11.5 s and 76.0 s | 0 |
+
+Rows match distinct `task create` IDs to `task list` snapshots. Submission spans use the timestamp in each ID. Observation times use snapshot write times relative to the first ID. All running Tasks were generation 1. The delayed candidate also had 16 simultaneous loopback connections. Both candidate bursts had zero launch refusals. The runs preceded the final pre-attachment and refusal log annotations.
+
+The delayed baseline logged 15 `task.launch_unconfirmed` records with “Codex mcpServerStatus/list read failed; no input was sent”, the same message found in ten incident custody diagnostics. Cancellation then produced 16 code-0 `task.plugin_exit` records with empty plugin stderr and EOF. The original nine code-1 exits were not reproduced. The controlled delay exceeded the baseline’s five-second reporting cutoff. The candidate let the shared 20 s cap apply within the 30 s RPC budget and kept the last pending observation instead of issuing a read at an expired deadline. Only the reporting inventory was polled.
+
+In separate candidate fault probes, disabling the bridge produced “Codex did not connect the managed Swarm MCP server with its reporting tools” in both `task.launch_unconfirmed` and the subsequent code-0 `task.plugin_exit`. Killing an attached plugin during launch produced exit code −1, empty stderr, `plugin_runtime` and “Task plugin exited without a failure reason”. All 16 requested shutdowns after the delayed success were identified as such.
+
+**After dispatch limit removal (`3ab6cb2ac`).** On 2026-12-13 at 16:40 UTC the port on `8e4abb11` ran as `0.2.0-dev+g8e4abb11-dirty` (Windows debug binary SHA-256 `32a1698a35caee889f7912fbe1817c9d3cd096eb097698a501ba9595a373cbe5`). The qualified read-only Codex route selected `gpt-6-luna`. A loopback Responses endpoint held turns open. This measured startup through first input, with no downstream model inference.
+
+| Concurrent direct change Tasks | Matched Task IDs in `task list` | Established Responses connections | Daemon records before cancellation |
+| --- | --- | ---: | --- |
+| 23 in 61 ms | 23 claimed at 4.2 s, 23 running in generation 1 at 12.3 s, 27.4 s and 57.7 s | 23 simultaneous | 0 `task.launch_refused`, 0 `task.launch_unconfirmed`, 0 `task.plugin_exit` |
+
+The control log caught up after transient dispatch deferrals. After cancellation all 23 distinct Tasks logged code 0 and identified the requested stop as the cause.
+
+Two setup failures on a separate stand exercised refusal reporting. An empty health object yielded 45 “route has not reported ready” records and one “route readiness request failed” across 23 Tasks. After fixing health, a fresh 23-Task batch had two route request failures. Codex returned `readOnly` for a `workspace-write` request on 19 Attempts. Matching by Task and Attempt, all 19 code-0 exits had empty stderr and the same sandbox mismatch cause as `task.launch_unconfirmed` at `plugin.codex.start.sandbox_readback`. The other four starts reported “Task Stop committed during start” on cancellation.
+
 ## Контракт API
 
 **Upstream 09.12.2026.** Последний stable — [Codex 0.175.0](https://github.com/openai/codex/releases/tag/rust-v0.175.0), source `e238de1bcd1053af0d24da373a37391f5dd4df63`; 0.176 alpha не подменяет stable. Ни этот выпуск, ни текущий upstream main не переносят на себя запускную квалификацию hooks 0.174.0. [App-server](https://learn.chatgpt.com/docs/app-server) уже имеет thread/delete; особый CLI delete путь заменяется общим app-server вызовом при переносе всех callers и settlement; сам native процесс для операции может по-прежнему требоваться. Удаление и архивирование root затрагивают spawned descendants; успешный archive может не включать отдельного descendant. Учёт результатов ведётся по фактическим native эффектам, без предположения «один root = один artifact».

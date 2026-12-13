@@ -702,7 +702,14 @@ impl CodexPlugin {
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
-        settle_readiness(Instant::now() + Duration::from_secs(5), async |deadline| {
+        // Concurrent launches can leave the stdio bridge starting for several
+        // seconds. Use the shared inventory settle cap within the RPC budget.
+        settle_readiness(Instant::now() + RPC_TIMEOUT, async |deadline| {
+            // The final settle observation may land exactly at the cap. Keep
+            // the pending evidence instead of dispatching an expired RPC.
+            if Instant::now() >= deadline {
+                return Readiness::Unavailable;
+            }
             let status = Self::read_mcp_status(
                 &client,
                 &native_ref,

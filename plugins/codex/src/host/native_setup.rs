@@ -445,11 +445,12 @@ impl CodexPlugin {
                 .map_err(|error| {
                     // The inventory is a read: no input was dispatched, so a
                     // failed read stays deterministic.
-                    pre_dispatch_read_error(
-                        error,
-                        ErrorCode::NativeReadback,
-                        "Codex mcpServerStatus/list read failed; no input was sent",
-                    )
+                    let cause = if deadline.is_some_and(|end| Instant::now() >= end) {
+                        "Codex mcpServerStatus/list readiness deadline elapsed; no input was sent"
+                    } else {
+                        "Codex mcpServerStatus/list read failed; no input was sent"
+                    };
+                    pre_dispatch_read_error(error, ErrorCode::NativeReadback, cause)
                 })?;
             let page = parse_status_page(
                 &response,

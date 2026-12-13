@@ -1534,11 +1534,17 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&events);
-        if !events.is_empty() {
+        // Start recovery can publish only an Owner wait, with no event.
+        // Record the original launch error even when no plugin attached.
+        if !events.is_empty() || log_kind == "task.launch_unconfirmed" {
             crate::logging::record(
                 &policy,
                 log_kind,
-                &[("operation_id", &scope.op_id)],
+                &[
+                    ("operation_id", &scope.op_id),
+                    ("context_id", &scope.task),
+                    ("attempt", &scope.attempt_id),
+                ],
                 Some(&error),
             );
         }
@@ -1889,7 +1895,7 @@ impl Router {
         crate::logging::record(
             &self.secret_policy_snapshot(),
             "task.launch_refused",
-            &[],
+            &[("context_id", &scope.task), ("attempt", &scope.attempt_id)],
             Some(error),
         );
         Ok(())

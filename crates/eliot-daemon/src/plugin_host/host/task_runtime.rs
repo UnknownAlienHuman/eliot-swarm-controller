@@ -858,6 +858,26 @@ impl PluginHost {
                 Ok(receipt)
             }
             Err(error) => {
+                // A failed RPC can be followed by daemon termination of a
+                // healthy process. Its exit code and stderr cannot explain
+                // the refusal. Keep the sanitized reply on that exact child.
+                let owned = self
+                    .state
+                    .running
+                    .lock_recover()
+                    .task(&request.scope.execution_scope())
+                    .filter(|entry| Some(&entry.identity) == receipt.process.as_ref())
+                    .map(|entry| (Arc::clone(&entry.process), entry.endpoint.clone()));
+                let error = if let Some((process, endpoint)) = owned {
+                    let error =
+                        diagnose_error(error, &endpoint.stderr, &endpoint.source_credentials);
+                    if error.received_rpc_code().is_some() && !error.message.trim().is_empty() {
+                        process.lock().await.launch_error = Some(error.clone());
+                    }
+                    error
+                } else {
+                    error
+                };
                 if let Some(harness) = pre_native_auth_refusal(&error)
                     .filter(|harness| *harness == request.qualification.target.harness)
                     && let Some(identity) = receipt.process.clone()
@@ -918,11 +938,6 @@ impl PluginHost {
                     TaskRuntimeState::Unknown
                 } else {
                     TaskRuntimeState::Refused
-                };
-                let error = if let Some(endpoint) = self.task_plugin(&request.scope) {
-                    diagnose_error(error, &endpoint.stderr, &endpoint.source_credentials)
-                } else {
-                    error
                 };
                 Err(Box::new(TaskRuntimeError { error, receipt }))
             }
@@ -1015,7 +1030,7 @@ impl PluginHost {
                 "Task Runtime startup is closed",
             ));
         }
-        let starting = self
+        let mut starting = self
             .start_plugin_process(
                 command,
                 &namespace,
@@ -1050,9 +1065,6 @@ impl PluginHost {
 
         let credential = starting.source_credential(credential);
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let (command, connection, stderr) = starting
-            .attach(&self.state.agent_custodies, &scope_key, &crash_nonce)
-            .await?;
         let source_credentials = source_secret_snapshot(
             &request.profile,
             &request.target_environment,
@@ -1063,7 +1075,7 @@ impl PluginHost {
             ],
         );
         let capture = eliot_plugin::spawn_plugin_stderr(
-            stderr,
+            starting.take_stderr()?,
             Arc::new(SecretPolicy::new(source_credentials.iter())),
             |_| {},
             format!(
@@ -1072,6 +1084,28 @@ impl PluginHost {
                 identity.pid
             ),
         );
+        let (command, connection) = match starting
+            .attach(&self.state.agent_custodies, &scope_key, &crash_nonce)
+            .await
+        {
+            Ok(attached) => attached,
+            Err(error) => {
+                let view = capture.view();
+                let snapshot = capture
+                    .finish(tokio::time::Instant::now() + super::STOP_GRACE)
+                    .await;
+                let error =
+                    if error.code == ErrorCode::ProcessGone && snapshot.text.trim().is_empty() {
+                        error.with_origin(
+                            eliot_core::FailureOrigin::Swarm,
+                            "Task plugin exited before attachment without a failure reason",
+                        )
+                    } else {
+                        error
+                    };
+                return Err(diagnose_error(error, &view, &source_credentials));
+            }
+        };
         let client = self.install_task_plugin(
             &request.scope,
             TaskPluginAttachment {
@@ -1484,6 +1518,7 @@ impl PluginHost {
 
         // The Store committed this stop before dispatch. Keep source intake
         // open for terminal facts while Codex interrupts and drains its turn.
+        process.lock().await.shutdown_requested = true;
         let shutdown = tokio::time::timeout(
             super::RPC_DEADLINE * 2 + super::STOP_GRACE,
             endpoint.call(
@@ -1547,6 +1582,8 @@ impl PluginHost {
         let process = Arc::new(Mutex::new(TaskPluginProcess {
             child: command,
             stderr: Some(capture),
+            launch_error: None,
+            shutdown_requested: false,
             exit: None,
             family_closed: false,
             source_drained,
