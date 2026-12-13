@@ -133,6 +133,7 @@ pub fn declaration() -> HarnessCapabilities {
         backfill_failed_turn_readback: true,
         executable_stems: &["opencode"],
         detached_runtime: true,
+        agent_runtime_deadlines: true,
         version_prefixes: &["opencode"],
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         output_excludes_reasoning: true,

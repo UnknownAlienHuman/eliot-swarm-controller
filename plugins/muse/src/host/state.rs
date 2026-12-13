@@ -7,6 +7,7 @@ pub(super) struct MusePlugin {
     pub(super) failed_start: Option<FailedStart>,
     pub(super) binding: Option<Binding>,
     pub(super) daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    pub(super) deadlines: Option<watch::Sender<eliot_core::RuntimeDeadlines>>,
     pub(super) original_start: Option<[u8; 32]>,
     pub(super) start_response: Option<Value>,
     pub(super) task: Option<task::TaskSession>,

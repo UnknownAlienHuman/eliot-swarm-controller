@@ -250,6 +250,9 @@ impl OpenCodePlugin {
                 );
             }
         };
+        if let Some((sender, limits)) = self.deadlines.as_ref().zip(params.deadlines) {
+            sender.send_replace(limits);
+        }
         // One envelope for the whole dispatch: every pre-session phase
         // shares it, so a loaded cold start gets room without outliving the
         // daemon agent.start budget (which would settle the launch unknown
@@ -307,6 +310,7 @@ impl OpenCodePlugin {
     /// start may retry.
     fn parse_start_request(&self, params: &AgentStartParams) -> Result<Box<ParsedStart>> {
         let _timing = crate::native::startup::Step::new("frozen_admission");
+        params.validate()?;
         // The daemon sends agent.start exactly once per freshly spawned
         // plugin process: a bound or settled plugin never starts again.
         if self.session.is_some() || self.failed_start.is_some() {

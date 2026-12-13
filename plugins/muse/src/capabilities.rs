@@ -163,6 +163,7 @@ pub fn declaration() -> HarnessCapabilities {
         version_prefixes: &["muse-code", "muse"],
         session_input_includes_cache_reads: true,
         detached_runtime: true,
+        agent_runtime_deadlines: true,
         ..HarnessCapabilities::default()
     }
 }

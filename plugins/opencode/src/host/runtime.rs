@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::RuntimeDeadlines;
 
 pub(super) const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -9,6 +10,7 @@ pub(super) struct OpenCodePlugin {
     pub(super) failed_start: Option<FailedStart>,
     pub(super) binding: Option<Binding>,
     pub(super) daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    pub(super) deadlines: Option<watch::Sender<RuntimeDeadlines>>,
     pub(super) original_start: Option<[u8; 32]>,
     pub(super) start_response: Option<Value>,
     pub(super) task: Option<task::TaskSession>,
@@ -101,15 +103,16 @@ pub(crate) async fn run_attached(
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
 ) -> Result<()> {
     let detached = binding.is_some();
-    let daemon_loss_ms = eliot_core::api::LimitsDefinition::default()
-        .daemon_lost_min
-        .saturating_mul(60_000);
-    let agent_expiry =
-        wait_for_agent_attachment_loss(binding.as_ref(), daemon.clone(), daemon_loss_ms);
+    // Bound the pre-start window and legacy starts without deadline evidence.
+    let (deadlines, limits) = watch::channel(RuntimeDeadlines::from(
+        &eliot_core::api::LimitsDefinition::default(),
+    ));
+    let agent_expiry = wait_for_agent_attachment_loss(binding.as_ref(), daemon.clone(), limits);
     tokio::pin!(agent_expiry);
     let mut plugin = OpenCodePlugin {
         binding: binding.clone(),
         daemon,
+        deadlines: Some(deadlines),
         ..OpenCodePlugin::default()
     };
     let mut completed_shutdown = false;
@@ -231,7 +234,7 @@ pub(crate) async fn run_attached(
 async fn wait_for_agent_attachment_loss(
     binding: Option<&Binding>,
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
-    limit_ms: u64,
+    mut limits: watch::Receiver<RuntimeDeadlines>,
 ) -> Result<()> {
     let (
         Some(Binding {
@@ -260,7 +263,7 @@ async fn wait_for_agent_attachment_loss(
         }
         let lost_at = task::ActiveInstant::now()?;
         loop {
-            let left = lost_at.time_left(limit_ms)?;
+            let left = lost_at.time_left(limits.borrow_and_update().daemon_loss_ms)?;
             if left == 0 {
                 // A ready reattachment or a closed watch is not an expiry.
                 if daemon
@@ -275,6 +278,14 @@ async fn wait_for_agent_attachment_loss(
                 }
                 return Ok(());
             }
+            let wake = Instant::now()
+                .checked_add(std::time::Duration::from_millis(left))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "OpenCode daemon-loss bound exceeds the local timer range",
+                    )
+                })?;
             tokio::select! {
                 biased;
                 changed = daemon.changed() => {
@@ -283,7 +294,8 @@ async fn wait_for_agent_attachment_loss(
                         break;
                     }
                 }
-                () = eliot_plugin::retry::wait_until(Some(Instant::now() + std::time::Duration::from_millis(left))) => {}
+                changed = limits.changed() => changed.map_err(attachment_closed)?,
+                () = eliot_plugin::retry::wait_until(Some(wake)) => {}
             }
         }
     }

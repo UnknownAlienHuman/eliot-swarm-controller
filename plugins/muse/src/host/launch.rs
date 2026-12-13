@@ -148,6 +148,7 @@ impl MusePlugin {
         start.profile = Some(params.profile.clone());
         start.workspace = Some(params.workspace.clone());
         start.target_environment = Some(params.target_environment.clone());
+        start.deadlines = Some(params.deadlines);
         self.task = Some(task::TaskSession::new(task_scope.clone()));
         self.original_start = Some(digest);
         let peer = peer.clone().following(source.daemon.clone());
@@ -178,6 +179,7 @@ impl MusePlugin {
 
     pub(super) fn validate_start(&self, raw: &Value) -> Result<Value> {
         let params: AgentStartParams = decode(raw, "Muse agent.start params are invalid")?;
+        params.validate()?;
         validate_identity(
             &params.agent_id,
             params.generation,
@@ -303,6 +305,7 @@ impl MusePlugin {
         // Task Attempt generations can start at zero. `task_start` already
         // validates the exact Task scope before adapting it to these params.
         if task.is_none() {
+            params.validate()?;
             validate_identity(
                 &params.agent_id,
                 params.generation,
@@ -332,6 +335,9 @@ impl MusePlugin {
                 return self.fail_start_preparation(&params, "prepare", error, None);
             }
         };
+        if let Some((sender, limits)) = self.deadlines.as_ref().zip(params.deadlines) {
+            sender.send_replace(limits);
+        }
         let skill_pointer = if let Some(task) = &task {
             // Inherit Muse's native MCP roster. The worker uses Swarm's CLI
             // with its explicit Attempt identity and issuing data directory.

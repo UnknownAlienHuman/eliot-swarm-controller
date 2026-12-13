@@ -112,7 +112,8 @@ receipt and terminal turn evidence. Task turn steering, per-send effort
 overrides and interactive Task-native approval and form handling are unsupported.
 Ordinary chat keeps its existing native approvals and settings.
 The ordinary OpenCode Runtime uses the shared Runtime progress-stall detector
-for Agent and Task turns, together with the default daemon-loss bound.
+for Agent and Task turns. Both scopes use the daemon-loss bound supplied
+at [Runtime start](../runtime.md).
 
 ## Инварианты, пределы и отказы
 
@@ -130,6 +131,7 @@ for Agent and Task turns, together with the default daemon-loss bound.
 
 ## Приёмка
 
+- Check both scopes with one-minute and twenty-minute bounds. Reattach before expiry, then verify that the next outage gets the full admitted interval. An older Agent start without deadlines keeps the workflow default.
 - Qualify prompt delivery, interrupt, reconnect and retained-session status on the installed version. For daemon reply loss, read back the original operation and verify one native turn. For a lost native HTTP reply, keep uncertainty fenced until native readback proves the exact effect.
 - Отмена задачи отзывает поколение до interrupt; старое событие не возобновляет session.
 - Потерянный ответ на prompt не создаёт дубль; если нет надёжного чтения состояния, оператор получает unknown.
