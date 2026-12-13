@@ -175,6 +175,8 @@ pub struct TaskExternalCiProbe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntegrationOutcome {
+    Conflict,
+    Red,
     Rejected,
     Published,
     LeaseLost,
@@ -1431,6 +1433,11 @@ impl Store {
             use IntegrationOutcome::*;
             let step = read_step(tx, id)?;
             match (outcome, step.phase) {
+                (Conflict, IntegrationPhase::MergeTestSending) if step.rebuild.is_none()
+                    && observed_oid.is_some_and(|oid| core::api::is_git_oid(oid)
+                        && oid.len() == step.candidate.base.len() && oid != step.candidate.base) => {}
+                (Red, IntegrationPhase::MergeTestSending)
+                    if step.rebuild.as_ref().is_some_and(|r| observed_oid == Some(&r.base)) => {}
                 (Published | NotSent | Unknown | OriginUnreadable | AccessUnknown, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
                 | (LeaseLost, IntegrationPhase::PushPlanned | IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
                 | (Unexpected | Rejected, IntegrationPhase::MergeTestPlanned | IntegrationPhase::MergeTestSending
@@ -1484,7 +1491,14 @@ impl Store {
                 Unknown | OriginUnreadable => ("unknown", "unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
                 AccessUnknown => ("unknown", "access_unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
                 Unexpected => ("failed", "unexpected", "task.step_unexpected", IntegrationTaskOutcome::Unexpected),
-                Rejected => ("failed", "rejected", "task.step_rejected", IntegrationTaskOutcome::Rejected),
+                Conflict | Red | Rejected => {
+                    let reason = match outcome {
+                        Conflict => "conflict",
+                        Red => "red",
+                        _ => "rejected",
+                    };
+                    ("failed", reason, "task.step_rejected", IntegrationTaskOutcome::Rejected)
+                }
                 NotSent => {
                     let prior: bool = db!(tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM integration_steps
@@ -1509,13 +1523,28 @@ impl Store {
                 gate_events.extend(finish_cancelled_preparation(tx, &step, now)?);
                 return Ok(gate_events);
             }
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
+            let settlement = if outcome == Red {
+                let (_, definition) = super::tasks::task_definition_on(tx, task)?;
+                let resume = super::task_attempts::task_held_resume_on(
+                    tx, &state, &definition, format!("rebuild-rejected-{id}"),
+                    &format!("Integration checks failed. Correct the result on this Task branch and submit again. {}",
+                        detail.unwrap_or_default()),
+                )?;
+                TaskExecutionEvent::IntegrationChecksRejected { resume }
+            } else {
+                TaskExecutionEvent::IntegrationSettled { outcome: result }
+            };
+            let transition = reduce_task_execution(&state, &settlement)?;
             let mut data = json!({"task_id":task,"step_id":id});
-            if let Some(detail) = detail {
+            if let Some(detail) = detail.or((outcome == Conflict).then_some("merge_test conflict")) {
                 data["detail"] = json!(detail);
             }
             let event = insert_task_event(tx, now, event_kind, task, data)?;
-            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            if outcome == Red {
+                gate_events.extend(super::task_attempts::persist_task_result_transition_tx(tx, &transition, now)?);
+            } else {
+                apply_task_execution_state_tx(tx, &transition.state, now)?;
+            }
             if outcome == AccessUnknown {
                 sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
             }
@@ -1527,7 +1556,7 @@ impl Store {
                 let merged = if outcome == Published { step.new_oid.as_deref() } else { None };
                 set_publication_result_tx(tx, task, ticket, merged)?;
             }
-            if outcome == Rejected {
+            if result == IntegrationTaskOutcome::Rejected {
                 set_integration_task_result_tx(tx, task, None)?;
             }
             gate_events.push(event);

@@ -167,6 +167,17 @@ impl Router {
                 .await;
         }
         // Preparation adds the frozen Workspace base to the remote prompt.
+        if let Some(instructions) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_integration_rework(scope)?
+            .and_then(|rework| rework.port_instructions())
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&instructions);
+        }
         if prompt.len() > MAX_PROMPT_BYTES {
             return self
                 .refuse_task_start(

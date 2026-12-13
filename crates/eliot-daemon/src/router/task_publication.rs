@@ -905,7 +905,7 @@ impl Router {
             return Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
         }
         let Some(rebuild) = git.rebuild(step, &base).await? else {
-            self.finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
+            self.finish_publication(step, IntegrationOutcome::Conflict, Some(&base), true)
                 .await?;
             return Ok(PublicationProgress::Idle);
         };
@@ -1067,21 +1067,16 @@ impl Router {
                             _ => PublicationProgress::Idle,
                         });
                     }
-                    TaskCheckStep::Rejected(_) => {
-                        self.finish_publication(
-                            step,
-                            IntegrationOutcome::Rejected,
-                            Some(&rebuild.base),
-                            true,
-                        )
-                        .await?;
-                        break;
-                    }
-                    TaskCheckStep::Missing(detail) => {
+                    TaskCheckStep::Rejected(detail) | TaskCheckStep::Missing(detail) => {
                         let detail = self.secret_policy_snapshot().redact_bounded(detail, 4096);
+                        let outcome = if matches!(work, TaskCheckStep::Rejected(_)) {
+                            IntegrationOutcome::Red
+                        } else {
+                            IntegrationOutcome::Unexpected
+                        };
                         let events = self.inner.store.lock().await.settle_task_integration(
                             &step.id,
-                            IntegrationOutcome::Unexpected,
+                            outcome,
                             Some(&rebuild.base),
                             Some(&detail),
                             now_ms(),

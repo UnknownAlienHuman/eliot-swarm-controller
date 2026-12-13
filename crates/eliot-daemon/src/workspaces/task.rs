@@ -466,7 +466,7 @@ impl WorkspaceManager {
                 .store
                 .lock()
                 .await
-                .task_launch_binding(&scope.task)?
+                .task_workspace_binding(scope)?
         } else {
             None
         };
@@ -514,8 +514,8 @@ impl WorkspaceManager {
             } else {
                 None
             };
-            // A retired predecessor's worktree may be gone. Its rejected
-            // integration Candidate is still a committed, scoped seed.
+            // Conflicts start on the observed main. Older rejections without
+            // a retained Workspace still seed from the rejected Candidate.
             let rejected = if handoff.is_none() && role == eliot_core::AttemptRole::Executor {
                 self.inner
                     .store
@@ -535,11 +535,7 @@ impl WorkspaceManager {
                 let seed = handoff
                     .as_ref()
                     .map(|handoff| handoff.tip.as_str())
-                    .or_else(|| {
-                        rejected
-                            .as_ref()
-                            .map(|rework| rework.rejected_commit.as_str())
-                    });
+                    .or_else(|| rejected.as_ref().map(TaskIntegrationRework::workspace_seed));
                 let explicit_base = launch
                     .as_ref()
                     .and_then(|launch| launch.base_oid.as_deref());
@@ -578,7 +574,7 @@ impl WorkspaceManager {
                             &base_oid,
                         )
                         .await?;
-                        Some(rework.bound_handoff(pinned))
+                        rework.seed_handoff(Some(pinned))
                     }
                     (handoff, _, _) => handoff,
                 };
@@ -683,7 +679,8 @@ impl WorkspaceManager {
             let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
                 return Ok(());
             };
-            (probe, store.task_launch_binding(task)?)
+            let launch = store.task_workspace_binding(&probe.scope)?;
+            (probe, launch)
         };
         let outcome = async {
             let registration = probe.registration.as_ref().ok_or_else(|| {
@@ -784,7 +781,7 @@ impl WorkspaceManager {
                 .store
                 .lock()
                 .await
-                .task_launch_binding(&scope.task)?
+                .task_workspace_binding(scope)?
                 .and_then(|binding| binding.branch)
         {
             return Ok((branch, true));

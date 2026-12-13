@@ -7021,6 +7021,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/task_attempts/rework.rs"
+fate = "keep"
+stage = 12
+target = "integrator.md"
+take = "Derive the executor Workspace seed and port instructions from the failed merge test."
+why = "Task Attempt reads the integration journal and preserves the original launch receipt."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/task_integration/merge_gate.rs"
 fate = "keep"
 stage = 7

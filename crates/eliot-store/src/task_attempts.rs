@@ -28,7 +28,11 @@ mod detector;
 mod infra;
 mod owner_control;
 mod remote;
+mod rework;
 pub(crate) use remote::load_remote_runtime_on;
+pub use rework::TaskIntegrationRework;
+pub(super) use rework::task_integration_rework_on;
+use rework::workspace_binding_on;
 mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute, verdict_assignment_unavailable};
@@ -5098,7 +5102,7 @@ fn require_bound_executor_start_on(conn: &Connection, intent: &TaskRuntimeIntent
     if intent.attempt.role != AttemptRole::Executor {
         return Ok(());
     }
-    let Some(binding) = super::tasks::task_launch_binding_on(conn, &intent.scope.task)? else {
+    let Some(binding) = workspace_binding_on(conn, &intent.scope)? else {
         return Ok(());
     };
     let project = super::projects::project_registration_tx(conn, &intent.project_id)?;
@@ -5281,7 +5285,7 @@ mod workspaces {
             let intent = planned_workspace_intent(tx, scope, now)?;
             crate::cleanup::require_cache_workspace_unreserved(tx, &input.worktree_path)?;
             let launch = if intent.attempt.role == AttemptRole::Executor {
-                super::super::tasks::task_launch_binding_on(tx, &scope.task)?
+                workspace_binding_on(tx, scope)?
             } else {
                 None
             };
@@ -5336,12 +5340,12 @@ mod workspaces {
                 } else {
                     None
                 };
-                let expected_handoff = rework.as_ref().zip(
+                let expected_handoff = rework.as_ref().and_then(|rework| rework.seed_handoff(
                     launch.as_ref().and_then(|binding| binding.base_oid.as_deref())
-                ).map(|(rework, pinned)| rework.bound_handoff(pinned));
+                ));
                 if handoff != expected_handoff.as_ref()
                     || rework.is_some_and(|rework| {
-                        input.base_oid != rework.rejected_commit
+                        input.base_oid != rework.workspace_seed()
                             || core::workspace_path_key(&input.repo_common_dir)
                                 != core::workspace_path_key(&rework.common_dir)
                     })
@@ -5680,7 +5684,7 @@ mod workspaces {
             return Ok(None);
         }
         let scope = &start.scope;
-        let bound_branch = super::tasks::task_launch_binding_on(conn, &scope.task)?
+        let bound_branch = workspace_binding_on(conn, scope)?
             .and_then(|binding| binding.branch)
             .is_some();
         let source: Option<(i64, Option<String>, bool)> = db!(conn.query_row(
@@ -5776,6 +5780,13 @@ mod workspaces {
             )
         {
             return Err(unproven());
+        }
+        // Only a verified, stopped predecessor may be left behind. A later
+        // replacement must keep work already ported by the new generation.
+        if task_integration_rework_on(conn, scope)?
+            .is_some_and(|rework| rework.starts_on_main() && generation <= rework.source.r#gen)
+        {
+            return Ok(None);
         }
         Ok(Some(workspace))
     }
@@ -5921,85 +5932,6 @@ pub(crate) struct StoredTaskWorkspace {
     pub(crate) handoff: Option<TaskWorkspaceHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worktree_identity: Option<String>,
-}
-
-/// The rejected Candidate and the main commit its next executor must integrate.
-pub struct TaskIntegrationRework {
-    pub rejected_commit: String,
-    pub required_base: String,
-    source: CommandScope,
-    pub(crate) original_base: String,
-    pub(crate) common_dir: String,
-}
-
-impl TaskIntegrationRework {
-    pub fn bound_handoff(&self, pinned_base: &str) -> TaskWorkspaceHandoff {
-        TaskWorkspaceHandoff {
-            source: self.source.clone(),
-            source_revision: self.source.rev,
-            tip: self.rejected_commit.clone(),
-            comparison_base: pinned_base.to_owned(),
-        }
-    }
-}
-
-pub(super) fn task_integration_rework_on(
-    conn: &Connection,
-    scope: &CommandScope,
-) -> Result<Option<TaskIntegrationRework>> {
-    scope.validate()?;
-    let row: Option<(i64, String, String, String, String, String)> = db!(conn
-        .query_row(
-            "SELECT s.gen, s.common_dir, s.observed_oid, json_extract(s.input,'$.base'),
-                    json_extract(s.input,'$.commit'), json_extract(s.input,'$.author')
-             FROM integration_steps s JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev
-             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
-             WHERE s.task_id=?1 AND s.rev=?2 AND s.gen<?3 AND t.gen=?3
-               AND a.attempt_id=?4 AND a.role='executor'
-               AND s.kind='merge_test' AND s.state='failed' AND s.outcome='rejected'
-               AND s.observed_oid IS NOT NULL
-             ORDER BY s.gen DESC, s.updated_at DESC, s.id DESC LIMIT 1",
-            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?
-            )),
-        )
-        .optional());
-    let Some((generation, common_dir, required_base, original_base, rejected_commit, source)) = row
-    else {
-        return Ok(None);
-    };
-    if analysis::restart_clean_applied_on(conn, scope, generation)? {
-        return Ok(None);
-    }
-    let source: CommandScope = runtime::decode_runtime_json(&source)?;
-    if source.validate().is_err()
-        || source.task != scope.task
-        || source.rev != scope.rev
-        || source.r#gen != generation
-        || [&original_base, &rejected_commit, &required_base]
-            .into_iter()
-            .any(|oid| !core::api::is_git_oid(oid) || oid.len() != required_base.len())
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Rejected merge test is missing its exact Candidate and main OIDs",
-        ));
-    }
-    Ok(
-        (original_base != required_base).then_some(TaskIntegrationRework {
-            rejected_commit,
-            source,
-            original_base,
-            required_base,
-            common_dir,
-        }),
-    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

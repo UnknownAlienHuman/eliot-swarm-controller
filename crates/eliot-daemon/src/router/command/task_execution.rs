@@ -1955,7 +1955,8 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
-        let handoff = handoff.filter(|_| intent.continuation.is_none() && resume_session.is_none());
+        let fresh_start = intent.continuation.is_none() && resume_session.is_none();
+        let handoff = handoff.filter(|_| fresh_start);
         let mut initial_input = if intent.attempt.role == AttemptRole::Reviewer {
             task_review_input(
                 &self.inner.store,
@@ -2048,14 +2049,18 @@ impl Router {
                 .lock()
                 .await
                 .task_integration_rework(&intent.scope)?
+            && (fresh_start || !rework.starts_on_main())
         {
-            initial_input.push_str(&format!(
-                "\n\nThe integrator rejected Task commit {} against publication main at {}. \
-                 Keep the Task's changes on this Workspace branch. Merge that exact main commit \
-                 (or rebase the Task changes onto it), resolve the integration failure, and \
-                 commit the corrected result before submitting done.",
-                rework.rejected_commit, rework.required_base,
-            ));
+            initial_input.push_str("\n\n");
+            initial_input.push_str(&rework.port_instructions().unwrap_or_else(|| {
+                format!(
+                    "The integrator rejected Task commit {} against publication main at {}. \
+                     Keep the Task's changes on this Workspace branch. Merge that exact main commit \
+                     (or rebase the Task changes onto it), resolve the integration failure, and \
+                     commit the corrected result before submitting done.",
+                    rework.rejected_commit, rework.required_base,
+                )
+            }));
         }
         Ok(TaskAttemptRuntime {
             scope: intent.scope,

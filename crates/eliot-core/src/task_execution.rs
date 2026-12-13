@@ -555,6 +555,9 @@ pub enum TaskExecutionEvent {
     },
     IntegrationStarted,
     IntegrationChecksRecovered,
+    IntegrationChecksRejected {
+        resume: Option<(TaskAttempt, TaskCheckContinuation)>,
+    },
     MergeGateRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
@@ -1143,11 +1146,19 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::IntegrationStarted => {
             INTEGRATION_START.apply_task(&mut state)?;
         }
-        TaskExecutionEvent::MergeGateRejected { resume } => {
-            if state.status != TaskStatus::Held
-                || state.held_reason.as_deref() != Some("gate:merge")
-            {
-                return Err(invalid_transition("Task has no pending merge Gate"));
+        TaskExecutionEvent::MergeGateRejected { resume }
+        | TaskExecutionEvent::IntegrationChecksRejected { resume } => {
+            let eligible = match event {
+                TaskExecutionEvent::MergeGateRejected { .. } => {
+                    state.status == TaskStatus::Held
+                        && state.held_reason.as_deref() == Some("gate:merge")
+                }
+                _ => state.status == TaskStatus::Integrating,
+            };
+            if !eligible {
+                return Err(invalid_transition(
+                    "Task has no matching publication to reject",
+                ));
             }
             state.held_reason = None;
             if let Some((executor, continuation)) = resume {

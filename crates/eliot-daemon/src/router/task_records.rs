@@ -1448,7 +1448,7 @@ impl Router {
     ) -> Result<Option<SecretScanOutcome>> {
         let runtime = &binding.runtime;
         let scope = &runtime.scope;
-        let (intent, definition, input, registration, frozen_check_inputs, rework_present) = {
+        let (intent, definition, input, registration, frozen_check_inputs, legacy_rework) = {
             let store = self.inner.store.lock().await;
             let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
                 Error::new(
@@ -1479,7 +1479,7 @@ impl Router {
                 input,
                 registration,
                 frozen_check_inputs,
-                rework.is_some(),
+                rework.is_some_and(|work| !work.starts_on_main()),
             )
         };
         if intent.intent_kind != eliot_store::TaskIntentKind::Start
@@ -1566,7 +1566,7 @@ impl Router {
                     std::path::Path::new(&input.repo_path),
                     &input.base_oid,
                     &pinned.commit,
-                    rework_present,
+                    legacy_rework,
                 )
                 .await?;
         }
@@ -1611,16 +1611,16 @@ impl Router {
     /// Shared frozen-base admission rule for Task results: an ordinary result
     /// must not carry main commits newer than its frozen base. Local
     /// submission inspects the executor worktree; cloud import inspects the
-    /// Project repository holding the pinned commit. Recorded
-    /// integration-rework carries its own publication base and is exempt.
+    /// Project repository holding the pinned commit. Only legacy rework
+    /// integrates main into an older Workspace. Conflict ports start on main.
     async fn newer_main_result_rejection(
         &self,
         root: &std::path::Path,
         base_oid: &str,
         commit: &str,
-        rework_present: bool,
+        legacy_rework: bool,
     ) -> Result<Option<String>> {
-        if rework_present {
+        if legacy_rework {
             return Ok(None);
         }
         let Some(newer) = self
@@ -1720,7 +1720,7 @@ impl Router {
                 std::path::Path::new(&input.worktree_path),
                 &input.base_oid,
                 &workspace.commit,
-                rework.is_some(),
+                rework.as_ref().is_some_and(|work| !work.starts_on_main()),
             )
             .await?
         {
