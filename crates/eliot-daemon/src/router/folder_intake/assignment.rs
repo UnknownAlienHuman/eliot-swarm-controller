@@ -2,14 +2,18 @@
 //! Store records the selected brief with the admitted Task transaction.
 
 use super::Router;
+use crate::fs_invalidation::WorkspaceInvalidation;
 use eliot_core::api::{TaskCreateRequest, TaskDefinition};
 use eliot_core::limits::MAX_EVENT_BYTES;
 use eliot_core::{Error, ErrorCode, Result};
+use eliot_plugin::sync::LockExt;
+use eliot_store::ProjectionReaders;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, Metadata, OpenOptions},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -25,19 +29,49 @@ pub(crate) async fn prepare_trigger_task_source(
     template: &TaskDefinition,
     include: Option<&str>,
 ) -> Result<eliot_store::FolderTaskInput> {
-    if let Some(name) = include
-        && router.folder_task_id(&folder.key, name).await?.is_some()
-    {
+    let queue = router
+        .inner
+        .assignment_observations
+        .lock_recover()
+        .queues
+        .entry(folder.key.clone())
+        .or_default()
+        .clone();
+    let readers = Arc::clone(&router.inner.projection_readers);
+    let source = folder.clone();
+    let include = include.map(str::to_owned);
+    // Only this folder's observations are serialized. Neither a walk nor a
+    // stable-file read holds a Store snapshot or runs on a Tokio worker.
+    let mut queue = queue.lock_owned().await;
+    let (brief, text) = tokio::task::spawn_blocking(move || {
+        if let Some(name) = include.as_deref()
+            && readers
+                .read(|store| store.folder_task_id(&source.key, name))?
+                .is_some()
+        {
+            return Ok((name.to_owned(), None));
+        }
+        let (name, text) = select_brief(
+            &mut queue,
+            &readers,
+            &source.key,
+            &source.path,
+            include.as_deref(),
+        )?;
+        Ok::<_, Error>((name, Some(text)))
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Internal, "folder discovery worker failed"))??;
+    let Some(text) = text else {
         return Ok(eliot_store::FolderTaskInput {
             assignment_key: folder.key.clone(),
-            brief: name.to_owned(),
+            brief,
             task: None,
             project_id: template.project_id.clone(),
             project_revision: 0,
             workflow_revision: 0,
         });
-    }
-    let (brief, text) = select_brief(router, &folder.key, &folder.path, include).await?;
+    };
     let mut definition = template.clone();
     definition.source_request = text;
     let project = router
@@ -61,7 +95,7 @@ pub(crate) async fn prepare_trigger_task_source(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BriefVersion {
+struct BriefVersion {
     size: u64,
     modified: SystemTime,
 }
@@ -77,36 +111,153 @@ impl BriefVersion {
 
 #[derive(Default)]
 pub(crate) struct Observations {
-    queues: HashMap<String, QueueObservation>,
+    queues: HashMap<String, Arc<tokio::sync::Mutex<QueueObservation>>>,
 }
 
 #[derive(Default)]
 struct QueueObservation {
     folder: PathBuf,
     briefs: HashMap<String, (BriefVersion, Instant)>,
+    discovery: Option<Discovery>,
 }
 
 impl Observations {
     pub(crate) fn retain_queues(&mut self, active: &HashSet<&str>) {
-        self.queues.retain(|key, _| active.contains(key.as_str()));
+        let retired: Vec<_> = self
+            .queues
+            .extract_if(|key, _| !active.contains(key.as_str()))
+            .collect();
+        if !retired.is_empty() {
+            // Releasing a native watcher can wait for its backend thread.
+            tokio::task::spawn_blocking(move || drop(retired));
+        }
+    }
+}
+
+// Only unadmitted names need another proof. Notifications are hints: rebuild
+// after lost coverage, a silent directory change, or a bounded quiet period.
+struct Discovery {
+    watcher: WorkspaceInvalidation,
+    changes: Arc<Mutex<HashSet<String>>>,
+    scanned: Instant,
+    modified: SystemTime,
+    pending: Vec<String>,
+}
+
+impl Discovery {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn start(root: &Path, modified: SystemTime) -> Option<Self> {
+        use crate::fs_invalidation::WatchChange;
+        let changes = Arc::new(Mutex::new(HashSet::new()));
+        let dirty = Arc::clone(&changes);
+        let directory = root.to_owned();
+        let watcher = WorkspaceInvalidation::watch_paths(
+            vec![(directory.clone(), notify::RecursiveMode::NonRecursive)],
+            None,
+            move |path, _| {
+                if path.parent() != Some(&directory) {
+                    return WatchChange::Rebind;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    return WatchChange::Ignore;
+                };
+                if !is_brief(name) {
+                    return WatchChange::Ignore;
+                }
+                let mut dirty = dirty.lock_recover();
+                // Bound queued hints only. Overflow falls back to a full walk.
+                if dirty.len() >= 1024 {
+                    return WatchChange::Rebind;
+                }
+                dirty.insert(name.to_owned());
+                WatchChange::Content
+            },
+        )
+        .ok()?;
+        watcher.take_dirty();
+        Some(Self {
+            watcher,
+            changes,
+            scanned: Instant::now(),
+            modified,
+            pending: Vec::new(),
+        })
     }
 
-    pub(crate) fn stable_names(
-        &mut self,
-        key: &str,
-        folder: &Path,
-        versions: &[(String, BriefVersion)],
-    ) -> HashSet<String> {
-        let observation = self.queues.entry(key.to_owned()).or_default();
-        if observation.folder != folder {
-            observation.folder = folder.to_owned();
-            observation.briefs.clear();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn start(_: &Path, _: SystemTime) -> Option<Self> {
+        None
+    }
+
+    fn refresh(&mut self, root: &Path, modified: SystemTime) -> Result<bool> {
+        if self.scanned.elapsed() >= Duration::from_secs(300) || self.watcher.revision().is_none() {
+            return Ok(false);
         }
+        let dirty = self.watcher.take_dirty();
+        let changes = std::mem::take(&mut *self.changes.lock_recover());
+        if changes.is_empty() {
+            return Ok(!dirty && self.modified == modified);
+        }
+        self.modified = modified;
+        self.pending.retain(|name| !changes.contains(name));
+        for name in changes {
+            if exact_brief(root, &name)? {
+                self.pending.push(name);
+            }
+        }
+        self.pending.sort_unstable();
+        Ok(true)
+    }
+}
+
+impl QueueObservation {
+    fn candidates(
+        &mut self,
+        readers: &ProjectionReaders,
+        key: &str,
+        include: Option<&str>,
+    ) -> Result<(Vec<String>, bool)> {
+        let root = &self.folder;
+        if let Some(name) = include {
+            if !exact_brief(root, name)? {
+                return Ok((Vec::new(), false));
+            }
+            return readers
+                .read(|store| store.unadmitted_briefs(key, vec![name.to_owned()], include));
+        }
+        let stamp = fs::metadata(root).and_then(|m| m.modified()).ok();
+        // Take the cache out until success so an error cannot consume a hint.
+        let mut discovery = self.discovery.take();
+        let names = if let (Some(cache), Some(stamp)) = (&mut discovery, stamp)
+            && cache.refresh(root, stamp)?
+        {
+            std::mem::take(&mut cache.pending)
+        } else {
+            discovery = stamp.and_then(|stamp| Discovery::start(root, stamp));
+            brief_names(root)?
+        };
+        let (pending, blocked) = if names.is_empty() {
+            (names, false)
+        } else {
+            readers.read(|store| store.unadmitted_briefs(key, names, None))?
+        };
+        if !blocked && let Some(mut cache) = discovery {
+            cache.pending.clone_from(&pending);
+            self.discovery = Some(cache);
+        }
+        Ok((pending, blocked))
+    }
+
+    fn stable_names(
+        &mut self,
+        versions: &[(String, BriefVersion)],
+        include: Option<&str>,
+    ) -> HashSet<String> {
         let now = Instant::now();
         let mut next = HashMap::with_capacity(versions.len());
         let mut stable = HashSet::new();
         for (name, version) in versions {
-            let since = observation
+            let since = self
                 .briefs
                 .get(name)
                 .filter(|(observed, _)| observed == version)
@@ -116,18 +267,31 @@ impl Observations {
             }
             next.insert(name.clone(), (*version, since));
         }
-        observation.briefs = next;
+        if let Some(name) = include {
+            // A targeted read says nothing about any other brief's stability.
+            self.briefs.remove(name);
+            self.briefs.extend(next);
+        } else {
+            self.briefs = next;
+        }
         stable
     }
 }
 
-async fn select_brief(
-    router: &Router,
+fn select_brief(
+    queue: &mut QueueObservation,
+    readers: &ProjectionReaders,
     key: &str,
     folder: &str,
     include: Option<&str>,
 ) -> eliot_core::Result<(String, String)> {
     let root = canonical_directory(Path::new(folder))?;
+    if queue.folder != root {
+        *queue = QueueObservation {
+            folder: root.clone(),
+            ..Default::default()
+        };
+    }
     let ready_root = root.join(READY_DIRECTORY);
     let ready_root = match fs::symlink_metadata(&ready_root) {
         Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => Some(ready_root),
@@ -145,9 +309,7 @@ async fn select_brief(
             ));
         }
     };
-    let (candidates, requires_include) = router
-        .unadmitted_briefs(key, brief_names(&root)?, include)
-        .await?;
+    let (candidates, requires_include) = queue.candidates(readers, key, include)?;
     let mut versions = Vec::with_capacity(candidates.len());
     for name in candidates {
         match fs::symlink_metadata(root.join(&name)) {
@@ -164,13 +326,10 @@ async fn select_brief(
             }
         }
     }
-    let stable = router.stable_assignment_briefs(key, &root, &versions);
+    let stable = queue.stable_names(&versions, include);
     let mut selected = None;
     let mut settling = false;
     for (name, version) in versions {
-        if include.is_some_and(|included| included != name) {
-            continue;
-        }
         let published = match &ready_root {
             Some(directory) => marker_is_ready(&directory.join(&name), version)?,
             None => false,
@@ -216,6 +375,41 @@ fn canonical_directory(path: &Path) -> eliot_core::Result<PathBuf> {
         .map_err(|_| Error::new(ErrorCode::Unavailable, "assignment folder is unavailable"))
 }
 
+fn is_brief(name: &str) -> bool {
+    name.as_bytes()
+        .last_chunk::<3>()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".md"))
+}
+
+fn exact_brief(root: &Path, name: &str) -> Result<bool> {
+    if !is_brief(name) || (cfg!(windows) && name.contains(':')) {
+        return Ok(false);
+    }
+    let path = root.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => {
+            // A Windows case or short-name alias must not create a second
+            // assignment identity for the same directory entry.
+            #[cfg(windows)]
+            {
+                Ok(fs::canonicalize(&path).map_err(|_| {
+                    Error::new(ErrorCode::Unavailable, "cannot resolve assignment brief")
+                })? == path)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(true)
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::new(
+            ErrorCode::Unavailable,
+            "cannot inspect assignment brief",
+        )),
+    }
+}
+
 fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
     let entries = fs::read_dir(root)
         .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot enumerate assignment folder"))?;
@@ -231,7 +425,7 @@ fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
         let Ok(name) = name.into_string() else {
             continue;
         };
-        if !name.to_ascii_lowercase().ends_with(".md") {
+        if !is_brief(&name) {
             continue;
         }
         let file_type = entry
