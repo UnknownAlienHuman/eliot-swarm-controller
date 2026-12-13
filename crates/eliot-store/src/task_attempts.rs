@@ -10117,26 +10117,6 @@ impl Store {
                 );
             }
         }
-        if definition.kind == core::api::TaskKind::Change
-            && let Some(pressure) = integration_queue_pressure_on(tx, &definition.project_id, now)?
-        {
-            // Name the counted Tasks in the detail only: blocking IDs key the
-            // Owner notice, and the lane changes far more often than its cause.
-            let detail = format!(
-                "This repository has {} change candidates in checking, review or queued ({}); \
-                 admission resumes below max(2, {} merges in the last hour)",
-                pressure.count,
-                pressure.candidates.join(", "),
-                pressure.merged_last_hour
-            );
-            push_blocker(
-                &mut blockers,
-                ClaimBlockerReason::QueuePressure,
-                Vec::new(),
-                &detail,
-                Some(now.saturating_add(QUEUE_PRESSURE_RECHECK_MS)),
-            );
-        }
         let route_ok = match (&input.route_binding, &input.qualification_binding) {
             (Some(route), Some(qualification)) => {
                 let current_route = admission_gate::selected_for_task_on(
