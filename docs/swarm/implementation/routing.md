@@ -17,6 +17,7 @@
 **Статус.** Нативные возможности сверяются по версии плагина. Текстовые шаблоны хрупки; пределы и частота проб — стартовая политика.
 
 Донор: `crates/eliot-core/src/routing.rs` и `api/harness.rs` (ConfigureSupport); `crates/eliot-store/src/capacity.rs`, `provider_holds.rs`, `admission.rs`, `config_overlay.rs`, `dispatch.rs`, `resolution.rs`; `crates/eliot-daemon/src/router/command_verbs.rs` и `resolution.rs`; configure/proof в `plugins/codex/src/host.rs`, `plugins/muse/src/host.rs`, `plugins/opencode/src/host.rs`, `plugins/antigravity/src/session.rs`. Cyber-policy continuation: `apply_task_turn_outcome_tx` (`crates/eliot-store/src/provider_holds.rs`), `ReplacementReason::CyberPolicy` (`crates/eliot-store/src/task_attempts/admission_gate.rs`), `cyber_policy_handoff_candidates` (`crates/eliot-store/src/switch/automatic.rs`), `cyber_policy_fallbacks` (`crates/eliot-daemon/src/router/routing.rs`). Owner visibility: `project_cyber_policy_refusals` (`crates/eliot-store/src/owner_inbox.rs`) and `switch_transfer_commands` (`crates/eliot-store/src/handoff.rs`). Точные символы и вызывающие — [code-map.toml](../code-map.toml).
+Регистрация источника квоты и завершение чтения — `crates/eliot-daemon/src/plugin_host/host/native_queries.rs:1199,1689`.
 
 ## Ошибка и исход эффекта
 
@@ -82,6 +83,8 @@ Claim, start, resume и fallback учитывают все применимые 
 До квалификации событий адаптера отсутствие значения квоты не блокирует обычную работу и не означает бесконечную ёмкость: max_live и наблюдаемые ошибки продолжают действовать.
 
 Параллельные обычные чтения квоты одного проверенного источника используют одно незавершённое чтение существующего каталога. Ожидания callers ограничены независимо; общая операция имеет собственный срок чтения и ограниченного cleanup. При неподтверждённом cleanup владелец процесса возвращает Unknown и сохраняет custody и регистрацию этого источника. Timeout не подтверждает выход. Чтения каталога и других источников квоты продолжаются независимо. Разные источники и непроверенная identity не объединяются. Результат публикуется только для актуального login/executable; quota freshness/error policy и некэшируемый Busy сохраняются. Retained Muse allowance уже объединяет чтения по account у своего владельца. Это действующий путь P8a1 для обычного cache miss, без второй службы и постоянных записей. Если выбранный native executable не подтверждён, его ответ не кэшируется; локальные Busy и Unknown не выдаются за состояние провайдера. Даже некэшируемое чтение проверяет текущий login перед ответом.
+
+Проверка — проследить регистрацию пяти разных источников и снятие регистрации после подтверждения cleanup. Неясный исход удерживает только свой источник.
 
 **Предохранитель маршрута.** `breaker_turns` подряд ходов одного route, завершившихся ошибкой без структурного класса (в том числе с текстовым provider_hint), дают Hold reason = breaker в области этого route. Controller проверяет разрешённые fallback. Успешный ход обнуляет счёт.
 

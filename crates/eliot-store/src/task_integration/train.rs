@@ -2,10 +2,10 @@
 //! admission, followers retain their tickets and can withdraw independently.
 use super::*;
 use crate::check_runs::required_result_checks;
-use eliot_core::limits::{MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_GROUP_BYTES};
+use eliot_core::limits::MAX_TOOL_GROUP_BYTES;
 
-// One source per writer slot. Reserve the member keys, ticket and five
-// possible 64-hex squash IDs before Git has produced the actual range.
+// Reserve the member keys, ticket and five possible 64-hex squash IDs
+// before Git has produced the actual range.
 // The head also supplies the outer candidate/admission and the checked
 // range's IDs and receipts (including room for a retry suffix per check).
 fn member_bytes(candidate: &TaskPublicationCandidate, proof: &Value, head: bool) -> Result<usize> {
@@ -70,9 +70,6 @@ impl TaskIntegrationStep {
             verify_admission(conn, &self.candidate, &self.transport)?;
             return encode_json(&self.candidate).map(Some);
         }
-        if members.len() > MAX_TOOL_BATCHES_PER_GROUP {
-            return Err(stale("Publication group exceeds the writer member limit"));
-        }
         let train = Train {
             merge_test: self.id.clone(),
             checked: None,
@@ -115,9 +112,7 @@ impl TaskIntegrationStep {
 
 impl Train {
     pub(super) fn current(&self, conn: &Connection) -> Result<bool> {
-        // An oversized pre-upgrade plan can withdraw before sending. Pending
-        // senders bypass withdrawal and must settle their original exact set.
-        if self.members.len() > MAX_TOOL_BATCHES_PER_GROUP || workflow_asks_owner(conn)?.1 {
+        if workflow_asks_owner(conn)?.1 {
             return Ok(false);
         }
         let Some(head) = self.members.first() else {
@@ -281,14 +276,9 @@ impl Store {
              LEFT JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE p.repo_common_dir=?1 AND t.queue_ticket>?2 AND (?3 IS NULL OR t.queue_ticket<=?3)
                AND t.status='queued' AND json_extract(t.result,'$.kind')='change'
-             ORDER BY t.queue_ticket LIMIT ?4"
+             ORDER BY t.queue_ticket"
         ));
-        let mut rows = db!(statement.query(params![
-            step.transport.common_dir,
-            ticket,
-            end,
-            MAX_TOOL_BATCHES_PER_GROUP as i64 - 1
-        ]));
+        let mut rows = db!(statement.query(params![step.transport.common_dir, ticket, end]));
         let checks = required_result_checks(conn, &head.author.task, head.workflow_rev)?;
         let ci = frozen_ci_on(conn, &step.transport.repository, head.workflow_rev)?;
         while let Some(row) = db!(rows.next()) {

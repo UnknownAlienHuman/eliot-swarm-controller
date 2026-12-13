@@ -58,6 +58,8 @@ For unknown sessions outside a retained cleanup operation, maintenance and `arti
 
 Retention starts one sweep at a time. Unknown native sessions and ended probes use separate scans that read each page of IDs from a committed Store snapshot. Recovery continues across pages without waiting for earlier items to finish. Plugin calls run outside the Store lock. Only the session scan requests presence for unknown artifacts, including those of ended probes. Probe cleanup can continue on the next retention wake after custody settles.
 
+Verify that interactive discovery can proceed while a presence check is still pending in the recovery scan.
+
 [Удаление сессий в v2.5.1](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session.ts#L425-L438) удаляет parent до children, поэтому каскад не считается атомарным. TaskNativeSession сейчас хранится для Task resume/readback и не вызывает этот Agent archive; P8g не добавляет ей отдельный cleanup lifecycle. Точные callers и единица эффекта — PLAN/P9e.
 
 ### Нативные ошибки и повторы
@@ -156,3 +158,4 @@ at [Runtime start](../runtime.md).
 **Этапы.** [Stage 6](../../backlog.md#этап-6-runtime-агента-и-служба-ос) uses OpenCode as the second adapter and reuses its bounded prompt, interrupt and retained-session readback. Qualification covers each ExecutionScope on the installed version. [Stage 8](../../backlog.md#этап-8-хуки) covers hooks.
 
 **Донор:** текущие локальные API mapping и SSE живут в plugins/opencode/src/{host.rs,native/client.rs,native/requests.rs,native/server.rs,native/sse.rs}. Переносить проверенные transport/receipt механизмы после сверки установленной схемы. Внутренние TypeScript-модули upstream OpenCode не являются файлами этого репозитория или стабильным публичным контрактом; server restart recovery требует отдельной квалификации. Stage 6 source anchors at the opening base are `plugins/opencode/src/host.rs:1744`, `plugins/opencode/src/host.rs:1918`, `plugins/opencode/src/native/client.rs:590`, `plugins/opencode/src/native/client.rs:647`.
+Background recovery across pages is implemented in `crates/eliot-daemon/src/router/cleanup/reconciliation.rs:78`.
