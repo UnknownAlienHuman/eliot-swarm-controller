@@ -21,7 +21,7 @@ use eliot_plugin::sync::LockExt;
 use eliot_store::{
     Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use ulid::Ulid;
@@ -831,29 +831,23 @@ impl PluginHost {
                 )
                 .await?;
             }
-            let built = build_process_environment(&request.profile)?;
-            let mut supplied: Map<String, Value> = request
-                .target_environment
-                .as_object()
-                .cloned()
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "Task target environment is invalid")
-                })?;
-            if built != supplied {
+            let mut environment = build_process_environment(&request.profile)?;
+            if request.target_environment.as_object() != Some(&environment) {
                 return Err(Error::new(
                     ErrorCode::ProfileError,
                     "Task target environment differs from the approved process profile",
                 ));
             }
-            prepare_target_path(&mut supplied, Some(harness))?;
+            prepare_target_path(&mut environment, Some(harness))?;
             let binding = eliot_plugin::peer::journal::Binding::from(&request.scope);
             let runtime_temp =
                 crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
-            crate::update_backup::apply_runtime_temp_environment(
-                &mut supplied,
+            super::apply_runtime_environment(
+                &mut environment,
+                &request.workspace,
                 runtime_temp.as_deref(),
             );
-            request.target_environment = Value::Object(supplied);
+            request.target_environment = Value::Object(environment);
             self.start_task_process(&request, &mut receipt, runtime_temp.as_deref())
                 .await
         }

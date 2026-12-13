@@ -549,15 +549,8 @@ impl PluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (name, value) in runtime_temp_entries(runtime_temp) {
-            command.env(name, value);
-        }
-        // Rust builds inherit the managed scratch as their target dir, so
-        // agent `target/` output is removed with the agent's artifacts.
-        // An explicit profile CARGO_TARGET_DIR still wins for native
-        // children through target_environment.
         if let Some(temp) = runtime_temp {
-            command.env("CARGO_TARGET_DIR", temp);
+            command.envs(crate::update_backup::RUNTIME_TEMP_VARIABLES.map(|name| (name, temp)));
         }
         #[cfg(windows)]
         if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {

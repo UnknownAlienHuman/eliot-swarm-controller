@@ -348,10 +348,20 @@ pub(super) fn prepare_target_path(
     Ok(())
 }
 
-pub(super) fn runtime_temp_entries(
+pub(super) fn apply_runtime_environment(
+    environment: &mut Map<String, Value>,
+    workspace: &Path,
     temp: Option<&str>,
-) -> impl Iterator<Item = (&'static str, &str)> {
-    crate::update_backup::RUNTIME_TEMP_VARIABLES
-        .into_iter()
-        .filter_map(move |name| temp.map(|value| (name, value)))
+) {
+    crate::update_backup::apply_runtime_temp_environment(environment, temp);
+    // Native launchers can clear the plugin environment. Put the workspace
+    // default in the harness environment, preserving any profile override.
+    const TARGET: &str = "CARGO_TARGET_DIR";
+    if !environment
+        .keys()
+        .any(|name| crate::config::env_name_matches(name, TARGET))
+    {
+        let target = workspace.join("target");
+        insert_environment(environment, TARGET, target.to_string_lossy().into_owned());
+    }
 }

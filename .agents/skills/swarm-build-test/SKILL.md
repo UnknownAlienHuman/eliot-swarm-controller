@@ -10,7 +10,7 @@ Work rules live in `AGENTS.md`: one item, one branch and one PR; vertical slices
 ## Toolchain
 
 - `rust-toolchain.toml` pins Rust. `rustup` installs it on the first `cargo` call.
-- As a Swarm Agent, build into your artifact root: `CARGO_TARGET_DIR=$ELIOT_ARTIFACT_ROOT/target`. A parent `.cargo/config.toml` can redirect `target-dir`. Read the real path from `cargo metadata --format-version 1 --no-deps` (`target_directory`).
+- Tasks and ordinary Agents should keep the inherited `CARGO_TARGET_DIR`. It defaults to `<workspace>/target`, where Cargo locks concurrent builds and reuses previous output. Verify `target_directory` with `cargo metadata --format-version 1 --no-deps`. Keep retained evidence under `ELIOT_ARTIFACT_ROOT` when available.
 
 ## Checks before a PR
 

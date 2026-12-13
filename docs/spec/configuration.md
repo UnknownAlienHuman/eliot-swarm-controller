@@ -1271,9 +1271,16 @@ literal name `CARGO_TARGET_DIR`, admission also freezes its exact value in
 `profile_snapshot.target_dir` (absolute local path only; skipped otherwise).
 Cleanup backfills that frozen directory as a build artifact when it lies
 outside the Agent workspace and inside its durably bound artifact root. A
-shared daemon-wide target is kept rather than attributed to an Agent. Agents
-should place their own target under `ELIOT_ARTIFACT_ROOT` and register it through
-`artifact.register`; targets containing hard-linked files stay `keep(hard_link)`.
+shared daemon-wide target is kept rather than attributed to an Agent. External
+build artifacts containing hard-linked files stay `keep(hard_link)`.
+
+Unless the profile supplies a target, [`apply_runtime_environment`](../../crates/eliot-daemon/src/plugin_host/host/environment.rs#L351)
+sets `CARGO_TARGET_DIR` to `<workspace>/target` in the native environment for
+both Agents and Task Attempts. Cargo locks that directory across concurrent
+builds. Leave the default cache to workspace cleanup. It needs no
+`artifact.register` call and is independent of Runtime temp retention.
+To verify reuse, compare `target_directory` from `cargo metadata --format-version 1 --no-deps`
+before and after a restart in the same workspace.
 
 Retained mutation IDs hydrate their stored snapshot before any new capture. Admitted
 selector inputs are frozen at admission and are neither rewritten nor backfilled:

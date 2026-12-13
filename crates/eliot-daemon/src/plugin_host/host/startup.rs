@@ -340,10 +340,7 @@ impl PluginHost {
             .ensure_agent_scratch(&agent.id, agent.generation)
             .await?;
         if let Some(environment) = target_environment.as_object_mut() {
-            crate::update_backup::apply_runtime_temp_environment(
-                environment,
-                Some(scratch.as_str()),
-            );
+            apply_runtime_environment(environment, Path::new(workspace), Some(&scratch));
         }
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
