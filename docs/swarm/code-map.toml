@@ -5071,12 +5071,20 @@ target = "automata.md"
 take = "идентичность checkout и переиспользование существующего worktree; жизненный цикл Workspace переходит в automata"
 why = "факты времени работы и reuse checkout сохраняются (donors.md Kandev)"
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/workspace/"
+fate = "keep"
+stage = 0
+target = "automata.md"
+take = "Workspace preparation, checkout evidence, Git effects, actions, recovery, removal and queries"
+why = "Nested Store modules share the Workspace owner. Only persistence.rs writes the workspaces table."
+src = "checked"
 edits = [
-  { stage = 2, what = "Adapt the workspace preparation and recovery boundary to Task Attempt identity and exact start operation. Serialize TTL revocation and stop intent with ownership; preserve existing Agent and project-manager custody.", refs = ["crates/eliot-store/src/workspace.rs:1011", "crates/eliot-store/src/workspace.rs:3426", "crates/eliot-store/src/workspace.rs:3310"], symbols = ["gate_workspace_start", "recover_workspaces", "pending_workspace_for_stop"] },
-  { stage = 4, what = "Reuse the Store Workspace owner for integration worktree preparation, removal eligibility and recovery. The daemon workspaces and cleanup workers already consume this boundary. Bind journal use to exact Workspace custody and keep existing Agent and Task Attempt owners intact.", refs = ["crates/eliot-store/src/workspace.rs:1592", "crates/eliot-store/src/workspace.rs:2102", "crates/eliot-daemon/src/workspaces.rs:567", "crates/eliot-daemon/src/router/cleanup.rs:2168"], symbols = ["admit_workspace_preparation", "workspace_removal_eligibility"] },
-  { stage = 12, what = "Remove legacy rule dispatch and catch-up bookkeeping after the trigger producer moves to the single checkpoint and ordinary admission with a stable firing id.", refs = ["crates/eliot-store/src/workspace.rs:3610"], symbols = ["rules::gate_rule_action_dispatch_tx"] },
-  { stage = 5, what = "Use the Workspace owner for terminal Task cleanup custody and readback. Retain the legacy state writer for its existing Agent callers.", refs = ["crates/eliot-store/src/workspace.rs:1413", "crates/eliot-store/src/workspace.rs:1508", "crates/eliot-store/src/workspace.rs:1578"], symbols = ["apply_removed_workspace"] },
-  { stage = 7, what = "Reuse the Git source drain check inside the cleanup journal transaction and keep the existing Agent cleanup read path.", refs = ["crates/eliot-store/src/workspace.rs:2157"], symbols = ["has_open_git_sources_within_on"] },
+  { stage = 2, what = "Adapt the workspace preparation and recovery boundary to Task Attempt identity and exact start operation. Serialize TTL revocation and stop intent with ownership; preserve existing Agent and project-manager custody.", refs = ["crates/eliot-store/src/workspace/preparation.rs:434", "crates/eliot-store/src/workspace/recovery.rs:324", "crates/eliot-store/src/workspace/recovery.rs:213"], symbols = ["gate_workspace_start", "recover_workspaces", "pending_workspace_for_stop"] },
+  { stage = 4, what = "Reuse the Store Workspace owner for integration worktree preparation, removal eligibility and recovery. The daemon workspaces and cleanup workers already consume this boundary. Bind journal use to exact Workspace custody and keep existing Agent and Task Attempt owners intact.", refs = ["crates/eliot-store/src/workspace/persistence.rs:399", "crates/eliot-store/src/workspace/removal.rs:477", "crates/eliot-daemon/src/workspaces.rs:767", "crates/eliot-daemon/src/router/cleanup.rs:2852"], symbols = ["admit_workspace_preparation", "workspace_removal_eligibility"] },
+  { stage = 5, what = "Use the Workspace owner for terminal Task cleanup custody and readback. Retain the legacy state writer for its existing Agent callers.", refs = ["crates/eliot-store/src/workspace/persistence.rs:203", "crates/eliot-store/src/workspace/persistence.rs:298", "crates/eliot-store/src/workspace/persistence.rs:385", "crates/eliot-store/src/workspace/actions.rs:1056"], symbols = ["apply_removed_workspace"] },
+  { stage = 7, what = "Reuse the Git source drain check inside the cleanup journal transaction and keep the existing Agent cleanup read path.", refs = ["crates/eliot-store/src/workspace/queries.rs:162"], symbols = ["has_open_git_sources_within_on"] },
 ]
 
 [[entry]]

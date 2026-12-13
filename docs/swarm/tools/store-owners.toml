@@ -914,7 +914,7 @@ callers = ["src/router/work_truth.rs"]
 
 [[table]]
 name = "workspaces"
-owner = "src/workspace.rs"
+owner = "src/workspace/persistence.rs"
 legacy_writers = []
 callers = [
     "src/monitor.rs",
