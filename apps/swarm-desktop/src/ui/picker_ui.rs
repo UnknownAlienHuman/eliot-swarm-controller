@@ -140,11 +140,11 @@ impl DesktopApp {
             (_, false) => model.tooltip(self.launch.choice.chip_name(auto_profile)),
             _ => model,
         };
-        let access: View = match &self.launch.choice {
+        let (access, access_label): (View, String) = match &self.launch.choice {
             Choice::Model(_) => {
                 let access = self.launch.access();
                 // Keyed by level.
-                Grid::new()
+                let chip = Grid::new()
                     .keyed_children(vec![KeyedView::new(
                         format!("access:{}", access.wire()),
                         self.popover_chip(
@@ -163,7 +163,8 @@ impl DesktopApp {
                             context,
                         ),
                     )])
-                    .into()
+                    .into();
+                (chip, access.label().to_owned())
             }
             // A preset (or Auto's pick) carries its own permissions: an
             // outlined chip that is not a control (Full access in the
@@ -179,13 +180,14 @@ impl DesktopApp {
                 };
                 let full = permissions.and_then(SandboxPermissions::parse)
                     == Some(SandboxPermissions::DangerFullAccess);
-                controls::fixed_chip(
+                let chip = controls::fixed_chip(
                     full,
                     Some(controls::glyph::SHIELD),
                     &label,
                     &format!("Access: {label}, set by the preset"),
                 )
-                .tooltip("Set by the preset.")
+                .tooltip("Set by the preset.");
+                (chip, label)
             }
         };
         // The Goal the new task starts with: the project's launch policy
@@ -202,9 +204,28 @@ impl DesktopApp {
             ))
             .tooltip("The goal the new task starts with");
         // The design: project, place, model, access and Goal, 6 DIPs
-        // apart, on one line with Start task; below the full Home width
-        // they wrap to a second line ([`controls::chip_lines`]), so no chip
-        // is cut.
+        // apart, on one line with Start task; below the full Home width,
+        // or when their words would not fit beside Start task there, they
+        // wrap to a second line ([`controls::chip_lines`]), so no chip is
+        // cut and the project keeps its name.
+        let place = match self.worktree_chip() {
+            launch_ui::WorktreeChip::Hidden => None,
+            launch_ui::WorktreeChip::Toggle(false) => Some("Work locally"),
+            _ => Some("New worktree"),
+        };
+        let project = self.launch_project_label();
+        let words: Vec<&str> = [
+            Some(project.as_str()),
+            place,
+            Some(label.as_str()),
+            Some(access_label.as_str()),
+            Some(goal_label.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let one_line =
+            self.layout.full_home && controls::chips_fit(&words, tokens::layout::HOME_CHIP_ROOM);
         let chips: Vec<View> = [
             Some(self.project_chip(context)),
             self.place_chip(context),
@@ -215,7 +236,7 @@ impl DesktopApp {
         .into_iter()
         .flatten()
         .collect();
-        controls::chip_lines(chips, self.layout.full_home)
+        controls::chip_lines(chips, one_line)
     }
 
     /// `chip`, which opens `pops`: while one of them is open (and not for a

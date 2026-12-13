@@ -686,6 +686,19 @@ pub fn chip_row(chips: Vec<View>) -> View {
         .into()
 }
 
+/// Whether chips with these labels fit on one line in `room` DIPs: each
+/// chip's icon, gap and padding plus its words at the chip type's average
+/// advance (an estimate; Reactor 0.101 has no wrap panel to measure with).
+pub fn chips_fit(labels: &[&str], room: f64) -> bool {
+    const ADVANCE: f64 = 7.0;
+    let chrome = icon_size::SMALL + spacing::CHIP_GAP + 2.0 * spacing::INSET;
+    let words: f64 = labels
+        .iter()
+        .map(|label| label.chars().count() as f64 * ADVANCE + chrome)
+        .sum();
+    words + spacing::CHIP_GAP * labels.len().saturating_sub(1) as f64 <= room
+}
+
 /// A composer's chip lines (Home's and a conversation's alike): one
 /// [`chip_row`] while the card has its full width, else two, the first
 /// with the larger half (Reactor 0.101 has no wrap panel), so no chip is
