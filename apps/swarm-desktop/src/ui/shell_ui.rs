@@ -805,7 +805,10 @@ impl DesktopApp {
                 if self.monitor.data.finish_attention_read(request, read) {
                     self.monitor.attention_task = None;
                     match status {
-                        Some(true) => self.link_answered(),
+                        Some(true) => {
+                            self.reconcile_incidents();
+                            self.link_answered();
+                        }
                         Some(false) => self.link_suspect(context),
                         None => {}
                     }
@@ -917,6 +920,9 @@ impl DesktopApp {
                     // Only a deleted Agent leaves the history.
                     Err(error) if error.code == ErrorCode::NotFound => {
                         self.nav.history.forget(&place);
+                        if let Location::Agent(id) = &place {
+                            self.forget_agent(id);
+                        }
                         self.walk(forward, step.more, context);
                     }
                     Err(error) => {
@@ -930,7 +936,7 @@ impl DesktopApp {
                         self.load_branch(&id, context);
                     }
                 } else if self.nav.expanded.remove(&id) {
-                    nav::collapse_branch(&mut self.nav.branches, &id);
+                    self.prune_branches();
                 }
             }
             ShellMsg::BranchLoaded(revision, id, page) => {
@@ -944,6 +950,7 @@ impl DesktopApp {
                         },
                         Err(error) => Branch::Failed(error),
                     });
+                    self.prune_branches();
                 }
             }
             ShellMsg::RefreshRequested => {
@@ -1088,11 +1095,13 @@ impl DesktopApp {
                     self.nav.collapsed.insert(key);
                 }
                 self.collapsed_projects_changed(context);
+                self.prune_branches();
             }
             ShellMsg::OlderToggled(key) => {
                 if !self.nav.unfolded.remove(&key) {
                     self.nav.unfolded.insert(key);
                 }
+                self.prune_branches();
             }
             ShellMsg::SearchToggled(open) => {
                 if open {
@@ -1580,11 +1589,7 @@ impl DesktopApp {
         }
         // Keyboard focus goes back to the composer (no-op while it is unbound).
         self.take_focus(FocusTarget::Composer);
-        self.chat.epoch += 1;
-        self.chat.inputs_checking = false;
-        if let Some(task) = self.chat.live_task.take() {
-            task.cancel();
-        }
+        self.stop_subscription();
         self.nav.selection.select_agent(None);
         self.chat.convo = None;
         self.chat.detail = None;
@@ -1767,8 +1772,30 @@ impl DesktopApp {
             .map_or_else(|| agent.to_owned(), |row| row.title.clone())
     }
 
+    pub(super) fn forget_agent(&mut self, id: &str) {
+        self.nav.agents.retain(|agent| agent.id != id);
+        self.nav.found.rows.retain(|agent| agent.id != id);
+        self.nav.branches.remove(id);
+        self.nav.expanded.remove(id);
+        for branch in self.nav.branches.values_mut() {
+            if let Branch::Loaded { children, .. } = branch {
+                children.retain(|child| child.id != id);
+            }
+        }
+        self.refresh_search();
+    }
+
+    fn prune_branches(&mut self) {
+        if !self.nav.branches.is_empty() {
+            let sections = self.sections_now(&self.checkouts());
+            nav::retain_branches(&mut self.nav.branches, &mut self.nav.expanded, &sections);
+        }
+    }
+
     /// Recompute the search suggestions from what the search found.
     fn refresh_search(&mut self) {
+        self.prune_branches();
+        self.reconcile_incidents();
         let checkouts = self.checkouts();
         let found = self.search_found(&checkouts);
         self.nav.search.results = nav::search(&found, &checkouts);
@@ -1996,6 +2023,7 @@ impl DesktopApp {
         for agent in self.nav.agents.iter_mut().chain(children) {
             agent.apply_detail_state(&id, detail.generation, detail.state);
         }
+        self.reconcile_incidents();
     }
 
     /// A compact window shows the rail and opens the sidebar (or the
@@ -2467,6 +2495,30 @@ impl DesktopApp {
                 let _task = context.spawn_background(move |_| Message::Shell(read()));
             }
         }
+    }
+
+    pub(super) fn reconcile_incidents(&mut self) {
+        let monitor_visible = self.monitor_panel();
+        let branch_rows = self.nav.branches.values().flat_map(|branch| match branch {
+            Branch::Loaded { children, .. } => children.as_slice(),
+            _ => &[],
+        });
+        let rows = self
+            .nav
+            .agents
+            .iter()
+            .chain(branch_rows)
+            .chain(&self.nav.found.rows)
+            .map(|row| (row.id.as_str(), row.generation, row.state))
+            .chain(
+                self.chat
+                    .detail
+                    .iter()
+                    .map(|detail| (detail.agent.as_str(), detail.generation, detail.state)),
+            );
+        self.monitor
+            .data
+            .reconcile_incidents(rows, monitor_visible, crate::handoff::now_ms());
     }
 
     /// The open attention report of a sidebar row's Agent (the Monitor's).

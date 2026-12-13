@@ -233,9 +233,7 @@ impl DesktopApp {
     /// the main area shows the link (from Settings too).
     fn park_reads(&mut self, live_reason: &str, context: &ComponentContext<Self>) {
         self.stop_attention_reports();
-        if let Some(task) = self.chat.live_task.take() {
-            task.cancel();
-        }
+        self.stop_subscription();
         if self.chat.convo.is_some() {
             self.chat.live = LiveStatus::Stopped(live_reason.to_owned());
         }
@@ -265,9 +263,7 @@ impl DesktopApp {
         self.stop_attention_reports();
         // The open conversation's feed waits for the daemon; the reply that
         // reconnects starts it again (`DaemonReady`).
-        if let Some(task) = self.chat.live_task.take() {
-            task.cancel();
-        }
+        self.stop_subscription();
         if self.chat.convo.is_some() {
             self.chat.live = LiveStatus::Reconnecting {
                 attempt,

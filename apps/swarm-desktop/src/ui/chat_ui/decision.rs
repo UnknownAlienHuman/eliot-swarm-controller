@@ -154,76 +154,6 @@ impl DesktopApp {
         PANEL_KINDS.map(|kind| self.inbox.counts.get(&kind).copied().unwrap_or(0))
     }
 
-    /// Read the open Agent's inbox items for the decision panel when one
-    /// may wait: a pending request, an unknown state or outcome in its
-    /// history, or a panel kind the daemon counts. The read is decided by
-    /// these facts as they stand, never by the order the reads arrive in,
-    /// so a restart rebuilds the panel from the inbox. One read is in
-    /// flight at a time. With nothing shown it reads only for facts not
-    /// already read: a detail refresh with the same facts reads nothing,
-    /// and facts that change during a read are read on its reply. While an
-    /// item shows, each detail read checks it again.
-    pub(in crate::ui) fn read_decisions(&mut self, context: &ComponentContext<Self>) {
-        let (Ok(detail), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone()) else {
-            return;
-        };
-        let target = ConversationTarget {
-            agent: detail.agent.clone(),
-            generation: detail.generation,
-            epoch: self.chat.epoch,
-        };
-        let facts = DecisionFacts {
-            target: target.clone(),
-            pending: detail.pending.len(),
-            unknown: detail.state == eliot_core::AgentState::Unknown,
-            unconfirmed: self
-                .chat
-                .convo
-                .as_ref()
-                .is_some_and(Conversation::has_unconfirmed),
-            counts: self.panel_counts(),
-        };
-        let waiting = facts.pending > 0
-            || facts.unknown
-            || facts.unconfirmed
-            || facts.counts.iter().any(|count| *count > 0);
-        if !waiting {
-            self.chat.decisions = None;
-            self.chat.decisions_error = None;
-            self.invalidate_decisions();
-            return;
-        }
-        // While the panel shows an item, every detail read checks it again:
-        // its revision changes with events the facts do not count (a new
-        // attention report), and a choice on a stale revision is refused.
-        let showing = self
-            .chat
-            .decisions
-            .as_ref()
-            .is_some_and(|(shown, items, _)| *shown == target && !items.is_empty());
-        let changed = self.chat.decisions_facts.as_ref() != Some(&facts);
-        if self.chat.decisions_reading {
-            if changed {
-                self.invalidate_decisions();
-            } else if showing {
-                // A shown item's revision can change without changing the counts.
-                self.chat.decisions_again = true;
-            }
-            return;
-        }
-        if !showing && !changed {
-            return;
-        }
-        self.chat.decisions_facts = Some(facts);
-        self.chat.decisions_reading = true;
-        let _task = context.spawn_background(move |_| {
-            let read = client::block_on(client::owner_inbox(&data_dir, None))
-                .map(|reply| reply.items)
-                .map_err(|error| error.user_message());
-            Message::Chat(ChatMsg::DecisionsRead(target, read))
-        });
-    }
-
     pub(super) fn decision_target_is_current(&self, target: &ConversationTarget) -> bool {
         target.is_current(
             self.nav.selection.agent.as_deref(),
@@ -232,60 +162,30 @@ impl DesktopApp {
         )
     }
 
-    pub(super) fn invalidate_decisions(&mut self) {
-        self.chat.decisions_facts = None;
-        self.chat.decisions_again |= self.chat.decisions_reading;
-    }
-
-    /// Read the open Agent's goal (`goal.get`) into `chat.goal`, which the
-    /// header, Details and the Goal dialog show: with every detail read,
-    /// when the Goal dialog opens, and when the inbox's counts change (a
-    /// goal that blocks after the turn's last event sends no other one),
-    /// and after every goal action. One read is in flight at a time; a
-    /// request during it reads once more after its reply.
-    pub(in crate::ui) fn read_goal(&mut self, context: &ComponentContext<Self>) {
-        if self.chat.goal_reading {
-            self.chat.goal_again = true;
-            return;
-        }
-        let (Ok(detail), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone()) else {
-            return;
-        };
-        let target = ConversationTarget {
-            agent: detail.agent.clone(),
-            generation: detail.generation,
-            epoch: self.chat.epoch,
-        };
-        self.chat.goal_reading = true;
-        let _task = context.spawn_background(move |_| {
-            let read = client::block_on(client::goal_get(&data_dir, &target.agent))
-                .map(|goal| goal.map(Box::new))
-                .map_err(|error| error.user_message());
-            Message::Chat(ChatMsg::GoalRead(target, read))
-        });
-    }
-
-    pub(super) fn finish_goal_read(
+    pub(super) fn apply_decisions(
         &mut self,
         target: ConversationTarget,
-        read: Fallible<Option<Box<eliot_core::api::GoalView>>>,
-    ) -> bool {
-        self.chat.goal_reading = false;
-        if std::mem::take(&mut self.chat.goal_again) {
-            // It may predate a goal action, count change or conversation switch.
-            return true;
-        }
-        if self.decision_target_is_current(&target) {
-            match read {
-                Ok(goal) => {
-                    self.chat.goal = Some((target, goal.map(|goal| *goal)));
-                    self.chat.goal_error = None;
-                }
-                // The value last read stays, with the error beside it.
-                Err(error) => self.chat.goal_error = Some((target, error)),
+        goal: Fallible<Option<eliot_core::api::GoalView>>,
+        decisions: Fallible<Vec<OwnerInboxItem>>,
+        holds: Vec<eliot_core::ProviderHold>,
+    ) {
+        match goal {
+            Ok(goal) => {
+                self.chat.goal = Some((target.clone(), goal));
+                self.chat.goal_error = None;
             }
+            Err(error) => self.chat.goal_error = Some((target.clone(), error)),
         }
-        false
+        match decisions {
+            Ok(items) => {
+                self.chat.decisions = Some((target, items, crate::handoff::now_ms()));
+                self.chat.decisions_error = None;
+            }
+            Err(error) => self.chat.decisions_error = Some(error),
+        }
+        self.chat.hold_scope = self
+            .hold_target()
+            .and_then(|hold| hold.unique_scope(holds).map(|scope| (hold, scope)));
     }
 
     pub(in crate::ui) fn shown_goal(
@@ -307,31 +207,6 @@ impl DesktopApp {
             .map(|(_, error)| error.as_str())
     }
 
-    /// Read what the decision panel and the hold strip need for the open
-    /// Agent, once per detail read: its goal (`goal.get`); its inbox items
-    /// while a request or an unconfirmed outcome may wait (`owner.inbox`);
-    /// the hold's scope while it is held (`provider.holds`, owner-only),
-    /// which the strip's corrective choices clear.
-    pub(super) fn read_conversation_extras(&mut self, context: &ComponentContext<Self>) {
-        let (Ok(_), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone()) else {
-            return;
-        };
-        self.read_goal(context);
-        self.read_decisions(context);
-        if let Some(target) = self.hold_target() {
-            self.chat.hold_read_seq += 1;
-            let seq = self.chat.hold_read_seq;
-            let _task = context.spawn_background(move |_| {
-                let scope = client::block_on(crate::config_client::provider_holds(&data_dir))
-                    .ok()
-                    .and_then(|reply| target.unique_scope(reply.holds));
-                Message::Chat(ChatMsg::HoldsRead(target, seq, scope))
-            });
-        } else {
-            self.chat.hold_scope = None;
-        }
-    }
-
     fn hold_target(&self) -> Option<HoldTarget> {
         let detail = self.bound_detail().ok()?;
         let hold = detail.provider_hold.as_ref()?;
@@ -345,18 +220,6 @@ impl DesktopApp {
             held_since: hold.held_since,
             updated_at: hold.updated_at,
         })
-    }
-
-    pub(super) fn take_hold_scope(&mut self, target: HoldTarget, seq: u64, scope: Option<String>) {
-        if self.hold_target().as_ref() == Some(&target)
-            && self
-                .chat
-                .hold_scope
-                .as_ref()
-                .is_none_or(|(_, applied, _)| seq > *applied)
-        {
-            self.chat.hold_scope = Some((target, seq, scope));
-        }
     }
 
     /// Decide an inbox item from the conversation (`owner.decide`), bound
@@ -374,6 +237,25 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
+        let Some((target, _, _)) = self.chat.decisions.as_ref() else {
+            return;
+        };
+        if !self.decision_target_is_current(target)
+            || !self.decisions().iter().any(|decision| {
+                let row = match decision {
+                    Decision::Request(_, Some(row))
+                    | Decision::Unknown(row)
+                    | Decision::Goal(row) => row,
+                    Decision::Request(_, None) => return false,
+                };
+                row.kind == item.kind
+                    && row.subject == item.subject
+                    && row.revision == item.revision
+            })
+        {
+            return;
+        }
+        let target = target.clone();
         let unknown = matches!(
             item.kind,
             OwnerInboxKind::UnknownCommand | OwnerInboxKind::UnknownTurn
@@ -403,13 +285,14 @@ impl DesktopApp {
                 args,
             };
             let result = client::block_on(client::owner_decide(&data_dir, &request));
-            Message::Chat(ChatMsg::OwnerDecided(words, Box::new(result)))
+            Message::Chat(ChatMsg::OwnerDecided(target, words, Box::new(result)))
         });
     }
 
     /// The outcome of a decision from the conversation.
     pub(super) fn owner_decided(
         &mut self,
+        target: ConversationTarget,
         words: &str,
         result: MutationResult<OwnerDecideResponse>,
         context: &ComponentContext<Self>,
@@ -420,6 +303,9 @@ impl DesktopApp {
                 .err()
                 .is_none_or(|error| !crate::state::uncertain(error)),
         );
+        if !self.decision_target_is_current(&target) {
+            return;
+        }
         match result {
             Ok(reply) if reply.snoozed => {
                 self.set_status("Snoozed until something new happens on it.");
@@ -436,14 +322,7 @@ impl DesktopApp {
         }
         // The panel reads the inbox again after any choice: a resolved item
         // leaves, and a refused one (a stale revision) shows its current one.
-        self.invalidate_decisions();
-        self.queue_reread(
-            Invalidation {
-                detail: true,
-                ..Invalidation::default()
-            },
-            context,
-        );
+        self.refresh_chat(context);
     }
 
     /// Clear the open Agent's hold with the owner's evidence.
@@ -464,6 +343,7 @@ impl DesktopApp {
         self.in_flight_key = Some(key);
         self.alert = None;
         self.set_status(format!("Clearing the hold ({id})…"));
+        let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(crate::config_client::provider_clear_hold(
                 &data_dir, id, &scope, evidence,
@@ -475,7 +355,7 @@ impl DesktopApp {
                     "already clear".to_owned()
                 }
             });
-            Message::Chat(ChatMsg::ControlSubmitted("Clear hold".to_owned(), result))
+            Message::Chat(ChatMsg::HoldCleared(epoch, result))
         });
     }
 
@@ -483,11 +363,11 @@ impl DesktopApp {
     /// with the same kind, start and update (the Agent row carries no
     /// scope); `None` unless exactly one matches.
     fn hold_scope(&self) -> Option<String> {
-        let (target, _, scope) = self.chat.hold_scope.as_ref()?;
+        let (target, scope) = self.chat.hold_scope.as_ref()?;
         if self.hold_target().as_ref() != Some(target) {
             return None;
         }
-        scope.clone()
+        Some(scope.clone())
     }
 
     /// The decision panel (`DecisionPanel`) in the composer's place: the
@@ -1122,11 +1002,19 @@ impl DesktopApp {
             .map(|answer| answer.answers.clone())
             .unwrap_or_default();
         let request = request.to_owned();
+        let epoch = self.chat.epoch;
         let id = question.id.clone();
         let changed = {
             let request = request.clone();
             let id = id.clone();
-            move |values| Message::Chat(ChatMsg::AnswerChanged(request.clone(), id.clone(), values))
+            move |values| {
+                Message::Chat(ChatMsg::AnswerChanged(
+                    epoch,
+                    request.clone(),
+                    id.clone(),
+                    values,
+                ))
+            }
         };
         let omit: Option<View> = if values.is_empty() {
             None
@@ -1135,6 +1023,7 @@ impl DesktopApp {
                 controls::text_button()
                     .horizontal_alignment(HorizontalAlignment::Left)
                     .on_click(context.message(Message::Chat(ChatMsg::AnswerChanged(
+                        epoch,
                         request.clone(),
                         id.clone(),
                         Vec::new(),
@@ -1194,6 +1083,7 @@ impl DesktopApp {
                     let (request, id, options) = (request.clone(), id.clone(), options.clone());
                     move |index: Option<usize>| match index.and_then(|index| options.get(index)) {
                         Some((option, _)) => Message::Chat(ChatMsg::AnswerChanged(
+                            epoch,
                             request.clone(),
                             id.clone(),
                             vec![option.clone()],
@@ -1235,6 +1125,7 @@ impl DesktopApp {
                                         Message::Chat(ChatMsg::AnswerUnchanged)
                                     } else {
                                         Message::Chat(ChatMsg::AnswerChanged(
+                                            epoch,
                                             request.clone(),
                                             id.clone(),
                                             vec![text],
@@ -1269,6 +1160,7 @@ impl DesktopApp {
                                 .automation_name(option.label.clone())
                                 .on_is_checked_changed(crate::views::check_changes(context.callback(move |on| {
                                     Message::Chat(ChatMsg::AnswerChanged(
+                                        epoch,
                                         request.clone(),
                                         id.clone(),
                                         transcript::multiple_toggle(selected.clone(), &option_id, on),

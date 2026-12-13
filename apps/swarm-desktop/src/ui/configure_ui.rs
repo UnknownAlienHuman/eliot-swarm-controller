@@ -267,13 +267,7 @@ impl DesktopApp {
                     }
                 };
                 self.configure.status = Some((target, message));
-                self.queue_reread(
-                    Invalidation {
-                        detail: true,
-                        ..Invalidation::default()
-                    },
-                    context,
-                );
+                self.refresh_chat(context);
             }
         }
     }

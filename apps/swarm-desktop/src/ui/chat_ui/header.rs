@@ -47,7 +47,7 @@ impl DesktopApp {
             ),
             Action::Resume => {
                 let key = format!("resume:{}:{}", bound.agent, bound.generation);
-                self.submit_control(context, "Resume", key, move |data_dir, mutation_id| {
+                self.submit_watched(context, "Resume", key, move |data_dir, mutation_id| {
                     client::block_on(client::submit_resume(
                         data_dir,
                         mutation_id,
@@ -55,19 +55,17 @@ impl DesktopApp {
                         bound.generation,
                         None,
                     ))
-                    .map(|reply| submit_note(&reply))
                 });
             }
             Action::DetachObserver => {
                 let key = format!("detach:{}:{}", bound.agent, bound.generation);
-                self.submit_control(context, "Detach", key, move |data_dir, mutation_id| {
+                self.submit_watched(context, "Detach", key, move |data_dir, mutation_id| {
                     client::block_on(client::submit_detach(
                         data_dir,
                         mutation_id,
                         &bound.agent,
                         bound.generation,
                     ))
-                    .map(|reply| submit_note(&reply))
                 });
             }
             Action::ForceStop => {

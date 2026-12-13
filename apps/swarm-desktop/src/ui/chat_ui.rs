@@ -21,7 +21,6 @@ mod transcript;
 
 use super::move_ui;
 use super::*;
-use crate::chat::InputFailure;
 use crate::state::ConversationTarget;
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
@@ -37,13 +36,12 @@ pub(super) struct HoldTarget {
 #[derive(Clone, Debug)]
 pub(super) enum ChatMsg {
     ComposerChanged(String),
-    AnswerChanged(String, String, Vec<String>),
+    AnswerChanged(u64, String, String, Vec<String>),
     AnswerUnchanged,
-    SnapshotLoaded(u64, eliot_core::Result<Box<Snapshot>>),
+    SnapshotLoaded(u64, Option<eliot_core::Result<Box<Snapshot>>>),
     Delivered(u64, eliot_core::Result<Option<Box<Delivery>>>),
     BackoffDone(u64, bool),
-    RereadLoaded(u64, Result<Box<Reread>, (eliot_core::Error, Invalidation)>),
-    RereadRetry(u64),
+    RereadLoaded(u64, Option<eliot_core::Result<Box<Reread>>>),
     LoadOlderRequested,
     /// The conversation is drawn (epoch); scroll its transcript to the
     /// end first when true.
@@ -60,35 +58,22 @@ pub(super) enum ChatMsg {
     /// Retry the unresolved submission with its saved action, body, ledger
     /// key and mutation id, whatever the Agent state has become since.
     RetryPending(String),
-    SendSubmitted(Result<SendOutcome, SendFailure>),
+    SendSubmitted(u64, Result<SendOutcome, SendFailure>),
     /// Interrupt the turn shown on the button (Agent, generation, turn).
     InterruptRequested(BoundAction),
     /// The composer ▾'s Stop turn while Steer shows: interrupt the running
     /// turn of the detail on screen.
     StopTurnChosen,
-    /// A Stop or interrupt was submitted; its final state is watched.
-    ControlWatched(String, Box<MutationResult<CommandSubmitResponse>>),
-    /// The final state of a watched control, or why it was not read.
-    ControlSettled(String, Box<Fallible<Command>>),
+    /// A command's exact result or a failure to confirm its outcome.
+    ControlWatched(u64, String, Box<MutationResult<CommandSubmitResponse>>),
     /// Approve or deny the request, with the offered choice when it has
     /// choices.
     ApprovalRequested(UiPending, bool, Option<String>),
-    /// The open Agent's goal (`goal.get`), bound to the originating conversation.
-    GoalRead(
-        ConversationTarget,
-        Fallible<Option<Box<eliot_core::api::GoalView>>>,
-    ),
-    /// The open Agent's inbox items (`owner.inbox`), for the decision panel.
-    DecisionsRead(
-        ConversationTarget,
-        Fallible<Vec<eliot_core::api::OwnerInboxItem>>,
-    ),
-    /// The unique owner scope for this exact hold, if the read proved one.
-    HoldsRead(HoldTarget, u64, Option<String>),
     /// Decide an inbox item from the decision panel: its reference, the
     /// choice and its words.
     OwnerDecide(eliot_core::api::OwnerInboxItemRef, String, String),
     OwnerDecided(
+        ConversationTarget,
         String,
         Box<MutationResult<eliot_core::api::OwnerDecideResponse>>,
     ),
@@ -112,30 +97,20 @@ pub(super) enum ChatMsg {
     /// A control that bound nothing, and why (shown in the alert).
     Refused(String),
     /// A note's admission: the Agent, the draft revision it cleared.
-    NoteSubmitted(String, u64, eliot_core::Result<String>),
+    NoteSubmitted(u64, String, u64, eliot_core::Result<String>),
     AnswerRequested(UiPending),
-    ControlSubmitted(String, eliot_core::Result<String>),
+    HoldCleared(u64, eliot_core::Result<String>),
     /// A "…" menu entry, or Stop Agent.
     AgentMenu(menu_ui::Action),
     /// The Force stop banner's answer: true confirms the bound action.
     ForceStopAnswered(bool),
-    /// Outcomes of the inputs still shown as waiting (epoch, per command).
-    InputsChecked(u64, Vec<(String, Fallible<Option<InputFailure>>)>),
-    /// Read the waiting inputs again (epoch).
-    InputsRecheck(u64),
     /// Retry a local input that did not start (its part key).
     RetryInput(String),
-    /// The `why` summary of the open lost Agent (Agent, generation).
-    LossRead(String, i64, Fallible<eliot_core::api::DiagnoseResponse>),
     /// A `turn.preview.watch` reply (epoch, call, its turn), with the
     /// Markdown of its preview parsed off the UI thread; `None` once the
     /// call was cancelled.
     PreviewLoaded(u64, u64, PreviewTurn, Option<Box<PreviewReply>>),
 }
-
-/// Between two reads of inputs that still wait while the Agent is idle or
-/// has ended (bounded: only while one is shown as waiting).
-const INPUT_RECHECK_MS: u64 = 2_000;
 
 fn can_answer(
     request: &UiPending,
@@ -160,7 +135,7 @@ pub(super) struct MenuBinding {
     generation: i64,
 }
 
-/// How long the desktop waits for a Stop's final state before saying so.
+/// Bound the exact command wait for controls and request answers.
 const CONTROL_SETTLE_SECONDS: u64 = 10;
 
 /// The outcome reason of an interrupt the daemon replaced with a proven stop.
@@ -380,18 +355,6 @@ impl DraftAction {
     }
 }
 
-/// What decides whether the decision panel reads the inbox again: the
-/// open Agent, its pending requests, an unknown state, an unconfirmed
-/// outcome in its history and the daemon's panel counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DecisionFacts {
-    pub(super) target: ConversationTarget,
-    pub(super) pending: usize,
-    pub(super) unknown: bool,
-    pub(super) unconfirmed: bool,
-    pub(super) counts: [usize; 3],
-}
-
 /// An unconfirmed submission kept with the draft: the exact action, body,
 /// mutation id and ledger key to retry. The next identical Send reuses this
 /// snapshot instead of rederiving identity, which could admit a second
@@ -430,8 +393,8 @@ pub(super) struct ChatState {
     /// Failed reads in a row of the open conversation (snapshot, feed and
     /// rereads): each waits longer, a success starts over.
     pub(super) pace: live::Pace,
-    pub(super) reread_inflight: bool,
-    pub(super) invalidated: Invalidation,
+    pub(super) read_task: Option<ComponentTask>,
+    pub(super) subscription: feed::Subscription,
     pub(super) docs: HashMap<u64, Doc>,
     pub(super) render_cache: RenderCache,
     pub(super) items: Rc<Vec<Rc<RenderedItem>>>,
@@ -444,10 +407,6 @@ pub(super) struct ChatState {
     /// What the new Agent's first message waits for ("Starting Codex…"),
     /// carried from the launch to its conversation.
     pub(super) waiting_label: Option<String>,
-    /// A read of the waiting inputs' outcomes is running.
-    pub(super) inputs_checking: bool,
-    /// Failed checks of the waiting inputs in a row.
-    pub(super) inputs_pace: live::Pace,
     /// Launches from this window: the Agent, its first input and what was
     /// submitted, so Retry of a start that did not happen starts it again.
     pub(super) launches: HashMap<String, (String, Submitted)>,
@@ -480,12 +439,6 @@ pub(super) struct ChatState {
     pub(super) loss: Option<(String, i64, Option<String>)>,
     /// The Eliot Goal last read for this conversation, `None` inside when absent.
     pub(super) goal: Option<(ConversationTarget, Option<eliot_core::api::GoalView>)>,
-    /// A `goal.get` is in flight: another request waits for its reply.
-    pub(super) goal_reading: bool,
-    /// The goal may have changed after that read began (a goal action
-    /// settled, the inbox counts moved): its reply is dropped and the goal
-    /// is read once more.
-    pub(super) goal_again: bool,
     /// The open Agent's last `goal.get` failed: the Agent and the error.
     /// `goal` keeps the value last read (an error is not "no goal").
     pub(super) goal_error: Option<(ConversationTarget, String)>,
@@ -496,20 +449,10 @@ pub(super) struct ChatState {
         Vec<eliot_core::api::OwnerInboxItem>,
         i64,
     )>,
-    /// The facts the decision panel's last `owner.inbox` read was asked
-    /// for: a detail refresh with the same facts reads nothing.
-    pub(super) decisions_facts: Option<DecisionFacts>,
-    /// That read is in flight: another request waits for its reply.
-    pub(super) decisions_reading: bool,
-    /// A refresh arrived while the read was in flight: check once more
-    /// after its reply. Missing facts also invalidate the in-flight reply.
-    pub(super) decisions_again: bool,
     /// The last `owner.inbox` read for the panel failed: what it shows is
     /// as of `decisions`' time, and it says so.
     pub(super) decisions_error: Option<String>,
-    /// Last applied scope read and the next request sequence for this window.
-    pub(super) hold_scope: Option<(HoldTarget, u64, Option<String>)>,
-    pub(super) hold_read_seq: u64,
+    pub(super) hold_scope: Option<(HoldTarget, String)>,
     /// Sign-in feedback belongs to its conversation, not a command submit.
     pub(super) sign_in_status: Option<(u64, String)>,
     /// The hold the owner chose to wait out (Agent, hold start).
@@ -623,7 +566,10 @@ impl DesktopApp {
                 }
             }
             ChatMsg::AnswerUnchanged => {}
-            ChatMsg::AnswerChanged(request, question, values) => {
+            ChatMsg::AnswerChanged(epoch, request, question, values) => {
+                if epoch != self.chat.epoch {
+                    return;
+                }
                 let answers = self.chat.answers.entry(request).or_default();
                 if values.is_empty() {
                     answers.remove(&question);
@@ -632,9 +578,11 @@ impl DesktopApp {
                 }
             }
             ChatMsg::SnapshotLoaded(epoch, result) => {
+                let Some(result) = result else { return };
                 if epoch != self.chat.epoch {
                     return;
                 }
+                self.chat.read_task = None;
                 match result {
                     Ok(snapshot) => {
                         let snapshot = *snapshot;
@@ -642,11 +590,7 @@ impl DesktopApp {
                         self.chat.pace.reset();
                         self.link_answered();
                         self.chat.docs.extend(snapshot.docs);
-                        self.chat.detail = Some(detail_from(&snapshot.detail));
-                        self.show_control_failure();
-                        self.check_loss(context);
-                        self.sync_open_agent();
-                        self.ensure_catalog(context);
+                        self.chat.subscription.complete();
                         let cursor = snapshot.coverage.cursor;
                         let mut generation_changed = false;
                         if let Some(convo) = self.chat.convo.as_mut() {
@@ -656,7 +600,7 @@ impl DesktopApp {
                             generation_changed = missing.generation_changed;
                             convo.apply_inputs(snapshot.inputs);
                             convo.set_stale(None);
-                            self.chat.invalidated.merge(Invalidation {
+                            self.chat.subscription.invalidate(Invalidation {
                                 inputs: missing
                                     .inputs
                                     .into_iter()
@@ -665,14 +609,6 @@ impl DesktopApp {
                                 ..Invalidation::default()
                             });
                         }
-                        self.rebuild_items();
-                        // A refusal of this window's steer found on coming
-                        // back puts its text back now.
-                        self.report_refused_steers();
-                        // After the history is in place: the panel's read
-                        // looks at its unconfirmed turns (a restart showed
-                        // no Resolve card when this ran on the empty one).
-                        self.read_conversation_extras(context);
                         if generation_changed {
                             self.follow_next(
                                 Next::Resnapshot {
@@ -682,7 +618,9 @@ impl DesktopApp {
                             );
                             return;
                         }
-                        self.check_waiting_inputs(context);
+                        self.apply_projection(snapshot.projection, context);
+                        self.rebuild_items();
+                        self.report_refused_steers();
                         if first_load {
                             // The transcript opens at its newest turn: its
                             // far-edge anchor keeps the end only once the
@@ -719,30 +657,20 @@ impl DesktopApp {
                         let delivery = *delivery;
                         self.chat.pace.reset();
                         self.link_answered();
-                        self.chat.docs.extend(delivery.docs);
-                        let mut resnapshot = false;
-                        if let Some(convo) = self.chat.convo.as_mut() {
-                            let invalidation = convo.apply_events(&delivery.events);
-                            convo.advance_cursor(delivery.next);
-                            resnapshot = invalidation.generation_changed;
-                            if !delivery.events.is_empty() {
-                                self.rebuild_items();
-                                self.queue_reread(invalidation, context);
-                            }
-                        }
-                        self.report_refused_steers();
-                        let next = if resnapshot {
-                            Next::Resnapshot {
-                                reason: "a new run started".to_owned(),
-                            }
-                        } else {
-                            live::after_page(
-                                delivery.after,
-                                delivery.next,
-                                delivery.truncated,
-                                delivery.lagged,
-                            )
+                        let Some(convo) = self.chat.convo.as_mut() else {
+                            return;
                         };
+                        let retry =
+                            self.chat.decisions_error.is_some() || self.chat.goal_error.is_some();
+                        let next = self.chat.subscription.receive(convo, &delivery, retry);
+                        if !matches!(next, Next::Resnapshot { .. }) {
+                            if !delivery.events.is_empty() {
+                                self.chat.docs.extend(delivery.docs);
+                                self.rebuild_items();
+                                self.report_refused_steers();
+                            }
+                            self.queue_reread(Invalidation::default(), context);
+                        }
                         self.follow_next(next, context);
                     }
                     Err(error) => {
@@ -761,54 +689,50 @@ impl DesktopApp {
                 if epoch != self.chat.epoch {
                     return;
                 }
-                self.chat.reread_inflight = false;
-                match result {
-                    Ok(reread) => {
-                        let reread = *reread;
-                        self.chat.pace.reset();
-                        self.link_answered();
-                        self.chat.docs.extend(reread.docs);
-                        if let Some(detail) = reread.detail.as_ref() {
-                            self.chat.detail = Some(detail_from(detail));
-                            self.show_control_failure();
-                            self.check_loss(context);
-                            self.sync_open_agent();
-                            self.ensure_catalog(context);
-                            self.read_conversation_extras(context);
-                        }
-                        if let Some(convo) = self.chat.convo.as_mut() {
-                            if let Some(results) = reread.results.as_ref() {
-                                convo.update_turn_coverage(results.generation, results.has_older);
-                                convo.apply_turns(&results.turns);
-                                convo.apply_boundaries(&results.boundaries);
-                            }
-                            convo.apply_inputs(reread.inputs);
-                        }
-                        self.rebuild_items();
-                        self.check_waiting_inputs(context);
-                        self.queue_reread(Invalidation::default(), context);
+                self.chat.read_task = None;
+                let Some(result) = result else { return };
+                let read = match result {
+                    Ok(read) => *read,
+                    Err(error) => {
+                        self.follow_next(live::after_error(&error), context);
+                        return;
                     }
-                    Err((error, work)) => {
-                        self.set_status(format!(
-                            "Readback failed, retrying: {}",
-                            error.user_message()
-                        ));
-                        self.chat.invalidated.merge(work);
-                        // Each failure in a row waits longer (#826).
-                        let delay = self.chat.pace.fail(0);
-                        self.link_suspect(context);
-                        let _task = context.spawn_background(move |cancel| {
-                            let cancelled = || cancel.is_cancelled();
-                            let _ = feed::backoff(delay, &cancelled);
-                            Message::Chat(ChatMsg::RereadRetry(epoch))
-                        });
-                    }
+                };
+                let Some(convo) = self.chat.convo.as_mut() else {
+                    return;
+                };
+                let generation = convo.coverage().generation;
+                if read
+                    .results
+                    .as_ref()
+                    .is_some_and(|r| r.generation != generation)
+                    || read
+                        .projection
+                        .as_ref()
+                        .is_some_and(|p| p.detail.agent.generation != generation)
+                {
+                    self.follow_next(
+                        Next::Resnapshot {
+                            reason: "Agent generation changed".into(),
+                        },
+                        context,
+                    );
+                    return;
                 }
-            }
-            ChatMsg::RereadRetry(epoch) => {
-                if epoch == self.chat.epoch {
-                    self.queue_reread(Invalidation::default(), context);
+                if let Some(results) = read.results {
+                    convo.update_turn_coverage(results.generation, results.has_older);
+                    convo.apply_turns(&results.turns);
+                    convo.apply_boundaries(&results.boundaries);
                 }
+                convo.apply_inputs(read.inputs);
+                self.chat.subscription.complete();
+                self.chat.docs.extend(read.docs);
+                if let Some(projection) = read.projection {
+                    self.apply_projection(projection, context);
+                }
+                self.link_answered();
+                self.rebuild_items();
+                self.queue_reread(Invalidation::default(), context);
             }
             ChatMsg::LoadOlderRequested => {
                 // The pressed button leaves the tree once every page is in;
@@ -869,86 +793,12 @@ impl DesktopApp {
                     self.chat.expanded.remove(&key);
                 }
             }
-            ChatMsg::InputsChecked(epoch, results) => {
-                if epoch != self.chat.epoch {
-                    return;
-                }
-                self.chat.inputs_checking = false;
-                let mut pending = false;
-                // A read that failed is said under the waiting input (#826)
-                // and the next check waits longer; a check that read every
-                // command starts over at the normal pause.
-                let mut error = None;
-                if let Some(convo) = self.chat.convo.as_mut() {
-                    for (command, result) in results {
-                        match result {
-                            Ok(Some(failure)) => convo.set_local_failure(&command, failure),
-                            Ok(None) => pending = true,
-                            Err(failed) => {
-                                pending = true;
-                                error = Some(failed);
-                            }
-                        }
-                    }
-                    convo.set_wait_error(error.clone());
-                }
-                self.rebuild_items();
-                let delay = self
-                    .chat
-                    .inputs_pace
-                    .next(error.is_none(), INPUT_RECHECK_MS);
-                if error.is_some() {
-                    self.link_suspect(context);
-                }
-                if pending {
-                    let _task = context.spawn_background(move |cancel| {
-                        let cancelled = || cancel.is_cancelled();
-                        let _ = feed::backoff(delay, &cancelled);
-                        Message::Chat(ChatMsg::InputsRecheck(epoch))
-                    });
-                }
-            }
-            ChatMsg::InputsRecheck(epoch) => {
-                if epoch == self.chat.epoch {
-                    self.check_waiting_inputs(context);
-                }
-            }
             ChatMsg::RetryInput(key) => {
                 let command = key.strip_prefix("fail:").unwrap_or(&key).to_owned();
                 self.retry_input(&command, context);
             }
             ChatMsg::PreviewLoaded(epoch, call, turn, reply) => {
                 self.preview_loaded(epoch, call, turn, reply);
-            }
-            ChatMsg::LossRead(agent, generation, summary) => {
-                if self
-                    .chat
-                    .loss
-                    .as_ref()
-                    .is_some_and(|(read, at, _)| *read == agent && *at == generation)
-                {
-                    // A failed Agent's diagnosis in one line ("What went
-                    // wrong"); a lost one gets words only when Swarm's own
-                    // restart caused it, any other cause stays in Details.
-                    let failed = self
-                        .chat
-                        .detail
-                        .as_ref()
-                        .is_some_and(|detail| detail.state == eliot_core::AgentState::Failed);
-                    let words = match summary {
-                        Ok(summary) if failed => summary
-                            .summary
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .map(str::to_owned),
-                        Ok(summary) if monitor::restart_loss(&summary) => {
-                            Some("Stopped by a Swarm restart".to_owned())
-                        }
-                        _ => None,
-                    };
-                    self.chat.loss = Some((agent, generation, words));
-                }
             }
             ChatMsg::CopyPart(key) => {
                 let text = self.shown_part_text(&key);
@@ -1080,7 +930,12 @@ impl DesktopApp {
             ChatMsg::RetryPending(agent) => {
                 self.retry_pending(&agent, context);
             }
-            ChatMsg::SendSubmitted(outcome) => self.send_submitted(outcome),
+            ChatMsg::SendSubmitted(epoch, outcome) => {
+                self.send_submitted(epoch, outcome);
+                if epoch == self.chat.epoch {
+                    self.refresh_chat(context);
+                }
+            }
             ChatMsg::InterruptRequested(bound) => {
                 let turn = bound.turn.clone().unwrap_or_default();
                 let key = format!("interrupt:{}:{}:{turn}", bound.agent, bound.generation);
@@ -1116,45 +971,15 @@ impl DesktopApp {
                     None => self.alert("No turn is running now; nothing was stopped."),
                 }
             }
-            ChatMsg::GoalRead(target, read) => {
-                if self.finish_goal_read(target, read) {
-                    self.read_goal(context);
-                }
-            }
-            ChatMsg::DecisionsRead(target, read) => {
-                self.chat.decisions_reading = false;
-                // A changed decision context rejects the reply. A compatible
-                // refresh can still ask to check the shown item's revision once more.
-                let again = std::mem::take(&mut self.chat.decisions_again);
-                if self.chat.decisions_facts.is_some() && self.decision_target_is_current(&target) {
-                    match read {
-                        Ok(items) => {
-                            self.chat.decisions = Some((target, items, crate::handoff::now_ms()));
-                            self.chat.decisions_error = None;
-                        }
-                        Err(error) => {
-                            // The next detail read tries again.
-                            self.chat.decisions_facts = None;
-                            self.set_status(format!("The inbox was not read: {error}"));
-                            self.chat.decisions_error = Some(error);
-                        }
-                    }
-                }
-                if again {
-                    self.read_decisions(context);
-                }
-            }
-            ChatMsg::HoldsRead(target, seq, scope) => {
-                self.take_hold_scope(target, seq, scope);
-            }
             ChatMsg::OwnerDecide(item, choice, words) => {
                 self.owner_decide(item, choice, words, context);
             }
-            ChatMsg::OwnerDecided(words, result) => self.owner_decided(&words, *result, context),
+            ChatMsg::OwnerDecided(target, words, result) => {
+                self.owner_decided(target, &words, *result, context)
+            }
             ChatMsg::DecideReason(text) => self.chat.decide_reason = text,
             ChatMsg::DecisionsRecheck => {
                 // Check again reads the inbox whatever the facts.
-                self.invalidate_decisions();
                 self.queue_reread(
                     Invalidation {
                         detail: true,
@@ -1208,29 +1033,26 @@ impl DesktopApp {
                     Err(error) => format!("{harness} sign-in was not confirmed: {error}"),
                 };
                 self.chat.sign_in_status = Some((epoch, note));
-                self.queue_reread(
-                    Invalidation {
-                        detail: true,
-                        ..Invalidation::default()
-                    },
-                    context,
-                );
+                self.refresh_chat(context);
             }
             ChatMsg::LiveRetry => self.start_snapshot(context),
             ChatMsg::NoteRequested => self.add_note(context),
             ChatMsg::Refused(reason) => self.alert(reason),
-            ChatMsg::NoteSubmitted(agent, revision, outcome) => {
+            ChatMsg::NoteSubmitted(epoch, agent, revision, outcome) => {
                 self.settle_mutation(
                     outcome
                         .as_ref()
                         .err()
                         .is_none_or(|error| !crate::state::uncertain(error)),
                 );
+                if outcome.is_ok() && self.chat.drafts.borrow_mut().ack(&agent, revision) {
+                    self.clear_attached(&agent);
+                }
+                if epoch != self.chat.epoch {
+                    return;
+                }
                 match outcome {
                     Ok(state) => {
-                        // The note is in: the composer empties.
-                        self.chat.drafts.borrow_mut().ack(&agent, revision);
-                        self.clear_attached(&agent);
                         self.set_status(format!("Note added: {state}."));
                     }
                     Err(error) if crate::state::uncertain(&error) => self.alert(format!(
@@ -1241,17 +1063,21 @@ impl DesktopApp {
                         self.alert(format!("Add as a note refused: {}", error.user_message()))
                     }
                 }
-                self.queue_reread(Invalidation::default(), context);
+                self.refresh_chat(context);
             }
             ChatMsg::ApprovalRequested(request, approve, choice) => {
+                if !self.current_request(&request) {
+                    return;
+                }
                 let verb = if approve { "Approve" } else { "Deny" };
                 let key = format!(
-                    "{verb}:{}:{}:{}",
+                    "{verb}:{}:{}:{}:{}",
                     request.binding.agent,
+                    request.binding.generation,
                     request.binding.request.clone().unwrap_or_default(),
                     choice.as_deref().unwrap_or_default()
                 );
-                self.submit_control(context, verb, key, move |data_dir, mutation_id| {
+                self.submit_watched(context, verb, key, move |data_dir, mutation_id| {
                     client::block_on(client::submit_approval(
                         data_dir,
                         mutation_id,
@@ -1264,11 +1090,10 @@ impl DesktopApp {
                             feedback: None,
                         },
                     ))
-                    .map(|reply| submit_note(&reply))
                 });
             }
             ChatMsg::AnswerRequested(request) => {
-                if !can_answer(&request, &self.chat.answers) {
+                if !self.current_request(&request) || !can_answer(&request, &self.chat.answers) {
                     return;
                 }
                 let answer = self
@@ -1282,12 +1107,13 @@ impl DesktopApp {
                 // The payload is part of the action: edited answers are a new
                 // action with a new id, never a same-id retry with other data.
                 let key = format!(
-                    "answer:{}:{}:{:x}",
+                    "answer:{}:{}:{}:{:x}",
                     request.binding.agent,
+                    request.binding.generation,
                     request.binding.request.clone().unwrap_or_default(),
                     crate::chat::text_hash(&answer)
                 );
-                self.submit_control(context, "Answer", key, move |data_dir, mutation_id| {
+                self.submit_watched(context, "Answer", key, move |data_dir, mutation_id| {
                     client::block_on(client::submit_answer(
                         data_dir,
                         mutation_id,
@@ -1296,99 +1122,62 @@ impl DesktopApp {
                         request.binding.request.as_deref().unwrap_or_default(),
                         answers,
                     ))
-                    .map(|reply| submit_note(&reply))
                 });
             }
-            ChatMsg::ControlSubmitted(what, outcome) => {
+            ChatMsg::HoldCleared(epoch, outcome) => {
+                let what = "Clear hold";
                 self.settle_mutation(
                     outcome
                         .as_ref()
                         .err()
                         .is_none_or(|error| !crate::state::uncertain(error)),
                 );
+                if epoch != self.chat.epoch {
+                    return;
+                }
                 match outcome {
-                    Ok(state) => self.set_status(format!("{what} admitted: {state}.")),
+                    Ok(state) => self.set_status(format!("Hold {state}.")),
                     Err(error) if crate::state::uncertain(&error) => self.alert(format!(
                         "{what}: not confirmed (trying again reuses its id): {}",
                         error.user_message()
                     )),
                     Err(error) => self.alert(format!("{what} refused: {}", error.user_message())),
                 }
-                if self.chat.convo.is_some() {
-                    self.queue_reread(
-                        Invalidation {
-                            detail: true,
-                            ..Invalidation::default()
-                        },
-                        context,
-                    );
-                }
+                self.refresh_chat(context);
             }
-            ChatMsg::ControlWatched(what, outcome) => {
-                // The action stays in flight until its command settles, so a
-                // second click cannot send a second Stop.
+            ChatMsg::ControlWatched(epoch, what, outcome) => {
+                let state = match outcome.as_ref() {
+                    Ok(reply) => reply.state,
+                    Err(error) if crate::state::uncertain(error) => {
+                        eliot_core::CommandState::Unknown
+                    }
+                    Err(_) => eliot_core::CommandState::Rejected,
+                };
+                self.finish_control(state);
+                if epoch != self.chat.epoch {
+                    return;
+                }
                 match *outcome {
-                    Ok(reply)
-                        if reply.state.is_terminal()
-                            || reply.state == eliot_core::CommandState::Unknown =>
-                    {
-                        self.finish_control(reply.state);
-                        self.report_control(
-                            &what,
-                            &reply.command_id,
-                            reply.state,
-                            reply.outcome.as_ref(),
-                            context,
-                        );
-                    }
-                    Ok(reply) => {
-                        self.set_status(format!("{what} sent; waiting for the Agent…"));
-                        let Ok(data_dir) = self.data_dir.clone() else {
-                            self.finish_control(eliot_core::CommandState::Unknown);
-                            return;
-                        };
-                        let _task = context.spawn_background(move |cancel| {
-                            let cancelled = || cancel.is_cancelled();
-                            let settled = settle_command(
-                                &data_dir,
-                                &reply.command_id,
-                                CONTROL_SETTLE_SECONDS,
-                                &cancelled,
-                            );
-                            Message::Chat(ChatMsg::ControlSettled(what, Box::new(settled)))
-                        });
-                    }
-                    Err(error) if crate::state::uncertain(&error) => {
-                        self.finish_control(eliot_core::CommandState::Unknown);
-                        self.alert(format!(
-                            "{what}: not confirmed (trying again reuses its id): {}",
-                            error.user_message()
-                        ));
-                    }
+                    Ok(reply) => self.report_control(
+                        &what,
+                        &reply.command_id,
+                        reply.state,
+                        reply.outcome.as_ref(),
+                        context,
+                    ),
                     Err(error) => {
-                        self.finish_control(eliot_core::CommandState::Rejected);
-                        self.alert(format!("{what} refused: {}", error.user_message()));
+                        if crate::state::uncertain(&error) {
+                            self.alert(format!(
+                                "{what}: not confirmed (trying again reuses its id): {}",
+                                error.user_message()
+                            ));
+                        } else {
+                            self.alert(format!("{what} refused: {}", error.user_message()));
+                        }
+                        self.refresh_chat(context);
                     }
                 }
             }
-            ChatMsg::ControlSettled(what, settled) => match *settled {
-                Ok(command) => {
-                    self.finish_control(command.state);
-                    self.report_control(
-                        &what,
-                        &command.id,
-                        command.state,
-                        command.outcome.as_ref(),
-                        context,
-                    );
-                }
-                // Not settled in time: the same click later reads this
-                // command back instead of sending another.
-                Err(error) => {
-                    self.finish_control(eliot_core::CommandState::Unknown);
-                    self.alert(format!("{what}: {error}"));
-                }
-            },
             ChatMsg::AgentMenu(action) => {
                 // Bound now, to the Agent and generation the header shows,
                 // taken together from one readback of that Agent.
@@ -1472,6 +1261,7 @@ impl DesktopApp {
         self.in_flight_key = Some(key);
         self.alert = None;
         self.set_status(format!("Add as a note ({mutation_id})…"));
+        let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |_| {
             let outcome = client::block_on(client::submit_inject(
                 &data_dir,
@@ -1481,8 +1271,17 @@ impl DesktopApp {
                 &text,
             ))
             .map(|reply| submit_note(&reply));
-            Message::Chat(ChatMsg::NoteSubmitted(agent, revision, outcome))
+            Message::Chat(ChatMsg::NoteSubmitted(epoch, agent, revision, outcome))
         });
+    }
+
+    fn current_request(&self, request: &UiPending) -> bool {
+        self.bound_detail().is_ok_and(|detail| {
+            detail
+                .pending
+                .iter()
+                .any(|pending| pending.binding == request.binding)
+        })
     }
 
     /// The open Agent's readback, when it is of that Agent: a control takes
@@ -1560,7 +1359,7 @@ impl DesktopApp {
     /// unknown result keeps its mutation id: trying again reads it back.
     fn finish_control(&mut self, state: eliot_core::CommandState) {
         use eliot_core::CommandState;
-        self.settle_mutation(state != CommandState::Unknown);
+        self.settle_mutation(state.is_terminal());
         if let Some((agent, generation)) = self.chat.stopping.take()
             && state == CommandState::Applied
         {
@@ -1590,11 +1389,25 @@ impl DesktopApp {
         self.alert = None;
         self.set_status(format!("{what} ({mutation_id})…"));
         let what = what.to_owned();
-        let _task = context.spawn_background(move |_| {
-            Message::Chat(ChatMsg::ControlWatched(
-                what,
-                Box::new(work(&data_dir, mutation_id)),
-            ))
+        let epoch = self.chat.epoch;
+        let _task = context.spawn_background(move |cancel| {
+            let result = work(&data_dir, mutation_id).and_then(|mut reply| {
+                if !reply.state.is_terminal() && reply.state != eliot_core::CommandState::Unknown {
+                    let command = settle_command(
+                        &data_dir,
+                        &reply.command_id,
+                        CONTROL_SETTLE_SECONDS,
+                        &|| cancel.is_cancelled(),
+                    )
+                    .map_err(|reason| {
+                        eliot_core::Error::new(eliot_core::ErrorCode::Unknown, reason)
+                    })?;
+                    reply.state = command.state;
+                    reply.outcome = command.outcome;
+                }
+                Ok(reply)
+            });
+            Message::Chat(ChatMsg::ControlWatched(epoch, what, Box::new(result)))
         });
         true
     }
@@ -1652,15 +1465,7 @@ impl DesktopApp {
             )),
             _ => self.alert(format!("{what} refused: {}", command_reason(outcome))),
         }
-        if self.chat.convo.is_some() {
-            self.queue_reread(
-                Invalidation {
-                    detail: true,
-                    ..Invalidation::default()
-                },
-                context,
-            );
-        }
+        self.refresh_chat(context);
         // The sidebar, Monitor and project page show the new state now, not
         // at their next poll.
         if !self.nav.agents_loading {
@@ -1669,32 +1474,6 @@ impl DesktopApp {
         if self.main == Main::Project {
             self.read_project(context);
         }
-    }
-
-    pub(super) fn submit_control(
-        &mut self,
-        context: &ComponentContext<Self>,
-        what: &str,
-        key: String,
-        work: impl FnOnce(&Path, String) -> eliot_core::Result<String> + Send + 'static,
-    ) {
-        if self.submitting() {
-            return;
-        }
-        let Ok(data_dir) = self.data_dir.clone() else {
-            return;
-        };
-        let mutation_id = self.ledger.id_for(&key);
-        self.in_flight_key = Some(key);
-        self.alert = None;
-        self.set_status(format!("{what} ({mutation_id})…"));
-        let what = what.to_owned();
-        let _task = context.spawn_background(move |_| {
-            Message::Chat(ChatMsg::ControlSubmitted(
-                what,
-                work(&data_dir, mutation_id),
-            ))
-        });
     }
 
     /// The Home screen (§8.1): one centred column at the Home width, its

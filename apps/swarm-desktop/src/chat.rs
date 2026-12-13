@@ -73,6 +73,10 @@ pub const CHAT_KINDS: &[&str] = &[
     "command.applied",
     // A steer the turn did not take (it ended before a safe point).
     "command.rejected",
+    "command.failed",
+    "command.cancelled",
+    "command.unknown",
+    "command.resolved",
     // The daemon changed the Agent's Goal (a round's outcome, a pause on
     // stop or a block): the header and the Goal dialog read it again.
     "goal.round",
@@ -1257,7 +1261,9 @@ impl Conversation {
                 // included (k113: a lost Agent offers Resume, not Delete).
                 "request.opened" | "request.closed" | "request.resolved" | "agent.failed"
                 | "agent.lost" | "agent.stopped" | "session.ready" | "session.ended"
-                | "goal.round" | "goal.changed" => {
+                | "goal.round" | "goal.changed" | "command.applied" | "command.rejected"
+                | "command.failed" | "command.cancelled" | "command.unknown"
+                | "command.resolved" => {
                     invalidation.detail |= generation == self.coverage.generation;
                 }
                 _ => {}

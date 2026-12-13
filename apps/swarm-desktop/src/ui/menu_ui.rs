@@ -740,8 +740,11 @@ impl DesktopApp {
                     Ok(note) => {
                         // A deleted task's conversation is left only now
                         // that the delete applied; a refusal stays on it.
-                        if leave.is_some() && self.selected_agent_id() == leave {
-                            self.new_task(context);
+                        if let Some(id) = leave {
+                            if self.selected_agent_id().as_ref() == Some(&id) {
+                                self.new_task(context);
+                            }
+                            self.forget_agent(&id);
                         }
                         self.set_status(format!("{what}: {note}."));
                     }
@@ -774,6 +777,9 @@ impl DesktopApp {
                         if open {
                             // The Codex app's archive: back to a new task.
                             self.new_task(context);
+                        }
+                        if !self.nav.show_archived {
+                            self.forget_agent(&agent.id);
                         }
                         self.menu.archived_epoch += 1;
                         let epoch = self.menu.archived_epoch;

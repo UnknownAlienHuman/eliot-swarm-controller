@@ -206,6 +206,7 @@ pub(super) enum Dismissed {
 /// The launch being submitted, for a Queue it after a capacity refusal.
 #[derive(Clone, Debug)]
 pub(super) struct Submission {
+    epoch: u64,
     target: client::LaunchTarget,
     place: client::LaunchPlace,
     text: String,
@@ -1605,6 +1606,7 @@ impl DesktopApp {
         self.alert = None;
         self.launch.queue_offer = None;
         self.launch.submission = Some(Submission {
+            epoch: self.chat.epoch,
             target: target.clone(),
             place: place.clone(),
             text: text.clone(),
@@ -1671,8 +1673,16 @@ impl DesktopApp {
         outcome: MutationResult<AdmittedLaunch>,
         context: &ComponentContext<Self>,
     ) {
-        // Keyboard focus goes back to the composer (no-op while it is unbound).
-        self.take_focus(FocusTarget::Composer);
+        let current = self
+            .launch
+            .submission
+            .as_ref()
+            .is_some_and(|sent| sent.epoch == self.chat.epoch)
+            && self.main == Main::Conversation
+            && self.selected_agent_id().is_none();
+        if current {
+            self.take_focus(FocusTarget::Composer);
+        }
         self.settle_mutation(
             outcome
                 .as_ref()
@@ -1694,6 +1704,14 @@ impl DesktopApp {
                 // The first prompt rode the launch admission; it is never
                 // sent again. Clear only the submitted draft.
                 self.clear_admitted_launch_draft(outcome.launch_rev, &outcome.goal);
+                // Admission survives leaving Home. Refresh the list without
+                // making the late reply select a different conversation.
+                if !current {
+                    self.launch.submission = None;
+                    self.load_agents(context, None);
+                    self.load_routing_preview(context);
+                    return;
+                }
                 if let Some(linked) = outcome.linked_command.clone() {
                     self.chat.pending_local =
                         Some((outcome.agent.clone(), linked.clone(), outcome.text.clone()));

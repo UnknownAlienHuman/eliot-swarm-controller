@@ -458,8 +458,7 @@ impl DesktopApp {
                 // panel reads the inbox again, and its goal (a blocked goal
                 // is counted here, after the turn's last event).
                 if self.panel_counts() != before {
-                    self.read_goal(context);
-                    self.read_decisions(context);
+                    self.refresh_chat(context);
                 }
                 self.inbox.profile_command_issues = status.profile_command_issues;
             }

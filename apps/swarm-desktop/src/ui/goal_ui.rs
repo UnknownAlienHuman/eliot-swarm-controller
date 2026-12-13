@@ -314,7 +314,7 @@ impl DesktopApp {
                 }
                 let title = self.agent_title(&agent);
                 // Read the retained Goal for this conversation.
-                self.read_goal(context);
+                self.refresh_chat(context);
                 self.goal.open = Some(GoalDialog {
                     agent,
                     title,

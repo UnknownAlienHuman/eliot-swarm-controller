@@ -151,6 +151,7 @@ pub enum Group {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incident {
     pub incident_id: String,
+    reported_at: i64,
     pub reason: String,
     /// A `no_code_progress` report's basis: the later of the last write or
     /// commit and the turn's start (ms since the epoch).
@@ -1090,6 +1091,7 @@ impl CachedDetail {
 /// One attention report as read: its binding, phase and reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttentionReport {
+    pub reported_at: i64,
     pub agent: String,
     pub generation: i64,
     pub incident_id: String,
@@ -1110,6 +1112,7 @@ impl AttentionReport {
         let report = event.data.get("data")?;
         let text = |key: &str| report.get(key)?.as_str().map(str::to_owned);
         Some(Self {
+            reported_at: event.ts,
             agent: text("agent_id").or_else(|| event.agent.clone())?,
             generation: report
                 .get("generation")
@@ -1592,6 +1595,41 @@ impl Monitor {
         }
     }
 
+    /// A sidebar read can observe a replacement before the Monitor does.
+    /// Keep unmatched reports through the same window used on initial load:
+    /// reports can arrive before their row. Never expire a displayed incident.
+    pub fn reconcile_incidents<'a>(
+        &mut self,
+        rows: impl Iterator<Item = (&'a str, i64, AgentState)>,
+        monitor_visible: bool,
+        now: i64,
+    ) {
+        if self.incidents.is_empty() {
+            return;
+        }
+        let mut known = if monitor_visible {
+            Self::visible_generations(
+                self.rows.iter().chain(&self.stopped).chain(&self.tree.rows),
+                self.detail.as_ref(),
+            )
+        } else {
+            HashMap::new()
+        };
+        for (agent, generation, state) in rows {
+            let current = known.entry(agent).or_insert(generation);
+            *current = (*current).max(generation);
+            if state == AgentState::Stopped {
+                self.incidents.remove(&(agent.to_owned(), generation));
+            }
+        }
+        self.incidents.retain(|(id, generation), report| {
+            let visible = known.get(id.as_str());
+            visible.is_none_or(|latest| latest <= generation)
+                && (visible == Some(generation)
+                    || report.reported_at >= now.saturating_sub(ATTENTION_WINDOW_MS))
+        });
+    }
+
     fn take_attention(&mut self, read: AttentionRead) {
         let generations = if read.reports.is_empty() {
             HashMap::new()
@@ -1615,6 +1653,7 @@ impl Monitor {
                         key,
                         Incident {
                             incident_id: report.incident_id,
+                            reported_at: report.reported_at,
                             reason: report.reason,
                             code_progress_at: report.code_progress_at,
                         },
@@ -2344,6 +2383,7 @@ mod monitor_detail_refresh_tests {
     fn current_detail_retires_only_older_incidents_for_that_agent() {
         fn report(agent: &str, generation: i64, phase: &str) -> AttentionReport {
             AttentionReport {
+                reported_at: 0,
                 agent: agent.to_owned(),
                 generation,
                 incident_id: format!("{agent}-{generation}"),

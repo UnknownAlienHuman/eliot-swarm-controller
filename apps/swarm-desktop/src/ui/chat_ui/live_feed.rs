@@ -1,6 +1,34 @@
 use super::*;
 
 impl DesktopApp {
+    /// Invalidate queued messages as well as dropping both IPC reads. The
+    /// command ledger lives independently of the selected conversation.
+    pub(in crate::ui) fn stop_subscription(&mut self) {
+        self.chat.epoch += 1;
+        for task in [self.chat.live_task.take(), self.chat.read_task.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.cancel();
+        }
+        self.chat.subscription = feed::Subscription::default();
+    }
+
+    fn read_hints(&self, snapshot: bool) -> feed::Hints {
+        let convo = self.chat.convo.as_ref();
+        feed::Hints {
+            waiting: convo.map(Conversation::waiting_locals).unwrap_or_default(),
+            diagnosed: self
+                .chat
+                .loss
+                .as_ref()
+                .map(|(_, generation, _)| *generation),
+            check_inbox: snapshot
+                || convo.is_some_and(Conversation::has_unconfirmed)
+                || self.panel_counts().iter().any(|count| *count > 0),
+        }
+    }
+
     /// Start (or restart) the conversation feed: new epoch, cancel the old
     /// live task, capture a cursor and reload the current reads.
     pub(in crate::ui) fn start_snapshot(&mut self, context: &ComponentContext<Self>) {
@@ -15,26 +43,22 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        self.chat.epoch += 1;
-        // A failed-input check in flight belongs to the old epoch: its reply
-        // is discarded, so the flag must not keep blocking new checks.
-        self.chat.inputs_checking = false;
-        if let Some(task) = self.chat.live_task.take() {
-            task.cancel();
-        }
-        self.chat.reread_inflight = false;
-        self.chat.invalidated = Invalidation::default();
+        self.stop_subscription();
         if !matches!(self.chat.live, LiveStatus::Stale(_)) {
             self.chat.live = LiveStatus::Loading;
         }
         let epoch = self.chat.epoch;
         let depth = self.chat.depth;
-        let _task = context.spawn_background(move |_| {
+        let hints = self.read_hints(true);
+        self.chat.read_task = Some(context.spawn_background(move |cancel| {
+            let cancelled = || cancel.is_cancelled();
+            let read = feed::snapshot(&data_dir, &agent, depth, hints, &cancelled);
+            let result = client::block_on(feed::cancellable(read, &cancelled));
             Message::Chat(ChatMsg::SnapshotLoaded(
                 epoch,
-                feed::snapshot(&data_dir, &agent, depth).map(Box::new),
+                result.map(|r| r.map(Box::new)),
             ))
-        });
+        }));
     }
 
     pub(in crate::ui) fn spawn_delivery(
@@ -83,40 +107,107 @@ impl DesktopApp {
         invalidation: Invalidation,
         context: &ComponentContext<Self>,
     ) {
-        self.chat.invalidated.merge(invalidation);
-        // While no daemon answers, the reconnect's snapshot reads it all.
-        if self.chat.reread_inflight || !self.chat.invalidated.any() || self.daemon_down() {
+        self.chat.subscription.invalidate(invalidation);
+        if self.daemon_down() {
             return;
         }
-        let (Some((agent, deliveries)), Ok(data_dir)) = (
-            self.chat
-                .convo
-                .as_ref()
-                .map(|convo| (convo.agent().to_owned(), convo.deliveries())),
-            self.data_dir.clone(),
-        ) else {
+        let (Some(convo), Ok(data_dir)) = (self.chat.convo.as_ref(), self.data_dir.clone()) else {
             return;
         };
-        let work = std::mem::take(&mut self.chat.invalidated);
+        let Some(work) = self.chat.subscription.take() else {
+            return;
+        };
+        let agent = convo.agent().to_owned();
+        let deliveries = convo.deliveries();
+        let hints = self.read_hints(false);
         let limit = self.chat.depth.result_limit;
         let epoch = self.chat.epoch;
-        self.chat.reread_inflight = true;
-        let _task = context.spawn_background(move |_| {
-            let result = feed::reread(
-                &data_dir,
-                &agent,
-                limit,
-                work.turns,
-                work.detail,
-                work.inputs.clone(),
-                deliveries,
-            );
-            // A failed reread hands its work back so it is retried, not lost.
+        self.chat.read_task = Some(context.spawn_background(move |cancel| {
+            let read = feed::reread(&data_dir, &agent, limit, work, deliveries, hints);
+            let result = client::block_on(feed::cancellable(read, &|| cancel.is_cancelled()));
             Message::Chat(ChatMsg::RereadLoaded(
                 epoch,
-                result.map(Box::new).map_err(|error| (error, work)),
+                result.map(|r| r.map(Box::new)),
             ))
+        }));
+    }
+
+    pub(in crate::ui) fn refresh_chat(&mut self, context: &ComponentContext<Self>) {
+        self.queue_reread(
+            Invalidation {
+                detail: true,
+                ..Default::default()
+            },
+            context,
+        );
+    }
+
+    pub(super) fn apply_projection(
+        &mut self,
+        projection: feed::Projection,
+        context: &ComponentContext<Self>,
+    ) {
+        // A request or mutation may have changed while its old revision was
+        // being read. The queued refresh replaces that entire projection.
+        if self.chat.subscription.detail_invalidated() {
+            return;
+        }
+        let detail = detail_from(&projection.detail);
+        let target = ConversationTarget {
+            agent: detail.agent.clone(),
+            generation: detail.generation,
+            epoch: self.chat.epoch,
+        };
+        if self
+            .chat
+            .detail
+            .as_ref()
+            .is_some_and(|old| old.generation != detail.generation)
+        {
+            self.chat.answers.clear();
+            self.chat.decide_reason.clear();
+            self.chat.decision_at = 0;
+        }
+        self.chat.answers.retain(|id, _| {
+            detail
+                .pending
+                .iter()
+                .any(|request| request.binding.request.as_ref() == Some(id))
         });
+        if let Some(summary) = projection.diagnosis {
+            let words = if detail.state == eliot_core::AgentState::Failed {
+                summary
+                    .summary
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned)
+            } else {
+                monitor::restart_loss(&summary).then(|| "Stopped by a Swarm restart".to_owned())
+            };
+            self.chat.loss = Some((detail.agent.clone(), detail.generation, words));
+        }
+        self.chat.detail = Some(detail);
+        self.show_control_failure();
+        self.sync_open_agent();
+        self.ensure_catalog(context);
+        self.apply_decisions(
+            target,
+            projection.goal,
+            projection.decisions,
+            projection.holds,
+        );
+        if let Some(convo) = self.chat.convo.as_mut() {
+            let mut error = None;
+            for (command, read) in projection.waiting {
+                match read {
+                    Ok(Some(failure)) => convo.set_local_failure(&command, failure),
+                    Ok(None) => {}
+                    Err(reason) => error = Some(reason),
+                }
+            }
+            convo.set_wait_error(error);
+        }
     }
 
     pub(in crate::ui) fn follow_next(&mut self, next: Next, context: &ComponentContext<Self>) {
@@ -134,12 +225,12 @@ impl DesktopApp {
                 self.start_snapshot(context);
             }
             Next::Backoff { reason } => {
+                self.stop_subscription();
                 let delay_ms = self.chat.pace.fail(0);
                 let attempt = self.chat.pace.failures();
                 // The daemon is being started again: its reply resumes the
                 // feed, and the notice counts its attempts.
                 if self.daemon_down() {
-                    self.chat.live_task = None;
                     return;
                 }
                 self.chat.live = LiveStatus::Reconnecting { attempt, reason };
@@ -147,91 +238,10 @@ impl DesktopApp {
                 self.link_suspect(context);
             }
             Next::Stop { reason } => {
+                self.stop_subscription();
                 self.chat.live = LiveStatus::Stopped(reason);
-                self.chat.live_task = None;
             }
         }
-    }
-
-    /// Inputs shown as waiting while the Agent is idle or has ended may
-    /// never start: read their commands, and show why (`swarm why`, its
-    /// origin and Retry) instead of an indefinite spinner.
-    pub(super) fn check_waiting_inputs(&mut self, context: &ComponentContext<Self>) {
-        if self.chat.inputs_checking {
-            return;
-        }
-        let (Some(detail), Some(convo), Ok(data_dir)) = (
-            self.chat.detail.as_ref(),
-            self.chat.convo.as_ref(),
-            self.data_dir.clone(),
-        ) else {
-            return;
-        };
-        let ended = matches!(
-            detail.state,
-            eliot_core::AgentState::Failed
-                | eliot_core::AgentState::Stopped
-                | eliot_core::AgentState::Lost
-        );
-        if detail.active_turn.is_some() || !(ended || detail.state == eliot_core::AgentState::Idle)
-        {
-            return;
-        }
-        let waiting = convo.waiting_locals();
-        if waiting.is_empty() {
-            return;
-        }
-        let agent = convo.agent().to_owned();
-        let epoch = self.chat.epoch;
-        self.chat.inputs_checking = true;
-        let _task = context.spawn_background(move |_| {
-            let results = waiting
-                .into_iter()
-                .take(4)
-                .map(|command| {
-                    let read =
-                        client::block_on(client::input_failure(&data_dir, &agent, &command, ended))
-                            .map_err(|error| error.to_string());
-                    (command, read)
-                })
-                .collect();
-            Message::Chat(ChatMsg::InputsChecked(epoch, results))
-        });
-    }
-
-    /// Read why the open Agent is lost, once per generation: a loss to a
-    /// Swarm restart reads "Stopped by a Swarm restart" with Resume.
-    pub(super) fn check_loss(&mut self, context: &ComponentContext<Self>) {
-        let (Some(detail), Some(agent), Ok(data_dir)) = (
-            self.chat.detail.as_ref(),
-            self.selected_agent_id(),
-            self.data_dir.clone(),
-        ) else {
-            return;
-        };
-        if !matches!(
-            detail.state,
-            eliot_core::AgentState::Lost | eliot_core::AgentState::Failed
-        ) || detail.observe_only
-        {
-            self.chat.loss = None;
-            return;
-        }
-        let generation = detail.generation;
-        if self
-            .chat
-            .loss
-            .as_ref()
-            .is_some_and(|(read, at, _)| *read == agent && *at == generation)
-        {
-            return;
-        }
-        self.chat.loss = Some((agent.clone(), generation, None));
-        let _task = context.spawn_background(move |_| {
-            let summary = client::block_on(client::diagnose(&data_dir, &agent))
-                .map_err(|error| error.to_string());
-            Message::Chat(ChatMsg::LossRead(agent, generation, summary))
-        });
     }
 
     /// Why the open Agent ended, above the composer: a lost one's "Stopped
@@ -349,6 +359,7 @@ impl DesktopApp {
         self.configure = configure_ui::ConfigureState::default();
         self.chat.convo = Some(Conversation::new(&agent.id));
         self.chat.detail = None;
+        self.chat.loss = None;
         self.chat.depth = Depth::default();
         self.chat.pace.reset();
         self.chat.items = Rc::new(Vec::new());
@@ -357,7 +368,7 @@ impl DesktopApp {
         self.chat.goal = None;
         self.chat.goal_error = None;
         self.chat.decisions = None;
-        self.chat.decisions_facts = None;
+        self.chat.answers.clear();
         self.chat.decisions_error = None;
         self.chat.hold_scope = None;
         self.chat.decision_at = 0;

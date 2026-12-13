@@ -51,7 +51,6 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::chat::{CHAT_KINDS, InputText, bound_text};
-use crate::live::WAKE_WAIT_MS;
 
 /// Concurrent ordinary reads issued by one worker (the issue's initial cap).
 pub const MAX_CONCURRENT_READS: usize = 4;
@@ -609,22 +608,6 @@ pub async fn events_read(
     let params = EventsReadRequest {
         after,
         limit,
-        filter: filter.clone(),
-    };
-    call(data_dir, &params).await
-}
-
-/// Long-poll wake: limit 1 so the call returns on the first matching event
-/// instead of holding until the deadline; `wait_ms` is always explicit.
-pub async fn events_wake(
-    data_dir: &Path,
-    after: i64,
-    filter: &EventsFilter,
-) -> Result<EventsSubscribeResponse> {
-    let params = EventsSubscribeRequest {
-        after,
-        limit: 1,
-        wait_ms: WAKE_WAIT_MS,
         filter: filter.clone(),
     };
     call(data_dir, &params).await

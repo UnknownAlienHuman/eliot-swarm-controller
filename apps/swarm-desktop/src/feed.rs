@@ -1,5 +1,5 @@
 //! Background reads that feed one conversation: snapshot, coalesced
-//! reread and live wake/drain. Plain blocking functions for Reactor's
+//! reread and live wake/drain. Cancellable client reads for Reactor's
 //! one-shot background workers; no WinUI types, so they build everywhere.
 //!
 //! Snapshot recovery follows the issue's order: capture the committed cursor
@@ -17,7 +17,7 @@ use std::time::Duration;
 use eliot_core::api::{AgentGetResponse, GenerationBoundary};
 use eliot_core::{Event, Turn};
 
-use crate::chat::{Conversation, Coverage, InputText, text_hash};
+use crate::chat::{Conversation, Coverage, InputFailure, InputText, Invalidation, text_hash};
 use crate::client;
 use crate::live::{COALESCE_MS, DRAIN_LIMIT, DRAIN_PAGES};
 use crate::markdown::{self, Doc};
@@ -55,6 +55,140 @@ impl Depth {
     }
 }
 
+/// One cursor drives all reads for the selected conversation. During startup
+/// and recovery, accumulate changes until the snapshot is installed. A read
+/// never overtakes another read, including one requested by a mutation.
+#[derive(Default)]
+pub struct Subscription {
+    pending: Invalidation,
+    ready: bool,
+}
+
+impl Subscription {
+    pub fn invalidate(&mut self, changes: Invalidation) {
+        self.pending.merge(changes);
+    }
+
+    pub fn complete(&mut self) {
+        self.ready = true;
+    }
+
+    pub fn take(&mut self) -> Option<Invalidation> {
+        if !self.ready || !self.pending.any() {
+            return None;
+        }
+        self.ready = false;
+        Some(std::mem::take(&mut self.pending))
+    }
+
+    /// The transcript's coverage is the sole cursor. Reject a discontinuous
+    /// page before any of its events or auxiliary reads can reach the view.
+    pub fn receive(
+        &mut self,
+        convo: &mut Conversation,
+        page: &Delivery,
+        retry: bool,
+    ) -> crate::live::Next {
+        use crate::live::{Next, after_page};
+        if page.after != convo.coverage().cursor {
+            return Next::Resnapshot {
+                reason: "conversation cursor changed".into(),
+            };
+        }
+        let next = after_page(page.after, page.next, page.truncated, page.lagged);
+        if !page.lagged {
+            let mut changes = convo.apply_events(&page.events);
+            if changes.generation_changed {
+                return Next::Resnapshot {
+                    reason: "a new run started".into(),
+                };
+            }
+            convo.advance_cursor(page.next);
+            // Use the ordinary quiet wake for failed optional reads and inputs
+            // without a recorded outcome. No separate screen retry timer.
+            changes.detail |=
+                page.events.is_empty() && (retry || !convo.waiting_locals().is_empty());
+            self.invalidate(changes);
+        }
+        next
+    }
+
+    pub fn detail_invalidated(&self) -> bool {
+        self.pending.detail
+    }
+}
+
+/// Hints from the resident transcript and the sidebar, never authority for
+/// the outcome of a request. Snapshot reads also cover retained unknowns.
+pub struct Hints {
+    pub waiting: Vec<String>,
+    pub check_inbox: bool,
+    pub diagnosed: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Projection {
+    pub detail: AgentGetResponse,
+    pub goal: Result<Option<eliot_core::api::GoalView>, String>,
+    pub decisions: Result<Vec<eliot_core::api::OwnerInboxItem>, String>,
+    pub holds: Vec<eliot_core::ProviderHold>,
+    pub diagnosis: Option<eliot_core::api::DiagnoseResponse>,
+    pub waiting: Vec<(String, Result<Option<InputFailure>, String>)>,
+}
+
+async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Projection> {
+    use eliot_core::AgentState;
+    let detail = client::get_agent(data_dir, agent).await?;
+    let current = &detail.agent;
+    let goal = client::goal_get(data_dir, agent)
+        .await
+        .map_err(|e| e.user_message());
+    let decisions =
+        if hints.check_inbox || !current.pending.is_empty() || current.state == AgentState::Unknown
+        {
+            client::owner_inbox(data_dir, None)
+                .await
+                .map(|reply| reply.items)
+                .map_err(|e| e.user_message())
+        } else {
+            Ok(Vec::new())
+        };
+    let holds = if detail.provider_hold.is_some() {
+        crate::config_client::provider_holds(data_dir)
+            .await
+            .map(|reply| reply.holds)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let diagnosis = if matches!(current.state, AgentState::Lost | AgentState::Failed)
+        && !current.observe_only
+        && hints.diagnosed != Some(current.generation)
+    {
+        client::diagnose(data_dir, agent).await.ok()
+    } else {
+        None
+    };
+    let ended = current.state.is_terminal();
+    let mut waiting = Vec::new();
+    if current.active_turn.is_none() && (ended || current.state == AgentState::Idle) {
+        for command in hints.waiting.into_iter().take(4) {
+            let read = client::input_failure(data_dir, agent, &command, ended)
+                .await
+                .map_err(|e| e.to_string());
+            waiting.push((command, read));
+        }
+    }
+    Ok(Projection {
+        detail,
+        goal,
+        decisions,
+        holds,
+        diagnosis,
+        waiting,
+    })
+}
+
 /// Everything one conversation snapshot read.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -63,7 +197,7 @@ pub struct Snapshot {
     pub boundaries: Vec<GenerationBoundary>,
     pub events: Vec<Event>,
     pub inputs: Vec<(String, InputText)>,
-    pub detail: AgentGetResponse,
+    pub projection: Projection,
     pub docs: Vec<(u64, Doc)>,
 }
 
@@ -71,7 +205,7 @@ pub struct Snapshot {
 #[derive(Clone, Debug)]
 pub struct Reread {
     pub results: Option<client::TranscriptResults>,
-    pub detail: Option<AgentGetResponse>,
+    pub projection: Option<Projection>,
     pub inputs: Vec<(String, InputText)>,
     pub docs: Vec<(u64, Doc)>,
 }
@@ -139,82 +273,89 @@ fn resident_commands(events: &[Event]) -> Vec<String> {
 }
 
 /// Snapshot one Agent: cursor first, then the reads, then its events.
-pub fn snapshot(data_dir: &Path, agent: &str, depth: Depth) -> Fallible<Snapshot> {
-    client::block_on(async {
-        let filter = client::chat_filter(agent);
-        let bounds = client::events_bounds(data_dir, &filter).await?;
-        let detail = client::get_agent(data_dir, agent).await?;
-        let results = client::agent_results(data_dir, agent, depth.result_limit).await?;
-        // Every retained event of this Agent, from its creation: Agent ids
-        // are never reused, so nothing of it lies below the retention floor
-        // except what retention removed. Live delivery resumes at `next`.
-        let scan = client::scan_events_budgeted(
-            data_dir,
-            bounds.pruned_through,
-            bounds.hi,
-            &filter,
-            SNAPSHOT_PAGES,
-            &|| false,
-        )
-        .await?;
-        let events = scan.events;
-        let deliveries = crate::chat::delivered_mail(&events, agent);
-        let inputs =
-            client::input_texts(data_dir, agent, resident_commands(&events), &deliveries).await;
-        let docs = parse_docs(Conversation::markdown_texts(&results.turns, &events));
-        Ok(Snapshot {
-            coverage: Coverage {
-                generation: results.generation,
-                result_limit: depth.result_limit,
-                has_older: results.has_older,
-                cursor: scan.next,
-                pruned_through: bounds.pruned_through,
-                ..Coverage::default()
-            },
-            turns: results.turns,
-            boundaries: results.boundaries,
-            events,
-            inputs,
-            detail,
-            docs,
-        })
+pub async fn snapshot(
+    data_dir: &Path,
+    agent: &str,
+    depth: Depth,
+    hints: Hints,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Fallible<Snapshot> {
+    let filter = client::chat_filter(agent);
+    let bounds = client::events_bounds(data_dir, &filter).await?;
+    let projection = projection(data_dir, agent, hints).await?;
+    let results = client::agent_results(data_dir, agent, depth.result_limit).await?;
+    if projection.detail.agent.generation != results.generation {
+        return Err(eliot_core::Error::new(
+            eliot_core::ErrorCode::Unknown,
+            "Agent generation changed during snapshot",
+        ));
+    }
+    // Every retained event of this Agent, from its creation: Agent ids
+    // are never reused, so nothing of it lies below the retention floor
+    // except what retention removed. Live delivery resumes at `next`.
+    let scan = client::scan_events_budgeted(
+        data_dir,
+        bounds.pruned_through,
+        bounds.hi,
+        &filter,
+        SNAPSHOT_PAGES,
+        cancelled,
+    )
+    .await?;
+    let events = scan.events;
+    let deliveries = crate::chat::delivered_mail(&events, agent);
+    let inputs =
+        client::input_texts(data_dir, agent, resident_commands(&events), &deliveries).await;
+    let docs = parse_docs(Conversation::markdown_texts(&results.turns, &events));
+    Ok(Snapshot {
+        coverage: Coverage {
+            generation: results.generation,
+            result_limit: depth.result_limit,
+            has_older: results.has_older,
+            cursor: scan.next,
+            pruned_through: bounds.pruned_through,
+            ..Coverage::default()
+        },
+        turns: results.turns,
+        boundaries: results.boundaries,
+        events,
+        inputs,
+        projection,
+        docs,
     })
 }
 
 /// Authoritative reread of what a delivery invalidated, in one task.
-pub fn reread(
+pub async fn reread(
     data_dir: &Path,
     agent: &str,
     result_limit: usize,
-    turns: bool,
-    detail: bool,
-    inputs: Vec<String>,
+    work: Invalidation,
     deliveries: Vec<String>,
+    hints: Hints,
 ) -> Fallible<Reread> {
-    client::block_on(async {
-        let detail = if detail {
-            Some(client::get_agent(data_dir, agent).await?)
-        } else {
-            None
-        };
-        let results = if turns {
-            Some(client::agent_results(data_dir, agent, result_limit).await?)
-        } else {
-            None
-        };
-        let inputs = client::input_texts(data_dir, agent, inputs, &deliveries).await;
-        let docs = parse_docs(Conversation::markdown_texts(
-            results
-                .as_ref()
-                .map_or(&[], |result| result.turns.as_slice()),
-            &[],
-        ));
-        Ok(Reread {
-            results,
-            detail,
-            inputs,
-            docs,
-        })
+    let projection = if work.detail {
+        Some(projection(data_dir, agent, hints).await?)
+    } else {
+        None
+    };
+    let results = if work.turns {
+        Some(client::agent_results(data_dir, agent, result_limit).await?)
+    } else {
+        None
+    };
+    let inputs = client::input_texts(data_dir, agent, work.inputs, &deliveries).await;
+    let docs = parse_docs(Conversation::markdown_texts(
+        results
+            .as_ref()
+            .map_or(&[], |result| result.turns.as_slice()),
+        &[],
+    ));
+    Ok(Reread {
+        results,
+        projection,
+        inputs,
+        docs,
     })
 }
 
@@ -259,8 +400,11 @@ pub fn deliver(
         let mut events = Vec::new();
         let mut cursor = after;
         if wake {
-            let Some(page) =
-                cancellable(client::events_wake(data_dir, after, &filter), cancelled).await
+            let Some(page) = cancellable(
+                client::events_wait(data_dir, after, &filter, crate::live::WAKE_WAIT_MS),
+                cancelled,
+            )
+            .await
             else {
                 return Ok(None);
             };
@@ -284,7 +428,15 @@ pub fn deliver(
         }
         let mut truncated = false;
         for _ in 0..DRAIN_PAGES {
-            let page = client::events_read(data_dir, cursor, DRAIN_LIMIT, &filter).await?;
+            let Some(page) = cancellable(
+                client::events_read(data_dir, cursor, DRAIN_LIMIT, &filter),
+                cancelled,
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            let page = page?;
             events.extend(page.events);
             truncated = page.truncated;
             if page.next <= cursor {

@@ -1898,6 +1898,7 @@ impl DesktopApp {
     /// what depends on them (profiles, projects, the routing preview).
     pub(super) fn after_settings_saved(&mut self, context: &ComponentContext<Self>) {
         self.load_settings(context);
+        self.refresh_chat(context);
         self.load_profile_list(context);
         self.load_routing_preview(context);
         self.load_projects(context);

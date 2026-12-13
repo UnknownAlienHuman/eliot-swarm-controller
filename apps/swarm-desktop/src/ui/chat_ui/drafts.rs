@@ -36,84 +36,95 @@ impl DesktopApp {
         }
         let agent_id = action.agent().to_owned();
         let what = action.label();
+        let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |_| {
-            Message::Chat(ChatMsg::SendSubmitted(client::block_on(async {
-                let id = mutation_id.clone();
-                let submitted = match &action {
-                    DraftAction::Send { agent } => {
-                        client::submit_send(&data_dir, id, agent, &text).await
-                    }
-                    DraftAction::Steer(bound) => {
-                        client::submit_steer(
-                            &data_dir,
-                            id,
-                            &bound.agent,
-                            bound.generation,
-                            bound.turn.clone().unwrap_or_default(),
-                            &text,
-                        )
-                        .await
-                    }
-                    DraftAction::Resume { agent, generation } => {
-                        let text = (!blank).then_some(text.as_str());
-                        client::submit_resume(&data_dir, id, agent, *generation, text).await
-                    }
-                };
-                let (command_id, state, linked, recovered) = match submitted {
-                    Ok(reply) => (
-                        reply.command_id.clone(),
-                        submit_note(&reply),
-                        reply.linked_command.clone(),
-                        false,
-                    ),
-                    Err(error) if crate::state::uncertain(&error) => {
-                        // Uncertain reply: read back what this mutation id
-                        // admitted instead of submitting again under a new id.
-                        let (command_id, state, linked) =
-                            recover_retained(&action, &mutation_id, blank, async |id: &str| {
-                                client::read_command(&data_dir, id).await
-                            })
+            Message::Chat(ChatMsg::SendSubmitted(
+                epoch,
+                client::block_on(async {
+                    let id = mutation_id.clone();
+                    let submitted = match &action {
+                        DraftAction::Send { agent } => {
+                            client::submit_send(&data_dir, id, agent, &text).await
+                        }
+                        DraftAction::Steer(bound) => {
+                            client::submit_steer(
+                                &data_dir,
+                                id,
+                                &bound.agent,
+                                bound.generation,
+                                bound.turn.clone().unwrap_or_default(),
+                                &text,
+                            )
                             .await
-                            .map_err(|_| {
-                                SendFailure::new(
-                                    &error,
-                                    &mutation_id,
-                                    &ledger_key,
-                                    &text,
-                                    revision,
-                                    &action,
-                                )
-                            })?;
-                        (command_id, state, linked, true)
-                    }
-                    Err(error) => {
-                        return Err(SendFailure::new(
-                            &error,
-                            &mutation_id,
-                            &ledger_key,
-                            &text,
-                            revision,
-                            &action,
-                        ));
-                    }
-                };
-                Ok(SendOutcome {
-                    what,
-                    agent: agent_id,
-                    command_id,
-                    linked,
-                    draft_rev: revision,
-                    text: if blank { String::new() } else { text },
-                    state,
-                    recovered,
-                })
-            })))
+                        }
+                        DraftAction::Resume { agent, generation } => {
+                            let text = (!blank).then_some(text.as_str());
+                            client::submit_resume(&data_dir, id, agent, *generation, text).await
+                        }
+                    };
+                    let (command_id, state, linked, recovered) = match submitted {
+                        Ok(reply) => (
+                            reply.command_id.clone(),
+                            submit_note(&reply),
+                            reply.linked_command.clone(),
+                            false,
+                        ),
+                        Err(error) if crate::state::uncertain(&error) => {
+                            // Uncertain reply: read back what this mutation id
+                            // admitted instead of submitting again under a new id.
+                            let (command_id, state, linked) =
+                                recover_retained(&action, &mutation_id, blank, async |id: &str| {
+                                    client::read_command(&data_dir, id).await
+                                })
+                                .await
+                                .map_err(|_| {
+                                    SendFailure::new(
+                                        &error,
+                                        &mutation_id,
+                                        &ledger_key,
+                                        &text,
+                                        revision,
+                                        &action,
+                                    )
+                                })?;
+                            (command_id, state, linked, true)
+                        }
+                        Err(error) => {
+                            return Err(SendFailure::new(
+                                &error,
+                                &mutation_id,
+                                &ledger_key,
+                                &text,
+                                revision,
+                                &action,
+                            ));
+                        }
+                    };
+                    Ok(SendOutcome {
+                        what,
+                        agent: agent_id,
+                        command_id,
+                        linked,
+                        draft_rev: revision,
+                        text: if blank { String::new() } else { text },
+                        state,
+                        recovered,
+                    })
+                }),
+            ))
         });
     }
 
-    pub(super) fn send_submitted(&mut self, outcome: Result<SendOutcome, SendFailure>) {
-        // Keyboard focus goes back to the composer (no-op while it is unbound).
-        self.take_focus(FocusTarget::Composer);
+    pub(super) fn send_submitted(&mut self, epoch: u64, outcome: Result<SendOutcome, SendFailure>) {
+        let agent = match &outcome {
+            Ok(accepted) => accepted.agent.as_str(),
+            Err(failure) => failure.action.agent(),
+        };
+        let current =
+            self.chat.epoch == epoch && self.nav.selection.agent.as_deref() == Some(agent);
+        if current && self.main == Main::Conversation {
+            self.take_focus(FocusTarget::Composer);
+        }
         self.settle_mutation(settles(&outcome));
         match outcome {
             Ok(outcome) => {
@@ -129,6 +140,9 @@ impl DesktopApp {
                     .drafts
                     .borrow_mut()
                     .ack(&outcome.agent, outcome.draft_rev);
+                if !current {
+                    return;
+                }
                 let harness = self
                     .chat
                     .detail
@@ -159,7 +173,7 @@ impl DesktopApp {
                 ));
             }
             Err(failure) => {
-                if let Some(convo) = self.chat.convo.as_mut() {
+                if current && let Some(convo) = self.chat.convo.as_mut() {
                     convo.forget_local(&failure.mutation_id);
                 }
                 // A refused steer is never sent on by itself (§9.4): its
@@ -171,7 +185,9 @@ impl DesktopApp {
                     failure.text.clone(),
                     failure.revision,
                 );
-                self.rebuild_items();
+                if current {
+                    self.rebuild_items();
+                }
                 if crate::state::uncertain(&failure.error) {
                     // Keep the exact unresolved identity with the draft so
                     // Retry resubmits this snapshot (same action, body,
@@ -194,6 +210,9 @@ impl DesktopApp {
                             },
                         );
                     }
+                    if !current {
+                        return;
+                    }
                     self.alert(format!(
                         "Not confirmed (Retry resubmits with the same id): {}",
                         failure.error.user_message()
@@ -211,6 +230,15 @@ impl DesktopApp {
                         .is_some_and(|pending| pending.revision == failure.revision)
                     {
                         abandon_retry(&mut self.chat.pending_retry, &mut self.ledger, &agent);
+                    }
+                    if !current {
+                        if let Some(mut steer) = kept
+                            && !restored
+                        {
+                            steer.refused = Some(failure.error.user_message());
+                            self.chat.steers_sent.note(steer);
+                        }
+                        return;
                     }
                     match (&failure.action, kept) {
                         (DraftAction::Steer(_), Some(mut steer)) if !restored => {

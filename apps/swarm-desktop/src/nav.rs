@@ -275,23 +275,34 @@ impl Branch {
     }
 }
 
-/// Expire the queued reply when the owner closes this branch. Keep its last
-/// page: a child may still be open or be the only known handoff candidate.
-pub fn collapse_branch(branches: &mut HashMap<String, Branch>, id: &str) {
-    match branches.get_mut(id) {
-        Some(Branch::Loaded {
-            reading,
-            refresh_error,
-            ..
-        }) => {
-            *reading = None;
-            *refresh_error = None;
+/// Only expanded rows in the current projection can supply branch choices.
+/// Removing the read slot also fences a late reply, including a descendant
+/// read which outlived a replaced parent page.
+pub fn retain_branches(
+    branches: &mut HashMap<String, Branch>,
+    expanded: &mut HashSet<String>,
+    sections: &[Section],
+) {
+    let rows = sections.iter().flat_map(|section| &section.rows);
+    let parents: HashSet<_> = rows
+        .clone()
+        .filter(|row| row.expanded)
+        .map(|row| row.agent.id.as_str())
+        .collect();
+    let children: HashSet<_> = rows
+        .filter(|row| row.depth > 0)
+        .map(|row| row.agent.id.as_str())
+        .collect();
+    expanded.retain(|id| parents.contains(id.as_str()));
+    branches.retain(|id, branch| {
+        if !expanded.contains(id) {
+            return false;
         }
-        Some(_) => {
-            branches.remove(id);
+        if let Branch::Loaded { children: page, .. } = branch {
+            page.retain(|child| children.contains(child.id.as_str()));
         }
-        None => {}
-    }
+        true
+    });
 }
 
 /// One visible row of the navigation list.
@@ -1684,9 +1695,10 @@ mod branch_read_tests {
     }
 
     #[test]
-    fn collapsed_branch_ignores_closed_reads_and_keeps_its_only_child() {
+    fn collapsed_branch_ignores_closed_reads_and_releases_its_only_child() {
         let mut branches = HashMap::from([("parent".into(), Branch::Loading(1))]);
-        collapse_branch(&mut branches, "parent");
+        let mut expanded = HashSet::from(["parent".to_owned()]);
+        retain_branches(&mut branches, &mut expanded, &[]);
         assert!(!branches.contains_key("parent"));
 
         let child = UiAgent::from_read(
@@ -1704,16 +1716,18 @@ mod branch_read_tests {
             refresh_error: None,
         });
         branch.start_read(3);
-        collapse_branch(&mut branches, "parent");
-        let branch = branches.get_mut("parent").unwrap();
-        branch.complete_read(3, || panic!("reply after collapse"));
-        branch.start_read(4);
-        branch.complete_read(3, || panic!("reply before the new read finishes"));
         assert_eq!(children_of("parent", &[], &branches), vec![&child]);
+        retain_branches(&mut branches, &mut expanded, &[]);
+        assert!(children_of("parent", &[], &branches).is_empty());
+        let branch = branches
+            .entry("parent".into())
+            .or_insert(Branch::Loading(4));
+        branch.complete_read(3, || panic!("reply before the new read finishes"));
+        assert!(children_of("parent", &[], &branches).is_empty());
         branches
             .get_mut("parent")
             .unwrap()
             .complete_read(4, || Branch::Failed("read unavailable".into()));
-        assert_eq!(children_of("parent", &[], &branches), vec![&child]);
+        assert!(children_of("parent", &[], &branches).is_empty());
     }
 }
