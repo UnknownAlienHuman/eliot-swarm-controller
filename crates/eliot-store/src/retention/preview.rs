@@ -237,7 +237,8 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             blocker: None,
         },
     };
-    let prunable = prunable_event_predicate();
+    let kind = prunable_event_kind(db)?;
+    let prunable = prunable_event_predicate(&kind);
     let (prefix_deleted, projected): (i64, i64) = db
         .query_row(
             &format!(
@@ -248,26 +249,26 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql_error!())?;
-    let ack_end = match cutoff {
-        Some(_) => released_interrupt_ack_end(db, current)?,
+    let release_end = match cutoff {
+        Some(_) => released_event_end(db, current)?,
         None => 0,
     };
-    let expired_ack = expired_interrupt_ack_predicate();
-    let (total, oldest, released_acks): (i64, Option<i64>, i64) = db
+    let expired = released_event_predicate(&prunable);
+    let (total, oldest, released): (i64, Option<i64>, i64) = db
         .query_row(
             &format!(
                 "SELECT count(*),min(CASE WHEN (seq<=:current OR seq>:projected OR NOT ({prunable}))
-                          AND NOT ({expired_ack}) THEN ts END),
-                        count(CASE WHEN {expired_ack} THEN 1 END) FROM events"
+                          AND NOT ({expired}) THEN ts END),
+                        count(CASE WHEN {expired} THEN 1 END) FROM events"
             ),
             rusqlite::named_params! {
                 ":current": current, ":projected": projected,
-                ":ack_end": ack_end, ":ack_cutoff": cutoff.unwrap_or_default(),
+                ":release_end": release_end, ":release_cutoff": cutoff.unwrap_or_default(),
             },
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(sql_error!())?;
-    let deleted = prefix_deleted + released_acks;
+    let deleted = prefix_deleted + released;
     let first_kept = db
         .query_row(
             "SELECT seq,ts FROM events WHERE seq>?1 ORDER BY seq LIMIT 1",
@@ -291,16 +292,14 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
                 db,
                 &format!("SELECT count(*) FROM events WHERE seq<=?1 AND ts<=?2 AND {prunable}"),
                 params![current, cutoff],
-            )? - released_acks,
+            )? - released,
         );
         protect(
             &mut result,
             "retained_task_decision",
             count(
                 db,
-                &format!(
-                    "SELECT count(*) FROM events WHERE ts<=?1 AND NOT ({PRUNABLE_EVENT_KIND})"
-                ),
+                &format!("SELECT count(*) FROM events WHERE ts<=?1 AND NOT ({kind})"),
                 [cutoff],
             )?,
         );

@@ -816,7 +816,7 @@ impl Router {
                         .map(|()| PublicationProgress::Idle);
                 }
                 let result = async {
-                    let (goal, checks) = self
+                    let (definition, done, checks) = self
                         .inner
                         .store
                         .lock()
@@ -824,8 +824,14 @@ impl Router {
                         .integration_squash_text_inputs(&step.id)?;
                     let mut git =
                         PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
-                    git.squash(step, &goal, &checks, &self.secret_policy_snapshot())
-                        .await
+                    git.squash(
+                        step,
+                        &definition,
+                        done.as_deref(),
+                        &checks,
+                        &self.secret_policy_snapshot(),
+                    )
+                    .await
                 }
                 .await;
                 match result {

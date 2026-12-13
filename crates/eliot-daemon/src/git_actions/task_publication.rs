@@ -23,13 +23,13 @@ use crate::scripts::process::{
 };
 use eliot_core::{
     SecretPolicy,
-    api::{ProjectGitHubCliView, TaskPublicationMode, inference::sha256_hex},
+    api::{ProjectGitHubCliView, TaskDefinition, TaskPublicationMode, inference::sha256_hex},
 };
 use eliot_store::{
     IntegrationPhase, IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationText,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
 };
 
@@ -71,8 +71,8 @@ fn goal_sentence(goal: &str) -> &str {
         .trim_end_matches('.')
 }
 
-fn single_line_title(text: &str) -> bool {
-    !text.trim().is_empty() && !text.chars().any(|c| c.is_control() || is_bidi_control(c))
+fn fits_title(text: &str) -> bool {
+    text.chars().nth(72).is_none()
 }
 
 fn changed_paths_title(paths: &[String]) -> String {
@@ -98,20 +98,22 @@ fn changed_paths_title(paths: &[String]) -> String {
 }
 
 fn automatic_title(paths: &[String], policy: &SecretPolicy) -> String {
-    let mut title = changed_paths_title(paths);
-    if !paths.is_empty() && (!single_line_title(&title) || policy.contains_native_secret(&title)) {
-        title = if paths.len() == 1 {
-            "Update 1 file".to_owned()
-        } else {
-            format!("Update {} files", paths.len())
-        };
+    let title = changed_paths_title(paths);
+    if fits_title(&title)
+        && !title.chars().any(|c| c.is_control() || is_bidi_control(c))
+        && !policy.contains_native_secret(&title)
+    {
+        title
+    } else if paths.len() == 1 {
+        "Update 1 file".to_owned()
+    } else {
+        format!("Update {} files", paths.len())
     }
-    title.truncate(title_limit(&title));
-    title
 }
 
 fn publication_text(
-    goal: &str,
+    definition: &TaskDefinition,
+    done: Option<&str>,
     checks: &[String],
     paths: &[String],
     policy: &SecretPolicy,
@@ -123,19 +125,31 @@ fn publication_text(
     } else {
         format!("Changed {files} repository files.")
     };
-    let (title, mut description) = if goal == MANAGED_LAUNCH_DEFAULT_GOAL {
-        (automatic_title(paths, policy), file_summary)
-    } else {
-        match public_prose(goal_sentence(goal), &local_identity, policy)
-            .filter(|value| value.len() <= PUBLIC_GOAL_MAX_BYTES)
-        {
-            Some(goal) => {
-                let end = title_end(&goal);
-                (goal[..end].to_owned(), format!("{goal}. {file_summary}"))
-            }
-            None => ("Update repository files".to_owned(), file_summary),
-        }
+    let goal = (definition.goal != MANAGED_LAUNCH_DEFAULT_GOAL)
+        .then(|| goal_sentence(&definition.goal))
+        .and_then(|goal| public_prose(goal, &local_identity, policy))
+        .filter(|goal| goal.len() <= PUBLIC_GOAL_MAX_BYTES);
+    let title = goal
+        .as_ref()
+        .filter(|goal| fits_title(goal))
+        .cloned()
+        .unwrap_or_else(|| automatic_title(paths, policy));
+    let mut description = match goal {
+        Some(goal) => format!("{goal}. {file_summary}"),
+        None => file_summary,
     };
+
+    let result = policy.redact_text(done.unwrap_or_default());
+    let mut separator = "\n\n";
+    for line in result.lines() {
+        if line.trim().is_empty() {
+            separator = "\n\n";
+        } else if let Some(line) = public_prose(line, &local_identity, policy) {
+            description.push_str(separator);
+            description.push_str(&line);
+            separator = "\n";
+        }
+    }
     let names: Vec<String> = checks
         .iter()
         .filter_map(|check| {
@@ -153,26 +167,36 @@ fn publication_text(
             description.push_str(&format!("\n\nOther local checks passed: {scrubbed}."));
         }
     }
+    for number in referenced_issues(definition, result, policy) {
+        description.push_str(&format!("\n\nCloses #{number}"));
+    }
     TaskPublicationText { title, description }
 }
 
-/// Byte index where the title ends: at most 72 characters, cut back to the
-/// last space. Byte slicing would panic or split a multi-byte character now
-/// that non-ASCII prose passes the gate; counting characters keeps the
-/// 72-column convention for single-column scripts. For pure ASCII the cut
-/// matches the old byte window exactly.
-fn title_end(goal: &str) -> usize {
-    let end = title_limit(goal);
-    if end == goal.len() {
-        return end;
+// Only numeric references may leave the private parts of the definition.
+fn referenced_issues(
+    definition: &TaskDefinition,
+    result: String,
+    policy: &SecretPolicy,
+) -> BTreeSet<u64> {
+    static ISSUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bissue[ \t]+#([1-9][0-9]*)\b").expect("fixed issue reference")
+    });
+    let mut issues = BTreeSet::new();
+    for source in [&definition.goal, &definition.source_request]
+        .into_iter()
+        .chain(&definition.criteria)
+        .chain(&definition.constraints)
+        .map(|text| policy.redact_text(text))
+        .chain([result])
+    {
+        issues.extend(
+            ISSUE
+                .captures_iter(&source)
+                .filter_map(|m| m[1].parse::<u64>().ok()),
+        );
     }
-    goal[..end].rfind(' ').unwrap_or(end)
-}
-
-fn title_limit(text: &str) -> usize {
-    text.char_indices()
-        .nth(72)
-        .map_or(text.len(), |(index, _)| index)
+    issues
 }
 
 /// Explicit bidirectional controls: rejected alongside Cc controls so a
@@ -198,7 +222,8 @@ fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) ->
     // Safe Unicode prose: at least one letter, no control characters and no
     // bidirectional overrides, plus the sensitive-shape, native-secret and
     // local-identity screens below. Punctuation, symbols and emoji pass.
-    if !text.chars().any(|c| c.is_alphabetic())
+    if text.trim_start().starts_with("<!-- swarm-pr:")
+        || !text.chars().any(|c| c.is_alphabetic())
         || text.chars().any(|c| c.is_control() || is_bidi_control(c))
         || PRIVATE_SHAPE.is_match(text)
         || policy.contains_native_secret(text)
@@ -754,7 +779,8 @@ impl PublicationGit {
     pub(crate) async fn squash(
         &mut self,
         step: &TaskIntegrationStep,
-        goal: &str,
+        definition: &TaskDefinition,
+        done: Option<&str>,
         checks: &[String],
         policy: &SecretPolicy,
     ) -> Result<String> {
@@ -763,7 +789,7 @@ impl PublicationGit {
         let paths = self
             .changed_paths(&candidate.base, &candidate.commit)
             .await?;
-        let text = publication_text(goal, checks, &paths, policy);
+        let text = publication_text(definition, done, checks, &paths, policy);
         let message = format!(
             "{}\n\n{}\n\n{}\n",
             text.title,

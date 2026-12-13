@@ -24,8 +24,8 @@ use super::tasks::{
 use super::*;
 use eliot_core::api::{
     ExternalCiCheck, FrozenGitFetch, ProjectGitHubCliView, ProjectGitPublicationView,
-    SecretScanKey, TaskControlResponse, TaskPublicationMode, TaskResult, TaskStatus,
-    TaskVerdictSubject,
+    SecretScanKey, TaskControlResponse, TaskDefinition, TaskPublicationMode, TaskResult,
+    TaskStatus, TaskVerdictSubject,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, IntegrationTaskOutcome, ProcessIdentity, TaskExecutionEvent,
@@ -1257,7 +1257,10 @@ impl Store {
         pr_plan(&self.connection, &step, &github, repository_id, text)
     }
 
-    pub fn integration_squash_text_inputs(&self, id: &str) -> Result<(String, Vec<String>)> {
+    pub fn integration_squash_text_inputs(
+        &self,
+        id: &str,
+    ) -> Result<(TaskDefinition, Option<String>, Vec<String>)> {
         self.ensure_committed_reads()?;
         let step = read_step(&self.connection, id)?;
         if !matches!(
@@ -1269,18 +1272,10 @@ impl Store {
             ));
         }
         verify_admission(&self.connection, &step.candidate, &step.transport)?;
-        let scope = &step.candidate.author;
         let required = self.required_task_checks_for_workflow(step.candidate.workflow_rev)?;
         let check_names = required.into_iter().map(|(name, _)| name).collect();
-        // Keep this read tied to the same current definition/revision whose
-        // publication admission was just verified.
-        let definition: String = db!(self.connection.query_row(
-            "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
-            params![scope.task, scope.rev],
-            |row| row.get(0),
-        ));
-        let definition: eliot_core::api::TaskDefinition = decode_step(&definition)?;
-        Ok((definition.goal, check_names))
+        let (definition, done) = squash_prose(&self.connection, &step.candidate.author)?;
+        Ok((definition, done, check_names))
     }
 
     pub fn begin_integration_forge(
@@ -2812,6 +2807,27 @@ fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCan
         workflow_rev,
         check_runs,
     })
+}
+
+fn squash_prose(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<(TaskDefinition, Option<String>)> {
+    // Settlement freezes done_seq alongside the result. Rebuilds replace op_id,
+    // but preserve the executor fence. Older Stores may have pruned the event.
+    let (definition, done): (String, Option<String>) = db!(conn.query_row(
+        "SELECT p.definition,json_extract(e.data,'$.request.text')
+         FROM tasks t JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
+         LEFT JOIN events e ON e.seq=t.done_seq AND e.source='daemon' AND e.kind='task.done_submitted'
+           AND json_extract(e.data,'$.scope.task')=t.id
+           AND json_extract(e.data,'$.scope.rev')=t.rev
+           AND json_extract(e.data,'$.scope.gen')=t.gen
+           AND json_extract(e.data,'$.scope.attempt_id')=?4
+         WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3",
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    Ok((decode_step(&definition)?, done))
 }
 
 fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {

@@ -450,8 +450,8 @@ impl Store {
                     "rule history coverage is absent",
                 )
             })?;
-        let released_acks = prune_released_interrupt_acks_tx(&tx, pruned_through, cutoff)?;
-        let prunable = prunable_event_predicate();
+        let prunable = prunable_event_predicate(&prunable_event_kind(&tx)?);
+        let released = prune_released_events_tx(&tx, pruned_through, cutoff, &prunable)?;
         // Bound the sequence range before applying the age and source pins.
         // A large expired prefix must not be scanned again on every batch.
         let batch_end: Option<i64> = tx
@@ -468,12 +468,12 @@ impl Store {
             .map_err(sql_error!())?;
         let Some(batch_end) = batch_end else {
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((released_acks, pruned_through));
+            return Ok((released, pruned_through));
         };
         let end = event_prune_end(&tx, pruned_through, batch_end, cutoff)?.end;
         if end <= pruned_through {
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((released_acks, pruned_through));
+            return Ok((released, pruned_through));
         }
         let filter = format!("seq > ?1 AND seq <= ?2 AND {prunable}");
         let last_deleted: Option<i64> = tx
@@ -485,7 +485,7 @@ impl Store {
             .map_err(sql_error!())?;
         let Some(last_deleted) = last_deleted else {
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((released_acks, pruned_through));
+            return Ok((released, pruned_through));
         };
         db!(crate::event_coverage::record_event_pruning_tx(
             &tx,
@@ -510,7 +510,7 @@ impl Store {
             ));
         }
         commit_transaction(tx, &self.write_faulted)?;
-        Ok((released_acks + deleted as i64, last_deleted))
+        Ok((released + deleted as i64, last_deleted))
     }
 
     fn prune_commands(&mut self, cutoff: i64) -> Result<i64> {
@@ -868,19 +868,35 @@ struct EventPruneBoundary {
     blocker: Option<&'static str>,
 }
 
-fn prunable_event_predicate() -> String {
-    format!("{PRUNABLE_EVENT_KIND} AND NOT ({PINNED_INTERRUPT_ACK})")
+fn prunable_event_kind(db: &Connection) -> Result<String> {
+    // Older read-only Stores lack done_seq. Keep the accepted executor fact
+    // for changes awaiting publication without pinning the entire event log.
+    if !has_retention_table(db, "check_runs")? {
+        return Ok(PRUNABLE_EVENT_KIND.to_owned());
+    }
+    Ok(format!(
+        "{PRUNABLE_EVENT_KIND} AND NOT (kind='task.done_submitted' AND EXISTS (
+            SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id')
+              AND t.done_seq=events.seq AND t.status NOT IN ('done','cancelled')
+              AND json_extract(t.result,'$.kind')='change'
+        ))"
+    ))
 }
 
-fn expired_interrupt_ack_predicate() -> String {
+fn prunable_event_predicate(kind: &str) -> String {
+    format!("{kind} AND NOT ({PINNED_INTERRUPT_ACK})")
+}
+
+fn released_event_predicate(prunable: &str) -> String {
     format!(
-        "kind='command.interrupt_acknowledged' AND source='daemon' AND native_id IS NULL
-         AND seq<=:ack_end AND ts<=:ack_cutoff
-         AND NOT ({PINNED_INTERRUPT_ACK})"
+        "kind IN ('command.interrupt_acknowledged','task.done_submitted')
+         AND source='daemon' AND native_id IS NULL
+         AND seq<=:release_end AND ts<=:release_cutoff
+         AND {prunable}"
     )
 }
 
-fn released_interrupt_ack_end(db: &Connection, pruned_through: i64) -> Result<i64> {
+fn released_event_end(db: &Connection, pruned_through: i64) -> Result<i64> {
     let trigger: Option<i64> = if has_retention_table(db, "trigger_checkpoints")? {
         db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)))
     } else {
@@ -889,23 +905,25 @@ fn released_interrupt_ack_end(db: &Connection, pruned_through: i64) -> Result<i6
     Ok(trigger.unwrap_or(pruned_through).min(pruned_through))
 }
 
-fn prune_released_interrupt_acks_tx(
+fn prune_released_events_tx(
     tx: &Transaction<'_>,
     pruned_through: i64,
     cutoff: i64,
+    prunable: &str,
 ) -> Result<i64> {
     if pruned_through == 0 {
         return Ok(0);
     }
-    // Prefix pruning may pass an unresolved ACK. Revisit only this event kind
-    // below the floor once its command releases it, even if the prefix is idle.
-    let ack_end = released_interrupt_ack_end(tx, pruned_through)?;
-    let expired = expired_interrupt_ack_predicate();
+    // Prefix pruning can pass an unresolved ACK or a change awaiting publication.
+    // Revisit both kinds below the floor when their owners release them.
+    let release_end = released_event_end(tx, pruned_through)?;
+    let expired = released_event_predicate(prunable);
     let filter = format!(
         "seq IN (SELECT seq FROM events INDEXED BY events_kind
                  WHERE {expired} ORDER BY seq LIMIT {RETENTION_BATCH_ENTRIES})"
     );
-    let bindings = rusqlite::named_params! { ":ack_end": ack_end, ":ack_cutoff": cutoff };
+    let bindings =
+        rusqlite::named_params! { ":release_end": release_end, ":release_cutoff": cutoff };
     db!(crate::event_coverage::record_event_pruning_tx(
         tx, &filter, bindings,
     ));
