@@ -13,7 +13,6 @@ use eliot_core::rpc::{DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAE
 use eliot_core::{Command, Error, RemoteAccessGrant, Result, SubmitCommand};
 use eliot_plugin::sync::LockExt;
 use serde_json::Value;
-use std::sync::Arc;
 
 impl Router {
     pub(super) async fn authenticate(
@@ -90,7 +89,7 @@ impl Router {
                 let router = self.clone();
                 let method = method.to_owned();
                 let (scope, digest, payload) = self
-                    .read_authentication(move |store| {
+                    .read_snapshot(move |store| {
                         let scope = router.attempt_auth_scope(store, &method, &digest, &payload)?;
                         Ok((scope, digest, payload))
                     })
@@ -119,7 +118,7 @@ impl Router {
                     })?;
                 let client_id = client_id.to_owned();
                 let (client_id, hash) = self
-                    .read_authentication(move |store| {
+                    .read_snapshot(move |store| {
                         let hash = store.inference_token_hash(&client_id, version)?;
                         Ok((client_id, hash))
                     })
@@ -208,7 +207,7 @@ impl Router {
                 let lookup_id = id.to_owned();
                 let presented = credential.to_owned();
                 let agent = self
-                    .read_authentication(move |store| {
+                    .read_snapshot(move |store| {
                         let token = store.get_agent_token(&lookup_id, generation)?;
                         if !token
                             .as_deref()
@@ -263,18 +262,6 @@ impl Router {
             )),
         };
         authenticated.map(|(principal, payload)| (principal, payload, owner_peer))
-    }
-
-    /// A fresh snapshot per call sees prior committed revocations. Mutation
-    /// handlers still own the execution-time authority checks.
-    async fn read_authentication<T: Send + 'static>(
-        &self,
-        read: impl FnOnce(&eliot_store::Store) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let readers = Arc::clone(&self.inner.projection_readers);
-        tokio::task::spawn_blocking(move || readers.read(read))
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "authentication snapshot reader failed"))?
     }
 
     fn attempt_auth_scope(
@@ -374,7 +361,7 @@ impl Router {
         params: &Value,
     ) -> Result<()> {
         let (grant, method, params) = (grant.clone(), method.to_owned(), params.clone());
-        self.read_authentication(move |store| {
+        self.read_snapshot(move |store| {
             Self::authorize_remote_scope_on(store, &grant, &method, &params)
         })
         .await

@@ -10,7 +10,7 @@ use crate::{
     monitor::{Monitoring, ObservationFacts},
 };
 use eliot_core::{
-    Agent, AgentOrigin, AgentState, Error, ErrorCode, Result, SessionUsage,
+    Agent, AgentOrigin, AgentState, Error, ErrorCode, Result,
     api::{
         AgentConfigView, AgentEditsRequest, AgentEditsResponse, AgentGetRequest, AgentGetResponse,
         AgentGitRequest, AgentGitResponse, AgentHistoryRequest, AgentListRequest,
@@ -55,7 +55,7 @@ impl Router {
         require_owner(principal)?;
         let request: AgentHistoryRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
+        let id = request.id;
         let generation = request.generation;
         let query = ObservationQuery {
             source: request.source,
@@ -66,12 +66,13 @@ impl Router {
         };
         query.validate()?;
 
-        let agent = {
-            let store = self.inner.store.lock().await;
-            store.get_agent(id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-            })?
-        };
+        let agent = self
+            .read_snapshot(move |store| {
+                store.get_agent(&id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+                })
+            })
+            .await?;
         if generation.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -190,10 +191,10 @@ impl Router {
     /// Returns `None` when the current generation has no applied attach with
     /// subject metadata (including after a later detach).
     async fn retained_observe_subject_page(&self, agent: &Agent) -> Result<Option<Value>> {
-        let subject = {
-            let store = self.inner.store.lock().await;
-            store.retained_observe_subject(&agent.id, agent.generation)?
-        };
+        let (id, generation) = (agent.id.clone(), agent.generation);
+        let subject = self
+            .read_snapshot(move |store| store.retained_observe_subject(&id, generation))
+            .await?;
         let Some(subject) = subject else {
             return Ok(None);
         };
@@ -415,16 +416,20 @@ impl Router {
         })
     }
 
-    async fn session_usage(&self, agent: &Agent) -> Result<Option<SessionUsage>> {
-        if let Some(usage) = self
-            .inner
-            .monitoring
-            .live_session_usage(&agent.id, agent.generation)
-        {
-            return Ok(Some(usage));
-        }
-        let store = self.inner.store.lock().await;
-        store.get_session_usage(&agent.id, agent.generation)
+    async fn read_current_agent(
+        &self,
+        principal: &Principal,
+        id: String,
+        expected: Option<i64>,
+    ) -> Result<Agent> {
+        let principal = principal.clone();
+        self.read_snapshot(move |store| {
+            hierarchy::authorize_agent_read(store, &principal, &id, expected)?;
+            store
+                .get_agent(&id)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))
+        })
+        .await
     }
 
     /// Heavy-process and work readbacks are advisory: a degraded
@@ -467,55 +472,58 @@ impl Router {
         let scope = request.effective_scope();
         let after = request.cursor()?;
         let limit = request.limit;
-        let (generation, mut processes, child_counts) = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, generation)?;
-            let agent = store.get_agent(id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-            })?;
-            let workspace = if scope == "workspace" {
-                store.get_workspace(id)?
-            } else {
-                None
-            };
-            let generation = match generation {
-                Some(generation) => generation,
-                None if scope == "workspace" => {
-                    workspace
-                        .as_ref()
-                        .ok_or_else(|| {
-                            Error::new(ErrorCode::NotFound, "Agent has no managed workspace")
-                        })?
-                        .target_generation
+        let (caller, target, kind) = (principal.clone(), id.to_owned(), scope.to_owned());
+        let (generation, mut processes, child_counts) = self
+            .read_snapshot(move |store| {
+                let (id, scope) = (target.as_str(), kind.as_str());
+                hierarchy::authorize_agent_read(store, &caller, id, generation)?;
+                let agent = store.get_agent(id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+                })?;
+                let workspace = if scope == "workspace" {
+                    store.get_workspace(id)?
+                } else {
+                    None
+                };
+                let generation = match generation {
+                    Some(generation) => generation,
+                    None if scope == "workspace" => {
+                        workspace
+                            .as_ref()
+                            .ok_or_else(|| {
+                                Error::new(ErrorCode::NotFound, "Agent has no managed workspace")
+                            })?
+                            .target_generation
+                    }
+                    None => agent.generation,
+                };
+                if generation > agent.generation
+                    && (scope != "workspace"
+                        || workspace.as_ref().map(|row| row.target_generation) != Some(generation))
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleGeneration,
+                        "process generation does not exist",
+                    ));
                 }
-                None => agent.generation,
-            };
-            if generation > agent.generation
-                && (scope != "workspace"
-                    || workspace.as_ref().map(|row| row.target_generation) != Some(generation))
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "process generation does not exist",
-                ));
-            }
-            if scope == "workspace" {
-                hierarchy::authorize_agent_read(&store, principal, id, Some(generation))?;
-            }
-            if let Some(cursor) = &after {
-                cursor.validate_binding(id, generation, scope)?;
-            }
-            let owner = format!("{scope}:{id}#{generation}");
-            (
-                generation,
-                store.list_processes(
-                    &owner,
-                    after.as_ref().map(|cursor| &cursor.identity),
-                    limit,
-                )?,
-                store.child_process_counts(&owner)?,
-            )
-        };
+                if scope == "workspace" {
+                    hierarchy::authorize_agent_read(store, &caller, id, Some(generation))?;
+                }
+                if let Some(cursor) = &after {
+                    cursor.validate_binding(id, generation, scope)?;
+                }
+                let owner = format!("{scope}:{id}#{generation}");
+                Ok((
+                    generation,
+                    store.list_processes(
+                        &owner,
+                        after.as_ref().map(|cursor| &cursor.identity),
+                        limit,
+                    )?,
+                    store.child_process_counts(&owner)?,
+                ))
+            })
+            .await?;
         self.inner
             .monitoring
             .refresh_process_timestamps(id, generation, scope, &mut processes);
@@ -549,14 +557,10 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentGitResponse>> {
         let request: AgentGitRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
         let expected = request.generation;
-        let agent = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, expected)?;
-            store.get_agent(id)?
-        }
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))?;
+        let agent = self
+            .read_current_agent(principal, request.id, expected)
+            .await?;
         if expected.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -582,31 +586,31 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentEditsResponse>> {
         let request: AgentEditsRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
-        let generation = request.generation;
-        let after = request.after.as_deref();
-        let limit = request.limit;
-        let (generation, edits) = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, generation)?;
-            let agent = store.get_agent(id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-            })?;
-            let generation = generation.unwrap_or(agent.generation);
-            if generation > agent.generation {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "edit generation does not exist",
-                ));
-            }
-            (
-                generation,
-                store.list_agent_edits(id, generation, after, limit)?,
-            )
-        };
+        let principal = principal.clone();
+        let (id, generation, edits) = self
+            .read_snapshot(move |store| {
+                let id = request.id.as_str();
+                let generation = request.generation;
+                let after = request.after.as_deref();
+                let limit = request.limit;
+                hierarchy::authorize_agent_read(store, &principal, id, generation)?;
+                let agent = store.get_agent(id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+                })?;
+                let generation = generation.unwrap_or(agent.generation);
+                if generation > agent.generation {
+                    return Err(Error::new(
+                        ErrorCode::StaleGeneration,
+                        "edit generation does not exist",
+                    ));
+                }
+                let edits = store.list_agent_edits(id, generation, after, limit)?;
+                Ok((request.id, generation, edits))
+            })
+            .await?;
         let next = edits.last().map(|edit| edit.path.clone());
         RpcReply::encode(AgentEditsResponse {
-            agent: id.to_owned(),
+            agent: id,
             generation,
             edits,
             next,
@@ -621,14 +625,10 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentStatsResponse>> {
         let request: AgentStatsRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
         let expected = request.generation;
-        let agent = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, expected)?;
-            store.get_agent(id)?
-        }
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))?;
+        let agent = self
+            .read_current_agent(principal, request.id, expected)
+            .await?;
         if expected.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -636,11 +636,20 @@ impl Router {
             ));
         }
         let observation = self.observation_view(&agent).await;
-        let session_usage = self.session_usage(&agent).await?;
-        let (heavy, work) = {
-            let store = self.inner.store.lock().await;
-            Self::advisory_agent_readbacks(&store, &agent)
-        };
+        let live = self
+            .inner
+            .monitoring
+            .live_session_usage(&agent.id, agent.generation);
+        let (agent, session_usage, (heavy, work)) = self
+            .read_snapshot(move |store| {
+                let usage = match live {
+                    Some(usage) => Some(usage),
+                    None => store.get_session_usage(&agent.id, agent.generation)?,
+                };
+                let advisory = Self::advisory_agent_readbacks(store, &agent);
+                Ok((agent, usage, advisory))
+            })
+            .await?;
         RpcReply::encode(AgentStatsResponse {
             agent: agent.id,
             generation: agent.generation,
@@ -720,7 +729,7 @@ impl Router {
                 now_ms(),
             )
         };
-        let page = if !observations {
+        let page = {
             let permit = self
                 .inner
                 .agent_readers
@@ -735,9 +744,6 @@ impl Router {
             })
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "agent list reader failed"))??
-        } else {
-            let store = self.inner.store.lock().await;
-            read_page(&store)?
         };
         if !observations {
             return RpcReply::encode(AgentListResponse {
@@ -758,7 +764,11 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::Internal, "Agent list could not be encoded"));
         }
         let revision = if request.states.is_some() && matches!(principal, Principal::Owner) {
-            self.inner.store.lock().await.projection_revision().ok()
+            self.inner
+                .store
+                .try_lock()
+                .ok()
+                .and_then(|store| store.projection_revision().ok())
         } else {
             None
         };
@@ -781,7 +791,12 @@ impl Router {
             )
             .await?;
         if let Some(revision) = revision {
-            let current = self.inner.store.lock().await.projection_revision().ok();
+            let current = self
+                .inner
+                .store
+                .try_lock()
+                .ok()
+                .and_then(|store| store.projection_revision().ok());
             if current == Some(revision) {
                 *self.inner.fleet_observations.lock_recover() = Some(FleetObservationCache {
                     revision,
@@ -1086,24 +1101,26 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::Turn>> {
         let request: TurnGetRequest = params.decode()?;
         request.validate()?;
-        let agent = request.agent.as_str();
-        let generation = request.generation;
-        let turn_id = request.turn_id.as_str();
-        let turn = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, agent, Some(generation))?;
-            let agent_row = store.get_agent(agent)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
-            })?;
-            let mut turn = store.get_turn(agent, generation, turn_id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("turn {turn_id} was not found"))
-            })?;
-            // Historical configuration from the turn's exact retained
-            // generation and revision, never the current overlay.
-            store.fill_turn_readback(&agent_row, &mut turn)?;
-            self.mask_unknown_turns(&store, agent, std::slice::from_mut(&mut turn))?;
-            turn
-        };
+        let (router, principal) = (self.clone(), principal.clone());
+        let turn = self
+            .read_snapshot(move |store| {
+                let agent = request.agent.as_str();
+                let generation = request.generation;
+                let turn_id = request.turn_id.as_str();
+                hierarchy::authorize_agent_read(store, &principal, agent, Some(generation))?;
+                let agent_row = store.get_agent(agent)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+                })?;
+                let mut turn = store.get_turn(agent, generation, turn_id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("turn {turn_id} was not found"))
+                })?;
+                // Historical configuration from the turn's exact retained
+                // generation and revision, never the current overlay.
+                store.fill_turn_readback(&agent_row, &mut turn)?;
+                router.mask_unknown_turns(store, agent, std::slice::from_mut(&mut turn))?;
+                Ok(turn)
+            })
+            .await?;
         RpcReply::encode(turn)
             .map_err(|error| Error::new(ErrorCode::Internal, format!("encode turn: {error}")))
     }

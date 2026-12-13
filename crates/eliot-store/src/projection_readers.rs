@@ -4,15 +4,35 @@ use std::{path::PathBuf, sync::Mutex};
 
 pub struct ProjectionReaders {
     path: PathBuf,
+    limits: core::api::HierarchyLimits,
     idle: Mutex<Vec<Store>>,
+}
+
+impl Store {
+    /// Multi-query projections share a pinned read-only snapshot. Standalone
+    /// callers still need a transaction of their own.
+    pub(crate) fn begin_projection(&self) -> Result<Option<Transaction<'_>>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .is_autocommit()
+            .then(|| self.connection.unchecked_transaction())
+            .transpose()
+            .map_err(sql_error!())
+    }
 }
 
 impl ProjectionReaders {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            limits: Default::default(),
             idle: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_hierarchy_limits(mut self, limits: core::api::HierarchyLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn read<T>(&self, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -24,7 +44,8 @@ impl ProjectionReaders {
         let store = match cached {
             Some(store) => store,
             None => {
-                let store = Store::open_read_only(&self.path)?;
+                let mut store = Store::open_read_only(&self.path)?;
+                store.set_hierarchy_limits(self.limits)?;
                 store
                     .connection
                     .execute_batch("PRAGMA cache_size = -8192;")

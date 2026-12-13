@@ -35,33 +35,36 @@ impl Router {
         require_owner(principal)?;
         let mut request = params.decode()?;
         request.validate()?;
-        let store = self.inner.store.lock().await;
-        let receipt = if request.task_configure_scope()?.is_some() {
-            store.task_configure_replay(&request)?
-        } else if request.verb == "launch" && take_task_launch_intake(&mut request.args, principal)
-        {
-            if let Some(receipt) = store.launch_task_receipt(&request)? {
-                return RpcReply::from_stored(task_launch_submit_result(receipt));
-            }
-            if store.get_command(&request.id)?.is_some_and(|command| {
-                command.method == "command.submit" && command.verb == "launch"
-            }) {
-                return task_reply(None);
-            }
-            None
-        } else {
-            return Err(Error::invalid_field(
-                "params.verb",
-                "the original Task-backed launch or configure submission",
-            ));
-        };
-        let receipt = receipt.ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                "Task admission receipt is not retained",
-            )
-        })?;
-        task_reply(Some(receipt))
+        self.read_snapshot(move |store| {
+            let receipt = if request.task_configure_scope()?.is_some() {
+                store.task_configure_replay(&request)?
+            } else if request.verb == "launch"
+                && take_task_launch_intake(&mut request.args, &Principal::Owner)
+            {
+                if let Some(receipt) = store.launch_task_receipt(&request)? {
+                    return RpcReply::from_stored(task_launch_submit_result(receipt));
+                }
+                if store.get_command(&request.id)?.is_some_and(|command| {
+                    command.method == "command.submit" && command.verb == "launch"
+                }) {
+                    return task_reply(None);
+                }
+                None
+            } else {
+                return Err(Error::invalid_field(
+                    "params.verb",
+                    "the original Task-backed launch or configure submission",
+                ));
+            };
+            let receipt = receipt.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Task admission receipt is not retained",
+                )
+            })?;
+            task_reply(Some(receipt))
+        })
+        .await
     }
 
     pub(super) async fn task_edit_get(
@@ -72,7 +75,14 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        let store = self.inner.store.lock().await;
+        self.read_snapshot(move |store| Self::read_task_edit(store, &request))
+            .await
+    }
+
+    fn read_task_edit(
+        store: &Store,
+        request: &TaskEditGetRequest,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
         let receipt = store.task_edit_receipt(&request.id)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, "Task edit operation was not admitted")
         })?;
@@ -115,15 +125,19 @@ impl Router {
     ) -> Result<RpcReply<TaskGateGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let store = self.inner.store.lock().await;
-        self.reauthorize_task_read_on(
-            &store,
-            principal,
-            "task.gate.get",
-            params.as_value(),
-            &request.task_id,
-        )?;
-        task_reply(store.task_gate(&request)?)
+        let (router, principal, params) =
+            (self.clone(), principal.clone(), params.as_value().clone());
+        self.read_snapshot(move |store| {
+            router.reauthorize_task_read_on(
+                store,
+                &principal,
+                "task.gate.get",
+                &params,
+                &request.task_id,
+            )?;
+            task_reply(store.task_gate(&request)?)
+        })
+        .await
     }
 
     fn reauthorize_task_read_on(
@@ -918,7 +932,7 @@ impl Router {
                 Some(&error),
             );
         }
-        self.read_task_turn_control(&change.value, None)
+        self.read_task_turn_control(move |_| Ok(change.value))
             .await
             .and_then(task_reply)
             .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
@@ -931,13 +945,14 @@ impl Router {
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let request = params.decode()?;
         request.validate()?;
-        let admission = {
-            let store = self.inner.store.lock().await;
-            self.reauthorize_task_read_on(
-                &store,
-                principal,
+        let (router, principal, params) =
+            (self.clone(), principal.clone(), params.as_value().clone());
+        self.read_task_turn_control(move |store| {
+            router.reauthorize_task_read_on(
+                store,
+                &principal,
                 "task.turn_control.get",
-                params.as_value(),
+                &params,
                 &request.task_id,
             )?;
             let admission = store
@@ -949,42 +964,36 @@ impl Router {
                     )
                 })?;
             store.ensure_task_control_receipt_durable(&request.op_id)?;
-            admission
-        };
-        task_reply(
-            self.read_task_turn_control(&admission, Some((principal, params.as_value())))
-                .await?,
-        )
+            Ok(admission)
+        })
+        .await
+        .and_then(task_reply)
     }
 
     async fn read_task_turn_control(
         &self,
-        admission: &TaskTurnAdmission,
-        read_caller: Option<(&Principal, &Value)>,
+        resolve: impl FnOnce(&Store) -> Result<TaskTurnAdmission> + Clone + Send + 'static,
     ) -> Result<TaskTurnControlReceipt> {
-        let read = |store: &Store, pending| {
-            if let Some((principal, params)) = read_caller {
-                self.reauthorize_task_read_on(
-                    store,
-                    principal,
-                    "task.turn_control.get",
-                    params,
-                    &admission.receipt.scope.task,
-                )?;
-            }
-            store.task_turn_control_receipt(admission, pending)
-        };
-        let committed = read(&*self.inner.store.lock().await, None)?;
+        let initial = resolve.clone();
+        let (admission, committed) = self
+            .read_snapshot(move |store| {
+                let admission = initial(store)?;
+                let receipt = store.task_turn_control_receipt(&admission, None)?;
+                Ok((admission, receipt))
+            })
+            .await?;
         if committed.state != TaskTurnControlState::Unknown {
             return Ok(committed);
         }
         let pending = self
             .inner
             .plugin_host
-            .read_task_turn_journal(admission)
+            .read_task_turn_journal(&admission)
             .await?;
-        // Intake can move a journal receipt to the Store during the read.
-        read(&*self.inner.store.lock().await, pending)
+        // Intake can move the receipt to Store while reading the journal.
+        // Resolve authority and the exact operation again in the new snapshot.
+        self.read_snapshot(move |store| store.task_turn_control_receipt(&resolve(store)?, pending))
+            .await
     }
 
     pub(super) async fn task_infra_fixed(
@@ -1053,21 +1062,25 @@ impl Router {
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
-        let store = self.inner.store.lock().await;
-        let page = if let Some(grant) =
-            self.reauthorize_remote_on(&store, principal, "task.list", params.as_value())?
-        {
-            store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
-        } else if matches!(principal, Principal::Agent { .. }) {
-            let project = store.require_project_manager_task_project(
-                &principal_name(principal),
-                request.project_id.as_deref(),
-            )?;
-            store.list_tasks_scoped(&request, &policy, Some(&[project]))?
-        } else {
-            store.list_tasks(&request, &policy)?
-        };
-        task_reply(page)
+        let (router, principal, params) =
+            (self.clone(), principal.clone(), params.as_value().clone());
+        self.read_snapshot(move |store| {
+            let page = if let Some(grant) =
+                router.reauthorize_remote_on(store, &principal, "task.list", &params)?
+            {
+                store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
+            } else if matches!(principal, Principal::Agent { .. }) {
+                let project = store.require_project_manager_task_project(
+                    &principal_name(&principal),
+                    request.project_id.as_deref(),
+                )?;
+                store.list_tasks_scoped(&request, &policy, Some(&[project]))?
+            } else {
+                store.list_tasks(&request, &policy)?
+            };
+            task_reply(page)
+        })
+        .await
     }
 
     pub(super) async fn lock_after_task_controls(
@@ -1101,10 +1114,11 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let local_manager =
-            matches!(principal, Principal::Agent { .. }).then(|| principal_name(principal));
         if task_plan_section(&request.section).is_some()
-            && (matches!(principal, Principal::RemoteAccess(..)) || local_manager.is_some())
+            && matches!(
+                principal,
+                Principal::RemoteAccess(..) | Principal::Agent { .. }
+            )
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -1112,20 +1126,16 @@ impl Router {
             ));
         }
         let is_detail = request.section == "detail";
-        let remote = matches!(principal, Principal::RemoteAccess(..)).then(|| {
-            (
-                self.clone(),
-                principal.clone(),
-                json!({"task_id": request.task_id}),
-            )
-        });
+        let (router, principal, params) =
+            (self.clone(), principal.clone(), params.as_value().clone());
         let project = move |store: &Store| {
-            if let Some((router, principal, scope)) = &remote {
-                router.reauthorize_remote_on(store, principal, "task.get", scope)?;
-            }
-            if let Some(principal) = &local_manager {
-                store.require_project_manager_task(principal, &request.task_id)?;
-            }
+            router.reauthorize_task_read_on(
+                store,
+                &principal,
+                "task.get",
+                &params,
+                &request.task_id,
+            )?;
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
             let section_value = if let Some(section) = task_plan_section(&request.section) {
@@ -1181,15 +1191,7 @@ impl Router {
             response.detail = detail;
             Ok(response)
         };
-        let response = if is_detail {
-            let readers = Arc::clone(&self.inner.projection_readers);
-            tokio::task::spawn_blocking(move || readers.read(project))
-                .await
-                .map_err(|_| Error::new(ErrorCode::Internal, "Task detail reader failed"))??
-        } else {
-            project(&*self.inner.store.lock().await)?
-        };
-        task_reply(response)
+        task_reply(self.read_snapshot(project).await?)
     }
 
     pub(super) async fn task_manager_start(
@@ -1873,23 +1875,25 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::BindingListResponse>> {
         let request: BindingListRequest = params.decode()?;
         request.validate()?;
-        let response = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_retained_work_read(
-                &store,
-                principal,
-                &request.agent,
-                request.generation,
-            )?;
-            let page = store.task_record_list(&request)?;
-            BindingListResponse {
-                agent: request.agent.clone(),
-                generation: request.generation,
-                revision: page.revision,
-                tasks: page.tasks,
-                next_cursor: page.next_cursor,
-            }
-        };
+        let principal = principal.clone();
+        let response = self
+            .read_snapshot(move |store| {
+                hierarchy::authorize_retained_work_read(
+                    store,
+                    &principal,
+                    &request.agent,
+                    request.generation,
+                )?;
+                let page = store.task_record_list(&request)?;
+                Ok(BindingListResponse {
+                    agent: request.agent.clone(),
+                    generation: request.generation,
+                    revision: page.revision,
+                    tasks: page.tasks,
+                    next_cursor: page.next_cursor,
+                })
+            })
+            .await?;
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "binding.list response encoding failed"))
     }
@@ -1902,19 +1906,22 @@ impl Router {
         let request: BindingGetRequest = params.decode()?;
         request.validate()?;
         let offset = request.offset.unwrap_or(0);
-        let (task_ref, store_revision) = {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_retained_work_read(
-                &store,
-                principal,
-                &request.agent,
-                request.generation,
-            )?;
-            let (task_ref, store_revision) = store
-                .task_record_binding(&request.agent, request.generation, &request.task_command)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "task record not found"))?;
-            (task_ref, store_revision)
+        let binding = || {
+            let principal = principal.clone();
+            let request = request.clone();
+            self.read_snapshot(move |store| {
+                hierarchy::authorize_retained_work_read(
+                    store,
+                    &principal,
+                    &request.agent,
+                    request.generation,
+                )?;
+                store.task_record_binding(&request.agent, request.generation, &request.task_command)
+            })
         };
+        let (task_ref, store_revision) = binding()
+            .await?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "task record not found"))?;
         let policy = SecretPolicy::new(self.daemon_secrets());
         let (text, next_offset, revision, content_digest) =
             crate::work_truth::task_record_reads::read_task_record_section(
@@ -1924,28 +1931,14 @@ impl Router {
                 &policy,
             )
             .await?;
+        if binding()
+            .await?
+            .is_none_or(|(r, version)| r != task_ref || version != store_revision)
         {
-            let store = self.inner.store.lock().await;
-            hierarchy::authorize_retained_work_read(
-                &store,
-                principal,
-                &request.agent,
-                request.generation,
-            )?;
-            let current = store.task_record_binding(
-                &request.agent,
-                request.generation,
-                &request.task_command,
-            )?;
-            if current
-                .as_ref()
-                .is_none_or(|(r, version)| r != &task_ref || *version != store_revision)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleRevision,
-                    "task record binding changed during read",
-                ));
-            }
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "task record binding changed during read",
+            ));
         }
         let response = BindingGetResponse {
             agent: request.agent,

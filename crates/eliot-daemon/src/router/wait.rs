@@ -211,7 +211,7 @@ impl Router {
         RpcReply::encode_internal(response, "swarm.wait response could not be encoded")
     }
 
-    /// Snapshot every frozen entry under one Store lock: authorize and read
+    /// Use one committed snapshot to authorize and read
     /// each command and bound turn, mask unknown turns, then encode bounded
     /// retained `final_text` for completed turns within the frame budget.
     /// `mailbox` names the calling Agent whose delivery watermark is read;
@@ -222,16 +222,27 @@ impl Router {
         principal: &Principal,
         mailbox: Option<&str>,
     ) -> Result<WaitSnapshot> {
-        let marks = self.wait_unknown_marks().await;
-        let store = self.inner.store.lock().await;
-        Self::wait_snapshot_locked(
-            &store,
-            request,
-            principal,
-            mailbox,
-            WaitScope::default(),
-            &marks,
-        )
+        let (request, principal, mailbox) = (
+            request.clone(),
+            principal.clone(),
+            mailbox.map(str::to_owned),
+        );
+        let router = self.clone();
+        self.read_snapshot(move |store| {
+            let causes = router.inner.bus.unknown_causes();
+            let mut ids = router.inner.bus.unknown_ids();
+            router.clear_terminal_unknowns_on(store, &mut ids);
+            let memory = router.inner.bus.unknown_ids();
+            Self::wait_snapshot_locked(
+                store,
+                &request,
+                &principal,
+                mailbox.as_deref(),
+                WaitScope::default(),
+                &UnknownMarks { causes, memory },
+            )
+        })
+        .await
     }
 
     /// Capture the in-memory unknown marks before terminal-cache eviction:

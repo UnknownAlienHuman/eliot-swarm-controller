@@ -103,25 +103,22 @@ impl Store {
             .as_deref()
             .map(|value| Cursor::decode(value, filter))
             .transpose()?;
-        self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
-        let access = DetailAccess::resolve(&tx, principal)?;
+        let snapshot = self.begin_projection()?;
+        let db = &self.connection;
+        let access = DetailAccess::resolve(db, principal)?;
         if let Some(project) = filter
-            && list_overview_projects(&tx, Some(project), None)?.is_empty()
+            && list_overview_projects(db, Some(project), None)?.is_empty()
         {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 format!("project {project} was not found"),
             ));
         }
-        let (fleet, coverage) = read_fleet(&tx, limits, fleet_project)?;
+        let (fleet, coverage) = read_fleet(db, limits, fleet_project)?;
         let event_watermark = if project_only {
             0
         } else {
-            event_high_water(&tx)?
+            event_high_water(db)?
         };
         let mut response = ProjectOverviewResponse {
             as_of,
@@ -142,17 +139,12 @@ impl Store {
             })?;
         let mut budget = PageBudget(budget);
         let continuation = match cursor {
-            Some(Cursor::Native { after }) => page_native(
-                &tx,
-                filter,
-                &access,
-                after,
-                &mut budget,
-                &mut response.fleet,
-            )?,
+            Some(Cursor::Native { after }) => {
+                page_native(db, filter, &access, after, &mut budget, &mut response.fleet)?
+            }
             cursor => {
                 let project_continuation = page_projects(
-                    &tx,
+                    db,
                     filter,
                     &access,
                     &OverviewLimits {
@@ -165,14 +157,16 @@ impl Store {
                 )?;
                 match project_continuation {
                     Some(cursor) => Some(cursor),
-                    None => page_native(&tx, filter, &access, 0, &mut budget, &mut response.fleet)?,
+                    None => page_native(db, filter, &access, 0, &mut budget, &mut response.fleet)?,
                 }
             }
         };
         response.next_cursor = continuation.as_ref().map(encode_json).transpose()?;
         response.page_complete = continuation.is_none();
         request.validate_response(&response)?;
-        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        if let Some(tx) = snapshot {
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
         Ok(response)
     }
 }

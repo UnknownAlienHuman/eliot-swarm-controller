@@ -53,6 +53,8 @@ pub struct RpcMethodLatency {
 pub struct RpcLatencyPercentiles {
     pub p50: u64,
     pub p95: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99: Option<u64>,
     pub max: u64,
 }
 

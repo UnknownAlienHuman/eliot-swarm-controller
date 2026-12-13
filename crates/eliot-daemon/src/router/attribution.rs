@@ -111,12 +111,9 @@ impl Router {
         })?;
         let name = principal_name(principal);
         // The Store proves the response binding before returning it.
-        let response: ClaimListResponse =
-            self.inner
-                .store
-                .lock()
-                .await
-                .claim_list(&name, &request, now_ms())?;
+        let response: ClaimListResponse = self
+            .read_snapshot(move |store| store.claim_list(&name, &request, now_ms()))
+            .await?;
         RpcReply::encode_internal(response, "claim list could not be encoded")
     }
 
@@ -153,8 +150,12 @@ impl Router {
         let request: WhoRequest = params.decode_with(|raw| {
             decode_coordination_request(raw, &self.inner.secrets, "who", WhoRequest::validate)
         })?;
+        let caller = principal.clone();
+        let project = request.project.clone();
         let inputs = self
-            .gather_who_inputs(principal, request.project.as_deref(), now_ms())
+            .read_snapshot(move |store| {
+                Self::gather_who_inputs(store, &caller, project.as_deref(), now_ms())
+            })
             .await?;
         let WhoInputs {
             rows,
@@ -238,16 +239,15 @@ impl Router {
         RpcReply::encode_internal(response, "who response could not be encoded")
     }
 
-    /// Roster, live claims, ownership counts and worker Agents under one
-    /// Store lock. Verified edits are not re-read here: each worker's Git
+    /// Roster, live claims, ownership counts and worker Agents from one
+    /// committed snapshot. Verified edits are not re-read here: each worker's Git
     /// observation already carries them.
-    async fn gather_who_inputs(
-        &self,
+    fn gather_who_inputs(
+        store: &eliot_store::Store,
         caller: &Principal,
         project: Option<&str>,
         now: i64,
     ) -> Result<WhoInputs> {
-        let store = self.inner.store.lock().await;
         let name = principal_name(caller);
         let bound;
         let (principal, project) = if let Principal::Attempt(scope, _) = caller {

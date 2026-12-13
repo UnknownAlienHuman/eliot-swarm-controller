@@ -3,63 +3,8 @@ use eliot_core::api::{
     DoctorHarnessEntry, HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse,
     HeavyAgentTotals, HeavyEpisodeView, MaintenanceRunRequest, MaintenanceRunResponse,
     ObserveHeavyRequest, ObserveHeavyResponse, ProjectCheckConfiguration, ProviderClearHoldRequest,
-    ProviderHoldsRequest, UsageScopeView, UsageSummaryRequest, UsageSummaryResponse,
+    ProviderHoldsRequest, UsageScopeView, UsageSummaryRequest,
 };
-
-const USAGE_SUMMARY_CACHE_CAPACITY: usize = 8;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct UsageSummaryCacheKey {
-    agent: Option<String>,
-    generation: Option<i64>,
-    project: Option<String>,
-    root: Option<String>,
-    pairs: Vec<(i64, i64)>,
-    agents_included: usize,
-    truncated: bool,
-}
-
-#[derive(Default)]
-pub(super) struct UsageSummaryCache {
-    entries: HashMap<UsageSummaryCacheKey, (i64, i64, UsageSummaryResponse)>,
-    order: VecDeque<UsageSummaryCacheKey>,
-}
-
-impl UsageSummaryCache {
-    fn get(
-        &mut self,
-        key: &UsageSummaryCacheKey,
-        revision: (i64, i64),
-    ) -> Option<UsageSummaryResponse> {
-        let (total_changes, data_version, response) = self.entries.get(key)?;
-        if (*total_changes, *data_version) != revision {
-            self.entries.remove(key);
-            self.order.retain(|entry| entry != key);
-            return None;
-        }
-        let response = response.clone();
-        self.order.retain(|entry| entry != key);
-        self.order.push_back(key.clone());
-        Some(response)
-    }
-
-    fn insert(
-        &mut self,
-        key: UsageSummaryCacheKey,
-        revision: (i64, i64),
-        response: UsageSummaryResponse,
-    ) {
-        self.entries
-            .insert(key.clone(), (revision.0, revision.1, response));
-        self.order.retain(|entry| entry != &key);
-        self.order.push_back(key);
-        while self.order.len() > USAGE_SUMMARY_CACHE_CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            }
-        }
-    }
-}
 
 impl Router {
     pub(super) async fn provider_holds(
@@ -70,14 +15,11 @@ impl Router {
         require_owner(principal)?;
         let request: ProviderHoldsRequest = params.decode()?;
         request.validate()?;
-        let readers = Arc::clone(&self.inner.projection_readers);
-        let response = tokio::task::spawn_blocking(move || {
-            readers.read(|store| {
+        let response = self
+            .read_snapshot(move |store| {
                 store.list_provider_holds(request.after.as_deref(), request.effective_limit())
             })
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "provider hold reader failed"))??;
+            .await?;
         RpcReply::encode_internal(response, "provider hold page could not be encoded")
     }
 
@@ -145,19 +87,22 @@ impl Router {
         let window_secs = request.effective_window_secs();
         let since =
             now_ms().saturating_sub(i64::try_from(window_secs).unwrap_or(0).saturating_mul(1000));
-        let (rows, truncated) = {
-            let store = self.inner.store.lock().await;
-            if let Principal::Agent { id, .. } = principal {
-                let target = request.agent.as_deref().unwrap_or(id);
-                hierarchy::authorize_agent_read(&store, principal, target, request.generation)?;
-            }
-            store.heavy_episodes(
-                filter.as_deref(),
-                generation,
-                since,
-                eliot_core::api::MAX_HEAVY_EPISODES,
-            )?
-        };
+        let principal = principal.clone();
+        let target = request.agent.clone();
+        let (rows, truncated) = self
+            .read_snapshot(move |store| {
+                if let Principal::Agent { id, .. } = &principal {
+                    let target = target.as_deref().unwrap_or(id);
+                    hierarchy::authorize_agent_read(store, &principal, target, request.generation)?;
+                }
+                store.heavy_episodes(
+                    filter.as_deref(),
+                    generation,
+                    since,
+                    eliot_core::api::MAX_HEAVY_EPISODES,
+                )
+            })
+            .await?;
         let mut by_agent: HashMap<String, Vec<HeavyEpisodeView>> = HashMap::new();
         for row in rows {
             match HeavyEpisodeView::from_record(&row.agent, row.generation, &row.data) {
@@ -242,80 +187,86 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Windows shell custody check failed"))?;
-        let store = self.inner.store.lock().await;
-        let mut harnesses = Vec::new();
-        for (harness, entry) in &probes {
-            let installed = entry
-                .get("installed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let version = entry
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let row = store.get_harness_check(harness)?.filter(|row| {
-                version
-                    .as_deref()
-                    .zip(row.installed_version.as_deref())
-                    .is_some_and(|(actual, recorded)| {
-                        eliot_core::same_harness_version(harness, actual, recorded)
-                    })
-            });
-            let checked = row.as_ref().filter(|row| row.version_checked());
-            let check_outcome = row
-                .as_ref()
-                .map_or(HarnessCheckOutcome::NotChecked, |row| row.checked_outcome());
-            let check_agent = version
-                .as_deref()
-                .map(|version| store.active_harness_check_agent(harness, version))
-                .transpose()?
-                .flatten();
-            let contract_mismatch = store
-                .latest_event_data("harness_contract_mismatch")?
-                .and_then(|data| doctor_mismatch_text(&data));
-            #[cfg(windows)]
-            let contract_mismatch = if HarnessCapabilities::of(harness).windows_powershell_custody {
-                windows_shell_issue.clone().or(contract_mismatch)
-            } else {
-                contract_mismatch
-            };
-            harnesses.push(DoctorHarnessEntry {
-                harness: (*harness).to_owned(),
-                installed,
-                executable: serde_json::from_value(entry["executable"].clone()).ok(),
-                launch_capabilities: version
-                    .as_ref()
-                    .and(HarnessCapabilities::of(harness).launch_capabilities),
-                version,
-                check_outcome,
-                checked_version: checked.and_then(|row| row.checked_version.clone()),
-                checked_at: checked.map(|row| row.checked_at),
-                check_profile: checked
-                    .and_then(|row| row.check_profile.clone())
-                    .filter(|profile| !profile.is_empty()),
-                check_agent,
-                not_checked_reason: if checked.is_none() && installed {
-                    Some(
-                        row.as_ref()
-                            .and_then(|row| row.not_checked_reason.clone())
-                            .unwrap_or_else(|| eliot_core::NOT_CHECKED_NEW_VERSION.to_owned()),
-                    )
-                } else {
-                    None
-                },
-                failure_step: checked.and_then(|row| row.failure_step.clone()),
-                failure_error: checked.and_then(|row| row.failure_error.clone()),
-                doc_section: eliot_core::harness_doc_section(harness).to_owned(),
-                contract_mismatch,
-            });
-        }
+        let (harnesses, summaries) = self
+            .read_snapshot(move |store| {
+                let mut harnesses = Vec::new();
+                for (harness, entry) in &probes {
+                    let installed = entry
+                        .get("installed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let version = entry
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let row = store.get_harness_check(harness)?.filter(|row| {
+                        version
+                            .as_deref()
+                            .zip(row.installed_version.as_deref())
+                            .is_some_and(|(actual, recorded)| {
+                                eliot_core::same_harness_version(harness, actual, recorded)
+                            })
+                    });
+                    let checked = row.as_ref().filter(|row| row.version_checked());
+                    let check_outcome = row
+                        .as_ref()
+                        .map_or(HarnessCheckOutcome::NotChecked, |row| row.checked_outcome());
+                    let check_agent = version
+                        .as_deref()
+                        .map(|version| store.active_harness_check_agent(harness, version))
+                        .transpose()?
+                        .flatten();
+                    let contract_mismatch = store
+                        .latest_event_data("harness_contract_mismatch")?
+                        .and_then(|data| doctor_mismatch_text(&data));
+                    #[cfg(windows)]
+                    let contract_mismatch =
+                        if HarnessCapabilities::of(harness).windows_powershell_custody {
+                            windows_shell_issue.clone().or(contract_mismatch)
+                        } else {
+                            contract_mismatch
+                        };
+                    harnesses.push(DoctorHarnessEntry {
+                        harness: (*harness).to_owned(),
+                        installed,
+                        executable: serde_json::from_value(entry["executable"].clone()).ok(),
+                        launch_capabilities: version
+                            .as_ref()
+                            .and(HarnessCapabilities::of(harness).launch_capabilities),
+                        version,
+                        check_outcome,
+                        checked_version: checked.and_then(|row| row.checked_version.clone()),
+                        checked_at: checked.map(|row| row.checked_at),
+                        check_profile: checked
+                            .and_then(|row| row.check_profile.clone())
+                            .filter(|profile| !profile.is_empty()),
+                        check_agent,
+                        not_checked_reason: if checked.is_none() && installed {
+                            Some(
+                                row.as_ref()
+                                    .and_then(|row| row.not_checked_reason.clone())
+                                    .unwrap_or_else(|| {
+                                        eliot_core::NOT_CHECKED_NEW_VERSION.to_owned()
+                                    }),
+                            )
+                        } else {
+                            None
+                        },
+                        failure_step: checked.and_then(|row| row.failure_step.clone()),
+                        failure_error: checked.and_then(|row| row.failure_error.clone()),
+                        doc_section: eliot_core::harness_doc_section(harness).to_owned(),
+                        contract_mismatch,
+                    });
+                }
+                Ok((harnesses, store.doctor_usage_summaries()?))
+            })
+            .await?;
         let (
             profile_first_calls,
             profile_first_calls_truncated,
             profile_native_child_usage,
             profile_native_child_usage_truncated,
-        ) = store.doctor_usage_summaries()?;
-        drop(store);
+        ) = summaries;
         let data_root = self.inner.data_root.clone();
         let ((owner_rules_drift, owner_rules_check_unavailable), project_checks) =
             tokio::task::spawn_blocking(move || {
@@ -388,57 +339,43 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::UsageSummaryResponse>> {
         let request: UsageSummaryRequest = params.decode()?;
         request.validate()?;
-        let response = {
-            let store = self.inner.store.lock().await;
-            self.reauthorize_remote_on(&store, principal, "usage.summary", params.as_value())?;
-            store.ensure_committed_reads()?;
-            let (pairs, agents_included, truncated) = match principal {
-                Principal::Owner | Principal::RemoteAccess(..) => {
-                    let resolved = store.resolve_usage_scope(&request)?;
-                    (resolved.pairs, resolved.agents_included, resolved.truncated)
-                }
-                Principal::Agent { id, generation } => {
-                    if let Some(target) = request.agent.as_deref() {
-                        hierarchy::authorize_agent_read(
-                            &store,
-                            principal,
-                            target,
-                            request.generation,
-                        )?;
-                    } else if let Some(root) = request.root.as_deref() {
-                        hierarchy::authorize_agent_read(&store, principal, root, None)?;
+        let (router, principal, params) =
+            (self.clone(), principal.clone(), params.as_value().clone());
+        let response = self
+            .read_snapshot(move |store| {
+                let principal = &principal;
+                router.reauthorize_remote_on(store, principal, "usage.summary", &params)?;
+                let (pairs, agents_included, truncated) = match principal {
+                    Principal::Owner | Principal::RemoteAccess(..) => {
+                        let resolved = store.resolve_usage_scope(&request)?;
+                        (resolved.pairs, resolved.agents_included, resolved.truncated)
                     }
-                    let resolved =
-                        store.resolve_usage_scope_for_agent(&request, id, *generation)?;
-                    (resolved.pairs, resolved.agents_included, resolved.truncated)
-                }
-                Principal::MemoryInference { .. }
-                | Principal::Attempt(..)
-                | Principal::Swarm(_) => {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "usage summary needs the owner or an Agent principal",
-                    ));
-                }
-            };
-            let key = UsageSummaryCacheKey {
-                agent: request.agent.clone(),
-                generation: request.generation,
-                project: request.project.clone(),
-                root: request.root.clone(),
-                pairs,
-                agents_included,
-                truncated,
-            };
-            let revision = store.usage_revision()?;
-            let cached = self
-                .inner
-                .usage_summary_cache
-                .lock_recover()
-                .get(&key, revision);
-            if let Some(response) = cached {
-                response
-            } else {
+                    Principal::Agent { id, generation } => {
+                        if let Some(target) = request.agent.as_deref() {
+                            hierarchy::authorize_agent_read(
+                                store,
+                                principal,
+                                target,
+                                request.generation,
+                            )?;
+                        } else if let Some(root) = request.root.as_deref() {
+                            hierarchy::authorize_agent_read(store, principal, root, None)?;
+                        }
+                        let resolved =
+                            store.resolve_usage_scope_for_agent(&request, id, *generation)?;
+                        (resolved.pairs, resolved.agents_included, resolved.truncated)
+                    }
+                    Principal::MemoryInference { .. }
+                    | Principal::Attempt(..)
+                    | Principal::Swarm(_) => {
+                        return Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "usage summary needs the owner or an Agent principal",
+                        ));
+                    }
+                };
+                // SQLite data_version and total_changes are connection-local.
+                // Never reuse a writer revision across pooled snapshots.
                 let response = store.summarize_usage(
                     UsageScopeView {
                         agent: request.agent.clone(),
@@ -446,27 +383,16 @@ impl Router {
                         project: request.project.clone(),
                         root: request.root.clone(),
                     },
-                    &key.pairs,
-                    key.agents_included,
-                    key.truncated,
+                    &pairs,
+                    agents_included,
+                    truncated,
                 )?;
                 request
                     .validate_response(&response)
                     .map_err(|_| Error::new(ErrorCode::Internal, "usage summary is invalid"))?;
-                let after = store.usage_revision()?;
-                if after == revision {
-                    self.inner.usage_summary_cache.lock_recover().insert(
-                        key,
-                        revision,
-                        response.clone(),
-                    );
-                }
-                response
-            }
-        };
-        request
-            .validate_response(&response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "usage summary is invalid"))?;
+                Ok(response)
+            })
+            .await?;
         RpcReply::encode_internal(response, "usage summary could not be encoded")
     }
 

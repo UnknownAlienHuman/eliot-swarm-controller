@@ -97,7 +97,6 @@ pub(super) struct RouterInner {
     /// acceptance never wakes arbitration ahead of committed `capacity.released`.
     pub(super) launch_arbitration: watch::Sender<u64>,
     pub(super) direct_launches: Mutex<launch_queue::DirectLaunches>,
-    pub(super) usage_summary_cache: Mutex<UsageSummaryCache>,
 }
 
 pub(super) const STATUS_BLOCKER_MAX: usize = 64;
@@ -109,6 +108,18 @@ pub(super) struct PluginCrashStatus {
 }
 
 impl Router {
+    /// Pin one committed snapshot for the projection and its authority checks.
+    /// Mutations still recheck authority on the writer at admission.
+    pub(super) async fn read_snapshot<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&eliot_store::Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let readers = Arc::clone(&self.inner.projection_readers);
+        tokio::task::spawn_blocking(move || readers.read(read))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Store snapshot reader failed"))?
+    }
+
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
         data_root: std::path::PathBuf,
@@ -154,9 +165,10 @@ impl Router {
         let catalog_cache = Mutex::new(catalog::CatalogCache::new(&data_root));
         let router = Self {
             inner: Arc::new(RouterInner {
-                projection_readers: Arc::new(eliot_store::ProjectionReaders::new(
-                    data_root.join("eliot.db"),
-                )),
+                projection_readers: Arc::new(
+                    eliot_store::ProjectionReaders::new(data_root.join("eliot.db"))
+                        .with_hierarchy_limits(config.limits),
+                ),
                 fleet_observations: Mutex::default(),
                 rpc_latencies: Default::default(),
                 update_boot: Default::default(),
@@ -223,7 +235,6 @@ impl Router {
                 digest_quarantine_noted: Mutex::new(HashSet::new()),
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
-                usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
             }),
         };
         Ok((router, workspaces))

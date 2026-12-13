@@ -125,35 +125,42 @@ impl Router {
             self.claim_task_aggregate_reviewer(task_id).await?;
             self.claim_task_reviewer(task_id).await?;
         }
-        let store = self.inner.store.lock().await;
-        let intent = store.next_task_runtime_intent(task_id, now_ms())?;
-        if let Some((scope, true)) = intent {
-            return Ok(Some(TaskDispatch::Runtime(scope, true)));
-        }
-        if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
-            return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
-        }
-        if admit {
-            if store.has_due_task_cleanup(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Cleanup));
+        // Selecting work is a projection. The dispatchers recheck admission
+        // and custody on the writer before performing an effect.
+        let task = task_id.to_owned();
+        self.read_snapshot(move |store| {
+            let task_id = task.as_str();
+            let now = now_ms();
+            let intent = store.next_task_runtime_intent(task_id, now)?;
+            if let Some((scope, true)) = intent {
+                return Ok(Some(TaskDispatch::Runtime(scope, true)));
             }
-            if let Some((scope, false)) = intent {
-                return Ok(Some(TaskDispatch::Runtime(scope, false)));
+            if let Some(runtime) = store.next_remote_task_runtime(task_id, now)? {
+                return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
             }
-            if store.has_task_result_work(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Result));
+            if admit {
+                if store.has_due_task_cleanup(task_id, now)? {
+                    return Ok(Some(TaskDispatch::Cleanup));
+                }
+                if let Some((scope, false)) = intent {
+                    return Ok(Some(TaskDispatch::Runtime(scope, false)));
+                }
+                if store.has_task_result_work(task_id, now)? {
+                    return Ok(Some(TaskDispatch::Result));
+                }
+                if store.task_analysis_subject(task_id)?.is_some() {
+                    return Ok(Some(TaskDispatch::Analysis));
+                }
             }
-            if store.task_analysis_subject(task_id)?.is_some() {
-                return Ok(Some(TaskDispatch::Analysis));
+            if let Some(steer) = store.next_task_detector_steer(task_id, now)? {
+                return Ok(Some(TaskDispatch::Steer(steer)));
             }
-        }
-        if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
-            return Ok(Some(TaskDispatch::Steer(steer)));
-        }
-        if admit && store.due_task_infra_probe(task_id, now_ms())?.is_some() {
-            return Ok(Some(TaskDispatch::InfraProbe));
-        }
-        Ok(None)
+            if admit && store.due_task_infra_probe(task_id, now)?.is_some() {
+                return Ok(Some(TaskDispatch::InfraProbe));
+            }
+            Ok(None)
+        })
+        .await
     }
 
     async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {

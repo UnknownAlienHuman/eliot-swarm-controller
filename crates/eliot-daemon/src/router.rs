@@ -97,7 +97,6 @@ use command_admission::{
     take_task_launch_intake, task_launch_submit_result,
 };
 use events::EVENT_RESPONSE_ENTRIES_MAX_BYTES;
-use observations::UsageSummaryCache;
 use plugin_host::PluginHost;
 use projects::{is_auto_project_id, project_logical_name, workspace_folder_name};
 use recovery::{validate_retained_resume_agent, validate_retained_resume_subject};

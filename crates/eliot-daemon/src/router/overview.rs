@@ -24,11 +24,14 @@ impl Router {
             }
         };
         let limits = crate::config::load_scope_limits(&self.inner.data_root)?;
-        let response = {
-            let store = self.inner.store.lock().await;
-            self.reauthorize_remote_on(&store, principal, "project.overview", params.as_value())?;
-            store.project_overview(&limits, &request, &store_principal, project_only, now_ms())?
-        };
+        let (router, principal, params) =
+            (self.clone(), principal.clone(), params.as_value().clone());
+        let response = self
+            .read_snapshot(move |store| {
+                router.reauthorize_remote_on(store, &principal, "project.overview", &params)?;
+                store.project_overview(&limits, &request, &store_principal, project_only, now_ms())
+            })
+            .await?;
         RpcReply::encode_internal(response, "project overview could not be encoded")
     }
 }

@@ -308,12 +308,10 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::LaunchIntentView>> {
         let request: LaunchIntentGetRequest = params.decode()?;
         request.validate()?;
+        let name = principal_name(principal);
         encode(
-            self.inner
-                .store
-                .lock()
-                .await
-                .launch_intent(&principal_name(principal), &request.id)?,
+            self.read_snapshot(move |store| store.launch_intent(&name, &request.id))
+                .await?,
         )
     }
 
@@ -324,12 +322,10 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::LaunchQueueView>> {
         let request: LaunchQueueListRequest = params.decode()?;
         request.validate()?;
+        let name = principal_name(principal);
         encode(
-            self.inner
-                .store
-                .lock()
-                .await
-                .launch_queue(&principal_name(principal), &request)?,
+            self.read_snapshot(move |store| store.launch_queue(&name, &request))
+                .await?,
         )
     }
 

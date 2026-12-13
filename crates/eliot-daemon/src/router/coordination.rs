@@ -189,13 +189,15 @@ impl Router {
         let mut poll = self.long_poll(request.wait_ms);
         let scope = serde_json::json!({ "agent": mailbox });
         let response = loop {
-            let page = {
-                let store = self.inner.store.lock().await;
-                // A remote Grant may change or expire while the call waits;
-                // recheck it under the lock that serves the page.
-                self.reauthorize_remote_on(&store, principal, "mail.inbox", &scope)?;
-                store.mail_inbox(&name, &request, now_ms())?
-            };
+            // Recheck the Grant in the fresh snapshot after every wake.
+            let (router, principal, scope) = (self.clone(), principal.clone(), scope.clone());
+            let (name, request) = (name.clone(), request.clone());
+            let page = self
+                .read_snapshot(move |store| {
+                    router.reauthorize_remote_on(store, &principal, "mail.inbox", &scope)?;
+                    store.mail_inbox(&name, &request, now_ms())
+                })
+                .await?;
             if !page.deliveries.is_empty()
                 || !poll
                     .wake(|event| {
@@ -229,12 +231,10 @@ impl Router {
             )
         })?;
         let name = principal_name(principal);
-        let response: MailDelivery =
-            self.inner
-                .store
-                .lock()
-                .await
-                .mail_read(&name, &request, now_ms())?;
+        let read = request.clone();
+        let response: MailDelivery = self
+            .read_snapshot(move |store| store.mail_read(&name, &read, now_ms()))
+            .await?;
         request.validate_response(&response)?;
         RpcReply::encode_internal(response, "mail delivery could not be encoded")
     }
@@ -378,12 +378,10 @@ impl Router {
                 VarListRequest::validate,
             )
         })?;
+        let name = principal_name(principal);
         let page = self
-            .inner
-            .store
-            .lock()
-            .await
-            .var_list(&principal_name(principal), &request)?;
+            .read_snapshot(move |store| store.var_list(&name, &request))
+            .await?;
         RpcReply::encode_internal(page, "variable list could not be encoded")
     }
 
@@ -403,15 +401,16 @@ impl Router {
         let name = principal_name(principal);
         // `after_version` waits until the version differs; an absent row
         // reads as version 0, so only `not_found` is a waitable state.
-        let scope = self
-            .inner
-            .store
-            .lock()
-            .await
-            .var_scope_encoded(&name, request.scope.as_deref())?;
         let mut poll = self.long_poll(request.wait_ms);
         let read = loop {
-            let read = match self.inner.store.lock().await.var_get(&name, &request) {
+            let (caller, query) = (name.clone(), request.clone());
+            let (scope, result) = self
+                .read_snapshot(move |store| {
+                    let scope = store.var_scope_encoded(&caller, query.scope.as_deref())?;
+                    Ok((scope, store.var_get(&caller, &query)))
+                })
+                .await?;
+            let read = match result {
                 Err(error) if error.code != ErrorCode::NotFound => return Err(error),
                 read => read,
             };

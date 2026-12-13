@@ -105,16 +105,18 @@ impl Router {
         require_owner(principal)?;
         let request: ProjectGetRequest = params.decode()?;
         request.validate()?;
-        let registration = {
-            let store = self.inner.store.lock().await;
-            let mut registration = store
-                .get_project_registration("owner", &request.id)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "project registration was not found")
-                })?;
-            registration.policy_usage = store.project_policy_usage(&registration.id, now_ms())?;
-            registration
-        };
+        let registration = self
+            .read_snapshot(move |store| {
+                let mut registration = store
+                    .get_project_registration("owner", &request.id)?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "project registration was not found")
+                    })?;
+                registration.policy_usage =
+                    store.project_policy_usage(&registration.id, now_ms())?;
+                Ok(registration)
+            })
+            .await?;
         // project.list retains the row for the desktop's missing-folder view.
         // On project.get, check the specific checkout before consulting shared
         // Git observations: a deleted worktree can still have a healthy common dir.
@@ -152,20 +154,22 @@ impl Router {
     ) -> Result<RpcReply<Vec<eliot_core::api::ProjectRegistrationView>>> {
         require_owner(principal)?;
         let request: ProjectListViewRequest = params.decode()?;
-        let mut registrations = {
-            let store = self.inner.store.lock().await;
-            let mut registrations = store.list_project_registrations("owner", None, PAGE_MAX)?;
-            let now = now_ms();
-            let projects: Vec<_> = registrations
-                .iter()
-                .map(|registration| registration.id.as_str())
-                .collect();
-            let policy_usage = store.project_policy_usage_for_projects(&projects, now)?;
-            for (registration, policy_usage) in registrations.iter_mut().zip(policy_usage) {
-                registration.policy_usage = policy_usage;
-            }
-            registrations
-        };
+        let mut registrations = self
+            .read_snapshot(|store| {
+                let mut registrations =
+                    store.list_project_registrations("owner", None, PAGE_MAX)?;
+                let now = now_ms();
+                let projects: Vec<_> = registrations
+                    .iter()
+                    .map(|registration| registration.id.as_str())
+                    .collect();
+                let policy_usage = store.project_policy_usage_for_projects(&projects, now)?;
+                for (registration, policy_usage) in registrations.iter_mut().zip(policy_usage) {
+                    registration.policy_usage = policy_usage;
+                }
+                Ok(registrations)
+            })
+            .await?;
         self.project_git_readbacks(&mut registrations, false, request.include_git_state)
             .await;
         for registration in &mut registrations {
@@ -202,12 +206,12 @@ impl Router {
         require_owner(principal)?;
         let request: eliot_core::api::WorkspaceListRequest = params.decode()?;
         request.validate()?;
+        let after = request.after.clone();
         let (rows, total, truncated) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .list_managed_workspaces(request.after.as_deref(), request.limit)?;
+            .read_snapshot(move |store| {
+                store.list_managed_workspaces(after.as_deref(), request.limit)
+            })
+            .await?;
         let workspaces: Vec<eliot_core::api::ManagedWorkspaceView> = rows
             .into_iter()
             .map(|row| eliot_core::api::ManagedWorkspaceView {

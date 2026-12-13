@@ -469,6 +469,7 @@ fn percentiles(sorted: &[u64]) -> RpcLatencyPercentiles {
     RpcLatencyPercentiles {
         p50: sorted[rank(50)],
         p95: sorted[rank(95)],
+        p99: Some(sorted[rank(99)]),
         max: sorted[sorted.len() - 1],
     }
 }

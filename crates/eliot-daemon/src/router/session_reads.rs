@@ -25,18 +25,20 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::Command>> {
         let request: CommandGetRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
-        let mut command = {
-            let store = self.inner.store.lock().await;
-            let mut command = store.get_command(id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
-            })?;
-            hierarchy::authorize_command_read(&store, principal, &command)?;
-            // Historical configuration from the command's exact retained
-            // generation and revision, never the current overlay.
-            command.config = store.command_config_view(&command)?;
-            command
-        };
+        let principal = principal.clone();
+        let mut command = self
+            .read_snapshot(move |store| {
+                let id = request.id.as_str();
+                let mut command = store.get_command(id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
+                })?;
+                hierarchy::authorize_command_read(store, &principal, &command)?;
+                // Historical configuration from the command's exact retained
+                // generation and revision, never the current overlay.
+                command.config = store.command_config_view(&command)?;
+                Ok(command)
+            })
+            .await?;
         self.adjust_command_for_read(&mut command);
         RpcReply::encode(command)
             .map_err(|error| Error::new(ErrorCode::Internal, format!("encode command: {error}")))

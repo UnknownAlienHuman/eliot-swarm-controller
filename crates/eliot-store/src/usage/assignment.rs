@@ -35,14 +35,12 @@ impl Store {
         request: &ProjectAssignmentUsageRequest,
     ) -> Result<ProjectAssignmentUsageResponse> {
         request.validate()?;
-        self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
-        let (turns, manager, next_after) = assignment_usage_page(&tx, request)?;
-        let pruned_through = retention::coverage_pruned_through(&tx)?;
-        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        let snapshot = self.begin_projection()?;
+        let (turns, manager, next_after) = assignment_usage_page(&self.connection, request)?;
+        let pruned_through = retention::coverage_pruned_through(&self.connection)?;
+        if let Some(tx) = snapshot {
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
         Ok(ProjectAssignmentUsageResponse {
             project: request.project.clone(),
             epoch: request.epoch,

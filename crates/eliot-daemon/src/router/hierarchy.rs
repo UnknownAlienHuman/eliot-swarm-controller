@@ -754,35 +754,45 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::CommandChildrenResponse>> {
         let request: CommandChildrenRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
-        let store = self.inner.store.lock().await;
-        let Some(parent) = store.get_command(id)? else {
-            // No parent row to authorize against. Only the Owner, who is
-            // authorized for every command, may learn whether the id may
-            // have been pruned; anyone else reads `not_found`, so an
-            // unauthorized caller cannot tell pruned from absent or probe
-            // cursors.
-            let gap =
-                matches!(principal, Principal::Owner) && eliot_store::history_expired(id, now_ms());
-            return Err(if gap {
-                Error::new(
-                    ErrorCode::HistoryGap,
-                    format!("command {id} children are no longer retained"),
-                )
-            } else {
-                Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
-            });
-        };
-        // Authorize before paging: cursor and membership errors must not
-        // answer an unauthorized caller.
-        authorize_command_read(&store, principal, &parent)?;
-        let mut page =
-            store.list_command_children(&parent, request.after.as_deref(), request.limit)?;
+        let principal = principal.clone();
+        let mut page = self
+            .read_snapshot(move |store| {
+                let id = request.id.as_str();
+                let Some(parent) = store.get_command(id)? else {
+                    // No parent row to authorize against. Only the Owner, who is
+                    // authorized for every command, may learn whether the id may
+                    // have been pruned; anyone else reads `not_found`, so an
+                    // unauthorized caller cannot tell pruned from absent or probe
+                    // cursors.
+                    let gap = matches!(principal, Principal::Owner)
+                        && eliot_store::history_expired(id, now_ms());
+                    return Err(if gap {
+                        Error::new(
+                            ErrorCode::HistoryGap,
+                            format!("command {id} children are no longer retained"),
+                        )
+                    } else {
+                        Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
+                    });
+                };
+                // Authorize before paging: cursor and membership errors must not
+                // answer an unauthorized caller.
+                authorize_command_read(store, &principal, &parent)?;
+                let mut page = store.list_command_children(
+                    &parent,
+                    request.after.as_deref(),
+                    request.limit,
+                )?;
+                for child in &mut page.children {
+                    authorize_command_read(store, &principal, child)?;
+                    // Historical configuration from each child's exact retained
+                    // generation and revision, never the current overlay.
+                    child.config = store.command_config_view(child)?;
+                }
+                Ok(page)
+            })
+            .await?;
         for child in &mut page.children {
-            authorize_command_read(&store, principal, child)?;
-            // Historical configuration from each child's exact retained
-            // generation and revision, never the current overlay.
-            child.config = store.command_config_view(child)?;
             self.adjust_command_for_read(child);
         }
         let response = CommandChildrenResponse {

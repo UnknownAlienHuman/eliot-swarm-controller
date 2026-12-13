@@ -19,14 +19,13 @@ impl Router {
         require_owner(principal)?;
         let request: ChatOrganizationRequest = params.decode()?;
         request.validate()?;
-        // Registered groups carry their project slot use beside the Owner
-        // limit, read before the Store lock.
         let limits = crate::config::load_scope_limits(&self.inner.data_root)?;
         let principal = principal_name(principal);
-        let response = {
-            let store = self.inner.store.lock().await;
-            store.chat_organization(&principal, &request, &limits, now_ms())?
-        };
+        let response = self
+            .read_snapshot(move |store| {
+                store.chat_organization(&principal, &request, &limits, now_ms())
+            })
+            .await?;
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "organization could not be encoded"))
     }

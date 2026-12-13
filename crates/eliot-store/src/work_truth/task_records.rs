@@ -12,13 +12,10 @@ pub struct TaskRecordPage {
 impl Store {
     pub fn task_record_list(&self, request: &BindingListRequest) -> Result<TaskRecordPage> {
         request.validate()?;
-        self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
+        let snapshot = self.begin_projection()?;
+        let db = &self.connection;
         let agent = parse_agent_id(&request.agent)?;
-        let revision: i64 = tx
+        let revision: i64 = db
             .query_row(
                 "SELECT COALESCE((SELECT revision FROM git_work_task_revisions
              WHERE agent=?1 AND generation=?2),0)",
@@ -34,7 +31,7 @@ impl Store {
                     "binding.list changed; restart the list",
                 ));
             }
-            let exists = tx.query_row(
+            let exists = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM git_work_tasks WHERE agent=?1 AND generation=?2 AND task_command=?3)",
                 params![agent, request.generation, cursor.after],
                 |row| row.get::<_, bool>(0),
@@ -46,7 +43,7 @@ impl Store {
                 ));
             }
         }
-        let mut statement = tx
+        let mut statement = db
             .prepare(
                 "SELECT task_command,task_ref,principal FROM git_work_tasks
              WHERE agent=?1 AND generation=?2 AND task_command>?3
@@ -89,7 +86,9 @@ impl Store {
             None
         };
         drop(statement);
-        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        if let Some(tx) = snapshot {
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
         Ok(TaskRecordPage {
             revision,
             tasks,

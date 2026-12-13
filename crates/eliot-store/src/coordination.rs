@@ -1907,15 +1907,12 @@ impl Store {
 
     pub fn var_list(&self, principal: &str, request: &VarListRequest) -> Result<VarListResponse> {
         request.validate()?;
-        self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
+        let snapshot = self.begin_projection()?;
+        let db = &self.connection;
         let scope = self
             .resolve_var_scope(principal, request.scope.as_deref(), false)?
             .encoded();
-        let revision = tx
+        let revision = db
             .query_row(
                 "SELECT COALESCE((SELECT revision FROM var_scope_revisions WHERE scope=?1), 0)",
                 [&scope],
@@ -1935,7 +1932,7 @@ impl Store {
                     "variables in this scope changed; restart the list",
                 ));
             }
-            let exists = tx
+            let exists = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM vars WHERE scope=?1 AND key=?2)",
                     params![scope, cursor.after],
@@ -1954,7 +1951,7 @@ impl Store {
         };
         let limit = request.page_size();
         let mut entries = {
-            let mut statement = tx
+            let mut statement = db
                 .prepare_cached(
                     "SELECT key,version,set_by,set_at FROM vars
                  WHERE scope=?1 AND key>?2 ORDER BY key LIMIT ?3",
@@ -1983,7 +1980,9 @@ impl Store {
         } else {
             None
         };
-        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        if let Some(tx) = snapshot {
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
         Ok(VarListResponse {
             scope,
             revision,

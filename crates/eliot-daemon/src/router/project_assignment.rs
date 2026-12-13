@@ -135,8 +135,11 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::ProjectAssignment>> {
         let request: ProjectAssignmentGetRequest = params.decode()?;
         request.validate()?;
-        let store = self.inner.store.lock().await;
-        encode_assignment(store.project_assignment(&principal_name(principal), &request.project)?)
+        let name = principal_name(principal);
+        encode_assignment(
+            self.read_snapshot(move |store| store.project_assignment(&name, &request.project))
+                .await?,
+        )
     }
 
     pub(super) async fn project_assignment_claim(
@@ -169,12 +172,12 @@ impl Router {
         require_owner(principal)?;
         let request: ProjectAssignmentUsageRequest = params.decode()?;
         let response = self
-            .inner
-            .store
-            .lock()
-            .await
-            .read_project_assignment_usage(&request)?;
-        request.validate_response(&response)?;
+            .read_snapshot(move |store| {
+                let response = store.read_project_assignment_usage(&request)?;
+                request.validate_response(&response)?;
+                Ok(response)
+            })
+            .await?;
         RpcReply::encode_internal(response, "project assignment usage could not be encoded")
     }
 

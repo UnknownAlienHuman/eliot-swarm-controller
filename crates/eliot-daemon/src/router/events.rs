@@ -11,6 +11,7 @@ pub(super) const EVENT_RESPONSE_ENTRIES_MAX_BYTES: usize =
     EVENT_RESPONSE_MAX_BYTES - EVENT_RESPONSE_WRAPPER_RESERVE_BYTES;
 const LIVE_WAIT_MAX_MS: u64 = 30_000;
 
+#[derive(Clone)]
 struct EventFilter {
     agents: HashSet<String>,
     kinds: HashSet<String>,
@@ -29,13 +30,17 @@ impl Router {
         let Principal::Agent { id, .. } = principal else {
             return Ok(HashSet::new());
         };
-        let mut scopes = HashSet::from([eliot_core::api::VarScope::Global.encoded()]);
-        if let Some(agent) = self.inner.store.lock().await.get_agent(id)? {
-            scopes.insert(
-                eliot_core::api::VarScope::Project(agent.project_scope().to_owned()).encoded(),
-            );
-        }
-        Ok(scopes)
+        let id = id.clone();
+        self.read_snapshot(move |store| {
+            let mut scopes = HashSet::from([eliot_core::api::VarScope::Global.encoded()]);
+            if let Some(agent) = store.get_agent(&id)? {
+                scopes.insert(
+                    eliot_core::api::VarScope::Project(agent.project_scope().to_owned()).encoded(),
+                );
+            }
+            Ok(scopes)
+        })
+        .await
     }
 
     pub(super) async fn events_bounds(
@@ -47,11 +52,14 @@ impl Router {
         request.validate()?;
         let mut filter = authorize_event_filter(request.filter, principal)?;
         filter.var_scopes = self.readable_var_scopes(principal).await?;
-        let store = self.inner.store.lock().await;
-        let bounds = EventsBoundsResponse {
-            pruned_through: filter.replay_floor(&store)?,
-            hi: store.high_water()?,
-        };
+        let bounds = self
+            .read_snapshot(move |store| {
+                Ok(EventsBoundsResponse {
+                    pruned_through: filter.replay_floor(store)?,
+                    hi: store.high_water()?,
+                })
+            })
+            .await?;
         bounds.validate()?;
         RpcReply::encode_internal(bounds, "event bounds could not be encoded")
     }
@@ -181,8 +189,8 @@ impl Router {
             return Err(Error::new(ErrorCode::Invalid, "invalid event query bounds"));
         }
         let byte_budget = byte_budget.min(EVENT_RESPONSE_ENTRIES_MAX_BYTES);
-        let (events, cursor, high_water, encoded_bytes) = {
-            let store = self.inner.store.lock().await;
+        let filter = filter.clone();
+        self.read_snapshot(move |store| {
             let high_water = match through {
                 Some(bound) => bound,
                 None => store.high_water()?,
@@ -193,7 +201,7 @@ impl Router {
                     "event cursor is above the high-water mark",
                 ));
             }
-            filter.require_replay_cursor(&store, after)?;
+            filter.require_replay_cursor(store, after)?;
             let mut cursor = after;
             let mut scanned = 0;
             let mut events = Vec::new();
@@ -271,10 +279,15 @@ impl Router {
                     break;
                 }
             }
-            (events, cursor, high_water, encoded_bytes)
-        };
-        let truncated = cursor < high_water;
-        Ok((events, cursor, high_water, truncated, encoded_bytes))
+            Ok((
+                events,
+                cursor,
+                high_water,
+                cursor < high_water,
+                encoded_bytes,
+            ))
+        })
+        .await
     }
 }
 

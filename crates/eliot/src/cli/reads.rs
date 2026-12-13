@@ -804,14 +804,18 @@ pub(crate) async fn run_doctor(
                 let call = method.duration_us;
                 let wait = method.store_wait_us;
                 outln!(
-                    "{}  n={}  total {}/{}/{}  Store wait {}/{}/{}  (p50/p95/max)",
+                    "{}  n={}  total {}/{}/{}/{}  Store wait {}/{}/{}/{}  (p50/p95/p99/max)",
                     method.method,
                     method.count,
                     call.p50,
                     call.p95,
+                    call.p99
+                        .map_or_else(|| "n/a".to_owned(), |value| value.to_string()),
                     call.max,
                     wait.p50,
                     wait.p95,
+                    wait.p99
+                        .map_or_else(|| "n/a".to_owned(), |value| value.to_string()),
                     wait.max,
                 );
             }
