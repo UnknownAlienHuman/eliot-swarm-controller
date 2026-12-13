@@ -34,7 +34,11 @@ use ulid::Ulid;
 mod cloud;
 
 const BATCH: usize = 32;
-const DISPATCH_LIMIT: usize = 4;
+/// Concurrent Task dispatch workers. A check run holds its worker for the
+/// whole build, so a small pool stopped every other admission (reviewers,
+/// claims, runtime starts) while checks ran. Account and Route capacity bound
+/// the real work; this only keeps the controller's own task set finite.
+const DISPATCH_LIMIT: usize = 64;
 const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
 
