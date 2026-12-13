@@ -79,11 +79,7 @@ pub(crate) fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::
             "data dir needs an explicit disjoint daemon.chats_root",
         )
     })?;
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in core::display_path(&data_root.to_string_lossy()).bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = core::fnv1a64(&core::display_path(&data_root.to_string_lossy()));
     let raw = data_root
         .file_name()
         .and_then(|name| name.to_str())

@@ -4712,16 +4712,12 @@ async fn adopt_resume_snapshot(
 pub(crate) use eliot_plugin::session::contextual_error;
 
 pub(crate) fn muse_scope(muse_home: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
     let canonical_home = if cfg!(windows) {
         muse_home.to_lowercase()
     } else {
         muse_home.to_owned()
     };
-    for byte in canonical_home.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = eliot_core::fnv1a64(&canonical_home);
     format!("muse-home:{hash:016x}")
 }
 

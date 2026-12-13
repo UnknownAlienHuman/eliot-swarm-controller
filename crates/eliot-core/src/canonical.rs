@@ -1,9 +1,14 @@
-//! Shared byte-preserving extraction of Store canonical.rs and Codex discovery's
-//! fingerprint hashing. Callers retain semantic payloads, domains and error mapping.
-//! Uses the existing workspace serde_json/sha2 dependencies; no upstream source copied.
+//! Shared hashing primitives. Callers own input normalization and output formatting.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// Stable, non-cryptographic FNV-1a over UTF-8 bytes, used in persisted scopes.
+pub fn fnv1a64(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
 
 /// Whether the value is lowercase ASCII hex of exactly the requested length.
 pub fn is_lowercase_hex(value: &str, length: usize) -> bool {

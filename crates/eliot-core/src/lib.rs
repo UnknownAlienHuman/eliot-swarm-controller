@@ -49,7 +49,7 @@ pub use background_wake::{
     NATIVE_WAKE_SCOPE_TOOL_PROCESS, extract_configured_mcp_servers,
     format_background_wake_note_body, is_harness_owned_process, redact_secret_shapes,
 };
-pub use canonical::{canonical_json_sha256, is_lowercase_hex};
+pub use canonical::{canonical_json_sha256, fnv1a64, is_lowercase_hex};
 pub use command::{
     CommandText, CommandVerb, ConfigureCommandArgs, ResumeCommandArgs, ResumeContinuationArgs,
     StopCommandArgs, classify_dispatched_error, command_transition_allowed,

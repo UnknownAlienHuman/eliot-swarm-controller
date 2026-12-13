@@ -7688,16 +7688,12 @@ fn validate_task_owner_scope(start: &CommandScope, scope: &CommandScope) -> Resu
 }
 
 pub(crate) fn native_scope(codex_home: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
     let canonical_home = if cfg!(windows) {
         codex_home.to_lowercase()
     } else {
         codex_home.to_owned()
     };
-    for byte in canonical_home.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = eliot_core::fnv1a64(&canonical_home);
     format!("codex-home:{hash:016x}")
 }
 

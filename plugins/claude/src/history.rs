@@ -31,11 +31,7 @@ pub(crate) fn claude_scope(config_dir: Option<&str>) -> String {
             if cfg!(windows) {
                 canonical = canonical.to_lowercase();
             }
-            let mut hash = 0xcbf29ce484222325u64;
-            for byte in canonical.bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
+            let hash = eliot_core::fnv1a64(&canonical);
             format!("claude-config:{hash:016x}")
         }
         None => "claude-config:default".to_owned(),

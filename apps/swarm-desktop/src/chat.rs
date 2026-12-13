@@ -107,15 +107,8 @@ pub fn delivered_mail(events: &[Event], agent: &str) -> Vec<String> {
     ids.into()
 }
 
-/// FNV-1a over bytes: content revision and Markdown cache key.
-pub fn text_hash(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
+/// Content revision and Markdown cache key.
+pub use eliot_core::fnv1a64 as text_hash;
 
 fn mix(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(0x0100_0000_01b3)
