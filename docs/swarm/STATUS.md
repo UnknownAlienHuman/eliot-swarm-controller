@@ -107,6 +107,16 @@ Measured on Windows with rusqlite 0.43.0 and SQLite 3.54.1. A temporary Rust pro
 
 Source references are under `crates/eliot-store/src/` at the candidate. The probe used no production data. The Rust diff across nine files was +163/−224 (net −61).
 
+### Interrupted v172 Store recovery (#2299), 2026-12-13
+
+Measured on Windows using throwaway Rust probes and private SQLite copies. A fresh `Store::open` at `3e96e9fcc` failed in migration 173 with SQLite error 1. The original migration order committed 147–172 before reaching 121–146. The file had 144 receipts through v172, including 147 and 172. The later tables `switch_child_id_reservations` and `task_counter_observations` existed. The skipped column `turns.native_followup_pending`, table `checkpoint_restore_intents` and index `usage_daemon_tool_pairs` were absent. No receipts were edited to produce this fixture.
+
+| Input | Observed result |
+| --- | --- |
+| Original interruption | Frozen base `f2f24e5a1` and main `78160d4eb` both refused read-only and writable opens with `InvalidStore` (“Store migration receipt 121 is missing before version 147.”) and advised restoring a backup. Candidate `4ebb066ca` refused both opens and named the [private-copy procedure](implementation/operations.md#interrupted-v172-initialization-1579). All copies retained 144 receipts. |
+| Private copy repaired by `9aca9ace9` | `swarm --operator-check-store` exited 0 at v208 with all 26 skipped receipts restored (205 total). Main `78160d4eb` opened it read-only, migrated it to v209 on writable open and reopened it read-only. The candidate CLI also exited 0 on a separate repaired copy. Both had 206 receipts and `PRAGMA integrity_check` returned `ok`. |
+| Complete v208 Store with only receipt 121 deleted | Started with 205 receipts and the migration 121 column present. Main and candidate both returned `InvalidStore` on read-only and writable open (missing 121 before 122). Both kept v208 and 204 receipts, with no repair hint or replay. |
+
 ### Статус механизмов (правило 11)
 
 | Механизм | Статус | Зачем в первой волне или как мерим |
