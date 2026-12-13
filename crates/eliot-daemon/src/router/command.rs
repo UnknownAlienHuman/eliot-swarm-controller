@@ -1146,6 +1146,7 @@ impl Router {
         if user_event && !self.inner.store.user_event_dispatch_idle() {
             return self.queued_user_event_dispatch(id).await;
         }
+        let mut var_tail = None;
         loop {
             self.refresh_model_hold_for_dispatch(command).await;
             if !self.wait_for_disk_reserve(id, command).await {
@@ -1153,6 +1154,26 @@ impl Router {
             }
             let change = {
                 let mut store = self.inner.store.lock().await;
+                // Rule actions commit directly, outside the RPC FIFO. Keep
+                // them undispatched until the preceding intents settle.
+                if command.verb == "var.set" && self.inner.mode.load(Ordering::SeqCst) != MODE_FORCE
+                {
+                    match store.pending_var_write_tail(var_tail) {
+                        Ok(Some(tail)) => {
+                            var_tail = Some(tail);
+                            let mut wake = self.progress_receiver();
+                            drop(store);
+                            wake.changed().await.ok()?;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            drop(store);
+                            self.abandon_unreadable_command(id, &error).await;
+                            return None;
+                        }
+                    }
+                }
                 if command.verb == "send" {
                     match store.process_loss_send_held(id) {
                         Ok(true) => return None, // Applied Resume schedules the retained SEND.

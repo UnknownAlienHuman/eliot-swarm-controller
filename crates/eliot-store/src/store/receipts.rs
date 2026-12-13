@@ -445,6 +445,23 @@ pub(crate) fn record_launch_intent_write_result(
 pub(crate) const PENDING_VAR_SET: &str = "var.set.pending";
 pub(crate) const REJECTED_VAR_SET: &str = "var.set.rejected";
 
+impl Store {
+    /// An indexed FIFO boundary for a rule that writes a variable directly.
+    /// Rechecking the same prefix excludes later admissions, including when
+    /// the worker had to recover an uncertain commit.
+    pub fn pending_var_write_tail(&self, through: Option<i64>) -> Result<Option<i64>> {
+        self.connection
+            .query_row(
+                "SELECT rowid FROM writes WHERE method='var.set.pending' AND rowid<=?1
+                 ORDER BY rowid DESC LIMIT 1",
+                [through.unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+}
+
 /// The partial index contains only pending rows, in insertion order for
 /// this one method. The payload is replaced in place by its final receipt.
 pub(crate) fn pending_var_writes(

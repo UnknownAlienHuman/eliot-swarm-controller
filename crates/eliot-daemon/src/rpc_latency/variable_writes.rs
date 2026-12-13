@@ -3,7 +3,7 @@ use super::StoreLock;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::{
     Error, ErrorCode, Result,
-    api::{VarSetRequest, VarSetResponse},
+    api::{VarSetRequest, VarSetResponse, WorkerTaskHealth, WorkerTaskStatus},
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::{GroupedVarSet, VarSetAdmission, VarSetAudit, VarSetGroupOutcome};
@@ -31,11 +31,15 @@ pub(super) struct VarWriteQueue {
     active: bool,
     closed: bool,
     retry_pending: bool,
+    last_failure: Option<ErrorCode>,
+    restart_count: u32,
 }
 
 impl VarWriteQueue {
-    fn fail_pending(&mut self, message: &'static str) {
+    fn fail_pending(&mut self, code: ErrorCode, message: &'static str) {
         self.active = false;
+        self.retry_pending = true;
+        self.last_failure = Some(code);
         for write in self.waiters.drain().flat_map(|(_, waiters)| waiters) {
             let _ = write
                 .reply
@@ -55,7 +59,7 @@ impl Drop for VarWorkerGuard<'_> {
         if self.armed {
             let mut queue = self.queue.lock_recover();
             queue.closed = true;
-            queue.fail_pending("variable writer ended without a result");
+            queue.fail_pending(ErrorCode::Unknown, "variable writer ended without a result");
             drop(queue);
             self.progress
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -75,23 +79,30 @@ fn publish_group(bus: &Bus, outcomes: &[VarSetGroupOutcome]) {
 }
 
 impl StoreLock {
-    /// Boot drains old work before publishing the endpoint. Retry only a
-    /// confirmed lock conflict. A storage fault still fails startup visibly.
-    pub(crate) async fn recover_var_writes(&self, bus: &Bus) -> Result<()> {
-        loop {
-            let mut store = self.lock().await;
-            let results = match store.drain_var_write_group(now_ms()) {
-                Err(error) if error.code == ErrorCode::Busy && !store.is_write_faulted() => {
-                    drop(store);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                result => result?,
-            };
-            if results.is_empty() {
-                return Ok(());
-            }
-            publish_group(bus, &results);
+    pub(crate) fn var_worker_status(&self) -> WorkerTaskStatus {
+        let queue = self.var_writes.lock_recover();
+        let health = if queue.active {
+            WorkerTaskHealth::Running
+        } else if queue.retry_pending {
+            WorkerTaskHealth::Failed
+        } else {
+            WorkerTaskHealth::Stopped
+        };
+        let failure = queue
+            .last_failure
+            .as_ref()
+            .map(|code| code.as_str().to_owned());
+        WorkerTaskStatus {
+            name: "variable_writes".to_owned(),
+            health,
+            registration_missing: false,
+            failure_code: if queue.retry_pending {
+                failure.clone()
+            } else {
+                None
+            },
+            last_failure: failure,
+            restart_count: queue.restart_count,
         }
     }
 
@@ -167,7 +178,10 @@ impl StoreLock {
         let bus = bus.clone();
         let progress = progress.clone();
         queue.active = true;
-        queue.retry_pending = false;
+        if queue.retry_pending {
+            queue.restart_count = queue.restart_count.saturating_add(1);
+            queue.retry_pending = false;
+        }
         *worker = Some(tokio::spawn(async move {
             store.flush_var_writes(&bus, &progress).await;
         }));
@@ -205,9 +219,9 @@ impl StoreLock {
                     failure.armed = false;
                     // A non-lock failure can leave pending rows even when
                     // no writer recovery is needed. Recheck on maintenance.
-                    queue.retry_pending = result.is_err();
                     if result.is_err() || !queue.waiters.is_empty() {
                         queue.fail_pending(
+                            result.err().map_or(ErrorCode::Unknown, |error| error.code),
                             "variable write settlement unconfirmed; retry with the same id",
                         );
                         progress.send_modify(|value| *value = value.wrapping_add(1));
@@ -245,6 +259,9 @@ impl StoreLock {
                     }));
                 }
             }
+            // A recovered backlog can otherwise run many synchronous group
+            // commits in one poll when the writer is uncontended.
+            tokio::task::yield_now().await;
         }
     }
 
@@ -259,9 +276,10 @@ impl StoreLock {
         if let Some(join) = worker.as_mut()
             && join.await.is_err()
         {
-            self.var_writes
-                .lock_recover()
-                .fail_pending("variable writer task ended without a result");
+            self.var_writes.lock_recover().fail_pending(
+                ErrorCode::Unknown,
+                "variable writer task ended without a result",
+            );
         }
         worker.take();
     }

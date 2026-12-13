@@ -743,7 +743,6 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    store.recover_var_writes(&bus).await?;
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_recovery::Reconcile {
@@ -839,6 +838,10 @@ async fn spawn_workers(
             crate::cloud_mcp::run(config, &data_root, shutdown, credential).await
         });
     }
+
+    // The endpoint is public. Wake the ordinary FIFO worker even if no
+    // client retries a write left pending by the previous daemon.
+    router.resume_var_writes(true);
 
     let (monitor_stop, monitor_shutdown) = watch::channel(false);
     let mut monitor_tasks = JoinSet::new();

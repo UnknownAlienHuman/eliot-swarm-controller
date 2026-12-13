@@ -118,8 +118,6 @@ impl Router {
                 ))
             })
         });
-        // The live writer latch is process state. Sample it while the reader runs.
-        let write_faulted = self.inner.store.lock().await.is_write_faulted();
         let (
             projection,
             facts,
@@ -136,6 +134,8 @@ impl Router {
         ) = snapshot
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "daemon status reader failed"))??;
+        // Do not queue a read-only status call behind a stalled commit.
+        let write_faulted = self.inner.store.last_write_faulted();
         let blockers = self.status_blockers_from(&facts, write_faulted);
         let drain = Self::drain_report_from(&facts, retained);
         let eliot_store::OwnerProjection {
@@ -214,6 +214,8 @@ impl Router {
         if request.rpc_latency {
             self.inner.store.log_writer_holds(&policy);
         }
+        let mut automation_tasks = self.inner.worker_tasks.lock_recover().clone();
+        automation_tasks.push(self.inner.store.var_worker_status());
         RpcReply::encode(DaemonStatusResponse {
             boot_recovery: Some(self.boot_health()),
             rpc_latency: request
@@ -243,7 +245,7 @@ impl Router {
             workspace_custody,
             workspace_recovery_error: self.inner.workspace_recovery_error.lock_recover().clone(),
             cloud_mcp: crate::cloud_mcp::service_snapshot(),
-            automation_tasks: self.inner.worker_tasks.lock_recover().clone(),
+            automation_tasks,
             automatic_cleanup: Some(automatic_cleanup),
             disk_usage: Some(disk_usage),
             unknown_commands_count,

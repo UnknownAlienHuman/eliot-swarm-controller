@@ -1772,8 +1772,8 @@ impl Store {
         result
     }
 
-    /// Both startup and the live worker consume the same durable FIFO. The
-    /// one writer rechecks authority and the resolved scope at application.
+    /// The worker consumes recovered and live writes from one durable FIFO,
+    /// rechecking authority and the resolved scope at application.
     pub fn drain_var_write_group(&mut self, now: i64) -> Result<Vec<VarSetGroupOutcome>> {
         self.ensure_writer_healthy()?;
         let result = self.drain_var_write_group_inner(now);

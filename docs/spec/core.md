@@ -918,8 +918,14 @@ savepoint. Each intent becomes its ordinary `var.set` receipt or a retained
 `var.set.rejected` error in the same FULL-WAL commit as the audit and any
 variable change. Only then does the worker publish events and reply.
 
-The [daemon](../../crates/eliot-daemon/src/daemon.rs) drains unfinished
-groups before publishing its endpoint. On SQLite lock contention with a
+The [daemon](../../crates/eliot-daemon/src/daemon.rs) publishes its endpoint
+before waking the [variable worker](../../crates/eliot-daemon/src/rpc_latency/variable_writes.rs)
+to settle unfinished groups. Status reads a committed snapshot and samples
+the writer fault at its last release. The `variable_writes` entry in
+`automation_tasks` reports worker health, with `stopped` for an idle worker.
+[Rule dispatch](../../crates/eliot-daemon/src/router/command.rs)
+waits for the pending FIFO prefix it observed before a direct variable write.
+Later admissions do not extend that wait. On SQLite lock contention with a
 healthy writer, the worker releases the writer, yields and reads the pending
 head again. Live callers keep their reply channels. An uncertain commit
 fences the writer until recovery, which also wakes the worker. Maintenance

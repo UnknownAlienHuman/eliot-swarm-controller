@@ -12,7 +12,10 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError, watch};
@@ -140,6 +143,7 @@ mod variable_writes;
 
 pub(crate) struct StoreLock {
     writer: AsyncMutex<Store>,
+    last_write_faulted: AtomicBool,
     ordinary_waiter: Semaphore,
     owner_gate_waiters: Semaphore,
     holds: Option<Mutex<BTreeMap<&'static Location<'static>, WriterHolds>>>,
@@ -170,6 +174,7 @@ struct WriterHolds {
 
 pub(crate) struct StoreGuard<'a> {
     guard: Option<MutexGuard<'a, Store>>,
+    last_write_faulted: &'a AtomicBool,
     sample: Option<(&'a StoreLock, &'static Location<'static>, Instant)>,
 }
 
@@ -189,6 +194,8 @@ impl DerefMut for StoreGuard<'_> {
 
 impl Drop for StoreGuard<'_> {
     fn drop(&mut self) {
+        self.last_write_faulted
+            .store(self.is_write_faulted(), Ordering::Release);
         if let Some((store, site, acquired)) = self.sample {
             let hold = acquired.elapsed();
             // Histogram allocation and contention must stay outside the writer.
@@ -204,6 +211,7 @@ impl Drop for StoreGuard<'_> {
 impl StoreLock {
     pub(crate) fn new(store: Store) -> Self {
         Self {
+            last_write_faulted: AtomicBool::new(store.is_write_faulted()),
             writer: AsyncMutex::new(store),
             ordinary_waiter: Semaphore::new(1),
             owner_gate_waiters: Semaphore::new(8),
@@ -217,6 +225,12 @@ impl StoreLock {
         }
     }
 
+    /// Diagnostic sample at the last writer release. Admission and dispatch
+    /// always check the Store itself under the lock.
+    pub(crate) fn last_write_faulted(&self) -> bool {
+        self.last_write_faulted.load(Ordering::Acquire)
+    }
+
     fn guard<'a>(
         &'a self,
         guard: MutexGuard<'a, Store>,
@@ -224,6 +238,7 @@ impl StoreLock {
     ) -> StoreGuard<'a> {
         StoreGuard {
             guard: Some(guard),
+            last_write_faulted: &self.last_write_faulted,
             sample: self.holds.as_ref().map(|_| (self, site, Instant::now())),
         }
     }

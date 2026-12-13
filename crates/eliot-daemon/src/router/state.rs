@@ -323,7 +323,8 @@ impl Router {
         let index = tasks.iter().position(|task| task.name == name);
         let registration_missing = index.is_none();
         if registration_missing {
-            if tasks.len() >= eliot_core::api::DaemonStatusResponse::MAX_AUTOMATION_TASKS {
+            // The on-demand variable worker supplies its own status row.
+            if tasks.len() >= eliot_core::api::DaemonStatusResponse::MAX_AUTOMATION_TASKS - 1 {
                 drop(tasks);
                 if health == WorkerTaskHealth::Starting {
                     self.log_worker_registration_missing(name);
