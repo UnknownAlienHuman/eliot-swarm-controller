@@ -10,10 +10,10 @@ use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
 use super::{
     AgentActorConfig, MAX_PENDING_SNAPSHOT_READS, PendingFailure, PendingSnapshotFuture,
     PendingSteerFuture, PluginClient, PluginCommandCompletion, PluginSnapshotCompletion, RPC_GRACE,
-    RuntimeMessage, STOP_GRACE, SnapshotWait, agent_command_params, cleanup_actor, cleanup_startup,
-    complete_plugin_command, custody_label, drain_owned_source_reader, fence_command_routing,
-    fence_runtime_generation, initialize_agent, is_failed_start_result, mark_lost_state,
-    mark_lost_state_with_exit, prepare_queued_stop_call, record_plugin_error, redact_native_error,
+    RuntimeEffect, RuntimeMessage, STOP_GRACE, SnapshotWait, agent_command_params, cleanup_actor,
+    cleanup_startup, complete_plugin_command, custody_label, drain_owned_source_reader,
+    fence_command_routing, fence_runtime_generation, initialize_agent, is_failed_start_result,
+    mark_lost_state, mark_lost_state_with_exit, record_plugin_error, redact_native_error,
     resolve_commit_roots, resolve_resume_config, resolve_send_config, retire_failed_start,
     settle_drained_source_exit, settle_owned_source_exit, shutdown_and_wait_child, snapshot_future,
     validate_applied, validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
@@ -893,11 +893,16 @@ async fn start_with_archive_recovery(
     client: &PluginClient,
     params: Value,
 ) -> Result<Value> {
-    actor
-        .journal
-        .begin(actor.start_command.id.clone(), None, "agent.start", &params)
-        .await?;
-    let start = client.runtime_call("agent.start", params).await?;
+    let start = RuntimeEffect::prepare(
+        &actor.journal,
+        &actor.start_command.id,
+        None,
+        "agent.start",
+        params,
+    )
+    .await?
+    .dispatch(client)
+    .await?;
     if start["state"] != "native_session_archived" {
         return Ok(start);
     }
@@ -970,27 +975,25 @@ async fn start_with_archive_recovery(
             "native archive restored after the Resume binding changed",
         ));
     }
-    actor
-        .journal
-        .begin(
-            actor.start_command.id.clone(),
-            None,
-            "agent.start.continue",
-            &request,
-        )
-        .await?;
-    client
-        .runtime_call("agent.start.continue", request)
-        .await
-        .map_err(|error| {
-            if error.code == ErrorCode::NativeNotDispatched {
-                error.with_code(ErrorCode::Unknown).with_message(
-                    "native archive was restored but Resume continuation was not dispatched",
-                )
-            } else {
-                error
-            }
-        })
+    RuntimeEffect::prepare(
+        &actor.journal,
+        &actor.start_command.id,
+        None,
+        "agent.start.continue",
+        request,
+    )
+    .await?
+    .dispatch(client)
+    .await
+    .map_err(|error| {
+        if error.code == ErrorCode::NativeNotDispatched {
+            error.with_code(ErrorCode::Unknown).with_message(
+                "native archive was restored but Resume continuation was not dispatched",
+            )
+        } else {
+            error
+        }
+    })
 }
 
 async fn archive_resume_is_current(actor: &AgentActorConfig) -> Result<bool> {
@@ -1209,12 +1212,11 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 continue;
                             }
                         };
-                        let params = async {
+                        let effect = async {
                             let params = agent_command_params(agent, &command, context, config.as_ref())?;
-                            journal.begin(command.id.clone(), None, "agent.command", &params).await?;
-                            Ok(params)
+                            RuntimeEffect::prepare(journal, &command.id, None, "agent.command", params).await
                         }.await;
-                        match params {
+                        match effect {
                             Err(error) => complete_plugin_command(
                                 PluginCommandCompletion {
                                     command,
@@ -1227,7 +1229,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 pending_failure,
                                 client.reader_closed(),
                             ),
-                            Ok(params) if command.verb == "steer" => {
+                            Ok(effect) if command.verb == "steer" => {
                                 let pending_steer_limit =
                                     MAX_PENDING_CALLS.saturating_sub(pending_snapshots.len() + 1);
                                 if pending_steers.len() >= pending_steer_limit {
@@ -1247,8 +1249,9 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                         client.reader_closed(),
                                     );
                                 } else {
+                                    let (method, params) = effect.into_request();
                                     match client
-                                        .begin_call("agent.command", params)
+                                        .begin_call(method, params)
                                         .await
                                     {
                                         Ok(pending_call) => {
@@ -1276,11 +1279,11 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                     }
                                 }
                             }
-                            Ok(params) => {
+                            Ok(effect) => {
                                 command_pending = true;
                                 let client = client.clone();
                                 pending_steers.push(Box::pin(async move {
-                                    let result = client.runtime_call("agent.command", params).await;
+                                    let result = effect.dispatch(&client).await;
                                     PluginCommandCompletion { command, reply, result }
                                 }));
                             }
@@ -1332,19 +1335,21 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 "generation": agent.generation,
                                 "command_id": command.id,
                             });
-                            if let Err(error) = journal.begin(command.id.clone(), None, "agent.stop", &params).await {
-                                let _ = reply.send(Err(error));
-                                continue;
-                            }
-                            let stop_call = match prepare_queued_stop_call(client, params, deadlines) {
-                                Ok(call) => call,
+                            let stop = match RuntimeEffect::prepare(journal, &command.id, None, "agent.stop", params).await {
+                                Ok(effect) => effect,
                                 Err(error) => {
                                     let _ = reply.send(Err(error));
                                     continue;
                                 }
                             };
-                            let native = stop_call
-                                .await
+                            if Instant::now() >= deadlines.queued_until {
+                                let _ = reply.send(Err(Error::new(
+                                    ErrorCode::NativeNotDispatched,
+                                    "stop queue deadline elapsed before native dispatch",
+                                )));
+                                continue;
+                            }
+                            let native = stop.dispatch(client).await
                                 .map_err(|error| redact_native_error(error, source_credentials))
                                 .and_then(validate_applied)
                                 .map(Some);

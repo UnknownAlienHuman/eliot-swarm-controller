@@ -237,17 +237,17 @@ path = "crates/eliot-daemon/src/plugin_host/host/runtime_call.rs"
 fate = "keep"
 stage = 12
 target = "runtime.md"
-take = "Bound Runtime acknowledgements and read back the exact retained start binding."
-why = "Agent and Task use the same host deadline without timing out a model turn."
+take = "Journal and dispatch scoped Runtime operations, bound acknowledgements and read back the original start binding."
+why = "Agent and Task share the transport. Task stop uses the task.stop journal identity and shutdown RPC."
 src = "checked"
 
 [[entry]]
-path = "crates/eliot-store/src/native_send.rs"
+path = "crates/eliot-store/src/native_operation.rs"
 fate = "keep"
 stage = 12
 target = "runtime.md"
-take = "Read and advance one scoped SEND receipt in the existing Store transaction."
-why = "Original Agent command and Task custody slots preserve operation identity across reconnect."
+take = "Read and advance scoped start, SEND, stop and readback receipts in the existing Store transaction."
+why = "Original Agent command, Task intent and input slots preserve operation identity across reconnect."
 src = "checked"
 
 [[entry]]
@@ -259,7 +259,7 @@ take = "Own Task Attempt admission, edit authorization and custody. Fence each r
 why = "The same writer transaction owns claim, accounting, capacity and durable effect intents."
 src = "checked"
 edits = [
-  { stage = 12, what = "P2a/P2b: migrate only native-effect state into the common scoped owner. Keep Task reducer, revision/attempt, Workspace/process custody and distinct start/input receipts. Commit Task transition, intent and admission receipt atomically; do not generalize the entire TaskRuntimeIntent.", refs = ["crates/eliot-store/src/native_send.rs:1-138", "crates/eliot-store/src/task_attempts.rs:2834-3030", "crates/eliot-store/src/task_attempts.rs:3089-3262", "crates/eliot-store/src/task_attempts.rs:5889-5906", "crates/eliot-store/src/source_batches.rs:1179-1205", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:434-523", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1162-1232"], symbols = ["begin_task_initial_turn", "TaskRuntimeIntent", "persist_task_execution_transition_tx"] },
+  { stage = 12, what = "P2b on 42d52c8b: advance native start, stop and readback in the same Runtime owner as SEND. Keep the frozen Task scope, first input, exit proof, reducer and Workspace gates separate.", refs = ["crates/eliot-store/src/native_operation.rs:1-171", "crates/eliot-store/src/task_attempts.rs:2184-2225", "crates/eliot-store/src/task_attempts.rs:2732-2775", "crates/eliot-store/src/task_attempts.rs:3883-3995", "crates/eliot-store/src/task_attempts.rs:4112-4206", "crates/eliot-store/src/task_attempts.rs:4788-4859", "crates/eliot-daemon/src/plugin_host/host/runtime_call.rs:1-97", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1128-1193", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1278-1400"], symbols = ["begin_task_start_tx", "record_task_native_session", "begin_task_initial_turn", "settle_task_stop_on", "persist_task_execution_transition_tx"] },
   { stage = 12, what = "P7a1: remove cross-worktree glob serialization in edit, held resume, start retry and claim, including the separate active-Agent comparison. Keep actual same-path writer custody, capacity and result-scope policy; removing only claim leaves hidden blockers.", refs = ["crates/eliot-store/src/task_attempts.rs:6979", "crates/eliot-store/src/task_attempts.rs:7346", "crates/eliot-store/src/task_attempts.rs:7507-7547", "crates/eliot-store/src/task_attempts.rs:8037", "crates/eliot-store/src/task_attempts.rs:10105-10153"], symbols = ["task_writer_scope_blockers_on"] },
   { stage = 12, what = "P7a: replace the separately mutable Task Workspace preparation with a reference to the existing shared Workspace owner; adapt intent readback locally. Coordinate only overlapping schema/API changes with P2, not a blanket dependency.", refs = ["crates/eliot-store/src/task_attempts.rs:2121-2133", "crates/eliot-store/src/task_attempts.rs:5282-5405", "crates/eliot-store/src/task_attempts.rs:5498-5549"], symbols = ["reserve_task_workspace", "confirm_task_workspace"] },
   { stage = 12, what = "Project retained usage by Attempt and native turn. Reuse route-price estimates and retain unknown cost evidence.", symbols = ["task_attempt_usage", "task_turn_cost", "settle_task_budget_receipt_tx"] },
@@ -4369,7 +4369,7 @@ take = "Accepted-to-dispatched transition and durable command acknowledgement un
 why = "commands, writes и events уже durable-очередь"
 src = "checked"
 edits = [
-  { stage = 12, what = "P2a: bind Agent SEND to the same native-effect owner as Task input; keep the existing Agent launch/linked-SEND business receipts, frozen payload and exact unknown readback. Remove only the replaced native state transitions, not targetless or ordinary Agent command semantics.", refs = ["crates/eliot-store/src/dispatch.rs:721-841", "crates/eliot-store/src/native_send.rs:1-138", "crates/eliot-store/src/native_events.rs:759-982", "crates/eliot-store/src/store/commands.rs:845-919", "crates/eliot-store/src/task_attempts.rs:2834-3030", "crates/eliot-daemon/src/router/command_verbs.rs:441-504"], symbols = ["dispatch_send_tx", "begin_task_initial_turn"] },
+  { stage = 12, what = "P2a/P2b: bind Agent launch, resume, SEND and stop to the same native-effect owner as Task operations; keep the existing Agent launch/linked-SEND business receipts, frozen payload and exact unknown readback. Remove only the replaced native state transitions, not targetless or ordinary Agent command semantics.", refs = ["crates/eliot-store/src/dispatch.rs:145-247", "crates/eliot-store/src/dispatch.rs:296-580", "crates/eliot-store/src/dispatch.rs:848-941", "crates/eliot-daemon/src/plugin_host/host/actor.rs:896-907", "crates/eliot-daemon/src/plugin_host/host/actor.rs:1333-1358", "crates/eliot-store/src/dispatch.rs:721-841", "crates/eliot-store/src/native_operation.rs:1-171", "crates/eliot-store/src/native_events.rs:759-982", "crates/eliot-store/src/store/commands.rs:845-919", "crates/eliot-store/src/task_attempts.rs:2775-2971", "crates/eliot-daemon/src/router/command_verbs.rs:441-504"], symbols = ["dispatch_launch_tx", "dispatch_resume_tx", "dispatch_stop_tx", "dispatch_send_tx", "begin_task_initial_turn"] },
   { stage = 9, what = "Run command dispatch transitions in the shared write transaction and release events and effects only after their commit boundary.", refs = ["crates/eliot-store/src/dispatch.rs:1211", "crates/eliot-store/src/dispatch.rs:1221", "crates/eliot-store/src/dispatch.rs:1292", "crates/eliot-store/src/dispatch.rs:1304", "crates/eliot-store/src/dispatch.rs:1386", "crates/eliot-store/src/dispatch.rs:1393-1404", "crates/eliot-store/src/dispatch.rs:1425-1429", "crates/eliot-store/src/dispatch.rs:1584-1594"], symbols = ["dispatch_interrupt_stop", "dispatch_stop_interrupt", "dispatch_inner"] },
   { stage = 2, what = "Use current scope and committed start intent for Task dispatch. Preserve Agent launch/resume/stop. Keep dispatch authorization separate from replay of the frozen native receipt.", refs = ["crates/eliot-store/src/dispatch.rs:1391", "crates/eliot-store/src/dispatch.rs:139", "crates/eliot-store/src/dispatch.rs:245", "crates/eliot-store/src/dispatch.rs:754"], symbols = ["dispatch_inner", "dispatch_launch_tx", "dispatch_resume_tx", "dispatch_stop_tx"] },
   { stage = 6, what = "Preserve the frozen config revision and effort on send while moving effect dispatch to the shared Runtime. Wait for exact readback of earlier unresolved configure.", refs = ["crates/eliot-store/src/dispatch.rs:662-715"] },

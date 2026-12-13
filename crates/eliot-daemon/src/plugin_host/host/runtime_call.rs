@@ -1,4 +1,55 @@
 use super::*;
+use eliot_plugin::peer::journal::Journal;
+
+/// The only dispatch ticket for a native start, input or stop. Preparing it
+/// syncs the original operation and fence. Callers can still recheck a queue
+/// deadline or Task authority after the sync and before writing to the peer.
+pub(super) struct RuntimeEffect {
+    method: &'static str,
+    params: Value,
+}
+
+impl RuntimeEffect {
+    pub(super) async fn prepare(
+        journal: &Journal,
+        id: &str,
+        rev: Option<i64>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Self> {
+        let mut retained;
+        let digest_input = if method == "task.start" {
+            retained = params.clone();
+            if let Some(object) = retained.as_object_mut() {
+                object.remove("task_credential");
+                object.remove("task_stop_secret");
+                object.remove("target_environment");
+            }
+            &retained
+        } else {
+            &params
+        };
+        journal
+            .begin(id.to_owned(), rev, method, digest_input)
+            .await?;
+        // Restore and retention use the durable Task method. The adapter's
+        // private RPC drains its source and shuts down the process.
+        let method = if method == "task.stop" {
+            "shutdown"
+        } else {
+            method
+        };
+        Ok(Self { method, params })
+    }
+
+    pub(super) async fn dispatch(self, client: &PluginClient) -> Result<Value> {
+        client.runtime_call(self.method, self.params).await
+    }
+
+    pub(super) fn into_request(self) -> (&'static str, Value) {
+        (self.method, self.params)
+    }
+}
 
 impl PluginClient {
     /// Bound the transport acknowledgement only. A deadline is never an
@@ -6,7 +57,7 @@ impl PluginClient {
     pub(super) async fn runtime_call(&self, method: &str, params: Value) -> Result<Value> {
         let budget = match method {
             "agent.start" | "agent.start.continue" | "task.start" => RPC_DEADLINE * 3,
-            "shutdown" => return self.call(method, params).await, // Stop owns its drain budget.
+            "agent.stop" | "shutdown" => return self.call(method, params).await, // Stop owns its drain budget.
             "agent.command" if params["verb"] != "send" => return self.call(method, params).await,
             _ => RPC_DEADLINE,
         };

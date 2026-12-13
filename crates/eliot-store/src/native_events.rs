@@ -883,7 +883,7 @@ fn persist_turn_associated(
             .map(Value::String)
             .unwrap_or(Value::Null);
     }
-    if !NativeSend::agent(&command.command).advance(
+    if !NativeOperation::agent(&command.command).advance(
         tx,
         CommandState::Applied,
         Some(turn_id),
@@ -962,7 +962,7 @@ fn persist_turn_unqueued(
         "turn_id": turn_id,
         "reason": "native unqueued the send before launch; resend to retry",
     });
-    if !NativeSend::agent(&command.command).advance(
+    if !NativeOperation::agent(&command.command).advance(
         tx,
         CommandState::Rejected,
         None,

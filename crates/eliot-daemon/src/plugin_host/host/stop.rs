@@ -633,17 +633,3 @@ async fn enqueue_stop(
             )
         })
 }
-
-pub(super) fn prepare_queued_stop_call(
-    client: &PluginClient,
-    params: Value,
-    deadlines: StopDeadlines,
-) -> Result<impl std::future::Future<Output = Result<Value>> + '_> {
-    if Instant::now() >= deadlines.queued_until {
-        return Err(Error::new(
-            ErrorCode::NativeNotDispatched,
-            "stop queue deadline elapsed before native dispatch",
-        ));
-    }
-    Ok(client.call("agent.stop", params))
-}

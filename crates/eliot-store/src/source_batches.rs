@@ -1187,7 +1187,7 @@ impl Store {
                         )
                         && refused.binary_search(&index).is_err()
                     {
-                        observation_events.extend(native_send::settle_first_terminal(
+                        observation_events.extend(native_operation::settle_first_terminal(
                             &tx, runtime, turn_id, now,
                         )?);
                     }

@@ -42,7 +42,7 @@ use launch::is_retained_runtime;
 use process_exit::*;
 use protocol::*;
 use recovery::*;
-use runtime_call::read_runtime_start;
+use runtime_call::{RuntimeEffect, read_runtime_start};
 use source_gaps::*;
 use source_intake::serve_plugin_requests;
 use source_reader::*;

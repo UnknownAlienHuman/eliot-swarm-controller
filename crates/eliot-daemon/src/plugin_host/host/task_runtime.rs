@@ -2,7 +2,7 @@
 //! materializes an Agent row or Agent generation to reuse legacy dispatch.
 
 use super::{
-    PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
+    PluginEndpoint, PluginHost, RunningPlugin, RuntimeEffect, TaskPluginEntry, TaskPluginProcess,
     build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
     prepare_target_path, source_secret_snapshot,
 };
@@ -100,34 +100,23 @@ impl PluginEndpoint {
             .map_err(|error| diagnose_error(error, &self.stderr, &self.source_credentials))
     }
 
-    async fn call_task_effect(
-        &self,
-        scope: &CommandScope,
-        op_id: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
-        self.begin_task_effect(scope, op_id, method, &params)
-            .await?;
-        self.call(method, params).await
+    async fn dispatch(&self, effect: RuntimeEffect) -> Result<Value> {
+        effect
+            .dispatch(&self.client)
+            .await
+            .map_err(|error| diagnose_error(error, &self.stderr, &self.source_credentials))
     }
 
-    async fn begin_task_effect(
+    async fn effect(
         &self,
         scope: &CommandScope,
-        op_id: &str,
-        method: &str,
-        params: &Value,
-    ) -> Result<()> {
-        let mut retained = params.clone();
-        if let Some(object) = retained.as_object_mut() {
-            object.remove("task_credential");
-            object.remove("task_stop_secret");
-            object.remove("target_environment");
-        }
-        self.journal
-            .begin(op_id.to_owned(), Some(scope.rev), method, &retained)
-            .await
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
+        let effect =
+            RuntimeEffect::prepare(&self.journal, &scope.op_id, Some(scope.rev), method, params)
+                .await?;
+        self.dispatch(effect).await
     }
 }
 
@@ -279,9 +268,7 @@ impl PluginHost {
             ErrorCode::Internal,
             "Task turn control could not be encoded",
         )?;
-        endpoint
-            .call_task_effect(scope, &scope.op_id, "task.turn_control", params)
-            .await?;
+        endpoint.effect(scope, "task.turn_control", params).await?;
         Ok(())
     }
 
@@ -376,11 +363,13 @@ impl PluginHost {
         &self,
         scope: &CommandScope,
         native_session: &TaskNativeSession,
+        ready: bool,
     ) -> Result<bool> {
         let change = self.state.store.lock().await.record_task_native_session(
             scope,
             &native_session.native_scope,
             &native_session.native_ref,
+            ready,
             now_ms(),
         )?;
         self.state.bus.publish(&change.events);
@@ -501,15 +490,15 @@ impl PluginHost {
             "Task input params could not be encoded",
         )?;
         let result = async {
-            client
-                .begin_task_effect(scope, op_id, METHOD, &params)
-                .await?;
+            let effect =
+                RuntimeEffect::prepare(&client.journal, op_id, Some(scope.rev), METHOD, params)
+                    .await?;
             // An edit or revoke can win while the effect journal is being synced.
             {
                 let store = self.state.store.lock().await;
                 current_task_input_context(&store, scope, &runtime, false)?;
             }
-            client.call(METHOD, params).await
+            client.dispatch(effect).await
         }
         .await;
         if result
@@ -736,14 +725,7 @@ impl PluginHost {
             Some(client) => client,
             None => return Ok(None),
         };
-        let params = serde_json::to_value(scope).or_json_error(
-            ErrorCode::Internal,
-            "Task start-readback scope could not be encoded",
-        )?;
-        let value = client.call("task.start_readback", params).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
+        let value = super::read_runtime_start(&client.client, &scope.into()).await?;
         decode_task_session(&value).map(Some)
     }
 
@@ -1145,11 +1127,10 @@ impl PluginHost {
             external_adoption: request.external_adoption,
             retained_adopted_workspace: request.retained_adopted_workspace,
         };
-        let native = self
-            .retained_task_plugin(&request.scope)?
-            .call_task_effect(
+        let endpoint = self.retained_task_plugin(&request.scope)?;
+        let native = endpoint
+            .effect(
                 &request.scope,
-                &request.scope.op_id,
                 "task.start",
                 serde_json::to_value(start_params).or_json_error(
                     ErrorCode::Internal,
@@ -1160,10 +1141,22 @@ impl PluginHost {
         let (native_session, start_error) = match native {
             Ok(native) => (decode_task_session(&native)?, None),
             Err(error) if pre_native_auth_refusal(&error).is_some() => return Err(error),
-            Err(error) => match self.read_live_task_start(&request.scope).await {
-                Ok(Some(session)) => (session, Some(error)),
-                _ => return Err(error.with_code(ErrorCode::Unknown)),
-            },
+            Err(error) => {
+                // Legacy custody readback can return a pinned session even
+                // when startup failed before the event stream was ready.
+                let session = endpoint
+                    .call(
+                        "task.start_readback",
+                        serde_json::to_value(&request.scope)
+                            .or_json_error(ErrorCode::Internal, "encode Task start scope")?,
+                    )
+                    .await
+                    .and_then(|value| decode_task_session(&value));
+                match session {
+                    Ok(session) => (session, Some(error)),
+                    Err(_) => return Err(error.with_code(ErrorCode::Unknown)),
+                }
+            }
         };
         if (request.resume_session.is_some()
             || request.external_adoption
@@ -1176,20 +1169,25 @@ impl PluginHost {
             ));
         }
         let scope = &request.scope;
-        let revised = self.record_native_session(scope, &native_session).await?;
         receipt.native_session = Some(native_session.clone());
         if let Some(error) = start_error {
-            // The session can be pinned before readiness. A lost start ACK
-            // requires the original Runtime's independent readiness proof.
-            let endpoint = self.retained_task_plugin(scope)?;
-            let ready = super::read_runtime_start(&endpoint.client, &scope.into())
+            self.record_native_session(scope, &native_session, false)
+                .await?;
+            if self
+                .read_live_task_start(scope)
                 .await
-                .and_then(|value| decode_task_session(&value));
-            if ready.as_ref().ok() != Some(&native_session) {
+                .ok()
+                .flatten()
+                .as_ref()
+                != Some(&native_session)
+            {
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         }
-        if revised {
+        if self
+            .record_native_session(scope, &native_session, true)
+            .await?
+        {
             return Ok(());
         }
 
@@ -1257,7 +1255,10 @@ impl PluginHost {
         };
         // An edit can win before admission, during dispatch or before the
         // receipt. Reconcile the exact session once for all three cases.
-        if self.record_native_session(scope, &native_session).await? {
+        if self
+            .record_native_session(scope, &native_session, true)
+            .await?
+        {
             return Ok(());
         }
         Err(error)
@@ -1279,25 +1280,21 @@ impl PluginHost {
             first_turn_id: None,
             state: TaskRuntimeState::Unknown,
         };
-        let result = async {
+        let result: Result<eliot_store::TaskStopProof> = async {
             scope.validate()?;
-            if !self
-                .state
-                .store
-                .lock()
-                .await
-                .begin_task_stop(&scope, now_ms())?
-            {
-                return Err(Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "Task stop intent was already dispatched or superseded",
-                ));
-            }
-            let intent = {
-                let store = self.state.store.lock().await;
-                store.task_runtime_intent(&scope)?
-            }
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task stop intent was not found"))?;
+            let (intent, prior) = {
+                let mut store = self.state.store.lock().await;
+                let prior = store.begin_task_stop(&scope, now_ms())?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeNotDispatched,
+                        "Task stop is no longer open",
+                    )
+                })?;
+                let intent = store.task_runtime_intent(&scope)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Task stop intent was not found")
+                })?;
+                (intent, prior)
+            };
             #[cfg(windows)]
             self.require_local_task_custody(&intent.custody_namespace)
                 .await?;
@@ -1307,7 +1304,9 @@ impl PluginHost {
                 // A parked Attempt can already have closed custody from a different stop operation.
                 proof
             } else if let Some(identity) = &receipt.process {
-                if !intent.custody_namespace.trim().is_empty() {
+                if prior == eliot_core::CommandState::Accepted
+                    && !intent.custody_namespace.trim().is_empty()
+                {
                     self.request_task_shutdown(&scope, identity).await?;
                 }
                 #[cfg(windows)]
@@ -1390,8 +1389,9 @@ impl PluginHost {
         process.lock().await.shutdown_requested = true;
         let shutdown = tokio::time::timeout(
             super::RPC_DEADLINE * 2 + super::STOP_GRACE,
-            endpoint.call(
-                "shutdown",
+            endpoint.effect(
+                scope,
+                "task.stop",
                 serde_json::to_value(scope).map_err(|_| {
                     Error::new(ErrorCode::Internal, "Task Stop scope could not be encoded")
                 })?,

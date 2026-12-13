@@ -616,15 +616,6 @@ impl Router {
         if intent.intent_kind == TaskIntentKind::Stop
             && let Some(proof) = &intent.recovery_exit
         {
-            if !self
-                .inner
-                .store
-                .lock()
-                .await
-                .begin_task_stop(scope, now_ms())?
-            {
-                return Ok(());
-            }
             return self.finish_local_task_stop(&intent, proof, shutdown).await;
         }
         match intent.intent_kind {
@@ -645,13 +636,13 @@ impl Router {
             }
             TaskIntentKind::Start => self.dispatch_task_start(intent, shutdown).await,
             TaskIntentKind::Stop if let Some(start) = intent.recovery_start => {
-                if intent.dispatch_state == eliot_store::TaskDispatchState::Planned
-                    && !self
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .begin_task_stop(&intent.scope, now_ms())?
+                if self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .begin_task_stop(&intent.scope, now_ms())?
+                    .is_none()
                 {
                     return Ok(());
                 }
@@ -1229,6 +1220,7 @@ impl Router {
                     scope,
                     &session.native_scope,
                     &session.native_ref,
+                    true,
                     now_ms(),
                 )?;
                 self.publish_locked(&change.events);

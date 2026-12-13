@@ -352,7 +352,7 @@ impl Router {
         if intent.intent_kind == eliot_store::TaskIntentKind::Stop && unstarted {
             let mut store = self.inner.store.lock().await;
             let now = now_ms();
-            if store.begin_task_stop(&intent.scope, now)? {
+            if store.begin_task_stop(&intent.scope, now)?.is_some() {
                 let stopped = store.record_task_stop_proof(
                     &intent.scope,
                     &TaskStopProof::ConfirmedAbsent {

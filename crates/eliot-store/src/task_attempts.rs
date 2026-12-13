@@ -2192,14 +2192,11 @@ pub(super) mod runtime {
             return Ok(false);
         }
         let scope = &intent.scope;
-        let changed = tx
-            .execute(
-                "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-             WHERE op_id=?1 AND kind='start' AND state='planned'",
-                params![scope.op_id, now],
-            )
-            .map_err(sql_error!())?;
-        if changed != 1 {
+        if !NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
+            tx,
+            CommandState::Dispatched,
+            now,
+        )? {
             return Ok(false);
         }
         let changed = tx
@@ -2444,15 +2441,18 @@ pub(super) mod runtime {
                         previous_expiry
                     },
                 });
-                let next_state = if work == TaskIntentWork::Readback && state == "sending" {
-                    "unknown"
-                } else {
-                    &state
-                };
-                tx.execute(
-                    "UPDATE task_runtime_intents SET state=?2,reason=?3,updated_at=?4 WHERE op_id=?1",
-                    params![scope.op_id, next_state, encode_runtime_json(&reason)?, now],
-                ).map_err(sql_error!())?;
+                if work == TaskIntentWork::Readback && state == "sending" {
+                    let kind = read_runtime_enum(&kind)?;
+                    if kind == TaskIntentKind::RevisionChanged {
+                        db!(tx.execute("UPDATE task_runtime_intents SET state='unknown' WHERE op_id=?1", [&scope.op_id]));
+                    } else {
+                        NativeOperation::task(tx, scope, kind)?.transition(tx, CommandState::Unknown, now)?;
+                    }
+                }
+                db!(tx.execute(
+                    "UPDATE task_runtime_intents SET reason=?2,updated_at=?3 WHERE op_id=?1",
+                    params![scope.op_id, encode_runtime_json(&reason)?, now],
+                ));
                 if work == TaskIntentWork::RecoverStart || (work == TaskIntentWork::Readback && kind == "stop") {
                     if super::super::coordination::owner_wait_delivery_on(tx, &task_custody_wait_thread(scope))?.is_some() {
                         return Ok(events);
@@ -2643,23 +2643,11 @@ pub(super) mod runtime {
             native_work: NativeWorkEvidence,
             now: i64,
         ) -> Result<Change<bool>> {
-            let changed = tx
-                .execute(
-                    "UPDATE task_runtime_intents SET state='unknown',updated_at=?2
-                     WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5
-                       AND attempt_id=?6 AND kind='start' AND scope_json=?7 AND state='sending'",
-                    params![
-                        scope.op_id,
-                        now,
-                        scope.task,
-                        scope.rev,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_runtime_json(scope)?
-                    ],
-                )
-                .map_err(sql_error!())?;
-            if changed == 1 {
+            if NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
+                tx,
+                CommandState::Unknown,
+                now,
+            )? {
                 tx.execute(
                     "UPDATE task_attempts SET native_work=CASE
                          WHEN native_work='observed' THEN native_work ELSE ?4 END,updated_at=?5
@@ -2703,7 +2691,8 @@ pub(super) mod runtime {
             scope.validate()?;
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                require_task_receipt_state(tx, scope, "start", &["sending", "unknown"])?;
+                NativeOperation::task(tx, scope, TaskIntentKind::Start)?
+                    .require(&[CommandState::Dispatched, CommandState::Unknown])?;
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT process_identity_json FROM task_attempt_custody
@@ -2745,71 +2734,22 @@ pub(super) mod runtime {
             scope: &CommandScope,
             native_scope: &str,
             native_ref: &str,
+            ready: bool,
             now: i64,
         ) -> Result<Change<bool>> {
             scope.validate()?;
-            require_native_key(native_scope, "native_scope")?;
-            require_native_key(native_ref, "native_ref")?;
             self.task_write(|tx| {
-                require_task_receipt_state(tx, scope, "start", &["sending", "unknown", "applied"])?;
-                let changed_adoption: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM task_adoption_receipts
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                       AND (native_scope!=?4 OR native_ref!=?5))",
-                        params![
-                            scope.task,
-                            scope.r#gen,
-                            scope.attempt_id,
-                            native_scope,
-                            native_ref
-                        ],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_error!())?;
-                if changed_adoption {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task start receipt does not match its admitted external native session",
-                    ));
+                let start = NativeOperation::task(tx, scope, TaskIntentKind::Start)?.require(&[
+                    CommandState::Dispatched,
+                    CommandState::Unknown,
+                    CommandState::Applied,
+                ])?;
+                retain_task_session(tx, scope, native_scope, native_ref, now)?;
+                // A retained session can exist before the adapter is ready.
+                // Neither observation is an acknowledgement of first input.
+                if !ready {
+                    return Ok(Change::without_events(false));
                 }
-                let existing: (Option<String>, Option<String>) = tx
-                    .query_row(
-                        "SELECT native_scope,native_ref FROM task_attempt_custody
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                        params![scope.task, scope.r#gen, scope.attempt_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(sql_error!())?;
-                if existing
-                    .0
-                    .as_deref()
-                    .is_some_and(|value| value != native_scope)
-                    || existing
-                        .1
-                        .as_deref()
-                        .is_some_and(|value| value != native_ref)
-                {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "Task Attempt already has another native session identity",
-                    ));
-                }
-                tx.execute(
-                    "UPDATE task_attempt_custody SET native_scope=?4,native_ref=?5,updated_at=?6
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                   AND (native_scope IS NULL OR native_scope=?4)
-                   AND (native_ref IS NULL OR native_ref=?5)",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        native_scope,
-                        native_ref,
-                        now
-                    ],
-                )
-                .map_err(sql_error!())?;
                 let state = load_task_execution_state_on(tx, &scope.task)?;
                 let mut events = Vec::new();
                 if let Some(attempt) = state.current_attempt.as_ref()
@@ -2822,6 +2762,7 @@ pub(super) mod runtime {
                         events,
                     });
                 }
+                start.transition(tx, CommandState::Applied, now)?;
                 Ok(Change {
                     value: false,
                     events,
@@ -2872,7 +2813,8 @@ pub(super) mod runtime {
                 };
                 let command_allowed = match intent.intent_kind {
                     TaskIntentKind::Start => {
-                        intent.dispatch_state == TaskDispatchState::Sending
+                        intent.dispatch_state == TaskDispatchState::Applied
+                            && task_source_runtime_on(tx, scope)?.as_ref() == Some(scope)
                             && intent
                                 .attempt
                                 .role
@@ -2928,7 +2870,7 @@ pub(super) mod runtime {
                     }
                     None => None,
                 };
-                if !NativeSend::Task(&intent, turn_op_id).advance(tx, CommandState::Dispatched, None, None, now)? {
+                if !NativeOperation::TaskInput(&intent, turn_op_id).advance(tx, CommandState::Dispatched, None, None, now)? {
                     return Ok(None);
                 }
                 db!(tx.execute(
@@ -3005,7 +2947,7 @@ pub(super) mod runtime {
                 } else {
                     (CommandState::Unknown, None)
                 };
-                if !NativeSend::Task(&intent, &logical_id).advance(tx, next, previous, None, now)? {
+                if !NativeOperation::TaskInput(&intent, &logical_id).advance(tx, next, previous, None, now)? {
                     return Ok(false);
                 }
                 if intent.revision_input_operation.is_some() {
@@ -3158,7 +3100,7 @@ pub(super) mod runtime {
                     "Task turn scope has no sent start or acknowledged revision",
                 ));
             }
-            let send = NativeSend::Task(&intent, &logical_id);
+            let send = NativeOperation::TaskInput(&intent, &logical_id);
             if intent.initial_turn_op_id.as_deref() != Some(&logical_id) {
                 if superseded {
                     return Ok(Change::without_events(false));
@@ -3251,12 +3193,14 @@ pub(super) mod runtime {
                     write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
                 }
             }
-            tx.execute(
-                "UPDATE task_runtime_intents SET state='applied',updated_at=?2
-             WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
-                params![scope.op_id, now],
-            )
-            .map_err(sql_error!())?;
+            // Legacy starts could remain unresolved through the first SEND.
+            if !revision_turn && intent.dispatch_state != TaskDispatchState::Applied {
+                NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
+                    tx,
+                    CommandState::Applied,
+                    now,
+                )?;
+            }
             if revision_input {
                 db!(tx.execute(
                     "UPDATE task_runtime_intents SET state='applied',updated_at=?2
@@ -3310,14 +3254,17 @@ pub(super) mod runtime {
             };
             let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
             let permanent = restored || refusal == TaskLaunchRefusal::AdoptionProject;
-            let allowed_states: &[&str] = if restored {
-                &["unknown"]
+            use CommandState::{Accepted, Applied, Cancelled, Dispatched, Unknown};
+            let allowed_states: &[CommandState] = if restored {
+                &[Unknown]
             } else if native_work == NativeWorkEvidence::ConfirmedAbsent {
-                &["planned", "sending", "superseded"]
+                &[Accepted, Dispatched, Cancelled]
+            } else if matches!(refusal, TaskLaunchRefusal::Provider(_)) {
+                &[Dispatched, Unknown, Applied]
             } else {
-                &["sending", "unknown"]
+                &[Dispatched, Unknown]
             };
-            require_task_receipt_state(tx, scope, "start", allowed_states)?;
+            NativeOperation::task(tx, scope, TaskIntentKind::Start)?.require(allowed_states)?;
             let intent = load_task_runtime_intent_on(tx, scope)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
@@ -3406,10 +3353,8 @@ pub(super) mod runtime {
                         params![scope.task, scope.r#gen, scope.attempt_id,
                             encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now],
                     ).map_err(sql_error!())?;
-                    tx.execute(
-                        "UPDATE task_runtime_intents SET state='refused',updated_at=?2 WHERE op_id=?1",
-                        params![scope.op_id, now],
-                    ).map_err(sql_error!())?;
+                    NativeOperation::task(tx, scope, TaskIntentKind::Start)?
+                        .transition(tx, CommandState::Rejected, now)?;
                     events.push(provider_holds::settle_absent_task_probe_tx(tx, &hold, scope, now)?);
                     return Ok(Change { value: true, events });
                 }
@@ -3588,22 +3533,14 @@ pub(super) mod runtime {
                 events
                 }
             };
-            tx.execute(
-                "UPDATE task_runtime_intents SET state='refused',updated_at=?2,
-                    budget_wall_ms=CASE WHEN ?7 AND budget_terminal_seq IS NULL THEN NULL ELSE budget_wall_ms END
-                 WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-                   AND kind='start' AND state IN ('planned','sending','unknown')",
-                params![
-                    scope.op_id,
-                    now,
-                    scope.task,
-                    scope.rev,
-                    scope.r#gen,
-                    scope.attempt_id,
-                    current_start_absent,
-                ],
-            )
-            .map_err(sql_error!())?;
+            // A first-input refusal cannot undo a confirmed native start.
+            if NativeOperation::task(tx, scope, TaskIntentKind::Start)?
+                .transition(tx, CommandState::Rejected, now)? && current_start_absent {
+                db!(tx.execute(
+                    "UPDATE task_runtime_intents SET budget_wall_ms=NULL WHERE op_id=?1 AND budget_terminal_seq IS NULL",
+                    [&scope.op_id],
+                ));
+            }
             if current_start_absent && intent.external_adoption.is_some() && adoption_wait.is_none() {
                 tx.execute(
                     "UPDATE task_adoption_receipts SET state='refused',updated_at=?2
@@ -3641,7 +3578,8 @@ pub(super) mod runtime {
             wip: Option<&TaskWip>,
             now: i64,
         ) -> Result<Change<bool>> {
-            require_task_receipt_state(tx, scope, "stop", &["sending"])?;
+            NativeOperation::task(tx, scope, TaskIntentKind::Stop)?
+                .require(&[CommandState::Dispatched, CommandState::Unknown])?;
             let (process, existing): (Option<String>, Option<String>) = tx
                 .query_row(
                     "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
@@ -3830,16 +3768,7 @@ pub(super) mod runtime {
                 authorize_edited_attempt_tx(tx, attempt, now)?;
             }
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            tx.execute(
-                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
-                 WHERE op_id=?1 AND kind='stop' AND state='sending'",
-                params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
-            )
-            .map_err(sql_error!())?;
-            // The confirmed Stop proves this Attempt's process family exited;
-            // any surviving readback for it is moot, as in start recovery.
-            settle_task_readback_on(tx, scope, now)?;
-            retire_unknown_task_starts(tx, scope, now)?;
+            settle_task_stop_on(tx, scope, stop_wip_json(tx, scope, proof, wip)?, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(
                 tx,
@@ -3906,7 +3835,10 @@ pub(super) mod runtime {
                 || start.execution_scope() != scope.execution_scope()
                 || !operation.is_some_and(|intent| match intent.intent_kind {
                     TaskIntentKind::Start => start == *scope,
-                    TaskIntentKind::Stop => intent.dispatch_state == TaskDispatchState::Sending,
+                    TaskIntentKind::Stop => matches!(
+                        intent.dispatch_state,
+                        TaskDispatchState::Sending | TaskDispatchState::Unknown
+                    ),
                     _ => false,
                 })
             {
@@ -3954,35 +3886,15 @@ pub(super) mod runtime {
             })
         }
 
-        /// Commit the exact stop before touching custody. A repeated operation
-        /// reads back and reaps only the originally recorded process family.
-        pub fn begin_task_stop(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
-            scope.validate()?;
-            self.task_write(|tx| Self::begin_task_stop_on(tx, scope, now))
-        }
-
-        fn begin_task_stop_on(
-            tx: &Transaction<'_>,
+        /// Return the previous receipt. Only Accepted authorizes a shutdown
+        /// RPC. Dispatched and Unknown authorize exact family readback only.
+        pub fn begin_task_stop(
+            &mut self,
             scope: &CommandScope,
             now: i64,
-        ) -> Result<bool> {
-            let changed = tx
-                .execute(
-                    "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-                 WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-                   AND kind='stop' AND scope_json=?7 AND state IN ('planned','sending','unknown')",
-                    params![
-                        scope.op_id,
-                        now,
-                        scope.task,
-                        scope.rev,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_runtime_json(scope)?
-                    ],
-                )
-                .map_err(sql_error!())?;
-            Ok(changed == 1)
+        ) -> Result<Option<CommandState>> {
+            scope.validate()?;
+            self.task_write(|tx| begin_task_stop_on(tx, scope, now))
         }
 
         /// Preserve the custody fence and report an unresolved exact operation once.
@@ -3993,9 +3905,9 @@ pub(super) mod runtime {
             now: i64,
         ) -> Result<Vec<Event>> {
             scope.validate()?;
-            let (kind, event) = match kind {
-                TaskIntentKind::Stop => ("stop", "task.stop_unknown"),
-                TaskIntentKind::Readback => ("readback", "task.custody_readback_unknown"),
+            let event = match kind {
+                TaskIntentKind::Stop => "task.stop_unknown",
+                TaskIntentKind::Readback => "task.custody_readback_unknown",
                 TaskIntentKind::RevisionChanged => {
                     return Err(Error::invalid_field(
                         "intent_kind",
@@ -4007,12 +3919,7 @@ pub(super) mod runtime {
                 }
             };
             self.task_write(|tx| {
-                let changed = tx.execute(
-                    "UPDATE task_runtime_intents SET state='unknown',updated_at=?2
-                     WHERE op_id=?1 AND state='sending' AND kind=?3 AND scope_json=?4",
-                    params![scope.op_id, now, kind, encode_runtime_json(scope)?],
-                ).map_err(sql_error!())?;
-                if changed == 0 {
+                if !NativeOperation::task(tx, scope, kind)?.transition(tx, CommandState::Unknown, now)? {
                     return Ok(Vec::new());
                 }
                 Ok(vec![insert_task_event(tx, now, event, &scope.task, json!({"task_id":scope.task,"attempt_id":scope.attempt_id,"operation_id":scope.op_id}))?])
@@ -4030,47 +3937,70 @@ pub(super) mod runtime {
             start.validate()?;
             require_nonempty(readback_op_id, "Task readback operation ID")?;
             self.task_write(|tx| {
-            require_task_receipt_state(tx, start, "start", &["sending", "unknown", "applied"])?;
-            let process: Option<String> = tx.query_row(
-                "SELECT process_identity_json FROM task_attempt_custody
+                NativeOperation::task(tx, start, TaskIntentKind::Start)?.require(&[
+                    CommandState::Dispatched,
+                    CommandState::Unknown,
+                    CommandState::Applied,
+                ])?;
+                let process: Option<String> = tx
+                    .query_row(
+                        "SELECT process_identity_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![start.task, start.r#gen, start.attempt_id],
-                |row| row.get(0),
-            ).optional().map_err(sql_error!())?.flatten();
-            if process.is_none() {
-                return Err(Error::new(ErrorCode::Conflict, "Task has no recorded process to read back"));
-            }
-            let retained: Option<String> = tx.query_row(
-                "SELECT scope_json FROM task_runtime_intents
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='readback'
+                        params![start.task, start.r#gen, start.attempt_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error!())?
+                    .flatten();
+                if process.is_none() {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task has no recorded process to read back",
+                    ));
+                }
+                let retained: Option<String> = tx
+                    .query_row(
+                        "SELECT scope_json FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND rev=?4 AND kind='readback'
                    AND state IN ('planned','sending','unknown')
                  ORDER BY created_at DESC,op_id DESC LIMIT 1",
-                params![start.task, start.r#gen, start.attempt_id],
-                |row| row.get(0),
-            ).optional().map_err(sql_error!())?;
-            if let Some(retained) = retained {
-                let retained_scope: CommandScope = decode_runtime_json(&retained)?;
-                return load_task_runtime_intent_on(tx, &retained_scope)?
-                    .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Retained Task readback disappeared"));
-            }
-            let scope = CommandScope { op_id: readback_op_id.to_owned(), ..start.clone() };
-            let raw = encode_runtime_json(&scope)?;
-            let existing: Option<String> = tx.query_row(
-                "SELECT scope_json FROM task_runtime_intents WHERE op_id=?1",
-                [readback_op_id],
-                |row| row.get(0),
-            ).optional().map_err(sql_error!())?;
-            if let Some(existing) = existing {
-                if existing != raw { return Err(Error::new(ErrorCode::IdConflict, "Task readback ID is already bound")); }
-            } else {
-                tx.execute(
-                    "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,updated_at)
-                     VALUES(?1,?2,?3,?4,?5,'readback','custody_recovery','sending',?6,?7,?7)",
-                    params![readback_op_id, start.task, start.rev, start.r#gen, start.attempt_id, raw, now],
-                ).map_err(sql_error!())?;
-            }
-            load_task_runtime_intent_on(tx, &scope)?.ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task readback was not persisted"))
-        })
+                        params![start.task, start.r#gen, start.attempt_id, start.rev],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error!())?;
+                if let Some(retained) = retained {
+                    let retained_scope: CommandScope = decode_runtime_json(&retained)?;
+                    return load_task_runtime_intent_on(tx, &retained_scope)?.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Retained Task readback disappeared",
+                        )
+                    });
+                }
+                let scope = CommandScope {
+                    op_id: readback_op_id.to_owned(),
+                    ..start.clone()
+                };
+                insert_task_intent_tx(
+                    tx,
+                    &scope,
+                    TaskIntentKind::Readback,
+                    Some("custody_recovery"),
+                    now,
+                )?;
+                NativeOperation::task(tx, &scope, TaskIntentKind::Readback)?.transition(
+                    tx,
+                    CommandState::Dispatched,
+                    now,
+                )?;
+                load_task_runtime_intent_on(tx, &scope)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task readback was not persisted",
+                    )
+                })
+            })
         }
 
         /// Retain the process and source readback before capturing Workspace WIP.
@@ -4089,7 +4019,11 @@ pub(super) mod runtime {
             };
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                require_task_receipt_state(tx, start, "start", &["sending", "unknown", "applied"])?;
+                NativeOperation::task(tx, start, TaskIntentKind::Start)?.require(&[
+                    CommandState::Dispatched,
+                    CommandState::Unknown,
+                    CommandState::Applied,
+                ])?;
                 let probe = load_task_runtime_intent_on(tx, readback)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Task recovery readback was not found")
                 })?;
@@ -4138,7 +4072,8 @@ pub(super) mod runtime {
             scope.validate()?;
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                require_task_receipt_state(tx, scope, "stop", &["sending"])?;
+                NativeOperation::task(tx, scope, TaskIntentKind::Stop)?
+                    .require(&[CommandState::Dispatched, CommandState::Unknown])?;
                 let stored: Option<ProcessIdentity> = tx
                     .query_row(
                         "SELECT process_identity_json FROM task_attempt_custody
@@ -4254,11 +4189,19 @@ pub(super) mod runtime {
                 }) {
                     return Ok(refused());
                 }
-                tx.execute(
-                    "UPDATE task_runtime_intents SET state='applied',updated_at=?2 WHERE op_id=?1",
-                    params![readback.op_id, now],
-                )
-                .map_err(sql_error!())?;
+                if !NativeOperation::task(tx, readback, TaskIntentKind::Readback)?.transition(
+                    tx,
+                    CommandState::Applied,
+                    now,
+                )? {
+                    return Ok(refused());
+                }
+                retain_task_session(tx, start, &session.native_scope, &session.native_ref, now)?;
+                NativeOperation::task(tx, start, TaskIntentKind::Start)?.transition(
+                    tx,
+                    CommandState::Applied,
+                    now,
+                )?;
                 Ok(Change {
                     value: true,
                     events: vec![insert_task_event(
@@ -4306,7 +4249,7 @@ pub(super) mod runtime {
                 // Process exit leaves native-session correlation unresolved.
                 // Claim TTL still owns revocation of this fenced start.
                 let mut change = Self::mark_task_start_unknown_on(tx, start, NativeWorkEvidence::Unknown, now)?;
-                settle_task_readback_on(tx, start, now)?;
+                close_pending_on(tx, start, TaskIntentKind::Readback, CommandState::Rejected, now)?;
                 change.events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"proof":proof}))?);
                 change.value = false;
                 return Ok(change);
@@ -4321,7 +4264,7 @@ pub(super) mod runtime {
                 // The committed false-done Stop owns the continuation even
                 // when start recovery is what proved the process exited.
                 if TaskIntentReason::read(reason)?.reason.as_deref() == Some("false_done") {
-                    if !Self::begin_task_stop_on(tx, &scope, now)? {
+                    if begin_task_stop_on(tx, &scope, now)?.is_none() {
                         return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
                     }
                     let mut change = Self::record_task_stop_proof_on(tx, &scope, &proof, wip, now)?;
@@ -4335,7 +4278,7 @@ pub(super) mod runtime {
                     && intent.attempt.status == AttemptStatus::Starting
                     && intent.attempt.native_work == NativeWorkEvidence::Observed
                     && intent.attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
-                    && matches!(intent.dispatch_state, TaskDispatchState::Sending | TaskDispatchState::Unknown)
+                    && matches!(intent.dispatch_state, TaskDispatchState::Sending | TaskDispatchState::Unknown | TaskDispatchState::Applied)
                     && intent.continuation.is_some() && intent.initial_turn_op_id.is_none()
                 {
                     // The resumed process exited before dispatching the continuation turn.
@@ -4444,13 +4387,7 @@ pub(super) mod runtime {
                     params![start.task, start.r#gen, start.attempt_id, now],
                 ).map_err(sql_error!())?;
             }
-            tx.execute(
-                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
-                 WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
-                params![stop_scope.op_id, now, retained_wip],
-            ).map_err(sql_error!())?;
-            settle_task_readback_on(tx, start, now)?;
-            retire_unknown_task_starts(tx, start, now)?;
+            settle_task_stop_on(tx, &stop_scope, retained_wip, now)?;
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(start), None, now)?;
             if intent.attempt.role == AttemptRole::Reviewer && stop_scope.op_id.starts_with("verdict-stop-") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, &stop_scope, now)?);
@@ -4696,6 +4633,57 @@ pub(super) mod runtime {
         scope.rev <= attempt.authorized_rev && scope.validate_owner(attempt).is_ok()
     }
 
+    fn retain_task_session(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        native_scope: &str,
+        native_ref: &str,
+        now: i64,
+    ) -> Result<()> {
+        require_native_key(native_scope, "native_scope")?;
+        require_native_key(native_ref, "native_ref")?;
+        let changed_adoption: bool = db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_adoption_receipts
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+               AND (native_scope!=?4 OR native_ref!=?5))",
+            params![
+                scope.task,
+                scope.r#gen,
+                scope.attempt_id,
+                native_scope,
+                native_ref
+            ],
+            |row| row.get(0),
+        ));
+        if changed_adoption {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task start receipt does not match its admitted external native session",
+            ));
+        }
+        let matched = db!(tx.execute(
+            "UPDATE task_attempt_custody SET native_scope=?4,native_ref=?5,updated_at=?6
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+               AND (native_scope IS NULL OR native_scope=?4)
+               AND (native_ref IS NULL OR native_ref=?5)",
+            params![
+                scope.task,
+                scope.r#gen,
+                scope.attempt_id,
+                native_scope,
+                native_ref,
+                now
+            ],
+        ));
+        if matched != 1 {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task Attempt does not own this native session identity",
+            ));
+        }
+        Ok(())
+    }
+
     fn reconcile_edited_start_on(
         tx: &Transaction<'_>,
         state: &TaskExecutionState,
@@ -4704,14 +4692,11 @@ pub(super) mod runtime {
         now: i64,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        let changed = tx
-            .execute(
-                "UPDATE task_runtime_intents SET state='applied',updated_at=?2
-             WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
-                params![start.op_id, now],
-            )
-            .map_err(sql_error!())?;
-        if changed == 1 {
+        if NativeOperation::task(tx, start, TaskIntentKind::Start)?.transition(
+            tx,
+            CommandState::Applied,
+            now,
+        )? {
             events.push(insert_task_event(
                 tx,
                 now,
@@ -4808,65 +4793,75 @@ pub(super) mod runtime {
         .collect()
     }
 
-    fn require_task_receipt_state(
-        tx: &Transaction<'_>,
-        scope: &CommandScope,
-        kind: &str,
-        allowed: &[&str],
-    ) -> Result<()> {
-        let row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT state,scope_json FROM task_runtime_intents
-             WHERE op_id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND kind=?6",
-                params![
-                    scope.op_id,
-                    scope.task,
-                    scope.rev,
-                    scope.r#gen,
-                    scope.attempt_id,
-                    kind
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        match row {
-            Some((state, stored_scope))
-                if allowed.contains(&state.as_str())
-                    && stored_scope == encode_runtime_json(scope)? =>
-            {
-                Ok(())
-            }
-            Some(_) => Err(Error::new(
-                ErrorCode::Conflict,
-                format!("Task {kind} receipt is not in the expected state"),
-            )),
-            None => Err(Error::new(
-                ErrorCode::NotFound,
-                format!("Task {kind} receipt was not found"),
-            )),
-        }
-    }
-
-    fn settle_task_readback_on(tx: &Transaction<'_>, scope: &CommandScope, now: i64) -> Result<()> {
-        tx.execute(
-            "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?4
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='readback' AND state IN ('sending','unknown')",
-            params![scope.task, scope.r#gen, scope.attempt_id, now],
-        ).map_err(sql_error!())?;
-        Ok(())
-    }
-
-    fn retire_unknown_task_starts(
+    fn begin_task_stop_on(
         tx: &Transaction<'_>,
         scope: &CommandScope,
         now: i64,
+    ) -> Result<Option<CommandState>> {
+        let stop = NativeOperation::task(tx, scope, TaskIntentKind::Stop)?;
+        let prior = stop.receipt().0;
+        match prior {
+            Some(CommandState::Dispatched | CommandState::Unknown) => Ok(prior),
+            _ if stop.transition(tx, CommandState::Dispatched, now)? => Ok(prior),
+            _ => Ok(None),
+        }
+    }
+
+    fn settle_task_stop_on(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        wip: Option<String>,
+        now: i64,
     ) -> Result<()> {
-        tx.execute(
-            "UPDATE task_runtime_intents SET state='superseded',updated_at=?4
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start' AND state IN ('sending','unknown')",
-            params![scope.task, scope.r#gen, scope.attempt_id, now],
-        ).map_err(sql_error!())?;
+        // Recovery may prove exit before a planned Stop ever needed I/O.
+        if begin_task_stop_on(tx, scope, now)?.is_none()
+            || !NativeOperation::task(tx, scope, TaskIntentKind::Stop)?.transition(
+                tx,
+                CommandState::Applied,
+                now,
+            )?
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task recovery lost its Stop receipt",
+            ));
+        }
+        if let Some(wip) = wip {
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET wip_json=?2 WHERE op_id=?1",
+                params![scope.op_id, wip]
+            ));
+        }
+        close_pending_on(
+            tx,
+            scope,
+            TaskIntentKind::Readback,
+            CommandState::Rejected,
+            now,
+        )?;
+        close_pending_on(tx, scope, TaskIntentKind::Start, CommandState::Failed, now)
+    }
+
+    fn close_pending_on(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        kind: TaskIntentKind,
+        next: CommandState,
+        now: i64,
+    ) -> Result<()> {
+        for original in read_intent_scopes(
+            tx,
+            "SELECT scope_json FROM task_runtime_intents WHERE task_id=?1 AND gen=?2
+             AND attempt_id=?3 AND kind=?4 AND state IN ('sending','unknown')",
+            params![
+                scope.task,
+                scope.r#gen,
+                scope.attempt_id,
+                runtime_enum_text(kind)?
+            ],
+        )? {
+            NativeOperation::task(tx, &original, kind)?.transition(tx, next, now)?;
+        }
         Ok(())
     }
 
@@ -5359,7 +5354,9 @@ mod workspaces {
                 if intent.intent_kind != TaskIntentKind::Stop
                     || !matches!(
                         intent.dispatch_state,
-                        TaskDispatchState::Planned | TaskDispatchState::Sending
+                        TaskDispatchState::Planned
+                            | TaskDispatchState::Sending
+                            | TaskDispatchState::Unknown
                     )
                     || intent.attempt.status != AttemptStatus::Stopping
                     || intent
@@ -5820,6 +5817,28 @@ pub struct TaskRuntimeIntent {
     pub changed_at_ms: i64,
 }
 
+pub(super) fn write_runtime_receipt(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    kind: TaskIntentKind,
+    prior: TaskDispatchState,
+    state: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(db!(tx.execute(
+        "UPDATE task_runtime_intents SET state=?2,updated_at=?3
+         WHERE op_id=?1 AND scope_json=?4 AND kind=?5 AND state=?6",
+        params![
+            scope.op_id,
+            state,
+            now,
+            encode_json(scope)?,
+            enum_text(kind)?,
+            enum_text(prior)?
+        ],
+    )) == 1)
+}
+
 impl TaskRuntimeIntent {
     pub(super) fn write_send_receipt(
         &self,
@@ -6204,8 +6223,9 @@ pub(super) fn owner_inbox_task_waits(
                     THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
                 AND (ri.state IN ('planned','sending')
                      OR (ri.kind='revision_changed' AND ri.state='applied' AND ri.rev=t.rev)
-                     OR (ri.kind='start' AND ri.state='applied' AND CASE WHEN json_valid(ri.reason)
-                         THEN json_extract(ri.reason,'$.wait.recover_start') END = 1)
+                     OR (ri.kind='start' AND ri.state='applied' AND (a.status='starting'
+                         OR CASE WHEN json_valid(ri.reason)
+                         THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
                      ))
           )
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
@@ -6524,19 +6544,11 @@ pub(crate) fn persist_task_execution_transition_tx(
                 (scope, TaskIntentKind::Stop, Some(reason.as_str()))
             }
             TaskExecutionIntent::Readback { scope } => {
-                db!(tx.execute(
-                    "UPDATE task_runtime_intents SET state='unknown',updated_at=?2
-                     WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-                       AND kind='start' AND state='sending'",
-                    params![
-                        scope.op_id,
-                        now,
-                        scope.task,
-                        scope.rev,
-                        scope.r#gen,
-                        scope.attempt_id
-                    ],
-                ));
+                NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
+                    tx,
+                    CommandState::Unknown,
+                    now,
+                )?;
                 continue;
             }
         };
@@ -7480,7 +7492,10 @@ impl Store {
     ) -> Result<Vec<Event>> {
         if self.task_runtime_intent(scope)?.is_some_and(|intent| {
             intent.intent_kind == TaskIntentKind::Start
-                && intent.dispatch_state == TaskDispatchState::Sending
+                && matches!(
+                    intent.dispatch_state,
+                    TaskDispatchState::Sending | TaskDispatchState::Applied
+                )
                 && intent.attempt.status == AttemptStatus::Starting
         }) {
             return self
@@ -7823,21 +7838,32 @@ impl Store {
                 return Ok(Change::without_events(false));
             };
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if intent.dispatch_state != TaskDispatchState::Sending || intent.intent_kind != TaskIntentKind::Start
-                || state.rev != scope.rev || scope.validate_for(&intent.attempt).is_err()
-                || intent.native_scope.as_deref() != Some(native_scope) || intent.native_ref.as_deref() != Some(native_ref)
-                || intent.process_identity.is_none() || intent.turn_id.is_none()
-                || intent.initial_turn_state != Some(TaskDispatchState::Applied) || state.status != TaskStatus::Running
+            if intent.dispatch_state != TaskDispatchState::Applied
+                || intent.intent_kind != TaskIntentKind::Start
+                || intent.attempt.status != AttemptStatus::Starting
+                || task_source_runtime_on(tx, scope)?.as_ref() != Some(scope)
+                || state.rev != scope.rev
+                || scope.validate_for(&intent.attempt).is_err()
+                || intent.native_scope.as_deref() != Some(native_scope)
+                || intent.native_ref.as_deref() != Some(native_ref)
+                || intent.process_identity.is_none()
+                || intent.turn_id.is_none()
+                || intent.initial_turn_state != Some(TaskDispatchState::Applied)
+                || state.status != TaskStatus::Running
             {
                 return Ok(Change::without_events(false));
             }
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::ResumeApplied { scope: scope.clone() })?;
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::ResumeApplied {
+                    scope: scope.clone(),
+                },
+            )?;
             let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            db!(tx.execute(
-                "UPDATE task_runtime_intents SET state='applied',updated_at=?2 WHERE op_id=?1 AND state='sending'",
-                params![scope.op_id, now],
-            ));
-            Ok(Change { value: true, events })
+            Ok(Change {
+                value: true,
+                events,
+            })
         })
     }
 
@@ -8115,7 +8141,7 @@ impl Store {
             let intent = runtime::load_task_runtime_intent_on(tx, scope)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task revision intent missing"))?;
             let logical_id = format!("task-turn-{}", scope.op_id);
-            if !NativeSend::Task(&intent, &logical_id).advance(tx, CommandState::Rejected, previous.as_deref(), None, now)? {
+            if !NativeOperation::TaskInput(&intent, &logical_id).advance(tx, CommandState::Rejected, previous.as_deref(), None, now)? {
                 return Ok(false);
             }
             db!(tx.execute(

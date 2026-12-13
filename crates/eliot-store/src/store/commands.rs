@@ -850,27 +850,22 @@ pub(crate) fn update_command_state(
     generation: Option<i64>,
     now: i64,
 ) -> Result<()> {
-    let (previous, send): (String, bool) = tx
-        .query_row(
-            "SELECT state,verb='send' FROM commands WHERE id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let (previous, verb): (String, String) = tx
+        .query_row("SELECT state,verb FROM commands WHERE id=?1", [id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
         .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "command state row was not found"))?;
     let previous: CommandState = parse_enum(&previous, "command state")?;
-    use CommandState::{Dispatched, Failed, Rejected, Unknown};
-    // Stop and restart report loss through this same command boundary.
-    if send
-        && state != previous
-        && generation.is_none()
-        && matches!(state, Dispatched | Unknown | Failed | Rejected)
+    // Exact input association is committed by native_events with its turn.
+    // Same-state metadata refreshes do not authorize another dispatch.
+    if state != previous && (core::is_start_verb(&verb) || matches!(verb.as_str(), "stop" | "send"))
     {
-        return NativeSend::Agent(id, previous, None)
+        return NativeOperation::Agent(id, previous, None, generation)
             .advance(tx, state, None, outcome, now)?
             .then_some(())
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "invalid send settlement"));
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "invalid native operation transition"));
     }
     if !core::command_transition_allowed(previous, state) {
         return Err(Error::new(
