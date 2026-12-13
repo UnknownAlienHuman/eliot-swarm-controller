@@ -1,4 +1,4 @@
-//! Temporary Windows write fencing for managed worktree removal.
+//! Windows write fencing for private stands and recovery of legacy Workspace journals.
 
 #[cfg(not(windows))]
 use eliot_core::ErrorCode;
@@ -144,23 +144,7 @@ mod windows {
             Ok(guard)
         }
 
-        pub(crate) fn require_creation_identity(&self, expected: &str) -> Result<()> {
-            let root = self
-                .directories
-                .first()
-                .ok_or_else(|| refused("worktree root was not captured"))?;
-            let actual =
-                crate::platform::script_file::creation_identity(&root.handle, &root.identity)?;
-            if actual != expected {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "directory is not the originally created worktree",
-                ));
-            }
-            Ok(())
-        }
-
-        /// Bounded snapshot to store in the existing workspace removal outcome.
+        /// Bounded snapshot for the stand registration before activation.
         pub(crate) fn journal(&self, write_limit: usize) -> Result<serde_json::Value> {
             let mut acl_indexes = BTreeMap::new();
             let mut acls = Vec::new();

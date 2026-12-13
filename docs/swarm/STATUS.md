@@ -55,6 +55,22 @@ The clean Task commit and explicit integration rework passed the gate. Forcing `
 - **After.** At `d0393cf17`, all three cases returned `Unknown` and dropped the writer. The receiver stayed at 3 → 3 or 0 → 0 through shutdown, with no newline. A subsequent send returned `NativeNotDispatched`. A deadline before dispatch left a fresh writer usable. Live harness effects remain unverified.
 - **Source.** In [native_transport.rs](../../crates/eliot-plugin/src/native_transport.rs#L1628), `send` (1628) and `send_wait` (1681) replaced separate failure branches with `discard_partial_write` (1685) under the same lock (+17/−19 Rust lines, net −2). Stdio, ACP and Claude already called these methods.
 
+### P7b — ordinary Workspace cleanup on Windows, 2026-12-13 UTC
+
+**Measured at 04:44–04:49 UTC on Windows build 26300 with Git 2.56.1.windows.2.** A throwaway Rust caller ran `WorkspaceManager::remove` in a fresh temporary Git repository and SQLite Store per case. Each repository had a linked `topic` worktree. The Store started with a stopped Agent, a dispatched `worktree.remove`, a `removing` Workspace and its directory identity. Readback checked the command and Workspace rows, the files on disk, `git worktree list --porcelain` and the branch ref.
+
+On `77bfe1bcb`, 900 empty directories in a clean checkout caused `busy` with `ACL journal exceeds 64 KiB` before Git dispatch. A small clean tree was removed. Tracked edits survived with `dirty`, and an open writer survived with a Windows sharing violation.
+
+| Case on `fd1bdd376` | Command / Workspace | Native Git removal dispatched | Observed result |
+| --- | --- | --- | --- |
+| Clean, small and 900-directory cases | `applied` / `removed` | Yes | Both checkout directories and registrations disappeared. Only the main checkout remained registered. Both `topic` refs survived. |
+| Tracked edit, direct and pinned-tip cleanup | `failed` / `ready` | No | `dirty`. Both checkouts stayed registered and the file still contained exactly `WIP`. |
+| Live writer | `unknown` / `unknown` | No | `workspace_git_custody_unknown`. The probe held a writable file handle and seeded a `running` process record for its own PID. After removal returned, it appended `live` through the same handle. The checkout stayed registered and the appended bytes were present on disk. |
+
+An unknown process and an open runtime stream each kept the checkout with the same custody refusal. Restart recovery of an activated legacy journal restored write access, cleared the journal and returned the Workspace to `ready`. This run exercised the removal worker with seeded custody evidence. It did not exercise live harness shutdown or exclusion of unmanaged same-user writers.
+
+**Rechecked after merging `f2f24e5a1` at `c85d44342`, 07:12 UTC.** On the same Windows and Git versions, five fresh repositories and Stores reproduced the table above (probe exit 0). Both clean cases left one registered checkout. Both dirty cases and the live writer left two. The writer appended `live` through its original handle after the custody refusal and read back `baselive`. All five `topic` refs still pointed to their original commits. No Workspace retained a `removal_write_guard` marker.
+
 ### OpenPhoneUse, 2026-12-10
 
 - **Сообщено владельцем:** приложение опробовано и оценено положительно. Это практическое качественное основание использовать его для мобильных сценариев; версия установленного APK, выбранная модель и количественные результаты не сообщены.
