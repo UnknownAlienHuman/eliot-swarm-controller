@@ -269,7 +269,7 @@ pub(crate) async fn run_maintenance(
 pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u8, Failure> {
     let params = DaemonStatusRequest {
         disk_usage_freshness: true,
-        rpc_latency: json_output,
+        rpc_latency: true,
         ..Default::default()
     };
     params.validate().map_err(Failure::for_read)?;
@@ -373,6 +373,9 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         print_value(&value, true);
     } else {
         print_status_summary(&response, &data_dir);
+        if let Some(latency) = &response.rpc_latency {
+            print_store_latency(latency);
+        }
         print_provider_holds(&hold_page.holds, status_time_ms);
         if let Some(after) = more_holds {
             outln!(
@@ -404,6 +407,38 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         print_disk_report(&response);
     }
     Ok(0)
+}
+
+fn print_store_latency(latency: &eliot_core::api::RpcLatencyReport) {
+    if !latency.store_admission.is_empty() {
+        outln!("Store admission p99 (µs, since startup)");
+        for row in &latency.store_admission {
+            outln!(
+                "  {}  n={}  writer wait {}  ingress to commit {}",
+                row.method,
+                row.admission_writer_wait_us.count,
+                row.admission_writer_wait_us.p99,
+                row.ingress_to_commit_us.p99,
+            );
+        }
+    }
+    if !latency.store_writer_holds.is_empty() {
+        outln!("Longest Store writer holds (µs, since startup)");
+        for row in latency
+            .store_writer_holds
+            .iter()
+            .take(eliot_core::api::RPC_LATENCY_SLOW_CALLS)
+        {
+            outln!(
+                "  {}  n={}  p99 {}  max {}  {}",
+                row.method,
+                row.hold_us.count,
+                row.hold_us.p99,
+                row.max_us,
+                row.site,
+            );
+        }
+    }
 }
 
 fn print_offline_restart_failures(data_dir: &Path, json_output: bool) -> Result<(), Failure> {

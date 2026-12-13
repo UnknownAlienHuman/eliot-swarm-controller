@@ -1786,8 +1786,10 @@ pub(super) mod runtime {
     // readback retry time controls dispatch independently of this deadline.
     // A fresh Stop can postdate the claim deadline. Give it its first
     // dispatch, but include interrupted sends and deferred readbacks on boot.
+    // Project the Task key directly so a single expiry check can seek the
+    // Task before looking up its latest Start or pending Stop.
     const TASK_CLAIM_EXPIRATIONS: &str = "
-        SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN i.kind='start' AND a.role IN ('reviewer','analyst') THEN a.deadline_ms
+        SELECT i.scope_json, t.id AS task_id, i.op_id, CASE WHEN i.kind='start' AND a.role IN ('reviewer','analyst') THEN a.deadline_ms
             ELSE MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
                 THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) END AS deadline
         FROM tasks t

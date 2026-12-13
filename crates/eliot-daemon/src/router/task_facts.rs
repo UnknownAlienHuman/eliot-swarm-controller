@@ -41,8 +41,11 @@ impl Router {
             ));
         }
         let mut store = self.inner.store.lock().await;
-        let change = store.submit_task_fact(scope, credential_digest, kind, &request, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.submit_task_fact(scope, credential_digest, kind, &request, now_ms())
+        })?;
         self.publish_locked(&change.events);
+        drop(store);
         RpcReply::encode_internal(change.value, "Task submission receipt could not be encoded")
     }
 

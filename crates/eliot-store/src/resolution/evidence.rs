@@ -625,11 +625,15 @@ fn applied_command_receipt(
     agent: i64,
     generation: i64,
 ) -> Result<Option<(i64, Value)>> {
+    // Intersect the two covering indexes before loading event bodies. A
+    // retained command may belong to an Agent with many generations of tools.
     let row: Option<(i64, String)> = tx
         .query_row(
-            "SELECT seq,data FROM events INDEXED BY events_agent WHERE agent=?1 AND generation=?2 AND source='daemon'
-            AND kind='command.applied' AND json_extract(data,'$.command_id')=?3
-            ORDER BY seq DESC LIMIT 1",
+            "SELECT e.seq,e.data FROM events a INDEXED BY events_agent
+             CROSS JOIN events e INDEXED BY events_kind ON e.seq=a.seq AND e.kind='command.applied'
+             WHERE a.agent=?1 AND e.generation=?2 AND e.source='daemon'
+               AND json_extract(e.data,'$.command_id')=?3
+             ORDER BY a.seq DESC LIMIT 1",
             params![agent, generation, record.command.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

@@ -54,7 +54,7 @@ mod rpc_latency;
 pub use rpc_latency::{
     RPC_LATENCY_SAMPLES_PER_METHOD, RPC_LATENCY_SLOW_CALLS, RPC_LATENCY_WINDOW_SECONDS,
     RpcAdmissionPercentiles, RpcLatencyPercentiles, RpcLatencyReport, RpcMethodLatency,
-    RpcStoreAdmissionLatency, SlowRpcCall,
+    RpcStoreAdmissionLatency, RpcStoreWriterHold, SlowRpcCall,
 };
 mod task;
 pub use task::*;

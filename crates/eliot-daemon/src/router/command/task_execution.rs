@@ -374,12 +374,13 @@ impl Router {
     pub(crate) async fn force_detached_tasks(&self) -> Result<()> {
         let mut after = None;
         loop {
+            // Only discover keys here. Reload each exact intent on the writer
+            // before asking the host to act on its recorded custody.
             let page = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_runtime_shutdown_intents(after.as_deref(), 64)?;
+                .read_snapshot(move |store| {
+                    store.task_runtime_shutdown_intents(after.as_deref(), 64)
+                })
+                .await?;
             if page.is_empty() {
                 return Ok(());
             }

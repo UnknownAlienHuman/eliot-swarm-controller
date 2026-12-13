@@ -2,7 +2,7 @@
 use eliot_core::api::{
     RPC_LATENCY_SAMPLES_PER_METHOD, RPC_LATENCY_SLOW_CALLS, RPC_LATENCY_WINDOW_SECONDS,
     RpcAdmissionPercentiles, RpcLatencyPercentiles, RpcLatencyReport, RpcMethodLatency,
-    RpcStoreAdmissionLatency, SlowRpcCall,
+    RpcStoreAdmissionLatency, RpcStoreWriterHold, SlowRpcCall,
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::Store;
@@ -28,6 +28,7 @@ tokio::task_local! {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RequestTiming {
+    method: Option<&'static str>,
     ingress: Option<Instant>,
     pub(crate) wait: Duration,
     last_acquire: Duration,
@@ -45,12 +46,14 @@ pub(crate) struct StoreAdmissionTiming {
 }
 
 pub(crate) async fn measure_store_wait<F: Future>(
+    method: Option<&'static str>,
     ingress: Option<Instant>,
     work: F,
 ) -> (F::Output, RequestTiming) {
     STORE_TIMING
         .scope(
             Cell::new(RequestTiming {
+                method,
                 ingress,
                 ..RequestTiming::default()
             }),
@@ -146,7 +149,8 @@ pub(crate) struct StoreLock {
     last_write_faulted: AtomicBool,
     ordinary_waiter: Semaphore,
     owner_gate_waiters: Semaphore,
-    holds: Option<Mutex<BTreeMap<&'static Location<'static>, WriterHolds>>>,
+    holds: Mutex<BTreeMap<WriterSite, WriterHolds>>,
+    log_holds: bool,
     user_events: user_events::UserEventQueue,
     var_writes: Mutex<variable_writes::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -166,6 +170,9 @@ pub(crate) struct TaskControlJournal {
     pub(crate) progress: watch::Sender<()>,
 }
 
+// Both dimensions are fixed by the binary. Never key on request data.
+type WriterSite = (&'static str, &'static Location<'static>);
+
 #[derive(Default)]
 struct WriterHolds {
     duration: Histogram,
@@ -174,8 +181,10 @@ struct WriterHolds {
 
 pub(crate) struct StoreGuard<'a> {
     guard: Option<MutexGuard<'a, Store>>,
-    last_write_faulted: &'a AtomicBool,
-    sample: Option<(&'a StoreLock, &'static Location<'static>, Instant)>,
+    store: &'a StoreLock,
+    site: &'static Location<'static>,
+    acquired: Instant,
+    method: &'static str,
 }
 
 impl Deref for StoreGuard<'_> {
@@ -194,16 +203,20 @@ impl DerefMut for StoreGuard<'_> {
 
 impl Drop for StoreGuard<'_> {
     fn drop(&mut self) {
-        self.last_write_faulted
+        self.store
+            .last_write_faulted
             .store(self.is_write_faulted(), Ordering::Release);
-        if let Some((store, site, acquired)) = self.sample {
-            let hold = acquired.elapsed();
-            // Histogram allocation and contention must stay outside the writer.
-            drop(self.guard.take());
-            let mut sites = store.holds.as_ref().expect("enabled probe").lock_recover();
-            let sample = sites.entry(site).or_default();
+        let hold = self.acquired.elapsed();
+        // Keep aggregation and logging outside the writer.
+        drop(self.guard.take());
+        {
+            let mut sites = self.store.holds.lock_recover();
+            let sample = sites.entry((self.method, self.site)).or_default();
             sample.duration.record(hold);
             sample.total_us = sample.total_us.saturating_add(micros(hold));
+        }
+        if hold >= Duration::from_millis(10) {
+            crate::logging::record_slow_writer(self.method, self.site, micros(hold));
         }
     }
 }
@@ -215,9 +228,8 @@ impl StoreLock {
             writer: AsyncMutex::new(store),
             ordinary_waiter: Semaphore::new(1),
             owner_gate_waiters: Semaphore::new(8),
-            holds: std::env::var_os("SWARM_STORE_HOLD_TIMING")
-                .filter(|value| value == "1")
-                .map(|_| Mutex::default()),
+            holds: Mutex::default(),
+            log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
             user_events: user_events::UserEventQueue::default(),
             task_control_journal: TaskControlJournal::default(),
             var_writes: Mutex::default(),
@@ -238,8 +250,14 @@ impl StoreLock {
     ) -> StoreGuard<'a> {
         StoreGuard {
             guard: Some(guard),
-            last_write_faulted: &self.last_write_faulted,
-            sample: self.holds.as_ref().map(|_| (self, site, Instant::now())),
+            store: self,
+            site,
+            acquired: Instant::now(),
+            method: STORE_TIMING
+                .try_with(|timing| timing.get().method)
+                .ok()
+                .flatten()
+                .unwrap_or("background"),
         }
     }
 
@@ -319,23 +337,31 @@ impl StoreLock {
         Ok(self.guard(guard, Location::caller()))
     }
 
-    pub(crate) fn log_writer_holds(&self, policy: &eliot_core::SecretPolicy) {
-        let Some(holds) = &self.holds else {
-            return;
-        };
-        let report: Vec<_> = holds
+    fn writer_holds(&self) -> Vec<RpcStoreWriterHold> {
+        let mut report: Vec<_> = self
+            .holds
             .lock_recover()
             .iter()
-            .map(|(site, sample)| {
-                serde_json::json!({
-                    "site": site.to_string(),
-                    "hold_us": sample.duration.percentiles(),
-                    "max_us": sample.duration.max_us,
-                    "total_us": sample.total_us,
-                })
+            .map(|(&(method, site), sample)| RpcStoreWriterHold {
+                method: method.to_owned(),
+                site: site.to_string(),
+                hold_us: sample.duration.percentiles(),
+                max_us: sample.duration.max_us,
+                total_us: sample.total_us,
             })
             .collect();
-        crate::logging::record_writer_holds(policy, report);
+        report.sort_by_key(|row| std::cmp::Reverse(row.max_us));
+        report
+    }
+
+    pub(crate) fn log_writer_holds(
+        &self,
+        policy: &eliot_core::SecretPolicy,
+        report: &RpcLatencyReport,
+    ) {
+        if self.log_holds {
+            crate::logging::record_writer_holds(policy, &report.store_writer_holds);
+        }
     }
 }
 
@@ -410,7 +436,7 @@ impl RpcLatencies {
         window.push_back(sample);
     }
 
-    pub(crate) fn report(&self) -> RpcLatencyReport {
+    pub(crate) fn report(&self, store: &StoreLock) -> RpcLatencyReport {
         let now = Instant::now();
         // Release the shared lock before percentile calculation and ordering.
         let samples: Vec<_> = self
@@ -454,6 +480,7 @@ impl RpcLatencies {
         RpcLatencyReport {
             window_seconds: RPC_LATENCY_WINDOW_SECONDS,
             samples_per_method: RPC_LATENCY_SAMPLES_PER_METHOD,
+            store_writer_holds: store.writer_holds(),
             methods,
             slowest: slowest
                 .into_iter()
@@ -507,20 +534,13 @@ const FINE_BUCKETS: usize = 1000;
 const COARSE_BUCKETS: usize = 1980;
 const OVERFLOW: usize = FINE_BUCKETS + COARSE_BUCKETS + 1;
 
+#[derive(Default)]
 struct Histogram {
     count: u64,
     max_us: u64,
-    buckets: Box<[u64]>,
-}
-
-impl Default for Histogram {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            max_us: 0,
-            buckets: vec![0; OVERFLOW + 1].into_boxed_slice(),
-        }
-    }
+    // Grow only through the highest observed bucket, capped at OVERFLOW.
+    // Most lock sites use only the first few buckets.
+    buckets: Vec<u64>,
 }
 
 impl Histogram {
@@ -535,6 +555,9 @@ impl Histogram {
         };
         self.count += 1;
         self.max_us = self.max_us.max(us);
+        if bucket >= self.buckets.len() {
+            self.buckets.resize(bucket + 1, 0);
+        }
         self.buckets[bucket] += 1;
     }
 

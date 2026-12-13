@@ -298,7 +298,27 @@ pub(crate) fn record_counts(
     write_record(policy, code, &[], Some(counts), None, error)
 }
 
-pub(crate) fn record_writer_holds(policy: &SecretPolicy, sites: Vec<Value>) {
+/// Only registry names and static lock sites. The site also identifies
+/// background work and distinguishes multiple acquisitions in one RPC.
+pub(crate) fn record_slow_writer(
+    method: &'static str,
+    site: &'static std::panic::Location<'static>,
+    hold_us: u64,
+) {
+    write_record(
+        &SecretPolicy::default(),
+        "daemon.store_writer_slow",
+        &[("method", method), ("operation", &site.to_string())],
+        None,
+        Some(debug_detail(&[("hold_us", hold_us)])),
+        None,
+    );
+}
+
+pub(crate) fn record_writer_holds(
+    policy: &SecretPolicy,
+    sites: &[eliot_core::api::RpcStoreWriterHold],
+) {
     const SITES_PER_RECORD: usize = 64;
     let report = ulid::Ulid::generate().to_string();
     let parts = sites.len().div_ceil(SITES_PER_RECORD);

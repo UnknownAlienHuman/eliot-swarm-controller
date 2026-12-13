@@ -1792,7 +1792,12 @@ async fn serve_connection_with_write_timeout(
                     // nears the worker stack, and the disconnect select
                     // below must not grow this task's future further.
                     let handler = Box::pin(crate::rpc_latency::measure_store_wait(
-                        measured.then_some(handle_started.into_std()),
+                        latency_method.or_else(|| {
+                            eliot_core::api::discovery::method(&request.method).map(|m| m.name)
+                        }),
+                        // Collect admission percentiles for ordinary production
+                        // calls too. Only the wire timing reply is opt-in.
+                        latency_method.map(|_| handle_started.into_std()),
                         router.handle_rpc_with_log_context(&request, peer),
                     ));
                     // One connection carries one request. A preview watch

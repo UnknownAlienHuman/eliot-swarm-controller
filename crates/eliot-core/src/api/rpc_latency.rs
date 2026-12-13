@@ -15,6 +15,19 @@ pub struct RpcLatencyReport {
     /// All Store admissions timed through local RPC diagnostics since daemon start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub store_admission: Vec<RpcStoreAdmissionLatency>,
+    /// One sample per writer acquisition since startup, grouped by registered
+    /// RPC method (or background worker) and static lock site.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_writer_holds: Vec<RpcStoreWriterHold>,
+}
+
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcStoreWriterHold {
+    pub method: String,
+    pub site: String,
+    pub hold_us: RpcAdmissionPercentiles,
+    pub max_us: u64,
+    pub total_us: u64,
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

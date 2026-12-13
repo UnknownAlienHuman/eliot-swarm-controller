@@ -144,7 +144,7 @@ pub(super) fn has_restart_work_on(
 // adoption kept its generation. A process-loss SEND still needs an applied
 // Resume admitted after it.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
-    "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
+    "(((
        (((state = 'accepted' AND (principal = 'owner' OR verb = 'send'))
           OR (state = 'queued' AND verb = 'send')) AND parent_command IS NULL
         AND selector IS NULL
@@ -462,8 +462,9 @@ impl Store {
         validate_limit(limit)?;
         let (created_at, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
         let sql = format!(
-            "SELECT id, created_at, rowid FROM commands
-             WHERE (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
+            "SELECT id, created_at, rowid FROM commands INDEXED BY commands_unsettled_created
+             WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
+               AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
                AND (created_at, rowid) > (?1, ?2)
              ORDER BY created_at, rowid LIMIT ?3"
         );

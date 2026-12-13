@@ -1047,7 +1047,9 @@ impl Router {
             ));
         }
         let (mut store, admission) = self.lock_after_task_controls(false).await?;
-        let change = store.submit_task_verdict(scope, credential_digest, &request, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.submit_task_verdict(scope, credential_digest, &request, now_ms())
+        })?;
         drop(admission);
         let (_store, durability) = self.flush_task_controls(store).await;
         durability?;

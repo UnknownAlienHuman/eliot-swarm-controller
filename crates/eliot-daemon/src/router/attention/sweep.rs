@@ -249,15 +249,16 @@ async fn retained_losses(router: &Router, due: &mut Candidates) -> Result<()> {
 async fn scan_agents(router: &Router, scan: Scan, due: &mut Candidates) -> Result<()> {
     let mut after: Option<String> = None;
     loop {
-        let page = {
-            let store = router.inner.store.lock().await;
-            match scan {
+        let page = router
+            .read_snapshot(move |store| match scan {
                 Scan::Startup | Scan::Periodic => {
-                    store.list_attention_agents(after.as_deref(), PAGE_SIZE)?
+                    store.list_attention_agents(after.as_deref(), PAGE_SIZE)
                 }
-                Scan::Lagged => store.list_agents(after.as_deref(), PAGE_SIZE)?.0,
-            }
-        };
+                Scan::Lagged => store
+                    .list_agents(after.as_deref(), PAGE_SIZE)
+                    .map(|page| page.0),
+            })
+            .await?;
         let Some(last) = page.last() else {
             return Ok(());
         };

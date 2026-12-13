@@ -211,16 +211,16 @@ impl Router {
             }
             (status.markers.clone(), status.truncated)
         };
-        if request.rpc_latency {
-            self.inner.store.log_writer_holds(&policy);
-        }
+        let rpc_latency = request.rpc_latency.then(|| {
+            let report = self.inner.rpc_latencies.report(&self.inner.store);
+            self.inner.store.log_writer_holds(&policy, &report);
+            report
+        });
         let mut automation_tasks = self.inner.worker_tasks.lock_recover().clone();
         automation_tasks.push(self.inner.store.var_worker_status());
         RpcReply::encode(DaemonStatusResponse {
             boot_recovery: Some(self.boot_health()),
-            rpc_latency: request
-                .rpc_latency
-                .then(|| self.inner.rpc_latencies.report()),
+            rpc_latency,
             artifact_capacity: Some(artifact_capacity),
             owner_inbox,
             harness_checks,

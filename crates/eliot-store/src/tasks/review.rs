@@ -64,11 +64,13 @@ pub(crate) fn task_gate_event(
     )
 }
 
+// Keep Tasks before integration_steps in SQLite's join order. Only a review
+// with a reserved ticket needs a lookup of the exact step in its result.
 pub(super) const REBASED_REVIEW_RESERVATIONS: &str = "
     SELECT t.id,s.updated_at AS reserved_at,
            60000*json_extract(workflow.definition,'$.limits.review_ttl_min') AS ttl
     FROM tasks t
-    JOIN integration_steps s ON s.id=json_extract(t.result,'$.scope.op_id')
+    CROSS JOIN integration_steps s ON s.id=json_extract(t.result,'$.scope.op_id')
       AND s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
     JOIN accepted_definitions workflow ON workflow.kind='workflow'
       AND workflow.revision=json_extract(t.result,'$.workflow_rev')

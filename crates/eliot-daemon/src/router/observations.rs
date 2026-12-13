@@ -306,7 +306,7 @@ impl Router {
             .await
             .unwrap_or(((Vec::new(), true), ProjectCheckConfiguration::Unavailable));
         let response = HarnessDoctorResponse {
-            rpc_latency: Some(self.inner.rpc_latencies.report()),
+            rpc_latency: Some(self.inner.rpc_latencies.report(&self.inner.store)),
             harnesses,
             profile_command_issues,
             profile_cyber_access_program_issues: self.doctor_cyber_access_program_issues().await,
