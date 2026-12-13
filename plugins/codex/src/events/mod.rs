@@ -1238,6 +1238,12 @@ impl EventProcessor {
                 "Codex event source acknowledgement is unresolved",
             ));
         }
+        if let Some(failure) = &self.status.failure {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                format!("Codex event source failed before readiness: {failure}"),
+            ));
+        }
         self.native_scope = native_scope.clone();
         self.status.thread_id = Some(thread_id.clone());
         self.thread_model = effective["model"].as_str().map(str::to_owned);
@@ -1253,12 +1259,6 @@ impl EventProcessor {
         )
         .await?;
         self.status.ready = true;
-        if self.status.failure.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Codex event source is incomplete before readiness",
-            ));
-        }
         self.flush_buffer().await?;
         if self.status.failure.is_some() {
             return Err(Error::new(

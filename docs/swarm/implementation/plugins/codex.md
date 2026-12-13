@@ -12,6 +12,15 @@ On Windows with Codex 0.174.0, route qualification reads the effective managed S
 
 The Windows Task stand on Swarm `9aa9b7d54` observed Stop and PostCompact on the bound turn with Codex 0.174.0. Replaying one native completion frame retained one diagnostic and marked its count incomplete. A two-second timeout, nonzero exit, malformed output and disabled hooks all let the native turn complete. An unavailable pinned executable parked the Task in `blocked:route_qualification` before native dispatch. After requalification the same Attempt and session completed a new turn with callbacks enabled.
 
+**D4 readiness replay (Windows, 2026-12-12).** An inert peer acknowledged `source.gap` for `inert native frame lost`, leaving `status.failure` set and writes unblocked. The peer counted and acknowledged each `session.ready` sent through `events.put`. The Codex processor received the same control frame in both runs. The healthy control omitted the gap.
+
+```text
+Control::Ready { native_scope: "new", thread_id: "t1", effective: {"model":"fixture"} }
+87508bd66  failed=true  outcome=Err((Unknown, "Codex event source is incomplete before readiness")) session.ready=1 ready=true scope=new thread=Some("t1") model=Some("fixture")
+0cc911b4b  failed=true  outcome=Err((Unknown, "Codex event source failed before readiness: inert native frame lost; terminal outcome is unknown")) session.ready=0 ready=false scope=original thread=None model=None
+both       failed=false outcome=Ok(()) session.ready=1 ready=true scope=new thread=Some("t1") model=Some("fixture")
+```
+
 ## Контракт API
 
 **Upstream 09.12.2026.** Последний stable — [Codex 0.175.0](https://github.com/openai/codex/releases/tag/rust-v0.175.0), source `e238de1bcd1053af0d24da373a37391f5dd4df63`; 0.176 alpha не подменяет stable. Ни этот выпуск, ни текущий upstream main не переносят на себя запускную квалификацию hooks 0.174.0. [App-server](https://learn.chatgpt.com/docs/app-server) уже имеет thread/delete; особый CLI delete путь заменяется общим app-server вызовом при переносе всех callers и settlement; сам native процесс для операции может по-прежнему требоваться. Удаление и архивирование root затрагивают spawned descendants; успешный archive может не включать отдельного descendant. Учёт результатов ведётся по фактическим native эффектам, без предположения «один root = один artifact».
