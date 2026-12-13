@@ -72,8 +72,8 @@ pub(super) enum AssignMsg {
     LaunchOpened,
     ProfilePicked(ChoiceStamp, String),
     LaunchConfirmed(ChoiceStamp, String),
-    ReleaseOpened,
-    ReleaseConfirmed,
+    ReleaseOpened(String, i64),
+    ReleaseConfirmed(u64),
     /// An assignment mutation settled: the project, its ledger key, words.
     Settled(
         String,
@@ -110,7 +110,10 @@ pub(super) enum Dialog {
         project: String,
         profile: Option<String>,
     },
-    Release,
+    Release {
+        project: String,
+        epoch: i64,
+    },
     Transfer {
         project: String,
         successor: Option<Successor>,
@@ -158,7 +161,7 @@ pub(super) struct ManagerView {
     competing: Vec<String>,
     candidates: Vec<Candidate>,
     can_launch: bool,
-    can_release: bool,
+    release: Option<(String, i64)>,
     can_transfer: bool,
     busy: bool,
     outcome: Option<(String, bool)>,
@@ -346,12 +349,33 @@ impl DesktopApp {
                     context,
                 );
             }
-            AssignMsg::ReleaseOpened => self.assignment.dialog = Some(Dialog::Release),
-            AssignMsg::ReleaseConfirmed => {
-                self.assignment.dialog = None;
-                let Some(epoch) = self.assignment_epoch(&project) else {
+            AssignMsg::ReleaseOpened(shown_project, epoch) => {
+                if self.assignment.dialog.is_none()
+                    && shown_project == project
+                    && self.assignment_epoch(&project) == Some(epoch)
+                {
+                    self.assignment.dialog = Some(Dialog::Release {
+                        project: shown_project,
+                        epoch,
+                    });
+                }
+            }
+            AssignMsg::ReleaseConfirmed(dialog_epoch) => {
+                let Some(Dialog::Release {
+                    project: bound,
+                    epoch,
+                }) = &self.assignment.dialog
+                else {
                     return;
                 };
+                let epoch = *epoch;
+                if dialog_epoch != self.dialog.epoch
+                    || bound != &project
+                    || self.assignment_epoch(&project) != Some(epoch)
+                {
+                    return;
+                }
+                self.assignment.dialog = None;
                 let key = format!("{project}:release:{epoch}");
                 let request = |id: String| {
                     client::AssignmentChange::Release(ProjectAssignmentReleaseRequest {
@@ -1025,7 +1049,9 @@ impl DesktopApp {
                 && intent.is_none()
                 && group.conflicting_roots.is_empty()
                 && self.project_profiles(project).next().is_some(),
-            can_release: occupied && intent.is_none(),
+            release: assignment
+                .filter(|_| occupied && intent.is_none())
+                .map(|assignment| (project.to_owned(), assignment.epoch)),
             can_transfer: occupied && (active || intent.is_some()),
             busy,
             outcome: self.assignment.outcomes.get(project).cloned(),
@@ -1122,7 +1148,13 @@ impl DesktopApp {
                     tokens::layout::DIALOG_WIDTH,
                 )
             }
-            Dialog::Release => {
+            Dialog::Release {
+                project: bound,
+                epoch,
+            } => {
+                let dialog_epoch = self.dialog.epoch;
+                let current =
+                    bound.as_str() == project && self.assignment_epoch(project) == Some(*epoch);
                 let manager = self
                     .assignment_of(project)
                     .and_then(|assignment| assignment.manager.as_ref())
@@ -1144,10 +1176,10 @@ impl DesktopApp {
                     View::from(
                         controls::destructive()
                             .element_ref(&self.dialog.primary)
-                            .is_enabled(!busy)
+                            .is_enabled(!busy && current)
                             .automation_name(format!("Release {manager}"))
                             .on_click(context.message(Message::Project(ProjectMsg::Assign(
-                                AssignMsg::ReleaseConfirmed,
+                                AssignMsg::ReleaseConfirmed(dialog_epoch),
                             ))))
                             .content(controls::label("Release")),
                     ),
@@ -1723,13 +1755,15 @@ pub(super) fn summary_panel(
                 .content(controls::label(label)),
         ));
     }
-    if manager.can_release {
+    if let Some((project, epoch)) = &manager.release {
         actions.push(KeyedView::new(
             format!("release:{}", manager.busy),
             controls::text_button()
                 .is_enabled(!manager.busy)
                 .automation_name("Release the manager")
-                .on_click(context.message(assign(AssignMsg::ReleaseOpened)))
+                .on_click(
+                    context.message(assign(AssignMsg::ReleaseOpened(project.clone(), *epoch))),
+                )
                 .content(controls::label("Release…")),
         ));
     }
