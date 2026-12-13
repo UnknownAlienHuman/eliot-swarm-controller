@@ -2172,6 +2172,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/plugin_host/host/"
+fate = "rewrite"
+stage = 6
+target = "runtime.md"
+take = "Preserve generation-bound launch, command validation, process custody, redaction and source settlement across the Runtime migration."
+why = "The modules extracted from host.rs share its authority boundary and rewrite fate. More specific file entries retain their own decisions."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/actor.rs"
 fate = "rewrite"
 stage = 6
