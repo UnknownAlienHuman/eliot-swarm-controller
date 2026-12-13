@@ -338,8 +338,7 @@ impl WorkspaceManager {
         commit: &str,
     ) -> Result<Option<NewerMainCommits>> {
         let git = GitProbe::new()?;
-        let mut tips = Vec::new();
-        for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
+        let probe = async |reference: &str| {
             let main = git
                 .workspace_command(
                     root,
@@ -348,7 +347,7 @@ impl WorkspaceManager {
                 )
                 .await?;
             if main.code != 0 {
-                continue;
+                return Ok(None);
             }
             let main = std::str::from_utf8(&main.stdout).unwrap_or_default().trim();
             if !eliot_core::api::is_git_oid(main) {
@@ -365,7 +364,7 @@ impl WorkspaceManager {
                 )
                 .await?;
             if common.code == 1 {
-                continue;
+                return Ok(None);
             }
             if common.code != 0 {
                 return Err(problem(
@@ -383,7 +382,7 @@ impl WorkspaceManager {
                 ));
             }
             if common == base_oid {
-                continue;
+                return Ok(None);
             }
             let newer = git
                 .workspace_command(
@@ -393,13 +392,26 @@ impl WorkspaceManager {
                 )
                 .await?;
             match newer.code {
-                0 => tips.push(common.to_owned()),
-                1 => {}
-                _ => {
-                    return Err(problem(
-                        ErrorCode::Unavailable,
-                        "Task result frozen-base ancestry could not be verified",
-                    ));
+                0 => Ok(Some(common.to_owned())),
+                1 => Ok(None),
+                _ => Err(problem(
+                    ErrorCode::Unavailable,
+                    "Task result frozen-base ancestry could not be verified",
+                )),
+            }
+        };
+        let mut tips = Vec::new();
+        for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
+            match probe(reference).await {
+                Ok(Some(tip)) => tips.push(tip),
+                Ok(None) => {}
+                Err(error) if tips.is_empty() => return Err(error),
+                // A later failure makes the list incomplete but cannot undo a proven rejection.
+                Err(_) => {
+                    return Ok(Some(NewerMainCommits {
+                        tips,
+                        history: None,
+                    }));
                 }
             }
         }
