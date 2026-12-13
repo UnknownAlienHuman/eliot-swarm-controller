@@ -1060,7 +1060,49 @@ fn rate(previous: &Sample, current: &Sample) -> (Option<f64>, bool) {
     (percent, changed)
 }
 
-/// Selected-Agent detail read.
+/// Which auxiliary reads are still due for a generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetailParts {
+    usage: bool,
+    diagnosis: bool,
+    mail: bool,
+}
+
+impl DetailParts {
+    const ALL: Self = Self {
+        usage: true,
+        diagnosis: true,
+        mail: true,
+    };
+
+    fn due(generation: i64, cached: Option<(i64, Self)>) -> Self {
+        match cached {
+            Some((previous, retry)) if previous == generation => retry,
+            _ => Self::ALL,
+        }
+    }
+}
+
+/// One refresh. None means a successful read was reused.
+#[derive(Clone, Debug)]
+pub struct DetailUpdate {
+    agent: AgentGetResponse,
+    usage: Option<Result<UsageSummaryResponse, String>>,
+    diagnosis: Option<Result<DiagnoseResponse, String>>,
+    mail: Option<Result<eliot_core::api::MailInboxResponse, String>>,
+}
+
+impl DetailUpdate {
+    fn failures(&self) -> DetailParts {
+        DetailParts {
+            usage: matches!(self.usage, Some(Err(_))),
+            diagnosis: matches!(self.diagnosis, Some(Err(_))),
+            mail: matches!(self.mail, Some(Err(_))),
+        }
+    }
+}
+
+/// Selected-Agent details for display, including last successful values.
 #[derive(Clone, Debug)]
 pub struct DetailRead {
     pub agent: AgentGetResponse,
@@ -1068,23 +1110,25 @@ pub struct DetailRead {
     pub diagnosis: Result<DiagnoseResponse, String>,
     /// The Agent's unread mail (`mail.inbox`; reading marks nothing).
     pub mail: Result<eliot_core::api::MailInboxResponse, String>,
-    /// Usage and diagnosis were read this time (a selection change); else
-    /// the last ones of the same generation stay.
-    pub fresh: bool,
 }
 
 /// Last successful reads of the selected Agent and its supplemental data.
 #[derive(Clone, Debug)]
 pub struct CachedDetail {
     pub read: DetailRead,
+    retry: DetailParts,
     identity_ms: i64,
     usage_ms: i64,
     diagnosis_ms: i64,
+    mail_ms: i64,
 }
 
 impl CachedDetail {
     pub fn oldest_read_ms(&self) -> i64 {
-        self.identity_ms.min(self.usage_ms).min(self.diagnosis_ms)
+        self.identity_ms
+            .min(self.usage_ms)
+            .min(self.diagnosis_ms)
+            .min(self.mail_ms)
     }
 }
 
@@ -1142,7 +1186,7 @@ pub struct MonitorSnapshot {
     pub counts: Vec<(AgentState, Result<usize, String>)>,
     /// The stopped rows, when this refresh read them.
     pub stopped: Option<Result<AgentListResponse, String>>,
-    pub detail: Option<Result<DetailRead, String>>,
+    pub detail: Option<Result<DetailUpdate, String>>,
     /// The Agents tab's tree, when this refresh read it.
     pub tree: Option<(String, Result<AgentListResponse, String>)>,
     /// `swarm why` summaries of the lost or failed generations it read.
@@ -1170,10 +1214,7 @@ impl MonitorSnapshot {
             || self.losses.iter().any(|(_, summary)| summary.is_err())
             || match &self.detail {
                 Some(Err(_)) => true,
-                Some(Ok(read)) => {
-                    read.fresh
-                        && (read.usage.is_err() || read.diagnosis.is_err() || read.mail.is_err())
-                }
+                Some(Ok(read)) => read.failures() != DetailParts::default(),
                 None => false,
             }
     }
@@ -1866,18 +1907,21 @@ impl Monitor {
         self.read_at_ms = Some(read_at_ms);
     }
 
-    /// The cached generation for this exact selection unless a new read was requested.
-    pub fn cached_detail_generation(&self, selected: Option<&str>, force: bool) -> Option<i64> {
+    /// Only reuse successes for this exact selection unless a new read was requested.
+    pub fn cached_detail_generation(
+        &self,
+        selected: Option<&str>,
+        force: bool,
+    ) -> Option<(i64, DetailParts)> {
         self.detail
             .as_ref()
-            .map(|detail| &detail.read.agent.agent)
-            .filter(|agent| !force && selected == Some(agent.id.as_str()))
-            .map(|agent| agent.generation)
+            .filter(|detail| !force && selected == Some(detail.read.agent.agent.id.as_str()))
+            .map(|detail| (detail.read.agent.agent.generation, detail.retry))
     }
 
-    fn take_detail(&mut self, result: Result<DetailRead, String>, read_at_ms: i64) {
+    fn take_detail(&mut self, result: Result<DetailUpdate, String>, read_at_ms: i64) {
         self.detail_errors.clear();
-        let mut read = match result {
+        let read = match result {
             Ok(read) => read,
             Err(error) => {
                 self.detail_errors.push(error);
@@ -1897,49 +1941,54 @@ impl Monitor {
             last.read.agent.agent.id == identity.id
                 && last.read.agent.agent.generation == identity.generation
         });
-        let (mut usage_ms, mut diagnosis_ms) = (read_at_ms, read_at_ms);
-        if !read.fresh {
-            // Not read this time: the last ones of this generation stay.
-            if let Some(last) = previous {
-                read.usage = last.read.usage;
-                read.diagnosis = last.read.diagnosis;
-                read.mail = last.read.mail;
-                usage_ms = last.usage_ms;
-                diagnosis_ms = last.diagnosis_ms;
-            }
-            self.detail = Some(CachedDetail {
-                read,
-                identity_ms: read_at_ms,
-                usage_ms,
-                diagnosis_ms,
-            });
-            return;
-        }
-        if let Err(error) = &read.usage {
-            self.detail_errors.push(format!("usage: {error}"));
-        }
-        if let Err(error) = &read.diagnosis {
-            self.detail_errors.push(format!("diagnosis: {error}"));
-        }
-        if let Err(error) = &read.mail {
-            self.detail_errors.push(format!("mail: {error}"));
-        }
-        if let Some(last) = previous {
-            if read.usage.is_err() && last.read.usage.is_ok() {
-                read.usage = last.read.usage;
-                usage_ms = last.usage_ms;
-            }
-            if read.diagnosis.is_err() && last.read.diagnosis.is_ok() {
-                read.diagnosis = last.read.diagnosis;
-                diagnosis_ms = last.diagnosis_ms;
-            }
-        }
+        // Decide what to retry before restoring any older values for display.
+        let retry = read.failures();
+        let (usage, diagnosis, mail) = previous
+            .map(|last| {
+                (
+                    Some((last.read.usage, last.usage_ms)),
+                    Some((last.read.diagnosis, last.diagnosis_ms)),
+                    Some((last.read.mail, last.mail_ms)),
+                )
+            })
+            .unwrap_or_default();
+        let errors = &mut self.detail_errors;
+        let (usage, usage_ms) = merge_detail_part("usage", read.usage, usage, read_at_ms, errors);
+        let (diagnosis, diagnosis_ms) =
+            merge_detail_part("diagnosis", read.diagnosis, diagnosis, read_at_ms, errors);
+        let (mail, mail_ms) = merge_detail_part("mail", read.mail, mail, read_at_ms, errors);
         self.detail = Some(CachedDetail {
-            read,
+            read: DetailRead {
+                agent: read.agent,
+                usage,
+                diagnosis,
+                mail,
+            },
+            retry,
             identity_ms: read_at_ms,
             usage_ms,
             diagnosis_ms,
+            mail_ms,
         });
+    }
+}
+
+fn merge_detail_part<T>(
+    name: &str,
+    update: Option<Result<T, String>>,
+    previous: Option<(Result<T, String>, i64)>,
+    now: i64,
+    errors: &mut Vec<String>,
+) -> (Result<T, String>, i64) {
+    match update {
+        Some(Ok(value)) => (Ok(value), now),
+        Some(Err(error)) => {
+            errors.push(format!("{name}: {error}"));
+            previous
+                .filter(|(value, _)| value.is_ok())
+                .unwrap_or((Err(error), now))
+        }
+        None => previous.expect("only cached Details can skip a read"),
     }
 }
 
@@ -1953,30 +2002,21 @@ type ReadFuture<'a> = Pin<Box<dyn Future<Output = Read> + 'a>>;
 enum Read {
     Fleet(Result<(AgentListResponse, Vec<client::RowNote>), String>),
     Stopped(Result<AgentListResponse, String>),
-    Detail(Box<Result<DetailRead, String>>),
+    Detail(Box<Result<DetailUpdate, String>>),
     Tree(String, Result<AgentListResponse, String>),
     Loss((String, i64), Result<DiagnoseResponse, String>),
     Cancelled,
 }
 
-async fn detail_after_agent_read<F>(
-    read: AgentGetResponse,
-    cached_generation: Option<i64>,
-    read_auxiliary: impl FnOnce(AgentGetResponse) -> F,
-) -> Read
-where
-    F: Future<Output = Read>,
-{
-    if cached_generation == Some(read.agent.generation) {
-        return Read::Detail(Box::new(Ok(DetailRead {
-            agent: read,
-            usage: Err(String::new()),
-            diagnosis: Err(String::new()),
-            mail: Err(String::new()),
-            fresh: false,
-        })));
+async fn read_detail_part<T>(
+    due: bool,
+    read: impl Future<Output = eliot_core::Result<T>>,
+) -> Option<Result<T, String>> {
+    if due {
+        Some(read.await.map_err(|error| error.to_string()))
+    } else {
+        None
     }
-    read_auxiliary(read).await
 }
 
 /// The attention reports after `cursor` (or, on the first read, from
@@ -2120,9 +2160,8 @@ pub struct RefreshPlan {
     /// The Agents page shows: read the fleet and (now and then) the stopped rows.
     pub fleet: bool,
     pub selected: Option<String>,
-    /// Generation whose auxiliary detail is cached for `selected`;
-    /// `None` forces a full read.
-    pub cached_detail_generation: Option<i64>,
+    /// Cached generation and pending retries for `selected`. None forces a full read.
+    pub cached_detail_generation: Option<(i64, DetailParts)>,
     pub stopped: bool,
     /// Lost or failed generations whose loss origin to read.
     pub losses: Vec<(String, i64)>,
@@ -2180,34 +2219,27 @@ pub async fn refresh(
                 Ok(read) => read,
                 Err(error) => return Read::Detail(Box::new(Err(error.to_string()))),
             };
-            detail_after_agent_read(read, cached_detail_generation, |read| async move {
-                if cancelled() {
-                    return Read::Cancelled;
-                }
-                let usage = client::usage_summary(data_dir, &agent)
-                    .await
-                    .map_err(|error| error.to_string());
-                if cancelled() {
-                    return Read::Cancelled;
-                }
-                let diagnosis = client::diagnose(data_dir, &agent)
-                    .await
-                    .map_err(|error| error.to_string());
-                if cancelled() {
-                    return Read::Cancelled;
-                }
-                let mail = client::mail_inbox(data_dir, &agent, MAIL_ROWS)
-                    .await
-                    .map_err(|error| error.to_string());
-                Read::Detail(Box::new(Ok(DetailRead {
-                    agent: read,
-                    usage,
-                    diagnosis,
-                    mail,
-                    fresh: true,
-                })))
-            })
-            .await
+            let due = DetailParts::due(read.agent.generation, cached_detail_generation);
+            if cancelled() {
+                return Read::Cancelled;
+            }
+            let usage = read_detail_part(due.usage, client::usage_summary(data_dir, &agent)).await;
+            if cancelled() {
+                return Read::Cancelled;
+            }
+            let diagnosis =
+                read_detail_part(due.diagnosis, client::diagnose(data_dir, &agent)).await;
+            if cancelled() {
+                return Read::Cancelled;
+            }
+            let mail =
+                read_detail_part(due.mail, client::mail_inbox(data_dir, &agent, MAIL_ROWS)).await;
+            Read::Detail(Box::new(Ok(DetailUpdate {
+                agent: read,
+                usage,
+                diagnosis,
+                mail,
+            })))
         }));
     }
     if let Some(root) = tree {
@@ -2358,24 +2390,43 @@ mod monitor_detail_refresh_tests {
         serde_json::from_value(response).unwrap()
     }
 
-    fn auxiliary(read: AgentGetResponse) -> Read {
-        Read::Detail(Box::new(Ok(DetailRead {
+    fn auxiliary(read: AgentGetResponse) -> DetailUpdate {
+        let subtotal = json!({"supplied": 0, "missing": 0, "complete": true});
+        let usage = serde_json::from_value(json!({
+            "scope": {}, "agents_included": 1, "generations_included": 1,
+            "truncated": false, "history_complete": true, "history_reason": "fixture",
+            "pruned_through": 0,
+            "turns": {
+                "turns_counted": 0, "turns_without_usage": 0, "turns_unknown_excluded": 0,
+                "turns_running_excluded": 0, "turns_missing": eliot_core::api::TurnCounterMissing::default(),
+                "by_scope": []
+            },
+            "sessions": {
+                "snapshots": 0, "generations_without_snapshot": 1,
+                "cumulative_tokens": {
+                    "input_tokens": subtotal, "output_tokens": subtotal,
+                    "cache_read_tokens": subtotal, "cache_write_tokens": subtotal
+                },
+                "cost_by_unit": [], "snapshots_without_cost": 0,
+                "context_occupancy_supplied": 0, "context_capacity_supplied": 0
+            }
+        })).unwrap();
+        DetailUpdate {
             agent: read,
-            usage: Err("not needed in fixture".to_owned()),
-            diagnosis: Err("not needed in fixture".to_owned()),
-            mail: Ok(eliot_core::api::MailInboxResponse {
+            usage: Some(Ok(usage)),
+            diagnosis: Some(Ok(serde_json::from_value(json!({
+                "target": "fixture-agent", "summary": "healthy", "steps": []
+            }))
+            .unwrap())),
+            mail: Some(Ok(eliot_core::api::MailInboxResponse {
                 deliveries: vec![],
                 next: None,
-            }),
-            fresh: true,
-        })))
+            })),
+        }
     }
 
-    fn apply_detail(monitor: &mut Monitor, reply: Read, at: i64) {
-        let Read::Detail(detail) = reply else {
-            panic!("expected agent detail fixture");
-        };
-        monitor.take_detail(*detail, at);
+    fn apply_detail(monitor: &mut Monitor, reply: DetailUpdate, at: i64) {
+        monitor.take_detail(Ok(reply), at);
         monitor.retire_older_incidents();
     }
 
@@ -2432,39 +2483,59 @@ mod monitor_detail_refresh_tests {
         let selected = Some("fixture-agent");
         apply_detail(&mut monitor, auxiliary(agent_read(7)), 10);
         assert!(monitor.rows.is_empty());
-        assert_eq!(monitor.cached_detail_generation(selected, false), Some(7));
+        let cached = monitor.cached_detail_generation(selected, false);
+        assert_eq!(cached, Some((7, DetailParts::default())));
         assert_eq!(monitor.cached_detail_generation(Some("other"), false), None);
         assert_eq!(monitor.cached_detail_generation(selected, true), None);
 
-        let mut calls = 0;
-        let generation_eight = detail_after_agent_read(
-            agent_read(8),
-            monitor.cached_detail_generation(selected, false),
-            |read| {
-                calls += 1;
-                std::future::ready(auxiliary(read))
-            },
-        )
-        .await;
-        assert_eq!(calls, 1);
+        assert_eq!(DetailParts::due(8, cached), DetailParts::ALL);
+        let mut generation_eight = auxiliary(agent_read(8));
+        let mail = generation_eight.mail.take().unwrap().unwrap();
+        generation_eight.mail = Some(Err("offline".to_owned()));
         apply_detail(&mut monitor, generation_eight, 20);
         let detail = monitor.detail.as_ref().unwrap();
         assert_eq!(detail.read.agent.agent.generation, 8);
-        assert!(detail.read.mail.is_ok());
+        assert!(detail.read.mail.is_err());
+        assert_eq!(monitor.detail_errors, ["mail: offline"]);
         assert_eq!(detail.usage_ms, 20);
 
-        let same_generation = detail_after_agent_read(
-            agent_read(8),
-            monitor.cached_detail_generation(selected, false),
-            |_| async {
-                panic!("same-generation detail must not read auxiliary data");
-            },
-        )
-        .await;
-        apply_detail(&mut monitor, same_generation, 30);
+        let due = DetailParts::due(8, monitor.cached_detail_generation(selected, false));
+        let retry = DetailUpdate {
+            agent: agent_read(8),
+            usage: read_detail_part(due.usage, async { panic!("usage already succeeded") }).await,
+            diagnosis: read_detail_part(due.diagnosis, async {
+                panic!("diagnosis already succeeded")
+            })
+            .await,
+            mail: read_detail_part(due.mail, async { Ok(mail) }).await,
+        };
+        apply_detail(&mut monitor, retry, 30);
         let detail = monitor.detail.as_ref().unwrap();
         assert!(detail.read.mail.is_ok());
+        assert!(monitor.detail_errors.is_empty());
         assert_eq!(detail.identity_ms, 30);
         assert_eq!(detail.usage_ms, 20);
+        assert_eq!(detail.diagnosis_ms, 20);
+        assert_eq!(detail.mail_ms, 30);
+        assert_eq!(
+            DetailParts::due(8, monitor.cached_detail_generation(selected, false)),
+            DetailParts::default()
+        );
+
+        // A failed forced read can show the old value, but must still retry.
+        let mut forced = auxiliary(agent_read(8));
+        forced.usage = Some(Err("timeout".to_owned()));
+        apply_detail(&mut monitor, forced, 40);
+        let detail = monitor.detail.as_ref().unwrap();
+        assert!(detail.read.usage.is_ok());
+        assert_eq!(detail.oldest_read_ms(), 20);
+        assert_eq!(monitor.detail_errors, ["usage: timeout"]);
+        assert_eq!(
+            detail.retry,
+            DetailParts {
+                usage: true,
+                ..Default::default()
+            }
+        );
     }
 }
