@@ -1226,7 +1226,7 @@ pub fn reduce_task_execution(
                     state.status = TaskStatus::Done;
                     state.held_reason = None;
                 }
-                (IntegrationTaskOutcome::LeaseLost, false)
+                (IntegrationTaskOutcome::LeaseLost, _)
                 | (IntegrationTaskOutcome::NotSent, true) => {
                     state.status = TaskStatus::Queued;
                     state.held_reason = None;
@@ -1248,11 +1248,6 @@ pub fn reduce_task_execution(
                 }
                 (IntegrationTaskOutcome::Unknown, true)
                 | (IntegrationTaskOutcome::NotSent, false) => {}
-                (IntegrationTaskOutcome::LeaseLost, true) => {
-                    return Err(invalid_transition(
-                        "A confirmed lease rejection must belong to the active send",
-                    ));
-                }
             }
         }
         TaskExecutionEvent::InfraFixed { previous, resume } => {
