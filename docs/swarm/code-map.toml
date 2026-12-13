@@ -2311,8 +2311,8 @@ path = "crates/eliot-daemon/src/router.rs"
 fate = "keep"
 stage = 1
 target = "daemon.md"
-take = "матч диспетчера генерируется из METHODS (router.rs:894-1152); на этапе 6 убрать убийство групп при рестарте (1335-1340)"
-why = "реестр METHODS уже покрывает матч диспетчера; сам файл остаётся"
+take = "Router module wiring and re-exports. The METHODS dispatcher lives in router/rpc.rs and restart handling in router/restart.rs."
+why = "Keep the daemon router as the single entry point for its submodules."
 src = "checked"
 edits = [
   { stage = 12, what = "P1/P2: give each migrated operation immutable input and only its existing Store, Runtime and Workspace dependencies. Stop passing the whole RouterInner into that operation; retain the same compound Store transaction and post-COMMIT dispatch, without a new service container.", refs = ["crates/eliot-daemon/src/router.rs:250-341", "crates/eliot-daemon/src/rpc_latency.rs:135-295"], symbols = ["RouterInner", "StoreGuard"] },
@@ -2350,6 +2350,105 @@ edits = [
   { stage = 5, what = "Relocate Agent launch validation, Goal freeze and Workspace check locks with the retained worker.", refs = ["crates/eliot-daemon/src/router.rs:47", "crates/eliot-daemon/src/router.rs:81", "crates/eliot-daemon/src/router.rs:308", "crates/eliot-daemon/src/router.rs:868", "crates/eliot-daemon/src/router.rs:3800", "crates/eliot-daemon/src/router.rs:8842", "crates/eliot-daemon/src/router.rs:9569"], symbols = ["project_checks", "run_project_checks", "freeze_launch_goal", "validate_launch_inputs", "workspace_check_locks"] },
   { stage = 7, what = "Retire growth-only advisory projections in Agent reads.", refs = ["crates/eliot-daemon/src/router.rs:6157", "crates/eliot-daemon/src/router.rs:6208", "crates/eliot-daemon/src/router.rs:6259", "crates/eliot-daemon/src/router.rs:6461", "crates/eliot-daemon/src/router.rs:6468"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/events.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Event filtering, bounded replay and subscriptions."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/observations.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Provider holds, harness diagnostics, usage and maintenance RPCs."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/projects.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Project registration, discovery, workspace views and guards."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/recovery.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Workspace and accepted-command recovery, retained resume validation and boot workers."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/restart.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Shutdown admission, restart leases and update-stop recovery. At stage 6 replace restart-time process group termination with Runtime detach and reattach."
+why = "The router coordinates shutdown and restart admission."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/rpc.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Typed dispatch from METHODS, authorization, owner submissions and wire validation."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/session_reads.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Command readback, turn previews, session discovery and adoption checks."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/settlement.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Command settlement, event publication and unknown-turn masking."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/state.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Router state, construction, progress and worker health."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/task_facts.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Task fact intake and the native Stop callback."
+why = "Part of the existing daemon router."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/wait.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Wait snapshots, result encoding and shared long polling."
+why = "Part of the existing daemon router."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/agent_reads.rs"

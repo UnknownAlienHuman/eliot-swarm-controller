@@ -1,0 +1,823 @@
+use super::*;
+use eliot_core::api::{DaemonShutdownRequest, DaemonShutdownResponse, ShutdownMode};
+
+const RESTART_LEASE: Duration = Duration::from_secs(120);
+const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
+const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
+
+impl RestartLease {
+    fn new(id: String, drain_seconds: Option<u64>) -> Self {
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            + drain_seconds.map_or(RESTART_LEASE, |seconds| {
+                Duration::from_secs(seconds)
+                    + command_verbs::update_stop_settle_wait()
+                    + RESTART_SEAL_GRACE
+            });
+        Self {
+            id,
+            lossless: drain_seconds.is_some(),
+            expires: (now + RESTART_LEASE).min(deadline),
+            deadline,
+        }
+    }
+
+    fn refresh(&mut self, now: tokio::time::Instant) {
+        if self.lossless && now < self.expires {
+            self.expires = (now + RESTART_LEASE).min(self.deadline);
+        }
+    }
+}
+
+impl Router {
+    pub(super) async fn rpc_restart_status(
+        &self,
+        params: RpcParams<'_, eliot_core::api::DaemonRestartStatusRequest>,
+    ) -> Result<RpcReply<eliot_core::api::DaemonRestartStatusResponse>> {
+        let request = params.decode()?;
+        let response = self.restart_status(&request.restart_id)?;
+        RpcReply::encode_internal(response, "restart status could not be encoded")
+    }
+
+    pub(crate) fn response_finished(&self, shutdown_requested: bool) {
+        if shutdown_requested && self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            self.inner.shutdown_ready.store(true, Ordering::SeqCst);
+        }
+        self.signal_progress();
+    }
+
+    pub(crate) async fn request_force(&self) {
+        self.inner.plugin_host.close_discovery_admission();
+        let _store = self.inner.store.lock().await;
+        self.inner.mode.store(MODE_FORCE, Ordering::SeqCst);
+        self.inner.workspaces.close_startup_admission();
+        self.inner.plugin_host.close_startup_admission();
+        self.inner.operation_cancellation.send_replace(true);
+        self.inner.shutdown_ready.store(true, Ordering::SeqCst);
+        drop(_store);
+        self.signal_progress();
+    }
+
+    pub(crate) fn is_force_requested(&self) -> bool {
+        self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE
+    }
+
+    pub(crate) fn is_restart_requested(&self) -> bool {
+        self.inner.mode.load(Ordering::SeqCst) == MODE_RESTART
+    }
+
+    pub(crate) async fn stop_for_restart(&self) {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
+            && let Some(attempt) = self.inner.plugin_host.planned_restart_attempt()
+            && let Err(error) =
+                crate::platform::unix::supervisor::commit_update(&self.inner.data_root, &attempt)
+                    .await
+        {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.container_update_handoff_failed",
+                &[],
+                Some(&error),
+            );
+        }
+        self.inner.workspaces.stop_all(true).await;
+        self.inner.plugin_host.force_all(true).await;
+    }
+
+    /// Arm only after the restart receipt commits. An independent thread
+    /// can enforce the exit bound even if worker or reply shutdown stalls.
+    fn prepare_restart_exit_watchdog(&self) -> Result<std::sync::mpsc::Sender<()>> {
+        let (commit, armed) = std::sync::mpsc::channel();
+        #[cfg(target_os = "linux")]
+        let groups = self.inner.plugin_host.restart_groups();
+        std::thread::Builder::new()
+            .name("swarm-restart-exit".to_owned())
+            .spawn(move || {
+                if armed.recv().is_err() {
+                    return;
+                }
+                // Leave time for the update client's independent 120s exit check.
+                std::thread::sleep(Duration::from_secs(110));
+                #[cfg(target_os = "linux")]
+                for group in groups {
+                    let _ = crate::platform::unix::terminate_process_group(&group);
+                }
+                // Windows closes the daemon's kill-on-close Job handles on exit.
+                // The sealed Store is reopened only by the replacement process.
+                std::process::exit(1);
+            })
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::RestartWatchdog,
+                    format!("start restart exit watchdog: {error}"),
+                )
+            })?;
+        Ok(commit)
+    }
+
+    pub(crate) async fn should_exit(&self) -> Result<bool> {
+        match self.inner.mode.load(Ordering::SeqCst) {
+            MODE_FORCE | MODE_RESTART => Ok(self.inner.shutdown_ready.load(Ordering::SeqCst)),
+            MODE_DRAIN if self.inner.shutdown_ready.load(Ordering::SeqCst) => {
+                // The exit gate repeats the bounded status checks so a
+                // blocker omitted from the response cannot end the drain.
+                Ok(self.status_blockers().await?.is_empty()
+                    && !self.inference_workers_active()
+                    && self.inner.cleanup_worker.lock_recover().is_none())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) async fn force_owned_processes(&self) {
+        self.stop_inference_workers().await;
+        self.inner.mode.fetch_max(MODE_FORCE, Ordering::SeqCst);
+        self.inner.operation_cancellation.send_replace(true);
+        self.inner.workspaces.stop_all(true).await;
+        self.inner.plugin_host.force_all(false).await;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut progress = self.progress_receiver();
+        let _ = timeout_at(deadline, async {
+            while self.inner.cleanup_worker.lock_recover().is_some() {
+                progress.changed().await?;
+            }
+            Ok::<(), tokio::sync::watch::error::RecvError>(())
+        })
+        .await;
+    }
+
+    pub(crate) fn background_admission_open(&self) -> bool {
+        self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
+    }
+
+    pub(super) async fn shutdown(
+        &self,
+        params: RpcParams<'_, eliot_core::api::DaemonShutdownRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::DaemonShutdownResponse>> {
+        require_owner(principal)?;
+        let request: DaemonShutdownRequest = params.decode()?;
+        request.validate()?;
+        let mode = request.mode;
+        if matches!(
+            mode,
+            ShutdownMode::PrepareRestart | ShutdownMode::CancelRestart | ShutdownMode::Restart
+        ) {
+            return self.restart_shutdown(request, principal).await;
+        }
+        let id = request.id.to_owned();
+        // Drain is a pure read-side report: no effects run before the
+        // shutdown-ID claim, so an exact retry replays the retained reply
+        // with no duplicate effects to guard.
+        let result = if mode == ShutdownMode::Force {
+            DaemonShutdownResponse {
+                state: CommandState::Dispatched,
+                mode,
+                blockers: None,
+                drain: None,
+                store_write_faulted: None,
+            }
+        } else {
+            let (blockers, drain) = self.blockers_and_drain().await?;
+            DaemonShutdownResponse {
+                state: if blockers.is_empty() {
+                    CommandState::Applied
+                } else {
+                    CommandState::Dispatched
+                },
+                mode,
+                blockers: Some(blockers),
+                drain: Some(drain),
+                store_write_faulted: None,
+            }
+        };
+        let result = serde_json::to_value(result)
+            .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))?;
+        let write = {
+            let mut store = self.inner.store.lock().await;
+            if matches!(
+                self.inner.mode.load(Ordering::SeqCst),
+                MODE_QUIESCE | MODE_RESTART
+            ) {
+                return Err(Error::new(
+                    ErrorCode::OperatorBusy,
+                    "a planned restart owns daemon admission",
+                ));
+            }
+            let payload = json!({"mode": mode.as_str()});
+            let write = match store.record_write(
+                &id,
+                &principal_name(principal),
+                "daemon.shutdown",
+                &payload,
+                &result,
+                now_ms(),
+            ) {
+                Ok(write) => Some(write.result),
+                Err(_error) if mode == ShutdownMode::Force && store.is_write_faulted() => None,
+                Err(error) => return Err(error),
+            };
+            // Command and trigger admissions serialize their final mode check
+            // under this same writer guard.
+            self.inner.mode.fetch_max(
+                if mode == ShutdownMode::Force {
+                    MODE_FORCE
+                } else {
+                    MODE_DRAIN
+                },
+                Ordering::SeqCst,
+            );
+            self.inner.shutdown_ready.store(false, Ordering::SeqCst);
+            // The Owner asked: a desktop must not start this daemon again
+            // on its own (a crash leaves no marker and is restarted).
+            if let Err(error) = crate::platform::data_dir::mark_owner_stop(&self.inner.data_root) {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.owner_stop_mark_failed",
+                    &[
+                        ("principal", diagnostic_principal(principal).as_str()),
+                        ("method", "daemon.shutdown"),
+                    ],
+                    Some(&error),
+                );
+            }
+            if mode == ShutdownMode::Force {
+                self.inner.workspaces.close_startup_admission();
+                self.inner.plugin_host.close_startup_admission();
+                self.inner.operation_cancellation.send_replace(true);
+            }
+            write
+        };
+        // Decode the retained receipt, never replace it with the newly computed
+        // candidate. A bad receipt must not undo an already admitted shutdown.
+        let response = match write {
+            Some(value) => serde_json::from_value::<DaemonShutdownResponse>(value).map_err(|_| {
+                Error::new(ErrorCode::Internal, "retained shutdown result is invalid")
+            }),
+            None => Ok(DaemonShutdownResponse {
+                state: CommandState::Dispatched,
+                mode: ShutdownMode::Force,
+                blockers: None,
+                drain: None,
+                store_write_faulted: Some(true),
+            }),
+        };
+        self.inner.plugin_host.close_discovery_admission();
+        self.inner.store.finish_var_writes().await;
+        self.signal_progress();
+        RpcReply::encode_internal(response?, "shutdown result could not be encoded")
+    }
+
+    fn restart_status(
+        &self,
+        restart_id: &str,
+    ) -> Result<eliot_core::api::DaemonRestartStatusResponse> {
+        let lossless = {
+            let mut current = self.inner.restart_lease.lock_recover();
+            let now = tokio::time::Instant::now();
+            let lease = current
+                .as_mut()
+                .filter(|lease| {
+                    self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
+                        && lease.id == restart_id
+                        && now < lease.expires
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::BadState,
+                        "the update admission fence is no longer held",
+                    )
+                })?;
+            lease.refresh(now);
+            lease.lossless
+        };
+        // The readback is advisory. Probe the barrier without holding it
+        // across the Store check. The seal reacquires both and rechecks.
+        let blocker = if self.inner.restart_writes.try_write().is_err() {
+            Some(RESTART_WRITES_BUSY.to_owned())
+        } else if let Ok(store) = self.inner.store.try_lock() {
+            let exited = if lossless {
+                store.restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())?
+            } else {
+                Vec::new()
+            };
+            self.restart_blocker(&store, lossless, &exited)?
+        } else {
+            Some("an admitted Store operation is still running".to_owned())
+        };
+        Ok(eliot_core::api::DaemonRestartStatusResponse {
+            blocker,
+            interrupt_settle_seconds: lossless
+                .then(|| command_verbs::update_stop_settle_wait().as_secs()),
+        })
+    }
+
+    fn restart_blocker(
+        &self,
+        store: &eliot_store::Store,
+        lossless: bool,
+        exited: &[(String, i64)],
+    ) -> Result<Option<String>> {
+        if self.inner.cleanup_worker.lock_recover().is_some() {
+            return Ok(Some("admitted cleanup is still running".to_owned()));
+        }
+        if !store.has_restart_work(lossless, exited)?
+            && !self.inner.workspaces.has_owned_processes()
+            && !self.inference_workers_active()
+        {
+            return Ok(None);
+        }
+        let commands = store.restart_command_blockers(17)?;
+        if commands.is_empty() {
+            return Ok(Some("admitted work is still running".to_owned()));
+        }
+        let mut blockers = commands
+            .iter()
+            .take(16)
+            .map(|command| {
+                format!(
+                    "{} {} ({}, stage {})",
+                    command.verb, command.id, command.state, command.stage
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if commands.len() > 16 {
+            blockers.push_str(", and more");
+        }
+        let mut report = format!("commands still blocking restart: {blockers}");
+        for command in commands.iter().take(16) {
+            if !matches!(command.verb.as_str(), "launch" | "resume")
+                || !matches!(command.state.as_str(), "accepted" | "queued")
+                || !matches!(
+                    command.stage.as_str(),
+                    "workspace.creating"
+                        | "workspace.setup_ready"
+                        | "workspace.setup_running"
+                        | "workspace.ready"
+                )
+            {
+                continue;
+            }
+            if let Some(stop) = &command.workspace_stop {
+                report.push_str(&format!("\nWorkspace cancellation is in progress. Read its receipt with swarm cmd show {stop}."));
+            } else if let Some(agent) = &command.agent {
+                report.push_str(&format!("\nWorkspace settlement required. Let {} finish or run swarm stop {agent} to cancel it, then retry the update.", command.id));
+            }
+        }
+        Ok(Some(report))
+    }
+
+    async fn restart_shutdown(
+        &self,
+        request: DaemonShutdownRequest,
+        principal: &Principal,
+    ) -> Result<RpcReply<DaemonShutdownResponse>> {
+        // Older updaters use bound restart attempts as their heartbeat.
+        let lossless_commit = {
+            let mut lease = self.inner.restart_lease.lock_recover();
+            if request.mode == ShutdownMode::Restart
+                && let Some(lease) = lease.as_mut()
+                && request.restart_id.as_deref() == Some(lease.id.as_str())
+            {
+                let now = tokio::time::Instant::now();
+                lease.refresh(now);
+                lease.lossless && now < lease.expires
+            } else {
+                false
+            }
+        };
+        // In-flight RPC mutations may write settings as well as the Store.
+        // Keep the backup behind their completion boundary.
+        let _write_barrier = if request.backup || request.drain_seconds.is_some() {
+            Some(
+                self.inner
+                    .restart_writes
+                    .try_write()
+                    .map_err(|_| Error::new(ErrorCode::RestartBusy, RESTART_WRITES_BUSY))?,
+            )
+        } else {
+            None
+        };
+        // Freeze startup ownership through journal readback and seal. The
+        // Store writer is acquired only after the readback has finished.
+        let (_startup, exited) =
+            if lossless_commit {
+                let startup = self.inner.plugin_host.try_restart_startup_gate()?;
+                let exited =
+                    self.inner.store.lock().await.restart_exited_agents(
+                        &self.inner.plugin_host.restart_owned_generations(),
+                    )?;
+                self.inner
+                    .plugin_host
+                    .replay_exited_restart_sources(&exited)
+                    .await?;
+                (Some(startup), exited)
+            } else {
+                (None, Vec::new())
+            };
+        let mut store = self.inner.store.lock().await;
+        let mut lease = self.inner.restart_lease.lock_recover();
+        let mode = self.inner.mode.load(Ordering::SeqCst);
+        let action = request.mode;
+        if action == ShutdownMode::PrepareRestart {
+            if mode != MODE_OPEN
+                && !(mode == MODE_QUIESCE
+                    && lease.as_ref().is_some_and(|lease| lease.id == request.id))
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "daemon admission is already closed",
+                ));
+            }
+        } else if mode != MODE_QUIESCE
+            || lease.as_ref().is_none_or(|lease| {
+                request.restart_id.as_deref() != Some(lease.id.as_str())
+                    || (action == ShutdownMode::Restart
+                        && tokio::time::Instant::now() >= lease.expires)
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "the update admission fence is no longer held",
+            ));
+        }
+        let lossless = lease.as_ref().is_some_and(|lease| lease.lossless);
+        if action == ShutdownMode::Restart
+            && let Some(blocker) = self.restart_blocker(&store, lossless, &exited)?
+        {
+            return Err(Error::new(ErrorCode::RestartBusy, blocker));
+        }
+        let watchdog = if action == ShutdownMode::Restart {
+            Some(self.prepare_restart_exit_watchdog()?)
+        } else {
+            None
+        };
+        let result = json!({"state": "applied", "mode": action});
+        if request.backup {
+            crate::update_backup::create(&self.inner.data_root, &request.id, &store)?;
+        }
+        let owner = principal_name(principal);
+        let mut payload =
+            json!({"mode": action, "restart_id": request.restart_id, "backup": request.backup});
+        if let Some(seconds) = request.drain_seconds {
+            payload["drain_seconds"] = json!(seconds);
+        }
+        if lossless && action == ShutdownMode::Restart {
+            payload["lossless_drain"] = json!(true);
+        }
+        let outcome = if action == ShutdownMode::Restart {
+            store.record_restart_and_seal(
+                &request.id,
+                &owner,
+                &payload,
+                &result,
+                now_ms(),
+                eliot_store::RestartSources {
+                    live: &self.inner.plugin_host.live_source_generations(),
+                    exited: &exited,
+                },
+            )
+        } else {
+            store
+                .record_write(
+                    &request.id,
+                    &owner,
+                    "daemon.shutdown",
+                    &payload,
+                    &result,
+                    now_ms(),
+                )
+                .map(|admission| (admission, Vec::new()))
+        };
+        let (admission, restart_events) = match outcome {
+            Ok(admission) => admission,
+            Err(error) => {
+                if request.backup
+                    && !store.is_write_faulted()
+                    && let Err(cleanup) = crate::update_backup::discard_update_backup(
+                        &self.inner.data_root,
+                        &request.id,
+                    )
+                {
+                    return Err(Error::new(
+                        error.code,
+                        format!("{}; Store backup cleanup failed: {cleanup}", error.message),
+                    ));
+                }
+                return Err(error);
+            }
+        };
+        // A retained preparation receipt proves only the original mutation.
+        // Do not report a live fence after expiry, cancellation, or restart.
+        if action == ShutdownMode::PrepareRestart
+            && !admission.is_new
+            && (mode != MODE_QUIESCE
+                || lease.as_ref().is_none_or(|lease| {
+                    lease.id != request.id || tokio::time::Instant::now() >= lease.expires
+                }))
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "the retained restart preparation no longer holds the admission fence; use a new preparation ID",
+            ));
+        }
+        self.publish_locked(&restart_events);
+        if admission.is_new {
+            match action {
+                ShutdownMode::PrepareRestart => {
+                    let prepared = RestartLease::new(request.id.clone(), request.drain_seconds);
+                    let expires = prepared.expires;
+                    *lease = Some(prepared);
+                    self.inner.mode.store(MODE_QUIESCE, Ordering::SeqCst);
+                    let router = self.clone();
+                    tokio::spawn(async move {
+                        router.expire_restart_lease(&request.id, expires).await;
+                    });
+                }
+                ShutdownMode::CancelRestart => {
+                    *lease = None;
+                    self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
+                    self.spawn_update_stop_recovery(request.restart_id);
+                }
+                ShutdownMode::Restart => {
+                    // A definite pre-seal failure leaves native intake live.
+                    // Only publish the cutoff when the restart has committed.
+                    self.inner
+                        .plugin_host
+                        .set_planned_restart_cutoff(&request.id);
+                    self.inner.shutdown_ready.store(false, Ordering::SeqCst);
+                    self.inner.mode.store(MODE_RESTART, Ordering::SeqCst);
+                    *lease = None;
+                    if let Some(watchdog) = watchdog {
+                        let _ = watchdog.send(());
+                    }
+                }
+                _ => unreachable!("ordinary shutdown handled separately"),
+            }
+        }
+        self.signal_progress();
+        RpcReply::from_stored(admission.result)
+    }
+
+    async fn expire_restart_lease(&self, id: &str, mut expires: tokio::time::Instant) {
+        loop {
+            tokio::time::sleep_until(expires).await;
+            let mut store = self.inner.store.lock().await;
+            let mut current = self.inner.restart_lease.lock_recover();
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_QUIESCE {
+                return;
+            }
+            let Some(lease) = current.as_ref().filter(|lease| lease.id == id) else {
+                return;
+            };
+            if tokio::time::Instant::now() < lease.expires {
+                expires = lease.expires;
+                continue;
+            }
+            let unpark_error = if lease.lossless {
+                match store.expire_parked_restart(id, now_ms()) {
+                    Ok(change) => {
+                        self.publish_locked(&change.events);
+                        change.value
+                    }
+                    Err(error) => Some(error),
+                }
+            } else {
+                None
+            };
+            *current = None;
+            self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
+            drop(current);
+            drop(store);
+            self.signal_progress();
+            if let Some(error) = unpark_error {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.restart_lease_expired",
+                    &[("command_id", id)],
+                    Some(&error),
+                );
+            }
+            self.spawn_update_stop_recovery(Some(id.to_owned()));
+            return;
+        }
+    }
+
+    pub(super) fn spawn_update_stop_recovery(&self, restart_id: Option<String>) {
+        let router = self.clone();
+        tokio::spawn(async move {
+            router.recover_update_stops(restart_id.as_deref()).await;
+        });
+    }
+
+    /// A committed or cancelled update owns its exact admitted Stops across
+    /// daemon boot and a lost updater reply. Ordinary Stops stay out of recovery.
+    async fn recover_update_stops(&self, restart_id: Option<&str>) {
+        if let Err(error) = self.continue_update_stops(restart_id).await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.update_stop_recovery_failed",
+                &[],
+                Some(&error),
+            );
+        }
+    }
+
+    async fn continue_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
+        if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart == OnRestart::Hold {
+            return Ok(());
+        }
+        let mut cursor = None;
+        let mut held = HashSet::new();
+        loop {
+            let page = self.inner.store.lock().await.settled_update_stops(
+                restart_id,
+                cursor,
+                RESTART_RESUME_BATCH_SIZE,
+            )?;
+            let Some((last, _)) = page.last() else {
+                return Ok(());
+            };
+            cursor = Some(*last);
+            for layer in page.chunk_by(|(left, _), (right, _)| left.0 == right.0) {
+                let mut reads = Vec::with_capacity(layer.len());
+                for (_, stop) in layer {
+                    reads.push(self.continue_update_stop(stop, &held));
+                }
+                let results = futures_util::future::join_all(reads).await;
+                for result in results {
+                    if let Some(agent) = result? {
+                        held.insert(agent);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn continue_update_stop(
+        &self,
+        stop: &Command,
+        held_parents: &HashSet<String>,
+    ) -> Result<Option<String>> {
+        let (Some(agent), Some(generation)) = (stop.target.as_deref(), stop.expected_generation)
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "update Stop scope is missing",
+            ));
+        };
+        let resume_id = stop.args[eliot_core::UPDATE_STOP_RESUME_ARG]
+            .as_str()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "update Resume id is missing"))?;
+        let mut changed = self.progress_receiver();
+        let readback_wait = Duration::from_secs(120);
+        let result = async {
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .get_agent(agent)?
+                .and_then(|current| current.parent)
+                .is_some_and(|parent| held_parents.contains(&parent))
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "the interrupted parent still needs recovery",
+                ));
+            }
+            let should_resume = tokio::time::timeout(readback_wait, async {
+                loop {
+                    let (current, receipt) = {
+                        let store = self.inner.store.lock().await;
+                        (store.get_agent(agent)?, store.get_command(&stop.id)?)
+                    };
+                    if current
+                        .is_none_or(|current| current.generation != generation || current.archived)
+                    {
+                        return Ok(false);
+                    }
+                    let receipt = receipt.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NotFound,
+                            "original update Stop receipt is unavailable",
+                        )
+                    })?;
+                    match receipt.state {
+                        CommandState::Applied => return Ok(true),
+                        CommandState::Rejected | CommandState::Cancelled => return Ok(false),
+                        CommandState::Failed => {
+                            return Err(Error::new(
+                                ErrorCode::BadState,
+                                "original update Stop failed",
+                            ));
+                        }
+                        _ => changed.changed().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "update Stop readback closed")
+                        })?,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                Error::new(ErrorCode::Unknown, "the original update Stop is unresolved")
+            })??;
+            if !should_resume {
+                return Ok(());
+            }
+            tokio::time::timeout(readback_wait, async {
+                let mut receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                // An older daemon may have admitted this ID with a text continuation.
+                if receipt.is_none() {
+                    let mut resume = SubmitCommand::new(resume_id, "resume");
+                    resume.target = Some(agent.to_owned());
+                    resume.expected_generation = Some(generation);
+                    resume.args = json!({(eliot_core::CONTINUE_FROM_STOP_ARG): stop.id});
+                    let params = serde_json::to_value(resume).map_err(|_| {
+                        Error::new(ErrorCode::Internal, "cannot encode update Resume")
+                    })?;
+                    let submitted =
+                        Box::pin(self.submit(&params, &Principal::Owner, "daemon.update_recovery"))
+                            .await;
+                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                    if receipt.is_none() {
+                        submitted?;
+                    }
+                }
+                loop {
+                    let command = receipt.ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "update Resume receipt is unavailable")
+                    })?;
+                    if command.verb != "resume"
+                        || command.principal != "owner"
+                        || command.target.as_deref() != Some(agent)
+                        || command.expected_generation != Some(generation)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "update Resume receipt binding changed",
+                        ));
+                    }
+                    match command.state {
+                        CommandState::Applied => return Ok(()),
+                        state if state.is_terminal() => {
+                            return Err(Error::new(
+                                ErrorCode::ResumeRejected,
+                                "update Resume did not apply",
+                            ));
+                        }
+                        _ => changed.changed().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "update Resume readback closed")
+                        })?,
+                    }
+                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                }
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unknown, "the update Resume is unresolved"))?
+        }
+        .await;
+        let error = match result {
+            Ok(()) => {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .sync_update_stop_wait(&stop.id, None, now_ms())?;
+                return Ok(None);
+            }
+            Err(error) => error,
+        };
+        let wait = eliot_core::api::OwnerWait {
+            reason: format!("Update could not restore {agent} generation {generation}"),
+            next_step: format!(
+                "Read the original Stop {} and its custody proof ({}) before continuing.",
+                stop.id,
+                error.code.as_str()
+            ),
+            next_at_ms: None,
+            owner_action: Some(format!(
+                "Run swarm cmd show {}. Preserve the original Runtime and its journal while the outcome is unknown. After Stop is proven, inspect Resume {resume_id} before resuming {agent}.",
+                stop.id
+            )),
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .sync_update_stop_wait(&stop.id, Some(&wait), now_ms())?;
+        Ok(Some(agent.to_owned()))
+    }
+
+    pub(super) fn mode_name(&self) -> &'static str {
+        match self.inner.mode.load(Ordering::SeqCst) {
+            MODE_QUIESCE => "quiescing",
+            MODE_RESTART => "restarting",
+            MODE_DRAIN => "draining",
+            MODE_FORCE => "forcing",
+            _ => "open",
+        }
+    }
+}
