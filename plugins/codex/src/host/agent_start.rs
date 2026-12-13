@@ -60,6 +60,9 @@ impl CodexPlugin {
             }
             Err(error) => return Err(error),
         };
+        if let Some((attachment, limits)) = self.attachment.as_ref().zip(params.deadlines) {
+            attachment.deadlines.send_replace(limits);
+        }
         let session = self.spawn_owned_session(&plan, &params, peer).await?;
 
         self.dispatch_thread_start(session, params, plan).await
@@ -274,7 +277,7 @@ impl CodexPlugin {
         // Both stdio and detached Agents have the host's start-bound journal.
         // Establish the source before spawning a process that can emit facts.
         let journal = self.open_agent_runtime_journal(params).await?;
-        let attachment = self.daemon_peer.clone().ok_or_else(|| {
+        let attachment = self.attachment.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::TransportClosed,
                 "Codex daemon connection monitor is missing",
@@ -304,7 +307,7 @@ impl CodexPlugin {
                 codex_home: None,
                 publish_account_quota: matches!(&plan.route, CodexRoute::Direct),
                 deadline_activity: deadlines.as_ref().map(|deadline| deadline.activity.clone()),
-                runtime_source: (journal, attachment),
+                runtime_source: (journal, attachment.peer),
             },
         );
         let mut session = AgentSession {

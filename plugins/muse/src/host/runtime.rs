@@ -33,19 +33,13 @@ pub async fn run_muse() -> Result<()> {
 pub(crate) async fn run_attached(
     binding: Option<Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
 ) -> Result<()> {
     let detached = binding.is_some();
-    // Bound the pre-start window and legacy starts without deadline evidence.
-    let (deadlines, limits) = watch::channel(eliot_core::RuntimeDeadlines::from(
-        &eliot_core::api::LimitsDefinition::default(),
-    ));
-    let outage = watch_muse_attachment(daemon.clone(), limits);
-    tokio::pin!(outage);
     let mut plugin = MusePlugin {
         binding,
-        daemon,
-        deadlines: Some(deadlines),
+        daemon: attachment.as_ref().map(|a| a.peer.clone()),
+        deadlines: attachment.as_ref().map(|a| a.deadlines.clone()),
         ..MusePlugin::default()
     };
     let mut completed_shutdown = false;
@@ -54,17 +48,18 @@ pub(crate) async fn run_attached(
     let mut pending_request = None;
     loop {
         let mut carried_stop_deadline = None;
-        let event = if let Some((request, stop_deadline)) = pending_request.take() {
-            carried_stop_deadline = stop_deadline;
-            HostLoopEvent::Request(Some(request))
-        } else {
+        let event = {
             let events = plugin
                 .session
                 .as_ref()
                 .map(|session| session.events.clone());
             tokio::select! {
                 biased;
-                result = &mut outage => HostLoopEvent::DaemonLost(result),
+                result = eliot_plugin::peer::RuntimeAttachment::wait_if_detached(attachment.as_ref()) => HostLoopEvent::DaemonLost(result),
+                Some((request, stop_deadline)) = std::future::ready(pending_request.take()) => {
+                    carried_stop_deadline = stop_deadline;
+                    HostLoopEvent::Request(Some(request))
+                }
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
                 ) => HostLoopEvent::NativeExit,
@@ -86,7 +81,10 @@ pub(crate) async fn run_attached(
                 } else {
                     native_retirement = plugin.shutdown_paths(false).await.map(|_| ());
                 }
-                native_retirement = result.and(native_retirement);
+                native_retirement = native_retirement.and(result).and(Err(Error::new(
+                    ErrorCode::TransportClosed,
+                    "Muse Runtime daemon-loss deadline elapsed",
+                )));
                 native_endpoint_retired = true;
                 break;
             }
@@ -123,6 +121,9 @@ pub(crate) async fn run_attached(
             }
             HostLoopEvent::Request(None) => break,
             HostLoopEvent::Request(Some((request, client))) => {
+                if detached && client.is_retired() {
+                    continue;
+                }
                 let is_shutdown = request.method == "shutdown";
                 let is_stop = request.method == "agent.stop";
                 let deadline =
@@ -191,71 +192,6 @@ pub(crate) async fn run_attached(
             ErrorCode::TransportClosed,
             "Muse plugin input closed before shutdown completed",
         ))
-    }
-}
-
-async fn watch_muse_attachment(
-    attachment: Option<watch::Receiver<Option<PeerClient>>>,
-    mut limits: watch::Receiver<eliot_core::RuntimeDeadlines>,
-) -> Result<()> {
-    let Some(mut attachment) = attachment else {
-        return std::future::pending().await;
-    };
-    let attachment_closed = |_| {
-        Error::new(
-            ErrorCode::TransportClosed,
-            "Muse Runtime attachment monitor closed",
-        )
-    };
-    loop {
-        let online = attachment
-            .borrow_and_update()
-            .as_ref()
-            .is_some_and(|peer| !peer.is_retired());
-        if online {
-            attachment.changed().await.map_err(attachment_closed)?;
-            continue;
-        }
-        let lost = crate::events::task::ActiveInstant::now()?;
-        loop {
-            let limit = limits.borrow_and_update().daemon_loss_ms;
-            let left = limit.saturating_sub(lost.elapsed_ms()?);
-            if left == 0 {
-                if attachment
-                    .borrow_and_update()
-                    .as_ref()
-                    .is_some_and(|peer| !peer.is_retired())
-                {
-                    break;
-                }
-                if attachment.has_changed().map_err(attachment_closed)? {
-                    continue;
-                }
-                return Err(Error::new(
-                    ErrorCode::TransportClosed,
-                    "Muse Runtime daemon-loss deadline elapsed",
-                ));
-            }
-            let wake = Instant::now()
-                .checked_add(std::time::Duration::from_millis(left))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "Muse daemon-loss bound exceeds the local timer range",
-                    )
-                })?;
-            tokio::select! {
-                biased;
-                changed = attachment.changed() => {
-                    changed.map_err(attachment_closed)?;
-                    if attachment.borrow_and_update().as_ref().is_some_and(|peer| !peer.is_retired()) {
-                        break;
-                    }
-                }
-                changed = limits.changed() => changed.map_err(attachment_closed)?,
-                () = eliot_plugin::retry::wait_until(Some(wake)) => {}
-            }
-        }
     }
 }
 

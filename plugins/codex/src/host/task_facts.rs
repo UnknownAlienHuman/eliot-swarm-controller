@@ -22,8 +22,7 @@ struct TaskParentTurnBinding {
 
 pub(super) struct TaskFactRuntime {
     pub(super) scope: CommandScope,
-    pub(super) limits: RuntimeDeadlines,
-    pub(super) daemon_peer: watch::Receiver<Option<PeerClient>>,
+    pub(super) attachment: eliot_plugin::peer::RuntimeAttachment,
     pub(super) journal: eliot_plugin::peer::journal::Journal,
     pub(super) secrets: SecretPolicy,
     pub(super) codex_home: PathBuf,
@@ -69,8 +68,6 @@ async fn observe_task_facts(
     source: &TaskFactSink,
     mut hooks: Option<TaskHooks>,
 ) -> Result<()> {
-    let mut daemon = source.runtime.daemon_peer.clone();
-    let mut lost_at = None;
     let mut daemon_expired = false;
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
@@ -162,29 +159,12 @@ async fn observe_task_facts(
             prebind_gap = false;
             prebind_usage_incomplete = false;
         }
-        let now = events::task_clock_now()?;
-        let connected = daemon.borrow_and_update().is_some();
-        if !connected && lost_at.is_none() {
-            lost_at = Some(now);
-        }
         let active = match &turn {
             TaskEventTurn::Idle => false,
             TaskEventTurn::Pending => true,
             TaskEventTurn::Bound { .. } => fact_state.as_ref().is_some_and(|facts| !facts.terminal),
         };
-        let mut daemon_wait = lost_at
-            .map(|at| runtime_deadline_left(at, now, source.runtime.limits.daemon_loss_ms))
-            .transpose()?;
-        if !daemon_expired && daemon_wait == Some(0) {
-            daemon_expired = true;
-            source.runtime.deadline_dispatch_closed.send_replace(true);
-        }
-        if connected && !daemon_expired {
-            lost_at = None;
-            daemon_wait = None;
-        }
-        let daemon_wait = daemon_wait.filter(|_| !active || !daemon_expired);
-        if daemon_wait == Some(0) {
+        if daemon_expired && !active {
             let (scope, turn_id) = match &turn {
                 TaskEventTurn::Bound { scope, turn_id, .. } => (scope, Some(turn_id.as_str())),
                 _ => (&source.runtime.scope, None),
@@ -194,18 +174,6 @@ async fn observe_task_facts(
                 .await?;
             return Ok(());
         }
-        let wake = daemon_wait
-            .map(|remaining| {
-                Instant::now()
-                    .checked_add(Duration::from_millis(remaining))
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Invalid,
-                            "Task daemon-loss deadline is outside the local timer range",
-                        )
-                    })
-            })
-            .transpose()?;
         // Overflow keeps replies flowing but drops all further notifications.
         // Consume the queued prefix first so live terminal facts keep priority.
         let terminal_probe = ((overflowed || turn_readback)
@@ -222,11 +190,12 @@ async fn observe_task_facts(
                 }
                 continue;
             }
-            changed = daemon.changed(), if !daemon_expired => {
-                changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "Task daemon connection monitor closed"))?;
+            result = source.runtime.attachment.wait_for_loss(), if !daemon_expired => {
+                result?;
+                daemon_expired = true;
+                source.runtime.deadline_dispatch_closed.send_replace(true);
                 continue;
             }
-            () = eliot_plugin::retry::wait_until(wake) => continue,
             Ok(()) = stream.changed(), if !overflowed => continue,
             () = eliot_plugin::retry::wait_until(terminal_probe) => {
                 let TaskEventTurn::Bound { scope, turn_id, .. } = &turn else {
@@ -462,7 +431,7 @@ fn pulse_task_progress(
     {
         return;
     }
-    let Some(peer) = source.runtime.daemon_peer.borrow().clone() else {
+    let Some(peer) = source.runtime.attachment.peer.borrow().clone() else {
         return;
     };
     let Ok(scope) = serde_json::to_value(scope) else {
@@ -700,7 +669,7 @@ impl TaskFactSink {
 
     async fn report_journal_error(&self, error: Error) -> Error {
         self.runtime.deadline_dispatch_closed.send_replace(true);
-        let peer = self.runtime.daemon_peer.borrow().clone();
+        let peer = self.runtime.attachment.peer.borrow().clone();
         if error.failure_where.as_deref() == Some(eliot_plugin::peer::journal::CAPACITY_LOCATION)
             && let Some(peer) = peer
         {
@@ -716,7 +685,7 @@ impl TaskFactSink {
     }
 
     async fn publish(&self, mut retained: watch::Receiver<bool>) -> Result<()> {
-        let mut connection = self.runtime.daemon_peer.clone();
+        let mut connection = self.runtime.attachment.peer.clone();
         loop {
             let peer = connection.borrow_and_update().clone();
             if let Some(peer) = peer {

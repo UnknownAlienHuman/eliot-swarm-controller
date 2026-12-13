@@ -132,47 +132,20 @@ pub(super) async fn retire_agent_runtime(session: &mut AgentSession) -> Result<(
     drain_agent_runtime(session).await
 }
 
-pub(super) fn runtime_deadline_left(
-    started: events::TaskClock,
-    now: events::TaskClock,
-    limit_ms: u64,
-) -> Result<u64> {
-    let elapsed = events::task_active_elapsed_ms(started, now)
-        .ok_or_else(|| Error::new(ErrorCode::Unknown, "Active Runtime clock regressed"))?;
-    Ok(limit_ms.saturating_sub(elapsed))
-}
-
 async fn watch_agent_runtime(
-    limits: RuntimeDeadlines,
     start_op_id: String,
     journal: eliot_plugin::peer::journal::Journal,
     mut activity: watch::Receiver<events::AgentDeadlineActivity>,
-    mut daemon: watch::Receiver<Option<PeerClient>>,
+    daemon: eliot_plugin::peer::RuntimeAttachment,
     dispatch_closed: &watch::Sender<bool>,
 ) -> Result<()> {
     use events::AgentDeadlineActivity::Idle;
 
-    let mut lost_at = None;
-    let mut daemon_expired = false;
+    daemon.wait_for_loss().await?;
+    dispatch_closed.send_replace(true);
     let mut retirement_planned = false;
     loop {
-        let now = events::task_clock_now()?;
-        let current = activity.borrow_and_update().clone();
-        let connected = daemon.borrow_and_update().is_some();
-        if !connected && lost_at.is_none() {
-            lost_at = Some(now);
-        }
-        let mut daemon_wait = lost_at
-            .map(|at| runtime_deadline_left(at, now, limits.daemon_loss_ms))
-            .transpose()?;
-        if daemon_wait == Some(0) {
-            daemon_expired = true;
-            dispatch_closed.send_replace(true);
-        } else if connected && !daemon_expired {
-            lost_at = None;
-            daemon_wait = None;
-        }
-        if daemon_expired && matches!(current, Idle) {
+        if matches!(&*activity.borrow_and_update(), Idle) {
             if !retirement_planned {
                 record_agent_runtime_intent(
                     &journal,
@@ -188,24 +161,10 @@ async fn watch_agent_runtime(
             }
             continue;
         }
-        let wait = daemon_wait.filter(|_| !daemon_expired);
-        let wake = wait
-            .map(|remaining| {
-                Instant::now()
-                    .checked_add(Duration::from_millis(remaining))
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Invalid,
-                            "Agent Runtime daemon-loss bound is outside the local timer range",
-                        )
-                    })
-            })
-            .transpose()?;
-        tokio::select! {
-            changed = activity.changed() => changed.map_err(|_| Error::new(ErrorCode::Unknown, "Codex Agent activity source closed"))?,
-            changed = daemon.changed(), if !daemon_expired => changed.map_err(runtime_connection_closed)?,
-            () = eliot_plugin::retry::wait_until(wake) => {},
-        }
+        activity
+            .changed()
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unknown, "Codex Agent activity source closed"))?;
     }
 }
 
@@ -240,15 +199,14 @@ impl CodexPlugin {
         &self,
         params: &AgentStartParams,
         journal: eliot_plugin::peer::journal::Journal,
-        daemon: watch::Receiver<Option<PeerClient>>,
+        daemon: eliot_plugin::peer::RuntimeAttachment,
     ) -> Option<AgentDeadlineGuard> {
-        let limits = params.deadlines?;
+        params.deadlines?;
         let (activity, observed) = watch::channel(events::AgentDeadlineActivity::Idle);
         let (closed, dispatch_closed) = watch::channel(false);
         let start_op_id = params.command_id.clone();
         let worker = tokio::spawn(async move {
-            let result =
-                watch_agent_runtime(limits, start_op_id, journal, observed, daemon, &closed).await;
+            let result = watch_agent_runtime(start_op_id, journal, observed, daemon, &closed).await;
             closed.send_replace(true);
             result
         });

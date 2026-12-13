@@ -9,7 +9,7 @@ pub(super) struct CodexPlugin {
     pub(super) pending_resume: Option<Box<PreparedThread>>,
     pub(super) failed_start: Option<FailedStart>,
     pub(super) task_session: Option<TaskSession>,
-    pub(super) daemon_peer: Option<watch::Receiver<Option<PeerClient>>>,
+    pub(super) attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
 }
 
 pub(super) struct Initialized {
@@ -56,15 +56,14 @@ async fn wait_agent_deadlines(guard: Option<&mut AgentDeadlineGuard>) -> Result<
 
 pub async fn run_codex() -> Result<()> {
     let peer = Peer::stdio();
-    let client = peer.client();
     let (request_tx, requests) = mpsc::channel(16);
-    let (daemon_attachment, daemon_peer) = watch::channel(Some(client));
-    let reader_attachment = daemon_attachment.clone();
+    let (mut driver, attachment) = eliot_plugin::peer::RuntimeAttachment::channel();
+    let client = peer.client();
     let reader = tokio::spawn(async move {
-        peer.forward_requests(request_tx).await;
-        reader_attachment.send_replace(None);
+        driver.forward(peer, request_tx).await;
+        driver.accept::<()>(std::future::pending()).await
     });
-    let result = run_attached(None, requests, daemon_peer, Some(daemon_attachment)).await;
+    let result = run_attached(None, requests, attachment, Some(client)).await;
     reader.abort();
     let _ = reader.await;
     result
@@ -86,12 +85,12 @@ fn compact_reservation_id(request: &RpcRequest) -> Option<String> {
 pub(crate) async fn run_attached(
     binding: Option<eliot_plugin::peer::journal::Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    daemon_peer: watch::Receiver<Option<PeerClient>>,
-    stdio_attachment: Option<watch::Sender<Option<PeerClient>>>,
+    attachment: eliot_plugin::peer::RuntimeAttachment,
+    stdio_attachment: Option<PeerClient>,
 ) -> Result<()> {
     let detached = binding.is_some();
     let mut plugin = CodexPlugin {
-        daemon_peer: Some(daemon_peer.clone()),
+        attachment: Some(attachment.clone()),
         ..Default::default()
     };
     let mut completed_shutdown = false;
@@ -105,6 +104,16 @@ pub(crate) async fn run_attached(
         let request = if let Some(request) = pending_request.take() {
             Some(request)
         } else {
+            // Started sessions settle through their existing deadline worker
+            // or Task fact actor. Failed and legacy starts may have neither.
+            let no_monitor = plugin
+                .session
+                .as_ref()
+                .is_none_or(|s| s.deadlines.is_none())
+                && plugin
+                    .task_session
+                    .as_ref()
+                    .is_none_or(|s| s.event_actor.is_none());
             let (agent_transport, agent_deadlines) = plugin
                 .session
                 .as_mut()
@@ -117,6 +126,7 @@ pub(crate) async fn run_attached(
                 .unzip();
             tokio::select! {
                 biased;
+                _ = attachment.wait_for_loss(), if detached && no_monitor => break,
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     agent_transport
                 ) => {
@@ -165,7 +175,7 @@ pub(crate) async fn run_attached(
         let Some((request, client)) = request else {
             break;
         };
-        if !detached && daemon_peer.borrow().is_none() {
+        if !detached && attachment.peer.borrow().is_none() {
             break;
         }
         if client.is_retired() {
@@ -290,8 +300,9 @@ pub(crate) async fn run_attached(
     }
 
     if !completed_shutdown && !native_endpoint_retired {
-        if let Some(attachment) = stdio_attachment {
-            attachment.send_replace(None);
+        if let Some(client) = stdio_attachment {
+            requests.close();
+            client.retire();
         }
         if let Some(mut session) = plugin.task_session.take() {
             native_retirement = tokio::select! {

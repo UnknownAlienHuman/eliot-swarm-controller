@@ -213,9 +213,10 @@ pub(crate) fn spawn_detached(
 }
 
 use super::super::runtime_protocol::{Bootstrap, Hello, read_record};
+use eliot_plugin::peer::{AttachmentDriver, RuntimeAttachment};
 use eliot_plugin::{Peer, PeerClient, RpcRequest, peer::journal::Binding};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -341,11 +342,7 @@ fn runtime_exited() -> Error {
 pub async fn run_detached_runtime<F, R>(run: R) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
-    R: FnOnce(
-        Binding,
-        mpsc::Receiver<(RpcRequest, PeerClient)>,
-        watch::Receiver<Option<PeerClient>>,
-    ) -> F,
+    R: FnOnce(Binding, mpsc::Receiver<(RpcRequest, PeerClient)>, RuntimeAttachment) -> F,
 {
     let bootstrap: Bootstrap = read_record(&mut tokio::io::stdin()).await?;
     bootstrap.binding.scope.validate()?;
@@ -368,8 +365,8 @@ where
         process,
     };
     let (request, receive) = mpsc::channel(16);
-    let (connection, watch) = watch::channel(None);
-    let driver = serve_attachments(server, &endpoint, &bootstrap, &hello, &request, &connection);
+    let (connection, attachment) = RuntimeAttachment::channel();
+    let driver = serve_attachments(server, &endpoint, &bootstrap, &hello, &request, connection);
     let adapter = eliot_plugin::native_transport::with_runtime_spawner(
         Box::new(move |command| {
             crate::platform::custody::spawn_windows_job_child(command, &job, |_| Ok(()))
@@ -377,7 +374,7 @@ where
         }),
         // Keep the adapter's request loop out of the task-local scope and
         // select state. Carrying it inline overflows the debug Codex stack.
-        Box::pin(run(hello.binding.clone(), receive, watch)),
+        Box::pin(run(hello.binding.clone(), receive, attachment)),
     );
     tokio::select! {
         result = adapter => result,
@@ -462,45 +459,50 @@ async fn serve_attachments(
     bootstrap: &Bootstrap,
     hello: &Hello,
     requests: &mpsc::Sender<(RpcRequest, PeerClient)>,
-    connection: &watch::Sender<Option<PeerClient>>,
+    mut connection: AttachmentDriver,
 ) -> Result<()> {
     let mut awaiting_first = true;
     loop {
-        if awaiting_first {
-            tokio::time::timeout(ATTACH_TIMEOUT, server.connect())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Timeout,
-                        "Runtime has no initial daemon attachment",
-                    )
-                })?
-                .map_err(|error| io_error("accept Runtime attachment", error))?;
-        } else {
-            server
-                .connect()
-                .await
-                .map_err(|error| io_error("accept Runtime attachment", error))?;
-        }
-        let handshake = async { bootstrap.serve_handshake(&mut server, hello).await };
-        if matches!(
-            tokio::time::timeout(ATTACH_TIMEOUT, handshake).await,
-            Ok(Ok(()))
-        ) {
-            awaiting_first = false;
-            // Reserve the next server before the peer drops the old instance.
-            // Only the initial bind claims the first instance of the pipe.
-            let next = super::create_pipe_server(endpoint, false)?;
-            let (reader, writer) = tokio::io::split(std::mem::replace(&mut server, next));
-            let peer = Peer::from_io(reader, writer);
-            connection.send_replace(Some(peer.client()));
-            peer.forward_requests(requests.clone()).await;
-            connection.send_replace(None);
-        } else {
-            server
-                .disconnect()
-                .map_err(|error| io_error("reject Runtime attachment", error))?;
-        }
+        let peer = connection
+            .accept(async {
+                loop {
+                    if awaiting_first {
+                        tokio::time::timeout(ATTACH_TIMEOUT, server.connect())
+                            .await
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorCode::Timeout,
+                                    "Runtime has no initial daemon attachment",
+                                )
+                            })?
+                            .map_err(|error| io_error("accept Runtime attachment", error))?;
+                    } else {
+                        server
+                            .connect()
+                            .await
+                            .map_err(|error| io_error("accept Runtime attachment", error))?;
+                    }
+                    let handshake = async { bootstrap.serve_handshake(&mut server, hello).await };
+                    if matches!(
+                        tokio::time::timeout(ATTACH_TIMEOUT, handshake).await,
+                        Ok(Ok(()))
+                    ) {
+                        // Reserve the next server before the peer drops the old instance.
+                        // Only the initial bind claims the first instance of the pipe.
+                        let next = super::create_pipe_server(endpoint, false)?;
+                        let (reader, writer) =
+                            tokio::io::split(std::mem::replace(&mut server, next));
+                        return Ok(Peer::from_io(reader, writer));
+                    } else {
+                        server
+                            .disconnect()
+                            .map_err(|error| io_error("reject Runtime attachment", error))?;
+                    }
+                }
+            })
+            .await?;
+        awaiting_first = false;
+        connection.forward(peer, requests.clone()).await;
     }
 }
 

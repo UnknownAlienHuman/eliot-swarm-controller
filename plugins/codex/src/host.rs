@@ -44,8 +44,8 @@ use eliot_core::api::{
 };
 use eliot_core::{
     CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, CyberAccessProgram,
-    Error, InjectArgs, InjectPoint, McpPolicy, NativeStoreBinding, Result, RuntimeDeadlines,
-    SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+    Error, InjectArgs, InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy,
+    TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -97,7 +97,7 @@ pub(crate) use readback::{find_owned_turn, find_task_detector_turn, read_owned_t
 
 use agent_runtime::{
     AgentDeadlineGuard, AgentRestart, AgentSession, SessionPhase, discard_failed_start,
-    drain_agent_runtime, retire_agent_runtime, runtime_connection_closed, runtime_deadline_left,
+    drain_agent_runtime, retire_agent_runtime, runtime_connection_closed,
 };
 use agent_start::{PreparedThread, deliver_swarm_skill};
 use dispatch::{CodexPlugin, FailedStart, Initialized, RPC_TIMEOUT, wait_task_events};

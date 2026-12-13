@@ -242,8 +242,8 @@ impl OpenCodePlugin {
                 );
             }
         };
-        if let Some((sender, limits)) = self.deadlines.as_ref().zip(params.deadlines) {
-            sender.send_replace(limits);
+        if let Some((attachment, limits)) = self.attachment.as_ref().zip(params.deadlines) {
+            attachment.deadlines.send_replace(limits);
         }
         // One envelope for the whole dispatch: every pre-session phase
         // shares it, so a loaded cold start gets room without outliving the
@@ -504,8 +504,8 @@ impl OpenCodePlugin {
                 error: Box::new(error),
                 native_pid: None,
             })?;
-        let event_peer = match self.daemon.clone() {
-            Some(daemon) => peer.clone().following(daemon),
+        let event_peer = match &self.attachment {
+            Some(attachment) => peer.clone().following(attachment.peer.clone()),
             None => peer.clone(),
         };
         let mut native_pid = None;
@@ -585,7 +585,8 @@ impl OpenCodePlugin {
                 agent_id: parsed.params.agent_id.clone(),
                 generation: parsed.params.generation,
                 secrets: parsed.secrets.clone(),
-                runtime_source,
+                runtime_source: runtime_source
+                    .map(|(journal, attachment)| (journal, attachment.peer)),
                 task_source: None,
             },
         );

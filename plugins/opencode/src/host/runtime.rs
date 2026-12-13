@@ -1,5 +1,5 @@
 use super::*;
-use eliot_core::RuntimeDeadlines;
+use eliot_plugin::peer::RuntimeAttachment;
 
 pub(super) const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -9,8 +9,7 @@ pub(super) struct OpenCodePlugin {
     pub(super) session: Option<AgentSession>,
     pub(super) failed_start: Option<FailedStart>,
     pub(super) binding: Option<Binding>,
-    pub(super) daemon: Option<watch::Receiver<Option<PeerClient>>>,
-    pub(super) deadlines: Option<watch::Sender<RuntimeDeadlines>>,
+    pub(super) attachment: Option<RuntimeAttachment>,
     original_start: Option<[u8; 32]>,
     start_response: Option<Value>,
     pub(super) task: Option<task::TaskSession>,
@@ -100,38 +99,32 @@ pub async fn run_opencode() -> Result<()> {
 pub(crate) async fn run_attached(
     binding: Option<Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    attachment: Option<RuntimeAttachment>,
 ) -> Result<()> {
     let detached = binding.is_some();
-    // Bound the pre-start window and legacy starts without deadline evidence.
-    let (deadlines, limits) = watch::channel(RuntimeDeadlines::from(
-        &eliot_core::api::LimitsDefinition::default(),
-    ));
-    let agent_expiry = wait_for_agent_attachment_loss(binding.as_ref(), daemon.clone(), limits);
-    tokio::pin!(agent_expiry);
     let mut plugin = OpenCodePlugin {
-        binding: binding.clone(),
-        daemon,
-        deadlines: Some(deadlines),
+        binding,
+        attachment: attachment.clone(),
         ..OpenCodePlugin::default()
     };
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
     let mut pending_request = None;
     loop {
-        let request = if let Some(request) = pending_request.take() {
-            Some(request)
-        } else {
+        let request = {
             tokio::select! {
                 biased;
-                result = &mut agent_expiry => {
+                result = RuntimeAttachment::wait_if_detached(attachment.as_ref()), if plugin.task.is_none() => {
                     native_retirement = match result {
+                        Ok(()) if plugin.binding.as_ref().is_some_and(|b| matches!(b.scope, ExecutionScope::TaskAttempt { .. })) =>
+                            Err(Error::new(ErrorCode::TransportClosed, "OpenCode Task daemon-loss deadline elapsed before startup")),
                         Ok(()) => plugin.retire_lost_agent().await,
                         Err(error) => Err(error),
                     };
                     native_endpoint_retired = true;
                     break;
                 }
+                Some(request) = std::future::ready(pending_request.take()) => Some(request),
                 result = async {
                     match (plugin.session.as_mut(), plugin.task.as_mut()) {
                         (Some(session), _) => {
@@ -172,6 +165,9 @@ pub(crate) async fn run_attached(
         let Some((request, client)) = request else {
             break;
         };
+        if detached && client.is_retired() {
+            continue;
+        }
         let is_shutdown = request.method == "shutdown";
         let result = if is_preemptible_read(&request.method) {
             match eliot_plugin::preemptible_snapshot(
@@ -224,76 +220,6 @@ pub(crate) async fn run_attached(
         ErrorCode::TransportClosed,
         "OpenCode plugin input closed before shutdown completed",
     ))
-}
-
-async fn wait_for_agent_attachment_loss(
-    binding: Option<&Binding>,
-    daemon: Option<watch::Receiver<Option<PeerClient>>>,
-    mut limits: watch::Receiver<RuntimeDeadlines>,
-) -> Result<()> {
-    let (
-        Some(Binding {
-            scope: ExecutionScope::AgentGeneration { .. },
-            ..
-        }),
-        Some(mut daemon),
-    ) = (binding, daemon)
-    else {
-        return std::future::pending().await;
-    };
-    let attachment_closed = |_| {
-        Error::new(
-            ErrorCode::TransportClosed,
-            "OpenCode Runtime attachment closed",
-        )
-    };
-    loop {
-        let connected = daemon
-            .borrow_and_update()
-            .as_ref()
-            .is_some_and(|peer| !peer.is_retired());
-        if connected {
-            daemon.changed().await.map_err(attachment_closed)?;
-            continue;
-        }
-        let lost_at = task::ActiveInstant::now()?;
-        loop {
-            let left = lost_at.time_left(limits.borrow_and_update().daemon_loss_ms)?;
-            if left == 0 {
-                // A ready reattachment or a closed watch is not an expiry.
-                if daemon
-                    .borrow_and_update()
-                    .as_ref()
-                    .is_some_and(|peer| !peer.is_retired())
-                {
-                    break;
-                }
-                if daemon.has_changed().map_err(attachment_closed)? {
-                    continue;
-                }
-                return Ok(());
-            }
-            let wake = Instant::now()
-                .checked_add(std::time::Duration::from_millis(left))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "OpenCode daemon-loss bound exceeds the local timer range",
-                    )
-                })?;
-            tokio::select! {
-                biased;
-                changed = daemon.changed() => {
-                    changed.map_err(attachment_closed)?;
-                    if daemon.borrow_and_update().as_ref().is_some_and(|peer| !peer.is_retired()) {
-                        break;
-                    }
-                }
-                changed = limits.changed() => changed.map_err(attachment_closed)?,
-                () = eliot_plugin::retry::wait_until(Some(wake)) => {}
-            }
-        }
-    }
 }
 
 impl OpenCodePlugin {
@@ -533,11 +459,11 @@ impl OpenCodePlugin {
     pub(super) async fn runtime_source(
         &self,
         root: &Path,
-    ) -> Result<Option<(Journal, watch::Receiver<Option<PeerClient>>)>> {
+    ) -> Result<Option<(Journal, RuntimeAttachment)>> {
         let Some(binding) = self.binding.as_ref() else {
             return Ok(None);
         };
-        let daemon = self.daemon.clone().ok_or_else(|| {
+        let daemon = self.attachment.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::TransportClosed,
                 "OpenCode Runtime attachment monitor is missing",

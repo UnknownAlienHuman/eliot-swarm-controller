@@ -269,12 +269,13 @@ impl CodexPlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Codex"))?;
-        let daemon_peer = self.daemon_peer.clone().ok_or_else(|| {
+        let attachment = self.attachment.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::Internal,
                 "Task daemon connection monitor is missing",
             )
         })?;
+        attachment.deadlines.send_replace(params.deadlines);
         let journal_root = Path::new(&initialized.instance_dir)
             .parent()
             .ok_or_else(|| {
@@ -665,8 +666,7 @@ impl CodexPlugin {
         let fact_sink = std::sync::Arc::new(TaskFactSink {
             runtime: std::sync::Arc::new(TaskFactRuntime {
                 scope: params.scope.clone(),
-                limits: params.deadlines,
-                daemon_peer,
+                attachment,
                 journal: journal.clone(),
                 secrets: SecretPolicy::new(secrets.iter()),
                 codex_home,

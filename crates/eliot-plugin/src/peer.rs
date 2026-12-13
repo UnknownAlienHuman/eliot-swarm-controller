@@ -33,8 +33,146 @@ pub mod task_source;
 
 const WRITE_QUEUE_CAPACITY: usize = 16;
 const MAX_PENDING_CALLS: usize = 16;
-const INVALID_FRAME_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const STORE_RECOVERY_RETRY: Duration = Duration::from_secs(1);
+
+/// One attachment driver per Runtime. The driver decides expiry even while
+/// dispatch is busy. Only the adapter settles native work and retires it.
+pub struct AttachmentDriver {
+    peer: watch::Sender<Option<PeerClient>>,
+    retiring_writer: Option<tokio::task::JoinHandle<()>>,
+    limits: watch::Receiver<eliot_core::RuntimeDeadlines>,
+    expired: watch::Sender<Option<Result<()>>>,
+}
+
+#[derive(Clone)]
+pub struct RuntimeAttachment {
+    pub peer: watch::Receiver<Option<PeerClient>>,
+    pub deadlines: watch::Sender<eliot_core::RuntimeDeadlines>,
+    expired: watch::Receiver<Option<Result<()>>>,
+}
+
+impl RuntimeAttachment {
+    pub fn channel() -> (AttachmentDriver, Self) {
+        let (peer, current) = watch::channel(None);
+        let (deadlines, limits) = watch::channel(eliot_core::RuntimeDeadlines::from(
+            &eliot_core::api::LimitsDefinition::default(),
+        ));
+        let (expired, outcome) = watch::channel(None);
+        (
+            AttachmentDriver {
+                peer,
+                retiring_writer: None,
+                limits,
+                expired,
+            },
+            Self {
+                peer: current,
+                deadlines,
+                expired: outcome,
+            },
+        )
+    }
+
+    pub async fn wait_for_loss(&self) -> Result<()> {
+        let mut outcome = self.expired.clone();
+        outcome
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::TransportClosed,
+                    "Runtime attachment monitor closed",
+                )
+            })?
+            .clone()
+            .expect("expiry checked")
+    }
+
+    pub async fn wait_if_detached(attachment: Option<&Self>) -> Result<()> {
+        match attachment {
+            Some(attachment) => attachment.wait_for_loss().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl AttachmentDriver {
+    /// Start a fresh interval only at the transition to no peer. Rejected
+    /// handshakes and admission of the start limits keep the same origin.
+    pub async fn accept<T>(&mut self, next: impl Future<Output = Result<T>>) -> Result<T> {
+        // Join the aborted writer before reattaching, but charge that wait
+        // to the loss interval that began when the reader retired the peer.
+        let writer = self.retiring_writer.take();
+        let reconnect = async move {
+            if let Some(writer) = writer {
+                let _ = writer.await;
+            }
+            next.await
+        };
+        let expiry = match self.wait_for_attachment(reconnect).await {
+            Ok(Some(result)) => return result,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        self.expired.send_replace(Some(expiry));
+        // Keep the driver's select branch alive until settlement finishes.
+        std::future::pending().await
+    }
+
+    async fn wait_for_attachment<T>(&mut self, next: impl Future<Output = T>) -> Result<Option<T>> {
+        #[cfg(windows)]
+        let since = crate::native_transport::process_birth_boundary();
+        #[cfg(not(windows))]
+        let since = std::time::Instant::now();
+        self.peer.send_replace(None);
+        tokio::pin!(next);
+        let mut ready = None;
+        #[cfg(windows)]
+        let since = since?;
+        loop {
+            let bound = self.limits.borrow_and_update().daemon_loss_ms;
+            #[cfg(windows)]
+            let elapsed = crate::native_transport::process_birth_boundary()?
+                .checked_sub(since)
+                .ok_or_else(|| Error::new(ErrorCode::Unknown, "Active Runtime clock regressed"))?
+                / 10_000;
+            #[cfg(not(windows))]
+            let elapsed = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if elapsed >= bound {
+                return Ok(None);
+            }
+            // A completed handshake can race the timer, including when
+            // both woke during a long poll. Check active time first.
+            if ready.is_some() {
+                return Ok(ready);
+            }
+            let wake = Instant::now()
+                .checked_add(Duration::from_millis(bound - elapsed))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "Runtime daemon-loss bound exceeds the local timer range",
+                    )
+                })?;
+            tokio::select! {
+                biased;
+                changed = self.limits.changed() => changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "Runtime deadline source closed"))?,
+                () = crate::retry::wait_until(Some(wake)) => {}
+                result = &mut next => ready = Some(result),
+            }
+        }
+    }
+
+    pub async fn forward<R: AsyncRead + Unpin>(
+        &mut self,
+        mut peer: Peer<R>,
+        requests: mpsc::Sender<(RpcRequest, PeerClient)>,
+    ) {
+        self.peer.send_replace(Some(peer.client()));
+        peer.forward_until_retired(requests).await;
+        self.retiring_writer = Some(peer.writer_task);
+    }
+}
 
 /// Outcome of a low-priority snapshot that yields to the next host request.
 pub enum SnapshotDispatch<T, R = RpcRequest> {
@@ -129,7 +267,7 @@ struct OutboundFrame {
 pub struct Peer<R = Stdin> {
     reader: FramedRead<R, LinesCodec>,
     client: PeerClient,
-    _writer_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
 }
 
 /// Cloneable handle for plugin-originated requests and host responses.
@@ -235,7 +373,7 @@ where
         Self {
             reader,
             client,
-            _writer_task: writer_task,
+            writer_task,
         }
     }
 
@@ -247,14 +385,40 @@ where
     /// Forward host requests to an attachment owner while retaining the exact
     /// client for the connection that received each request.
     pub async fn forward_requests(mut self, requests: mpsc::Sender<(RpcRequest, PeerClient)>) {
+        self.forward_until_retired(requests).await;
+        let _ = self.writer_task.await;
+    }
+
+    async fn forward_until_retired(&mut self, requests: mpsc::Sender<(RpcRequest, PeerClient)>) {
         while let Some(request) = self.next_request().await {
-            if requests.send((request, self.client.clone())).await.is_err() {
-                break;
+            // The only reader must keep routing replies and observing EOF
+            // even when the adapter cannot drain its bounded request queue.
+            match requests.try_send((request, self.client.clone())) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Full((request, _))) => {
+                    let error = Error::new(ErrorCode::Busy, "plugin request queue is full");
+                    if !self.try_reject(request.id, error) {
+                        break;
+                    }
+                }
             }
         }
         self.client.retire();
-        self._writer_task.abort();
-        let _ = self._writer_task.await;
+        self.writer_task.abort();
+    }
+
+    // Reader-side refusals cannot wait for the writer either. If even the
+    // refusal cannot be queued, close this peer instead of losing the reply.
+    fn try_reject(&self, id: Value, error: Error) -> bool {
+        let Ok(encoded) = encode_frame(&RpcResponse::failure(id, response_error(error))) else {
+            return false;
+        };
+        let (written, _) = oneshot::channel();
+        self.client
+            .writes
+            .try_send(OutboundFrame { encoded, written })
+            .is_ok()
     }
 
     /// Read until one host request arrives, routing response frames to pending calls.
@@ -264,6 +428,7 @@ where
             let frame = tokio::select! {
                 biased;
                 _ = retired.wait_for(|retired| *retired) => return None,
+                _ = self.client.writes.closed() => return None,
                 frame = self.reader.next() => frame,
             };
             match frame {
@@ -276,13 +441,7 @@ where
                             }
                         }
                         Err(error) => {
-                            let deadline = Instant::now() + INVALID_FRAME_RESPONSE_TIMEOUT;
-                            if self
-                                .client
-                                .respond(Value::Null, Err(error), deadline)
-                                .await
-                                .is_err()
-                            {
+                            if !self.try_reject(Value::Null, error) {
                                 self.client.fail_pending(Error::new(
                                     ErrorCode::TransportWrite,
                                     "plugin protocol write failed",

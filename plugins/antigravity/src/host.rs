@@ -102,7 +102,7 @@ pub(crate) async fn run() -> Result<()> {
 pub(crate) async fn run_attached_antigravity(
     binding: Binding,
     requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    daemon: watch::Receiver<Option<PeerClient>>,
+    daemon: eliot_plugin::peer::RuntimeAttachment,
 ) -> Result<()> {
     run_attached(Some(binding), requests, Some(daemon)).await
 }
@@ -110,27 +110,22 @@ pub(crate) async fn run_attached_antigravity(
 async fn run_attached(
     binding: Option<Binding>,
     requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
 ) -> Result<()> {
-    let (deadlines, limits) = watch::channel(RuntimeDeadlines::from(
-        &eliot_core::api::LimitsDefinition::default(),
-    ));
     let mut plugin = Plugin {
         binding,
-        daemon,
-        deadlines: Some(deadlines),
+        daemon: attachment.as_ref().map(|a| a.peer.clone()),
+        deadlines: attachment.as_ref().map(|a| a.deadlines.clone()),
         ..Plugin::default()
     };
-    run_loop(&mut plugin, requests, limits).await
+    run_loop(&mut plugin, requests, attachment).await
 }
 
 async fn run_loop(
     plugin: &mut Plugin,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    limits: watch::Receiver<RuntimeDeadlines>,
+    attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
 ) -> Result<()> {
-    let outage = watch_daemon_outage(plugin.daemon.clone(), limits);
-    tokio::pin!(outage);
     let (deferred_tx, mut deferred_rx) = mpsc::channel(16);
     let mut deferred_count = 0_usize;
     let mut shutdown_requested = false;
@@ -146,12 +141,11 @@ async fn run_loop(
             Request(Option<(RpcRequest, PeerClient)>),
             Deferred(Option<DeferredCompletion>),
         }
-        let next = if let Some(request) = pending_request.take() {
-            Next::Request(Some(request))
-        } else {
+        let next = {
             tokio::select! {
                 biased;
-                result = &mut outage => Next::DaemonLost(result),
+                result = eliot_plugin::peer::RuntimeAttachment::wait_if_detached(attachment.as_ref()) => Next::DaemonLost(result),
+                Some(request) = std::future::ready(pending_request.take()) => Next::Request(Some(request)),
                 () = async {
                     match plugin.runtime_session() {
                         Some(session) => session.wait_for_native_exit().await,
@@ -203,6 +197,9 @@ async fn run_loop(
                 shutdown_requested = true;
             }
             Next::Request(Some((request, client))) => {
+                if plugin.binding.is_some() && client.is_retired() {
+                    continue;
+                }
                 let stopping = request.method == "shutdown";
                 let dispatch = if request.method == "agent.snapshot" {
                     match eliot_plugin::preemptible_snapshot(
@@ -346,66 +343,6 @@ async fn run_loop(
             ErrorCode::TransportClosed,
             "Antigravity plugin input closed before shutdown completed",
         ))
-    }
-}
-
-#[cfg(windows)]
-type ActiveClock = u64;
-#[cfg(not(windows))]
-type ActiveClock = std::time::Instant;
-
-async fn watch_daemon_outage(
-    daemon: Option<watch::Receiver<Option<PeerClient>>>,
-    mut limits: watch::Receiver<RuntimeDeadlines>,
-) -> Result<()> {
-    let Some(mut daemon) = daemon else {
-        return std::future::pending().await;
-    };
-    let mut lost_at: Option<ActiveClock> = None;
-    loop {
-        let bound = limits.borrow_and_update().daemon_loss_ms;
-        let wake = if daemon
-            .borrow_and_update()
-            .as_ref()
-            .is_some_and(|peer| !peer.is_retired())
-        {
-            lost_at = None;
-            None
-        } else {
-            #[cfg(windows)]
-            let now = match eliot_plugin::native_transport::process_birth_boundary() {
-                Ok(now) => now,
-                Err(error) => return Err(error),
-            };
-            #[cfg(not(windows))]
-            let now = std::time::Instant::now();
-            let since = *lost_at.get_or_insert(now);
-            #[cfg(windows)]
-            let elapsed = now.saturating_sub(since) / 10_000;
-            #[cfg(not(windows))]
-            let elapsed =
-                u64::try_from(now.saturating_duration_since(since).as_millis()).unwrap_or(u64::MAX);
-            if elapsed >= bound {
-                return Ok(());
-            }
-            let Some(deadline) = Instant::now().checked_add(Duration::from_millis(bound - elapsed))
-            else {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Antigravity Runtime daemon-loss bound exceeds the local timer range",
-                ));
-            };
-            Some(deadline)
-        };
-        tokio::select! {
-            changed = daemon.changed() => {
-                if changed.is_err() {
-                    return Err(Error::new(ErrorCode::TransportClosed, "Antigravity Runtime attachment monitor closed"));
-                }
-            }
-            _ = limits.changed() => {}
-            () = eliot_plugin::retry::wait_until(wake) => {}
-        }
     }
 }
 

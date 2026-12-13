@@ -11,9 +11,10 @@ use std::os::unix::net::{SocketAddr, UnixListener};
 use std::time::Duration;
 
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
+use eliot_plugin::peer::{AttachmentDriver, RuntimeAttachment};
 use eliot_plugin::{Peer, peer::journal::Binding};
 use tokio::net::{UnixListener as TokioUnixListener, UnixStream as TokioUnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 use super::super::runtime_protocol::{Bootstrap, Hello, read_record};
 
@@ -410,7 +411,7 @@ where
     R: FnOnce(
         Binding,
         mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::peer::PeerClient)>,
-        watch::Receiver<Option<eliot_plugin::peer::PeerClient>>,
+        RuntimeAttachment,
     ) -> F,
 {
     let bootstrap: Bootstrap = read_record(&mut tokio::io::stdin()).await?;
@@ -430,9 +431,9 @@ where
         process,
     };
     let (requests, receive) = mpsc::channel(16);
-    let (connection, watch) = watch::channel(None);
-    let driver = serve_attachments(listener, &bootstrap, &hello, &requests, &connection);
-    let adapter = run(hello.binding.clone(), receive, watch);
+    let (connection, attachment) = RuntimeAttachment::channel();
+    let driver = serve_attachments(listener, &bootstrap, &hello, &requests, connection);
+    let adapter = run(hello.binding.clone(), receive, attachment);
     tokio::select! {
         result = adapter => result,
         result = driver => result,
@@ -444,52 +445,56 @@ async fn serve_attachments(
     bootstrap: &Bootstrap,
     hello: &Hello,
     requests: &mpsc::Sender<(eliot_plugin::RpcRequest, eliot_plugin::peer::PeerClient)>,
-    connection: &watch::Sender<Option<eliot_plugin::peer::PeerClient>>,
+    mut connection: AttachmentDriver,
 ) -> Result<()> {
     let mut awaiting_first = true;
     loop {
-        let accepted = listener.accept();
-        let (mut stream, _) = if awaiting_first {
-            tokio::time::timeout(ATTACH_TIMEOUT, accepted)
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Timeout,
-                        "Runtime has no initial daemon attachment",
-                    )
-                })?
-                .map_err(|error| io_error("accept Runtime attachment", error))?
-        } else {
-            accepted
-                .await
-                .map_err(|error| io_error("accept Runtime attachment", error))?
-        };
-        let Ok(peer_pid) = peer_pid(stream.as_raw_fd()) else {
-            continue;
-        };
-        let Ok(peer_identity) = retained_identity(peer_pid) else {
-            continue;
-        };
-        // The daemon is a sibling of the Runtime under the same supervisor;
-        // its own PID/birth differs while its supervisor epoch must match.
-        if peer_identity.host_boot_id != hello.process.host_boot_id {
-            continue;
-        }
-        if !matches!(
-            tokio::time::timeout(
-                ATTACH_TIMEOUT,
-                bootstrap.serve_handshake(&mut stream, hello)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            continue;
-        }
+        let peer = connection
+            .accept(async {
+                loop {
+                    let accepted = listener.accept();
+                    let (mut stream, _) = if awaiting_first {
+                        tokio::time::timeout(ATTACH_TIMEOUT, accepted)
+                            .await
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorCode::Timeout,
+                                    "Runtime has no initial daemon attachment",
+                                )
+                            })?
+                            .map_err(|error| io_error("accept Runtime attachment", error))?
+                    } else {
+                        accepted
+                            .await
+                            .map_err(|error| io_error("accept Runtime attachment", error))?
+                    };
+                    let Ok(peer_pid) = peer_pid(stream.as_raw_fd()) else {
+                        continue;
+                    };
+                    let Ok(peer_identity) = retained_identity(peer_pid) else {
+                        continue;
+                    };
+                    // The daemon is a sibling of the Runtime under the same supervisor;
+                    // its own PID/birth differs while its supervisor epoch must match.
+                    if peer_identity.host_boot_id != hello.process.host_boot_id {
+                        continue;
+                    }
+                    if !matches!(
+                        tokio::time::timeout(
+                            ATTACH_TIMEOUT,
+                            bootstrap.serve_handshake(&mut stream, hello)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        continue;
+                    }
+                    let (reader, writer) = tokio::io::split(stream);
+                    return Ok(Peer::from_io(reader, writer));
+                }
+            })
+            .await?;
         awaiting_first = false;
-        let (reader, writer) = tokio::io::split(stream);
-        let peer = Peer::from_io(reader, writer);
-        connection.send_replace(Some(peer.client()));
-        peer.forward_requests(requests.clone()).await;
-        connection.send_replace(None);
+        connection.forward(peer, requests.clone()).await;
     }
 }

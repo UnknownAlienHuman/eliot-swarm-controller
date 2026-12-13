@@ -5,8 +5,8 @@ use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
-    CommandScope, NativeEvent, RuntimeDeadlines, TaskAttemptInitialSendParams,
-    TaskAttemptStartParams, TaskNativeSession, TaskSourceBatch,
+    CommandScope, NativeEvent, TaskAttemptInitialSendParams, TaskAttemptStartParams,
+    TaskNativeSession, TaskSourceBatch,
 };
 use eliot_plugin::{
     CommitSink,
@@ -126,10 +126,6 @@ impl ActiveInstant {
             .checked_duration_since(self.since)
             .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()))
     }
-
-    pub(super) fn time_left(self, limit_ms: u64) -> Result<u64> {
-        Ok(limit_ms.saturating_sub(self.elapsed_ms()?.unwrap_or_default()))
-    }
 }
 
 #[derive(Clone, Default)]
@@ -143,85 +139,59 @@ fn worker_exit(result: std::result::Result<Result<()>, tokio::task::JoinError>) 
 
 async fn watch_runtime(
     source: TaskSource,
-    limits: RuntimeDeadlines,
+    attachment: eliot_plugin::peer::RuntimeAttachment,
     events: EventHandle,
     http: OpenCodeHttp,
     session_id: String,
-    mut daemon: watch::Receiver<Option<PeerClient>>,
 ) -> Result<()> {
-    let mut offline = None;
-    loop {
-        if daemon
-            .borrow_and_update()
-            .as_ref()
-            .is_some_and(|peer| !peer.is_retired())
-        {
-            offline = None;
-        } else if offline.is_none() {
-            offline = Some(ActiveInstant::now()?);
-        }
-        let loss = offline
-            .map(|since| since.time_left(limits.daemon_loss_ms))
-            .transpose()?;
-        let reason = (loss == Some(0)).then_some("daemon_loss");
-        if let Some(reason) = reason {
-            let _guard = source.interrupt_guard.lock().await;
-            let status = events.current_status().await?;
-            let turn = status.active_turn_id.as_deref();
-            let scope = status
-                .turn_input
-                .as_ref()
-                .and_then(|input| input.scope.clone())
-                .unwrap_or_else(|| source.scope.clone());
-            let notice = eliot_core::task_revision_digest(
-                format!(
-                    "opencode-runtime\0{}\0{}\0{reason}",
-                    scope.op_id,
-                    turn.unwrap_or_default()
-                )
-                .as_bytes(),
-            );
-            source
-                .retain_for_scope(
-                    &scope,
-                    "turn.notice",
-                    notice.clone(),
-                    json!({
-                        "code":reason, "turn_id":turn
-                    }),
-                )
-                .await?;
-            if let Some(turn) = turn
-                && events.check_turn(turn).await?
-            {
-                source
-                    .journal
-                    .begin(
-                        notice,
-                        Some(scope.rev),
-                        "turn/interrupt",
-                        &json!({"threadId":session_id,"turnId":turn}),
-                    )
-                    .await?;
-                let until = Instant::now() + RPC_TIMEOUT;
-                let _ = http.interrupt(&session_id, until).await;
-                events.await_terminal_until(turn, until).await?;
-            }
-            if reason == "daemon_loss" {
-                return Err(Error::new(
-                    ErrorCode::TransportClosed,
-                    "OpenCode Task daemon-loss deadline elapsed",
-                ));
-            }
-        }
-        let next = loss.map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
-        tokio::select! {
-            change = daemon.changed() => {
-                change.map_err(|_| Error::new(ErrorCode::TransportClosed, "OpenCode Task attachment closed"))?;
-            }
-            () = eliot_plugin::retry::wait_until(next) => {}
-        }
+    attachment.wait_for_loss().await?;
+    let reason = "daemon_loss";
+    let _guard = source.interrupt_guard.lock().await;
+    let status = events.current_status().await?;
+    let turn = status.active_turn_id.as_deref();
+    let scope = status
+        .turn_input
+        .as_ref()
+        .and_then(|input| input.scope.clone())
+        .unwrap_or_else(|| source.scope.clone());
+    let notice = eliot_core::task_revision_digest(
+        format!(
+            "opencode-runtime\0{}\0{}\0{reason}",
+            scope.op_id,
+            turn.unwrap_or_default()
+        )
+        .as_bytes(),
+    );
+    source
+        .retain_for_scope(
+            &scope,
+            "turn.notice",
+            notice.clone(),
+            json!({
+                "code":reason, "turn_id":turn
+            }),
+        )
+        .await?;
+    if let Some(turn) = turn
+        && events.check_turn(turn).await?
+    {
+        source
+            .journal
+            .begin(
+                notice,
+                Some(scope.rev),
+                "turn/interrupt",
+                &json!({"threadId":session_id,"turnId":turn}),
+            )
+            .await?;
+        let until = Instant::now() + RPC_TIMEOUT;
+        let _ = http.interrupt(&session_id, until).await;
+        events.await_terminal_until(turn, until).await?;
     }
+    Err(Error::new(
+        ErrorCode::TransportClosed,
+        "OpenCode Task daemon-loss deadline elapsed",
+    ))
 }
 
 struct TurnReceipt {
@@ -647,7 +617,7 @@ impl OpenCodePlugin {
             environment.push((name.into(), value.into()));
         }
         secrets.extend([initialized.credential.clone(), params.task_credential]);
-        let (journal, daemon) = self
+        let (journal, attachment) = self
             .runtime_source(Path::new(&initialized.store_root))
             .await?
             .ok_or_else(|| {
@@ -656,6 +626,8 @@ impl OpenCodePlugin {
                     "OpenCode Task journal is missing",
                 )
             })?;
+        let daemon = attachment.peer.clone();
+        attachment.deadlines.send_replace(params.deadlines);
         let until = Instant::now() + START_ENVELOPE;
         let server = OwnedServer::spawn(
             ServerLaunch {
@@ -825,11 +797,10 @@ impl OpenCodePlugin {
         );
         let watchdog = tokio::spawn(watch_runtime(
             source.clone(),
-            params.deadlines,
+            attachment,
             events.clone(),
             http,
             native.native_ref.clone(),
-            daemon,
         ));
         let task = TaskSession {
             scope: params.scope,
