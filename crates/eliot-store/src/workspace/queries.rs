@@ -195,6 +195,33 @@ impl Store {
         Ok(false)
     }
 
+    /// Cheap candidates for the recurring scratch sweep. Full preparation and
+    /// profile reads are only needed for generations still awaiting cleanup.
+    pub fn terminal_scratch_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64)>> {
+        self.ensure_committed_reads()?;
+        validate_limit(limit)?;
+        let after = after.map(parse_agent_id).transpose()?.unwrap_or(0);
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT w.agent, w.target_generation FROM workspaces w
+             JOIN agents a ON a.id = w.agent AND a.generation = w.target_generation
+             WHERE w.agent > ?1 AND w.phase = 'ready' AND a.state IN ('stopped','failed','lost')
+             ORDER BY w.agent LIMIT ?2",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map(params![after, limit as i64], |row| {
+                Ok((format_agent_id(row.get(0)?), row.get(1)?))
+            })
+            .map_err(sql_error!())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+    }
+
     /// One page of managed worktrees not yet removed, after the Agent cursor,
     /// with the matching total ignoring the cursor and whether more rows
     /// follow the page (`workspace.list`).

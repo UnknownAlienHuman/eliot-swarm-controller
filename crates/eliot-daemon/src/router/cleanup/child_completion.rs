@@ -4,67 +4,94 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_store::{ChildCleanupJob, ChildCleanupOutcome, ChildCleanupState};
 
-const CHILD_CLEANUP_PAGE: usize = 4;
 const CHILD_CLEANUP_RECHECK_MS: i64 = 60_000;
 
 impl Router {
     pub(super) async fn sweep_child_worktree_cleanup(&self) -> Result<()> {
         self.check_child_cleanup_enabled()?;
-        let jobs = self
+        let now = now_ms();
+        let mut after = None;
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        let mut more = true;
+        let mut failure = None;
+        while more || !pending.is_empty() {
+            tokio::select! {
+                Some(result) = pending.next(), if !pending.is_empty() => {
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                    }
+                }
+                store = self.inner.store.lock(), if more => {
+                    match store.child_cleanup_due(now, after.as_ref(), MAX_CLEANUP_ITEMS) {
+                        Ok(jobs) => {
+                            more = jobs.len() == MAX_CLEANUP_ITEMS;
+                            after = jobs.last().cloned();
+                            for job in jobs {
+                                pending.push(self.cleanup_due_child(job));
+                            }
+                        }
+                        Err(error) => {
+                            more = false;
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn cleanup_due_child(&self, job: ChildCleanupJob) -> Result<()> {
+        self.check_child_cleanup_enabled()?;
+        let mut job = self
             .inner
             .store
             .lock()
             .await
-            .child_cleanup_due(now_ms(), CHILD_CLEANUP_PAGE)?;
-        for job in jobs {
-            self.check_child_cleanup_enabled()?;
-            let mut job = self
-                .inner
-                .store
-                .lock()
-                .await
-                .reserve_child_cleanup_ids(&job.child, job.child_generation)?;
-            if job.state == ChildCleanupState::Pending {
-                match self.clean_completed_child_worktree(&job).await {
-                    Ok(()) => {
-                        self.inner.store.lock().await.finish_child_cleanup(
-                            &job.child,
-                            job.child_generation,
-                            ChildCleanupOutcome::Removed,
-                            "removed",
-                            None,
-                        )?;
-                        continue;
-                    }
-                    Err(error) if error.code == ErrorCode::Interrupted => return Err(error),
-                    Err(error) if error.code == ErrorCode::ChildCleanupRebound => continue,
-                    Err(error)
-                        if error.code == ErrorCode::Busy
-                            && error.message.as_ref()
-                                == "worktree has not been quiet for the required removal period" =>
-                    {
-                        self.defer_child_cleanup(&job, &error.message).await?;
-                        continue;
-                    }
-                    Err(error) => {
-                        job.reason = error.code.as_str().to_owned();
-                        job.detail = Some(
-                            self.secret_policy_snapshot()
-                                .redact_bounded(&error.message, 512),
-                        );
-                        self.inner.store.lock().await.finish_child_cleanup(
-                            &job.child,
-                            job.child_generation,
-                            ChildCleanupOutcome::Kept,
-                            &job.reason,
-                            job.detail.as_deref(),
-                        )?;
-                    }
+            .reserve_child_cleanup_ids(&job.child, job.child_generation)?;
+        if job.state == ChildCleanupState::Pending {
+            match self.clean_completed_child_worktree(&job).await {
+                Ok(()) => {
+                    self.inner.store.lock().await.finish_child_cleanup(
+                        &job.child,
+                        job.child_generation,
+                        ChildCleanupOutcome::Removed,
+                        "removed",
+                        None,
+                    )?;
+                    return Ok(());
+                }
+                Err(error) if error.code == ErrorCode::Interrupted => return Err(error),
+                Err(error) if error.code == ErrorCode::ChildCleanupRebound => return Ok(()),
+                Err(error)
+                    if error.code == ErrorCode::Busy
+                        && matches!(
+                            error.message.as_str(),
+                            "worktree has not been quiet for the required removal period"
+                                | "worktree cache cleanup is in progress"
+                        ) =>
+                {
+                    self.defer_child_cleanup(&job, &error.message).await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    job.reason = error.code.as_str().to_owned();
+                    job.detail = Some(
+                        self.secret_policy_snapshot()
+                            .redact_bounded(&error.message, 512),
+                    );
+                    self.inner.store.lock().await.finish_child_cleanup(
+                        &job.child,
+                        job.child_generation,
+                        ChildCleanupOutcome::Kept,
+                        &job.reason,
+                        job.detail.as_deref(),
+                    )?;
                 }
             }
-            if let Err(error) = self.send_child_cleanup_notice(&job).await {
-                self.defer_child_cleanup(&job, error.code.as_str()).await?;
-            }
+        }
+        if let Err(error) = self.send_child_cleanup_notice(&job).await {
+            self.defer_child_cleanup(&job, error.code.as_str()).await?;
         }
         Ok(())
     }

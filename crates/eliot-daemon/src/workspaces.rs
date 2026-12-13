@@ -52,9 +52,6 @@ const OUTPUT_BYTES: usize = 128 * 1024;
 const CLEANUP_TIME: Duration = Duration::from_secs(5);
 const CANCEL_TIME: Duration = Duration::from_secs(15);
 const GIT_TIME: Duration = Duration::from_secs(60);
-// Each directory requires another Git confirmation before the delete.
-#[cfg(windows)]
-const MAX_SCRATCH_RECLAIM_DIRECTORIES_PER_PASS: usize = 8;
 const PAGE_SIZE: usize = 100;
 
 use crate::rpc_latency::{StoreHandle, command_submissions::check_binding};
@@ -1226,14 +1223,10 @@ impl WorkspaceManager {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
-        for (index, directory) in scan.directories.iter().enumerate() {
+        // Each removal needs the same checkout reservation and exclusive Git
+        // locks. Independent worktrees run concurrently in the sweep.
+        for directory in &scan.directories {
             if self.inner.startup_closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            if index == MAX_SCRATCH_RECLAIM_DIRECTORIES_PER_PASS {
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
                 return Ok(None);
             }
             let path = policy.redact_bounded(&directory.to_string_lossy(), 4096);

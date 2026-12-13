@@ -103,6 +103,7 @@ pub struct RetentionReport {
     pub events_deleted: i64,
     pub pruned_through: i64,
     pub commands_deleted: i64,
+    pub command_scan_more: bool,
     pub writes_deleted: i64,
     pub mail_deleted: i64,
     pub digests_deleted: i64,
@@ -141,6 +142,7 @@ impl RetentionReport {
         self.events_deleted += batch.events_deleted;
         self.pruned_through = batch.pruned_through;
         self.commands_deleted += batch.commands_deleted;
+        self.command_scan_more = batch.command_scan_more;
         self.writes_deleted += batch.writes_deleted;
         self.mail_deleted += batch.mail_deleted;
         self.digests_deleted += batch.digests_deleted;
@@ -369,6 +371,8 @@ impl Store {
             events_deleted,
             pruned_through,
             commands_deleted,
+            command_scan_more: cutoffs.commands.is_some()
+                && self.retention_commands_cursor.is_some(),
             writes_deleted,
             mail_deleted,
             digests_deleted,

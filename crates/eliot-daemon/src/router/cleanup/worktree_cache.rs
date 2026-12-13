@@ -8,7 +8,6 @@ use eliot_core::{ExecutionScope, WorkspacePreparation};
 use eliot_store::{Store, TaskWorkspaceCustodyRow};
 use std::collections::BTreeSet;
 
-const WORKSPACES_PER_SLICE: usize = 8;
 const MAX_PLAN_SCANS: usize = 16;
 const SCAN_BUDGET: Duration = Duration::from_secs(8);
 const RETENTION_BUDGET: Duration = Duration::from_secs(45);
@@ -83,40 +82,40 @@ pub(super) struct CachePass {
     agent_after: Option<String>,
     task_after: Option<(String, i64, String)>,
     agents_done: bool,
-    active: Option<CacheScan>,
+    active: Vec<CacheScan>,
+    ready: std::collections::VecDeque<CleanupWorktreeCache>,
 }
 
 impl CachePass {
-    fn next_workspace(
-        &mut self,
-        store: &Store,
-        project: Option<&str>,
-    ) -> Result<Option<Workspace>> {
+    fn next_workspaces(&mut self, store: &Store, project: Option<&str>) -> Result<Vec<Workspace>> {
         if !self.agents_done {
-            let (rows, _, _) = store.list_managed_workspaces(self.agent_after.as_deref(), 1)?;
-            if let Some(row) = rows.into_iter().next() {
-                self.agent_after = Some(row.agent.clone());
-                return Ok(Some(Workspace::Agent(Box::new(row))));
+            let (rows, _, more) =
+                store.list_managed_workspaces(self.agent_after.as_deref(), MAX_CLEANUP_ITEMS)?;
+            self.agents_done = !more;
+            if let Some(last) = rows.last() {
+                self.agent_after = Some(last.agent.clone());
+                return Ok(rows
+                    .into_iter()
+                    .map(|row| Workspace::Agent(Box::new(row)))
+                    .collect());
             }
-            self.agents_done = true;
         }
         let after = self
             .task_after
             .as_ref()
             .map(|(task, generation, attempt)| (task.as_str(), *generation, attempt.as_str()));
-        let Some(row) = store
-            .task_cache_workspace_page(after, project, 1)?
+        let rows = store.task_cache_workspace_page(after, project, MAX_CLEANUP_ITEMS)?;
+        if let Some(last) = rows.last() {
+            self.task_after = Some((
+                last.scope.task.clone(),
+                last.scope.r#gen,
+                last.scope.attempt_id.clone(),
+            ));
+        }
+        Ok(rows
             .into_iter()
-            .next()
-        else {
-            return Ok(None);
-        };
-        self.task_after = Some((
-            row.scope.task.clone(),
-            row.scope.r#gen,
-            row.scope.attempt_id.clone(),
-        ));
-        Ok(Some(Workspace::Task(Box::new(row))))
+            .map(|row| Workspace::Task(Box::new(row)))
+            .collect())
     }
 }
 
@@ -338,24 +337,16 @@ impl Router {
         };
         let mut items = Vec::new();
         let (complete, park) = loop {
-            let Ok(slice) = timeout_at(deadline, self.run_cache_slice(&mut pass, project)).await
-            else {
-                break (false, false);
-            };
-            let (caches, done) = slice?;
-            let remaining = MAX_CLEANUP_ITEMS - items.len();
-            let over_limit = caches.len() > remaining;
-            items.extend(caches.into_iter().take(remaining));
-            if done {
-                break (!over_limit, false);
+            let count = pass.ready.len().min(MAX_CLEANUP_ITEMS - items.len());
+            items.extend(pass.ready.drain(..count));
+            if items.len() == MAX_CLEANUP_ITEMS || Instant::now() >= deadline {
+                break (false, has_next_artifact_page);
             }
-            // A cache cursor may travel only with more artifact pages. Finish
-            // the scan within the terminal page's remaining budget.
-            if has_next_artifact_page {
-                break (false, true);
-            }
-            if items.len() == MAX_CLEANUP_ITEMS {
-                break (false, false);
+            match timeout_at(deadline, self.run_cache_slice(&mut pass, project)).await {
+                Ok(Ok(true)) => break (true, false),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => break (false, false),
             }
             self.check_cleanup_worker_shutdown()?;
             tokio::task::yield_now().await;
@@ -390,8 +381,6 @@ impl Router {
         volume: u64,
         reserve: u64,
     ) -> Result<()> {
-        let pressure = Arc::clone(&self.inner.automatic_cleanup.lock_recover().cache_pressure);
-        let _pass = pressure.lock().await;
         let root = self.inner.data_root.join("worktrees");
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
             || crate::platform::windows::disk_volume_serial(&root).ok() != Some(volume)
@@ -399,51 +388,59 @@ impl Router {
         {
             return Ok(());
         }
+        // Only the managed worktree volume can reach here. Concurrent
+        // admissions share its ranking and removal, then sample disk again.
+        let _pass = {
+            let mut state = self.inner.automatic_cleanup.lock_recover();
+            if let Some(active) = state
+                .cache_pressure
+                .as_ref()
+                .filter(|rx| rx.has_changed().is_ok())
+            {
+                Err(active.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(());
+                state.cache_pressure = Some(rx);
+                Ok(tx)
+            }
+        };
+        let _pass = match _pass {
+            Ok(owner) => owner,
+            Err(mut active) => {
+                let _ = active.changed().await;
+                return Ok(());
+            }
+        };
         let deadline = Instant::now() + SCAN_BUDGET;
         let mut candidates = Vec::new();
         let mut after = None;
-        while Instant::now() < deadline {
-            let (rows, _, more) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .list_managed_workspaces(after.as_deref(), WORKSPACES_PER_SLICE)?;
-            if rows.is_empty() {
-                break;
-            }
-            after = rows.last().map(|row| row.agent.clone());
-            for row in rows {
-                if Instant::now() >= deadline {
-                    break;
+        let mut more = true;
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        while (more || !pending.is_empty()) && Instant::now() < deadline {
+            tokio::select! {
+                store = self.inner.store.lock(), if more => {
+                    self.check_cleanup_worker_shutdown()?;
+                    let (rows, _, remaining) = store.list_managed_workspaces(after.as_deref(), MAX_CLEANUP_ITEMS)?;
+                    more = remaining && !rows.is_empty();
+                    after = rows.last().map(|row| row.agent.clone());
+                    for row in rows {
+                        pending.push(async move {
+                            let mut found = Vec::new();
+                            let quiescent = self.inner.store.lock().await.agent_cache_workspace_quiescent(&row)?;
+                            if quiescent
+                                && let Some(scan) = self.start_cache_scan(Workspace::Agent(Box::new(row))).await?
+                                && crate::platform::windows::disk_volume_serial(&scan.binding.root).ok() == Some(volume)
+                            {
+                                self.rank_cache_scan(scan, deadline, &mut found).await?;
+                            }
+                            Ok::<_, Error>(found)
+                        });
+                    }
                 }
-                if !self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .agent_cache_workspace_quiescent(&row)?
-                {
-                    continue;
-                }
-                let Some(scan) = self
-                    .start_cache_scan(Workspace::Agent(Box::new(row)))
-                    .await?
-                else {
-                    continue;
-                };
-                if crate::platform::windows::disk_volume_serial(&scan.binding.root).ok()
-                    != Some(volume)
-                {
-                    continue;
-                }
-                self.rank_cache_scan(scan, deadline, &mut candidates)
-                    .await?;
-            }
-            if !more {
-                break;
+                Some(result) = pending.next(), if !pending.is_empty() => candidates.extend(result?),
             }
         }
+        drop(pending);
         candidates.sort_unstable_by(|a, b| {
             b.bytes
                 .cmp(&a.bytes)
@@ -604,57 +601,42 @@ impl Router {
         }))
     }
 
-    async fn run_cache_slice(
-        &self,
-        pass: &mut CachePass,
-        project: Option<&str>,
-    ) -> Result<(Vec<CleanupWorktreeCache>, bool)> {
+    async fn run_cache_slice(&self, pass: &mut CachePass, project: Option<&str>) -> Result<bool> {
         let deadline = Instant::now() + SCAN_BUDGET;
-        for _ in 0..WORKSPACES_PER_SLICE {
-            if Instant::now() >= deadline {
-                break;
+        if pass.active.is_empty() {
+            let workspaces = pass.next_workspaces(&*self.inner.store.lock().await, project)?;
+            if workspaces.is_empty() {
+                return Ok(true);
             }
-            let scan = match pass.active.take() {
-                Some(scan) => scan,
-                None => {
-                    let workspace = {
-                        let store = self.inner.store.lock().await;
-                        pass.next_workspace(&store, project)?
-                    };
-                    let Some(workspace) = workspace else {
-                        return Ok((Vec::new(), true));
-                    };
-                    if let Workspace::Agent(row) = &workspace
-                        && project.is_some_and(|project| project != row.project)
-                    {
-                        continue;
-                    }
-                    let Some(scan) = self.start_cache_scan(workspace).await? else {
-                        continue;
-                    };
-                    scan
+            let scans = futures_util::future::try_join_all(workspaces.into_iter()
+                .filter(|workspace| !matches!(workspace, Workspace::Agent(row) if project.is_some_and(|project| project != row.project)))
+                .map(|workspace| self.start_cache_scan(workspace))).await?;
+            pass.active.extend(scans.into_iter().flatten());
+        }
+        let scans =
+            futures_util::future::try_join_all(pass.active.drain(..).map(|scan| async move {
+                if !scan
+                    .binding
+                    .workspace
+                    .quiescent(&*self.inner.store.lock().await)?
+                {
+                    return Ok(None);
                 }
-            };
-            if !scan
-                .binding
-                .workspace
-                .quiescent(&*self.inner.store.lock().await)?
-            {
-                continue;
-            }
-            let Some((updated, caches, finished)) = advance_cache_scan(scan, deadline).await?
-            else {
-                continue;
-            };
-            let items = self.cache_items(&updated.binding, caches).await?;
+                let Some((updated, caches, finished)) = advance_cache_scan(scan, deadline).await?
+                else {
+                    return Ok(None);
+                };
+                let items = self.cache_items(&updated.binding, caches).await?;
+                Ok::<_, Error>(Some((updated, items, finished)))
+            }))
+            .await?;
+        for (scan, items, finished) in scans.into_iter().flatten() {
+            pass.ready.extend(items);
             if !finished {
-                pass.active = Some(updated);
-            }
-            if !items.is_empty() || !finished {
-                return Ok((items, false));
+                pass.active.push(scan);
             }
         }
-        Ok((Vec::new(), false))
+        Ok(false)
     }
 
     async fn screen_cache_targets(

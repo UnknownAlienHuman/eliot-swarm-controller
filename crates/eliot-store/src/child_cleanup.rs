@@ -378,17 +378,34 @@ impl Store {
     }
 
     /// Return due cleanup rows and kept rows whose notice still needs delivery.
-    pub fn child_cleanup_due(&self, now: i64, limit: usize) -> Result<Vec<ChildCleanupJob>> {
+    pub fn child_cleanup_due(
+        &self,
+        now: i64,
+        after: Option<&ChildCleanupJob>,
+        limit: usize,
+    ) -> Result<Vec<ChildCleanupJob>> {
         let limit = i64::try_from(limit)
             .map_err(|_| Error::new(ErrorCode::Invalid, "child cleanup limit is too large"))?;
         let sql = format!(
             "{CHILD_CLEANUP_SELECT} WHERE not_before <= ?1
             AND (state = 'pending' OR (state = 'kept' AND notice_delivered = 0))
+            AND (not_before, child, child_generation) > (?3, ?4, ?5)
             ORDER BY not_before, child, child_generation LIMIT ?2"
         );
         let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
+        let cursor = match after {
+            Some(job) => (
+                job.not_before,
+                parse_agent_id(&job.child)?,
+                job.child_generation,
+            ),
+            None => (i64::MIN, 0, 0),
+        };
         let rows = statement
-            .query_map(params![now, limit], cleanup_job_from_row)
+            .query_map(
+                params![now, limit, cursor.0, cursor.1, cursor.2],
+                cleanup_job_from_row,
+            )
             .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())

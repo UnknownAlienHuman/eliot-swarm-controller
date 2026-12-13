@@ -4,8 +4,14 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::*;
 use rusqlite::named_params;
-use std::sync::{Mutex, Weak};
 use std::time::Instant;
+
+mod reservations;
+pub(crate) use reservations::{
+    CacheWorkspaceSlot, cache_workspace_slot, require_cache_workspace_unreserved,
+};
+
+type ReservedCleanup = (CleanupPlan, CleanupApplyResponse, Option<Arc<Vec<String>>>);
 
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
@@ -100,10 +106,6 @@ pub(super) fn transfer_workspace_artifacts_tx(
     )
 }
 
-// This slot belongs to the sole writer. The blocking worker owns its token
-// through the last file handle, including if the awaiting task is cancelled.
-pub(super) type CacheWorkspaceSlot = Arc<Mutex<Weak<String>>>;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeScratchBinding {
     Creation(String),
@@ -111,48 +113,6 @@ pub enum WorktreeScratchBinding {
         artifact: Box<ArtifactView>,
         ready_at_ms: i64,
     },
-}
-
-pub(super) fn cache_workspace_slot(connection: &Connection) -> Result<CacheWorkspaceSlot> {
-    let slot: CacheWorkspaceSlot = Arc::default();
-    let read_slot = Arc::clone(&slot);
-    connection
-        .create_scalar_function(
-            "swarm_cache_workspace_busy",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
-            move |args| {
-                let path = args.get::<String>(0)?;
-                if !Path::new(&path).is_absolute() {
-                    return Ok(false);
-                }
-                let live = read_slot
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .upgrade();
-                Ok(live.is_some_and(|root| workspace::workspace_paths_overlap(&root, &path)))
-            },
-        )
-        .map_err(sql_error!())?;
-    Ok(slot)
-}
-
-pub(super) fn require_cache_workspace_unreserved(
-    connection: &Connection,
-    path: &str,
-) -> Result<()> {
-    let busy: bool = connection
-        .query_row("SELECT swarm_cache_workspace_busy(?1)", [path], |row| {
-            row.get(0)
-        })
-        .map_err(sql_error!())?;
-    if busy {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "worktree cache cleanup is in progress",
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(i64, i64, Value)>> {
@@ -519,50 +479,6 @@ impl Store {
             ));
         }
         Ok(())
-    }
-
-    /// Called under the Store lock after rechecking the exact workspace custody.
-    pub fn reserve_worktree_cache(
-        &self,
-        path: &str,
-        scope: &core::ExecutionScope,
-        expected_identity: &str,
-    ) -> Result<Option<Arc<String>>> {
-        self.ensure_writer_healthy()?;
-        if expected_identity.trim().is_empty()
-            || self.worktree_cache_identity(scope, path)?.as_deref() != Some(expected_identity)
-        {
-            return Ok(None);
-        }
-        self.reserve_cache_workspace(path)
-    }
-
-    pub fn reserve_worktree_scratch(
-        &self,
-        workspace: &core::WorkspacePreparation,
-        expected: &WorktreeScratchBinding,
-    ) -> Result<Option<Arc<String>>> {
-        self.ensure_writer_healthy()?;
-        if self.worktree_scratch_binding(workspace)?.as_ref() != Some(expected) {
-            return Ok(None);
-        }
-        self.reserve_cache_workspace(&workspace.worktree_path)
-    }
-
-    fn reserve_cache_workspace(&self, path: &str) -> Result<Option<Arc<String>>> {
-        if Arc::strong_count(&self.cleanup_attempts) > 1 {
-            return Ok(None);
-        }
-        let mut slot = self
-            .cache_workspace
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if slot.strong_count() != 0 {
-            return Ok(None);
-        }
-        let token = Arc::new(path.to_owned());
-        *slot = Arc::downgrade(&token);
-        Ok(Some(token))
     }
 
     /// Return only the durable identity captured by the exact workspace
@@ -2026,38 +1942,18 @@ impl Store {
     /// project-wide prefix the way the shared inventory page could be.
     /// Unknown attempt fences are untouched: this only selects rows.
     pub fn cleanup_retirement_inventory(&self, agent: &Agent) -> Result<(Vec<ArtifactView>, bool)> {
-        self.cleanup_terminal_inventory(agent, false)
-    }
-
-    pub fn cleanup_terminal_cargo_targets(&self, agent: &Agent) -> Result<Vec<ArtifactView>> {
-        self.cleanup_terminal_inventory(agent, true)
-            .map(|(items, _)| items)
-    }
-
-    fn cleanup_terminal_inventory(
-        &self,
-        agent: &Agent,
-        cargo_only: bool,
-    ) -> Result<(Vec<ArtifactView>, bool)> {
         let mut statement = self
             .connection
             .prepare(
                 "SELECT body FROM artifacts WHERE agent = ?1 AND generation = ?2
                  AND json_extract(body, '$.state') = 'registered'
                  AND json_extract(body, '$.kind') IN ('build', 'temp', 'worktree')
-                 AND (NOT ?3 OR (json_extract(body, '$.kind') = 'build'
-                      AND json_extract(body, '$.purpose') = ?4))
                  ORDER BY seq ASC LIMIT 65",
             )
             .map_err(sql_error!())?;
         let rows = statement
             .query_map(
-                params![
-                    parse_agent_id(&agent.id)?,
-                    agent.generation,
-                    cargo_only,
-                    core::api::SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
-                ],
+                params![parse_agent_id(&agent.id)?, agent.generation],
                 |row| row.get::<_, String>(0),
             )
             .map_err(sql_error!())?;
@@ -2422,7 +2318,11 @@ impl Store {
                 "artifact custody is no longer unknown",
             ));
         }
-        if Arc::strong_count(&self.cleanup_attempts) > 1 {
+        if self
+            .cleanup_attempts
+            .iter()
+            .any(|attempt| attempt.strong_count() != 0)
+        {
             return Err(Error::new(
                 ErrorCode::Busy,
                 "an artifact cleanup attempt is still running",
@@ -2677,7 +2577,26 @@ impl Store {
         request: &CleanupApplyRequest,
         now: i64,
         job: bool,
-    ) -> Result<(CleanupPlan, CleanupApplyResponse, Option<Arc<()>>)> {
+    ) -> Result<ReservedCleanup> {
+        self.reserve_cleanup_apply(principal, request, now, job, false)
+    }
+
+    pub fn begin_automatic_cleanup_apply(
+        &mut self,
+        request: &CleanupApplyRequest,
+        now: i64,
+    ) -> Result<ReservedCleanup> {
+        self.reserve_cleanup_apply("owner", request, now, false, true)
+    }
+
+    fn reserve_cleanup_apply(
+        &mut self,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        now: i64,
+        job: bool,
+        automatic: bool,
+    ) -> Result<ReservedCleanup> {
         self.ensure_writer_healthy()?;
         request.validate()?;
         let payload = serde_json::to_value(request)
@@ -2818,8 +2737,15 @@ impl Store {
             ));
         }
         for (index, item) in plan.items.iter().enumerate() {
-            if attempted(item) {
-                require_cache_workspace_unreserved(&tx, &item.artifact.path)?;
+            if attempted(item)
+                && let Err(error) = require_cache_workspace_unreserved(&tx, &item.artifact.path)
+            {
+                if !automatic || error.code != ErrorCode::Busy {
+                    return Err(error);
+                }
+                response.items[index].outcome = "skipped".to_owned();
+                response.items[index].reason = Some(error.code.as_str().to_owned());
+                continue;
             }
             // A project registration belongs to settings, not to an Agent, so
             // Agent deletion never supersedes it.
@@ -2969,7 +2895,18 @@ impl Store {
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
-        Ok((plan, response, Some(Arc::clone(&self.cleanup_attempts))))
+        let paths = Arc::new(
+            plan.items
+                .iter()
+                .zip(&response.items)
+                .filter(|(_, outcome)| outcome.outcome == "unknown")
+                .map(|(item, _)| item.artifact.path.clone())
+                .collect(),
+        );
+        self.cleanup_attempts
+            .retain(|attempt| attempt.strong_count() != 0);
+        self.cleanup_attempts.push(Arc::downgrade(&paths));
+        Ok((plan, response, Some(paths)))
     }
 
     /// Retirement planning gate for one artifact: quiescence first, then

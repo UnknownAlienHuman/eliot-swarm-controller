@@ -159,6 +159,7 @@ pub(crate) async fn run_epochs(
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<RetentionReport> {
     let mut total = RetentionReport::default();
+    let mut remaining = retention.clone();
     loop {
         // Shutdown is checked at the top of every epoch, so a signal
         // arriving during the inter-epoch yield below still stops the
@@ -167,7 +168,7 @@ pub(crate) async fn run_epochs(
             return Ok(total);
         }
         let epoch_start = std::time::Instant::now();
-        let mut report = match run_once(store, retention, policy, now).await {
+        let mut report = match run_once(store, &mut remaining, policy, now).await {
             Ok(report) => report,
             Err(error) => {
                 logging::record(
@@ -257,7 +258,12 @@ pub(crate) async fn run_epochs(
         }
         let exhausted = report.work_count() >= RETENTION_TICK_ROW_BUDGET
             || epoch_start.elapsed() >= RETENTION_TICK_TIME_BUDGET;
-        if !exhausted || (rows == 0 && report.pages_reclaimed == 0 && !report.process_scan_more) {
+        if !exhausted
+            || (rows == 0
+                && report.pages_reclaimed == 0
+                && !report.process_scan_more
+                && !report.command_scan_more)
+        {
             break;
         }
         tokio::task::yield_now().await;
@@ -269,7 +275,7 @@ pub(crate) async fn run_epochs(
 /// time budgets.
 async fn run_once(
     store: &crate::rpc_latency::StoreLock,
-    retention: &RetentionConfig,
+    retention: &mut RetentionConfig,
     policy: &SecretPolicy,
     now: i64,
 ) -> Result<RetentionReport> {
@@ -301,7 +307,16 @@ async fn run_once(
         );
         let pass = pass?;
         total.accumulate(pass);
-        if pass.rows_deleted() == 0 && pass.pages_reclaimed == 0 && !pass.process_scan_more {
+        // A page of protected roots can still precede expired commands. Once
+        // exhausted, avoid wrapping that scan while other cursors catch up.
+        if !pass.command_scan_more && pass.commands_deleted == 0 {
+            retention.commands_days = None;
+        }
+        if pass.rows_deleted() == 0
+            && pass.pages_reclaimed == 0
+            && !pass.process_scan_more
+            && !pass.command_scan_more
+        {
             break;
         }
         if total.work_count() >= RETENTION_TICK_ROW_BUDGET

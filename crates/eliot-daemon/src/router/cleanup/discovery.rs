@@ -4,15 +4,12 @@ use eliot_core::ErrorCode;
 use eliot_plugin::FileIdentity;
 use std::fs::ReadDir;
 use std::time::UNIX_EPOCH;
-use tokio::sync::oneshot;
 
 const MAX_DISCOVERY_ENTRIES: usize = 1024;
 const MAX_CARGO_DEPTH: usize = 3;
 
 #[cfg(windows)]
 const MAX_TAGGED_CACHE_ENTRIES: usize = 1024;
-#[cfg(windows)]
-const MAX_TAGGED_CACHES_PER_SLICE: usize = 8;
 
 #[cfg(windows)]
 pub(super) struct TaggedWorktreeCache {
@@ -114,13 +111,6 @@ impl WorktreeCacheWalk {
                     identity: directory.identity()?,
                 });
                 directory.pop_entry_directory();
-                if found.len() >= MAX_TAGGED_CACHES_PER_SLICE {
-                    self.path.clone_from(&directory.path);
-                    self.paused_identities = directory
-                        .directory_identities(self.cursors.len())
-                        .map_err(discovery_io)?;
-                    return Ok((found, false));
-                }
                 continue;
             }
             self.cursors
@@ -242,22 +232,10 @@ fn valid_cache_tag(directory: &Directory) -> bool {
         .is_ok_and(|mut file| crate::platform::script_file::valid_cache_tag(&mut file))
 }
 
-const MAX_OWNED_SCANS: usize = 32;
-const OWNED_SCAN_TTL: Duration = Duration::from_secs(5 * 60);
-
 struct OwnedRootWalk {
     path: PathBuf,
     cursors: Vec<ReadDir>,
     paused_identities: Vec<FileIdentity>,
-}
-
-pub(super) struct OwnedRootResume {
-    after: i64,
-    seq: i64,
-    binding: String,
-    walk: OwnedRootWalk,
-    expires: Instant,
-    _expiry: oneshot::Sender<()>,
 }
 
 impl Router {
@@ -269,15 +247,9 @@ impl Router {
         self.check_cleanup_worker_shutdown()?;
         let mut issues = Vec::new();
         let result = if cursor.owned_backfill_after != Some(0) || cursor.owned_root_scan.is_some() {
-            self.backfill_owned_cleanup_children(
-                cursor,
-                "cleanup inventory maintenance",
-                "owner",
-                None,
-                &mut issues,
-            )
-            .await
-            .map(|_| false)
+            self.backfill_owned_cleanup_children(cursor, "owner", None, &mut issues)
+                .await
+                .map(|_| false)
         } else {
             let request = CleanupPlanRequest {
                 scope: CleanupScope::All,
@@ -302,10 +274,7 @@ impl Router {
             })
         };
         let policy = self.secret_policy_snapshot();
-        for issue in issues
-            .iter()
-            .filter(|issue| issue.reason != "owned_root_scan_incomplete")
-        {
+        for issue in &issues {
             crate::logging::record(
                 &policy,
                 "daemon.cleanup_inventory_issue",
@@ -329,132 +298,73 @@ impl Router {
     pub(super) async fn backfill_owned_cleanup_children(
         &self,
         page: &mut PlanContinuation,
-        binding: &str,
         principal: &str,
         project: Option<&str>,
         issues: &mut Vec<CleanupInventoryIssue>,
     ) -> Result<bool> {
-        let mut after = page.owned_backfill_after.unwrap_or(0);
-        let token = page.owned_root_scan.take();
-        let mut resume = token.as_ref().and_then(|id| {
-            let mut scans = self.inner.automatic_cleanup.lock_recover();
-            if scans
-                .owned_scans
-                .get(id)
-                .is_some_and(|scan| scan.after == after && scan.binding == binding)
+        let after = page.owned_backfill_after.unwrap_or(0);
+        let roots = self
+            .inner
+            .store
+            .lock()
+            .await
+            .cleanup_owned_roots_page(after)?;
+        // The old in-memory walk token may be stale after restart. Start at
+        // the same durable root key and revalidate each directory identity.
+        page.owned_root_scan = None;
+        let Some((last, _)) = roots.last() else {
+            page.owned_backfill_after = Some(0);
+            return Ok(false);
+        };
+        let scans = roots.iter().map(|(_, root)| async move {
+            if project.is_some_and(|project| root.project != project)
+                || (principal != "owner"
+                    && !self
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .cleanup_authorized(principal, root)?)
             {
-                scans
-                    .owned_scans
-                    .remove(id)
-                    .filter(|scan| scan.expires > Instant::now())
-            } else {
-                None
+                return Ok::<_, Error>(None);
             }
-        });
-        let mut restarted = token.is_some() && resume.is_none();
-        let deadline = Instant::now() + CLEANUP_BACKFILL_BUDGET;
-        for _ in 0..4 {
-            let roots = self
-                .inner
-                .store
-                .lock()
-                .await
-                .cleanup_owned_roots_page(after)?;
-            if roots.is_empty() {
-                if std::mem::take(&mut restarted) {
-                    let policy = self.secret_policy_snapshot();
-                    issues.push(CleanupInventoryIssue {
-                        agent: principal.to_owned(),
-                        generation: 0,
-                        path: None,
-                        reason: "owned_root_scan_restarted".to_owned(),
-                        detail: policy.redact_bounded(
-                            "The saved scan was unavailable or stale; no owned roots remained to rescan",
-                            384,
-                        ),
-                    });
-                }
-                page.owned_backfill_after = Some(0);
-                return Ok(false);
-            }
-            for (seq, root) in roots {
-                if resume.is_none() && !restarted && Instant::now() >= deadline {
-                    page.owned_backfill_after = (after != 0).then_some(after);
-                    return Ok(true);
-                }
-                let authorized = project.is_none_or(|project| root.project == project)
-                    && (principal == "owner"
-                        || self
-                            .inner
-                            .store
-                            .lock()
-                            .await
-                            .cleanup_authorized(principal, &root)?);
-                if resume
-                    .as_ref()
-                    .is_some_and(|scan| scan.seq != seq || !authorized)
-                {
-                    resume = None;
-                    restarted = true;
-                }
-                if authorized {
-                    let walk = resume.take().map(|scan| scan.walk);
-                    let mut result = self
-                        .discover_owned_cleanup_children(&root, false, walk, deadline)
-                        .await;
-                    if result
-                        .as_ref()
-                        .is_err_and(|error| error.code == ErrorCode::OwnedRootScanStale)
-                    {
+            let mut walk = None;
+            let mut restarted = false;
+            loop {
+                self.check_cleanup_worker_shutdown()?;
+                match self.discover_owned_cleanup_children(root, walk).await {
+                    Ok(None) => {
+                        return Ok(restarted.then(|| {
+                            self.owned_scan_issue(
+                                root,
+                                "owned_root_scan_restarted",
+                                "The root changed during discovery and was rescanned",
+                            )
+                        }));
+                    }
+                    Ok(Some(next)) => walk = Some(next),
+                    Err(error) if !restarted && error.code == ErrorCode::OwnedRootScanStale => {
                         restarted = true;
-                        result = self
-                            .discover_owned_cleanup_children(&root, false, None, deadline)
-                            .await;
+                        walk = None;
                     }
-                    if std::mem::take(&mut restarted) {
-                        issues.push(self.owned_scan_issue(
-                            &root,
-                            "owned_root_scan_restarted",
-                            "The saved scan was unavailable or stale; discovery restarted in this root",
-                        ));
-                    }
-                    match result {
-                        Ok(Some(walk)) => {
-                            page.owned_root_scan =
-                                Some(self.park_owned_scan(after, seq, binding, walk));
-                            page.owned_backfill_after = Some(after);
-                            issues.push(self.owned_scan_issue(
-                                &root,
-                                "owned_root_scan_incomplete",
-                                "Owned artifact discovery will resume within this root",
-                            ));
-                            return Ok(true);
-                        }
-                        Ok(None) => {}
-                        Err(error) => issues.push(self.owned_scan_issue(
-                            &root,
+                    Err(error) => {
+                        return Ok(Some(self.owned_scan_issue(
+                            root,
                             "owned_root_scan_failed",
                             &error.message,
-                        )),
+                        )));
                     }
                 }
-                after = seq;
+                tokio::task::yield_now().await;
             }
-        }
-        if std::mem::take(&mut restarted) {
-            let policy = self.secret_policy_snapshot();
-            issues.push(CleanupInventoryIssue {
-                agent: principal.to_owned(),
-                generation: 0,
-                path: None,
-                reason: "owned_root_scan_restarted".to_owned(),
-                detail: policy.redact_bounded(
-                    "The saved scan was unavailable or stale; no authorized owned roots were rescanned",
-                    384,
-                ),
-            });
-        }
-        page.owned_backfill_after = Some(after);
+        });
+        issues.extend(
+            futures_util::future::try_join_all(scans)
+                .await?
+                .into_iter()
+                .flatten(),
+        );
+        page.owned_backfill_after = Some(*last);
         Ok(true)
     }
 
@@ -474,94 +384,10 @@ impl Router {
         }
     }
 
-    fn park_owned_scan(&self, after: i64, seq: i64, binding: &str, walk: OwnedRootWalk) -> String {
-        let id = ulid::Ulid::generate().to_string();
-        let (expiry, cancel) = oneshot::channel();
-        let expires = Instant::now() + OWNED_SCAN_TTL;
-        {
-            let mut state = self.inner.automatic_cleanup.lock_recover();
-            if state.owned_scans.len() >= MAX_OWNED_SCANS
-                && let Some(oldest) = state
-                    .owned_scans
-                    .iter()
-                    .min_by_key(|(_, scan)| scan.expires)
-                    .map(|(id, _)| id.clone())
-            {
-                state.owned_scans.remove(&oldest);
-            }
-            state.owned_scans.insert(
-                id.clone(),
-                OwnedRootResume {
-                    after,
-                    seq,
-                    binding: binding.to_owned(),
-                    walk,
-                    expires,
-                    _expiry: expiry,
-                },
-            );
-        }
-        let inner = Arc::downgrade(&self.inner);
-        let parked = id.clone();
-        drop(tokio::spawn(async move {
-            if timeout_at(expires, cancel).await.is_err()
-                && let Some(inner) = inner.upgrade()
-            {
-                inner
-                    .automatic_cleanup
-                    .lock_recover()
-                    .owned_scans
-                    .remove(&parked);
-            }
-        }));
-        id
-    }
-
-    pub(super) async fn discover_terminal_cargo_children(
-        &self,
-        root: &ArtifactView,
-    ) -> Option<CleanupInventoryIssue> {
-        // The terminal hook is opportunistic. Periodic inventory starts its
-        // own scan, with continuation, to cover anything beyond this slice.
-        match self
-            .discover_owned_cleanup_children(
-                root,
-                true,
-                None,
-                Instant::now() + CLEANUP_BACKFILL_BUDGET,
-            )
-            .await
-        {
-            Ok(Some(_)) => {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.cleanup_discovery_incomplete",
-                    &[
-                        ("agent", &root.agent),
-                        ("generation", &root.generation.to_string()),
-                        ("operation", "owned_root_scan_incomplete"),
-                    ],
-                    None,
-                );
-                Some(self.owned_scan_issue(
-                root,
-                "owned_root_scan_incomplete",
-                "Terminal cache discovery ended after one slice; periodic inventory will scan this root",
-            ))
-            }
-            Ok(None) => None,
-            Err(error) => {
-                Some(self.owned_scan_issue(root, "owned_root_scan_failed", &error.message))
-            }
-        }
-    }
-
     async fn discover_owned_cleanup_children(
         &self,
         root: &ArtifactView,
-        cargo_only: bool,
         walk: Option<OwnedRootWalk>,
-        deadline: Instant,
     ) -> Result<Option<OwnedRootWalk>> {
         let path = self
             .verify_discovery_root(root)
@@ -581,8 +407,7 @@ impl Router {
                     &path,
                     &root,
                     &daemon_root,
-                    cargo_only,
-                    deadline,
+                    Instant::now() + CLEANUP_BACKFILL_BUDGET,
                     &mut candidates,
                 )
                 .map(|finished| (!finished).then_some(walk));
@@ -595,8 +420,8 @@ impl Router {
                 "artifact discovery worker did not settle",
             )
         })?;
-        let mut store = self.inner.store.lock().await;
         for artifact in candidates {
+            let mut store = self.inner.store.lock().await;
             if !store.cleanup_agent_quiescent(&artifact)? {
                 continue;
             }
@@ -694,7 +519,6 @@ impl OwnedRootWalk {
         path: &Path,
         root: &ArtifactView,
         daemon_root: &Path,
-        cargo_only: bool,
         deadline: Instant,
         candidates: &mut Vec<ArtifactView>,
     ) -> Result<bool> {
@@ -766,7 +590,7 @@ impl OwnedRootWalk {
                 continue;
             }
             let identity = directory.identity()?;
-            let stand = if depth == 1 && !cargo_only {
+            let stand = if depth == 1 {
                 crate::stand_cleanup::owned_stand_artifact_times(daemon_root, &path, &identity)
                     .ok()
                     .flatten()

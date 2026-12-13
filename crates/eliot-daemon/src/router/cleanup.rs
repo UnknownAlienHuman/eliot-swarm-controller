@@ -18,7 +18,7 @@ use crate::workspace_git::branch_retirement::{
 use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::StreamExt as _;
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use tokio::time::timeout;
@@ -33,8 +33,6 @@ mod reconciliation;
 #[cfg(windows)]
 mod worktree_cache;
 
-const CLEANUP_BACKFILL_BATCH: usize = 8;
-const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
@@ -149,16 +147,14 @@ pub(super) struct AutomaticCleanupState {
     first_sweep_complete: bool,
     active_sweep: Option<AutomaticCleanupProgress>,
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
-    owned_scans: HashMap<String, discovery::OwnedRootResume>,
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) check_cargo_targets:
         Arc<Mutex<crate::git_actions::task_publication::CheckCargoTargets>>,
     #[cfg(windows)]
     cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     #[cfg(windows)]
-    cache_pressure: Arc<tokio::sync::Mutex<()>>,
+    cache_pressure: Option<tokio::sync::watch::Receiver<()>>,
     runtime_retention_after: Option<String>,
-    terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
     terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
 }
@@ -2027,7 +2023,6 @@ impl Router {
             && self
                 .backfill_owned_cleanup_children(
                     &mut page,
-                    &binding,
                     &name,
                     request.project.as_deref(),
                     &mut plan.inventory_issues,
@@ -2209,189 +2204,24 @@ impl Router {
             tokio::task::yield_now().await;
         };
         plan.inventory_issues.extend(inventory_issues);
-        let artifacts_total = artifacts.len();
-        let artifact_keys: Vec<_> = artifacts.iter().map(|item| item.key).collect();
-        let mut middle = Vec::new();
-        if manual_listing {
-            let mut artifacts = artifacts.into_iter();
-            while !artifacts.as_slice().is_empty() {
-                let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-                if !middle.is_empty() && deadline > call_deadline {
-                    break;
-                }
-                // Leave the unstarted suffix to the continuation. Every
-                // started wave gets the same budget regardless of page size.
-                let wave: Vec<_> =
-                    futures_util::stream::iter(artifacts.by_ref().take(CLEANUP_BACKFILL_BATCH))
-                        .map(|artifact| {
-                            self.classify_manual_cleanup(
-                                artifact.artifact,
-                                deadline.min(call_deadline),
-                            )
-                        })
-                        .buffered(CLEANUP_BACKFILL_BATCH)
-                        .try_collect()
-                        .await?;
-                middle.extend(wave);
-            }
-        } else {
-            for item in artifacts {
-                let mut candidate = CleanupCandidate {
-                    native_cascade: None,
-                    stopped_retirement: None,
-                    artifact: item.artifact,
-                    bytes: None,
-                    verdict: "keep".to_owned(),
-                    reason: "agent_not_quiescent".to_owned(),
-                    detail: None,
-                };
-                let ownership_root = auto_cleanup
-                    && candidate.artifact.kind == ArtifactKind::Other
-                    && candidate.artifact.state == "ownership_root"
-                    && candidate.artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE;
-                if candidate.artifact.state != "registered" && !ownership_root {
-                    candidate.reason = candidate.artifact.state.clone();
-                    middle.push(candidate);
-                    continue;
-                }
-                if auto_cleanup
-                    && call_deadline.saturating_duration_since(Instant::now())
-                        < CLEANUP_PLAN_MAX_PREFLIGHT
-                {
-                    break;
-                }
-                if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
-                    cleanup_plan_refusal(&mut candidate, bulk, error);
-                    middle.push(candidate);
-                    continue;
-                }
-                let mut retention_reason = None;
-                if let Some(retention_ms) = auto_cleanup_after_ms {
-                    match self
-                        .automatic_cleanup_keep_reason(
-                            &candidate.artifact,
-                            retention_ms,
-                            now_ms(),
-                            false,
-                        )
-                        .await
-                    {
-                        Ok(Some(reason)) => {
-                            if auto_cleanup
-                                && candidate.artifact.kind == ArtifactKind::Worktree
-                                && reason == ErrorCode::RetentionAge
-                            {
-                                // Classify age-ineligible worktrees too, so dirty
-                                // and unmerged work remains visible with its size.
-                                retention_reason = Some(reason);
-                            } else {
-                                candidate.reason = reason.as_str().to_owned();
-                                middle.push(candidate);
-                                continue;
-                            }
-                        }
-                        Err(error) => {
-                            candidate.reason = error.code.as_str().to_owned();
-                            middle.push(candidate);
-                            continue;
-                        }
-                        Ok(None) => {}
-                    }
-                }
-                if auto_cleanup
-                    && matches!(
-                        candidate.artifact.kind,
-                        ArtifactKind::Branch | ArtifactKind::NativeSession
+        // The Store page is also the durable plan/receipt boundary. Start all
+        // its read-only probes together and restore ledger order for the cursor.
+        let deadline = (Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT).min(call_deadline);
+        let middle =
+            futures_util::future::try_join_all(artifacts.into_iter().map(|item| async move {
+                if manual_listing {
+                    self.classify_manual_cleanup(item.artifact, deadline).await
+                } else {
+                    self.classify_cleanup_candidate(
+                        item.artifact,
+                        auto_cleanup_after_ms,
+                        bulk,
+                        call_deadline,
                     )
-                {
-                    candidate.reason = "manual_only".to_owned();
-                    middle.push(candidate);
-                    continue;
+                    .await
                 }
-                if candidate.artifact.kind == ArtifactKind::Worktree {
-                    if call_deadline.saturating_duration_since(tokio::time::Instant::now())
-                        < CLEANUP_PLAN_MAX_PREFLIGHT
-                    {
-                        break;
-                    }
-                    self.classify_worktree(
-                        &mut candidate,
-                        auto_cleanup,
-                        true,
-                        retention_reason.is_some(),
-                        Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-                    )
-                    .await;
-                    if bulk && cleanup_operation_failed(&candidate.reason) {
-                        candidate.verdict = "failed".to_owned();
-                    }
-                    if candidate.verdict == "safe"
-                        && candidate.reason != EARLY_RECLAIM
-                        && let Some(reason) = retention_reason
-                    {
-                        candidate.verdict = "keep".to_owned();
-                        candidate.reason = reason.as_str().to_owned();
-                    }
-                } else if candidate.artifact.kind == ArtifactKind::Branch {
-                    if call_deadline.saturating_duration_since(tokio::time::Instant::now())
-                        < CLEANUP_PLAN_MAX_PREFLIGHT
-                    {
-                        break;
-                    }
-                    if !self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                        middle.push(candidate);
-                        continue;
-                    }
-                    if let Err(error) = self
-                        .classify_cleanup_branch(
-                            &mut candidate,
-                            Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-                        )
-                        .await
-                    {
-                        cleanup_plan_refusal(&mut candidate, bulk, error);
-                    }
-                } else if candidate.artifact.kind == ArtifactKind::NativeSession {
-                    if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                        candidate.verdict = "safe".to_owned();
-                        candidate.bytes = None;
-                    }
-                } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                    if call_deadline.saturating_duration_since(tokio::time::Instant::now())
-                        < CLEANUP_PLAN_MAX_PREFLIGHT
-                    {
-                        break;
-                    }
-                    let scan_budget = if bulk {
-                        Duration::from_secs(120)
-                    } else {
-                        call_deadline.saturating_duration_since(Instant::now())
-                    };
-                    match self
-                        .cleanup_preflight(&candidate.artifact, scan_budget)
-                        .await
-                    {
-                        Ok((bytes, absent)) => {
-                            candidate.verdict = "safe".to_owned();
-                            candidate.reason = if absent {
-                                "already_absent"
-                            } else if ownership_root {
-                                "terminal_owned_artifact_root"
-                            } else if is_stand_artifact(&candidate.artifact) {
-                                "expired_stand"
-                            } else {
-                                "terminal_owned_artifact"
-                            }
-                            .to_owned();
-                            candidate.bytes = Some(bytes);
-                        }
-                        Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
-                    }
-                }
-                middle.push(candidate);
-            }
-        }
-        let middle_len = middle.len();
+            }))
+            .await?;
         let (items, safe_shown, kept_shown) =
             merge_cleanup_page(shown_safe, middle, kept_projects, page.kept_skipped);
         plan.items = items;
@@ -2399,7 +2229,6 @@ impl Router {
         // off a full Store page, the listing continues even though the
         // Store reported no truncation of its own.
         plan.truncated = artifacts_truncated
-            || middle_len < artifacts_total
             || page.safe_skipped + safe_shown < safe_total
             || page.kept_skipped + kept_shown < kept_total;
         #[cfg(windows)]
@@ -2412,21 +2241,9 @@ impl Router {
             )
         });
         if plan.truncated {
-            // If preflight left a suffix unclassified, resume after the last
-            // classified row. Its key survives retirement of that row.
-            let inventory_key = if middle_len == artifacts_total {
-                Some(next)
-            } else if middle_len > 0 {
-                Some(artifact_keys[middle_len - 1])
-            } else {
-                inventory_cursor.inventory_key
-            };
             plan.continuation = Some(
                 PlanContinuation {
-                    artifact_after: inventory_key
-                        .is_none()
-                        .then_some(page.artifact_after)
-                        .flatten(),
+                    artifact_after: None,
                     safe_skipped: page.safe_skipped + safe_shown,
                     kept_skipped: page.kept_skipped + kept_shown,
                     regs_revision,
@@ -2438,15 +2255,9 @@ impl Router {
                     owned_root_scan: None,
                     worktree_cache_scan: page.worktree_cache_scan,
                     worktree_cache_boot: page.worktree_cache_boot,
-                    inventory_rank: inventory_key
-                        .is_none()
-                        .then_some(page.inventory_rank)
-                        .flatten(),
-                    inventory_seq_after: inventory_key
-                        .is_none()
-                        .then_some(page.inventory_seq_after)
-                        .flatten(),
-                    inventory_key,
+                    inventory_rank: None,
+                    inventory_seq_after: None,
+                    inventory_key: Some(next),
                     request_binding: Some(binding),
                 }
                 .encode()?,
@@ -2468,6 +2279,137 @@ impl Router {
             )?;
         }
         Ok(plan)
+    }
+
+    async fn classify_cleanup_candidate(
+        &self,
+        artifact: ArtifactView,
+        auto_cleanup_after_ms: Option<i64>,
+        bulk: bool,
+        call_deadline: Instant,
+    ) -> Result<CleanupCandidate> {
+        let auto_cleanup = auto_cleanup_after_ms.is_some();
+        let mut candidate = CleanupCandidate {
+            native_cascade: None,
+            stopped_retirement: None,
+            artifact,
+            bytes: None,
+            verdict: "keep".to_owned(),
+            reason: "agent_not_quiescent".to_owned(),
+            detail: None,
+        };
+        let ownership_root = auto_cleanup
+            && candidate.artifact.kind == ArtifactKind::Other
+            && candidate.artifact.state == "ownership_root"
+            && candidate.artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE;
+        if candidate.artifact.state != "registered" && !ownership_root {
+            candidate.reason = candidate.artifact.state.clone();
+            return Ok(candidate);
+        }
+        if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
+            cleanup_plan_refusal(&mut candidate, bulk, error);
+            return Ok(candidate);
+        }
+        let mut retention_reason = None;
+        if let Some(retention_ms) = auto_cleanup_after_ms {
+            match self
+                .automatic_cleanup_keep_reason(&candidate.artifact, retention_ms, now_ms(), false)
+                .await
+            {
+                Ok(Some(reason)) => {
+                    if auto_cleanup
+                        && candidate.artifact.kind == ArtifactKind::Worktree
+                        && reason == ErrorCode::RetentionAge
+                    {
+                        // Classify age-ineligible worktrees too, so dirty
+                        // and unmerged work remains visible with its size.
+                        retention_reason = Some(reason);
+                    } else {
+                        candidate.reason = reason.as_str().to_owned();
+                        return Ok(candidate);
+                    }
+                }
+                Err(error) => {
+                    candidate.reason = error.code.as_str().to_owned();
+                    return Ok(candidate);
+                }
+                Ok(None) => {}
+            }
+        }
+        if auto_cleanup
+            && matches!(
+                candidate.artifact.kind,
+                ArtifactKind::Branch | ArtifactKind::NativeSession
+            )
+        {
+            candidate.reason = "manual_only".to_owned();
+            return Ok(candidate);
+        }
+        if candidate.artifact.kind == ArtifactKind::Worktree {
+            self.classify_worktree(
+                &mut candidate,
+                auto_cleanup,
+                true,
+                retention_reason.is_some(),
+                Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+            )
+            .await;
+            if bulk && cleanup_operation_failed(&candidate.reason) {
+                candidate.verdict = "failed".to_owned();
+            }
+            if candidate.verdict == "safe"
+                && candidate.reason != EARLY_RECLAIM
+                && let Some(reason) = retention_reason
+            {
+                candidate.verdict = "keep".to_owned();
+                candidate.reason = reason.as_str().to_owned();
+            }
+        } else if candidate.artifact.kind == ArtifactKind::Branch {
+            if !self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+                return Ok(candidate);
+            }
+            if let Err(error) = self
+                .classify_cleanup_branch(
+                    &mut candidate,
+                    Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+                )
+                .await
+            {
+                cleanup_plan_refusal(&mut candidate, bulk, error);
+            }
+        } else if candidate.artifact.kind == ArtifactKind::NativeSession {
+            if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+                candidate.verdict = "safe".to_owned();
+                candidate.bytes = None;
+            }
+        } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+            let scan_budget = if bulk {
+                Duration::from_secs(120)
+            } else {
+                call_deadline.saturating_duration_since(Instant::now())
+            };
+            match self
+                .cleanup_preflight(&candidate.artifact, scan_budget)
+                .await
+            {
+                Ok((bytes, absent)) => {
+                    candidate.verdict = "safe".to_owned();
+                    candidate.reason = if absent {
+                        "already_absent"
+                    } else if ownership_root {
+                        "terminal_owned_artifact_root"
+                    } else if is_stand_artifact(&candidate.artifact) {
+                        "expired_stand"
+                    } else {
+                        "terminal_owned_artifact"
+                    }
+                    .to_owned();
+                    candidate.bytes = Some(bytes);
+                }
+                Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
+            }
+        }
+        Ok(candidate)
     }
 
     async fn classify_manual_cleanup(
@@ -2608,74 +2550,52 @@ impl Router {
     ) -> Result<Option<String>> {
         let deadline = Instant::now() + CLEANUP_BACKFILL_BUDGET;
         let secrets = self.secret_policy_snapshot();
-        for batch_offset in (0..CLEANUP_BACKFILL_LIMIT).step_by(CLEANUP_BACKFILL_BATCH) {
-            let (agents, truncated) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .list_agents(after.as_deref(), CLEANUP_BACKFILL_BATCH)?;
-            let mut eligible = Vec::new();
-            for agent in &agents {
-                if request
-                    .project
-                    .as_ref()
-                    .is_none_or(|project| project == &agent.project)
-                    && self
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .cleanup_visible_agent(principal, agent)?
-                {
-                    eligible.push(agent);
+        let mut probes = futures_util::stream::FuturesUnordered::new();
+        let mut more = true;
+        loop {
+            // Reserve room to report every started probe, even if all fail.
+            // Refill on completion without waiting for a slow sibling.
+            let room = MAX_CLEANUP_ITEMS.saturating_sub(issues.len() + probes.len());
+            let fetch = more && room > 0 && Instant::now() < deadline;
+            if !fetch && probes.is_empty() {
+                return Ok(if more { after } else { None });
+            }
+            tokio::select! {
+                store = self.inner.store.lock(), if fetch => {
+                    self.check_cleanup_worker_shutdown()?;
+                    let (agents, truncated) = store.list_agents(after.as_deref(), room)?;
+                    more = truncated || agents.len() == room;
+                    for agent in agents {
+                        after = Some(agent.id.clone());
+                        if request.project.as_ref().is_some_and(|project| project != &agent.project)
+                            || !store.cleanup_visible_agent(principal, &agent)? {
+                            continue;
+                        }
+                        probes.push(async move {
+                            let result = timeout(CLEANUP_BACKFILL_BUDGET, self.backfill_agent_artifacts(&agent, true)).await;
+                            (agent, result)
+                        });
+                    }
+                }
+                Some((agent, result)) = probes.next(), if !probes.is_empty() => {
+                    let (path, error) = match result {
+                        Ok(Ok(None)) => continue,
+                        Ok(Ok(Some((path, error)))) => (Some(path), error),
+                        Ok(Err(error)) => (agent.workspace.clone(), error),
+                        Err(_) => (agent.workspace.clone(), Error::new(
+                            ErrorCode::InventoryTimeout, "artifact inventory probe timed out",
+                        )),
+                    };
+                    issues.push(CleanupInventoryIssue {
+                        agent: agent.id,
+                        generation: agent.generation,
+                        path: path.map(|path| secrets.redact_bounded(&path, 4096)),
+                        reason: error.code.as_str().to_owned(),
+                        detail: secrets.redact_bounded(&error.message, 512),
+                    });
                 }
             }
-            let results =
-                futures_util::future::join_all(eligible.into_iter().map(|agent| async move {
-                    (
-                        agent,
-                        timeout_at(deadline, self.backfill_agent_artifacts(agent, true)).await,
-                    )
-                }))
-                .await;
-            // Give an interrupted tail batch one full slice before counting
-            // timed-out probes as unresolved. Replaying discoveries is safe.
-            if batch_offset > 0 && results.iter().any(|(_, result)| result.is_err()) {
-                break;
-            }
-            for (agent, result) in results {
-                let (path, error) = match result {
-                    Ok(Ok(None)) => continue,
-                    Ok(Ok(Some((path, error)))) => (Some(path), error),
-                    Ok(Err(error)) => (agent.workspace.clone(), error),
-                    Err(_) => (
-                        agent.workspace.clone(),
-                        Error::new(
-                            ErrorCode::InventoryTimeout,
-                            "artifact inventory probe timed out",
-                        ),
-                    ),
-                };
-                issues.push(CleanupInventoryIssue {
-                    agent: agent.id.clone(),
-                    generation: agent.generation,
-                    path: path.map(|path| secrets.redact_bounded(&path, 4096)),
-                    reason: error.code.as_str().to_owned(),
-                    detail: secrets.redact_bounded(&error.message, 512),
-                });
-            }
-            if !truncated && agents.len() < CLEANUP_BACKFILL_BATCH {
-                return Ok(None);
-            }
-            after = agents.last().map(|agent| agent.id.clone()).or(after);
-            if Instant::now() >= deadline
-                || issues.len() > MAX_CLEANUP_ITEMS - CLEANUP_BACKFILL_BATCH
-            {
-                break;
-            }
         }
-        Ok(after)
     }
 
     async fn classify_worktree(
@@ -2987,165 +2907,174 @@ impl Router {
     }
 
     pub(crate) async fn auto_cleanup_worktrees(&self, after: &mut Option<String>) {
-        if let Err(error) = self.sweep_child_worktree_cleanup().await {
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "daemon.child_worktree_cleanup_failed",
-                &[],
-                Some(&error),
-            );
+        let (children, automatic, runtime) = tokio::join!(
+            self.sweep_child_worktree_cleanup(),
+            self.drain_automatic_cleanup(after),
+            self.sweep_runtime_retention(),
+        );
+        for (result, event) in [
+            (children, "daemon.child_worktree_cleanup_failed"),
+            (runtime, "daemon.runtime_retention_failed"),
+        ] {
+            if let Err(error) = result {
+                crate::logging::record(&self.secret_policy_snapshot(), event, &[], Some(&error));
+            }
         }
-        if let Err(error) = self.sweep_automatic_cleanup(after).await {
+        if let Err(error) = automatic {
             if error.code == ErrorCode::Invalid {
                 *after = None;
                 self.inner.automatic_cleanup.lock_recover().active_sweep = None;
             }
             self.automatic_cleanup_failed(&error);
         }
-        if let Err(error) = self.sweep_runtime_retention().await {
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "daemon.runtime_retention_failed",
-                &[],
-                Some(&error),
-            );
+    }
+
+    async fn drain_automatic_cleanup(&self, after: &mut Option<String>) -> Result<()> {
+        loop {
+            self.check_cleanup_worker_shutdown()?;
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Ok(());
+            }
+            let previous = after.clone();
+            let repeat = self.sweep_automatic_cleanup(after).await?;
+            if after.is_none() && !repeat {
+                return Ok(());
+            }
+            if after.is_some() && *after == previous {
+                return Err(Error::new(
+                    ErrorCode::InventoryTimeout,
+                    "cleanup cursor did not advance",
+                ));
+            }
+            tokio::task::yield_now().await;
         }
     }
 
     async fn sweep_terminal_workspace_scratch(&self) -> Result<()> {
-        let after = self
-            .inner
-            .automatic_cleanup
-            .lock_recover()
-            .terminal_scratch_after
-            .clone();
-        let workspaces = {
-            let (workspaces, _, _) = self
-                .inner
+        let mut after = None;
+        let mut seen = HashSet::new();
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        let mut more = true;
+        while more || !pending.is_empty() {
+            tokio::select! {
+                result = pending.next(), if !pending.is_empty() => {
+                    if let Some(result) = result {
+                        result?;
+                    }
+                }
+                store = self.inner.store.lock(), if more => {
+                    self.check_cleanup_worker_shutdown()?;
+                    let keys = store.terminal_scratch_page(after.as_deref(), MAX_CLEANUP_ITEMS)?;
+                    more = keys.len() == MAX_CLEANUP_ITEMS;
+                    after = keys.last().map(|(agent, _)| agent.clone());
+                    let state = self.inner.automatic_cleanup.lock_recover();
+                    for key in keys {
+                        if !state.terminal_scratch_done.contains(&key) {
+                            pending.push(self.reclaim_workspace_scratch(key.clone()));
+                        }
+                        seen.insert(key);
+                    }
+                }
+            }
+        }
+        let mut state = self.inner.automatic_cleanup.lock_recover();
+        state.terminal_scratch_done.retain(|key| seen.contains(key));
+        state
+            .terminal_scratch_refusals
+            .retain(|key, refusal| seen.contains(key) && std::mem::take(&mut refusal.seen));
+        Ok(())
+    }
+
+    async fn reclaim_workspace_scratch(&self, key: (String, i64)) -> Result<()> {
+        let Some(workspace) =
+            self.inner
                 .store
                 .lock()
                 .await
-                .list_managed_workspaces(after.as_deref(), 16)?;
-            let mut state = self.inner.automatic_cleanup.lock_recover();
-            if workspaces.is_empty() {
-                state.terminal_scratch_after = None;
-                state
-                    .terminal_scratch_refusals
-                    .retain(|_, refusal| std::mem::take(&mut refusal.seen));
-            }
-            workspaces
+                .get_workspace(&key.0)?
+                .filter(|workspace| {
+                    workspace.target_generation == key.1 && workspace.phase == WorkspacePhase::Ready
+                })
+        else {
+            return Ok(());
         };
-        for workspace in workspaces {
+        let previous = self
+            .inner
+            .automatic_cleanup
+            .lock_recover()
+            .terminal_scratch_refusals
+            .remove(&key);
+        if previous
+            .as_ref()
+            .is_some_and(|refusal| !refusal.observation.changed(&workspace))
+            && let Some(mut refusal) = previous
+        {
+            refusal.seen = true;
             self.inner
                 .automatic_cleanup
                 .lock_recover()
-                .terminal_scratch_after = Some(workspace.agent.clone());
-            if workspace.phase != WorkspacePhase::Ready {
-                continue;
-            }
-            let terminal = {
-                let store = self.inner.store.lock().await;
-                store.get_agent(&workspace.agent)?.is_some_and(|agent| {
-                    agent.generation == workspace.target_generation && agent.state.is_terminal()
-                })
-            };
-            if !terminal {
-                continue;
-            }
-            let key = (workspace.agent.clone(), workspace.target_generation);
-            if self
-                .inner
-                .automatic_cleanup
-                .lock_recover()
-                .terminal_scratch_done
-                .contains(&key)
-            {
-                continue;
-            }
-            let previous_diagnostic = {
-                let mut state = self.inner.automatic_cleanup.lock_recover();
-                if let Some(refusal) = state.terminal_scratch_refusals.get_mut(&key) {
-                    refusal.seen = true;
-                    if !refusal.observation.changed(&workspace) {
-                        continue;
-                    }
-                }
-                state
-                    .terminal_scratch_refusals
-                    .remove(&key)
-                    .map(|refusal| refusal.diagnostic)
-            };
-            let observation =
-                TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
-            // One bounded Git preflight per scheduler tick, plus one retry for
-            // transient preflight failures. A slow scan writes nothing, so a
-            // retried worktree may already be healthy; the cursor advances even
-            // when custody is uncertain, so an older paused workspace cannot
-            // starve later terminal worktrees.
-            let mut attempts = 0;
-            let outcome = loop {
-                attempts += 1;
-                let outcome = self
-                    .inner
-                    .workspaces
-                    .reclaim_terminal_scratch(&workspace)
-                    .await;
-                let retry = attempts <= TRANSIENT_SCRATCH_RETRIES
-                    && outcome
-                        .as_ref()
-                        .is_err_and(|error| error.code == ErrorCode::Unavailable);
-                if !retry {
-                    break outcome;
-                }
-                tokio::time::sleep_until(Instant::now() + TRANSIENT_SCRATCH_RETRY_DELAY).await;
-            };
-            match outcome {
-                Ok(Some(_)) => {
-                    let mut state = self.inner.automatic_cleanup.lock_recover();
-                    state.terminal_scratch_done.insert(key);
-                    if state.terminal_scratch_done.len() > CLEANUP_BACKFILL_LIMIT {
-                        state.terminal_scratch_done.clear();
-                        state
-                            .terminal_scratch_done
-                            .insert((workspace.agent.clone(), workspace.target_generation));
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    // Transient preflight failures stay out of the refusal map
-                    // even after the retry: only proven persistent refusals earn
-                    // change-based suppression.
-                    if error.code != ErrorCode::Unavailable {
-                        let diagnostic = (
-                            error.code.clone(),
-                            Sha256::digest(error.message.as_bytes()).into(),
-                        );
-                        let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
-                        self.inner
-                            .automatic_cleanup
-                            .lock_recover()
-                            .terminal_scratch_refusals
-                            .insert(
-                                key,
-                                TerminalScratchRefusal {
-                                    seen: true,
-                                    observation,
-                                    diagnostic,
-                                },
-                            );
-                        if repeated {
-                            return Ok(());
-                        }
-                    }
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "daemon.terminal_workspace_scratch_cleanup_failed",
-                        &[("agent", &workspace.agent)],
-                        Some(&error),
-                    );
-                }
-            }
+                .terminal_scratch_refusals
+                .insert(key, refusal);
             return Ok(());
+        }
+        let previous_diagnostic = previous.map(|refusal| refusal.diagnostic);
+        let observation = TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
+        let mut attempts = 0;
+        let outcome = loop {
+            attempts += 1;
+            let outcome = self
+                .inner
+                .workspaces
+                .reclaim_terminal_scratch(&workspace)
+                .await;
+            let retry = attempts <= TRANSIENT_SCRATCH_RETRIES
+                && outcome
+                    .as_ref()
+                    .is_err_and(|error| error.code == ErrorCode::Unavailable);
+            if !retry {
+                break outcome;
+            }
+            tokio::time::sleep_until(Instant::now() + TRANSIENT_SCRATCH_RETRY_DELAY).await;
+        };
+        match outcome {
+            Ok(Some(_)) => {
+                let mut state = self.inner.automatic_cleanup.lock_recover();
+                state.terminal_scratch_done.insert(key);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // Transient preflight failures stay out of the refusal map
+                // even after the retry: only proven persistent refusals earn
+                // change-based suppression.
+                if error.code != ErrorCode::Unavailable {
+                    let diagnostic = (
+                        error.code.clone(),
+                        Sha256::digest(error.message.as_bytes()).into(),
+                    );
+                    let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
+                    self.inner
+                        .automatic_cleanup
+                        .lock_recover()
+                        .terminal_scratch_refusals
+                        .insert(
+                            key,
+                            TerminalScratchRefusal {
+                                seen: true,
+                                observation,
+                                diagnostic,
+                            },
+                        );
+                    if repeated {
+                        return Ok(());
+                    }
+                }
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.terminal_workspace_scratch_cleanup_failed",
+                    &[("agent", &workspace.agent)],
+                    Some(&error),
+                );
+            }
         }
         Ok(())
     }
@@ -3231,102 +3160,6 @@ impl Router {
                 Some(&error),
             );
         }
-        Ok(())
-    }
-
-    /// Release a terminal generation's caches via the ordinary automatic lane.
-    /// The sweep catches missed events, closed gates and entries beyond the cap.
-    pub(crate) async fn release_terminal_cargo_targets(&self, agent: &str, generation: i64) {
-        if let Err(error) = self
-            .release_terminal_cargo_targets_inner(agent, generation)
-            .await
-        {
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "daemon.terminal_cargo_cleanup_failed",
-                &[("agent", agent)],
-                Some(&error),
-            );
-        }
-    }
-
-    async fn release_terminal_cargo_targets_inner(&self, id: &str, generation: i64) -> Result<()> {
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
-            || !self
-                .inner
-                .automatic_cleanup
-                .lock_recover()
-                .first_sweep_complete
-            || crate::config::load_automation_config(&self.inner.data_root)?.auto_cleanup
-                != Some(true)
-        {
-            return Ok(());
-        }
-        let (agent, root) = {
-            let store = self.inner.store.lock().await;
-            let Some(agent) = store.get_agent(id)?.filter(|agent| {
-                agent.generation == generation
-                    && (matches!(agent.state, AgentState::Stopped | AgentState::Failed)
-                        || (agent.archived
-                            && matches!(agent.state, AgentState::Idle | AgentState::Lost)))
-            }) else {
-                return Ok(());
-            };
-            (agent, store.agent_artifact_root(id, generation)?)
-        };
-        let inventory_issue = match root {
-            Some(root) => self.discover_terminal_cargo_children(&root).await,
-            None => None,
-        };
-        let inventory = self
-            .inner
-            .store
-            .lock()
-            .await
-            .cleanup_terminal_cargo_targets(&agent)?;
-        let mut plan = empty_cleanup_plan();
-        plan.truncated = inventory_issue.is_some();
-        plan.inventory_issues = inventory_issue.into_iter().collect();
-        if plan.truncated {
-            let mut store = self.inner.store.lock().await;
-            let event = store.record_automatic_cleanup(
-                json!({
-                    "plan_id": plan.plan_id,
-                    "items": [],
-                    "truncated": true,
-                    "inventory_issues": plan.inventory_issues,
-                }),
-                now_ms(),
-            )?;
-            self.publish_locked(&[event]);
-            // The item outcomes below are recorded as a second
-            // `cleanup.automatic` event. Rotate the plan ID so readers
-            // keyed by `plan_id` do not collapse the truncated notice and
-            // the outcome event into one entry.
-            plan.plan_id = ulid::Ulid::generate().to_string();
-        }
-        let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        for artifact in inventory {
-            let Ok(candidate) =
-                timeout_at(deadline, self.classify_retirement_artifact(artifact)).await
-            else {
-                break;
-            };
-            plan.items.push(candidate);
-        }
-        if plan.items.is_empty() {
-            return Ok(());
-        }
-        if plan.items.iter().any(|item| item.verdict == "safe") {
-            self.inner
-                .store
-                .lock()
-                .await
-                .retain_cleanup_plan("owner", &plan, now_ms())?;
-        }
-        let applied = self.apply_automatic_cleanup_plan(&plan).await?;
-        self.record_automatic_cleanup(&plan, applied.as_ref(), true, false)
-            .await?;
         Ok(())
     }
 
@@ -3433,12 +3266,12 @@ impl Router {
         Ok(())
     }
 
-    async fn sweep_automatic_cleanup(&self, after: &mut Option<String>) -> Result<()> {
+    async fn sweep_automatic_cleanup(&self, after: &mut Option<String>) -> Result<bool> {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
         if config.auto_cleanup == Some(false) {
             *after = None;
             self.inner.automatic_cleanup.lock_recover().active_sweep = None;
-            return Ok(());
+            return Ok(false);
         }
         let first_page = after.is_none();
         let plan_only = config.auto_cleanup != Some(true)
@@ -3488,8 +3321,13 @@ impl Router {
                 state.first_sweep_complete = true;
             }
             self.notify_automatic_cleanup_sweep(&sweep.summary).await?;
+            // Startup must publish a complete dry run before any apply.
+            // Removing descendants can make a previously held root eligible.
+            return Ok(
+                sweep.summary.enabled && (sweep.summary.plan_only || sweep.summary.removed > 0)
+            );
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn apply_automatic_cleanup_plan(
@@ -3505,20 +3343,38 @@ impl Router {
         if selected.is_empty() {
             return Ok(None);
         }
-        let request = json!({
-            "id": ulid::Ulid::generate().to_string(),
-            "plan_id": plan.plan_id,
-            "artifacts": selected,
-        });
-        let value = self
-            .cleanup_apply_plan(&request, &Principal::Owner, true)
-            .await?;
-        serde_json::from_value(value).map(Some).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "automatic cleanup outcome readback failed",
+        let request = CleanupApplyRequest {
+            id: ulid::Ulid::generate().to_string(),
+            plan_id: plan.plan_id.clone(),
+            artifacts: Some(selected),
+            delete_remote: false,
+        };
+        // The restart seal observes the whole receipt until every dispatched
+        // effect settles. Only the admission transition needs the writer.
+        let (_worker, _attempt, plan, mut response) = {
+            let mut store = self.inner.store.lock().await;
+            self.check_cleanup_admission()?;
+            let (plan, response, attempt) =
+                store.begin_automatic_cleanup_apply(&request, now_ms())?;
+            let Some(attempt) = attempt else {
+                return Ok(Some(response));
+            };
+            (
+                self.claim_cleanup_worker(&request.id),
+                attempt,
+                plan,
+                response,
             )
-        })
+        };
+        self.apply_cleanup_artifacts(
+            "owner",
+            &request,
+            &plan,
+            &mut response,
+            CleanupApplyMode::Automatic,
+        )
+        .await?;
+        Ok(Some(response))
     }
 
     async fn automatic_cleanup_effect_gate(&self, item: &CleanupCandidate) -> Result<()> {
@@ -3750,54 +3606,6 @@ impl Router {
         }
     }
 
-    async fn cleanup_apply_plan(
-        &self,
-        params: &Value,
-        principal: &Principal,
-        automatic: bool,
-    ) -> Result<Value> {
-        let request: CleanupApplyRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "cleanup.apply",
-            CleanupApplyRequest::validate,
-        )?;
-        // Remote branch deletion is an explicit Owner-only extra on top of a
-        // consumed local apply. It is never automatic and never delegated to
-        // managers or Agents.
-        if request.delete_remote {
-            require_owner(principal)?;
-        }
-        let name = principal_name(principal);
-        // Both automatic callers reserve and hold the same apply slot as
-        // explicit jobs. The restart seal checks it under the Store lock.
-        let (_worker, _attempt, plan, mut response) = {
-            let mut store = self.inner.store.lock().await;
-            self.check_cleanup_admission()?;
-            let (plan, mut response, attempt) =
-                store.begin_cleanup_apply(&name, &request, now_ms(), false)?;
-            let Some(attempt) = attempt else {
-                return encoded(response);
-            };
-            let worker = self.claim_cleanup_worker(&request.id);
-            self.apply_project_registrations(&mut store, &request, &plan, &mut response)?;
-            (worker, attempt, plan, response)
-        };
-        self.apply_cleanup_artifacts(
-            &name,
-            &request,
-            &plan,
-            &mut response,
-            if automatic {
-                CleanupApplyMode::Automatic
-            } else {
-                CleanupApplyMode::Manual
-            },
-        )
-        .await?;
-        encoded(response)
-    }
-
     async fn apply_cleanup_artifacts(
         &self,
         name: &str,
@@ -3813,74 +3621,99 @@ impl Router {
             .iter()
             .enumerate()
             .partition(|(_, item)| item.artifact.kind == ArtifactKind::NativeSession);
-        for (index, item) in sessions.into_iter().chain(other) {
-            if item.artifact.kind == ArtifactKind::ProjectRegistration
-                || item.verdict != "safe"
-                || response.items[index].outcome != "unknown"
-            {
-                continue;
-            }
-            if self.is_force_requested()
-                && matches!(mode, CleanupApplyMode::Manual | CleanupApplyMode::Bulk(_))
-            {
-                return Err(Error::new(
-                    ErrorCode::Interrupted,
-                    "forced shutdown interrupted cleanup",
-                ));
-            }
-            let workspace = item.artifact.kind == ArtifactKind::Worktree
-                || (matches!(mode, CleanupApplyMode::Bulk(_))
-                    && item.artifact.purpose == "Swarm chat directory");
-            let blocked_workspace = workspace
-                && item.reason != "already_absent"
-                && (matches!(mode, CleanupApplyMode::Bulk(blocked) if blocked.contains(
-                    cleanup_tree_root(&item.artifact).unwrap_or(&item.artifact.agent)
-                )) || plan
-                    .items
-                    .iter()
-                    .zip(&response.items)
-                    .any(|(session, outcome)| {
-                        session.artifact.kind == ArtifactKind::NativeSession
-                            && (session.verdict == "safe"
-                                || (session.verdict == "failed"
-                                    && (matches!(mode, CleanupApplyMode::Bulk(_))
-                                        || session.reason
-                                            == ErrorCode::NativeDeleteRefused.as_str())))
-                            && request.selects(&session.artifact.id)
-                            && outcome.outcome != "removed"
-                            && (matches!(mode, CleanupApplyMode::AgentTree)
-                                || session.artifact.agent == item.artifact.agent
-                                || cleanup_tree_root(&session.artifact).is_some_and(|root| {
-                                    cleanup_tree_root(&item.artifact) == Some(root)
-                                }))
-                    }));
-            let automatic = matches!(
-                mode,
-                CleanupApplyMode::Automatic | CleanupApplyMode::ChildCompletion(_)
-            );
-            let removal = if blocked_workspace {
-                Err(Error::new(
-                    ErrorCode::NativeSessionKept,
-                    "The tree's native session cleanup did not complete",
-                ))
-            } else if automatic {
-                let gate = match mode {
-                    CleanupApplyMode::ChildCompletion(job) => {
-                        self.child_completion_effect_gate(job, &item.artifact).await
-                    }
-                    _ => self.automatic_cleanup_effect_gate(item).await,
-                };
-                match gate {
-                    Ok(()) => self.cleanup_remove(name, item, request, true).await,
-                    Err(error) => Err(error),
+        let mut ordered = sessions.into_iter().chain(other);
+        let automatic = matches!(
+            mode,
+            CleanupApplyMode::Automatic | CleanupApplyMode::ChildCompletion(_)
+        );
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        if automatic {
+            // Automatic plans never select native sessions or branches. The
+            // Store has reserved each leaf, skipping roots with descendants.
+            for (index, item) in ordered.by_ref() {
+                if item.verdict != "safe" || response.items[index].outcome != "unknown" {
+                    continue;
                 }
+                pending.push(async move {
+                    let gate = match mode {
+                        CleanupApplyMode::ChildCompletion(job) => {
+                            self.child_completion_effect_gate(job, &item.artifact).await
+                        }
+                        _ => self.automatic_cleanup_effect_gate(item).await,
+                    };
+                    let result = match gate {
+                        Ok(()) => self.cleanup_remove(name, item, request, true).await,
+                        Err(error) => Err(error),
+                    };
+                    (index, item, result)
+                });
+            }
+        }
+        // One writer merges completions into the original receipt by index.
+        // Drain dispatched effects even if another item fails settlement.
+        loop {
+            let (index, item, removal) = if let Some(result) = pending.next().await {
+                result
+            } else if let Some((index, item)) = ordered.next() {
+                if item.artifact.kind == ArtifactKind::ProjectRegistration
+                    || item.verdict != "safe"
+                    || response.items[index].outcome != "unknown"
+                {
+                    continue;
+                }
+                if self.is_force_requested()
+                    && matches!(mode, CleanupApplyMode::Manual | CleanupApplyMode::Bulk(_))
+                {
+                    return Err(Error::new(
+                        ErrorCode::Interrupted,
+                        "forced shutdown interrupted cleanup",
+                    ));
+                }
+                let workspace = item.artifact.kind == ArtifactKind::Worktree
+                    || (matches!(mode, CleanupApplyMode::Bulk(_))
+                        && item.artifact.purpose == "Swarm chat directory");
+                let blocked_workspace =
+                    workspace
+                        && item.reason != "already_absent"
+                        && (matches!(mode, CleanupApplyMode::Bulk(blocked) if blocked.contains(
+                            cleanup_tree_root(&item.artifact).unwrap_or(&item.artifact.agent)
+                        )) || plan.items.iter().zip(&response.items).any(
+                            |(session, outcome)| {
+                                session.artifact.kind == ArtifactKind::NativeSession
+                                    && (session.verdict == "safe"
+                                        || (session.verdict == "failed"
+                                            && (matches!(mode, CleanupApplyMode::Bulk(_))
+                                                || session.reason
+                                                    == ErrorCode::NativeDeleteRefused.as_str())))
+                                    && request.selects(&session.artifact.id)
+                                    && outcome.outcome != "removed"
+                                    && (matches!(mode, CleanupApplyMode::AgentTree)
+                                        || session.artifact.agent == item.artifact.agent
+                                        || cleanup_tree_root(&session.artifact).is_some_and(
+                                            |root| cleanup_tree_root(&item.artifact) == Some(root),
+                                        ))
+                            },
+                        ));
+                let removal = if blocked_workspace {
+                    Err(Error::new(
+                        ErrorCode::NativeSessionKept,
+                        "The tree's native session cleanup did not complete",
+                    ))
+                } else {
+                    self.cleanup_remove(name, item, request, false).await
+                };
+                (index, item, removal)
             } else {
-                self.cleanup_remove(name, item, request, false).await
+                break;
             };
             if removal
                 .as_ref()
                 .is_err_and(|error| error.code == ErrorCode::Interrupted)
             {
+                if automatic && let Err(error) = removal {
+                    page_error.get_or_insert(error);
+                    continue;
+                }
                 return removal.map(|_| ());
             }
             if automatic && let Err(error) = &removal {
@@ -3931,7 +3764,9 @@ impl Router {
             if let Err(error) = settled {
                 response.items[index] = previous;
                 response.bytes_reclaimed -= outcome.bytes_reclaimed;
-                if !matches!(mode, CleanupApplyMode::Bulk(_)) || store.is_write_faulted() {
+                if !automatic
+                    && (!matches!(mode, CleanupApplyMode::Bulk(_)) || store.is_write_faulted())
+                {
                     return Err(error);
                 }
                 page_error.get_or_insert(error);

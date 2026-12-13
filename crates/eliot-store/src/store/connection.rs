@@ -244,9 +244,9 @@ pub struct Store {
     pub(crate) has_first_owner_message: bool,
     pub(crate) has_event_prune_coverage: bool,
     pub(crate) write_faulted: WriterFault,
-    // Each admitted apply holds a clone until its effects and settlement end.
-    // Reconciliation can only replace a fence with no live apply holder.
-    pub(crate) cleanup_attempts: Arc<()>,
+    // Live applies fence overlapping cache work until their effects and
+    // settlement end. Reconciliation still requires all applies to be idle.
+    pub(crate) cleanup_attempts: Vec<std::sync::Weak<Vec<String>>>,
     pub(crate) initial_cleanup_discovery: cleanup::InitialCleanupDiscovery,
     pub(crate) cache_workspace: cleanup::CacheWorkspaceSlot,
     /// One exact autonomy response for this pooled connection. SQLite's
@@ -331,7 +331,7 @@ impl Store {
             has_first_owner_message,
             has_event_prune_coverage,
             write_faulted: WriterFault::default(),
-            cleanup_attempts: Arc::new(()),
+            cleanup_attempts: Vec::new(),
             initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
             cache_workspace,
             autonomy_cache: RefCell::new(None),
@@ -436,7 +436,7 @@ impl Store {
             has_first_owner_message: true,
             has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
-            cleanup_attempts: Arc::new(()),
+            cleanup_attempts: Vec::new(),
             initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
             cache_workspace,
             autonomy_cache: RefCell::new(None),

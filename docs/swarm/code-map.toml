@@ -4204,6 +4204,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/cleanup/reservations.rs"
+fate = "keep"
+stage = 0
+target = "store.md"
+take = "Retain writer-side overlap checks and live cleanup reservations across blocking filesystem effects."
+why = "Cache and scratch cleanup share per-workspace custody with apply and workspace admission."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/command_children.rs"
 fate = "keep"
 stage = 0

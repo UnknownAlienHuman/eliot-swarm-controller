@@ -6,7 +6,7 @@ use crate::{
 };
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -49,7 +49,7 @@ pub(super) async fn run_project_operations(
         &mut project_config_error,
     )
     .await;
-    let mut terminal_cargo = BTreeSet::new();
+    let mut cleanup_requested = false;
     router.note_worker_task_running("project_operations");
 
     let result = loop {
@@ -57,7 +57,6 @@ pub(super) async fn run_project_operations(
             break Ok(());
         }
 
-        let mut cleanup_requested = false;
         let mut arbitration_requested = false;
         tokio::select! {
             changed = shutdown.changed() => {
@@ -66,7 +65,6 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
-                cleanup_requested = true;
                 arbitration_requested = true;
                 reconcile_project_configuration(
                     &router,
@@ -78,11 +76,14 @@ pub(super) async fn run_project_operations(
                 let refreshed =
                     load_cleanup_enabled(&data_root, &policy, &mut config_error);
                 if cleanup_enabled && !refreshed {
-                    terminal_cargo.clear();
+                    cleanup_requested = false;
                     cleanup_after = None;
                     last_cleanup_at = None;
                 }
                 cleanup_enabled = refreshed;
+                if cleanup_enabled && last_cleanup_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                    cleanup_requested = true;
+                }
             }
             changed = arbitration.changed() => {
                 if changed.is_err() {
@@ -110,15 +111,16 @@ pub(super) async fn run_project_operations(
                             Some(&error),
                         );
                     }
-                    if cleanup_enabled && terminal_cargo.len() < 64
-                        && matches!(event.kind.as_str(),
-                            "agent.stopped" | "agent.failed" | "agent.archived" | "capacity.released")
-                        && let (Some(agent), Some(generation)) = (event.agent, event.generation)
+                    // Coalesce bursts into a fresh inventory snapshot. A wake
+                    // during a sweep survives until its final page settles.
+                    if cleanup_enabled && matches!(event.kind.as_str(),
+                        "agent.stopped" | "agent.failed" | "agent.archived" | "capacity.released")
                     {
-                        terminal_cargo.insert((agent, generation));
+                        cleanup_requested = true;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    cleanup_requested = cleanup_enabled;
                     router.clear_terminal_unknown_cache().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -162,23 +164,8 @@ pub(super) async fn run_project_operations(
             }
         }
 
-        if cleanup_task.is_none()
-            && let Some((agent, generation)) = terminal_cargo.pop_first()
-        {
-            let cleanup_router = router.clone();
-            let after = cleanup_after.take();
-            cleanup_task = Some(tokio::spawn(async move {
-                cleanup_router
-                    .release_terminal_cargo_targets(&agent, generation)
-                    .await;
-                after
-            }));
-        }
-        if cleanup_enabled
-            && cleanup_requested
-            && cleanup_task.is_none()
-            && last_cleanup_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
-        {
+        if cleanup_enabled && cleanup_requested && cleanup_task.is_none() {
+            cleanup_requested = false;
             last_cleanup_at = Some(Instant::now());
             let mut after = cleanup_after.take();
             let cleanup_router = router.clone();
@@ -187,7 +174,8 @@ pub(super) async fn run_project_operations(
                 after
             }));
         }
-        if scratch_task.is_none()
+        if cfg!(windows)
+            && scratch_task.is_none()
             && last_scratch_at.is_none_or(|last| last.elapsed() >= PROJECT_OPERATIONS_INTERVAL)
         {
             last_scratch_at = Some(Instant::now());
