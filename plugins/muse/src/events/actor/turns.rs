@@ -1,0 +1,562 @@
+use super::*;
+
+const MAX_PENDING_NATIVE_TURN_STARTS: usize = 1;
+
+fn buffered_frame_turn_id(frame: &BufferedNativeFrame) -> Option<&str> {
+    let params = match frame {
+        BufferedNativeFrame::Notification { params, .. }
+        | BufferedNativeFrame::Request { params, .. } => params,
+    };
+    native_notification_turn_id(params)
+}
+
+impl EventProcessor {
+    pub(super) fn expect_turn_start(
+        &mut self,
+        command_id: String,
+        native_command_id: String,
+    ) -> Result<()> {
+        if !self.status.ready
+            || self.status.session_id.is_none()
+            || self.status.active_command_id.is_some()
+            || command_id.trim().is_empty()
+            || native_command_id.trim().is_empty()
+            || self.pending_native_starts.len() >= MAX_PENDING_NATIVE_TURN_STARTS
+            || self.uncertain_native_starts.contains(&native_command_id)
+        {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse could not fence the exact native turn/start before dispatch",
+            ));
+        }
+        self.pending_native_starts
+            .insert(native_command_id, command_id);
+        Ok(())
+    }
+
+    pub(super) async fn reject_turn_start(&mut self, native_command_id: &str) -> Result<()> {
+        self.pending_native_starts.remove(native_command_id);
+        self.pending_completion_usage = None;
+        let (found, turn_id) = self.discard_buffered_native_start(native_command_id);
+        if found {
+            self.uncertain_native_starts
+                .insert(native_command_id.to_owned());
+            if let Some(turn_id) = turn_id {
+                self.uncertain_native_turns.insert(turn_id);
+            }
+            self.record_gap(
+                "Muse emitted the exact turn/start after proving it was not dispatched",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn unknown_turn_start(&mut self, native_command_id: &str) -> Result<()> {
+        if self.active_native_command_id.as_deref() == Some(native_command_id)
+            && !self.pending_native_starts.contains_key(native_command_id)
+        {
+            return Ok(());
+        }
+        let expected = self
+            .pending_native_starts
+            .remove(native_command_id)
+            .is_some();
+        if !expected && !self.uncertain_native_starts.contains(native_command_id) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Muse uncertain turn/start did not match its registered native command",
+            ));
+        }
+        self.uncertain_native_starts
+            .insert(native_command_id.to_owned());
+        self.pending_completion_usage = None;
+        let (found, turn_id) = self.discard_buffered_native_start(native_command_id);
+        if found {
+            if let Some(turn_id) = turn_id {
+                self.uncertain_native_turns.insert(turn_id);
+            }
+            self.record_gap(
+                "Muse turn/start result is unknown; buffered native facts were discarded",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn discard_buffered_native_start(&mut self, native_command_id: &str) -> (bool, Option<String>) {
+        let turn_id = self.buffer.iter().find_map(|buffered| {
+            let BufferedNativeFrame::Notification { method, params } = buffered else {
+                return None;
+            };
+            (method == "turn/started"
+                && params.get("commandId").and_then(Value::as_str) == Some(native_command_id))
+            .then(|| {
+                params
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten()
+        });
+        let matches_start = |buffered: &BufferedNativeFrame| {
+            matches!(buffered,
+                BufferedNativeFrame::Notification { method, params }
+                    if method == "turn/started"
+                        && params.get("commandId").and_then(Value::as_str)
+                            == Some(native_command_id))
+        };
+        if !self.buffer.iter().any(matches_start) {
+            return (false, None);
+        }
+        self.buffer.retain(|buffered| {
+            let turn_matches = turn_id
+                .as_deref()
+                .is_some_and(|turn_id| buffered_frame_turn_id(buffered) == Some(turn_id));
+            !matches_start(buffered) && !turn_matches
+        });
+        (true, turn_id)
+    }
+
+    pub(super) async fn accept_send_association(
+        &mut self,
+        send: SendAssociation,
+        queued: bool,
+    ) -> Result<bool> {
+        if queued || self.status.active_turn_id.is_some() {
+            if self.queued_send.is_some()
+                || self.pending_native_starts.get(&send.native_command_id) != Some(&send.command_id)
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Muse queue acknowledgement did not match the pending send",
+                ));
+            }
+            self.queued_send = Some(send);
+            self.status.send_queued = true;
+            return self.associate_queued_turn().await;
+        }
+        self.associate_turn(send).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn associate_queued_turn(&mut self) -> Result<bool> {
+        if self.status.active_turn_id.is_some() || self.writes_blocked {
+            return Ok(false);
+        }
+        let Some(send) = self.queued_send.as_ref() else {
+            return Ok(false);
+        };
+        let started = self.buffer.iter().any(|frame| {
+            matches!(frame, BufferedNativeFrame::Notification { method, params }
+                if method == "turn/started"
+                    && params["commandId"].as_str() == Some(send.native_command_id.as_str())
+                    && params["turnId"].as_str() == Some(send.turn_id.as_str())
+                    && params["sessionId"].as_str() == self.status.session_id.as_deref())
+        });
+        if !started {
+            return Ok(false);
+        }
+        let send = self.queued_send.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse queued send association disappeared",
+            )
+        })?;
+        self.status.send_queued = false;
+        self.associate_turn(send).await?;
+        Ok(true)
+    }
+
+    async fn associate_turn(&mut self, send: SendAssociation) -> Result<()> {
+        let SendAssociation {
+            command_id,
+            native_command_id,
+            turn_id,
+            context,
+            effort,
+            corrections,
+            input_scope,
+        } = send;
+        if !self.status.ready
+            || self.status.session_id.is_none()
+            || command_id.trim().is_empty()
+            || native_command_id.trim().is_empty()
+            || turn_id.trim().is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Muse turn association requires a ready exact session and turn",
+            ));
+        }
+        if self.status.active_turn_id.is_some() {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Muse already has an associated active turn",
+            ));
+        }
+        if self.writes_blocked {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse event source acknowledgement is unresolved",
+            ));
+        }
+        if self.pending_native_starts.get(&native_command_id) != Some(&command_id) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Muse turn association did not match its registered native command",
+            ));
+        }
+        self.status.active_command_id = Some(command_id.clone());
+        self.status.active_turn_id = Some(turn_id.clone());
+        self.active_native_command_id = Some(native_command_id.clone());
+        self.turn_completion_usage = self
+            .pending_completion_usage
+            .take()
+            .filter(|(sample_turn_id, _)| sample_turn_id == &turn_id);
+        let session_id = self.status.session_id.as_deref().unwrap_or_default();
+        let native_id = event_id(session_id, &turn_id, &turn_id, "turn.started")?;
+        let mut data = json!({"command_id": command_id, "turn_id": turn_id});
+        // Report the effort the native turn request actually carried, so the
+        // Store readback shows the resolved value instead of the overlay's
+        // absent override. Omitted when unknown: nothing is invented.
+        if let Some(effort) = effort.as_deref().filter(|effort| !effort.trim().is_empty()) {
+            data["effort"] = json!(effort);
+        }
+        self.reset_turn_model();
+        if !context.is_empty() {
+            data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
+        }
+        if let Some(input) = corrections {
+            let source = self.task.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse correction has no Task event source",
+                )
+            })?;
+            source
+                .retain_turn_correction(
+                    input_scope.as_ref().ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Muse correction input has no exact Attempt scope",
+                        )
+                    })?,
+                    native_id,
+                    data,
+                    &input,
+                )
+                .await?;
+        } else {
+            self.commit_event("turn.started", native_id, data).await?;
+        }
+        self.observed_turn_starts.insert(turn_id);
+        self.pending_native_starts.remove(&native_command_id);
+        self.messages = TurnMessages::default();
+        self.flush_buffer().await?;
+        self.apply_stashed_entries().await?;
+        Ok(())
+    }
+
+    pub(super) async fn start_native_turn(
+        &mut self,
+        session_id: String,
+        turn_id: String,
+        native_command_id: Option<String>,
+        trigger: &'static str,
+    ) -> Result<()> {
+        if !self.status.ready
+            || self.status.active_turn_id.is_some()
+            || native_command_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            || turn_id.trim().is_empty()
+        {
+            return self
+                .record_gap("Muse native turn/start did not prove one exact idle-session turn")
+                .await;
+        }
+        self.status.active_command_id = None;
+        self.status.active_turn_id = Some(turn_id.clone());
+        self.active_native_command_id = native_command_id;
+        self.turn_completion_usage = None;
+        self.reset_turn_model();
+        let native_id = event_id(&session_id, &turn_id, &turn_id, "turn.started")?;
+        if self.task.is_some() {
+            // A native wake has no authorized Task input binding.
+            self.cancel_native_wake(&session_id, &turn_id).await;
+            return self
+                .record_gap("Muse started a native turn without Task input authority")
+                .await;
+        }
+        let cancellation = self
+            .stream_source()
+            .commit_native_wake(native_id, &turn_id, trigger)
+            .await?;
+        self.observed_turn_starts.insert(turn_id.clone());
+        self.messages = TurnMessages::default();
+        if cancellation.is_some() {
+            self.cancel_native_wake(&session_id, &turn_id).await;
+            return Ok(());
+        }
+        self.apply_stashed_entries().await?;
+        Ok(())
+    }
+
+    async fn cancel_native_wake(&mut self, session: &str, turn: &str) {
+        let deadline = cancellation_deadline();
+        let proof = self
+            .inbox
+            .await_reply(cancel_exact_turn(&self.native, session, turn, deadline))
+            .await;
+        self.status.turn_stop_at = Some(stop_after_cancel(deadline, proof));
+    }
+
+    fn reset_turn_model(&mut self) {
+        self.turn_model = TurnModel {
+            expected: self.session_expected_model.clone(),
+            ..TurnModel::default()
+        };
+        self.status.provider_model_turn = None;
+        self.status.model_mismatch = None;
+    }
+
+    /// Commit one natively observed turn terminal.
+    pub(super) async fn complete_turn(&mut self, params: Value) -> Result<()> {
+        let notification =
+            NativeTurnCompletedNotification::decode(&params, ErrorCode::NativeProtocol)?;
+        validate_session_and_turn(
+            &self.status,
+            &notification.session_id,
+            &notification.turn_id,
+        )?;
+        if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
+            return self
+                .record_gap("Muse terminal notification did not match the exact active turn")
+                .await;
+        }
+        if notification.terminal == NativeTurnTerminal::Other
+            && let Some(native_tag) = params["terminal"].as_str()
+        {
+            self.record_unclassified_native("muse.turn.completed.terminal", native_tag)
+                .await?;
+        }
+        if self.status.view_unavailable || !notification.has_terminal_proof() {
+            self.status.needs_idle_proof = true;
+            if !self.status.view_unavailable {
+                self.view_unavailable(&notification.session_id, NativeHistoryNoneReason::Other)
+                    .await?;
+            }
+            // Leave the cursor and active turn in place until the daemon has
+            // command-plane evidence. A projection can synthesize this frame.
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Muse native view is unavailable; terminal requires command-plane confirmation",
+            ));
+        }
+        let model_verified =
+            self.status.provider_model_turn.as_deref() == Some(notification.turn_id.as_str());
+        let mismatch = self
+            .status
+            .model_mismatch
+            .as_ref()
+            .map(|(_, reason)| reason.clone());
+        let contained = mismatch.is_some();
+        let (status, result, native_status) = notification.terminal.projection();
+        let (status_text, outcome) = if contained {
+            ("failed", "failure")
+        } else {
+            self.flush_observed_messages(&notification.turn_id).await?;
+            (status, result)
+        };
+        let command_id = self.status.active_command_id.clone();
+        let provider_restriction = terminal_provider_restriction(&self.status, &notification);
+        let secrets = SecretPolicy::new(self.secrets.iter().cloned());
+        let mut data = json!({
+            "turn_id": notification.turn_id,
+            "status": status_text,
+            "outcome": outcome,
+            "native_status": native_status,
+        });
+        if !contained && !model_verified && notification.terminal == NativeTurnTerminal::Completed {
+            data["model_unverified_reason"] = json!(eliot_core::PROVIDER_MODEL_UNNAMED);
+        }
+        if let Some(command_id) = command_id.as_deref() {
+            data["command_id"] = json!(command_id);
+        }
+        // The semantic hold signal gets first claim on the bounded terminal data.
+        if notification.terminal == NativeTurnTerminal::Failed {
+            let origin = if provider_restriction.is_some() {
+                eliot_core::FailureOrigin::Provider
+            } else if notification.error.is_some() {
+                eliot_core::FailureOrigin::Harness
+            } else {
+                eliot_core::FailureOrigin::Unknown
+            };
+            eliot_plugin::session::attach_failure_origin(
+                &mut data,
+                "muse",
+                origin,
+                if origin == eliot_core::FailureOrigin::Provider {
+                    "MSP authRequired, typed quota or exact provider HTTP 429 refusal"
+                } else {
+                    "no documented structured upstream error on native terminal"
+                },
+                &secrets,
+            );
+        }
+        if let Some(restriction) = provider_restriction {
+            attach_provider_restriction(&mut data, restriction, &secrets);
+        }
+        // Optional terminal turn-aggregate usage: attach before the final
+        // text so the existing bounded terminal-text accounting includes the
+        // usage bytes. Absent/malformed usage never blocks or gaps this
+        // terminal; it simply leaves `data.usage` unset.
+        let usage = if notification.usage.is_none() {
+            self.turn_completion_usage
+                .as_ref()
+                .filter(|(turn_id, _)| turn_id == &notification.turn_id)
+                .map(|(_, usage)| usage.clone())
+        } else {
+            turn_usage(&notification)
+        };
+        if let Some(usage) = usage {
+            data["usage"] = serde_json::to_value(&usage).unwrap_or(Value::Null);
+        }
+        // The durable terminal record keeps the structured error message,
+        // falling back to the terminal reason the readback used to drop.
+        let native_error = mismatch.or_else(|| turn_native_error(&notification, &secrets));
+        attach_native_error(&mut data, native_error.as_deref(), &secrets);
+        if contained {
+            data["native_error"]["code"] = json!("model_mismatch");
+            eliot_plugin::session::attach_failure_origin(
+                &mut data,
+                "muse",
+                eliot_core::FailureOrigin::Harness,
+                "Muse raw provider response model check",
+                &secrets,
+            );
+        }
+        if let Some(text) = self.messages.final_text.as_ref() {
+            attach_final_text(&mut data, text);
+        }
+        let native_id = event_id(
+            self.status.session_id.as_deref().unwrap_or_default(),
+            &notification.turn_id,
+            &notification.turn_id,
+            "turn.completed",
+        )?;
+        let committed = match self.commit_event("turn.completed", native_id, data).await {
+            Ok(()) => true,
+            Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => false,
+            Err(error) => return Err(error),
+        };
+        let dead_turn_id = notification.turn_id.clone();
+        if committed {
+            self.status.turn_stop_at = None;
+        }
+        self.status.last_turn = Some(TurnFacts {
+            command_id,
+            turn_id: notification.turn_id,
+            status: Some(status_text.to_owned()),
+            final_text: self.messages.final_text.take(),
+            native_error,
+            terminal: true,
+        });
+        self.status.active_turn_id = None;
+        self.status.active_command_id = None;
+        self.active_native_command_id = None;
+        self.turn_completion_usage = None;
+        self.messages = TurnMessages::default();
+        self.status.clear_stale_idle_latch();
+        // A definite Store rejection leaves degraded coverage and requires a
+        // fresh native idle proof before the next send. The host owns the gap.
+        self.status.needs_idle_proof = !committed;
+        self.status.source_unknown |= !committed;
+        if self
+            .status
+            .last_turn
+            .as_ref()
+            .and_then(|turn| turn.native_error.as_deref())
+            .is_some_and(is_mcp_startup_audit_failure)
+        {
+            self.status.mcp_startup_audit_failed = true;
+        }
+        self.gap_reported = false;
+        // The turn's requests die with it: drop them locally (their Store
+        // rows stay bound to the dead turn, so no later reply can address
+        // them) and swallow their late resolutions. Resume orphans that never
+        // materialized clear silently — they belonged to a dead turn too.
+        let dropped = self
+            .pending_requests
+            .iter()
+            .filter(|(_, entry)| entry.request.turn_id == dead_turn_id)
+            .filter_map(|(id, entry)| {
+                pending_native_id(&entry.request).map(|native| (id.clone(), native.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        if !dropped.is_empty() {
+            let observed = self.observe();
+            for (request_id, native_id) in dropped {
+                self.pending_requests.remove(&request_id);
+                self.native_index.remove(&native_id);
+                self.remember_dropped(native_id, observed);
+            }
+        }
+        self.expected_requests.clear();
+        // Parent completion keeps child tracking: workflow children outlive
+        // the parent turn and settle on their own terminal revisions.
+        if committed {
+            self.commit_turn_session_usage(&dead_turn_id).await
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Native failure text for one terminal `turn/completed`: the structured
+/// error message first, the terminal reason when a failed turn carried no
+/// error. A vendor reason on a completed or cancelled turn never surfaces
+/// as a native error. Redacted and bounded for the turn readback; turns
+/// with no native text (successes, silent cancels) stay `None` so the
+/// readback keeps proving nothing it was not told.
+pub(crate) fn turn_native_error(
+    notification: &NativeTurnCompletedNotification,
+    policy: &SecretPolicy,
+) -> Option<String> {
+    let message = match notification.error.as_ref() {
+        Some(error) => Some(error.message.as_str()),
+        None if notification.terminal == NativeTurnTerminal::Failed => {
+            notification.reason.as_deref()
+        }
+        None => None,
+    }?;
+    if message.trim().is_empty() {
+        return None;
+    }
+    let redacted = policy.redact_text(message);
+    if redacted.trim().is_empty() {
+        return None;
+    }
+    const MAX_NATIVE_ERROR_BYTES: usize = 4 * 1024;
+    if redacted.len() <= MAX_NATIVE_ERROR_BYTES {
+        return Some(redacted);
+    }
+    let mut end = MAX_NATIVE_ERROR_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(redacted[..end].to_owned())
+}
+
+fn terminal_provider_restriction(
+    status: &EventStatus,
+    notification: &NativeTurnCompletedNotification,
+) -> Option<ProviderRestriction> {
+    if status.session_id.as_deref() != Some(notification.session_id.as_str())
+        || status.active_turn_id.as_deref() != Some(notification.turn_id.as_str())
+    {
+        return None;
+    }
+    notification.provider_restriction()
+}

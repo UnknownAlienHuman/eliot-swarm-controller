@@ -6444,6 +6444,15 @@ path = "plugins/muse/src/events/mod.rs"
 fate = "rewrite"
 stage = 12
 target = "plugins/muse-code.md"
+take = "Muse event module wiring and host-facing re-exports"
+why = "Keep the host entry points stable while the actor and its handlers move together."
+src = "checked"
+
+[[entry]]
+path = "plugins/muse/src/events/"
+fate = "rewrite"
+stage = 12
+target = "plugins/muse-code.md"
 take = "event actor/projection: dedupe full fact identity (method,cursor,item/revision,turn); serialize turn/control facts; projection-loss latch and idle reproof; exact session/turn request and terminal binding; bounded readback/path-only persistence"
 why = "source-reviewed per-file donor boundaries; retain only the listed native facts while replacing the Muse-specific adapter at stage 12"
 src = "checked"
