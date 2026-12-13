@@ -215,24 +215,16 @@ impl OpenCodePlugin {
             &params.command_id,
             "OpenCode",
         )?;
-        self.agent_start_binding(&params)?;
-        if self.binding.is_some() {
-            let digest = journal::digest(raw)?;
-            if let Some(original) = self.original_start {
-                if original != digest {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "OpenCode Runtime start ID was reused with different input",
-                    ));
-                }
-                return self.start_response.clone().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Original OpenCode Runtime start outcome is unresolved",
-                    )
-                });
-            }
-            self.original_start = Some(digest);
+        let binding = Binding {
+            scope: ExecutionScope::AgentGeneration {
+                agent_id: params.agent_id.clone(),
+                generation: params.generation,
+            },
+            start_op_id: params.command_id.clone(),
+            start_rev: None,
+        };
+        if let Some(receipt) = self.retained_start(binding, raw)? {
+            return Ok(receipt);
         }
         let parsed = match self.parse_start_request(&params) {
             Ok(parsed) => parsed,
@@ -544,14 +536,7 @@ impl OpenCodePlugin {
                     .cloned(),
                 swarm_executable: parsed.swarm_executable.clone(),
                 swarm_data_dir: parsed.swarm_data_dir.clone(),
-                swarm_environment: render_managed_mcp_environment(
-                    parsed.remote_mcp.is_none()
-                        && !parsed.goal_audit_read_only
-                        && parsed.params.pass_agent_identity_to_shell == Some(true)
-                        && parsed.params.mcp_environment.is_some(),
-                    &parsed.environment,
-                    &parsed.swarm_mcp_environment,
-                ),
+                swarm_environment: parsed.swarm_mcp_environment.clone(),
                 remote_mcp: parsed.remote_mcp.clone(),
                 native_subagents: parsed.native_subagents.clone(),
                 goal_audit_read_only: parsed.goal_audit_read_only,

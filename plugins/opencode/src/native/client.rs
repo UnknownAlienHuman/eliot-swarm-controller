@@ -558,20 +558,6 @@ impl OpenCodeHttp {
         }
     }
 
-    /// `POST /api/session/{id}/prompt`: admit one input. The 200 response
-    /// only proves inbox admission; input-to-execution association is
-    /// observed on the event stream. The send path leaves `delivery`
-    /// native-default.
-    pub async fn prompt(
-        &self,
-        session_id: &str,
-        text: &str,
-        deadline: Instant,
-    ) -> std::result::Result<InboxUser, HttpOutcome> {
-        self.prompt_with_delivery(session_id, text, None, deadline)
-            .await
-    }
-
     /// `POST /api/session/{id}/prompt` with explicit `delivery`
     /// (`Session.Inbox.Delivery`): the steer path names `steer` so a
     /// running execution re-drains the input at a step boundary instead

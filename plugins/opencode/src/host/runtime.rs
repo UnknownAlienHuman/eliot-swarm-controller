@@ -11,8 +11,8 @@ pub(super) struct OpenCodePlugin {
     pub(super) binding: Option<Binding>,
     pub(super) daemon: Option<watch::Receiver<Option<PeerClient>>>,
     pub(super) deadlines: Option<watch::Sender<RuntimeDeadlines>>,
-    pub(super) original_start: Option<[u8; 32]>,
-    pub(super) start_response: Option<Value>,
+    original_start: Option<[u8; 32]>,
+    start_response: Option<Value>,
     pub(super) task: Option<task::TaskSession>,
 }
 
@@ -115,7 +115,6 @@ pub(crate) async fn run_attached(
         deadlines: Some(deadlines),
         ..OpenCodePlugin::default()
     };
-    let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
     let mut pending_request = None;
@@ -208,27 +207,23 @@ pub(crate) async fn run_attached(
             .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
             .await;
         if is_shutdown {
-            completed_shutdown = response.is_ok();
-            break;
+            // The effect has already run. A lost reply must not initiate
+            // another interrupt or shutdown behind the original Stop.
+            return response;
         }
         if response.is_err() && !detached {
             break;
         }
     }
 
-    if !completed_shutdown && !native_endpoint_retired {
-        let _ = plugin.shutdown_paths(true).await;
-    }
     if native_endpoint_retired {
-        native_retirement
-    } else if completed_shutdown {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::TransportClosed,
-            "OpenCode plugin input closed before shutdown completed",
-        ))
+        return native_retirement;
     }
+    let _ = plugin.shutdown_paths(true).await;
+    Err(Error::new(
+        ErrorCode::TransportClosed,
+        "OpenCode plugin input closed before shutdown completed",
+    ))
 }
 
 async fn wait_for_agent_attachment_loss(
@@ -344,26 +339,45 @@ impl OpenCodePlugin {
         Ok(())
     }
 
-    pub(super) fn agent_start_binding(&self, params: &AgentStartParams) -> Result<()> {
-        let offered = Binding {
-            scope: ExecutionScope::AgentGeneration {
-                agent_id: params.agent_id.clone(),
-                generation: params.generation,
-            },
-            start_op_id: params.command_id.clone(),
-            start_rev: None,
+    /// A detached Runtime may see the same start again after losing its reply.
+    /// Bind before launch and replay only the original scope's native receipt.
+    pub(super) fn retained_start(
+        &mut self,
+        offered: Binding,
+        raw: &Value,
+    ) -> Result<Option<Value>> {
+        match &self.binding {
+            None if matches!(offered.scope, ExecutionScope::AgentGeneration { .. }) => {
+                return Ok(None);
+            }
+            Some(bound) if *bound == offered => {}
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "OpenCode start differs from its Runtime binding",
+                ));
+            }
+        }
+        let digest = journal::digest(raw)?;
+        let Some(original) = self.original_start else {
+            self.original_start = Some(digest);
+            return Ok(None);
         };
-        self.require_start_binding(&offered)
-    }
-
-    fn require_start_binding(&self, offered: &Binding) -> Result<()> {
-        if self.binding.as_ref().is_some_and(|bound| bound != offered) {
+        if digest != original {
             return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "OpenCode start differs from its Runtime binding",
+                ErrorCode::IdConflict,
+                "OpenCode Runtime start ID was reused with different input",
             ));
         }
-        Ok(())
+        if let Some(task) = &self.task {
+            return task.start_receipt().map(Some);
+        }
+        self.start_response.clone().map(Some).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Original OpenCode Runtime start outcome is unresolved",
+            )
+        })
     }
 
     fn runtime_start_readback(&self, raw: &Value) -> Result<Value> {
@@ -377,34 +391,38 @@ impl OpenCodePlugin {
         let Some(initialized) = &self.initialized else {
             return Ok(Value::Null);
         };
-        if let Some(session) = &self.task {
-            return Ok(session.runtime_start_readback(initialized));
-        }
-        // Unknown preserves the identity only after a confirmed start.
-        // A fresh slot retained to permit Stop is not an adoption receipt.
-        let Some(session) = self.session.as_ref().filter(|session| {
-            session.start_command_id == offered.start_op_id
-                && (session.phase == SessionPhase::Ready
-                    || (session.phase == SessionPhase::Unknown
-                        && self.start_response.as_ref().is_some_and(|response| {
-                            response["state"] == "ready"
-                                && response["native_scope"].as_str()
-                                    == Some(session.server.native_scope())
-                                && response["native_ref"].as_str() == session.session_id.as_deref()
-                        })
-                        && session.stop_command_id.is_none()
-                        && !native_io_blocked(session)))
-        }) else {
-            return Ok(Value::Null);
-        };
-        let Some(native_ref) = session.session_id.as_ref() else {
-            return Ok(Value::Null);
+        let (native_scope, native_ref) = if let Some(task) = &self.task {
+            (
+                task.native.native_scope.as_str(),
+                task.native.native_ref.as_str(),
+            )
+        } else {
+            // Unknown preserves the identity only after a confirmed start.
+            // A fresh slot retained to permit Stop is not an adoption receipt.
+            let Some(session) = self.session.as_ref().filter(|session| {
+                session.start_command_id == offered.start_op_id
+                    && (session.phase == SessionPhase::Ready
+                        || (session.phase == SessionPhase::Unknown
+                            && self.start_response.as_ref().is_some_and(|response| {
+                                response["state"] == "ready"
+                                    && response["native_scope"].as_str()
+                                        == Some(session.server.native_scope())
+                                    && response["native_ref"].as_str()
+                                        == session.session_id.as_deref()
+                            })
+                            && session.stop_command_id.is_none()
+                            && !native_io_blocked(session)))
+            }) else {
+                return Ok(Value::Null);
+            };
+            let Some(native_ref) = session.session_id.as_ref() else {
+                return Ok(Value::Null);
+            };
+            (session.server.native_scope(), native_ref.as_str())
         };
         let manifest = opencode_manifest().with_protocol(initialized.protocol);
-        Ok(
-            json!({"native_scope":session.server.native_scope(),"native_ref":native_ref,
-            "instance_dir":initialized.instance_dir,"manifest":manifest}),
-        )
+        Ok(json!({"native_scope":native_scope,"native_ref":native_ref,
+            "instance_dir":initialized.instance_dir,"manifest":manifest}))
     }
 
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
@@ -778,9 +796,6 @@ impl OpenCodePlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::Unknown, "stop lost its retained native session")
-        })?;
         // The router owns interrupt and the wait. The adapter closes the
         // native source while the daemon owns process custody.
         terminate_session(session, false).await?;
@@ -788,8 +803,14 @@ impl OpenCodePlugin {
     }
 
     async fn shutdown_paths(&mut self, best_effort: bool) -> Result<Value> {
-        if let Some(session) = self.task.as_mut() {
-            return session.shutdown(best_effort).await;
+        if self.task.is_some() {
+            return eliot_plugin::session::shutdown_session(
+                self.task.as_mut(),
+                best_effort,
+                async |task| task.stop(best_effort).await,
+                async |task| task.events.close().await,
+            )
+            .await;
         }
         eliot_plugin::session::shutdown_session(
             self.session.as_mut(),
@@ -812,6 +833,18 @@ impl OpenCodePlugin {
     }
 }
 
+impl OwnedServer {
+    pub(super) async fn verify_retention(&self, id: &str, deadline: Instant) -> Result<()> {
+        if !id.is_empty() && self.http().get_session(id, deadline).await?.id == id {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::Unknown,
+            "OpenCode session retention was not confirmed",
+        ))
+    }
+}
+
 /// Preserve the exact native session for resume and drain its event source.
 /// The daemon owns the server's process exit after an ordinary stop.
 async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()> {
@@ -821,21 +854,10 @@ async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()
     let result = stop_retained_session("OpenCode", force, async |step| match step {
         RetainedStopStep::Begin => session.events.begin_stop().await,
         RetainedStopStep::VerifyRetention => {
-            if let Some(id) = session.session_id.as_deref().filter(|id| !id.is_empty())
-                && session
-                    .server
-                    .http()
-                    .get_session(id, deadline)
-                    .await
-                    .is_ok_and(|info| info.id == id)
-            {
-                Ok(())
-            } else {
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    "OpenCode session retention was not confirmed",
-                ))
-            }
+            session
+                .server
+                .verify_retention(session.session_id.as_deref().unwrap_or_default(), deadline)
+                .await
         }
         RetainedStopStep::Drain | RetainedStopStep::End => {
             let result = match step {
@@ -868,7 +890,7 @@ async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()
     result
 }
 
-pub(super) fn opencode_manifest() -> PluginManifest {
+fn opencode_manifest() -> PluginManifest {
     PluginManifest::per_agent(
         "opencode",
         env!("CARGO_PKG_VERSION"),

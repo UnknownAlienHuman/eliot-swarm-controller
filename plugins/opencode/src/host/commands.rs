@@ -27,11 +27,50 @@ fn ready_session<'a>(
     Ok(session)
 }
 
-/// Outcome of the native prompt write: a known rejection, or an admitted
-/// inbox entry awaiting its execution association.
-enum PromptAdmission {
-    Rejected(Value),
-    Admitted(InboxUser),
+impl EventHandle {
+    /// A prompt response proves inbox admission only. Both Runtime scopes
+    /// require the exact SSE association before reporting a delivered turn.
+    pub(super) async fn prompt_turn(
+        &self,
+        http: &OpenCodeHttp,
+        session: &str,
+        text: &str,
+        command_id: String,
+        context: Vec<ContextItem>,
+        scope: Option<eliot_core::CommandScope>,
+    ) -> std::result::Result<String, HttpOutcome> {
+        let deadline = Instant::now() + RPC_TIMEOUT;
+        let task = scope.is_some();
+        let InboxUser { id, session_id } = http
+            .prompt_with_delivery(session, text, task.then_some("queue"), deadline)
+            .await?;
+        if session_id != session {
+            return Err(HttpOutcome::Unknown {
+                reason: "OpenCode prompt answered for another session".to_owned(),
+            });
+        }
+        let association = match self
+            .associate_inbox(command_id.clone(), id, context, scope)
+            .await
+        {
+            Ok(()) => self.await_association(&command_id, deadline).await,
+            Err(error) => Err(error),
+        };
+        match association {
+            Ok(turn) => Ok(turn),
+            Err(_) => {
+                // Task keeps the binding for late source facts. Agent stops
+                // accepting input until its native state is reconciled.
+                if !task {
+                    self.abandon_association(command_id).await;
+                }
+                Err(HttpOutcome::Unknown {
+                    reason: "OpenCode prompt was admitted but its execution association is unknown"
+                        .to_owned(),
+                })
+            }
+        }
+    }
 }
 
 impl OpenCodePlugin {
@@ -327,32 +366,36 @@ impl OpenCodePlugin {
     async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         let session = ready_session(&mut self.session, &params)?;
         let text = Self::admit_send_command(session, &params).await?;
-        let command_id = params.command_id;
-        // One deadline for admission plus association: the HTTP 200 only
-        // proves inbox admission; the send applies at the exact
-        // input-to-execution association on the event stream.
-        let deadline = Instant::now() + RPC_TIMEOUT;
-        let session_id = session.session_id.clone().ok_or_else(|| {
+        let session_id = session.session_id.as_deref().ok_or_else(|| {
             Error::new(
                 ErrorCode::Unknown,
                 "OpenCode session identity is unresolved",
             )
         })?;
-        let inbox = match Self::prompt_session(session, &session_id, &text, deadline).await? {
-            PromptAdmission::Rejected(value) => return Ok(value),
-            PromptAdmission::Admitted(inbox) => inbox,
-        };
-        Self::associate_prompt_turn(
-            session,
-            command_id,
-            &inbox.id,
-            params.context.clone(),
-            deadline,
-        )
-        .await
+        match session
+            .events
+            .prompt_turn(
+                session.server.http(),
+                session_id,
+                &text,
+                params.command_id,
+                params.context,
+                None,
+            )
+            .await
+        {
+            Ok(turn_id) => Ok(json!({"state":"applied", "turn_id":turn_id})),
+            Err(HttpOutcome::Rejected { reason, .. } | HttpOutcome::NotDispatched { reason }) => {
+                Ok(json!({"state":"rejected", "reason":reason}))
+            }
+            Err(HttpOutcome::Unknown { reason }) => {
+                session.phase = SessionPhase::Unknown;
+                Err(Error::new(ErrorCode::Unknown, reason))
+            }
+        }
     }
 
-    /// Send phase 1, admission: validate input and check idle state
+    /// Validate input and check idle state
     /// without native writes. Read the event task's status through the
     /// control queue, serialized behind the terminal commit: the watch
     /// snapshot still shows the finished turn when a send follows its
@@ -386,91 +429,6 @@ impl OpenCodePlugin {
             ));
         }
         with_claimed_context(text, &params.context, "OpenCode")
-    }
-
-    /// Send phase 2, prompt write: admit one input natively. A known rejection
-    /// settles `rejected`; anything uncertain latches the session unknown.
-    async fn prompt_session(
-        session: &mut AgentSession,
-        session_id: &str,
-        text: &str,
-        deadline: Instant,
-    ) -> Result<PromptAdmission> {
-        let inbox = match session
-            .server
-            .http()
-            .prompt(session_id, text, deadline)
-            .await
-        {
-            Ok(inbox) => inbox,
-            Err(HttpOutcome::Rejected { reason, .. })
-            | Err(HttpOutcome::NotDispatched { reason }) => {
-                return Ok(PromptAdmission::Rejected(
-                    json!({"state": "rejected", "reason": reason}),
-                ));
-            }
-            Err(HttpOutcome::Unknown { .. }) => {
-                session.phase = SessionPhase::Unknown;
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "OpenCode prompt may have applied; the input will not be repeated",
-                ));
-            }
-        };
-        if inbox.session_id != session_id || inbox.id.trim().is_empty() {
-            session.phase = SessionPhase::Unknown;
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "OpenCode prompt answered for another session",
-            ));
-        }
-        Ok(PromptAdmission::Admitted(inbox))
-    }
-
-    /// Send phase 3, association: bind the admitted inbox entry to its exact
-    /// native execution on the event stream. Any failure is unknown: the input
-    /// was admitted and is never repeated.
-    async fn associate_prompt_turn(
-        session: &mut AgentSession,
-        command_id: String,
-        inbox_id: &str,
-        context: Vec<ContextItem>,
-        deadline: Instant,
-    ) -> Result<Value> {
-        if let Err(error) = session
-            .events
-            .associate_inbox(command_id.clone(), inbox_id.to_owned(), context)
-            .await
-        {
-            // The input was admitted, so a lost association is unknown even
-            // when the registration itself was refused.
-            let message = if native_no_write(error.code.as_str()) {
-                "OpenCode prompt was admitted but its association is unknown".to_owned()
-            } else {
-                format!(
-                    "OpenCode prompt was admitted but its association failed: {}",
-                    error.message
-                )
-            };
-            session.events.abandon_association(command_id.clone()).await;
-            session.phase = SessionPhase::Unknown;
-            return Err(Error::new(ErrorCode::Unknown, message));
-        }
-        match session
-            .events
-            .await_association(&command_id, deadline)
-            .await
-        {
-            Ok(turn_id) => Ok(json!({"state": "applied", "turn_id": turn_id})),
-            Err(_) => {
-                session.events.abandon_association(command_id.clone()).await;
-                session.phase = SessionPhase::Unknown;
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    "OpenCode prompt was admitted but its execution association is unknown",
-                ))
-            }
-        }
     }
 
     /// Interrupt the exact active turn: the authoritative event-task gate

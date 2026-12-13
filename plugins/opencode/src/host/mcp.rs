@@ -282,31 +282,6 @@ pub(super) fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>) -> Resul
     Ok(())
 }
 
-/// Change only the generated local MCP document. Use a reference only
-/// when the exact canonical token is already in the owned serve environment.
-/// Keep ParsedStart's resolved values for the unchanged runtime transport proof.
-pub(super) fn render_managed_mcp_environment(
-    can_reference: bool,
-    serving: &[(OsString, OsString)],
-    mcp: &[(OsString, OsString)],
-) -> Vec<(OsString, OsString)> {
-    let mut rendered = mcp.to_vec();
-    let token_name = "ELIOT_AGENT_TOKEN";
-    let unique = eliot_plugin::native_cli::unique_environment_value;
-    if can_reference
-        && serving.iter().any(|(name, _)| name == token_name)
-        && let Some(token) = unique(serving, token_name)
-        && unique(mcp, token_name) == Some(token)
-        && token.to_str().is_some_and(|value| {
-            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
-        && let Some((_, output)) = rendered.iter_mut().find(|(name, _)| name == token_name)
-    {
-        *output = OsString::from(RemoteAgentMcp::TOKEN_REFERENCE);
-    }
-    rendered
-}
-
 /// The managed Agent-scoped MCP transport the plugin generated: the exact
 /// local stdio command argv for `SWARM_MCP_SERVER_NAME`, rebuilt from the
 /// frozen start admission (the same values rendered into the per-Agent
@@ -387,15 +362,26 @@ fn verify_managed_mcp_transport(documents: &[ConfigEntry], parsed: &ParsedStart)
                     || *headers == mcp_header_digests(remote.headers(token))
             })
     } else {
-        let expected_environment = managed_mcp_environment(parsed);
+        let mut expected = managed_mcp_environment(parsed);
+        // OpenCode can echo either the document or the expanded environment.
+        // All other identity fields and the exact command must still match.
+        let environment_ok = server.environment.as_ref().is_some_and(|actual| {
+            if actual == &expected {
+                return true;
+            }
+            expected.insert(
+                "ELIOT_AGENT_TOKEN".to_owned(),
+                RemoteAgentMcp::TOKEN_REFERENCE.to_owned(),
+            );
+            actual == &expected
+        });
         server
             .server_type
             .as_deref()
             .is_none_or(|kind| kind == "local")
             && server.command.as_ref() == Some(&managed_mcp_command(parsed))
             && server.url.as_deref().is_none_or(str::is_empty)
-            && (server.environment.as_ref() == Some(&expected_environment)
-                || (expected_environment.is_empty() && server.environment.is_none()))
+            && environment_ok
     };
     if !transport_ok {
         return Err(Error::new(
@@ -453,7 +439,8 @@ mod local_mcp_environment_tests {
     use super::*;
 
     #[test]
-    fn config_reference_requires_the_exact_existing_serving_token() {
+    fn config_reference_binds_the_exact_local_serving_token() {
+        use crate::native::server::render_managed_mcp_environment;
         fn entry(name: &str, value: &str) -> (OsString, OsString) {
             (OsString::from(name), OsString::from(value))
         }
@@ -464,34 +451,28 @@ mod local_mcp_environment_tests {
             entry("OTHER", "unchanged"),
         ];
         let matching = [entry(token, "SyntheticAlpha123")];
-        let reference = render_managed_mcp_environment(true, &matching, &original);
-        assert_eq!(
-            reference,
-            [
-                entry(token, RemoteAgentMcp::TOKEN_REFERENCE),
-                original[1].clone()
-            ]
-        );
-        assert_eq!(original[0], matching[0]);
-
-        for (allowed, serving) in [
-            (false, matching.to_vec()),
-            (true, vec![]),
-            (true, vec![entry(token, "WrongToken456")]),
-            (true, vec![matching[0].clone(), matching[0].clone()]),
-            (true, vec![entry("eliot_agent_token", "SyntheticAlpha123")]),
-        ] {
+        for serving in [matching.as_slice(), &[]] {
+            let mut rendered = original.clone();
+            let value = render_managed_mcp_environment(serving, &mut rendered).unwrap();
+            assert_eq!(value, matching[0].1);
             assert_eq!(
-                render_managed_mcp_environment(allowed, &serving, &original),
-                original
+                rendered,
+                [
+                    entry(token, RemoteAgentMcp::TOKEN_REFERENCE),
+                    original[1].clone()
+                ]
             );
         }
-        let dirty = [entry(token, r#"needs"escaping"#)];
-        assert_eq!(render_managed_mcp_environment(true, &dirty, &dirty), dirty);
-        let duplicates = [original[0].clone(), original[0].clone()];
-        assert_eq!(
-            render_managed_mcp_environment(true, &matching, &duplicates),
-            duplicates
-        );
+        for serving in [
+            vec![entry(token, "WrongToken456")],
+            vec![matching[0].clone(), matching[0].clone()],
+            vec![entry("eliot_agent_token", "SyntheticAlpha123")],
+        ] {
+            assert!(render_managed_mcp_environment(&serving, &mut original.clone()).is_err());
+        }
+        let mut dirty = [entry(token, r#"needs"escaping"#)];
+        assert!(render_managed_mcp_environment(&[], &mut dirty).is_err());
+        let mut duplicates = [original[0].clone(), original[0].clone()];
+        assert!(render_managed_mcp_environment(&matching, &mut duplicates).is_err());
     }
 }

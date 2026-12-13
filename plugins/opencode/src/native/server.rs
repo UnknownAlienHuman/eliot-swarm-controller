@@ -114,9 +114,8 @@ pub const SWARM_MCP_SERVER_NAME: &str = eliot_plugin::native_cli::WORKER_SWARM_M
 /// fragment is a profile error raised by the caller, never rendered here.
 ///
 /// `swarm_executable` and `swarm_data_dir` are the absolute active Swarm
-/// executable and the Agent's owned Eliot data root for stdio. Shared HTTP
-/// references `{env:ELIOT_AGENT_TOKEN}` in config and uses the credential
-/// already supplied to the server environment by the frozen profile policy.
+/// executable and the Agent's owned Eliot data root for stdio. Both transports
+/// reference the owned server's Agent token through {env:ELIOT_AGENT_TOKEN}.
 /// The stdio shape was verified against
 /// the installed 2.2.7 server: `mcp add` writes
 /// `mcp.servers.<name> = {type: "local", command: [...], environment?}`,
@@ -162,6 +161,43 @@ impl RemoteAgentMcp {
             ("Authorization".into(), format!("Bearer {bearer}")),
         ])
     }
+}
+
+/// Split the exact local MCP token out before writing the config. A profile
+/// can withhold the shell identity, so the target environment alone cannot
+/// supply this value. Never fall back to serializing a mismatched binding.
+pub(crate) fn render_managed_mcp_environment(
+    serving: &[(OsString, OsString)],
+    mcp: &mut [(OsString, OsString)],
+) -> Result<OsString> {
+    const TOKEN: &str = "ELIOT_AGENT_TOKEN";
+    let unique = eliot_plugin::native_cli::unique_environment_value;
+    let invalid = || {
+        Error::new(
+            ErrorCode::ProfileError,
+            "OpenCode local MCP token binding is invalid",
+        )
+    };
+    let token = unique(mcp, TOKEN)
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .ok_or_else(invalid)?;
+    if serving
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(TOKEN))
+        && (!serving.iter().any(|(name, _)| name == TOKEN)
+            || unique(serving, TOKEN) != Some(std::ffi::OsStr::new(token)))
+    {
+        return Err(invalid());
+    }
+    let (_, value) = mcp
+        .iter_mut()
+        .find(|(name, _)| name == TOKEN)
+        .ok_or_else(invalid)?;
+    Ok(std::mem::replace(
+        value,
+        RemoteAgentMcp::TOKEN_REFERENCE.into(),
+    ))
 }
 
 struct AgentConfigInput<'a> {
@@ -320,7 +356,7 @@ pub struct ServerLaunch {
     /// The Agent's owned Eliot data root for the MCP `--data-dir` argument.
     /// Absolute; start admission resolves it from the launch environment.
     pub swarm_data_dir: PathBuf,
-    /// Scoped Agent identity passed only to the managed MCP child.
+    /// Resolved local MCP environment. Only the token goes to owned serve.
     pub swarm_environment: Vec<(OsString, OsString)>,
     pub(crate) remote_mcp: Option<RemoteAgentMcp>,
     /// Frozen native-subagent switch (`allow` or `deny`): `deny` keeps the
@@ -369,12 +405,21 @@ impl OwnedServer {
     /// Prepare the isolated store, spawn its server and prove readiness.
     /// The generation Job retains the process if any later phase fails.
     pub async fn spawn(
-        launch: ServerLaunch,
+        mut launch: ServerLaunch,
         secrets: &[String],
         envelope: Instant,
         native_pid: &mut Option<u32>,
     ) -> Result<Self> {
         let prepare_timing = super::startup::Step::new("config_environment");
+        let local_token =
+            if launch.remote_mcp.is_none() && !launch.task_scope && !launch.goal_audit_read_only {
+                Some(render_managed_mcp_environment(
+                    &launch.environment,
+                    &mut launch.swarm_environment,
+                )?)
+            } else {
+                None
+            };
         // OpenCode keeps plugin and session contexts per directory. Use the
         // same server-native spelling for cwd, session location, and HTTP
         // directory headers so a Windows verbatim alias cannot split routing.
@@ -590,6 +635,9 @@ impl OwnedServer {
         let http = OpenCodeHttp::new(port, password.clone(), &native_directory)?;
 
         let mut command = context.command(&launch.program);
+        if let Some(token) = local_token {
+            command.env("ELIOT_AGENT_TOKEN", token);
+        }
         command
             .arg("serve")
             .arg("--hostname")

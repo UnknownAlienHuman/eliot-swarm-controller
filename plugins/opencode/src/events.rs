@@ -546,30 +546,11 @@ impl EventHandle {
         command_id: String,
         inbox_id: String,
         context: Vec<ContextItem>,
-    ) -> Result<()> {
-        self.associate_inbox_inner(command_id, inbox_id, context, None)
-            .await
-    }
-
-    pub async fn associate_task_inbox(
-        &self,
-        scope: eliot_core::CommandScope,
-        command_id: String,
-        inbox_id: String,
-        context: Vec<ContextItem>,
-    ) -> Result<()> {
-        scope.validate()?;
-        self.associate_inbox_inner(command_id, inbox_id, context, Some(scope))
-            .await
-    }
-
-    async fn associate_inbox_inner(
-        &self,
-        command_id: String,
-        inbox_id: String,
-        context: Vec<ContextItem>,
         scope: Option<eliot_core::CommandScope>,
     ) -> Result<()> {
+        if let Some(scope) = &scope {
+            scope.validate()?;
+        }
         self.actor
             .call(|reply| Control::AssociateInbox {
                 command_id,

@@ -69,7 +69,7 @@ pub use runtime::run_opencode;
 
 use mcp::{
     gate_mcp_inventory, observe_mcp_servers, policy_from_snapshot, refuse_effective_owner_mcp,
-    refuse_owner_project_mcp, render_managed_mcp_environment, winning_managed_mcp_server,
+    refuse_owner_project_mcp, winning_managed_mcp_server,
 };
 use models::{
     ModelCatalogueReadback, catalogue_entry_for, configure_switch_ref, launch_location_matches,
@@ -79,6 +79,6 @@ use models::{
 };
 use runtime::{
     AgentSession, FailedStart, Initialized, OpenCodePlugin, RPC_TIMEOUT, SessionPhase,
-    native_io_blocked, opencode_manifest, retained_session,
+    native_io_blocked, retained_session,
 };
 use start::{ParsedStart, START_CATALOGUE_READY_BUDGET, START_ENVELOPE, phase_deadline};

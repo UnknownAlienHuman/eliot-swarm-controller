@@ -234,7 +234,7 @@ struct TurnReceipt {
 
 pub(super) struct TaskSession {
     scope: CommandScope,
-    native: TaskNativeSession,
+    pub(super) native: TaskNativeSession,
     pub(super) server: OwnedServer,
     pub(super) events: EventHandle,
     source: TaskSource,
@@ -260,13 +260,8 @@ impl TaskSession {
         }
     }
 
-    pub(super) fn runtime_start_readback(&self, initialized: &Initialized) -> Value {
-        json!({
-            "native_scope": self.native.native_scope,
-            "native_ref": self.native.native_ref,
-            "instance_dir": initialized.instance_dir,
-            "manifest": opencode_manifest().with_protocol(initialized.protocol),
-        })
+    pub(super) fn start_receipt(&self) -> Result<Value> {
+        encode(&self.native)
     }
 
     fn require_owner(&self, scope: &CommandScope) -> Result<()> {
@@ -383,7 +378,6 @@ impl TaskSession {
                 "OpenCode Task correction does not follow the exact retained terminal turn",
             ));
         }
-        let until = Instant::now() + RPC_TIMEOUT;
         let started = ActiveInstant::now()?;
         self.source
             .activity
@@ -410,13 +404,19 @@ impl TaskSession {
                 params.correction_texts.join("\n\n")
             )
         };
-        let inbox_result = self
-            .server
-            .http()
-            .prompt_with_delivery(&self.native.native_ref, &native_text, Some("queue"), until)
-            .await;
-        let inbox = match inbox_result {
-            Ok(inbox) => inbox,
+        let turn_id = match self
+            .events
+            .prompt_turn(
+                self.server.http(),
+                &self.native.native_ref,
+                &native_text,
+                command_id,
+                Vec::new(),
+                Some(scope.clone()),
+            )
+            .await
+        {
+            Ok(turn_id) => turn_id,
             Err(outcome) => {
                 let error = native_effect_error(outcome);
                 if error.code == ErrorCode::NativeNotDispatched {
@@ -426,16 +426,6 @@ impl TaskSession {
                 return Err(error);
             }
         };
-        if inbox.session_id != self.native.native_ref {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "OpenCode Task input answered for another native session",
-            ));
-        }
-        self.events
-            .associate_task_inbox(scope.clone(), command_id.clone(), inbox.id, Vec::new())
-            .await?;
-        let turn_id = self.events.await_association(&command_id, until).await?;
         self.turn.as_mut().expect("original input retained").turn_id = Some(turn_id.clone());
         if let Some(corrections) = &params.corrections {
             self.source.retain_for_scope(&scope, "turn.notice", corrections.native_id(), json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id})).await?;
@@ -495,7 +485,7 @@ impl TaskSession {
         encode(&receipt)
     }
 
-    pub(super) async fn shutdown(&mut self, best_effort: bool) -> Result<Value> {
+    pub(super) async fn stop(&mut self, best_effort: bool) -> Result<()> {
         let until = Instant::now() + RPC_TIMEOUT;
         let settled = async {
             let _guard = self.source.interrupt_guard.lock().await;
@@ -517,19 +507,15 @@ impl TaskSession {
                 ));
             }
             self.server
-                .http()
-                .get_session(&self.native.native_ref, until)
+                .verify_retention(&self.native.native_ref, until)
                 .await?;
-            self.events.drain_stop().await?;
-            Ok(())
+            self.events.drain_stop().await
         }
         .await;
         if settled.is_ok() || best_effort {
             self.server.terminate_leader(best_effort, until).await?;
-            self.events.close().await;
         }
-        settled?;
-        Ok(json!({"state":"shutdown"}))
+        settled
     }
 }
 
@@ -549,7 +535,7 @@ impl OpenCodePlugin {
             "task.start_readback" => {
                 let scope: CommandScope = decode(raw, "invalid OpenCode Task start readback")?;
                 if scope == task.source.scope {
-                    encode(&task.native)
+                    task.start_receipt()
                 } else {
                     Ok(Value::Null)
                 }
@@ -567,35 +553,11 @@ impl OpenCodePlugin {
     pub(super) async fn task_start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
         let params: TaskAttemptStartParams = decode(raw, "invalid OpenCode Task start")?;
         params.validate()?;
-        let binding = Binding::from(&params.scope);
-        if self.binding.as_ref() != Some(&binding) {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "OpenCode Task requires its authenticated Runtime binding",
-            ));
+        if let Some(receipt) = self.retained_start(Binding::from(&params.scope), raw)? {
+            return Ok(receipt);
         }
-        let digest = journal::digest(raw)?;
-        if let Some(original) = self.original_start {
-            if original != digest {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "OpenCode Task start was already bound to different input",
-                ));
-            }
-            return self
-                .task
-                .as_ref()
-                .map(|session| encode(&session.native))
-                .unwrap_or_else(|| {
-                    Err(Error::new(
-                        ErrorCode::Unknown,
-                        "OpenCode Task start has no retained native session",
-                    ))
-                });
-        }
-        self.original_start = Some(digest);
         let session = self.launch_task(params, peer).await?;
-        let response = encode(&session.native)?;
+        let response = session.start_receipt()?;
         self.task = Some(session);
         Ok(response)
     }
