@@ -5,8 +5,8 @@
 use eliot_core as core;
 use eliot_core::ErrorCode;
 use eliot_plugin::install::{
-    InstallDiscovery, InstallStrategy, find_on_path, is_native_executable, is_script_wrapper,
-    path_search_dirs, roaming_roots, user_profile,
+    InstallDiscovery, InstallStrategy, candidate_paths_unix, find_on_path, is_script_wrapper,
+    path_search_dirs, roaming_roots, unix_candidate_locations, user_profile,
 };
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,7 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
     if cfg!(windows) {
         candidate_paths_windows()
     } else {
-        candidate_paths_unix()
+        candidate_paths_unix("opencode", &unix_install_dirs(), not_found_error)
     }
 }
 
@@ -119,42 +119,14 @@ fn candidate_paths_windows() -> core::Result<Vec<PathBuf>> {
     Err(not_found_error(!candidates.is_empty(), &searched))
 }
 
-/// Unix OpenCode: the bare `opencode` binary. The Windows npm `.cmd` shim
-/// layout does not exist here and is never consulted.
-fn candidate_paths_unix() -> core::Result<Vec<PathBuf>> {
-    let mut searched = vec!["opencode on PATH".to_owned()];
-    let mut candidates = Vec::new();
-    for dir in path_search_dirs() {
-        let exe = dir.join("opencode");
-        if is_native_executable(&exe) {
-            candidates.push(exe);
-        }
-    }
-    for fixed in [
-        Path::new("/usr/local/bin/opencode").to_path_buf(),
-        Path::new("/opt/opencode/.opencode/bin/opencode").to_path_buf(),
-    ] {
-        searched.push(fixed.to_string_lossy().into_owned());
-        if is_native_executable(&fixed) && !candidates.contains(&fixed) {
-            candidates.push(fixed);
-        }
-    }
+/// OpenCode keeps its package-specific Unix install roots after shared PATH
+/// and `/usr/local/bin` discovery.
+fn unix_install_dirs() -> Vec<PathBuf> {
+    let mut extras = vec![PathBuf::from("/opt/opencode/.opencode/bin")];
     if let Some(home) = user_profile() {
-        let exe = home.join(".opencode").join("bin").join("opencode");
-        searched.push(exe.to_string_lossy().into_owned());
-        if is_native_executable(&exe) && !candidates.contains(&exe) {
-            candidates.push(exe);
-        }
+        extras.push(home.join(".opencode").join("bin"));
     }
-    for candidate in &candidates {
-        if candidate.is_file() {
-            let path = candidate.to_string_lossy().into_owned();
-            if !is_script_wrapper(&path) && Path::new(&path).is_absolute() {
-                return Ok(vec![candidate.clone()]);
-            }
-        }
-    }
-    Err(not_found_error(!candidates.is_empty(), &searched))
+    extras
 }
 
 fn searched_locations() -> Vec<String> {
@@ -167,21 +139,7 @@ fn searched_locations() -> Vec<String> {
         searched.push("opencode.exe on PATH".to_owned());
         searched
     } else {
-        let mut searched = vec![
-            "opencode on PATH".to_owned(),
-            "/usr/local/bin/opencode".to_owned(),
-            "/opt/opencode/.opencode/bin/opencode".to_owned(),
-        ];
-        if let Some(home) = user_profile() {
-            searched.push(
-                home.join(".opencode")
-                    .join("bin")
-                    .join("opencode")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        searched
+        unix_candidate_locations("opencode", &unix_install_dirs())
     }
 }
 

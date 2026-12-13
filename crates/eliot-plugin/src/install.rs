@@ -404,6 +404,34 @@ pub fn find_on_path(file: &str) -> Option<PathBuf> {
     None
 }
 
+fn unix_fallback_dirs(extras: &[PathBuf]) -> impl Iterator<Item = &Path> {
+    std::iter::once(Path::new("/usr/local/bin")).chain(extras.iter().map(PathBuf::as_path))
+}
+
+/// Search absolute PATH entries, then local and vendor install directories.
+pub fn candidate_paths_unix(
+    name: &str,
+    extras: &[PathBuf],
+    not_found: fn(bool, &[String]) -> core::Error,
+) -> core::Result<Vec<PathBuf>> {
+    path_search_dirs()
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(unix_fallback_dirs(extras))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| is_native_executable(path))
+        .map(|path| vec![path])
+        .ok_or_else(|| not_found(false, &unix_candidate_locations(name, extras)))
+}
+
+/// Describe the fallback locations without disclosing the user's PATH.
+pub fn unix_candidate_locations(name: &str, extras: &[PathBuf]) -> Vec<String> {
+    std::iter::once(format!("{name} on PATH"))
+        .chain(unix_fallback_dirs(extras).map(|dir| dir.join(name).display().to_string()))
+        .collect()
+}
+
 /// Returns true when the path names a script wrapper that must never be
 /// frozen as a native executable.
 pub fn is_script_wrapper(path: &str) -> bool {

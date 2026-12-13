@@ -1,13 +1,23 @@
-//! Shared hashing primitives. Callers own input normalization and output formatting.
+//! Shared hashing primitives and digest formatting.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 /// Stable, non-cryptographic FNV-1a over UTF-8 bytes, used in persisted scopes.
 pub fn fnv1a64(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Lowercase hexadecimal encoding of an already computed digest.
+pub fn hex_digest(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Whether the value is lowercase ASCII hex of exactly the requested length.

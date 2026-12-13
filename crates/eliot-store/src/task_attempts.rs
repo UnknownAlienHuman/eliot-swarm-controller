@@ -7,6 +7,7 @@ use super::tasks::{
     insert_task_admission_tx, latest_task_cyber_policy_refusal_on, replay, task_summary,
 };
 use super::*;
+use eliot_core::hex_digest;
 
 pub(crate) const REMOTE_IMPORT_WORK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -1141,10 +1142,6 @@ fn task_stop_wip_receipts(
         });
     }
     Ok((receipts, false))
-}
-
-fn hex_digest(digest: &[u8]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn task_attempt_usage_turns(

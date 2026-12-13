@@ -1,4 +1,5 @@
 use super::{io_error, is_reparse_point};
+use crate::common::now_ms;
 #[cfg(windows)]
 use eliot_client::data_dir::check_acl_repair_target;
 use eliot_client::data_dir::{
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
@@ -1291,11 +1292,4 @@ pub fn restart_failures(data_root: &Path) -> eliot_core::Result<Vec<RestartFailu
     }
     records.sort_by_key(|record| record.occurred_at);
     Ok(records)
-}
-
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }

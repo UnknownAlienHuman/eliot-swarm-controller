@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use eliot_core::parse_mutation_id as validate_ulid;
 
 pub(crate) const RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub(crate) const EXTERNAL_CALL_RETRY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -553,11 +554,11 @@ pub(crate) fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Re
 /// Check the shared ULID namespace at insertion, after authorization and exact
 /// replay. Derived and opaque IDs retain their own format rules.
 pub(crate) fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> {
-    let Ok(ulid) = Ulid::from_string(id) else {
-        return Ok(());
-    };
-    let refusal = if ulid.to_string() != id {
-        Error::invalid_mutation_id()
+    let refusal = if let Err(error) = validate_ulid(id) {
+        if Ulid::from_string(id).is_err() {
+            return Ok(());
+        }
+        error
     } else {
         let collides: bool = connection
             .prepare_cached(
@@ -680,22 +681,17 @@ pub(crate) fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .map_err(sql_error!())
 }
 
-pub(crate) fn validate_ulid(id: &str) -> Result<Ulid> {
-    Ulid::from_string(id).map_err(|_| Error::invalid_mutation_id())
+/// Historical lookups can include legacy spellings. Admission requires a canonical ID.
+pub(crate) fn ulid_timestamp_ms(id: &str) -> Option<i64> {
+    Ulid::from_string(id).ok().map(timestamp_ms)
 }
 
-/// ULID timestamp of `id` in commit-clock milliseconds, or `None` when the
-/// id is not a ULID. Shared by the admission `id_expired` check and the
-/// `command.children` pruned-history classification so both read one clock.
-pub(crate) fn ulid_timestamp_ms(id: &str) -> Option<i64> {
-    let parsed = Ulid::from_string(id).ok()?;
-    Some(i64::try_from(parsed.timestamp_ms()).unwrap_or(i64::MAX))
+fn timestamp_ms(id: Ulid) -> i64 {
+    i64::try_from(id.timestamp_ms()).unwrap_or(i64::MAX)
 }
 
 pub(crate) fn validate_id_age(id: &str, now: i64) -> Result<()> {
-    validate_ulid(id)?;
-    // `validate_ulid` just accepted this id, so the timestamp parse cannot fail.
-    let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
+    let created_at = timestamp_ms(validate_ulid(id)?);
     if now.saturating_sub(created_at) > RETRY_WINDOW_MS {
         return Err(Error::new(
             ErrorCode::IdExpired,
@@ -728,8 +724,7 @@ pub(crate) fn validate_id_age(id: &str, now: i64) -> Result<()> {
 /// pruned under the former 24-hour policy. Exact retained bindings are read
 /// back before this check so an existing operation can still be settled.
 pub(crate) fn validate_external_call_id(connection: &Connection, id: &str, now: i64) -> Result<()> {
-    validate_ulid(id)?;
-    let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
+    let created_at = timestamp_ms(validate_ulid(id)?);
     let expired_through: i64 = connection
         .query_row(
             "SELECT expired_through_ms FROM external_call_id_policy WHERE singleton=1",

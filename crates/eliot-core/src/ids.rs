@@ -2,11 +2,17 @@
 //! their separate nonempty-string grammar and do not use this parser.
 
 use crate::{Error, ErrorCode, Result};
+use ulid::Ulid;
 
-/// Match Store admission. Decoding alone accepts lowercase and truncates overflow.
+/// Decoding alone accepts lowercase and truncates overflow.
+fn canonical_ulid(id: &str) -> Option<Ulid> {
+    Ulid::from_string(id)
+        .ok()
+        .filter(|value| value.array_to_str(&mut [0; ulid::ULID_LEN]) == id)
+}
+
 pub(crate) fn is_canonical_ulid(id: &str) -> bool {
-    ulid::Ulid::from_string(id)
-        .is_ok_and(|value| value.array_to_str(&mut [0; ulid::ULID_LEN]) == id)
+    canonical_ulid(id).is_some()
 }
 
 pub(crate) fn validate_ulid(id: &str) -> Result<()> {
@@ -17,10 +23,12 @@ pub(crate) fn validate_ulid(id: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_mutation_id(id: &str) -> Result<()> {
-    if !is_canonical_ulid(id) {
-        return Err(Error::invalid_mutation_id());
-    }
-    Ok(())
+    parse_mutation_id(id).map(|_| ())
+}
+
+/// Validate a mutation ID and retain its decoded value for Store admission.
+pub fn parse_mutation_id(id: &str) -> Result<Ulid> {
+    canonical_ulid(id).ok_or_else(Error::invalid_mutation_id)
 }
 
 /// Parse the exact `a<positive i64>` representation without normalization.

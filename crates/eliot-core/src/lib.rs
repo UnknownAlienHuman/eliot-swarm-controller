@@ -49,7 +49,7 @@ pub use background_wake::{
     NATIVE_WAKE_SCOPE_TOOL_PROCESS, extract_configured_mcp_servers,
     format_background_wake_note_body, is_harness_owned_process, redact_secret_shapes,
 };
-pub use canonical::{canonical_json_sha256, fnv1a64, is_lowercase_hex};
+pub use canonical::{canonical_json_sha256, fnv1a64, hex_digest, is_lowercase_hex};
 pub use command::{
     CommandText, CommandVerb, ConfigureCommandArgs, ResumeCommandArgs, ResumeContinuationArgs,
     StopCommandArgs, classify_dispatched_error, command_transition_allowed,
@@ -77,7 +77,7 @@ pub use harness_check::{
     NOT_CHECKED_TRANSIENT, NOT_CHECKED_UNCONFIRMED, OUTCOME_FAILED, OUTCOME_NOT_CHECKED,
     OUTCOME_PASSED, cheapest_model_rank, is_quota_refusal, is_terminal_outcome,
 };
-pub use ids::parse_agent_id;
+pub use ids::{parse_agent_id, parse_mutation_id};
 pub use mcp_policy::{
     MAX_MCP_ALLOW_ENTRIES, MAX_MCP_SERVER_NAME_LEN, MCP_POLICY_INHERIT, MCP_POLICY_MINIMAL,
     McpPolicy, SWARM_RESERVED_SERVER_NAMES, is_owner_swarm_http, is_owner_swarm_server,

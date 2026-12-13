@@ -4,9 +4,11 @@
 //! custody; the publication path uses the separate scoped effect runner below.
 
 use crate::platform::{OwnedChild, is_reparse_point};
-use eliot_core::ErrorCode;
 use eliot_core::api::{MAX_WHO_PATHS, is_git_oid};
-use eliot_core::{Error, GitBaseline, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result};
+use eliot_core::{
+    Error, ErrorCode, GitBaseline, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result,
+    hex_digest,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2962,8 +2964,4 @@ fn is_task_card(path: &str) -> bool {
 
 pub(crate) fn clean_task_turn_fingerprint(tree: &str) -> String {
     work_fingerprint_from_parts(Some(tree), &hex_digest(&Sha256::digest([])))
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

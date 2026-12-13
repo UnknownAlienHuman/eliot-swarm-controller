@@ -1,6 +1,5 @@
-//! Muse install discovery: the native payload is pinned through the
-//! vendor launcher directory, never resolved from PATH (a PATH `muse`
-//! names the launcher wrapper whose PID would orphan the real host).
+//! On Windows, pin the native Muse payload through the vendor launcher
+//! directory. On Unix, look for the directly installed native binary.
 
 #[cfg(windows)]
 mod update;
@@ -10,8 +9,8 @@ pub(crate) use update::installed_channel;
 
 use eliot_core as core;
 use eliot_plugin::install::{
-    InstallDiscovery, InstallStrategy, find_on_path, is_native_executable, is_script_wrapper,
-    launcher_manifest_version,
+    InstallDiscovery, InstallStrategy, candidate_paths_unix, launcher_manifest_version,
+    unix_candidate_locations,
 };
 use std::{
     fs::{self, File},
@@ -128,27 +127,8 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
     if cfg!(windows) {
         candidate_paths_windows(Path::new(LAUNCHER_DIR))
     } else {
-        candidate_paths_unix()
+        candidate_paths_unix("muse", &[], not_found_error)
     }
-}
-
-/// Unix Muse: the native payload installs directly, so PATH plus the
-/// documented absolute path win. No `--version` probe runs here; the binary
-/// is validated on use.
-fn candidate_paths_unix() -> core::Result<Vec<PathBuf>> {
-    let mut searched = searched_locations();
-    if let Some(found) = find_on_path("muse") {
-        let path = found.to_string_lossy().into_owned();
-        if !is_script_wrapper(&path) && Path::new(&path).is_absolute() {
-            return Ok(vec![found]);
-        }
-        searched.push(format!("muse on PATH (wrapper or non-absolute: {path})"));
-    }
-    let fixed = Path::new("/usr/local/bin/muse");
-    if is_native_executable(fixed) {
-        return Ok(vec![fixed.to_path_buf()]);
-    }
-    Err(not_found_error(false, &searched))
 }
 
 fn candidate_paths_windows(launcher_dir: &Path) -> core::Result<Vec<PathBuf>> {
@@ -207,7 +187,7 @@ fn searched_locations() -> Vec<String> {
                 .into_owned(),
         ]
     } else {
-        vec!["muse on PATH".to_owned(), "/usr/local/bin/muse".to_owned()]
+        unix_candidate_locations("muse", &[])
     }
 }
 
