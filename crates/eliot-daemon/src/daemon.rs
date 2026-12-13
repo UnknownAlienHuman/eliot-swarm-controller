@@ -458,7 +458,7 @@ struct DaemonRuntime {
     cloud_mcp_config: Option<crate::cloud_mcp::CloudMcpConfig>,
     attention_config: crate::config::AttentionConfig,
     capacity: restart_recovery::Reconcile,
-    capacity_retained: usize,
+    first_pass: restart_recovery::Pass,
 }
 
 /// Live workers and channels owned by the supervision loop and released by the
@@ -486,7 +486,7 @@ struct DaemonSupervision {
 }
 
 /// Validate configuration, recover durable state without replaying external
-/// effects, reconcile restart capacity, and load rule seeds. Invalid config
+/// effects, inventory restart capacity, and load rule seeds. Invalid config
 /// fails startup exactly as before; no long-lived worker starts here.
 async fn initialize_runtime(
     data_dir: &DataDir,
@@ -756,7 +756,7 @@ async fn initialize_runtime(
         policy: Arc::clone(&policy),
         on_restart: daemon_config.on_restart,
     };
-    let report = restart_recovery::reconcile_first_pass(&capacity).await?;
+    let first_pass = restart_recovery::inventory(&capacity, true).await?;
     let switch_events = store
         .lock()
         .await
@@ -767,18 +767,6 @@ async fn initialize_runtime(
         .lock()
         .await
         .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)?;
-    logging::record(&policy, "daemon.capacity_reconciled", &[], None);
-    logging::record_debug(
-        &policy,
-        "daemon.capacity_reconciled",
-        &[],
-        &[
-            ("processed", report.processed as u64),
-            ("batches", report.batches as u64),
-            ("max_batch", report.max_batch as u64),
-            ("retained", report.retained as u64),
-        ],
-    );
     let automation_config =
         crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
     router.set_git_base_notice_config(automation_config.git_base_notices);
@@ -800,7 +788,7 @@ async fn initialize_runtime(
         workspaces,
         policy,
         capacity,
-        capacity_retained: report.retained,
+        first_pass,
         daemon_config,
         cloud_mcp_config,
         attention_config,
@@ -821,7 +809,7 @@ async fn spawn_workers(
         workspaces,
         policy,
         capacity,
-        capacity_retained,
+        first_pass,
         daemon_config,
         cloud_mcp_config,
         attention_config,
@@ -1050,10 +1038,22 @@ async fn spawn_workers(
     // before retrying retained generations so each pass sees durable outcomes.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        let accepted = capacity
-            .router
-            .recover_accepted_commands(update_attempt.as_deref())
-            .await;
+        // Only the final coverage decision needs both results. Each Resume
+        // waits for its own custody readback and its registered ancestors.
+        let (report, (accepted, boot)) = tokio::join!(
+            restart_recovery::settle(&capacity, first_pass, true),
+            async {
+                let accepted = capacity
+                    .router
+                    .recover_accepted_commands(update_attempt.as_deref())
+                    .await;
+                let boot = capacity
+                    .router
+                    .recover_restart_agents(capacity.on_restart)
+                    .await;
+                (accepted, boot)
+            },
+        );
         let accepted_complete = accepted.is_ok();
         let accepted_retry = matches!(&accepted, Ok(Some(_)));
         if let Err(error) = accepted {
@@ -1067,10 +1067,6 @@ async fn spawn_workers(
                 Some(&error),
             );
         }
-        let boot = capacity
-            .router
-            .recover_restart_agents(capacity.on_restart)
-            .await;
         // A settled Provider Hold leaves one Agent waiting for retry after a
         // complete scan. It must not make the update's rollback coverage look
         // incomplete or hide decisions for unrelated Agents.
@@ -1090,7 +1086,7 @@ async fn spawn_workers(
             );
         }
         restart_ready.send_replace(true);
-        if capacity_retained > 0 || retry_resume {
+        if report.retained > 0 || retry_resume {
             restart_recovery::recheck(capacity, retry_resume).await;
         }
     });

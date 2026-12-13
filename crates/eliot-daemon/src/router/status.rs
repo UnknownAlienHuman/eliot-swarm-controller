@@ -215,6 +215,7 @@ impl Router {
             self.inner.store.log_writer_holds(&policy);
         }
         RpcReply::encode(DaemonStatusResponse {
+            boot_recovery: Some(self.boot_health()),
             rpc_latency: request
                 .rpc_latency
                 .then(|| self.inner.rpc_latencies.report()),

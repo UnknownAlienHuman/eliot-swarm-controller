@@ -26,8 +26,8 @@ pub(crate) fn has_releasable_switch_fence(
 }
 
 impl Store {
-    /// Run after restart custody readback. An interrupted switch never drives a
-    /// start or transfer during recovery.
+    /// Abandon interrupted work before admission. Fences that still need
+    /// custody evidence are reconsidered when that generation closes.
     pub fn reconcile_switch_checkout_fences(&mut self, now: i64) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
@@ -60,26 +60,7 @@ impl Store {
                 if recover_before_source_stop(&tx, &parent, now, &mut events)? {
                     continue;
                 }
-                if parent.state == CommandState::Rejected {
-                    if release_rejected_switch_fence_tx(&tx, &parent, now)? {
-                        events.push(insert_daemon_command_event(
-                            &tx,
-                            now,
-                            "switch.checkout_released",
-                            None,
-                            None,
-                            &parent.id,
-                            json!({"command_id": parent.id, "resolution_source": "restart_custody",
-                                "reason": "Rejected switch reservation recovered.", "state": "rejected"}),
-                        )?);
-                    }
-                    continue;
-                }
-                if parent.state != CommandState::Dispatched
-                    && let Some(pending) = release_plan(&tx, &parent, false)?
-                {
-                    release_tx(&tx, &parent, pending, None, now, &mut events)?;
-                }
+                release_recovered_fence(&tx, &parent, now, &mut events)?;
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(events)
@@ -97,6 +78,67 @@ impl Store {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Recheck only an affected source or successor. Never run the boot-only
+/// cancellation of an undispatched source Stop against a live switch.
+pub(crate) fn settle_restart_checkout_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    let ids = {
+        let mut statement = tx
+            .prepare_cached(
+                "SELECT DISTINCT f.switch_command FROM switch_checkout_owners f
+             JOIN commands c ON c.id = f.switch_command
+             WHERE c.method = 'swarm.switch'
+               AND c.state IN ('unknown','failed','rejected','cancelled')
+               AND ((f.agent = ?1 AND f.generation = ?2) OR EXISTS (
+                 SELECT 1 FROM commands child WHERE child.parent_command = c.id
+                   AND child.link_kind = 'switch' AND child.ordinal = 0
+                   AND child.target = ?1 AND child.generation = ?2))",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map(params![agent, generation], |row| row.get::<_, String>(0))
+            .map_err(sql_error!())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?
+    };
+    for id in ids {
+        release_recovered_fence(tx, &switch_parent(tx, &id)?, now, events)?;
+    }
+    Ok(())
+}
+
+fn release_recovered_fence(
+    tx: &Transaction<'_>,
+    parent: &Command,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    if parent.state == CommandState::Rejected {
+        if release_rejected_switch_fence_tx(tx, parent, now)? {
+            events.push(insert_daemon_command_event(
+                tx,
+                now,
+                "switch.checkout_released",
+                None,
+                None,
+                &parent.id,
+                json!({"command_id": parent.id, "resolution_source": "restart_custody",
+                       "reason": "Rejected switch reservation recovered.", "state": "rejected"}),
+            )?);
+        }
+    } else if parent.state != CommandState::Dispatched
+        && let Some(pending) = release_plan(tx, parent, false)?
+    {
+        release_tx(tx, parent, pending, None, now, events)?;
+    }
+    Ok(())
 }
 
 /// The original writer can remain adopted. Before the reserved Stop is

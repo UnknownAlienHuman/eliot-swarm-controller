@@ -21,6 +21,7 @@ pub(super) use automatic::{
 };
 pub(super) use recovery::{
     has_releasable_switch_fence, owner_release_switch_fence_tx, release_rejected_switch_fence_tx,
+    settle_restart_checkout_tx,
 };
 
 const METHOD: &str = "swarm.switch";

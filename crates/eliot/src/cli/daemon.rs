@@ -556,6 +556,37 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
         response.state,
         response.admission
     );
+    if let Some(boot) = &response.boot_recovery
+        && (!boot.complete || boot.summary.refused > 0 || boot.summary.unknown > 0)
+    {
+        let custody = &boot.custody;
+        outln!(
+            "Boot custody | {} pending · {} closed · {} retained",
+            custody.pending,
+            custody.closed,
+            custody.retained
+        );
+        for row in &custody.generations {
+            outln!(
+                "  {} generation {} · {:?}",
+                row.agent,
+                row.generation,
+                row.state
+            );
+        }
+        for row in &boot.attempts {
+            outln!(
+                "  {} generation {} · start {}",
+                row.subject.agent,
+                row.subject.generation,
+                if row.pending {
+                    "Pending".to_owned()
+                } else {
+                    format!("{:?}", row.state)
+                }
+            );
+        }
+    }
     outln!(
         "Agents: {} · owned plugins: {} · observers: {} · discovery readers: {}",
         response.agents,

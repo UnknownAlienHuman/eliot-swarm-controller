@@ -1,6 +1,7 @@
 use eliot_core::api::{
-    AgentSummary, UPDATE_HEALTH_MAX_SUBJECTS, UpdateHealthRequest, UpdateHealthResponse,
-    UpdateStartEvidence, UpdateStartState, UpdateStartSubject, UpdateStartSummary,
+    AgentSummary, BootCustody, UPDATE_HEALTH_MAX_SUBJECTS, UpdateBootHealth, UpdateHealthRequest,
+    UpdateHealthResponse, UpdateStartEvidence, UpdateStartState, UpdateStartSubject,
+    UpdateStartSummary,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -45,6 +46,7 @@ pub(super) struct HealthReport {
     state: &'static str,
     source: &'static str,
     coverage_complete: bool,
+    custody: BootCustody,
     requested: usize,
     omitted: usize,
     exclusions: serde_json::Value,
@@ -134,6 +136,7 @@ async fn probes(
                 _ => UpdateStartEvidence {
                     subject,
                     state: UpdateStartState::Unknown,
+                    pending: false,
                     code: None,
                     origin: None,
                     command_id: None,
@@ -231,14 +234,16 @@ pub(super) async fn assess_update(
     let deadline = Instant::now() + OBSERVE_FOR;
     let (mut last_requested, mut last_attempts, mut last_summary) =
         (0, Vec::new(), UpdateStartSummary::default());
+    let mut custody = BootCustody::default();
     let (source, complete, requested, evidence, summary) = loop {
-        let Some(UpdateHealthResponse::Boot {
+        let Some(UpdateHealthResponse::Boot(UpdateBootHealth {
             finished,
             complete,
             requested,
             attempts,
             summary,
-        }) = read(path, &UpdateHealthRequest::Boot, deadline).await
+            custody: observed,
+        })) = read(path, &UpdateHealthRequest::Boot, deadline).await
         else {
             break (
                 "boot_continuations",
@@ -248,6 +253,7 @@ pub(super) async fn assess_update(
                 last_summary,
             );
         };
+        custody = observed;
         if finished {
             if !complete || requested > 0 {
                 let summary = if summary.total() == 0 && requested > 0 {
@@ -292,6 +298,7 @@ pub(super) async fn assess_update(
                 UpdateStartEvidence {
                     subject,
                     state: UpdateStartState::NotDispatched,
+                    pending: false,
                     code: None,
                     origin: None,
                     command_id: None,
@@ -323,6 +330,7 @@ pub(super) async fn assess_update(
         state: "unknown",
         source,
         coverage_complete: complete,
+        custody,
         requested,
         omitted: requested.saturating_sub(evidence.len()),
         exclusions,

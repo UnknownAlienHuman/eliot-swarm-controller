@@ -11,7 +11,7 @@ use crate::{
 };
 use eliot_core::{Error, Result, SecretPolicy};
 use eliot_store::RetainedGeneration;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const FAST_RECHECK: Duration = Duration::from_secs(2);
 const FAST_RECHECK_WINDOW: Duration = Duration::from_secs(30);
@@ -20,47 +20,63 @@ const RETAINED_RECHECK: Duration = Duration::from_secs(60);
 /// Outcome of one pass over the retained fleet.
 #[derive(Debug, Default)]
 pub(super) struct PassReport {
-    pub(super) processed: usize,
+    processed: usize,
     /// Store read batches, independent of the number of probes in flight.
-    pub(super) batches: usize,
-    pub(super) max_batch: usize,
+    batches: usize,
+    max_batch: usize,
     pub(super) retained: usize,
 }
 
-/// The first pass must settle before IPC bind and startup recovery binding.
-pub(super) async fn reconcile_first_pass(context: &Reconcile) -> Result<PassReport> {
-    reconcile_pass(context, true).await
+pub(super) struct Pass {
+    generations: Vec<RetainedGeneration>,
+    report: PassReport,
 }
 
-async fn reconcile_pass(context: &Reconcile, first_pass: bool) -> Result<PassReport> {
-    let mut probes = tokio::task::JoinSet::new();
+/// Freeze generation identities before opening admission. A failed page
+/// still fails startup, and no retirement has started when that happens.
+pub(super) async fn inventory(context: &Reconcile, first_pass: bool) -> Result<Pass> {
+    let mut generations = Vec::new();
     let mut report = PassReport::default();
-    let mut after: Option<String> = None;
-    let scan = loop {
+    loop {
+        let after = generations
+            .last()
+            .map(|g: &RetainedGeneration| g.agent.as_str());
         let page = {
             let store = context.store.lock().await;
-            store.restart_retained_generations(after.as_deref())
+            store.restart_retained_generations(after)?
         };
-        let page = match page {
-            Ok(page) if page.is_empty() => break Ok(()),
-            Ok(page) => page,
-            Err(error) => break Err(error),
-        };
-        after = page.last().map(|generation| generation.agent.clone());
+        if page.is_empty() {
+            return Ok(Pass {
+                generations,
+                report,
+            });
+        }
+        if first_pass {
+            context.router.register_boot_custody(&page);
+        }
         report.processed += page.len();
         report.batches += 1;
         report.max_batch = report.max_batch.max(page.len());
-        for generation in page {
-            let context = context.clone();
-            probes.spawn(async move { reconcile(&context, generation, first_pass).await });
+        generations.extend(page);
+    }
+}
+
+pub(super) async fn settle(context: &Reconcile, pass: Pass, first_pass: bool) -> PassReport {
+    let mut report = pass.report;
+    let mut probes = tokio::task::JoinSet::new();
+    let mut owners = HashMap::new();
+    for generation in pass.generations {
+        let context = context.clone();
+        let key = (generation.agent.clone(), generation.generation);
+        let task = probes.spawn(async move { reconcile(&context, generation, first_pass).await });
+        if first_pass {
+            owners.insert(task.id(), key);
         }
-    };
-    // A later page error must not cancel a retirement already in progress.
-    while let Some(result) = probes.join_next().await {
-        match result {
-            Ok(released) => report.retained += usize::from(!released),
+    }
+    while let Some(result) = probes.join_next_with_id().await {
+        let (id, closed) = match result {
+            Ok(result) => result,
             Err(error) => {
-                report.retained += 1;
                 logging::record(
                     &context.policy,
                     "daemon.restart_capacity_failed",
@@ -70,10 +86,31 @@ async fn reconcile_pass(context: &Reconcile, first_pass: bool) -> Result<PassRep
                         &error,
                     )),
                 );
+                (error.id(), false)
             }
+        };
+        report.retained += usize::from(!closed);
+        if let Some((agent, generation)) = owners.remove(&id) {
+            context
+                .router
+                .settle_boot_custody(&agent, generation, closed);
         }
     }
-    scan.map(|()| report)
+    if first_pass {
+        logging::record(&context.policy, "daemon.capacity_reconciled", &[], None);
+        logging::record_debug(
+            &context.policy,
+            "daemon.capacity_reconciled",
+            &[],
+            &[
+                ("processed", report.processed as u64),
+                ("batches", report.batches as u64),
+                ("max_batch", report.max_batch as u64),
+                ("retained", report.retained as u64),
+            ],
+        );
+    }
+    report
 }
 
 /// A failed probe or retirement keeps this generation reserved.
@@ -145,7 +182,10 @@ pub(super) async fn recheck(context: Reconcile, mut retry_resume: bool) {
             reason = "This bounded wait is owned by the surrounding operation."
         )]
         tokio::time::sleep(delay).await;
-        let reconciled = reconcile_pass(&context, false).await;
+        let reconciled = match inventory(&context, false).await {
+            Ok(pass) => Ok(settle(&context, pass, false).await),
+            Err(error) => Err(error),
+        };
         retry_resume |= reconciled
             .as_ref()
             .map_or(true, |report| report.processed > report.retained);

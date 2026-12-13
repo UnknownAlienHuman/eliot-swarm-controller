@@ -4,20 +4,20 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Command, CommandState, Error, FailureOrigin, Result,
     api::{
-        UPDATE_HEALTH_MAX_SUBJECTS, UpdateHealthRequest, UpdateHealthResponse, UpdateProbeKind,
-        UpdateStartEvidence, UpdateStartState, UpdateStartSubject, UpdateStartSummary,
+        BootCustodyState, BootGeneration, UPDATE_HEALTH_MAX_SUBJECTS, UpdateBootHealth,
+        UpdateHealthRequest, UpdateHealthResponse, UpdateProbeKind, UpdateStartEvidence,
+        UpdateStartState, UpdateStartSubject, UpdateStartSummary,
     },
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tokio::sync::watch;
 
 #[derive(Default)]
 pub(super) struct BootHealth {
-    finished: Option<bool>,
-    requested: usize,
-    attempts: Vec<UpdateStartEvidence>,
-    summary: UpdateStartSummary,
+    view: UpdateBootHealth,
+    probes: HashMap<(String, i64), watch::Sender<()>>,
     pending: HashMap<(String, i64), UpdateStartState>,
 }
 
@@ -59,6 +59,68 @@ fn sample_kind(agent: &Agent) -> UpdateProbeKind {
 }
 
 impl Router {
+    pub(super) fn boot_health(&self) -> UpdateBootHealth {
+        self.inner.update_boot.lock_recover().view.clone()
+    }
+
+    pub(crate) fn register_boot_custody(&self, page: &[eliot_store::RetainedGeneration]) {
+        let mut boot = self.inner.update_boot.lock_recover();
+        for item in page {
+            boot.probes
+                .insert((item.agent.clone(), item.generation), watch::channel(()).0);
+        }
+        let custody = &mut boot.view.custody;
+        custody.pending += page.len();
+        let remaining = UPDATE_HEALTH_MAX_SUBJECTS - custody.generations.len();
+        custody
+            .generations
+            .extend(page.iter().take(remaining).map(|item| BootGeneration {
+                agent: item.agent.clone(),
+                generation: item.generation,
+                state: BootCustodyState::Pending,
+            }));
+    }
+
+    /// Removing the sender wakes only this generation. The Store still
+    /// decides whether the committed evidence permits a Resume.
+    pub(super) async fn wait_boot_custody(&self, agent: &str, generation: i64) {
+        let receiver = self
+            .inner
+            .update_boot
+            .lock_recover()
+            .probes
+            .get(&(agent.to_owned(), generation))
+            .map(watch::Sender::subscribe);
+        if let Some(mut receiver) = receiver {
+            let _ = receiver.changed().await;
+        }
+    }
+
+    pub(super) fn boot_probes_pending(&self) -> bool {
+        !self.inner.update_boot.lock_recover().probes.is_empty()
+    }
+
+    pub(crate) fn settle_boot_custody(&self, agent: &str, generation: i64, closed: bool) {
+        let mut boot = self.inner.update_boot.lock_recover();
+        boot.probes.remove(&(agent.to_owned(), generation));
+        let custody = &mut boot.view.custody;
+        custody.pending -= 1;
+        let state = if closed {
+            custody.closed += 1;
+            BootCustodyState::Closed
+        } else {
+            custody.retained += 1;
+            BootCustodyState::Retained
+        };
+        if let Some(row) = custody
+            .generations
+            .iter_mut()
+            .find(|row| row.agent == agent && row.generation == generation)
+        {
+            row.state = state;
+        }
+    }
+
     pub(super) async fn update_health(
         &self,
         params: RpcParams<'_, eliot_core::api::UpdateHealthRequest>,
@@ -90,16 +152,7 @@ impl Router {
                         .collect::<Result<_>>()?,
                 }
             }
-            UpdateHealthRequest::Boot => {
-                let boot = self.inner.update_boot.lock_recover();
-                UpdateHealthResponse::Boot {
-                    finished: boot.finished.is_some(),
-                    complete: boot.finished == Some(true),
-                    requested: boot.requested,
-                    attempts: boot.attempts.clone(),
-                    summary: boot.summary.clone(),
-                }
-            }
+            UpdateHealthRequest::Boot => UpdateHealthResponse::Boot(self.boot_health()),
             UpdateHealthRequest::AdapterProbe { subject: expected } => {
                 let store = self.inner.store.lock().await;
                 let Some(agent) = store.get_agent(&expected.agent)? else {
@@ -143,6 +196,7 @@ impl Router {
                         evidence: UpdateStartEvidence {
                             subject: expected,
                             state: UpdateStartState::NotDispatched,
+                            pending: false,
                             code: None,
                             origin: None,
                             command_id: None,
@@ -184,6 +238,7 @@ impl Router {
                         evidence: UpdateStartEvidence {
                             subject: expected,
                             state,
+                            pending: false,
                             code,
                             origin,
                             command_id: None,
@@ -208,19 +263,20 @@ impl Router {
             .filter(|agent| agent.generation == generation)
             .and_then(|agent| subject(&agent, sample_kind(&agent)).ok());
         let mut boot = self.inner.update_boot.lock_recover();
-        if boot.finished.is_some() {
+        let key = (id.to_owned(), generation);
+        if boot.view.finished || boot.pending.contains_key(&key) {
             return;
         }
-        boot.requested += 1;
-        let key = (id.to_owned(), generation);
+        boot.view.requested += 1;
         boot.pending.insert(key, UpdateStartState::Unknown);
-        adjust(&mut boot.summary, UpdateStartState::Unknown, 1);
+        adjust(&mut boot.view.summary, UpdateStartState::Unknown, 1);
         if let Some(subject) = subject
-            && boot.attempts.len() < UPDATE_HEALTH_MAX_SUBJECTS
+            && boot.view.attempts.len() < UPDATE_HEALTH_MAX_SUBJECTS
         {
-            boot.attempts.push(UpdateStartEvidence {
+            boot.view.attempts.push(UpdateStartEvidence {
                 subject,
                 state: UpdateStartState::Unknown,
+                pending: true,
                 code: None,
                 origin: None,
                 command_id: None,
@@ -231,7 +287,7 @@ impl Router {
 
     pub(super) fn note_update_boot_refusal(&self, agent: &str, generation: i64, error: &Error) {
         let mut boot = self.inner.update_boot.lock_recover();
-        if boot.finished.is_some()
+        if boot.view.finished
             || boot.pending.get(&(agent.to_owned(), generation)).copied()
                 != Some(UpdateStartState::Unknown)
         {
@@ -257,7 +313,7 @@ impl Router {
 
     pub(super) fn note_update_boot_not_dispatched(&self, agent: &str, generation: i64) {
         let mut boot = self.inner.update_boot.lock_recover();
-        if boot.finished.is_none()
+        if !boot.view.finished
             && boot.pending.get(&(agent.to_owned(), generation)).copied()
                 == Some(UpdateStartState::Unknown)
         {
@@ -275,7 +331,7 @@ impl Router {
 
     pub(super) fn note_update_boot_command(&self, agent: &str, generation: i64, command: &Command) {
         let mut boot = self.inner.update_boot.lock_recover();
-        if boot.finished.is_some() {
+        if boot.view.finished {
             return;
         }
         if !boot.pending.contains_key(&(agent.to_owned(), generation)) {
@@ -318,7 +374,12 @@ impl Router {
 
     pub(crate) fn finish_update_boot(&self, complete: bool) {
         let mut boot = self.inner.update_boot.lock_recover();
-        boot.finished = Some(complete);
+        boot.view.finished = true;
+        boot.view.complete =
+            complete && boot.view.custody.pending == 0 && boot.view.custody.retained == 0;
+        for entry in &mut boot.view.attempts {
+            entry.pending = false;
+        }
         boot.pending = HashMap::new();
     }
 }
@@ -336,15 +397,17 @@ fn set_state(
     let Some(previous) = boot.pending.get_mut(&key) else {
         return;
     };
-    adjust(&mut boot.summary, *previous, -1);
-    adjust(&mut boot.summary, state, 1);
+    adjust(&mut boot.view.summary, *previous, -1);
+    adjust(&mut boot.view.summary, state, 1);
     *previous = state;
     if let Some(entry) = boot
+        .view
         .attempts
         .iter_mut()
         .find(|entry| entry.subject.agent == agent && entry.subject.generation == generation)
     {
         entry.state = state;
+        entry.pending = false;
         entry.code = code;
         entry.origin = origin;
         if command_id.is_some() {

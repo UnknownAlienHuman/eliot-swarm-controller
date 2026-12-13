@@ -319,6 +319,11 @@ impl Router {
         lossless: bool,
         exited: &[(String, i64)],
     ) -> Result<Option<String>> {
+        if self.boot_probes_pending() {
+            return Ok(Some(
+                "boot custody reconciliation is still running".to_owned(),
+            ));
+        }
         if self.inner.cleanup_worker.lock_recover().is_some() {
             return Ok(Some("admitted cleanup is still running".to_owned()));
         }

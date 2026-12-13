@@ -614,6 +614,7 @@ pub struct RetainedGeneration {
 pub struct RestartResumeCandidate {
     pub agent: String,
     pub generation: i64,
+    pub awaiting_custody: bool,
     pub depth: i64,
     pub interrupted: bool,
     pub turn_id: Option<String>,
@@ -1032,13 +1033,23 @@ impl Store {
         Ok((rows, processes_truncated))
     }
 
-    /// Page eligible generations in hierarchy order. Retained restart events
-    /// supply the interrupted turn or clean-idle evidence, and the transaction
-    /// rechecks eligibility before admitting Resume.
+    /// A pending generation reserves its hierarchy position during the first
+    /// scan. It needs a fresh eligibility read after its custody probe.
+    pub fn restart_resume_after_custody(&self, candidate: &RestartResumeCandidate) -> Result<bool> {
+        startup_resume_pending(
+            &self.connection,
+            parse_agent_id(&candidate.agent)?,
+            candidate.generation,
+            self.startup_recovery.filter(|startup| startup.resume),
+        )
+    }
+
+    /// Page in hierarchy order. Only the admission transaction can authorize Resume.
     pub fn restart_resume_candidates(
         &self,
         after: Option<&RestartResumeCandidate>,
         notify_process_loss: bool,
+        include_pending: bool,
     ) -> Result<Vec<RestartResumeCandidate>> {
         let Some(startup) = self.startup_recovery.filter(|startup| startup.resume) else {
             return Ok(Vec::new());
@@ -1058,9 +1069,11 @@ impl Store {
                     COALESCE(json_extract(restart.data, '$.turn_id'), json_extract(gap_turn.data, '$.turn_id')),
                     json_extract(restart.data, '$.undelivered_send_id'),
                     (SELECT json_extract(send.args, '$.text') FROM commands send
-                     WHERE send.id = json_extract(restart.data, '$.undelivered_send_id'))
+                     WHERE send.id = json_extract(restart.data, '$.undelivered_send_id')),
+                    a.capacity_generation IS NOT NULL
              FROM agents a {RESTART_RESUME_EVENT}
-             WHERE (a.depth, a.id) > (?1, ?2) AND {eligibility}
+             WHERE (a.depth, a.id) > (?1, ?2)
+               AND (({eligibility}) OR (?10 AND {RESTART_RETAINED_RESERVATION}))
                AND restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED}
                AND NOT (?6 AND restart.kind = 'agent.lost'
                    AND json_type(restart.data, '$.turn_id') IS 'text'
@@ -1082,11 +1095,13 @@ impl Store {
                     PROCESS_LOSS_REASONS[0],
                     PROCESS_LOSS_REASONS[1],
                     PROCESS_LOSS_REASONS[2],
+                    include_pending,
                 ],
                 |row| {
                     Ok(RestartResumeCandidate {
                         agent: format_agent_id(row.get(0)?),
                         generation: row.get(1)?,
+                        awaiting_custody: row.get(7)?,
                         depth: row.get(2)?,
                         interrupted: row.get(3)?,
                         turn_id: row.get(4)?,
@@ -1283,6 +1298,7 @@ impl Store {
             }
             if !orphan_possible {
                 git::close_ended_git_source_tx(&tx, agent_num, generation, now, &mut events)?;
+                switch::settle_restart_checkout_tx(&tx, agent_num, generation, now, &mut events)?;
             }
             commit_transaction(tx, &self.write_faulted).map(|()| events)
         })();

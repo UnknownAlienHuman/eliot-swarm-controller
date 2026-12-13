@@ -2622,6 +2622,9 @@ pub struct DaemonSidebarResponse {
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatusResponse {
+    /// Absent on daemons predating per-generation boot progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_recovery: Option<super::UpdateBootHealth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_latency: Option<super::RpcLatencyReport>,
     #[serde(default)]

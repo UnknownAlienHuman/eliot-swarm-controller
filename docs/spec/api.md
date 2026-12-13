@@ -3542,8 +3542,21 @@ be restored only before a replacement can admit writes; after admission, rollbac
 uses the current Store and retains its writes rather than restoring the older
 backup over them.
 
-After the replacement becomes ready, the CLI reads the initial `on_restart`
-continuation outcomes for up to 30 seconds. When that pass requested no
+After endpoint publication, `daemon.status.boot_recovery` and the `boot`
+action of `daemon.update.health` show the same first-pass snapshot. Older
+daemons omit the new status field and the `custody` section. Open admission
+allows independent work while recovery continues. Each retained generation
+starts as `pending` and settles as `closed` or `retained`. Counts cover the
+whole inventory, with details for the first 128 generations. A retained
+reservation keeps boot coverage incomplete. Subsequent rechecks are visible
+in the Owner Inbox. Custody alone never counts as a successful native start.
+Compare the two replies during recovery against the shared
+[boot snapshot](../../crates/eliot-daemon/src/router/update_health.rs#L62).
+
+The CLI observes the initial `on_restart` continuation outcomes for up to
+30 seconds. An outstanding start has `pending: true` and keeps the existing
+`unknown` state for older readers. A settled unknown outcome has no pending
+flag. When the completed pass requested no
 continuations, it checks one retained managed subject per harness against
 the same adapter start-plan validator used by Resume or Launch, through a
 bounded adapter reader. These probes create no Agent, dispatch no native

@@ -221,8 +221,18 @@ impl Router {
                             None
                         };
                         let router = self.clone();
-                        workers
-                            .spawn(async move { router.run_boot_resume(admission, target).await });
+                        workers.spawn(async move {
+                            if let (Some(agent), Some(generation)) = (
+                                admission.command.target.as_deref(),
+                                admission.command.generation,
+                            ) {
+                                if restart_intent {
+                                    router.note_update_boot_request(agent, generation).await;
+                                }
+                                router.wait_boot_custody(agent, generation).await;
+                            }
+                            router.run_boot_resume(admission, target).await
+                        });
                     } else {
                         self.schedule_admission(&admission);
                     }
@@ -259,6 +269,7 @@ impl Router {
                 store.restart_resume_candidates(
                     after.as_ref(),
                     self.attention_config().agent_lost.enabled,
+                    self.boot_probes_pending(),
                 )?
             };
             let Some(last) = candidates.last() else {
@@ -291,6 +302,19 @@ impl Router {
         &self,
         candidate: RestartResumeCandidate,
     ) -> Result<Option<Error>> {
+        if candidate.awaiting_custody {
+            self.wait_boot_custody(&candidate.agent, candidate.generation)
+                .await;
+            if !self
+                .inner
+                .store
+                .lock()
+                .await
+                .restart_resume_after_custody(&candidate)?
+            {
+                return Ok(None);
+            }
+        }
         self.note_update_boot_request(&candidate.agent, candidate.generation)
             .await;
         let admission = self.prepare_restart_resume(&candidate).await;
@@ -306,10 +330,11 @@ impl Router {
                 Ok(None)
             }
             Err(error) => {
-                self.note_update_boot_not_dispatched(&agent, generation);
                 if error.code == ErrorCode::ProviderHeld {
+                    self.note_update_boot_not_dispatched(&agent, generation);
                     Ok(Some(error))
                 } else if retry_restart_resume_admission(&error.code) {
+                    self.note_update_boot_not_dispatched(&agent, generation);
                     Err(error)
                 } else {
                     self.report_restart_resume_blocked(&agent, generation, error)

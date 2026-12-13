@@ -63,10 +63,13 @@ pub enum UpdateStartState {
     Unknown,
 }
 
-#[derive(JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStartEvidence {
     pub subject: UpdateStartSubject,
     pub state: UpdateStartState,
+    /// An in-flight start remains Unknown to older updaters.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -81,7 +84,7 @@ pub struct UpdateStartEvidence {
     pub message: Option<String>,
 }
 
-#[derive(Default, JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateStartSummary {
     pub ready: usize,
@@ -107,6 +110,43 @@ impl UpdateStartEvidence {
     }
 }
 
+/// First-pass custody is separate from the native starts used for rollback.
+#[derive(JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootCustodyState {
+    Pending,
+    Closed,
+    Retained,
+}
+
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootGeneration {
+    pub agent: String,
+    pub generation: i64,
+    pub state: BootCustodyState,
+}
+
+#[derive(Default, JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootCustody {
+    pub pending: usize,
+    pub closed: usize,
+    pub retained: usize,
+    /// Bounded detail in inventory order. Counts cover the full cohort.
+    pub generations: Vec<BootGeneration>,
+}
+
+#[derive(Default, JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateBootHealth {
+    pub finished: bool,
+    pub complete: bool,
+    pub requested: usize,
+    pub attempts: Vec<UpdateStartEvidence>,
+    #[serde(default)]
+    pub summary: UpdateStartSummary,
+    #[serde(default)]
+    pub custody: BootCustody,
+}
+
 #[derive(JsonSchema, Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UpdateHealthResponse {
@@ -120,14 +160,7 @@ pub enum UpdateHealthResponse {
         samples: Vec<UpdateStartSubject>,
         truncated: bool,
     },
-    Boot {
-        finished: bool,
-        complete: bool,
-        requested: usize,
-        attempts: Vec<UpdateStartEvidence>,
-        #[serde(default)]
-        summary: UpdateStartSummary,
-    },
+    Boot(UpdateBootHealth),
     AdapterProbe {
         evidence: UpdateStartEvidence,
     },
