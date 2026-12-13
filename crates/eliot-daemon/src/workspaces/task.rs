@@ -696,6 +696,7 @@ impl WorkspaceManager {
     ) -> Result<()> {
         let (probe, launch) = {
             let store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
             let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
                 return Ok(());
             };

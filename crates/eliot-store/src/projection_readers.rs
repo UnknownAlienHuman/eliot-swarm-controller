@@ -73,6 +73,11 @@ impl ProjectionReaders {
         // End the snapshot before returning the connection to the pool.
         // A failed rollback drops the connection rather than reusing it.
         snapshot.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
+        // Only the writer receives recovery probes. Retire a faulted reader
+        // instead of carrying its connection-local fence into the next read.
+        if store.is_write_faulted() {
+            return result;
+        }
         let mut idle = self
             .idle
             .lock()

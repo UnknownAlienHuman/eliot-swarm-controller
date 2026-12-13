@@ -290,8 +290,10 @@ impl Store {
         })
     }
 
+    /// Selection runs on a pinned snapshot. Dispatch must recheck control
+    /// durability and the due probe together on the writer.
     pub fn due_task_infra_probe(&self, task: &str, now: i64) -> Result<Option<TaskInfraProbe>> {
-        self.ensure_task_control_durable()?;
+        self.ensure_committed_reads()?;
         due_probe(&self.connection, task, now)
     }
 
