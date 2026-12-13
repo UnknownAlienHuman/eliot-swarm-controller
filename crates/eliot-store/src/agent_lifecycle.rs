@@ -203,6 +203,8 @@ fn current_agent_tree_tx(
             ));
         }
         if archived.is_none() {
+            // A reserved switch still needs its source before it has a linked Stop.
+            switch::require_no_active_checkout_switch(tx, *num)?;
             project_transfer::require_deletable(tx, &row)?;
             workspace::require_workspace_owner_deletable(tx, &row)?;
         }
