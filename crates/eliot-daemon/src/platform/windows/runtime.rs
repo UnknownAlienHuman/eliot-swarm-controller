@@ -378,7 +378,9 @@ where
             crate::platform::custody::spawn_windows_job_child(command, &job, |_| Ok(()))
                 .map_err(crate::platform::custody::AgentSpawnError::into_error)
         }),
-        run(hello.binding.clone(), receive, watch),
+        // Keep the adapter's request loop out of the task-local scope and
+        // select state. Carrying it inline overflows the debug Codex stack.
+        Box::pin(run(hello.binding.clone(), receive, watch)),
     );
     tokio::select! {
         result = adapter => result,

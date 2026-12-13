@@ -178,14 +178,14 @@ macro_rules! dispatch_rpc {
             $($checked:ident,)?
             $summary:literal, $example:tt;)*) => {{
         match $binding {
-            $($(#[$attr])* MethodHandler::$variant => {
+            $($(#[$attr])* MethodHandler::$variant => Box::pin(async move {
                 let request = RpcParams::<$request>::new($params);
                 let response: Result<RpcReply<$response>> = await_rpc!(
                     $style,
                     $router.$handler($(rpc_argument!($argument, request, $principal, $context, $name)),*)
                 );
                 response.map(RpcReply::into_value)
-            },)*
+            }),)*
         }
     }};
 }
@@ -310,23 +310,27 @@ impl Router {
         RpcReply::encode_internal(change.value, "Agent tree result encoding failed")
     }
 
-    pub(super) async fn dispatch(
-        &self,
-        target: DispatchTarget<'_>,
-        params: &Value,
-        principal: &Principal,
-        context: SubmissionContext<'_>,
-    ) -> Result<Value> {
+    // Select the handler before polling. An async match keeps a large debug
+    // poll frame live twice when owner.decide dispatches its bound action.
+    pub(super) fn dispatch<'a>(
+        &'a self,
+        target: DispatchTarget<'a>,
+        params: &'a Value,
+        principal: &'a Principal,
+        context: SubmissionContext<'a>,
+    ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
         // Bound choices can have narrower inputs or authority than a public RPC.
         // Only the Inbox can select these entry points.
         match target {
             DispatchTarget::Registered(binding) => {
                 eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
             }
-            DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
-            DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
-            DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
-            DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
+            DispatchTarget::InboxLogin => Box::pin(self.inbox_login(params, context)),
+            DispatchTarget::InboxSubmit => Box::pin(self.submit_bound(params, principal, context)),
+            DispatchTarget::InboxTaskGoal(action) => {
+                Box::pin(self.edit_task_goal(action, principal))
+            }
+            DispatchTarget::InboxVerifyWorkCommit => Box::pin(self.verify_work_commit(params)),
         }
     }
 

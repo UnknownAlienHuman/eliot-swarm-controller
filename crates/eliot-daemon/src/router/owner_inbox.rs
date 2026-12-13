@@ -206,8 +206,8 @@ impl Router {
                         let store = self.inner.store.lock().await;
                         check_binding(&store)?;
                     }
-                    // The generated dispatcher also contains the outer owner.decide RPC.
-                    Box::pin(self.dispatch(target, &action.args, principal, context)).await
+                    self.dispatch(target, &action.args, principal, context)
+                        .await
                 },
             )
             .await?;

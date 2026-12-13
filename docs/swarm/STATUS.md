@@ -8,6 +8,41 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### Windows stack overflows in Codex chat and Owner Inbox, 2026-12-13
+
+**Measured on private Windows x64 stands.** Rust 1.100.1 MSVC, Codex CLI 0.174.0, base `5f8373a7d7a778f13492edd230cddc8e3557afc6`, fix `3e462ab99a7468b03c51da0c10ced3080ada9920`. The patched binaries were built from the working tree before commit. Debug preceded formatting and release reported `0.2.0-dev+g5f8373a7-dirty`.
+
+**Base debug reproduction.** On a fresh stand, `launch --profile qa --chat` exited 4 with `plugin_transport_unknown`. Plugin stderr reported that thread `main` had overflowed its stack. The Owner read the resulting `unknown_command` item with `inbox` and ran `inbox decide unknown_command/<subject>@<revision> failed --arg reason=confirmed_plugin_stack_overflow`. IPC closed before the reply, the CLI exited 4 and the daemon process exited with `0xc00000fd`. Windows Application event 1000 recorded `0xc00000fd` for both the plugin at 09:43:18 UTC and the daemon at 09:44:08 UTC.
+
+**Debug frames.** A disposable Rust reader decoded x64 PE unwind records and resolved symbols on the same host. The executable stack reserve stayed at 2 MiB. These are individual frame sizes in bytes.
+
+| Frame | Base | Fix |
+| --- | ---: | ---: |
+| `run_plugin_command` poll | 576,960 | 246,720 |
+| [Windows detached Codex runtime](../../crates/eliot-daemon/src/platform/windows/runtime.rs#L383) poll | 379,168 | 47,760 |
+| [RPC dispatch](../../crates/eliot-daemon/src/router/rpc.rs#L315) | 818,448 per poll, nested twice | 383,472 during construction, then at most 48,880 per generated handler poll |
+
+The Windows runtime pins the adapter before entering the task-local scope and `select!`. The router returns the selected future before polling it, so [the bound Inbox action](../../crates/eliot-daemon/src/router/owner_inbox.rs#L209) can enter `command.resolve` without retaining the outer `owner.decide` dispatch frame.
+
+**Post-fix runs.** Each row used a separate stand with private app-data and Codex homes. On each, the base debug chat crashed with the read-only Codex profile. After `daemon stop --drain` reported zero owned processes, the patched daemon reopened that Store. The Owner checked that the subject and revision matched, ran the same Inbox decision, then started a fresh chat with the same profile. Neither unresolved launch was retried.
+
+| Patched build | Owner decision and readback | Fresh Codex chat and readback |
+| --- | --- | --- |
+| Debug | Exit 0, original command `failed`, empty inbox, daemon running | Exit 0, `applied` / `ready`, `show` reported `idle` with a native thread |
+| Release | Exit 0, original command `failed`, empty inbox, daemon running | Exit 0, `applied` / `ready`, `show` reported `idle` with a native thread |
+
+The private workspace-write profile returned Codex `windowsSandbox/readiness` = `notConfigured` on patched debug. Successful runs cover read-only chat startup without a model turn. All stands were removed.
+
+**Integration check, 2026-12-13 UTC.** Rebuilt the original base, publication commit and merged code on the same Windows host. Each unknown command came from a separate `5f8373a7d` debug launch with Codex CLI 0.174.0, `gpt-6-luna`, read-only permissions and no prompt. All four launches exited 4 with `plugin_transport_unknown` and main-thread stack overflow diagnostics. Windows Application event 1000 recorded `0xc00000fd` at 14:32:49–50. The original daemon crashed on the Inbox decision at 14:33:14 with the same exception. For each other decision, the original daemon drained with zero owned processes and the replacement read the same subject and revision before deciding.
+
+| Binary | Owner Inbox decision | Fresh Codex chat |
+| --- | --- | --- |
+| Publication `21886dd5c` debug | IPC closed, CLI exit 4, Tokio worker stack overflow, `0xc00000fd` at 14:33:52 | Succeeded on a separate stand, `applied` / `ready` |
+| Merge `5adc199c5` debug | Exit 0, `cmd show` confirmed Owner resolution to `failed`, empty Inbox | Exit 0, `applied` / `ready`, idle with native reference |
+| Merge `5adc199c5` release | Exit 0, `cmd show` confirmed Owner resolution to `failed`, empty Inbox | Exit 0, `applied` / `ready`, idle with native reference |
+
+Both merged daemons reported `running` and zero unknown commands after chat startup. No unresolved launch was repeated. All stands were removed. Frame sizes above refer to the original pair of builds.
+
 ### P7d — local rebuild and publication, 2026-12-13
 
 **Compilation on Windows.** At `d51a574fcbbe19282e0edf894a82b6787ddabbd4`, Rust 1.100.1 passed `cargo build --locked -p eliot-daemon` and `cargo clippy --locked -p eliot-daemon --all-targets -- -D warnings` in fresh target directories. The worker source is identical to `a00c1d07f`. The change removed the base revision’s call to `start_publication` at line 557. The [rebuild branch](../../crates/eliot-daemon/src/router/task_publication.rs#L633) awaits `prepare_publication` at line 652 and continues the bounded loop at line 666.
