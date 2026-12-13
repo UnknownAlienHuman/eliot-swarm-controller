@@ -1,0 +1,302 @@
+use super::*;
+
+pub(super) fn settle_integration_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    outcome: IntegrationOutcome,
+    observed_oid: Option<&str>,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<Vec<Event>> {
+    use IntegrationOutcome::*;
+    let step = read_step(tx, id)?;
+    match (outcome, step.phase) {
+        (Conflict, IntegrationPhase::MergeTestSending)
+            if step.rebuild.is_none()
+                && observed_oid.is_some_and(|oid| {
+                    core::api::is_git_oid(oid)
+                        && oid.len() == step.candidate.base.len()
+                        && oid != step.candidate.base
+                }) => {}
+        (Red, IntegrationPhase::PushPlanned) => {}
+        (Red, IntegrationPhase::MergeTestSending)
+            if step
+                .rebuild
+                .as_ref()
+                .is_some_and(|r| observed_oid == Some(&r.base)) => {}
+        (
+            Published | NotSent | Unknown | OriginUnreadable | AccessUnknown,
+            IntegrationPhase::PushSending | IntegrationPhase::PushUnknown,
+        )
+        | (
+            LeaseLost,
+            IntegrationPhase::PushPlanned
+            | IntegrationPhase::PushSending
+            | IntegrationPhase::PushUnknown,
+        )
+        | (
+            Unexpected | Rejected,
+            IntegrationPhase::MergeTestPlanned
+            | IntegrationPhase::MergeTestSending
+            | IntegrationPhase::SquashPlanned
+            | IntegrationPhase::SquashSending
+            | IntegrationPhase::PushPlanned
+            | IntegrationPhase::BranchPlanned
+            | IntegrationPhase::PrPlanned,
+        ) => {}
+        _ => {
+            return Err(stale(
+                "Publication outcome does not match its journal state",
+            ));
+        }
+    }
+    let task = &step.candidate.author.task;
+    if matches!(outcome, Red | Rejected)
+        && step
+            .candidate
+            .train
+            .as_ref()
+            .is_some_and(|t| t.members.len() > 1)
+    {
+        return release_train_tx(tx, &step, true, detail, now);
+    }
+    let mut gate_events = Vec::new();
+    if !step.phase.effect_pending() {
+        gate_events.extend(supersede_gate_tx(tx, task, now)?);
+    }
+    let state = load_task_execution_state_on(tx, task)?;
+    if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
+        return Err(stale(
+            "Publication no longer matches Task revision and generation",
+        ));
+    }
+    if matches!(outcome, Unknown | OriginUnreadable | AccessUnknown) {
+        if state.status == TaskStatus::Held {
+            observe_held_push_tx(tx, params![id, observed_oid, now, outcome == AccessUnknown])?;
+            if outcome == AccessUnknown {
+                sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
+            }
+            return Ok(Vec::new());
+        }
+        if outcome == OriginUnreadable {
+            let deadline = integration_deadline(tx, &step)?;
+            if now < deadline {
+                await_push_origin_tx(tx, [id])?;
+                sync_timed_task_wait_tx(
+                    tx,
+                    task,
+                    Some("integration_origin_unreadable"),
+                    Some(deadline),
+                    now,
+                )?;
+                return Ok(Vec::new());
+            }
+        }
+    }
+    if outcome == NotSent && observed_oid != Some(step.candidate.base.as_str())
+        || outcome == Published
+            && (!observed_oid.is_some_and(core::api::is_git_oid)
+                || !step.new_oid.as_deref().is_some_and(core::api::is_git_oid))
+    {
+        return Err(stale(
+            "Publication readback does not identify the required Git objects",
+        ));
+    }
+    let (phase, name, event_kind, result) = match outcome {
+        Published => (
+            "done",
+            "published",
+            "task.step_merged",
+            IntegrationTaskOutcome::Published,
+        ),
+        LeaseLost => (
+            "failed",
+            "lease_lost",
+            "task.step_lease_lost",
+            IntegrationTaskOutcome::LeaseLost,
+        ),
+        Unknown | OriginUnreadable => (
+            "unknown",
+            "unknown",
+            "task.step_unknown",
+            IntegrationTaskOutcome::Unknown,
+        ),
+        AccessUnknown => (
+            "unknown",
+            "access_unknown",
+            "task.step_unknown",
+            IntegrationTaskOutcome::Unknown,
+        ),
+        Unexpected => (
+            "failed",
+            "unexpected",
+            "task.step_unexpected",
+            IntegrationTaskOutcome::Unexpected,
+        ),
+        Conflict | Red | Rejected => {
+            let reason = match outcome {
+                Conflict => "conflict",
+                Red => "red",
+                _ => "rejected",
+            };
+            (
+                "failed",
+                reason,
+                "task.step_rejected",
+                IntegrationTaskOutcome::Rejected,
+            )
+        }
+        NotSent => {
+            let prior: bool = db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM integration_steps
+                         WHERE task_id=?1 AND rev=?2 AND gen=?3 AND state='failed'
+                           AND kind='push_main' AND outcome='not_sent' AND input=?4)",
+                params![task, state.rev, state.r#gen, encode_json(&step.candidate)?],
+                |row| row.get(0),
+            ));
+            let (event, result) = if prior {
+                (
+                    "task.step_not_sent_exhausted",
+                    IntegrationTaskOutcome::RetryExhausted,
+                )
+            } else {
+                ("task.integration_not_sent", IntegrationTaskOutcome::NotSent)
+            };
+            ("failed", "not_sent", event, result)
+        }
+    };
+    record_push_outcome_tx(tx, params![id, phase, name, observed_oid, now])?;
+    if matches!(
+        step.phase,
+        IntegrationPhase::PushSending | IntegrationPhase::PushUnknown
+    ) && let Some(train) = &step.candidate.train
+    {
+        let events = settle_train_tx(tx, &step, train, result, event_kind, now)?;
+        if outcome == AccessUnknown {
+            sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
+        }
+        return Ok(events);
+    }
+    if !matches!(
+        outcome,
+        Published | Unknown | OriginUnreadable | AccessUnknown
+    ) && integration_control_pending(tx, task)?
+    {
+        gate_events.extend(finish_cancelled_preparation(tx, &step, now)?);
+        return Ok(gate_events);
+    }
+    let settlement = if outcome == Red {
+        let (_, definition) = crate::tasks::task_definition_on(tx, task)?;
+        let resume = crate::task_attempts::task_held_resume_on(
+            tx,
+            &state,
+            &definition,
+            format!("rebuild-rejected-{id}"),
+            &format!(
+                "Integration checks failed. Correct the result on this Task branch and submit again. {}",
+                detail.unwrap_or_default()
+            ),
+        )?;
+        TaskExecutionEvent::IntegrationChecksRejected { resume }
+    } else {
+        TaskExecutionEvent::IntegrationSettled { outcome: result }
+    };
+    let transition = reduce_task_execution(&state, &settlement)?;
+    let mut data = json!({"task_id":task,"step_id":id});
+    if let Some(detail) = detail.or((outcome == Conflict).then_some("merge_test conflict")) {
+        data["detail"] = json!(detail);
+    }
+    let event = insert_task_event(tx, now, event_kind, task, data)?;
+    if outcome == Red {
+        gate_events.extend(crate::task_attempts::persist_task_result_transition_tx(
+            tx,
+            &transition,
+            now,
+        )?);
+    } else {
+        apply_task_execution_state_tx(tx, &transition.state, now)?;
+    }
+    if outcome == AccessUnknown {
+        sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
+    }
+    supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+    if result == IntegrationTaskOutcome::NotSent
+        && transition.state.status == TaskStatus::Integrating
+    {
+        insert_step(
+            tx,
+            &ulid::Ulid::generate().to_string(),
+            "push_main",
+            &step.candidate,
+            &step.transport,
+            step.new_oid.as_deref(),
+            now,
+        )?;
+    } else {
+        let ticket = if transition.state.status == TaskStatus::Queued {
+            event.seq
+        } else {
+            0
+        };
+        let merged = if outcome == Published {
+            step.new_oid.as_deref()
+        } else {
+            None
+        };
+        set_publication_result_tx(tx, task, ticket, merged)?;
+    }
+    if result == IntegrationTaskOutcome::Rejected {
+        set_integration_task_result_tx(tx, task, None)?;
+    }
+    gate_events.push(event);
+    if outcome == Published {
+        gate_events.extend(settle_deferred_integration_controls_tx(
+            tx, task, true, now,
+        )?);
+    }
+    Ok(gate_events)
+}
+
+pub(super) fn push_evidence(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+    scan: &SecretScanKey,
+    readback: CiReadback,
+    owner_mode: bool,
+) -> Result<Value> {
+    let mut admissions = verify_admission(conn, &step.candidate, &step.transport)?;
+    let predecessor = verify_forge_predecessor(conn, step)?;
+    if owner_mode {
+        admissions["merge_forge_step"] = json!(predecessor);
+    }
+    if let Some(ci) = external_ci_policy_on(conn, step)? {
+        let timestamp = match readback {
+            CiReadback::Retained => None,
+            CiReadback::Fresh { observed_at, now } => Some(
+                observed_at
+                    .filter(|observed| {
+                        now >= *observed
+                            && now.saturating_sub(*observed) < ci.recovery_ms.min(60_000)
+                    })
+                    .ok_or_else(|| ci_stale("External CI requires a current exact readback"))?,
+            ),
+        };
+        let checks = passing_external_ci_on(
+            conn,
+            &step.candidate.author,
+            &ci.scope,
+            &ci.requirements,
+            timestamp,
+        )?;
+        admissions["ci_check_runs"] =
+            json!(checks.iter().map(|check| &check.id).collect::<Vec<_>>());
+        if owner_mode {
+            admissions["merge_ci_receipts"] = json!(checks);
+        }
+    }
+    admissions["secret_scan"] = json!({
+        "key":scan, "receipt":clean_secret_scan_receipt_on(conn, scan)?
+            .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
+    });
+    Ok(admissions)
+}

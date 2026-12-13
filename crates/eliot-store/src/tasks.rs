@@ -4511,10 +4511,13 @@ pub(super) fn edit_task_definition_tx(
     Ok((response, execution))
 }
 
-pub(super) fn task_has_open_integration_tx(tx: &Connection, task: &str) -> Result<bool> {
-    Ok(db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_steps
-             WHERE task_id=?1 AND kind<>'cleanup' AND state IN ('planned','sending','unknown'))",
+pub(super) fn task_has_open_integration_tx(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_steps s WHERE kind<>'cleanup'
+         AND state IN ('planned','sending','unknown') AND (task_id=?1 OR (
+             kind='push_main' AND state<>'planned' AND EXISTS(
+             SELECT 1 FROM json_each(s.input,'$.train.members')
+             WHERE json_extract(value,'$.candidate.author.task')=?1))))",
         [task],
         |row| row.get(0),
     )))

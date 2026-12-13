@@ -12,6 +12,33 @@
 # Когда все пункты этапа в backlog.md отмечены, файлов delete и donor этого этапа в дереве быть не должно.
 
 [[entry]]
+path = "crates/eliot-store/src/task_integration/"
+fate = "keep"
+stage = 12
+target = "integrator.md"
+take = "Check the ordered prefix, freeze the train and settle individual Tasks through one IntegrationStep journal."
+why = "The repository publisher retains the only sender and recovery path for singleton and train publication."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/task_publication/"
+fate = "keep"
+stage = 12
+target = "integrator.md"
+take = "Prepare FIFO stacks and drive checks, forge effects and exact CI readback in the repository worker."
+why = "The repository publisher retains the only sender and recovery path for singleton and train publication."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/git_actions/task_publication/"
+fate = "keep"
+stage = 12
+target = "integrator.md"
+take = "Build one linked squash per reviewed change and read the exact outgoing commits, GitHub results and PR."
+why = "The repository publisher retains the only sender and recovery path for singleton and train publication."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/task_integration.rs"
 fate = "keep"
 stage = 4

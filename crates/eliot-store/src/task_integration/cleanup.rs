@@ -1,0 +1,955 @@
+//! Terminal Workspace effects use the integration journal without a publication ticket.
+
+use super::*;
+use crate::task_attempts::{
+    TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
+    settle_task_cleanup_workspace_tx, task_cleanup_workspace_on,
+};
+use eliot_core::api::{
+    OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView, is_git_oid,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCleanupEffect {
+    Archive,
+    RemoveWorktree,
+    RemoveBranch,
+    RemoveRemoteBranch,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CleanupAdmission {
+    effect: TaskCleanupEffect,
+    workflow_rev: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate: Option<CleanupGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_clean_release: Option<TaskRestartCleanReleaseAuthorization>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CleanupGate {
+    view: TaskGateView,
+    writer_basis: String,
+    decision_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CleanupInput {
+    scope: CommandScope,
+}
+
+pub struct TaskCleanupStep {
+    pub id: String,
+    pub workspace: TaskWorkspaceCustody,
+    pub quiescent: bool,
+    pub archive_ref: String,
+    pub archive_tip: Option<String>,
+    pub tip: Option<String>,
+    pub effect: TaskCleanupEffect,
+    pub remote: Option<FrozenGitFetch>,
+    pub reconciling: bool,
+    pub sender_boot: Option<String>,
+    pub sender_armed: bool,
+    pub sender_process: Option<ProcessIdentity>,
+    task_rev: i64,
+    admission: CleanupAdmission,
+}
+
+impl Store {
+    pub fn has_due_task_cleanup(&self, task: &str, now: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(db!(self.connection.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE task_id=?1 AND deadline<=?2)"),
+            params![task, now], |row| row.get(0),
+        )))
+    }
+
+    pub fn plan_task_cleanup(
+        &mut self,
+        task: &str,
+        now: i64,
+        update_accepted: bool,
+    ) -> Result<Option<TaskCleanupStep>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let row = db!(tx
+                .query_row(
+                    &format!(
+                        "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUPS})
+                     WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json LIMIT 1"
+                    ),
+                    params![task, now],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?
+                    )),
+                )
+                .optional());
+            let Some((scope, id, state, rev)) = row else {
+                return Ok(None);
+            };
+            let scope: CommandScope = decode_step(&scope)?;
+            let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
+            if !terminal && !update_accepted {
+                sync_cleanup_update_wait_tx(tx, &scope, now, true)?;
+                return Ok(None);
+            }
+            sync_cleanup_update_wait_tx(tx, &scope, now, false)?;
+            if let Some(id) = id.as_deref()
+                && state.as_deref() != Some("failed")
+            {
+                let step = read_cleanup(tx, id)?;
+                if let Some(authorization) = step.admission.restart_clean_release.as_ref()
+                    && !crate::task_attempts::task_restart_clean_release_authorization_valid_on(
+                        tx,
+                        &step.workspace.scope,
+                        authorization,
+                    )?
+                    && !step.reconciling
+                {
+                    cancel_unstarted_cleanup_tx(tx, id, &scope, now)?;
+                    return Ok(None);
+                }
+                return Ok(Some(step));
+            }
+
+            let inherited_authorization = if let Some(id) = id.as_deref() {
+                let raw: String = db!(tx.query_row(
+                    "SELECT admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
+                    [id],
+                    |row| row.get(0),
+                ));
+                decode_step::<CleanupAdmission>(&raw)?.restart_clean_release
+            } else {
+                None
+            };
+            let restart_clean_release = if let Some(authorization) = inherited_authorization {
+                if !crate::task_attempts::task_restart_clean_release_authorization_valid_on(
+                    tx,
+                    &scope,
+                    &authorization,
+                )? {
+                    if let Some(id) = id.as_deref() {
+                        cancel_unstarted_cleanup_tx(tx, id, &scope, now)?;
+                    }
+                    return Ok(None);
+                }
+                Some(authorization)
+            } else if terminal {
+                None
+            } else {
+                crate::task_attempts::task_restart_clean_release_authorization_on(tx, &scope, rev)?
+            };
+            if !cleanup_task_eligible_on(tx, &scope, rev, restart_clean_release.as_ref())? {
+                return Ok(None);
+            }
+            let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
+            let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
+            let id = ulid::Ulid::generate().to_string();
+            let admission = CleanupAdmission {
+                effect: TaskCleanupEffect::Archive,
+                workflow_rev: None,
+                gate: None,
+                restart_clean_release,
+            };
+            let generation = scope.r#gen;
+            plan_cleanup_tx(
+                tx,
+                params![
+                    id,
+                    task,
+                    rev,
+                    generation,
+                    preparation.repo_common_dir,
+                    encode_json(&CleanupInput { scope })?,
+                    encode_json(&admission)?,
+                    archive,
+                    now
+                ],
+            )?;
+            read_cleanup(tx, &id).map(Some)
+        })
+    }
+
+    pub fn task_cleanup_step(&self, id: &str) -> Result<TaskCleanupStep> {
+        self.ensure_committed_reads()?;
+        read_cleanup(&self.connection, id)
+    }
+
+    pub fn begin_task_cleanup_effect(
+        &mut self,
+        id: &str,
+        effect: TaskCleanupEffect,
+        tip: &str,
+        boot: &str,
+        now: i64,
+        update_accepted: bool,
+    ) -> Result<Change<bool>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(mut step) = read_active_cleanup(tx, id)? else {
+                return Ok(Change::without_events(false));
+            };
+            if step.reconciling || step.effect != effect {
+                return Ok(Change::without_events(false));
+            }
+            if !update_accepted
+                && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+            {
+                let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
+                return Ok(Change {
+                    value: false,
+                    events,
+                });
+            }
+            if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
+                return Err(cleanup_integrity());
+            }
+            if effect == TaskCleanupEffect::RemoveRemoteBranch {
+                require_remote_cleanup(tx, &step)?;
+                arm_cleanup_tx(tx, params![id, boot, now])?;
+                return Ok(Change::without_events(true));
+            }
+            require_cleanup_workspace_tx(tx, &step, false)?;
+            require_cleanup_writers_closed(tx, &step)?;
+            let mut events = Vec::new();
+            if step.effect != TaskCleanupEffect::Archive {
+                if step.archive_tip.as_deref() != Some(tip) {
+                    return Err(cleanup_integrity());
+                }
+                let (rev, workflow) = accepted_task_workflow(tx)?;
+                let restart_clean_release = match step.admission.restart_clean_release.as_ref() {
+                    Some(authorization) => {
+                        crate::task_attempts::task_restart_clean_release_authorization_valid_on(
+                            tx,
+                            &step.workspace.scope,
+                            authorization,
+                        )?
+                    }
+                    None => false,
+                };
+                if let Some(gate) = step.admission.gate.take() {
+                    if workflow.gate.cleanup == "owner"
+                        && cleanup_gate_matches(tx, &step, &gate, rev)?
+                    {
+                        step.admission.gate = Some(gate);
+                    } else {
+                        events.push(crate::tasks::task_gate_event(
+                            tx,
+                            &gate.view,
+                            "task.gate_superseded",
+                            now,
+                        )?);
+                    }
+                }
+                if workflow.gate.cleanup == "owner"
+                    && !restart_clean_release
+                    && !cleanup_approved(&step)
+                {
+                    if step.admission.gate.is_none() {
+                        let gate = open_cleanup_gate(tx, &step, rev)?;
+                        events.push(crate::tasks::task_gate_event(
+                            tx,
+                            &gate.view,
+                            "task.gate_opened",
+                            now,
+                        )?);
+                        step.admission.gate = Some(gate);
+                        retain_cleanup_admission_tx(
+                            tx,
+                            params![id, encode_json(&step.admission)?],
+                        )?;
+                    }
+                    events.extend(wait_cleanup_tx(tx, &step, "gate", now, false)?);
+                    return Ok(Change {
+                        value: false,
+                        events,
+                    });
+                }
+                if !matches!(workflow.gate.cleanup.as_str(), "auto" | "owner") {
+                    return Err(cleanup_integrity());
+                }
+                step.admission.workflow_rev = Some(rev);
+            }
+            begin_cleanup_tx(
+                tx,
+                params![id, tip, encode_json(&step.admission)?, boot, now],
+            )?;
+            Ok(Change {
+                value: true,
+                events,
+            })
+        })
+    }
+
+    pub fn require_task_cleanup_effect(&mut self, id: &str) -> Result<()> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| require_cleanup_sender_tx(tx, id))
+    }
+
+    pub fn settle_task_cleanup_effect(
+        &mut self,
+        id: &str,
+        applied: bool,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let mut step = read_cleanup(tx, id)?;
+            if !step.reconciling {
+                return Err(cleanup_integrity());
+            }
+            require_cleanup_workspace_tx(tx, &step, true)?;
+            let tip = step
+                .tip
+                .as_deref()
+                .filter(|tip| is_git_oid(tip))
+                .ok_or_else(cleanup_integrity)?;
+            let scope = &step.workspace.scope;
+            let terminal = cleanup_task_terminal_on(tx, scope, step.task_rev)?;
+            let release_authorized = match step.admission.restart_clean_release.as_ref() {
+                Some(authorization) => {
+                    crate::task_attempts::task_restart_clean_release_authorization_valid_on(
+                        tx,
+                        scope,
+                        authorization,
+                    )?
+                }
+                None => terminal,
+            };
+            let authority_invalid =
+                !terminal && step.admission.restart_clean_release.is_some() && !release_authorized;
+            if !applied {
+                if authority_invalid {
+                    cancel_invalid_cleanup_tx(tx, params![id, now])?;
+                    super::super::coordination::sync_owner_wait_tx(
+                        tx,
+                        &wait_key(&step),
+                        None,
+                        now,
+                    )?;
+                    return Ok(vec![integration_event(
+                        tx,
+                        &scope.task,
+                        id,
+                        "task.workspace_cleanup_wait",
+                        now,
+                    )?]);
+                }
+                fail_unsent_cleanup_tx(tx, params![id, now])?;
+                return wait_cleanup_tx(tx, &step, "effect_absent", now, true);
+            }
+            if authority_invalid && step.effect != TaskCleanupEffect::RemoveBranch {
+                if step.effect == TaskCleanupEffect::Archive {
+                    settle_task_cleanup_workspace_tx(tx, scope, tip, false, now)?;
+                }
+                close_invalid_cleanup_tx(tx, params![id, tip, now])?;
+                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                return Ok(vec![integration_event(
+                    tx,
+                    &scope.task,
+                    id,
+                    "task.workspace_cleanup_wait",
+                    now,
+                )?]);
+            }
+            let (state, effect, event) = match step.effect {
+                TaskCleanupEffect::Archive => {
+                    settle_task_cleanup_workspace_tx(tx, scope, tip, false, now)?;
+                    (
+                        "planned",
+                        TaskCleanupEffect::RemoveWorktree,
+                        "task.workspace_archived",
+                    )
+                }
+                TaskCleanupEffect::RemoveWorktree => (
+                    "planned",
+                    TaskCleanupEffect::RemoveBranch,
+                    "task.workspace_checkout_removed",
+                ),
+                TaskCleanupEffect::RemoveBranch => {
+                    settle_task_cleanup_workspace_tx(tx, scope, tip, true, now)?;
+                    (
+                        "done",
+                        TaskCleanupEffect::RemoveBranch,
+                        "task.workspace_removed",
+                    )
+                }
+                TaskCleanupEffect::RemoveRemoteBranch => return Err(cleanup_integrity()),
+            };
+            step.admission.effect = effect;
+            let workflow_rev = step.admission.workflow_rev.take();
+            advance_cleanup_tx(
+                tx,
+                params![id, state, encode_json(&step.admission)?, tip, now],
+            )?;
+            super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+            if state == "done" && step.workspace.attempt.role == core::AttemptRole::Executor {
+                plan_remote_cleanup(tx, &step, workflow_rev)?;
+            }
+            Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
+        })
+    }
+
+    pub fn verify_remote_cleanup(&self, step: &TaskCleanupStep) -> Result<()> {
+        self.ensure_committed_reads()?;
+        if step.reconciling {
+            // A later workflow revision can revoke writes, not settle a past send.
+            let remote = step.remote.as_ref().ok_or_else(cleanup_integrity)?;
+            verify_publication_target(&self.connection, &step.workspace.project_id, remote)?;
+            return Ok(());
+        }
+        require_remote_cleanup(&self.connection, step)
+    }
+
+    pub fn settle_remote_cleanup(
+        &mut self,
+        id: &str,
+        observed: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_cleanup(tx, id)?;
+            if step.effect != TaskCleanupEffect::RemoveRemoteBranch
+                || observed.is_some_and(|oid| !is_git_oid(oid))
+            {
+                return Err(cleanup_integrity());
+            }
+            if observed.is_some() && observed == step.tip.as_deref() {
+                return wait_cleanup_tx(tx, &step, "remote_unconfirmed", now, false);
+            }
+            let (state, outcome) = if observed.is_some() {
+                ("cancelled", "remote_tip_changed")
+            } else {
+                ("done", "remote_absent")
+            };
+            complete_remote_cleanup_tx(tx, params![id, state, outcome, observed, now])?;
+            super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+            if observed.is_some() {
+                return cleanup_wait_event(tx, &step, outcome, now);
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    pub fn defer_task_cleanup(&mut self, id: &str, reason: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            let Some(step) = read_active_cleanup(tx, id)? else {
+                return Ok(Vec::new());
+            };
+            if step.effect == TaskCleanupEffect::RemoveRemoteBranch
+                && !step.reconciling
+                && reason == "remote_unverified"
+            {
+                defer_cleanup_tx(tx, params![id, reason, now])?;
+                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                return cleanup_wait_event(tx, &step, reason, now);
+            }
+            wait_cleanup_tx(tx, &step, reason, now, false)
+        })
+    }
+}
+
+// Keep the completed local Step intact. Only a PR and main publication of
+// the exact same frozen candidate can nominate a branch for retirement.
+fn plan_remote_cleanup(
+    tx: &Transaction<'_>,
+    step: &TaskCleanupStep,
+    workflow_rev: Option<i64>,
+) -> Result<()> {
+    plan_remote_cleanup_step_tx(
+        tx,
+        params![ulid::Ulid::generate().to_string(), step.id, workflow_rev],
+    )?;
+    Ok(())
+}
+
+fn require_remote_cleanup(conn: &Connection, step: &TaskCleanupStep) -> Result<()> {
+    let scope = &step.workspace.scope;
+    let remote = step.remote.as_ref().ok_or_else(cleanup_integrity)?;
+    let (rev, _) = accepted_task_workflow(conn)?;
+    let head = format!(
+        "refs/heads/{}",
+        scope.workspace_branch(core::AttemptRole::Executor)
+    );
+    if step.workspace.state != "removed"
+        || step.workspace.attempt.role != core::AttemptRole::Executor
+        || step.admission.workflow_rev != Some(rev)
+        || !db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM integration_steps c
+             JOIN tasks t ON t.id=c.task_id AND t.status='done' AND t.rev=c.rev AND t.gen=c.gen
+             JOIN integration_steps b ON b.id=json_extract(c.admissions,'$.branch_step')
+             JOIN integration_steps l ON l.id=json_extract(c.admissions,'$.local_step')
+             WHERE c.id=?1 AND json_extract(c.admissions,'$.head_ref')=?2
+               AND l.kind='cleanup' AND l.state='done' AND l.outcome='ok' AND l.input=c.input
+               AND b.task_id=c.task_id AND b.gen=c.gen AND b.rev=c.rev AND (b.new_oid=t.merged_oid OR EXISTS (
+                SELECT 1 FROM integration_steps receipt JOIN integration_steps sender
+                  ON sender.id=json_extract(receipt.admissions,'$.train_step')
+                WHERE receipt.task_id=t.id AND receipt.new_oid=t.merged_oid
+                  AND receipt.kind='push_main' AND receipt.state='done' AND receipt.outcome='published'
+                  AND sender.input=b.input AND sender.new_oid=b.new_oid AND sender.state='done'
+                  AND sender.transport=b.transport AND sender.task_id=t.id))
+               AND b.kind='push_branch' AND b.state='done' AND b.outcome='published'
+               AND json_extract(b.admissions,'$.forge.head_ref')=?2
+               AND b.sender_started=1 AND b.sender_armed=0 AND b.sender_process IS NULL
+               AND b.observed_oid=b.new_oid AND b.new_oid=c.new_oid AND b.transport=c.transport)",
+            params![step.id,head], |r| r.get::<_,bool>(0),
+        ))
+    {
+        return Err(cleanup_integrity());
+    }
+    verify_publication_target(conn, &step.workspace.project_id, remote)?;
+    Ok(())
+}
+
+pub(crate) fn task_cleanup_gate_on(
+    conn: &Connection,
+    task: &str,
+    workspace: Option<&str>,
+) -> Result<Option<TaskGateView>> {
+    let (rev, workflow) = accepted_task_workflow(conn)?;
+    if workflow.gate.cleanup != "owner" {
+        return Ok(None);
+    }
+    let mut statement = db!(conn.prepare(
+        "SELECT id FROM integration_steps
+         WHERE task_id=?1 AND kind='cleanup' AND state='planned'
+           AND json_extract(admissions,'$.gate.view.workflow_rev')=?2
+           AND (?3 IS NULL OR json_extract(input,'$.scope.attempt_id')=?3)
+         ORDER BY CASE json_extract(admissions,'$.gate.view.state') WHEN 'open' THEN 0 ELSE 1 END,id",
+    ));
+    let mut rows = db!(statement.query(params![task, rev, workspace]));
+    while let Some(row) = db!(rows.next()) {
+        let id: String = db!(row.get(0));
+        let mut step = read_cleanup(conn, &id)?;
+        if let Some(gate) = step.admission.gate.take()
+            && cleanup_gate_matches(conn, &step, &gate, rev)?
+        {
+            return Ok(Some(gate.view));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn decide_cleanup_gate_tx(
+    tx: &Transaction<'_>,
+    request: &TaskGateDecisionRequest,
+    now: i64,
+) -> Result<bool> {
+    let id: Option<String> = db!(tx
+        .query_row(
+            "SELECT id FROM integration_steps
+         WHERE task_id=?1 AND kind='cleanup' AND state='planned'
+           AND json_extract(admissions,'$.gate.view.id')=?2",
+            params![request.task_id, request.gate_id],
+            |row| row.get(0),
+        )
+        .optional());
+    let Some(id) = id else { return Ok(false) };
+    let mut step = read_cleanup(tx, &id)?;
+    let mut gate = step.admission.gate.take().ok_or_else(cleanup_integrity)?;
+    let (rev, workflow) = accepted_task_workflow(tx)?;
+    crate::tasks::require_open_task_gate(request, &gate.view)?;
+    if workflow.gate.cleanup != "owner" || !cleanup_gate_matches(tx, &step, &gate, rev)? {
+        return Err(stale(
+            "Cleanup Gate changed. Read the current Workspace Gate.",
+        ));
+    }
+    let (state, outcome) = if request.reject.is_some() {
+        gate.view.state = TaskGateState::Rejected;
+        ("cancelled", Some("gate_rejected"))
+    } else {
+        require_cleanup_workspace_tx(tx, &step, false)?;
+        require_cleanup_writers_closed(tx, &step)?;
+        gate.view.state = TaskGateState::Approved;
+        ("planned", None)
+    };
+    gate.decision_id = Some(request.id.clone());
+    step.admission.gate = Some(gate);
+    record_cleanup_gate_tx(
+        tx,
+        params![id, state, outcome, encode_json(&step.admission)?, now],
+    )?;
+    super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+    Ok(true)
+}
+
+fn open_cleanup_gate(conn: &Connection, step: &TaskCleanupStep, rev: i64) -> Result<CleanupGate> {
+    let task = &step.workspace.scope.task;
+    let summary = task_summary(conn, task)?;
+    Ok(CleanupGate {
+        view: crate::tasks::open_task_gate_on(conn, &summary, rev, cleanup_subject(step)?)?,
+        writer_basis: cleanup_writer_basis(step)?,
+        decision_id: None,
+    })
+}
+
+fn cleanup_subject(step: &TaskCleanupStep) -> Result<TaskGateSubject> {
+    Ok(TaskGateSubject::Cleanup {
+        step_id: step.id.clone(),
+        workspace_id: step.workspace.scope.attempt_id.clone(),
+        archive_ref: step.archive_ref.clone(),
+        archive_oid: step.archive_tip.clone().ok_or_else(cleanup_integrity)?,
+    })
+}
+
+fn cleanup_writer_basis(step: &TaskCleanupStep) -> Result<String> {
+    let workspace = &step.workspace;
+    Ok(core::task_revision_digest(
+        encode_json(&(
+            &workspace.scope,
+            &workspace.preparation,
+            &workspace.workspace_process,
+            &workspace.stop_proof,
+        ))?
+        .as_bytes(),
+    ))
+}
+
+fn cleanup_gate_matches(
+    conn: &Connection,
+    step: &TaskCleanupStep,
+    gate: &CleanupGate,
+    workflow_rev: i64,
+) -> Result<bool> {
+    let task = &step.workspace.scope.task;
+    let summary = task_summary(conn, task)?;
+    Ok(
+        matches!(summary.status, TaskStatus::Done | TaskStatus::Cancelled)
+            && &gate.view.task_id == task
+            && gate.view.rev == summary.rev
+            && gate.view.rev == step.task_rev
+            && gate.view.r#gen == summary.r#gen
+            && gate.view.workflow_rev == workflow_rev
+            && gate.view.policy_rev == crate::tasks::task_gate_policy_revision(conn, task)?
+            && step.effect != TaskCleanupEffect::Archive
+            && gate.view.subject == cleanup_subject(step)?
+            && gate.writer_basis == cleanup_writer_basis(step)?,
+    )
+}
+
+fn cleanup_approved(step: &TaskCleanupStep) -> bool {
+    step.admission.gate.as_ref().is_some_and(|gate| {
+        gate.view.state == TaskGateState::Approved && gate.decision_id.is_some()
+    })
+}
+
+fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
+    read_active_cleanup(conn, id)?.ok_or_else(|| stale("Cleanup Step is no longer active"))
+}
+
+fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
+    let row = db!(conn.query_row(
+        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,transport
+         FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
+        [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
+            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get::<_, String>(9)?)),
+    ).optional());
+    let Some((input, admission, state, tip, boot, armed, process, rev, common, transport)) = row
+    else {
+        return Ok(None);
+    };
+    let input: CleanupInput = decode_step(&input)?;
+    let admission: CleanupAdmission = decode_step(&admission)?;
+    let (workspace, archive_tip, quiescent) = task_cleanup_workspace_on(conn, &input.scope)?;
+    if workspace
+        .preparation
+        .as_ref()
+        .is_none_or(|workspace| workspace.repo_common_dir != common)
+    {
+        return Err(cleanup_integrity());
+    }
+    let branch = workspace.scope.workspace_branch(workspace.attempt.role);
+    let suffix = branch
+        .strip_prefix("swarm/")
+        .ok_or_else(cleanup_integrity)?;
+    Ok(Some(TaskCleanupStep {
+        id: id.to_owned(),
+        workspace,
+        quiescent,
+        archive_ref: format!("refs/swarm/archive/{suffix}"),
+        archive_tip,
+        tip,
+        effect: admission.effect,
+        remote: decode_step(&transport)?,
+        reconciling: state != "planned",
+        sender_boot: boot,
+        sender_armed: armed,
+        sender_process: process.as_deref().map(decode_step).transpose()?,
+        task_rev: rev,
+        admission,
+    }))
+}
+
+pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Result<()> {
+    let (cleanup, sending): (bool, bool) = db!(conn.query_row(
+        "SELECT kind='cleanup',state='sending' FROM integration_steps WHERE id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    if !cleanup {
+        return Ok(());
+    }
+    if !sending {
+        return Err(cleanup_integrity());
+    }
+    let step = read_cleanup(conn, id)?;
+    if step.effect == TaskCleanupEffect::RemoveRemoteBranch {
+        return require_remote_cleanup(conn, &step);
+    }
+    require_cleanup_workspace_tx(conn, &step, false)?;
+    require_cleanup_writers_closed(conn, &step)?;
+    if step.effect != TaskCleanupEffect::Archive {
+        let (rev, workflow) = accepted_task_workflow(conn)?;
+        let restart_clean_release = match step.admission.restart_clean_release.as_ref() {
+            Some(authorization) => {
+                crate::task_attempts::task_restart_clean_release_authorization_valid_on(
+                    conn,
+                    &step.workspace.scope,
+                    authorization,
+                )?
+            }
+            None => false,
+        };
+        let authorized = match workflow.gate.cleanup.as_str() {
+            "auto" => step.admission.gate.is_none(),
+            "owner" if restart_clean_release => true,
+            "owner" => match &step.admission.gate {
+                Some(gate) if cleanup_approved(&step) => {
+                    cleanup_gate_matches(conn, &step, gate, rev)?
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if step.admission.workflow_rev != Some(rev) || !authorized {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "The cleanup Gate changed before the effect",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_cleanup_workspace_tx(
+    conn: &Connection,
+    step: &TaskCleanupStep,
+    allow_reconciled_effect: bool,
+) -> Result<()> {
+    let scope = &step.workspace.scope;
+    let eligible = cleanup_task_eligible_on(
+        conn,
+        scope,
+        step.task_rev,
+        step.admission.restart_clean_release.as_ref(),
+    )?;
+    let settling_previous_effect = allow_reconciled_effect
+        && step.reconciling
+        && step.admission.restart_clean_release.is_some();
+    if !(eligible || settling_previous_effect) || !step.quiescent {
+        return Err(Error::new(
+            ErrorCode::AgentNotQuiescent,
+            "Terminal Workspace needs confirmed writer exit",
+        ));
+    }
+    Ok(())
+}
+
+fn cleanup_task_eligible_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    task_rev: i64,
+    restart_clean_release: Option<&TaskRestartCleanReleaseAuthorization>,
+) -> Result<bool> {
+    if cleanup_task_terminal_on(conn, scope, task_rev)? {
+        return Ok(true);
+    }
+    let Some(authorization) = restart_clean_release else {
+        return Ok(false);
+    };
+    crate::task_attempts::task_restart_clean_release_authorization_valid_on(
+        conn,
+        scope,
+        authorization,
+    )
+}
+
+fn cleanup_task_terminal_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    task_rev: i64,
+) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT status IN ('done','cancelled') AND rev=?2 FROM tasks WHERE id=?1",
+        params![scope.task, task_rev],
+        |row| row.get(0),
+    )))
+}
+
+fn cancel_unstarted_cleanup_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<()> {
+    invalidate_cleanup_tx(tx, params![id, now])?;
+    super::super::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("task-cleanup:{}", scope.attempt_id),
+        None,
+        now,
+    )?;
+    Ok(())
+}
+
+fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) -> Result<()> {
+    let workspace = &step
+        .workspace
+        .preparation
+        .as_ref()
+        .ok_or_else(cleanup_integrity)?
+        .worktree_path;
+    crate::cleanup::require_cache_workspace_unreserved(tx, workspace)?;
+    crate::work_truth::require_workspace_agents_idle(tx, workspace, None)?;
+    if Store::has_open_git_sources_within_on(tx, workspace)? {
+        return Err(Error::new(
+            ErrorCode::AgentNotQuiescent,
+            "A Git source in the Task Workspace is still open",
+        ));
+    }
+    Ok(())
+}
+
+fn wait_key(step: &TaskCleanupStep) -> String {
+    format!("task-cleanup:{}", step.workspace.scope.attempt_id)
+}
+
+fn sync_cleanup_update_wait_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+    blocked: bool,
+) -> Result<()> {
+    let key = format!("task-cleanup:{}", scope.attempt_id);
+    let reason: Option<String> = db!(tx
+        .query_row(
+            "SELECT json_extract(text,'$.reason') FROM messages
+         WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional());
+    if blocked {
+        super::super::coordination::sync_owner_wait_tx(
+            tx,
+            &key,
+            Some(&OwnerWait {
+                reason: "task_cleanup_update_acceptance".to_owned(),
+                next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
+                next_at_ms: Some(now.saturating_add(30000)),
+                owner_action: Some("If this wait persists, inspect the update health decision and retained rollback backup.".to_owned()),
+            }),
+            now,
+        )?;
+    } else if reason.as_deref() == Some("task_cleanup_update_acceptance") {
+        super::super::coordination::sync_owner_wait_tx(tx, &key, None, now)?;
+    }
+    Ok(())
+}
+
+fn wait_cleanup_tx(
+    tx: &Transaction<'_>,
+    step: &TaskCleanupStep,
+    reason: &str,
+    now: i64,
+    absent: bool,
+) -> Result<Vec<Event>> {
+    let previous: Option<String> = db!(tx.query_row(
+        "SELECT outcome FROM integration_steps WHERE id=?1",
+        [&step.id],
+        |row| row.get(0),
+    ));
+    if !absent {
+        mark_cleanup_wait_tx(tx, params![step.id, reason, now])?;
+    }
+    let (next_step, owner_action) = match reason {
+        "remote_unconfirmed" | "remote_unreadable" => (
+            "Swarm will read the published branch again. An attempted deletion will not be repeated.",
+            None,
+        ),
+        "remote_unverified" => (
+            "Swarm kept the remote branch and will recheck its publication and cleanup authority.",
+            None,
+        ),
+        "gate" => (
+            "Swarm will preserve the archive and recheck the cleanup policy and Workspace custody.",
+            Some("Approve Workspace removal or reject it to keep the archived Workspace."),
+        ),
+        "dirty_workspace" => (
+            "Swarm will recheck the archived Workspace.",
+            Some("Preserve or remove uncommitted files before cleanup can proceed."),
+        ),
+        "effect_absent" => (
+            "Swarm will plan a fresh cleanup after confirming Workspace custody.",
+            None,
+        ),
+        "update_acceptance" => (
+            "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
+            Some(
+                "If this wait persists, inspect the update health decision and retained rollback backup.",
+            ),
+        ),
+        _ if step.reconciling => (
+            "Swarm will read the Workspace and refs again before authorizing any further effect.",
+            None,
+        ),
+        _ => (
+            "Swarm will probe Workspace identity and writer custody again.",
+            None,
+        ),
+    };
+    super::super::coordination::sync_owner_wait_tx(
+        tx,
+        &wait_key(step),
+        Some(&OwnerWait {
+            reason: format!("task_cleanup_{reason}"),
+            next_step: next_step.to_owned(),
+            next_at_ms: Some(now.saturating_add(30000)),
+            owner_action: owner_action.map(str::to_owned),
+        }),
+        now,
+    )?;
+    if !absent && previous.as_deref() == Some(reason) {
+        return Ok(Vec::new());
+    }
+    cleanup_wait_event(tx, step, reason, now)
+}
+
+fn cleanup_wait_event(
+    tx: &Transaction<'_>,
+    step: &TaskCleanupStep,
+    reason: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let scope = &step.workspace.scope;
+    Ok(vec![insert_task_event(
+        tx,
+        now,
+        "task.workspace_cleanup_wait",
+        &scope.task,
+        json!({"task_id":scope.task,"step_id":step.id,"workspace_id":scope.attempt_id,"reason":reason}),
+    )?])
+}
+
+fn cleanup_integrity() -> Error {
+    Error::new(
+        ErrorCode::SourceIntegrity,
+        "Cleanup IntegrationStep does not match its retained Workspace",
+    )
+}

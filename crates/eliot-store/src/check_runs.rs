@@ -1714,7 +1714,7 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
     }).collect()
 }
 
-fn required_result_checks(
+pub(super) fn required_result_checks(
     conn: &Connection,
     task: &str,
     rev: i64,

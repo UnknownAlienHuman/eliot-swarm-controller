@@ -1,0 +1,754 @@
+use super::*;
+
+impl Store {
+    pub fn external_ci_work(&mut self, id: &str, now: i64) -> Result<TaskExternalCiWork> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let task = &step.candidate.author.task;
+            let policy = external_ci_policy_on(tx, &step);
+            let mut probe = match policy {
+                Ok(None) => return Ok(TaskExternalCiWork::NotRequired),
+                Ok(Some(probe)) => probe,
+                Err(error)
+                    if error.failure_where.as_deref()
+                        == Some("publication.admission.ci_configuration") =>
+                {
+                    sync_task_wait_tx(tx, task, Some("integration_ci_configuration"), now)?;
+                    return Ok(TaskExternalCiWork::Waiting);
+                }
+                Err(error)
+                    if error.failure_where.as_deref()
+                        == Some("publication.admission.ci_hardened") =>
+                {
+                    sync_task_wait_tx(tx, task, Some("integration_ci_hardened"), now)?;
+                    return Ok(TaskExternalCiWork::Waiting);
+                }
+                Err(error) => return Err(error),
+            };
+            verify_admission(tx, &step.candidate, &step.transport)?;
+            let progress = prepare_external_ci_tx(
+                tx,
+                &step.candidate.author,
+                &probe.scope,
+                &probe.requirements,
+                now.saturating_add(probe.recovery_ms),
+                now,
+            )?;
+            if progress.state != ExternalCiState::Passed {
+                sync_external_ci_wait(tx, task, &progress, now)?;
+            }
+            if now < progress.next_probe_at {
+                return Ok(TaskExternalCiWork::Waiting);
+            }
+            let remaining = progress.deadline_at.saturating_sub(now);
+            let bound = if remaining > 0 {
+                remaining
+            } else {
+                probe.recovery_ms
+            };
+            probe.timeout_ms = u64::try_from(bound.min(60_000)).unwrap_or_default();
+            Ok(TaskExternalCiWork::Probe(Box::new(probe)))
+        })
+    }
+
+    pub fn record_external_ci(
+        &mut self,
+        id: &str,
+        probe: &TaskExternalCiProbe,
+        repository_id: Option<u64>,
+        observations: &BTreeMap<String, ExternalCiObservation>,
+        now: i64,
+    ) -> Result<(Option<i64>, Vec<Event>)> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let Some(current) = external_ci_policy_on(tx, &step)? else {
+                return Ok((None, Vec::new()));
+            };
+            if current.scope != probe.scope
+                || current.github != probe.github
+                || current.requirements != probe.requirements
+                || integration_control_pending(tx, &step.candidate.author.task)?
+            {
+                return Ok((None, Vec::new()));
+            }
+            if let Some(events) = discard_changed_train_tx(tx, &step, now)? {
+                return Ok((None, events));
+            }
+            let progress = settle_external_ci_tx(
+                tx,
+                &step.candidate.author,
+                &current.scope,
+                &current.requirements,
+                (repository_id, observations),
+                current.recovery_ms,
+                now,
+            )?;
+            if progress.state == ExternalCiState::Failed
+                && task_summary(tx, &step.candidate.author.task)?.status == TaskStatus::Integrating
+            {
+                let events = settle_integration_tx(
+                    tx,
+                    id,
+                    IntegrationOutcome::Red,
+                    Some(&step.candidate.base),
+                    progress.finding.as_deref(),
+                    now,
+                )?;
+                return Ok((None, events));
+            }
+            if progress.state == ExternalCiState::Passed {
+                let task = &step.candidate.author.task;
+                let owner_wait = task_gate_on(tx, task)?
+                    .is_some_and(|gate| gate.state == core::api::TaskGateState::Open);
+                sync_task_wait_tx(
+                    tx,
+                    task,
+                    Some(if owner_wait {
+                        MERGE_HOLD
+                    } else {
+                        "integration_preparing"
+                    }),
+                    now,
+                )?;
+                return Ok((Some(now), Vec::new()));
+            }
+            sync_external_ci_wait(tx, &step.candidate.author.task, &progress, now)?;
+            Ok((None, Vec::new()))
+        })
+    }
+
+    pub fn integration_branch_plan(&self, id: &str) -> Result<(String, Option<String>)> {
+        self.ensure_committed_reads()?;
+        branch_plan(&self.connection, &read_step(&self.connection, id)?)
+    }
+
+    pub fn integration_pr_config(&self, id: &str) -> Result<ProjectGitHubCliView> {
+        self.ensure_committed_reads()?;
+        pr_config(&self.connection, &read_step(&self.connection, id)?)
+    }
+
+    pub fn integration_pr_plan(
+        &self,
+        id: &str,
+        repository_id: u64,
+        text: TaskPublicationText,
+    ) -> Result<TaskPrIntent> {
+        self.ensure_committed_reads()?;
+        let step = read_step(&self.connection, id)?;
+        let github = pr_config(&self.connection, &step)?;
+        pr_plan(&self.connection, &step, &github, repository_id, text)
+    }
+
+    pub fn integration_squash_text_inputs(
+        &self,
+        id: &str,
+    ) -> Result<(TaskDefinition, Option<String>, Vec<String>)> {
+        self.ensure_committed_reads()?;
+        let step = read_step(&self.connection, id)?;
+        if !matches!(
+            step.phase,
+            IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending
+        ) {
+            return Err(stale(
+                "Task publication text requires the exact squash phase",
+            ));
+        }
+        verify_admission(&self.connection, &step.candidate, &step.transport)?;
+        let required = self.required_task_checks_for_workflow(step.candidate.workflow_rev)?;
+        let check_names = required.into_iter().map(|(name, _)| name).collect();
+        let (definition, done) = squash_prose(&self.connection, &step.candidate.author)?;
+        Ok((definition, done, check_names))
+    }
+
+    pub fn begin_integration_forge(
+        &mut self,
+        id: &str,
+        intent: &TaskForgeIntent,
+        observed_main: &str,
+        scan: &SecretScanKey,
+        sender_boot: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let task = &step.candidate.author.task;
+            if step.candidate.base != observed_main || step.new_oid.as_deref() != Some(&scan.tip)
+                || step.candidate.base != scan.base || step.candidate.tree != scan.tree
+            {
+                return Err(stale("Forge publication does not match its frozen outgoing range"));
+            }
+            match intent {
+                TaskForgeIntent::Branch { head_ref, old_oid } => {
+                    if branch_plan(tx, &step)? != (head_ref.clone(), old_oid.clone()) {
+                        return Err(stale("The recorded owned branch tip changed before sending"));
+                    }
+                }
+                TaskForgeIntent::PullRequest { github, intent } => {
+                    let Some(text) = intent.text.clone() else {
+                        return Err(stale(
+                            "New PR publication requires frozen title and description",
+                        ));
+                    };
+                    if pr_config(tx, &step)? != *github
+                        || pr_plan(tx, &step, github, intent.repository_id, text)? != **intent
+                    {
+                        return Err(stale(
+                            "The recorded GitHub repository or PR changed before sending",
+                        ));
+                    }
+                }
+            }
+            let mut evidence = verify_admission(tx, &step.candidate, &step.transport)?;
+            let policy = evidence.as_object_mut().ok_or_else(|| stale("Invalid publication policy evidence"))?;
+            policy.remove("merge_gate");
+            if let TaskForgeIntent::PullRequest { intent, .. } = intent {
+                let action = if intent.previous.is_some() { PrAction::Update } else { PrAction::Create };
+                policy.insert("pr_action".into(), json!(action));
+            }
+            policy.insert("forge_gate".into(), json!({
+                "id": id, "mode": "auto", "candidate_digest": candidate_digest(&step.candidate)?,
+                "registration_revision":step.transport.registration_revision,"observed_main":observed_main,
+            }));
+            policy.insert("secret_scan".into(), json!({
+                "key": scan, "receipt": clean_secret_scan_receipt_on(tx, scan)?
+                    .ok_or_else(|| stale("Forge publication has no exact clean scan receipt"))?,
+            }));
+            let queue_ticket = db!(tx.query_row("SELECT queue_ticket FROM tasks WHERE id=?1", [task], |row| row.get(0)));
+            let admission = ForgeAdmission { forge: intent.clone(), queue_ticket, pr_receipt: None, evidence: std::mem::take(policy) };
+            send_forge_tx(tx,params![id, encode_json(&admission)?, sender_boot, now])?;
+            sync_task_wait_tx(tx, task, Some("integration_forge_readback"), now)
+        })
+    }
+
+    pub fn settle_integration_forge(
+        &mut self,
+        id: &str,
+        outcome: TaskForgeOutcome,
+        now: i64,
+    ) -> Result<(Vec<Event>, Option<String>)> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| settle_forge(tx, &read_step(tx, id)?, outcome, now))
+    }
+}
+
+pub(super) fn publication_policy(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+) -> Result<ProjectGitPublicationView> {
+    let task = task_summary(conn, &step.candidate.author.task)?;
+    verify_publication_target(conn, &task.project_id, &step.transport)
+}
+
+fn owned_head(step: &TaskIntegrationStep) -> Result<String> {
+    let scope = &step.candidate.author;
+    ulid::Ulid::from_string(&scope.task)
+        .map_err(|_| stale("The Task does not identify an owned publication branch"))?;
+    Ok(scope.workspace_branch(core::AttemptRole::Executor))
+}
+
+fn candidate_digest(candidate: &TaskPublicationCandidate) -> Result<String> {
+    let scope = &candidate.author;
+    let snapshot = json!({
+        "task_id":scope.task,"rev":scope.rev,"gen":scope.r#gen,
+        "base":candidate.base,"tree":candidate.tree,"commit":candidate.commit,
+    });
+    Ok(core::task_revision_digest(
+        encode_json(&snapshot)?.as_bytes(),
+    ))
+}
+
+pub(super) fn outgoing_on(step: &TaskIntegrationStep) -> Result<&str> {
+    step.new_oid
+        .as_deref()
+        .filter(|oid| core::api::is_git_oid(oid))
+        .ok_or_else(|| stale("Forge step has no frozen outgoing object"))
+}
+
+fn last_branch_oid(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+    head: &str,
+) -> Result<Option<String>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT new_oid FROM integration_steps WHERE task_id=?1 AND kind='push_branch'
+         AND state='done' AND outcome='published' AND json_extract(admissions,'$.forge.head_ref')=?2
+         AND json_extract(transport,'$.endpoint')=?3
+         ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![step.candidate.author.task, head, step.transport.endpoint],
+            |row| row.get(0),
+        )
+        .optional()))
+}
+
+fn branch_plan(conn: &Connection, step: &TaskIntegrationStep) -> Result<(String, Option<String>)> {
+    if step.phase != IntegrationPhase::BranchPlanned
+        || publication_policy(conn, step)?.task_publication == TaskPublicationMode::Main
+    {
+        return Err(stale("Task has no approved owned branch step"));
+    }
+    let head = format!("refs/heads/{}", owned_head(step)?);
+    let old = last_branch_oid(conn, step, &head)?;
+    Ok((head, old))
+}
+
+fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGitHubCliView> {
+    let policy = publication_policy(conn, step)?;
+    if step.phase != IntegrationPhase::PrPlanned
+        || policy.task_publication != TaskPublicationMode::PullRequest
+    {
+        return Err(stale("Task has no approved GitHub pull request step"));
+    }
+    policy.github_cli.ok_or_else(|| {
+        stale("GitHub pull request publication is unconfigured")
+            .with_where("publication.target.registration")
+    })
+}
+
+fn pr_plan(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+    github: &ProjectGitHubCliView,
+    repository_id: u64,
+    text: TaskPublicationText,
+) -> Result<TaskPrIntent> {
+    let head = owned_head(step)?;
+    let outgoing = outgoing_on(step)?;
+    // An upgrade may find a PR already planned for a pre-generation push.
+    let published: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(admissions,'$.forge.head_ref') FROM integration_steps
+         WHERE task_id=?1 AND kind='push_branch' AND state='done' AND outcome='published'
+           AND input=?2 AND transport=?3 AND new_oid=?4 ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![
+                step.candidate.author.task,
+                encode_json(&step.candidate)?,
+                encode_json(&step.transport)?,
+                outgoing
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    let head = published
+        .as_deref()
+        .and_then(|s| s.strip_prefix("refs/heads/"))
+        .filter(|s| *s == head || *s == format!("swarm/{}", step.candidate.author.task))
+        .ok_or_else(|| stale("The PR has no matching owned branch publication"))?
+        .to_owned();
+    if repository_id == 0
+        || step
+            .transport
+            .hardened
+            .as_ref()
+            .is_some_and(|binding| binding.policy.repository_id != repository_id)
+    {
+        return Err(stale(
+            "GitHub pull request requires the published owned head for this OID",
+        ));
+    }
+    let sql_repository_id = i64::try_from(repository_id)
+        .map_err(|_| stale("GitHub repository id does not fit the publication journal"))?;
+    let previous: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(admissions,'$.pr_receipt') FROM integration_steps
+         WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published'
+           AND json_extract(admissions,'$.pr_receipt.repository_id')=?2
+           AND json_extract(admissions,'$.pr_receipt.head_ref')=?3
+           AND json_extract(admissions,'$.pr_receipt.base_ref')=?4
+           AND json_extract(transport,'$.endpoint')=?5
+         ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![
+                step.candidate.author.task,
+                sql_repository_id,
+                head,
+                github.base_ref,
+                step.transport.endpoint
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    Ok(TaskPrIntent {
+        repository_id,
+        head_ref: head,
+        head_oid: outgoing.to_owned(),
+        base_ref: github.base_ref.clone(),
+        operation_marker: step.id.clone(),
+        candidate_digest: candidate_digest(&step.candidate)?,
+        text: Some(text),
+        previous: previous.as_deref().map(decode_step).transpose()?,
+    })
+}
+
+pub(super) fn verify_forge_predecessor(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+) -> Result<Option<String>> {
+    let policy = publication_policy(conn, step)?;
+    let kind = match policy.task_publication {
+        TaskPublicationMode::Main => return Ok(None),
+        TaskPublicationMode::Branch => "push_branch",
+        TaskPublicationMode::PullRequest => "pr",
+    };
+    let predecessor: Option<String> = db!(conn
+        .query_row(
+            "SELECT id FROM integration_steps WHERE task_id=?1 AND kind=?2 AND state='done'
+            AND outcome='published' AND input=?3 AND transport=?4 AND new_oid=?5
+            ORDER BY id DESC LIMIT 1",
+            params![
+                step.candidate.author.task,
+                kind,
+                encode_json(&step.candidate)?,
+                encode_json(&step.transport)?,
+                outgoing_on(step)?
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    predecessor
+        .map(Some)
+        .ok_or_else(|| stale("Main publication has no matching configured forge receipt"))
+}
+
+pub(super) fn external_ci_policy_on(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+) -> Result<Option<TaskExternalCiProbe>> {
+    if step.phase != IntegrationPhase::PushPlanned {
+        return Err(ci_stale("External CI requires the planned main step"));
+    }
+    let (workflow_rev, mut workflow) = accepted_task_workflow(conn)?;
+    let Some(requirements) = workflow
+        .external_ci
+        .remove(&step.transport.repository)
+        .filter(|checks| !checks.is_empty())
+    else {
+        return Ok(None);
+    };
+    let publication = publication_policy(conn, step)?;
+    if publication.hardened.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "The hardened publication route does not authorize external CI readback",
+        )
+        .with_where("publication.admission.ci_hardened"));
+    }
+    let github = publication
+        .github_cli
+        .filter(|_| publication.task_publication != TaskPublicationMode::Main)
+        .ok_or_else(|| {
+            stale("External CI requires an approved GitHub repository and a published owned branch")
+                .with_where("publication.admission.ci_configuration")
+        })?;
+    verify_forge_predecessor(conn, step)?;
+    let expected_repository_id = if publication.task_publication == TaskPublicationMode::PullRequest
+    {
+        let raw: String = db!(conn.query_row(
+            "SELECT json_extract(admissions,'$.pr_receipt') FROM integration_steps
+             WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND transport=?3
+               AND new_oid=?4 AND json_type(admissions,'$.pr_receipt')='object'
+             ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![step.candidate.author.task,encode_json(&step.candidate)?,encode_json(&step.transport)?,outgoing_on(step)?],
+            |row| row.get(0),
+        ));
+        Some(decode_step::<TaskPrReceipt>(&raw)?.repository_id)
+    } else {
+        None
+    };
+    let recovery_ms = i64::try_from(workflow.limits.integrate_ttl_min)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(60_000);
+    let scope = ExternalCiScope {
+        step_id: step.id.clone(),
+        workflow_rev,
+        transport_digest: core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
+        github_repository: format!("{}/{}", github.host, github.repository),
+        expected_repository_id,
+        base: step.candidate.base.clone(),
+        tree: step.candidate.tree.clone(),
+        outgoing_oid: outgoing_on(step)?.to_owned(),
+    };
+    Ok(Some(TaskExternalCiProbe {
+        github,
+        requirements,
+        timeout_ms: 0,
+        expected_repository_id,
+        scope,
+        recovery_ms,
+    }))
+}
+
+fn sync_external_ci_wait(
+    tx: &Transaction<'_>,
+    task: &str,
+    progress: &ExternalCiProgress,
+    now: i64,
+) -> Result<()> {
+    let reason = if now >= progress.deadline_at {
+        "integration_ci_deadline"
+    } else {
+        match progress.state {
+            ExternalCiState::Failed => "integration_ci_failed",
+            ExternalCiState::WrongProducer => "integration_ci_producer",
+            ExternalCiState::Unreadable => "integration_ci_unreadable",
+            ExternalCiState::Missing => "integration_ci_missing",
+            ExternalCiState::Pending | ExternalCiState::Passed => "integration_ci_pending",
+        }
+    };
+    let mut wait = task_owner_wait_on(tx, task, reason)?;
+    wait.next_at_ms = Some(progress.next_probe_at);
+    if let Some(finding) = &progress.finding {
+        wait.owner_action = Some(finding.clone());
+    }
+    crate::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), Some(&wait), now)
+}
+
+fn pr_receipt_matches(receipt: &TaskPrReceipt, intent: &TaskPrIntent) -> bool {
+    receipt.id > 0
+        && receipt.number > 0
+        && receipt.repository_id == intent.repository_id
+        && receipt.head_ref == intent.head_ref
+        && receipt.head_oid == intent.head_oid
+        && receipt.base_ref == intent.base_ref
+        && receipt.operation_marker == intent.operation_marker
+        && receipt.candidate_digest == intent.candidate_digest
+        && intent.text.as_ref().is_none_or(|_| {
+            receipt
+                .text_digest
+                .as_deref()
+                .is_some_and(valid_text_digest)
+        })
+        && intent
+            .previous
+            .as_ref()
+            .is_none_or(|previous| receipt.id == previous.id && receipt.number == previous.number)
+}
+
+fn valid_text_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn settle_forge(
+    tx: &Transaction<'_>,
+    step: &TaskIntegrationStep,
+    outcome: TaskForgeOutcome,
+    now: i64,
+) -> Result<(Vec<Event>, Option<String>)> {
+    use IntegrationPhase::*;
+    use TaskForgeOutcome::*;
+    let kind = match step.phase {
+        BranchPlanned | BranchSending | BranchUnknown => "push_branch",
+        PrPlanned | PrSending | PrUnknown => "pr",
+        _ => return Err(stale("Outcome is not for a branch or pull request step")),
+    };
+    let task = &step.candidate.author.task;
+    let state = load_task_execution_state_on(tx, task)?;
+    if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
+        return Err(stale(
+            "Forge outcome no longer matches the Task revision and generation",
+        ));
+    }
+    let unknown_reason = match outcome {
+        Conflict => Some("integration_forge_conflict"),
+        Unreadable => Some("integration_forge_unreadable"),
+        Unknown => Some("integration_forge_readback"),
+        _ => None,
+    };
+    if let Some(reason) = unknown_reason {
+        if !step.phase.effect_pending() {
+            if let Some(events) = cancel_preparation_tx(tx, step, now)? {
+                return Ok((events, None));
+            }
+            sync_task_wait_tx(tx, task, Some(reason), now)?;
+            return Ok((Vec::new(), None));
+        }
+        if matches!(step.phase, BranchSending | PrSending) {
+            hold_forge_tx(tx, params![step.id, reason, now])?;
+            apply_task_execution_state_tx(
+                tx,
+                &reduce_task_execution(
+                    &state,
+                    &TaskExecutionEvent::IntegrationSettled {
+                        outcome: IntegrationTaskOutcome::Unknown,
+                    },
+                )?
+                .state,
+                now,
+            )?;
+            sync_task_wait_tx(tx, task, Some(reason), now)?;
+            return Ok((
+                vec![integration_event(
+                    tx,
+                    task,
+                    &step.id,
+                    "task.step_unknown",
+                    now,
+                )?],
+                None,
+            ));
+        }
+        refresh_forge_tx(tx, params![step.id, reason, now])?;
+        sync_task_wait_tx(tx, task, Some(reason), now)?;
+        return Ok((Vec::new(), None));
+    }
+
+    let mut admission: Option<ForgeAdmission> = db!(tx.query_row(
+        "SELECT admissions FROM integration_steps WHERE id=?1",
+        [&step.id],
+        |r| r.get::<_, Option<String>>(0)
+    ))
+    .as_deref()
+    .map(decode_step)
+    .transpose()?;
+    let (journal_state, name, observed, event_kind) = match (&outcome, step.forge.as_ref()) {
+        (BranchPublished(oid), Some(TaskForgeIntent::Branch { .. }))
+            if core::api::is_git_oid(oid) =>
+        {
+            (
+                "done",
+                "published",
+                Some(oid.as_str()),
+                "task.branch_published",
+            )
+        }
+        (PrPublished(receipt), Some(TaskForgeIntent::PullRequest { intent, .. }))
+            if (step.pr_sender_leased || !step.sender_started)
+                && !step.sender_armed
+                && step.sender_process.is_none()
+                && pr_receipt_matches(receipt, intent) =>
+        {
+            if let Some(admission) = admission.as_mut() {
+                admission.pr_receipt = Some(receipt.clone());
+            }
+            (
+                "done",
+                "published",
+                Some(receipt.head_oid.as_str()),
+                "task.pr_published",
+            )
+        }
+        (NotSent, Some(_)) if kind == "push_branch" || !step.sender_started => {
+            ("failed", "not_sent", None, "task.forge_not_sent")
+        }
+        (LeaseLost, _) if kind == "push_branch" => {
+            ("failed", "lease_lost", None, "task.branch_lease_lost")
+        }
+        _ => {
+            return Err(stale(
+                "Forge readback does not match the committed outgoing intent",
+            ));
+        }
+    };
+    let retry = if name == "not_sent" {
+        !db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE id<>?1 AND task_id=?2 AND kind=?3
+             AND input=?4 AND new_oid=?5 AND state='failed' AND outcome='not_sent')",
+            params![
+                step.id,
+                task,
+                kind,
+                encode_json(&step.candidate)?,
+                outgoing_on(step)?
+            ],
+            |r| r.get::<_, bool>(0),
+        ))
+    } else {
+        false
+    };
+    settle_forge_step_tx(
+        tx,
+        params![
+            step.id,
+            journal_state,
+            name,
+            observed,
+            admission.as_ref().map(encode_json).transpose()?,
+            now
+        ],
+    )?;
+    let mut state = state;
+    if state.status == TaskStatus::Held {
+        state = reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::IntegrationSettled {
+                outcome: IntegrationTaskOutcome::ReconciledStep,
+            },
+        )?
+        .state;
+        apply_task_execution_state_tx(tx, &state, now)?;
+        let ticket = admission
+            .as_ref()
+            .ok_or_else(|| stale("Reconciled step has no queue ticket"))?
+            .queue_ticket;
+        set_publication_result_tx(tx, task, ticket, None)?;
+    }
+    let mut events = vec![integration_event(tx, task, &step.id, event_kind, now)?];
+    let mut successor = None;
+    if integration_control_pending(tx, task)? {
+        events.extend(finish_cancelled_preparation(tx, step, now)?);
+    } else if name == "published" || retry {
+        let next = if retry {
+            kind
+        } else {
+            match publication_policy(tx, step) {
+                Ok(policy)
+                    if kind == "push_branch"
+                        && policy.task_publication == TaskPublicationMode::PullRequest =>
+                {
+                    "pr"
+                }
+                Ok(_) => "push_main",
+                Err(error)
+                    if error.failure_where.as_deref()
+                        == Some("publication.target.registration") =>
+                {
+                    let transition = reduce_task_execution(
+                        &state,
+                        &TaskExecutionEvent::IntegrationSettled {
+                            outcome: IntegrationTaskOutcome::Rebased { review: false },
+                        },
+                    )?;
+                    apply_task_execution_state_tx(tx, &transition.state, now)?;
+                    sync_task_wait_tx(tx, task, Some("integration_target_configuration"), now)?;
+                    return Ok((events, None));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let next_id = ulid::Ulid::generate().to_string();
+        insert_step(
+            tx,
+            &next_id,
+            next,
+            &step.candidate,
+            &step.transport,
+            step.new_oid.as_deref(),
+            now,
+        )?;
+        // Only a confirmed effect with closed sender custody makes the next
+        // stage immediately eligible. A retry stays on the existing backoff.
+        if !retry
+            && !step.sender_armed
+            && step.sender_process.is_none()
+            && (kind != "pr" || step.pr_sender_leased)
+        {
+            successor = Some(next_id);
+        }
+        sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
+    } else {
+        let transition = reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::IntegrationSettled {
+                outcome: IntegrationTaskOutcome::RetryExhausted,
+            },
+        )?;
+        apply_task_execution_state_tx(tx, &transition.state, now)?;
+        sync_task_wait_tx(tx, task, Some("integration_forge_failed"), now)?;
+    }
+    Ok((events, successor))
+}
