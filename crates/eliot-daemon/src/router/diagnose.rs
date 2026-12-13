@@ -277,7 +277,16 @@ impl Router {
             }),
             message: model_mismatch
                 .map(|message| bound_chars(message, 1024))
-                .or(native_blocker),
+                .or(native_blocker)
+                .or_else(|| {
+                    (row.workspace_phase == Some(eliot_core::WorkspacePhase::Ready)
+                        && row.branch.is_some()
+                        && crate::work_truth::needs_commit_roots(
+                            &row.harness,
+                            &row.profile_snapshot,
+                        ))
+                    .then(|| crate::work_truth::REF_WRITE_REFUSAL.to_owned())
+                }),
             failure_where: None,
             origin: model_mismatch.map(|_| "harness".to_owned()),
             origin_evidence: None,

@@ -790,16 +790,20 @@ impl Router {
             provider_failover: None,
             owner_automation: true,
         };
-        let can_commit = match source.workspace.as_deref() {
-            Some(workspace) => self
-                .inner
-                .store
-                .lock()
-                .await
-                .worktree_branch_base(workspace)?
-                .is_some(),
-            None => false,
-        };
+        // The existence of a managed branch no longer proves a successor
+        // can commit. Preserve handoffs with the same staging-only access.
+        let same_staging_access =
+            crate::work_truth::needs_commit_roots(&source.harness, &source.profile_snapshot)
+                && match source.workspace.as_deref() {
+                    Some(workspace) => self
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .worktree_branch_base(workspace)?
+                        .is_some(),
+                    None => false,
+                };
         // Every automatic hop and manager-requested successor consults the
         // task lineage's refusals, not only a withheld-response reaction.
         let withheld_provider_routes = self
@@ -815,7 +819,7 @@ impl Router {
             withheld_provider_routes,
             withheld_fresh_session: route.withheld_fresh_session,
             handoff_allowed: route.allowed.clone(),
-            handoff_no_commit: (!can_commit).then(|| source.profile.clone()),
+            handoff_no_commit: (!same_staging_access).then(|| source.profile.clone()),
             ..RoutePreflight::default()
         };
         let (name, _, snapshot) = self

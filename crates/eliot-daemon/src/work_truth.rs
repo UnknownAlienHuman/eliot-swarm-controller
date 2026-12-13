@@ -622,7 +622,7 @@ fn encode_task_inputs(inputs: &TaskInputs) -> Result<Vec<u8>> {
         .map_err(|_| Error::new(ErrorCode::Internal, "task instructions cannot be encoded"))
 }
 
-/// Whether this profile runs in a sandbox that needs Git roots to commit.
+/// Whether this profile needs additional Git roots for staging.
 /// This profile gate is separate from the worktree and branch checks below.
 pub(crate) fn needs_commit_roots(harness: &str, profile: &Value) -> bool {
     eliot_core::api::HarnessCapabilities::of(harness).workspace_write_commit_roots
@@ -633,53 +633,54 @@ pub(crate) fn needs_commit_roots(harness: &str, profile: &Value) -> bool {
             == "workspace-write"
 }
 
-/// Git metadata roots needed by a sandboxed Codex Agent in a managed worktree.
-/// Native Git needs the ref and reflog parent to create sibling lock files.
-/// An unchanged branch may use its exclusive parent namespace for Git lock
-/// files. A verified checkout to another branch uses its parent when it holds
-/// only that branch and the original managed sibling. A one-component branch
-/// needs the heads roots themselves. Hooks, repository config and packed-refs
-/// stay out.
+pub(crate) const REF_WRITE_REFUSAL: &str = "Managed workspace-write permits editing and staging. Git branch updates, including commits, are refused because granting the lock directory would expose other branches.";
+
+/// Only the linked worktree index and object database are needed to stage
+/// changes. Never grant a ref or reflog parent, even if it is empty today.
 pub(crate) async fn commit_roots(
     workspace: &str,
     branch: &str,
     original_branch: &str,
-) -> Option<Vec<String>> {
-    let switched = branch != original_branch;
-    if !safe_branch_path(branch) {
-        return None;
+) -> Result<Vec<String>> {
+    if branch != original_branch {
+        return Err(Error::new(
+            ErrorCode::NativeNotDispatched,
+            "workspace-write refused after a verified branch switch: Git writes cannot be confined to the new branch. Your checkout is preserved. Save your work and return to the original managed branch before resuming",
+        ));
     }
-    let branch_parent = branch.rsplit_once('/').map(|(parent, _)| parent);
-    if !switched && branch_parent.is_none() {
-        return None;
-    }
-    let original_sibling = original_branch
-        .rsplit_once('/')
-        .filter(|(parent, _)| {
-            Some(*parent) == branch_parent
-                && safe_branch_path(original_branch)
-                && workspace_path_key(original_branch) != workspace_path_key(branch)
-        })
-        .map(|(_, leaf)| leaf);
-    let original_sibling_ref = original_sibling.map(|_| format!("refs/heads/{original_branch}"));
+    staging_roots(workspace, original_branch).await.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NativeNotDispatched,
+            "workspace-write refused: cannot verify the managed branch and Git staging directories",
+        )
+    })
+}
+
+async fn staging_roots(workspace: &str, branch: &str) -> Option<Vec<String>> {
     let git = GitProbe::new().ok()?;
     let root = canonical_root(workspace).ok()?;
     let deadline = Instant::now() + GIT_TIME;
     let full_ref = format!("refs/heads/{branch}");
-    let valid = git
-        .workspace_command(&root, &["check-ref-format", &full_ref], deadline)
-        .await
-        .ok()?;
-    if valid.code != 0 {
+    let head = read_line(
+        &git,
+        &root,
+        &["symbolic-ref", "--no-recurse", "-q", "HEAD"],
+        deadline,
+    )
+    .await
+    .ok()?;
+    if head != full_ref {
         return None;
     }
-    let head = git
-        .workspace_command(&root, &["symbolic-ref", "-q", "HEAD"], deadline)
+    let verified = git
+        .workspace_command(
+            &root,
+            &["show-ref", "--verify", "--quiet", &full_ref],
+            deadline,
+        )
         .await
         .ok()?;
-    if head.code != 0
-        || String::from_utf8_lossy(&head.stdout).trim() != format!("refs/heads/{branch}")
-    {
+    if verified.code != 0 {
         return None;
     }
     let paths = git
@@ -707,7 +708,9 @@ pub(crate) async fn commit_roots(
     if lines.next().is_some()
         || !same_workspace_path(&canonical_admin, &admin)
         || !same_workspace_path(&canonical_common, &common)
-        || same_workspace_path(&canonical_admin, &canonical_common)
+        || !same_workspace_path(admin.parent()?, &common.join("worktrees"))
+        || !plain_directory(&common.join("worktrees"))
+        || !plain_file(&admin.join("HEAD"))
         || !plain_directory(&admin)
         || !plain_directory(&common)
     {
@@ -718,61 +721,10 @@ pub(crate) async fn commit_roots(
         return None;
     }
 
-    // The common object store is required for staging and object creation. It
-    // remains a shared integrity boundary; a broker would be needed to make
-    // these writes per-Agent.
-    let mut paths = vec![admin, objects];
-    let mut refs = common.join("refs").join("heads");
-    let mut logs = common.join("logs").join("refs").join("heads");
-    for component in branch.split('/') {
-        refs.push(component);
-        logs.push(component);
-    }
-    let ref_parent = refs.parent()?;
-    let log_parent = logs.parent()?;
-    let leaf = branch.rsplit('/').next()?;
-    if !ensure_plain_directory_tree(&common, ref_parent)
-        || !ensure_plain_directory_tree(&common, log_parent)
-        || (switched
-            && (!exact_plain_file(ref_parent, leaf) || !exact_plain_file(log_parent, leaf)))
-    {
-        return None;
-    }
-    let parent_exclusive = if let Some(parent) = branch_parent {
-        branch_ref_is_confined(
-            &git,
-            &root,
-            Some(parent),
-            &full_ref,
-            original_sibling_ref.as_deref().filter(|_| switched),
-            deadline,
-        )
-        .await
-            && contains_only_optional_files(ref_parent, leaf, original_sibling.filter(|_| switched))
-            && contains_only_optional_files(log_parent, leaf, original_sibling.filter(|_| switched))
-    } else {
-        false
-    };
-    if !parent_exclusive
-        && !branch_ref_is_confined(&git, &root, None, &full_ref, None, deadline).await
-    {
-        return None;
-    }
-    if !switched || parent_exclusive || branch_parent.is_none() {
-        paths.push(ref_parent.to_path_buf());
-        paths.push(log_parent.to_path_buf());
-    } else {
-        // An unrecognized sibling may belong to another Agent, so this
-        // checkout keeps only its file grants and cannot create Git locks.
-        if !exact_plain_file(ref_parent, leaf) || !exact_plain_file(log_parent, leaf) {
-            return None;
-        }
-        paths.push(refs);
-        paths.push(logs);
-    }
-
+    // Objects remain shared. Neither directory contains the repository's
+    // branch refs, their locks, packed-refs, or branch reflogs.
     Some(
-        paths
+        [admin, objects]
             .iter()
             .map(|path| {
                 path.components()
@@ -782,104 +734,6 @@ pub(crate) async fn commit_roots(
             })
             .collect(),
     )
-}
-
-fn safe_branch_path(branch: &str) -> bool {
-    branch.split('/').all(|component| {
-        !component.is_empty()
-            && component != "."
-            && component != ".."
-            && !component.contains(['\\', ':'])
-    })
-}
-
-async fn branch_ref_is_confined(
-    git: &GitProbe,
-    root: &Path,
-    exclusive_parent: Option<&str>,
-    full_ref: &str,
-    allowed_sibling: Option<&str>,
-    deadline: Instant,
-) -> bool {
-    let Ok(refs) = git
-        .workspace_command(root, &["for-each-ref", "--format=%(refname)"], deadline)
-        .await
-    else {
-        return false;
-    };
-    if refs.code != 0 {
-        return false;
-    }
-    let Ok(refs) = String::from_utf8(refs.stdout) else {
-        return false;
-    };
-    let parent_ref = exclusive_parent.map(|parent| format!("refs/heads/{parent}"));
-    let nested_prefix = parent_ref
-        .as_ref()
-        .map(|parent_ref| format!("{parent_ref}/"));
-    let full_ref_key = workspace_path_key(full_ref);
-    let parent_ref_key = parent_ref.as_deref().map(workspace_path_key);
-    let nested_prefix_key = nested_prefix.as_deref().map(workspace_path_key);
-    let mut current_found = false;
-    for name in refs.lines() {
-        if name == full_ref {
-            current_found = true;
-            continue;
-        }
-        if Some(name) == allowed_sibling {
-            continue;
-        }
-        let name_key = workspace_path_key(name);
-        if name_key == full_ref_key
-            || parent_ref_key
-                .as_ref()
-                .is_some_and(|parent| name_key == *parent)
-            || nested_prefix_key
-                .as_ref()
-                .is_some_and(|prefix| name_key.starts_with(prefix.as_ref()))
-        {
-            // A directory grant must exclude even packed siblings. Both grant
-            // forms reject case-only aliases of the selected ref on Windows.
-            return false;
-        }
-    }
-    current_found
-}
-
-fn exact_plain_file(directory: &Path, expected: &str) -> bool {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return false;
-    };
-    let mut found = false;
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return false;
-        };
-        if workspace_path_key(name) != workspace_path_key(expected) {
-            continue;
-        }
-        if name != expected || found {
-            return false;
-        }
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-            return false;
-        };
-        if !metadata.is_file()
-            || is_reparse_point(&metadata)
-            || !single_link(&entry.path(), &metadata)
-            || !fs::canonicalize(entry.path())
-                .ok()
-                .is_some_and(|canonical| same_workspace_path(&canonical, &entry.path()))
-        {
-            return false;
-        }
-        found = true;
-    }
-    found
 }
 
 #[cfg(windows)]
@@ -893,71 +747,16 @@ fn single_link(_path: &Path, metadata: &fs::Metadata) -> bool {
     metadata.nlink() == 1
 }
 
-fn ensure_plain_directory_tree(root: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(root) else {
+fn plain_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _ = fs::create_dir(&current);
-                let Ok(metadata) = fs::symlink_metadata(&current) else {
-                    return false;
-                };
-                metadata
-            }
-            Err(_) => return false,
-        };
-        if !plain_directory_metadata(&metadata) {
-            return false;
-        }
-    }
-    fs::canonicalize(path)
-        .ok()
-        .is_some_and(|canonical| same_workspace_path(&canonical, path))
-}
-
-fn contains_only_optional_files(directory: &Path, expected: &str, sibling: Option<&str>) -> bool {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return false;
-    };
-    let mut found = false;
-    let mut sibling_found = false;
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let name = entry.file_name();
-        match name.to_str() {
-            Some(name) if name == expected && !found => found = true,
-            Some(name) if Some(name) == sibling && !sibling_found => sibling_found = true,
-            _ => return false,
-        }
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-            return false;
-        };
-        if !metadata.is_file()
-            || is_reparse_point(&metadata)
-            || !single_link(&entry.path(), &metadata)
-            || !fs::canonicalize(entry.path())
-                .ok()
-                .is_some_and(|canonical| same_workspace_path(&canonical, &entry.path()))
-        {
-            return false;
-        }
-    }
-    true
+    metadata.is_file() && !is_reparse_point(&metadata) && single_link(path, &metadata)
 }
 
 fn plain_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| plain_directory_metadata(&metadata))
-}
-
-fn plain_directory_metadata(metadata: &fs::Metadata) -> bool {
-    metadata.is_dir() && !is_reparse_point(metadata)
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
 }
 
 #[cfg(windows)]

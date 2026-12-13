@@ -5142,6 +5142,43 @@ async fn resolve_send_config(
     store.send_effective_config(&command.id)
 }
 
+/// An empty grant on resume can leave the native thread's old roots in
+/// place. Never turn a managed branch verification failure into that request.
+async fn resolve_commit_roots(actor: &AgentActorConfig) -> Result<Vec<String>> {
+    let agent = &actor.agent;
+    if !crate::work_truth::needs_commit_roots(&agent.harness, &agent.profile_snapshot) {
+        return Ok(Vec::new());
+    }
+    let Some(workspace) = agent.workspace.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let state = actor.state.upgrade().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NativeNotDispatched,
+            "plugin host stopped before workspace verification",
+        )
+    })?;
+    let store = state.store.lock().await;
+    let Some((original_branch, _)) = store.worktree_branch_base(workspace)? else {
+        return Ok(Vec::new());
+    };
+    if store
+        .worktree_commit_namespace_owner(workspace, &agent.id, agent.generation)?
+        .is_none()
+    {
+        return Err(Error::new(
+            ErrorCode::NativeNotDispatched,
+            "workspace-write refused: managed checkout custody is unverified",
+        ));
+    }
+    let Some(branch) = store.worktree_ready_branch(workspace)? else {
+        // A ready, verified detached checkout has no branch to grant.
+        return Ok(Vec::new());
+    };
+    drop(store);
+    crate::work_truth::commit_roots(workspace, &branch, &original_branch).await
+}
+
 /// Effective model/effort overrides for a `resume` running under an
 /// inherited `configure` overlay on a sticky-session harness (OpenCode,
 /// Antigravity, Claude, Muse): the retained native session already runs
@@ -5151,47 +5188,6 @@ async fn resolve_send_config(
 /// turn at send time (Codex). A resolution failure is a typed startup
 /// error: starting with the frozen values would contradict the explicit
 /// overlay inheritance, so the caller fails startup before any native I/O.
-/// Git roots for a sandboxed harness on a managed worktree, including the
-/// managed branch's ref and reflog parents needed by native Git.
-async fn resolve_commit_roots(actor: &AgentActorConfig) -> Vec<String> {
-    if !crate::work_truth::needs_commit_roots(&actor.agent.harness, &actor.agent.profile_snapshot) {
-        return Vec::new();
-    }
-    if actor.agent.workspace.is_none() {
-        return Vec::new();
-    }
-    let Some(state) = actor.state.upgrade() else {
-        return Vec::new();
-    };
-    commit_roots_for(&actor.agent, &state.store).await
-}
-
-async fn commit_roots_for(agent: &Agent, store: &crate::rpc_latency::StoreHandle) -> Vec<String> {
-    if !crate::work_truth::needs_commit_roots(&agent.harness, &agent.profile_snapshot) {
-        return Vec::new();
-    }
-    let Some(workspace) = agent.workspace.as_deref() else {
-        return Vec::new();
-    };
-    let store = store.lock().await;
-    let Ok(Some((original_branch, _base_oid))) = store.worktree_branch_base(workspace) else {
-        return Vec::new();
-    };
-    let Ok(Some(branch)) = store.worktree_ready_branch(workspace) else {
-        return Vec::new();
-    };
-    if !matches!(
-        store.worktree_commit_namespace_owner(workspace, &agent.id, agent.generation),
-        Ok(Some(_))
-    ) {
-        return Vec::new();
-    }
-    drop(store);
-    crate::work_truth::commit_roots(workspace, &branch, &original_branch)
-        .await
-        .unwrap_or_default()
-}
-
 async fn resolve_resume_config(
     actor: &AgentActorConfig,
 ) -> Result<Option<(Option<String>, Option<String>, i64)>> {

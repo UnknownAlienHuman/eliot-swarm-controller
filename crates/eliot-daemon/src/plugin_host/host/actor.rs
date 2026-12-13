@@ -575,8 +575,13 @@ async fn run_agent_startup(
     // values as the native realignment target: the retained session
     // already runs them, so the plugin must prove them instead of
     // reverting to the frozen snapshot.
-    let resume_config = match resolve_resume_config(actor).await {
-        Ok(resume_config) => resume_config,
+    let config = async {
+        let resume = resolve_resume_config(actor).await?;
+        let roots = resolve_commit_roots(actor).await?;
+        Ok::<_, Error>((resume, roots))
+    };
+    let (resume_config, commit_roots) = match config.await {
+        Ok(config) => config,
         Err(error) => {
             let origin = startup_loss_origin(&error);
             cleanup_startup(
@@ -599,7 +604,14 @@ async fn run_agent_startup(
         Some((model, effort, revision)) => (model, effort, Some(revision)),
         None => (None, None, None),
     };
-    let commit_roots = resolve_commit_roots(actor).await;
+    let mut owner_rules = actor.owner_rules.clone();
+    if !commit_roots.is_empty() {
+        let rules = owner_rules.get_or_insert_default();
+        if !rules.is_empty() {
+            rules.push_str("\n\n");
+        }
+        rules.push_str(crate::work_truth::REF_WRITE_REFUSAL);
+    }
     let start_params = AgentStartParams {
         agent_id: actor.agent.id.clone(),
         generation: actor.agent.generation,
@@ -609,7 +621,7 @@ async fn run_agent_startup(
             .and_then(|state| state.agent_mcp_url.clone()),
         command_id: actor.start_command.id.clone(),
         deadlines: actor.deadlines,
-        owner_rules: actor.owner_rules.clone(),
+        owner_rules,
         profile: Some(super::start_wire_profile(&actor.agent)),
         workspace: actor.agent.workspace.clone(),
         target_environment: Some(actor.target_environment.clone()),
