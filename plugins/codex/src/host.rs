@@ -707,25 +707,57 @@ fn agent_resume_params(
     })
 }
 
-fn agent_settings_match(
-    plan: &ValidatedStartPlan,
+fn start_fields(profile: &Value) -> Result<ProfileFields> {
+    let mut fields: ProfileFields = serde_json::from_value(profile.clone()).map_err(|error| {
+        local_start_plan_profile_error(format!("Codex frozen profile is invalid: {error}"))
+    })?;
+    for field in [
+        &mut fields.model,
+        &mut fields.daemon_model,
+        &mut fields.effort,
+    ] {
+        if field
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            *field = None;
+        }
+    }
+    // A daemon freeze fills an omitted request. It never replaces one.
+    if let (Some(requested), Some(frozen)) = (&fields.model, &fields.daemon_model)
+        && requested != frozen
+    {
+        return Err(local_start_plan_profile_error(
+            "Codex frozen daemon model does not match the requested model",
+        ));
+    }
+    Ok(fields)
+}
+
+fn verify_thread_settings(
     readback: &ThreadStartReadback,
-    model: &str,
-    effort: Option<&str>,
-) -> bool {
-    plan.requested_model
-        .as_deref()
-        .is_none_or(|requested| readback.model == requested)
-        && readback.model == model
-        && readback.model_provider == plan.route.provider()
-        && paths_equal(Path::new(&readback.cwd), &plan.workspace)
-        && readback.approval_policy.as_str() == Some(plan.approval_policy.as_str())
-        && effort.is_none_or(|expected| {
-            readback
-                .reasoning_effort
-                .as_deref()
-                .is_none_or(|actual| actual == expected)
-        })
+    selected: &SelectedModel,
+    route: &CodexRoute,
+    workspace: &Path,
+    approval_policy: &str,
+) -> Result<()> {
+    if readback.model != selected.id
+        || readback.model_provider != route.provider()
+        || !paths_equal(Path::new(&readback.cwd), workspace)
+        || readback.approval_policy.as_str() != Some(approval_policy)
+    {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "Codex effective model, provider, cwd, or approval policy did not match the frozen profile",
+        ));
+    }
+    if selected.effort.is_some() && readback.reasoning_effort != selected.effort {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "Codex thread readback did not confirm the requested reasoning effort",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate the frozen Codex start plan before any native I/O: resume
@@ -792,31 +824,11 @@ fn validate_start_plan(
                 })
         })
         .transpose()?;
-    // The frozen profile's Codex fields decode once against the core
-    // vocabulary; that decode is the boundary check.
-    let fields: ProfileFields =
-        serde_json::from_value(frozen_profile.clone()).map_err(|error| {
-            local_start_plan_profile_error(format!("Codex frozen profile is invalid: {error}"))
-        })?;
-    let non_blank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+    let fields = start_fields(frozen_profile)?;
     let native_subagents = fields.native_subagents;
-    // An omitted model selects the harness native default (`isDefault`)
-    // at start; an explicit model must match exactly or fail honestly
-    // with no substitution. Requested-absent stays null in readback.
-    // The daemon carries its frozen choice separately in `daemon_model`,
-    // so a model-less launch never becomes an explicit request.
-    let requested_model = non_blank(fields.model);
-    let daemon_model = non_blank(fields.daemon_model);
-    // A caller request and a daemon freeze never name different models:
-    // the freeze only fills an omitted request.
-    if let (Some(requested), Some(frozen)) = (&requested_model, &daemon_model)
-        && requested != frozen
-    {
-        return Err(local_start_plan_profile_error(
-            "Codex frozen daemon model does not match the requested model",
-        ));
-    }
-    let requested_effort = non_blank(fields.effort);
+    let requested_model = fields.model;
+    let daemon_model = fields.daemon_model;
+    let requested_effort = fields.effort;
     let collaboration_mode = fields.collaboration_mode.map(|mode| match mode {
         CollaborationMode::Default => NativeCollaborationModeKind::Default,
         CollaborationMode::Plan => NativeCollaborationModeKind::Plan,
@@ -2946,22 +2958,10 @@ impl CodexPlugin {
         }
         let route = CodexRoute::from_profile(&params.profile)?;
         let frozen_store = frozen_store_binding(profile)?;
-        let fields: ProfileFields =
-            serde_json::from_value(params.profile.clone()).map_err(|error| {
-                local_start_plan_profile_error(format!("Codex frozen profile is invalid: {error}"))
-            })?;
-        let requested_model = fields.model.filter(|value| !value.trim().is_empty());
-        let daemon_model = fields.daemon_model.filter(|value| !value.trim().is_empty());
-        if requested_model
-            .as_ref()
-            .zip(daemon_model.as_ref())
-            .is_some_and(|(requested, frozen)| requested != frozen)
-        {
-            return Err(local_start_plan_profile_error(
-                "Codex frozen daemon model does not match the requested model",
-            ));
-        }
-        let requested_effort = fields.effort.filter(|value| !value.trim().is_empty());
+        let fields = start_fields(&params.profile)?;
+        let requested_model = fields.model;
+        let daemon_model = fields.daemon_model;
+        let requested_effort = fields.effort;
         let sandbox_mode = match fields.permissions {
             SandboxPermissions::ReadOnly => NativeSandboxMode::ReadOnly,
             SandboxPermissions::WorkspaceWrite => NativeSandboxMode::WorkspaceWrite,
@@ -3310,6 +3310,24 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread response omitted its exact native session",
             )
         })?;
+        if let Err(error) =
+            verify_thread_settings(&readback, &selected, &route, &workspace, &approval_policy)
+                .and_then(|()| {
+                    verify_sandbox(&readback, fields.permissions.as_str(), &workspace, &[])
+                })
+        {
+            if native
+                .terminate(true, Instant::now() + RPC_TIMEOUT)
+                .await
+                .is_err()
+            {
+                return Err(unconfirmed_start_cleanup_error(
+                    error,
+                    "Task app-server cleanup is unconfirmed",
+                ));
+            }
+            return Err(error);
+        }
         let native_ref = readback.thread.id;
         if native_ref.trim().is_empty()
             || params
@@ -4943,43 +4961,22 @@ impl CodexPlugin {
         readback: ThreadStartReadback,
         selected: SelectedModel,
     ) -> Result<Value> {
-        let SelectedModel {
-            id: selected_model,
-            effort: selected_effort,
-            catalogue_omits_model,
-        } = selected;
-        if !sandbox_matches(
-            &readback.sandbox,
+        if let Err(error) = verify_sandbox(
+            &readback,
             &plan.permissions,
             &plan.workspace,
             &params.commit_roots,
-        ) {
-            let actual = readback
-                .sandbox
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("unavailable");
-            let network = readback
-                .sandbox
-                .get("networkAccess")
-                .and_then(Value::as_bool)
-                .map_or_else(String::new, |value| format!(" (networkAccess={value})"));
-            let error = discard_failed_start(
-                &mut session,
-                Error::new(
-                    ErrorCode::ProfileError,
-                    format!(
-                        "Codex returned sandbox type {actual:?}{network} with a policy that does not match the requested {:?} permissions",
-                        plan.permissions
-                    ),
-                )
-                .with_where("plugin.codex.start.sandbox_readback")
-                .with_origin(
-                    eliot_core::FailureOrigin::Harness,
-                    "native thread readback disagreed with the frozen sandbox policy",
-                ),
+        )
+        .and_then(|()| {
+            verify_thread_settings(
+                &readback,
+                &selected,
+                &plan.route,
+                &plan.workspace,
+                &plan.approval_policy,
             )
-            .await;
+        }) {
+            let error = discard_failed_start(&mut session, error).await;
             if session.phase == SessionPhase::Unknown {
                 self.session = Some(session);
                 return Err(unconfirmed_start_cleanup_error(
@@ -4993,6 +4990,11 @@ impl CodexPlugin {
             self.failed_start = Some(FailedStart);
             return Ok(failure);
         }
+        let SelectedModel {
+            id: selected_model,
+            effort: selected_effort,
+            catalogue_omits_model,
+        } = selected;
         // Expose the daemon-materialized coordination skill before any
         // input is sent: without it the Agent would start believing it has
         // no skill. The roots replace nothing on disk; a failed delivery
@@ -5040,15 +5042,9 @@ impl CodexPlugin {
             // default startup; the set stays unknown instead.
             McpReadback::unverified()
         };
-        // Only a requested effort is verified/enforced. An omitted effort
-        // leaves the native default in `effective.effort`, reported
-        // separately from `requested.effort` (null).
-        let effort_verified = plan.route.requires_chatgpt()
-            && selected_effort.is_some()
-            && readback
-                .reasoning_effort
-                .as_deref()
-                .is_some_and(|effort| Some(effort) == selected_effort.as_deref());
+        // The thread echoed every explicit effort. A Responses route's echo
+        // alone does not prove provider support for the requested tier.
+        let effort_verified = plan.route.requires_chatgpt() && selected_effort.is_some();
         // The thread request always names the selected model (the requested
         // one, or the catalogue default), so its echo proves the native
         // admission of that model.
@@ -5077,14 +5073,6 @@ impl CodexPlugin {
             effective,
             &[InjectPoint::NextInput, InjectPoint::ActiveTurn],
         );
-        // An omitted request accepts the native-selected model as
-        // effective; an explicit request must match exactly.
-        let settings_match = agent_settings_match(
-            &plan,
-            &readback,
-            &selected_model,
-            selected_effort.as_deref(),
-        );
         if let Err(error) = session
             .events
             .ready(
@@ -5102,20 +5090,6 @@ impl CodexPlugin {
                     "Codex thread is known but session.ready was not acknowledged: {}",
                     error.message
                 ),
-            ));
-        }
-        if !settings_match {
-            session.phase = SessionPhase::Ready;
-            let stopped = terminate_session(&mut session, true).await.is_ok();
-            if stopped {
-                session.phase = SessionPhase::Stopped;
-            } else {
-                session.phase = SessionPhase::Unknown;
-            }
-            self.session = Some(session);
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Codex effective model, provider, cwd, approval policy, or reasoning effort did not match the frozen profile",
             ));
         }
         session.phase = SessionPhase::Ready;
@@ -6058,7 +6032,14 @@ impl CodexPlugin {
             decode(&response, "Codex replacement omitted thread readback")?;
         if !idle
             || readback.thread.id != thread_id
-            || !agent_settings_match(plan, &readback, &selected.id, selected.effort.as_deref())
+            || verify_thread_settings(
+                &readback,
+                &selected,
+                &plan.route,
+                &plan.workspace,
+                &plan.approval_policy,
+            )
+            .is_err()
             || !sandbox_matches(
                 &readback.sandbox,
                 &plan.permissions,
@@ -7410,6 +7391,31 @@ async fn verify_windows_sandbox_ready(client: &NativeClient) -> Result<()> {
         eliot_core::FailureOrigin::Harness,
         "native app-server reported that the Windows sandbox is not ready",
     ))
+}
+
+fn verify_sandbox(
+    readback: &ThreadStartReadback,
+    requested: &str,
+    workspace: &Path,
+    commit_roots: &[String],
+) -> Result<()> {
+    if sandbox_matches(&readback.sandbox, requested, workspace, commit_roots) {
+        return Ok(());
+    }
+    let actual = readback
+        .sandbox
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let network = readback
+        .sandbox
+        .get("networkAccess")
+        .and_then(Value::as_bool)
+        .map_or_else(String::new, |value| format!(" (networkAccess={value})"));
+    Err(Error::new(ErrorCode::ProfileError,
+        format!("Codex returned sandbox type {actual:?}{network} with a policy that does not match the requested {requested:?} permissions"))
+        .with_where("plugin.codex.start.sandbox_readback")
+        .with_origin(eliot_core::FailureOrigin::Harness, "native thread readback disagreed with the frozen sandbox policy"))
 }
 
 fn sandbox_matches(

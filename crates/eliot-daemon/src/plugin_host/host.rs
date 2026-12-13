@@ -5289,7 +5289,9 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
                 ))
             }
         }
-        Some("applied") if verb == "configure" => validate_configure_result(value),
+        Some("applied") if verb == "configure" => {
+            validate_configure_result(value, command.args.get("effort").and_then(Value::as_str))
+        }
         Some("acknowledged") if verb == "interrupt" && command.turn_id.is_some() => Ok(value),
         Some("applied" | "rejected" | "failed" | "unknown") => Ok(value),
         _ => Err(Error::new(
@@ -5304,7 +5306,7 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
 /// where the harness has that knob (Antigravity `thought_level`), each
 /// with its native-echo/GET verification flag. Anything less is not an
 /// application and must not reach the Store.
-fn validate_configure_result(value: Value) -> Result<Value> {
+fn validate_configure_result(value: Value, requested_effort: Option<&str>) -> Result<Value> {
     let model = value.get("model").and_then(Value::as_str);
     let model_verified = value.get("model_verified").and_then(Value::as_bool);
     let effort_verified = value
@@ -5313,6 +5315,7 @@ fn validate_configure_result(value: Value) -> Result<Value> {
         .unwrap_or(false);
     let proven = model.is_some_and(|model| !model.trim().is_empty())
         && model_verified == Some(true)
+        && requested_effort.is_none_or(|expected| value["effort"].as_str() == Some(expected))
         && value.get("effort").is_none_or(|effort| {
             effort.is_null()
                 || effort

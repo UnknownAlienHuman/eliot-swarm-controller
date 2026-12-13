@@ -184,7 +184,7 @@ pub(crate) async fn profile_store(
         Ok(eliot_plugin::protocol::ProfileStoreResult {
             binding: store.native_binding(metadata_secrets)?,
             startup,
-            catalogue_digest: Some(crate::route::model_catalogue_digest(&config["config"]).await?),
+            catalogue_digest: Some(crate::route::model_catalogue_digest(&config).await?),
         })
     }
     .await;
@@ -200,7 +200,7 @@ pub(crate) async fn profile_store(
 /// its transport is stripped, while non-allowed identity entries keep
 /// their transports so the launch can suppress them with
 /// transport-carrying disables.
-pub(crate) fn minimal_frozen_surface(
+fn minimal_frozen_surface(
     config: &Value,
     allow: &[String],
     metadata_secrets: &[String],
@@ -296,28 +296,16 @@ pub(crate) async fn read_effective_mcp_surface(
         start_initialized_reader(pinned, metadata_secrets, diagnostic_secrets).await?;
     let probe_result: Result<EffectiveMcpSurface> = async {
         let client = probe.client();
-        verify_initialized_store(&client, &initialized, binding, &cwd, metadata_secrets)
-            .await
-            .map_err(|error| {
-                contextual_error(
-                    error,
-                    ErrorCode::NativeScopeUnverified,
-                    "Codex MCP server enumeration reader is outside the frozen native store",
-                )
-            })?;
-        let config = client
-            .call_unbounded(
-                "config/read",
-                json!({"cwd": launch.cwd, "includeLayers": false}),
-            )
-            .await
-            .map_err(|error| {
-                contextual_error(
-                    error,
-                    ErrorCode::NativeReadback,
-                    "Codex MCP server enumeration failed before worker spawn",
-                )
-            })?;
+        let config =
+            verify_initialized_store(&client, &initialized, binding, &cwd, metadata_secrets)
+                .await
+                .map_err(|error| {
+                    contextual_error(
+                        error,
+                        ErrorCode::NativeScopeUnverified,
+                        "Codex MCP server enumeration reader is outside the frozen native store",
+                    )
+                })?;
         let entries = mcp_server_entries(&config)?;
         let plugins = mcp_plugin_states(&config)?;
         reject_secrets(
@@ -1028,18 +1016,9 @@ fn project_token_usage(raw: &Value) -> Option<Value> {
 /// minimal spawn can re-emit the transport alongside `enabled=false`.
 /// Entry tables that are not objects, or carry a non-string `command`/`url`,
 /// fail the enumeration instead of projecting a partial transport.
-fn mcp_server_entries(config_response: &Value) -> Result<Vec<crate::mcp::EffectiveMcpServer>> {
+fn mcp_server_entries(config: &Value) -> Result<Vec<crate::mcp::EffectiveMcpServer>> {
     const MAX_ENUMERATED_SERVERS: usize = 1024;
     const MAX_ENUMERATED_NAME_BYTES: usize = 256;
-    let config = config_response
-        .get("config")
-        .filter(|config| config.is_object())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Codex MCP server enumeration failed before worker spawn",
-            )
-        })?;
     match config.get("mcp_servers") {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Object(servers)) => {
@@ -1125,18 +1104,9 @@ fn projected_args(value: Option<&Value>) -> Option<Vec<String>> {
 /// not objects, or carry a non-boolean `enabled`, fail the enumeration
 /// instead of projecting a partial surface. A missing `enabled` flag means
 /// enabled: the installed schema defaults plugin entries to enabled.
-fn mcp_plugin_states(config_response: &Value) -> Result<Vec<crate::mcp::EffectiveMcpPlugin>> {
+fn mcp_plugin_states(config: &Value) -> Result<Vec<crate::mcp::EffectiveMcpPlugin>> {
     const MAX_ENUMERATED_PLUGINS: usize = 1024;
     const MAX_ENUMERATED_PLUGIN_ID_BYTES: usize = 256;
-    let config = config_response
-        .get("config")
-        .filter(|config| config.is_object())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Codex MCP plugin enumeration failed before worker spawn",
-            )
-        })?;
     match config.get("plugins") {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Object(plugins)) => {
@@ -1221,10 +1191,10 @@ pub(crate) async fn verify_initialized_store(
         &serde_json::to_value(binding).map_err(|_| unverified_store())?,
         metadata_secrets,
     )?;
-    let (observed, mut read) =
+    let (observed, read) =
         read_store_config(client, &json!({}), &initialized.codex_home, cwd).await?;
     validate_pin(home, root, &observed)?;
-    Ok(read["config"].take())
+    Ok(read)
 }
 
 /// Archive scope gate: the frozen binding's scope must equal the canonical
@@ -1679,15 +1649,13 @@ async fn read_store_config(
             )
         })?;
     ensure_store_pin_supported(&config, &requirements)?;
-    let selection = {
-        let config: NativeDiscoveryConfigReadResponse =
-            serde_json::from_value(config.clone()).map_err(|_| unverified_store())?;
-        select_store(&config, environment, Path::new(reported_home), reader_cwd)?
-    };
+    let config: NativeDiscoveryConfigReadResponse =
+        serde_json::from_value(config).map_err(|_| unverified_store())?;
+    let selection = select_store(&config, environment, Path::new(reported_home), reader_cwd)?;
     let reported_home = reported_home.to_owned();
     let verify = tokio::task::spawn_blocking(move || verify_store(&reported_home, &selection));
     let store = verify.await.map_err(|_| unverified_store())??;
-    Ok((store, config))
+    Ok((store, config.config))
 }
 
 pub(crate) fn pinned_launch(launch: &NativeLaunch, root: &Path) -> Result<NativeLaunch> {

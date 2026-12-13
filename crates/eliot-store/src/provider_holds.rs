@@ -25,6 +25,35 @@ const INTERVENING_RESTRICTION_BATCH: i64 = 64;
 const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
 const BACKGROUND_PROBE_DEFER_MS: i64 = 300_000;
 const PROVIDER_HOLD_RELEASE_BATCH: usize = 64;
+
+// Selection and admission use the same clock and custody fences. A retained
+// saturated counter can lack a deadline. An unknown outcome never times out.
+// ?1 = now, ?2 = legacy counter ceiling, ?3 = background deferral cutoff.
+pub(super) const PROBE_DUE: &str = "h.state='held' AND h.probe_command IS NULL
+    AND h.task_probe_op IS NULL AND h.probe_outcome_unknown=0 AND h.retry_after IS NULL
+    AND ((h.kind IN ('rate_limit','quota','outage','breaker')
+          AND (h.next_probe_at<=?1 OR (h.next_probe_at IS NULL AND h.automatic_probes>=?2
+               AND (h.task_only=1 OR h.probe_profile IS NOT NULL)))
+          AND (h.updated_at<h.next_probe_at OR h.updated_at<=?3))
+      OR (h.task_only=1 AND h.kind='auth' AND h.next_probe_at<=?1))";
+
+pub(super) fn probe_times(now: i64) -> [i64; 3] {
+    [
+        now,
+        i64::from(core::MAX_AUTOMATIC_PROVIDER_PROBES),
+        now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
+    ]
+}
+
+fn background_probe_due(conn: &Connection, scope: &str, now: i64) -> Result<bool> {
+    let [now, ceiling, cutoff] = probe_times(now);
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM provider_holds h WHERE scope=?4 AND kind!='auth' AND {PROBE_DUE})"),
+        params![now, ceiling, cutoff, scope],
+        |row| row.get(0),
+    ).map_err(sql_error!())
+}
+
 pub(super) const HANDOFF_HOLD_KINDS: &[ProviderRestrictionKind] = &[
     ProviderRestrictionKind::Quota,
     ProviderRestrictionKind::RateLimit,
@@ -207,12 +236,14 @@ pub(super) fn reserve_task_probe_tx(
     scope: &core::CommandScope,
     now: i64,
 ) -> Result<()> {
+    let [now, ceiling, cutoff] = probe_times(now);
     let changed = tx
         .execute(
-            "UPDATE provider_holds SET task_probe_op=?2,next_probe_at=NULL,updated_at=?3
-         WHERE scope=?1 AND task_probe_op IS NULL AND probe_command IS NULL
-           AND next_probe_at<=?3 AND retry_after IS NULL AND probe_outcome_unknown=0",
-            params![hold, scope.op_id, now],
+            &format!(
+                "UPDATE provider_holds AS h SET task_probe_op=?5,next_probe_at=NULL,updated_at=?1
+             WHERE h.scope=?4 AND h.task_only=1 AND {PROBE_DUE}"
+            ),
+            params![now, ceiling, cutoff, hold, scope.op_id],
         )
         .map_err(sql_error!())?;
     if changed != 1 {
@@ -904,22 +935,17 @@ pub(super) fn apply_task_turn_outcome_tx(
         });
     }
     let restriction = outcome.provider_restriction();
-    let provider_outage = outcome.outcome == core::TurnOutcome::Failure
+    let kind = if outcome.outcome == core::TurnOutcome::Failure
         && outcome.origin.as_deref() == Some("provider")
-        && restriction.is_none();
-    if provider_outage
-        && outcome
-            .native_error
-            .as_ref()
-            .and_then(|error| error.code.as_deref())
-            == Some(core::CODEX_AMBIGUOUS_RESPONSE_429)
+        && restriction.is_none()
     {
-        // Untyped retry exhaustion gives no route evidence. Keep the
-        // terminal outcome, but do not create a Hold or reset a streak.
-        return Ok(Change::without_events(None));
-    }
-    let kind = if provider_outage {
-        Some(ProviderRestrictionKind::Outage)
+        // An ambiguous failure neither trips nor resets the route breaker.
+        ProviderRestrictionKind::inferred_outage(
+            outcome
+                .native_error
+                .as_ref()
+                .and_then(|error| error.code.as_deref()),
+        )
     } else if outcome.breaker_failure() {
         let count: i64 = tx
             .query_row(
@@ -2073,29 +2099,25 @@ impl Store {
             return Ok(Vec::new());
         }
         let routes_by_scope = standalone_probe_routes(&self.connection)?;
+        let [now, ceiling, cutoff] = probe_times(now);
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT scope, probe_profile, task_only FROM provider_holds
-                 WHERE state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL
-                   AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
-                   AND ((next_probe_at IS NOT NULL AND next_probe_at <= ?1)
-                     OR (next_probe_at IS NULL AND automatic_probes >= ?3))
+            .prepare(&format!(
+                "SELECT scope, probe_profile, task_only FROM provider_holds h
+                 WHERE {PROBE_DUE} AND kind!='auth'
                    AND ((task_only=0 AND probe_profile IS NOT NULL)
                      OR (task_only=1 AND scope IN (SELECT key FROM json_each(?5))))
-                   AND probe_outcome_unknown = 0
-                   AND (updated_at < next_probe_at OR updated_at <= ?4)
-                 ORDER BY next_probe_at, scope LIMIT ?2",
-            )
+                 ORDER BY next_probe_at, scope LIMIT ?4"
+            ))
             .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
                     now,
+                    ceiling,
+                    cutoff,
                     limit as i64,
-                    core::MAX_AUTOMATIC_PROVIDER_PROBES,
-                    now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
-                    encode_json(&routes_by_scope)?,
+                    encode_json(&routes_by_scope)?
                 ],
                 |row| {
                     Ok((
@@ -2168,8 +2190,14 @@ impl Store {
     }
 
     /// Read the last refusal's exact generation for a passive quota check.
-    pub fn quota_hold_target(&self, hold: &ProviderHold) -> Result<Option<Agent>> {
+    pub fn quota_hold_target(&self, hold: &ProviderHold, now: i64) -> Result<Option<Agent>> {
         self.ensure_committed_reads()?;
+        if !hold.uses_passive_quota_readback()
+            || get(&self.connection, &hold.scope)?.as_ref() != Some(hold)
+            || !background_probe_due(&self.connection, &hold.scope, now)?
+        {
+            return Ok(None);
+        }
         let binding: Option<(i64, i64)> = self
             .connection
             .query_row(
@@ -2218,6 +2246,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             if get(&tx, &expected.scope)?.as_ref() != Some(expected)
+                || !background_probe_due(&tx, &expected.scope, now)?
                 || !admin::clear_hold_tx(&tx, &expected.scope, None)?
             {
                 return Ok(Vec::new());
@@ -2268,26 +2297,21 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if get(&tx, scope)?.as_ref() != Some(expected) {
+            if get(&tx, scope)?.as_ref() != Some(expected)
+                || !background_probe_due(&tx, scope, now)?
+            {
                 return Ok(Vec::new());
             }
+            // Retire an unusable standalone target, preserving a parked Task's
+            // own trial deadline. A fresh restriction can supply a new target.
             let changed = tx
                 .execute(
                     "UPDATE provider_holds SET updated_at=?1,
-                         next_probe_at=CASE WHEN task_only=1 AND ?4 IS NULL THEN next_probe_at ELSE ?4 END,
-                         attention_notified=MAX(attention_notified, ?4 IS NULL)
-                     WHERE scope = ?2 AND state = 'held' AND probe_command IS NULL
-                       AND task_probe_op IS NULL
-                       AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
-                       AND next_probe_at <= ?1
-                       AND probe_outcome_unknown = 0
-                       AND (updated_at < next_probe_at OR updated_at <= ?3)",
-                    params![
-                        now,
-                        scope,
-                        now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
-                        next_probe_at,
-                    ],
+                         next_probe_at=CASE WHEN task_only=1 AND ?3 IS NULL THEN next_probe_at ELSE ?3 END,
+                         probe_profile=CASE WHEN task_only=0 AND ?3 IS NULL THEN NULL ELSE probe_profile END,
+                         attention_notified=MAX(attention_notified, ?3 IS NULL)
+                     WHERE scope=?2",
+                    params![now, scope, next_probe_at],
                 )
                 .map_err(sql_error!())?;
             let mut events = Vec::new();
@@ -2641,9 +2665,10 @@ pub(super) fn require_automatic_probe_due_tx(
     require_model_unheld(tx, agent)?;
     let holds = applicable_holds(tx, agent)?;
     if holds.len() != 1
-        || !holds
+        || holds
             .get(scope)
-            .is_some_and(|hold| automatic_probe_due(hold, now))
+            .is_none_or(ProviderHold::uses_passive_quota_readback)
+        || !background_probe_due(tx, scope, now)?
     {
         return Err(provider_held());
     }
@@ -2678,31 +2703,22 @@ pub(super) fn launch_probe(
     if holds.len() > 1 {
         return Err(provider_held());
     }
-    match holds.into_values().next() {
-        None => Ok(false),
-        Some(hold)
+    match (holds.into_values().next(), at) {
+        (None, _) => Ok(false),
+        (Some(hold), Some(now))
             if matches!(
                 hold.kind,
                 ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-            ) && at.is_some_and(|now| automatic_probe_due(&hold, now)) =>
+            ) && !hold.uses_passive_quota_readback()
+                && background_probe_due(connection, &hold.scope, now)? =>
         {
             Ok(true)
         }
-        Some(_) => Err(Error::new(
+        (Some(_), _) => Err(Error::new(
             ErrorCode::ProviderHeld,
             "provider route is held pending owner correction or an eligible probe",
         )),
     }
-}
-
-fn automatic_probe_due(hold: &ProviderHold, now: i64) -> bool {
-    supports_turn_probe(hold.kind)
-        && !hold.uses_passive_quota_readback()
-        && hold.state == ProviderHoldState::Held
-        && hold.probe_command.is_none()
-        && hold.retry_after.is_none()
-        && !automatic_probe_paused(hold)
-        && hold.next_probe_at.is_some_and(|due_at| due_at <= now)
 }
 
 pub(super) fn profile_held(connection: &rusqlite::Connection, agent: &Agent) -> Result<bool> {
@@ -2769,7 +2785,7 @@ pub(super) fn admit_send_tx(
             "provider probe is not eligible before retry_after",
         ));
     }
-    if automatic && !automatic_probe_due(&hold, now) {
+    if automatic && (hold.uses_passive_quota_readback() || !background_probe_due(tx, scope, now)?) {
         return Err(Error::new(
             ErrorCode::BadState,
             "automatic provider probe is not due",
@@ -2814,13 +2830,19 @@ pub(super) fn admit_send_tx(
         .execute(
             "UPDATE provider_holds
              SET state = 'probing', probe_command = ?1, updated_at = ?2,
-                 automatic_probes = automatic_probes + ?4
+                 automatic_probes = MIN(automatic_probes + ?4, ?5)
              WHERE scope = ?3 AND kind IN ('rate_limit','quota','outage','breaker')
                AND state = 'held' AND probe_command IS NULL
                AND task_probe_op IS NULL
                AND (retry_after IS NULL OR retry_after <= ?2)
                AND (?4 = 0 OR probe_outcome_unknown = 0)",
-            params![command_id, now, scope, automatic],
+            params![
+                command_id,
+                now,
+                scope,
+                automatic,
+                core::MAX_AUTOMATIC_PROVIDER_PROBES
+            ],
         )
         .map_err(sql_error!())?;
     if changed != 1 {

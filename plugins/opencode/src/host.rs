@@ -1530,26 +1530,16 @@ impl OpenCodePlugin {
         // without a model fails closed instead of falling back to the native
         // default.
         let local_provider = start_local_provider(profile)?;
-        // Profile save checks only the profile's own model; a launch-selected
-        // model, an older snapshot or a configure overlay is checked here.
-        if let Some(provider) = local_provider.as_ref() {
-            let effective_ref = override_model_ref.as_ref().or(model_ref.as_ref());
-            let undeclared = |model: Option<&ModelRef>, effort: Option<&str>| {
-                effort.is_some_and(|effort| {
-                    !model.is_some_and(|model| {
-                        provider.declares_effort(&model.provider_id, &model.id, effort)
-                    })
-                })
-            };
-            if undeclared(model_ref.as_ref(), requested_effort.as_deref())
-                || undeclared(effective_ref, override_effort.as_deref())
-            {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "OpenCode local provider model does not declare the selected effort",
-                ));
-            }
-        }
+        verify_local_effort(
+            local_provider.as_ref(),
+            model_ref.as_ref(),
+            requested_effort.as_deref(),
+        )?;
+        verify_local_effort(
+            local_provider.as_ref(),
+            override_model_ref.as_ref().or(model_ref.as_ref()),
+            override_effort.as_deref(),
+        )?;
         let workspace = frozen_start_workspace(params, "OpenCode")?;
         let program = frozen_start_program(profile, "OpenCode")?;
         let TargetEnvironment {
@@ -1857,28 +1847,21 @@ impl OpenCodePlugin {
                 .and_then(|model_ref| model_ref.variant.as_deref());
             let _timing = crate::native::startup::Step::new("model_catalogue");
             let deadline = phase_deadline(create_cutoff(envelope), START_CATALOGUE_READY_BUDGET);
-            let catalogue = match session.server.http().list_native_models(deadline).await {
-                Ok(catalogue) => catalogue,
-                Err(error) => {
-                    let failure = Error::new(
-                        ErrorCode::NativeReadback,
-                        format!(
-                            "OpenCode start catalogue readback failed ({})",
-                            error.message
-                        ),
-                    );
+            model_catalogue = match verify_start_catalogue(
+                session.server.http(),
+                requested,
+                requested_variant,
+                deadline,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(failure) => {
                     return self
                         .fail_unstarted(&parsed.params, session, StartPhase::Verify, failure)
                         .map(CreateOutcome::Failed);
                 }
             };
-            let selection = ModelSelection::new(requested, catalogue_entry(&catalogue, requested));
-            if let Err(failure) = validate_catalogue_effort(&selection, requested_variant) {
-                return self
-                    .fail_unstarted(&parsed.params, session, StartPhase::Verify, failure)
-                    .map(CreateOutcome::Failed);
-            }
-            model_catalogue = ModelCatalogueReadback::from_selection(&selection);
         }
         // Workspace-inherited project MCP layers: the owned serve already
         // merged them, so an owner-identity entry there must refuse the start
@@ -1997,31 +1980,18 @@ impl OpenCodePlugin {
         // An omitted request accepts the configured native default as
         // effective; an explicit request must match exactly. A requested
         // effort must echo as the native variant.
-        let (model_verified, model_source) =
-            launch_model_readback(parsed.requested_model.as_deref(), created.model.as_ref());
+        let (model_verified, effort_verified) =
+            launch_model_readback(parsed.model_ref.as_ref(), created.model.as_ref());
+        let model_source = if parsed.requested_model.is_some() {
+            "requested"
+        } else {
+            "native_default"
+        };
         let effective_variant = created
             .model
             .as_ref()
             .and_then(|model| model.variant.clone());
-        let effort_verified = parsed.requested_effort.as_deref().is_none_or(|effort| {
-            effective_variant
-                .as_deref()
-                .is_some_and(|variant| variant == effort)
-        });
-        let location_ok = created
-            .location
-            .as_ref()
-            .and_then(|location| {
-                if location.directory.trim().is_empty() {
-                    None
-                } else {
-                    Some(paths_equal(
-                        Path::new(&location.directory),
-                        &parsed.workspace,
-                    ))
-                }
-            })
-            .unwrap_or(false);
+        let location_ok = launch_location_matches(&created, &parsed.workspace);
         let mut effective = json!({
             "model": effective_model.clone(),
             "model_verified": model_verified,
@@ -4949,16 +4919,21 @@ fn model_ref_is(requested: &str, model: &ModelRef) -> bool {
 /// Verification describes the session's selected identity. Inference
 /// availability is learned only from a turn using that identity.
 fn launch_model_readback(
-    requested: Option<&str>,
+    requested: Option<&ModelRef>,
     selected: Option<&ModelRef>,
-) -> (bool, &'static str) {
-    match requested {
-        Some(requested) => (
-            selected.is_some_and(|model| model_ref_is(requested, model)),
-            "requested",
-        ),
-        None => (selected.is_some(), "native_default"),
-    }
+) -> (bool, bool) {
+    let model = selected
+        .is_some_and(|actual| requested.is_none_or(|wanted| session_model_is(wanted, actual)));
+    let effort = requested
+        .and_then(|wanted| wanted.variant.as_deref())
+        .is_none_or(|wanted| selected.and_then(|actual| actual.variant.as_deref()) == Some(wanted));
+    (model, effort)
+}
+
+fn launch_location_matches(session: &SessionInfo, workspace: &Path) -> bool {
+    session.location.as_ref().is_some_and(|loc| {
+        !loc.directory.trim().is_empty() && paths_equal(Path::new(&loc.directory), workspace)
+    })
 }
 
 /// Whether an installed `Model.Ref` is exactly the switch target: both
@@ -5015,6 +4990,43 @@ impl ModelCatalogueReadback {
         effective["output_limit"] = json!(self.output);
         with_model_catalogue_diagnostic(effective, self.omits_model)
     }
+}
+
+async fn verify_start_catalogue(
+    http: &OpenCodeHttp,
+    requested: &str,
+    variant: Option<&str>,
+    deadline: Instant,
+) -> Result<ModelCatalogueReadback> {
+    let catalogue = http.list_native_models(deadline).await.map_err(|error| {
+        Error::new(
+            ErrorCode::NativeReadback,
+            format!(
+                "OpenCode start catalogue readback failed ({})",
+                error.message
+            ),
+        )
+    })?;
+    let selection = ModelSelection::new(requested, catalogue_entry(&catalogue, requested));
+    validate_catalogue_effort(&selection, variant)?;
+    Ok(ModelCatalogueReadback::from_selection(&selection))
+}
+
+fn verify_local_effort(
+    provider: Option<&LocalProvider>,
+    model: Option<&ModelRef>,
+    effort: Option<&str>,
+) -> Result<()> {
+    if let (Some(provider), Some(effort)) = (provider, effort)
+        && !model
+            .is_some_and(|model| provider.declares_effort(&model.provider_id, &model.id, effort))
+    {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "OpenCode local provider model does not declare the selected effort",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_catalogue_effort(

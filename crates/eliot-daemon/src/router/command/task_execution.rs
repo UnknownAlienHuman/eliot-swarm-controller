@@ -1843,13 +1843,46 @@ impl Router {
             ));
         }
         profile["cmd"] = json!(executable.path);
-        profile["model"] = json!(binding.model);
         profile[AcceptedRouteBinding::SNAPSHOT_FIELD] = json!(binding);
         crate::config::capture_native_store_inputs(
             &mut profile,
             self.inner.stand_store_root.as_deref(),
         )?;
         crate::config::capture_build_inputs(&mut profile, |name| std::env::var_os(name))?;
+        Ok(profile)
+    }
+
+    pub(in crate::router) async fn resolve_task_profile(
+        &self,
+        binding: &AcceptedRouteBinding,
+        mut profile: Value,
+    ) -> Result<Value> {
+        if profile["model"].as_str() != Some(&binding.model) {
+            let selection = eliot_core::api::LaunchCommandArgs {
+                model: Some(binding.model.clone()),
+                ..Default::default()
+            };
+            // Ad-hoc and native-only profiles have no named selector surface.
+            // Their adapter verifies the qualified pair against its own session catalogue.
+            if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness)
+                || matches!(
+                    eliot_core::api::harness::ProfileCapabilities::of(&binding.harness)
+                        .launch_model_scope,
+                    eliot_core::api::harness::LaunchModelScope::Unsupported
+                )
+            {
+                selection.freeze_saved_selectors(&mut profile);
+            } else {
+                self.resolve_launch_selection(
+                    &binding.harness,
+                    &binding.process_profile_id,
+                    &mut profile,
+                    &selection,
+                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                )
+                .await?;
+            }
+        }
         Ok(profile)
     }
 
@@ -1879,7 +1912,8 @@ impl Router {
             })?;
         let deadlines = RuntimeDeadlines::from(&workflow.limits);
         let binding = &intent.attempt.route_binding;
-        let mut profile = self.task_process_profile(binding, &executable)?;
+        let profile = self.task_process_profile(binding, &executable)?;
+        let mut profile = self.resolve_task_profile(binding, profile).await?;
         let target_environment = Value::Object(crate::config::build_process_environment(&profile)?);
         crate::proxy::check_profile_ready(&profile)
             .await
@@ -2059,23 +2093,35 @@ impl Router {
     async fn refuse_task_start(
         &self,
         scope: &CommandScope,
-        refusal: TaskLaunchRefusal,
+        refusal: TaskLaunchRefusal<'_>,
         auth_exit: Option<(eliot_core::ProcessIdentity, i64, String)>,
         error: &Error,
     ) -> Result<()> {
         let auth_process_exit = auth_exit
             .as_ref()
             .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
-        let refusal =
-            if error.failure_where.as_deref() == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT) {
-                TaskLaunchRefusal::AdoptionProject
-            } else if auth_process_exit.is_some() {
-                TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
-            } else if let Some(kind) = task_provider_launch_failure(error) {
-                TaskLaunchRefusal::Provider(kind)
-            } else {
-                refusal
-            };
+        let detail;
+        let refusal = if error.failure_where.as_deref()
+            == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT)
+        {
+            TaskLaunchRefusal::AdoptionProject
+        } else if auth_process_exit.is_some() {
+            TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
+        } else if let Some(kind) = task_provider_launch_failure(error) {
+            TaskLaunchRefusal::Provider(kind)
+        } else if refusal == TaskLaunchRefusal::Other
+            && matches!(
+                error.code,
+                ErrorCode::UnsupportedEffort | ErrorCode::UnknownModel | ErrorCode::ProfileError
+            )
+        {
+            detail = self
+                .secret_policy_snapshot()
+                .redact_bounded(&error.message, 512);
+            TaskLaunchRefusal::Profile(&detail)
+        } else {
+            refusal
+        };
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,
@@ -2182,6 +2228,7 @@ impl Router {
             &binding.harness,
             &profile,
         )?;
+        let profile = self.resolve_task_profile(&binding, profile).await?;
         crate::proxy::check_profile_ready(&profile).await?;
         self.inner
             .plugin_host
@@ -2709,8 +2756,9 @@ fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind
             ProviderRestrictionKind::ModelRemoved
         }
         ErrorCode::ModelMismatch => ProviderRestrictionKind::ModelMismatch,
-        ErrorCode::ProviderHeld if error.origin != Some(FailureOrigin::Provider) => return None,
-        _ if error.origin == Some(FailureOrigin::Provider) => ProviderRestrictionKind::Outage,
+        _ if error.origin == Some(FailureOrigin::Provider) => {
+            return ProviderRestrictionKind::inferred_outage(Some(error.code.as_str()));
+        }
         _ => return None,
     })
 }

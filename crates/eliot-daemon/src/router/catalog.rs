@@ -1148,11 +1148,11 @@ impl Router {
         Ok(response)
     }
 
-    pub(super) async fn validate_named_launch_selection(
+    pub(super) async fn resolve_launch_selection(
         &self,
         harness: &str,
         profile: &str,
-        snapshot: &Value,
+        snapshot: &mut Value,
         launch: &eliot_core::api::LaunchCommandArgs,
         deadline: Instant,
     ) -> Result<()> {
@@ -1160,8 +1160,7 @@ impl Router {
         use eliot_core::api::native_profile::NativeProfileInput;
 
         let model = launch.selected_model();
-        let effort = launch.effort.as_deref();
-        if model.is_none() && effort.is_none() {
+        if !launch.has_selection() {
             return Ok(());
         }
         let capabilities = eliot_core::api::harness::ProfileCapabilities::of(harness);
@@ -1197,7 +1196,7 @@ impl Router {
                 }
             }
         }
-        if let Some(effort) = effort {
+        if let Some(effort) = launch.effort.as_deref() {
             crate::adhoc::validate_adhoc_effort(harness, effort)?;
         }
         // Use the existing verified profile-scoped read. The Codex metadata
@@ -1205,37 +1204,7 @@ impl Router {
         let catalogue = self
             .launch_catalogue(harness, snapshot.clone(), profile, deadline)
             .await?;
-        let effective_model = model
-            .or_else(|| snapshot["model"].as_str())
-            .or(catalogue.default.as_deref());
-        if catalogue.catalogue == "aliases" {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "the saved profile's native catalogue could not be verified",
-            ));
-        }
-        let entry = catalogue
-            .models
-            .iter()
-            .find(|entry| Some(entry.id.as_str()) == effective_model)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::UnknownModel,
-                    "selected model is absent from the saved profile's catalogue",
-                )
-            })?;
-        if let Some(effort) = effort
-            && !entry
-                .efforts
-                .as_ref()
-                .is_some_and(|efforts| efforts.iter().any(|allowed| allowed == effort))
-        {
-            return Err(Error::new(
-                ErrorCode::UnsupportedEffort,
-                "selected effort is absent from the model's catalogue entry",
-            ));
-        }
-        Ok(())
+        resolve_profile_pair(snapshot, launch, &catalogue)
     }
 
     pub(super) async fn launch_catalogue(
@@ -3673,6 +3642,52 @@ impl CatalogCache {
         self.quotas.insert(key, entry);
         Ok(())
     }
+}
+
+/// Resolve the whole pair before freezing it. A model-only override still
+/// carries the saved effort, and an effort-only override keeps the pinned default.
+fn resolve_profile_pair(
+    snapshot: &mut Value,
+    launch: &eliot_core::api::LaunchCommandArgs,
+    catalogue: &HarnessModelsResponse,
+) -> Result<()> {
+    let effective_model = launch
+        .selected_model()
+        .or_else(|| snapshot["model"].as_str())
+        .or_else(|| snapshot["daemon_model"].as_str())
+        .or(catalogue.default.as_deref());
+    if catalogue.catalogue == "aliases" {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "the saved profile's native catalogue could not be verified",
+        ));
+    }
+    let entry = catalogue
+        .models
+        .iter()
+        .find(|entry| Some(entry.id.as_str()) == effective_model)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::UnknownModel,
+                "selected model is absent from the saved profile's catalogue",
+            )
+        })?;
+    if let Some(effort) = launch
+        .effort
+        .as_deref()
+        .or_else(|| snapshot["effort"].as_str())
+        && !entry
+            .efforts
+            .as_ref()
+            .is_some_and(|efforts| efforts.iter().any(|allowed| allowed == effort))
+    {
+        return Err(Error::new(
+            ErrorCode::UnsupportedEffort,
+            "selected effort is absent from the model's catalogue entry",
+        ));
+    }
+    launch.freeze_saved_selectors(snapshot);
+    Ok(())
 }
 
 fn documented_fallback_eligible(error: &Error) -> bool {

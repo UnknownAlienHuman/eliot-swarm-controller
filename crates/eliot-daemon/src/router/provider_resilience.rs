@@ -298,7 +298,13 @@ impl Router {
 
     /// None means the retained source no longer identifies a quota target.
     async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<Option<bool>> {
-        let Some(agent) = self.inner.store.lock().await.quota_hold_target(hold)? else {
+        let Some(agent) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .quota_hold_target(hold, now_ms())?
+        else {
             return Ok(None);
         };
         let quota = self
@@ -397,7 +403,8 @@ impl Router {
                     "provider probe route qualification has no executable evidence",
                 )
             })?;
-            self.task_process_profile(binding, executable)?
+            let profile = self.task_process_profile(binding, executable)?;
+            self.resolve_task_profile(binding, profile).await?
         } else if let Some((snapshot, _)) = &retained {
             snapshot.clone()
         } else {

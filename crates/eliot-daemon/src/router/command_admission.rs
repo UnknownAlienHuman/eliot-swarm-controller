@@ -2019,9 +2019,8 @@ impl Router {
             if routing.switch_source.is_some() {
                 let launch =
                     switch::carry_launch_selection(&mut request.args, routing, &harness, &name)?;
-                self.validate_named_launch_selection(&harness, &name, &snapshot, &launch, deadline)
+                self.resolve_launch_selection(&harness, &name, &mut snapshot, &launch, deadline)
                     .await?;
-                launch.freeze_saved_selectors(&mut snapshot);
             }
             install_frozen_profile(request, &harness, snapshot, true)?;
             let store = self.inner.store.lock().await;
@@ -2227,9 +2226,8 @@ impl Router {
             self.resolve_launch_default(&harness, &name, &mut snapshot, deadline)
                 .await?;
         }
-        self.validate_named_launch_selection(&harness, &name, &snapshot, &launch, deadline)
+        self.resolve_launch_selection(&harness, &name, &mut snapshot, &launch, deadline)
             .await?;
-        launch.freeze_saved_selectors(&mut snapshot);
         install_frozen_profile(request, &harness, snapshot, true)?;
         {
             let store = self.inner.store.lock().await;

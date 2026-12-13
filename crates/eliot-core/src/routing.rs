@@ -518,6 +518,12 @@ pub enum ProviderRestrictionKind {
 }
 
 impl ProviderRestrictionKind {
+    /// Infer an outage only after checking for explicit restrictions.
+    /// Use the structured launch or turn error code, never the message.
+    pub fn inferred_outage(code: Option<&str>) -> Option<Self> {
+        (code != Some(CODEX_AMBIGUOUS_RESPONSE_429)).then_some(Self::Outage)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RateLimit => "rate_limit",

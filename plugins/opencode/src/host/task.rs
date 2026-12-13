@@ -653,6 +653,11 @@ impl OpenCodePlugin {
             )
         })?;
         let local_provider = start_local_provider(profile)?;
+        verify_local_effort(
+            local_provider.as_ref(),
+            Some(&model_ref),
+            model_ref.variant.as_deref(),
+        )?;
         let TargetEnvironment {
             variables,
             mut secrets,
@@ -721,6 +726,13 @@ impl OpenCodePlugin {
         .await?;
         let native_scope = server.native_scope().to_owned();
         let http = server.http().clone();
+        verify_start_catalogue(
+            &http,
+            &format!("{}/{}", model_ref.provider_id, model_ref.id),
+            model_ref.variant.as_deref(),
+            phase_deadline(until, START_CATALOGUE_READY_BUDGET),
+        )
+        .await?;
         let (frames, stream) = http.subscribe(phase_deadline(until, RPC_TIMEOUT)).await?;
         let (_, connected, inventory) =
             observe_mcp_servers(&http, phase_deadline(until, RPC_TIMEOUT)).await;
@@ -913,25 +925,13 @@ fn verify_task_session(
     workspace: &Path,
     deny_native_subagents: bool,
 ) -> std::result::Result<(), &'static str> {
-    let (model_matches, _) = launch_model_readback(
-        Some(&format!("{}/{}", model_ref.provider_id, model_ref.id)),
-        session.model.as_ref(),
-    );
+    let (model_matches, effort_matches) =
+        launch_model_readback(Some(model_ref), session.model.as_ref());
     if session.id != native_ref || session.parent_id.is_some() {
         Err("session identity")
-    } else if !model_matches
-        || model_ref.variant.as_ref().is_some_and(|variant| {
-            session
-                .model
-                .as_ref()
-                .and_then(|model| model.variant.as_ref())
-                != Some(variant)
-        })
-    {
+    } else if !model_matches || !effort_matches {
         Err("model and effort")
-    } else if !session.location.as_ref().is_some_and(|loc| {
-        !loc.directory.trim().is_empty() && paths_equal(Path::new(&loc.directory), workspace)
-    }) {
+    } else if !launch_location_matches(session, workspace) {
         Err("workspace")
     } else if deny_native_subagents && !OpenCodeHttp::session_subagent_deny_verified(session) {
         Err("native subagent denial")

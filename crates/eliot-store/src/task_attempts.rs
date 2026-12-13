@@ -3340,7 +3340,7 @@ pub(super) mod runtime {
         pub fn settle_task_launch_refused(
             &mut self,
             scope: &CommandScope,
-            refusal: TaskLaunchRefusal,
+            refusal: TaskLaunchRefusal<'_>,
             auth_process_exit: Option<(&ProcessIdentity, i64)>,
             native_work: NativeWorkEvidence,
             stop_op_id: &str,
@@ -3599,16 +3599,25 @@ pub(super) mod runtime {
                 if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
+                let detail;
                 let message = if restored {
                     "The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."
                 } else if refusal == TaskLaunchRefusal::AdoptionProject {
                     "The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."
                 } else if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
-                } else if transition.state.status == TaskStatus::Held {
-                    "Repeated launch failures held the Task. Review its Workspace and launch configuration."
                 } else {
-                    "The scheduler will retry when prior custody is closed and admission permits."
+                    let recovery = if transition.state.status == TaskStatus::Held {
+                        "Repeated launch failures held the Task. Review its Workspace and launch configuration."
+                    } else {
+                        "The scheduler will retry when prior custody is closed and admission permits."
+                    };
+                    if let TaskLaunchRefusal::Profile(reason) = refusal {
+                        detail = format!("{reason} — {recovery}");
+                        &detail
+                    } else {
+                        recovery
+                    }
                 };
                 events.push(insert_task_event(tx, now, "x.user.notify", &scope.task, json!({
                     "title": "Task launch failed", "message": message, "task_id": scope.task,
@@ -6149,9 +6158,11 @@ fn retained_route_matches(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TaskLaunchRefusal {
+pub enum TaskLaunchRefusal<'a> {
     Provider(core::ProviderRestrictionKind),
     LocalRoute(core::TaskRouteWait),
+    /// Bounded, redacted detail for the existing launch notification.
+    Profile(&'a str),
     AdoptionProject,
     RestoredAdoption,
     Other,
@@ -7630,8 +7641,9 @@ impl Store {
             }
             provider_holds::refresh_unknown_task_probes_tx(tx)?;
             let tasks = {
+                let [now, ceiling, cutoff] = provider_holds::probe_times(now);
                 let mut stmt = tx
-                    .prepare_cached(
+                    .prepare_cached(&format!(
                         "SELECT t.id,h.scope,CASE WHEN h.scope IS NULL THEN a.route_binding_json END,
                             CASE WHEN h.scope IS NULL THEN (
                               SELECT probe.scope FROM provider_holds probe
@@ -7642,15 +7654,14 @@ impl Store {
                         AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?3
+                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?5
                        AND (h.scope IS NULL OR (h.task_only=1
-                         AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
-                         AND h.state='held' AND h.probe_outcome_unknown=0))
-                     ORDER BY h.next_probe_at,t.updated_at,t.id LIMIT ?2",
+                         AND {}))
+                     ORDER BY h.next_probe_at,t.updated_at,t.id LIMIT ?4", provider_holds::PROBE_DUE)
                     )
                     .map_err(sql_error!())?;
                 stmt.query_map(
-                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
+                    params![now, ceiling, cutoff, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
                               row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
                 )
