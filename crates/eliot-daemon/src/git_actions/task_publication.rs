@@ -100,6 +100,7 @@ fn changed_paths_title(paths: &[String]) -> String {
 fn automatic_title(paths: &[String], policy: &SecretPolicy) -> String {
     let title = changed_paths_title(paths);
     if fits_title(&title)
+        && !CLOSING_REFERENCE.is_match(&title)
         && !title.chars().any(|c| c.is_control() || is_bidi_control(c))
         && !policy.contains_native_secret(&title)
     {
@@ -130,9 +131,10 @@ fn publication_text(
         .and_then(|goal| public_prose(goal, &local_identity, policy))
         .filter(|goal| goal.len() <= PUBLIC_GOAL_MAX_BYTES);
     let title = goal
-        .as_ref()
+        .as_deref()
+        .map(|goal| CLOSING_REFERENCE.replace_all(goal, "Refs $1"))
         .filter(|goal| fits_title(goal))
-        .cloned()
+        .map(std::borrow::Cow::into_owned)
         .unwrap_or_else(|| automatic_title(paths, policy));
     let mut description = match goal {
         Some(goal) => format!("{goal}. {file_summary}"),
@@ -167,36 +169,74 @@ fn publication_text(
             description.push_str(&format!("\n\nOther local checks passed: {scrubbed}."));
         }
     }
-    for number in referenced_issues(definition, result, policy) {
-        description.push_str(&format!("\n\nCloses #{number}"));
+    // The subject and body both go into the squash commit. Neutralize even
+    // references formed by joining screened lines before adding any directives.
+    if let std::borrow::Cow::Owned(neutral) = CLOSING_REFERENCE.replace_all(&description, "Refs $1")
+    {
+        description = neutral;
     }
+    append_issue_links(&mut description, definition, &result, policy);
     TaskPublicationText { title, description }
 }
 
+// GitHub accepts all nine verbs, optional colons and cross-repository links.
+static CLOSING_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b:?\s*((?:[\w.-]+/[\w.-]+)?#[0-9]+|https?://)",
+    )
+    .expect("fixed GitHub closing reference")
+});
+
 // Only numeric references may leave the private parts of the definition.
-fn referenced_issues(
+fn append_issue_links(
+    description: &mut String,
     definition: &TaskDefinition,
-    result: String,
+    result: &str,
     policy: &SecretPolicy,
-) -> BTreeSet<u64> {
+) {
     static ISSUE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bissue[ \t]+#([1-9][0-9]*)\b").expect("fixed issue reference")
+        regex::Regex::new(r"(?i)\b(?:issue|refs|closes|fixes):?[ \t]+#([1-9][0-9]*)\b")
+            .expect("fixed issue reference")
     });
-    let mut issues = BTreeSet::new();
-    for source in [&definition.goal, &definition.source_request]
-        .into_iter()
-        .chain(&definition.criteria)
-        .chain(&definition.constraints)
-        .map(|text| policy.redact_text(text))
-        .chain([result])
-    {
-        issues.extend(
-            ISSUE
-                .captures_iter(&source)
-                .filter_map(|m| m[1].parse::<u64>().ok()),
-        );
+    // Consume examples before looking for clause boundaries inside them.
+    // Only an unquoted directive captures an issue number.
+    static DIRECTIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?im)(?s:```.*?(?:```|\z)|~~~.*?(?:~~~|\z))|",
+            r#"`[^`\n]*`|"[^"\n]*"|\B'[^'\n]*'|“[^”\n]*”|‘[^’\n]*’|«[^»\n]*»|"#,
+            r"(?:^|[.:;,!])[ \t]*(?:closes|fixes)[ \t]+#([1-9][0-9]*)\b",
+        ))
+        .expect("fixed issue directive")
+    });
+    fn numbers<'a>(pattern: &'a regex::Regex, text: &'a str) -> impl Iterator<Item = u64> + 'a {
+        pattern.captures_iter(text).filter_map(|m| {
+            let number = m.get(1)?;
+            // A redacted suffix must not turn a longer number into a different issue.
+            if text[number.end()..].starts_with("[REDACTED]") {
+                return None;
+            }
+            number.as_str().parse().ok()
+        })
     }
-    issues
+    let mut references: BTreeSet<_> = numbers(&ISSUE, result).collect();
+    let mut closes = BTreeSet::new();
+    for text in std::iter::once(&definition.goal).chain(&definition.criteria) {
+        let text = policy.redact_text(text);
+        closes.extend(numbers(&DIRECTIVE, &text));
+        references.extend(numbers(&ISSUE, &text));
+    }
+    for text in std::iter::once(&definition.source_request).chain(&definition.constraints) {
+        references.extend(numbers(&ISSUE, &policy.redact_text(text)));
+    }
+    for number in numbers(&ISSUE, description) {
+        references.remove(&number);
+    }
+    for number in references.difference(&closes) {
+        description.push_str(&format!("\n\nRefs #{number}"));
+    }
+    for number in closes {
+        description.push_str(&format!("\n\nCloses #{number}"));
+    }
 }
 
 /// Explicit bidirectional controls: rejected alongside Cc controls so a
