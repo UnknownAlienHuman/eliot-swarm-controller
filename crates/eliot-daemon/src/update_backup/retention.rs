@@ -1,4 +1,4 @@
-//! Retirement of closed, covered Runtime journal chains.
+//! Reclamation of Runtime scratch and retirement of covered journal chains.
 use super::*;
 use crate::{
     common::now_ms,
@@ -16,6 +16,10 @@ type PartIdentity = (PathBuf, eliot_plugin::FileIdentity, u64, SystemTime);
 
 #[cfg(windows)]
 const TEMP_RECORD_SUFFIX: &str = ".temp.json";
+
+#[cfg(windows)]
+type RemoveRuntimeTemp =
+    fn(std::sync::Arc<crate::platform::script_file::Directory>, &str, &str) -> Result<()>;
 
 #[cfg(windows)]
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -151,11 +155,7 @@ pub(crate) fn sweep_runtime_retention(
     observation: &mut RuntimeRetentionObservation,
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
-    #[cfg(windows)] remove_temp: fn(
-        std::sync::Arc<crate::platform::script_file::Directory>,
-        &str,
-        &str,
-    ) -> Result<()>,
+    #[cfg(windows)] remove_temp: RemoveRuntimeTemp,
 ) -> Result<()> {
     *observation = RuntimeRetentionObservation::default();
     let plugins = root.join("plugins");
@@ -171,34 +171,10 @@ pub(crate) fn sweep_runtime_retention(
         Err(error) if error.code == ErrorCode::OperatorBusy => return Ok(()),
         Err(error) => return Err(error),
     };
-    let next = match next_chain(&plugins, after.as_deref())? {
-        None if after.is_some() => next_chain(&plugins, None)?,
-        next => next,
-    };
-    let Some((name, last_part, has_journal)) = next else {
-        *after = None;
-        return Ok(());
-    };
-    observation.journal = Some(name.clone());
-    *after = Some(name.clone());
-    #[cfg(windows)]
-    let mut temp_scope = None;
-    #[cfg(windows)]
-    let temp: Result<Option<_>> = (|| {
-        let parent = crate::platform::script_file::Directory::open(&plugins)?;
-        let Some((record, bytes)) = read_runtime_temp(&parent, &name)? else {
-            return Ok(None);
-        };
-        temp_scope = Some(record.binding.scope.clone());
-        let writer = match retention_writer(store) {
-            Ok(writer) => writer,
-            Err(error) if error.code == ErrorCode::Busy => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let closed = runtime_temp_is_closed(&writer, &record.binding, &name)?;
-        Ok(closed.then_some((parent, record, bytes)))
-    })();
-    let result = if has_journal {
+    let entries = retention_entries(&plugins, after.as_deref())?;
+    *after = entries.journal.as_ref().map(|(name, _)| name.clone());
+    observation.journal.clone_from(after);
+    let result = if let Some((name, last_part)) = entries.journal {
         settle_journal_retention(
             root,
             &plugins,
@@ -212,24 +188,54 @@ pub(crate) fn sweep_runtime_retention(
         Ok(())
     };
     #[cfg(windows)]
-    {
-        if let Some((parent, record, bytes)) = temp.inspect_err(|_| {
-            observation.target = temp_scope.clone();
-        })? {
-            let parent = std::sync::Arc::new(parent);
-            remove_temp(parent.clone(), &record.directory, &record.identity).inspect_err(|_| {
-                observation.target = temp_scope.clone();
-            })?;
-            // A crash after removal leaves a retryable record, with no live writer.
-            // The existing relative removal checks the originally read bytes.
-            parent
-                .remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)
-                .inspect_err(|_| {
-                    observation.target = temp_scope.clone();
-                })?;
+    if !entries.temps.is_empty() {
+        let parent = std::sync::Arc::new(crate::platform::script_file::Directory::open(&plugins)?);
+        // A refused record must not strand unrelated scratch. Report the first
+        // failure with its own binding and retry surviving records next pass.
+        let mut failure = None;
+        for name in entries.temps {
+            let mut target = None;
+            if let Err(error) = settle_runtime_temp(&parent, &name, store, &mut target, remove_temp)
+                && failure.is_none()
+            {
+                observation.journal = Some(name);
+                observation.target = target;
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
     }
     result
+}
+
+#[cfg(windows)]
+fn settle_runtime_temp(
+    parent: &std::sync::Arc<crate::platform::script_file::Directory>,
+    name: &str,
+    store: &StoreHandle,
+    target: &mut Option<ExecutionScope>,
+    remove_temp: RemoveRuntimeTemp,
+) -> Result<()> {
+    let Some((record, bytes)) = read_runtime_temp(parent, name)? else {
+        return Ok(());
+    };
+    *target = Some(record.binding.scope.clone());
+    {
+        let writer = match retention_writer(store) {
+            Ok(writer) => writer,
+            Err(error) if error.code == ErrorCode::Busy => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !runtime_temp_is_closed(&writer, &record.binding, name)? {
+            return Ok(());
+        }
+    }
+    // A crash after removal leaves a retryable marker. Cleanup accepts an
+    // absent directory, and relative unlink still checks the original bytes.
+    remove_temp(parent.clone(), &record.directory, &record.identity)?;
+    parent.remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)
 }
 
 #[cfg(windows)]
@@ -269,14 +275,19 @@ fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Resul
     if !closed {
         return Ok(false);
     }
-    // Restore also accepts a parked or lost Attempt with closed custody. Temp
-    // reclamation waits for Stopped because either can resume the same Attempt.
-    match start {
-        Some(scope) => Ok(store
-            .task_runtime_intent(&scope)?
-            .is_some_and(|intent| intent.attempt.status == AttemptStatus::Stopped)),
-        None => Ok(true),
-    }
+    // A parked or lost Attempt can resume only while its Task is nonterminal.
+    // Publication can settle the Task without rewriting the parked executor.
+    let Some(scope) = start else {
+        return Ok(true);
+    };
+    use eliot_core::api::TaskStatus;
+    Ok(store
+        .task_runtime_intent(&scope)?
+        .is_some_and(|intent| intent.attempt.status == AttemptStatus::Stopped)
+        || matches!(
+            store.task_definition(&scope.task)?.0.status,
+            TaskStatus::Done | TaskStatus::Cancelled
+        ))
 }
 
 fn settle_journal_retention(
@@ -319,55 +330,54 @@ fn retention_writer(store: &StoreHandle) -> Result<StoreGuard<'_>> {
         .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))
 }
 
-fn next_chain(plugins: &Path, after: Option<&str>) -> Result<Option<(String, Option<u64>, bool)>> {
-    let mut candidate: Option<(String, Option<u64>, bool)> = None;
+#[derive(Default)]
+struct RetentionEntries {
+    journal: Option<(String, Option<u64>)>,
+    #[cfg(windows)]
+    temps: Vec<String>,
+}
+
+fn retention_entries(plugins: &Path, after: Option<&str>) -> Result<RetentionEntries> {
+    let mut selected = RetentionEntries::default();
+    // Prefer names beyond the cursor, wrapping to the first chain in the same scan.
+    let wrapped = |base: &str| after.is_some_and(|after| base <= after);
     let entries =
         fs::read_dir(plugins).map_err(|error| io_error("list Runtime journals", error))?;
     for entry in entries {
         let entry = entry.map_err(|error| io_error("enumerate Runtime journals", error))?;
         let file = entry.file_name();
         let Some(name) = file.to_str() else { continue };
-        let entry = if let Some(base) = name.strip_suffix(RETIREMENT_SUFFIX)
+        #[cfg(windows)]
+        if let Some(base) = name.strip_suffix(TEMP_RECORD_SUFFIX)
             && runtime_journal_name(base)
         {
-            Some((base, Some(0)))
-        } else {
-            runtime_journal_part(name)
-        };
-        #[cfg(windows)]
-        let temp = name
-            .strip_suffix(TEMP_RECORD_SUFFIX)
-            .filter(|base| runtime_journal_name(base));
-        #[cfg(not(windows))]
-        let temp: Option<&str> = None;
-        let (base, part, has_journal) = match (entry, temp) {
-            (Some((base, part)), _) => (base, part, true),
-            (None, Some(base)) => (base, None, false),
-            (None, None) => continue,
-        };
-        if after.is_some_and(|after| base <= after) {
+            selected.temps.push(base.to_owned());
             continue;
         }
-        if let Some((chosen, last, journal)) = &mut candidate
+        let (base, part) = if let Some(base) = name.strip_suffix(RETIREMENT_SUFFIX)
+            && runtime_journal_name(base)
+        {
+            (base, Some(0))
+        } else if let Some(part) = runtime_journal_part(name) {
+            part
+        } else {
+            continue;
+        };
+        if let Some((chosen, last)) = &mut selected.journal
             && chosen == base
         {
-            if has_journal {
-                *last = if *journal {
-                    last.zip(part)
-                        .map(|(previous, number)| previous.max(number))
-                } else {
-                    part
-                };
-                *journal = true;
-            }
-        } else if candidate
+            *last = last
+                .zip(part)
+                .map(|(previous, number)| previous.max(number));
+        } else if selected
+            .journal
             .as_ref()
-            .is_none_or(|(chosen, _, _)| base < chosen.as_str())
+            .is_none_or(|(chosen, _)| (wrapped(base), base) < (wrapped(chosen), chosen.as_str()))
         {
-            candidate = Some((base.to_owned(), part, has_journal));
+            selected.journal = Some((base.to_owned(), part));
         }
     }
-    Ok(candidate)
+    Ok(selected)
 }
 
 fn restore_point_ids(root: &Path) -> Result<Vec<String>> {

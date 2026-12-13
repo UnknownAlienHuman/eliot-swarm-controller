@@ -140,16 +140,18 @@ identity, expiry, and custody evidence.
 On Windows, frozen Agent setup and newly spawned Agent and Task Attempt
 Runtimes receive their own `TEMP`, `TMP` and `TMPDIR` under the managed data
 root, outside the checkout. The Owner and daemon keep their own environment.
-The automatic Runtime retention pass reclaims this scratch independently of
-journal backup coverage, after the owning Agent is terminal or the exact Task
-Attempt is stopped. The exact start must have closed process custody, and any
-workspace setup must have settled. This keeps scratch for older starts while
-an Agent is live and for parked Attempts. These receipts cover known Runtime
+Each automatic Runtime retention pass checks all scratch records independently
+of the one journal chain selected for backup verification. Scratch is eligible
+when the owning Agent is terminal, the exact Attempt is stopped, or its Task
+is done or cancelled. A parked or lost Attempt on a nonterminal Task keeps its
+scratch for possible resume. The exact start must have closed process custody,
+and any workspace setup must have settled. These receipts cover known Runtime
 and setup processes. A worker launched outside that custody can outlive Stop.
-The pass also requires the recorded directory identity and the existing Windows
-cleanup checks. A running Runtime keeps its original environment when a daemon
-reconnects. Legacy directories in system temp have no recorded ownership and
-remain outside this pass.
+Cleanup checks the recorded directory identity and Windows custody before
+removal. If the directory is already absent, the pass can still retire the
+unchanged record. A running Runtime keeps its original environment when a
+daemon reconnects. Legacy directories in system temp have no recorded
+ownership and remain outside this pass.
 
 Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
 untracked or ignored files outside verified tagged caches.
