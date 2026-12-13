@@ -53,7 +53,7 @@ Daemon supervision shares a limit of four starts in four minutes. The systemd us
 
 ## Захват задачи
 
-Task claim — IMMEDIATE-транзакция: idempotency/admission, ready, актуальная rev, зависимости, область записи, ёмкость аккаунта, Hold и обратное давление; затем Task claimed, новый executor Attempt, gen и намерение запуска. Обычный чат идёт через AgentGeneration и тот же supervisor/custody/delivery/capacity путь, без фиктивных Task, Attempt или gates. Project manager mutation проверяет актуальный ProjectAssignment epoch/revision; stale manager epoch отвергается.
+До claim демон проверяет запас места на диске. В IMMEDIATE-транзакции Store учитывает результат проверки, проверяет idempotency/admission, статус ready, актуальную rev, зависимости, область записи, ёмкость аккаунта и маршрута, Hold. При допуске та же транзакция фиксирует статус claimed, новый executor Attempt, gen и намерение запуска. Обычный чат идёт через AgentGeneration и тот же supervisor/custody/delivery/capacity путь, без фиктивных Task, Attempt или gates. Project manager mutation проверяет актуальный ProjectAssignment epoch/revision; stale manager epoch отвергается.
 
 Вне транзакции можно читать профиль и Git, но резервирование worktree и нативный запуск выполняются **после** записи намерения. Повтор подготовки по тому же Attempt возвращает тот же Workspace. Сбой между claim и подготовкой не создаёт второй Attempt. Ошибка подготовки завершается фактом launch_failed; claim_ttl отзывает опоздавший запуск по его id. Правила — [automata.md](automata.md).
 
