@@ -2176,7 +2176,7 @@ pub(super) fn settle_integration_check_tx(
     run: &TaskCheckRun,
     outcome: TaskCheckOutcome,
     now: i64,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let (status, exit_code, findings, reason, output_digest) =
         match require_check_evidence(run, outcome) {
             TaskCheckOutcome::Passed { output_digest, .. } => {
@@ -2201,7 +2201,7 @@ pub(super) fn settle_integration_check_tx(
          WHERE id=?1 AND subject_key=?2 AND status='running'",
         params![run.id, run.subject_key, status, exit_code, output_digest, findings, reason, now],
     ));
-    Ok(changed == 1)
+    Ok((changed == 1).then_some(status == "passed"))
 }
 
 fn require_check_evidence(run: &TaskCheckRun, outcome: TaskCheckOutcome) -> TaskCheckOutcome {

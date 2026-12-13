@@ -185,7 +185,7 @@ pub enum IntegrationOutcome {
     Unexpected,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationRebuildInput {
     pub base: String,
     pub tree: String,
@@ -841,20 +841,45 @@ impl Store {
         run: &TaskCheckRun,
         outcome: TaskCheckOutcome,
         now: i64,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, bool)> {
         self.task_write(|tx| {
             let mut step = read_step(tx, id)?;
             require_rebuild(&step)?;
-            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
-            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running)
-                || !settle_integration_check_tx(tx, run, outcome, now)?
-            {
-                return Ok(Vec::new());
+            let work = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
+            let TaskCheckStep::Run(current) = work else {
+                return Ok((Vec::new(), false));
+            };
+            if current.id != run.id || current.subject_key != run.subject_key || !current.running {
+                return Ok((Vec::new(), false));
             }
+            // The caller's Passed is not enough: the retained outcome must
+            // match the original job and its resource cleanup must be settled.
+            let released_pass = current.local_receipt.as_deref()
+                .zip(run.local_receipt.as_deref())
+                .is_some_and(|(current, original)| {
+                    current.job_id == original.job_id && current.boot_id == original.boot_id
+                        && !current.cleanup_pending
+                        && matches!(
+                            (current.completed.as_ref(), &outcome),
+                            (Some(TaskCheckOutcome::Passed { output_digest: Some(saved), cargo_tests_passed: saved_count }),
+                             TaskCheckOutcome::Passed { output_digest: Some(observed), cargo_tests_passed: observed_count })
+                                if saved == observed && saved_count == observed_count
+                        )
+                });
+            let Some(passed) = settle_integration_check_tx(tx, run, outcome, now)? else {
+                return Ok((Vec::new(), false));
+            };
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
-                return Ok(events);
+                return Ok((events, false));
             }
-            Ok(retry_rebuild_check(tx, &mut step, &run.id, now)?.into_iter().collect())
+            let retry = retry_rebuild_check(tx, &mut step, &run.id, now)?;
+            let continue_checks = passed
+                && released_pass
+                && retry.is_none()
+                && !step.origin_wait_expired
+                && !step.access_unknown
+                && !integration_control_pending(tx, &step.candidate.author.task)?;
+            Ok((retry.into_iter().collect(), continue_checks))
         })
     }
 
