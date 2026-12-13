@@ -284,6 +284,28 @@ pub fn reason_words(code: &str) -> String {
         "native_spawn_refused" | "native_spawn" => "The agent app could not start",
         "native_model_unavailable" => "The model is unavailable",
         "native_rejected" => "The agent app declined the request",
+        // Task holds (`blocked:*`) and scheduler claim blockers
+        // (`task_claim_blocked_*`, one per `ClaimBlockerReason`).
+        "blocked:owner_stop" => "Paused by you",
+        "blocked:owner" => "Waiting for you",
+        "blocked:route_missing" => "No route is set for this Task",
+        "blocked:route_qualification" | "task_claim_blocked_route_qualification" => {
+            "The route is not qualified yet"
+        }
+        "blocked:unclear" => "The Task needs clarification",
+        "blocked:secret_scan" => "A secret was found in the result",
+        "blocked:permission" => "A permission is missing",
+        "task_claim_blocked_definition" => {
+            "The Task definition or its project binding blocks the start"
+        }
+        "task_claim_blocked_prior_custody" => {
+            "An earlier Attempt's processes are still being settled"
+        }
+        "task_claim_blocked_dependencies" => "Waiting for the Tasks it depends on",
+        "task_claim_blocked_scope" => "Another Task holds the same scope",
+        "task_claim_blocked_capacity" => "Launch capacity is full",
+        "task_claim_blocked_hold" => "The provider is on hold",
+        "task_claim_blocked_queue_pressure" => "Too many Tasks are waiting to start",
         _ => return code.replace(['_', '.'], " "),
     };
     words.to_owned()
