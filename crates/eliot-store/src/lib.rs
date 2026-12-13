@@ -1812,6 +1812,10 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql_error!())?;
+        // Only the opening probes share this snapshot. Idle readers must not pin the WAL.
+        connection
+            .execute_batch("ROLLBACK")
+            .map_err(sql_error!(@ "ROLLBACK"))?;
         Ok(Self {
             connection,
             has_first_owner_message,
@@ -1898,10 +1902,18 @@ impl Store {
                 .execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
                 .map_err(sql_error!())?;
         }
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(sql_error!())?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                format!("Store requires WAL, but SQLite returned journal_mode={mode}"),
+            ));
+        }
         connection
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=FULL;
+                "PRAGMA synchronous=FULL;
                  PRAGMA foreign_keys=ON;
                  PRAGMA journal_size_limit=67108864;",
             )

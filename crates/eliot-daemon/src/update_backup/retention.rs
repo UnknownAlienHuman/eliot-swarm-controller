@@ -446,7 +446,7 @@ fn retire_chain<'a>(
         let hashes = (0..=last_part)
             .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
             .collect::<Result<_>>()?;
-        let store_path = root.join("eliot.db");
+        let readers = ProjectionReaders::new(root.join("eliot.db"));
         // Reject uncovered chains before reading full backup images. Keep the
         // live Store snapshot short so verification cannot hold back its WAL.
         {
@@ -454,8 +454,8 @@ fn retire_chain<'a>(
                 .iter()
                 .map(|id| RuntimeRestorePoint::open_unverified(root, id.clone()))
                 .collect::<Result<Vec<_>>>()?;
-            let store = Store::open_read_only(&store_path)?;
-            prove_retirement(plugins, name, &store, &backups, last_part, false)?;
+            readers
+                .read(|store| prove_retirement(plugins, name, store, &backups, last_part, false))?;
         }
         let backups = backup_ids
             .iter()
@@ -469,8 +469,8 @@ fn retire_chain<'a>(
             require_same_restore_points(root, &backup_ids)?;
             store.usage_revision()?
         };
-        let store = Store::open_read_only(&store_path)?;
-        let Some(binding) = prove_retirement(plugins, name, &store, &backups, last_part, true)?
+        let Some(binding) = readers
+            .read(|store| prove_retirement(plugins, name, store, &backups, last_part, true))?
         else {
             return retention_writer(writer);
         };

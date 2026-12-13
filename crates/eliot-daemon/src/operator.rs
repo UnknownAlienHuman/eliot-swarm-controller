@@ -6,7 +6,7 @@ use eliot_core::api::{
     AgentListRequest, AgentListResponse, AgentListRow, ArtifactKind, SWARM_STAND_ARTIFACT_PURPOSE,
 };
 use eliot_core::{Error, Result};
-use eliot_store::{AgentListFilter, Store};
+use eliot_store::{AgentListFilter, ProjectionReaders, Store};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -49,8 +49,8 @@ pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = Store::RESTART_CONTINUATION_B
 /// Before quiescing, check the live Store and any backups needed by journal conversion.
 pub async fn require_update_journal_drain(root: &Path) -> Result<()> {
     let data = DataDir::open_existing(root)?;
-    Store::open_read_only(&data.path().join("eliot.db"))?
-        .require_legacy_journal_drained()
+    ProjectionReaders::new(data.path().join("eliot.db"))
+        .read(Store::require_legacy_journal_drained)
         .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
     crate::work_truth::check_legacy_agent_journal_backups(data.path()).await
 }
@@ -287,15 +287,14 @@ pub fn preview_store_retention(
     request: &eliot_core::api::RetentionPreviewRequest,
 ) -> Result<eliot_core::api::RetentionPreviewResponse> {
     request.validate()?;
-    let store = if read_only_stand_exists(root)? {
-        open_stand_copy(root)?
-    } else {
-        crate::daemon::require_local_store_owner("preview")?;
-        let data = DataDir::open_existing(root)?;
-        crate::platform::data_dir::validate_store_files(data.path())?;
-        Store::open_read_only(&data.path().join("eliot.db"))?
-    };
-    store.preview_retention(request, crate::common::now_ms())
+    let preview = |store: &Store| store.preview_retention(request, crate::common::now_ms());
+    if read_only_stand_exists(root)? {
+        return preview(&open_stand_copy(root)?);
+    }
+    crate::daemon::require_local_store_owner("preview")?;
+    let data = DataDir::open_existing(root)?;
+    crate::platform::data_dir::validate_store_files(data.path())?;
+    ProjectionReaders::new(data.path().join("eliot.db")).read(preview)
 }
 
 pub fn stand_copy_event_high_water(stand: &Path) -> Result<i64> {

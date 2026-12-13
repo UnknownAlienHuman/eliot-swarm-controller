@@ -110,31 +110,60 @@ pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(sql_error!())?;
-    let version: Option<i64> = if has_versions {
-        connection
-            .query_row(
-                "SELECT CASE WHEN typeof(MAX(version))='integer' THEN MAX(version) END
-                 FROM schema_migrations",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?
-    } else {
-        None
-    };
-    match version {
-        Some(version) if (1..=CURRENT_SCHEMA_VERSION).contains(&version) => Ok(()),
-        Some(version) if version > CURRENT_SCHEMA_VERSION => Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
-            ),
-        ).with_where("store.open_read_only.schema")),
-        _ => Err(Error::new(
+    if !has_versions
+        || checked_schema_version(connection)
+            .map_err(|error| error.with_where("store.open_read_only.schema"))?
+            == 0
+    {
+        return Err(Error::new(
             ErrorCode::InvalidStore,
             "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
-        ).with_where("store.open_read_only.schema")),
+        ).with_where("store.open_read_only.schema"));
     }
+    Ok(())
+}
+
+// Only a verified prefix can drive the ordered migration steps. A missing receipt
+// below a later one cannot tell us whether it is safe to replay the earlier SQL.
+fn checked_schema_version(connection: &Connection) -> Result<i64> {
+    let mut statement = connection
+        .prepare(
+            "SELECT CASE WHEN typeof(version)='integer' THEN version ELSE 0 END
+                  FROM schema_migrations ORDER BY version",
+        )
+        .map_err(sql_error!())?;
+    let versions = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(sql_error!())?;
+    let mut current = 0;
+    for version in versions {
+        let version = version.map_err(sql_error!())?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
+                ),
+            ));
+        }
+        if version <= current {
+            return Err(Error::new(
+                ErrorCode::InvalidStore,
+                "Invalid Store migration receipt. Select a compatible Store backup.",
+            ));
+        }
+        // The migration sequence skips 89 -> 91, 92 -> 94 and 176 -> 178.
+        if let Some(missing) = (current + 1..version).find(|v| !matches!(v, 90 | 93 | 177)) {
+            return Err(Error::new(
+                ErrorCode::InvalidStore,
+                format!(
+                    "Store migration receipt {missing} is missing before version {version}. Restore a complete Store backup before retrying."
+                ),
+            ));
+        }
+        current = version;
+    }
+    Ok(current)
 }
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
@@ -161,57 +190,17 @@ impl Store {
                  );",
             )
             .map_err(sql_error!())?;
-        let current: i64 = self
-            .connection
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if current > CURRENT_SCHEMA_VERSION {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("Store schema version {current} is newer than this binary"),
-            ));
-        }
-        // The old order could advance to 147–172 before running 121–146.
-        // Repair those interrupted migrations before attempting 173 again.
-        let repair_interrupted = (SWITCH_CHILD_ID_RESERVATIONS_VERSION
-            ..TASK_AUXILIARY_GENERATION_VERSION)
-            .contains(&current);
-        let mut applied_versions = HashSet::new();
-        if repair_interrupted {
-            let mut statement = self
-                .connection
-                .prepare("SELECT version FROM schema_migrations WHERE version BETWEEN ?1 AND ?2")
-                .map_err(sql_error!())?;
-            let versions = statement
-                .query_map(
-                    [NATIVE_FOLLOWUP_SCHEMA_VERSION, DESKTOP_USAGE_LOOKUP_VERSION],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(sql_error!())?;
-            for version in versions {
-                applied_versions.insert(version.map_err(sql_error!())?);
-            }
-        }
-        let migration_missing = |version| {
-            current < version || (repair_interrupted && !applied_versions.contains(&version))
-        };
+        let current = checked_schema_version(&self.connection)?;
         macro_rules! migrate {
             ($version:ident => $sql:expr $(,)?) => {
-                migrate!(migration_missing($version), Some($version) => $sql);
-            };
-            ($needed:expr, $receipt:expr => $sql:expr $(,)?) => {
-                if $needed {
-                    self.migrate_sql($sql, $receipt)?;
+                if current < $version {
+                    self.migrate_sql($sql, Some($version))?;
                 }
             };
         }
         self.migrate_through_42(current)?;
         self.migrate_after_42(current)?;
-        migrate!(current < WORK_TRUTH_VERSION, Some(WORK_TRUTH_VERSION) =>
+        migrate!(WORK_TRUTH_VERSION =>
             "CREATE TABLE work_truth_cursor (id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL);
                  INSERT INTO work_truth_cursor VALUES(1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'), 0));
                  CREATE TABLE git_checkpoints (
@@ -247,7 +236,7 @@ impl Store {
                  );
                  CREATE INDEX agent_successors_successor ON agent_successors(successor);",
         );
-        migrate!(current < WORK_TRUTH_INTENT_VERSION, Some(WORK_TRUTH_INTENT_VERSION) =>
+        migrate!(WORK_TRUTH_INTENT_VERSION =>
             "ALTER TABLE git_checkpoints ADD COLUMN task_command TEXT;
                  CREATE TABLE git_checkpoint_intents (
                      common_dir TEXT PRIMARY KEY,
@@ -281,7 +270,7 @@ impl Store {
             }
         }
         self.migrate_model_mismatch_hold(current)?;
-        migrate!(current < REPEAT_FAILURE_ALERTS_VERSION, Some(REPEAT_FAILURE_ALERTS_VERSION) =>
+        migrate!(REPEAT_FAILURE_ALERTS_VERSION =>
             include_str!("../migrations/repeat_failure_alerts.sql"),
         );
         migrate!(NATIVE_FOLLOWUP_SCHEMA_VERSION =>
@@ -291,7 +280,7 @@ impl Store {
              ALTER TABLE agents ADD COLUMN native_wake_interrupted_generation INTEGER;",
         );
         migrate!(MUSE_TURN_MODEL_VERSION => include_str!("../migrations/muse_turn_models.sql"));
-        if migration_missing(AUTH_LOGIN_SCHEMA_VERSION) {
+        if current < AUTH_LOGIN_SCHEMA_VERSION {
             self.migrate_auth_login(AUTH_LOGIN_SCHEMA_VERSION)?;
         }
         migrate!(MAIL_PENDING_WAKE_VERSION =>
@@ -322,10 +311,10 @@ impl Store {
             "ALTER TABLE checkpoint_restore_intents ADD COLUMN writer_namespace TEXT;
                  ALTER TABLE checkpoint_restore_intents ADD COLUMN custody_error TEXT;",
         );
-        if migration_missing(FAILED_CUSTODY_VERSION) {
+        if current < FAILED_CUSTODY_VERSION {
             self.migrate_failed_custody(FAILED_CUSTODY_VERSION)?;
         }
-        migrate!(migration_missing(CHAT_ARTIFACT_RESUME_VERSION), None =>
+        migrate!(CHAT_ARTIFACT_RESUME_VERSION =>
             "UPDATE artifacts AS artifact
                  SET generation = agent.generation,
                      body = json_set(artifact.body, '$.generation', agent.generation)
@@ -338,26 +327,23 @@ impl Store {
                    AND json_extract(artifact.body, '$.generation') = artifact.generation
                    AND json_extract(artifact.body, '$.kind') = 'other'
                    AND json_extract(artifact.body, '$.purpose') = 'Swarm chat directory'
-                   AND json_extract(artifact.body, '$.state') = 'registered';
-                 INSERT INTO schema_migrations(version) VALUES (130);",
+                   AND json_extract(artifact.body, '$.state') = 'registered';",
         );
-        migrate!(migration_missing(OWNER_INBOX_LOOKUPS_VERSION), None =>
+        migrate!(OWNER_INBOX_LOOKUPS_VERSION =>
             "CREATE INDEX owner_inbox_resume_failures ON commands(id, updated_at)
                    WHERE verb = 'resume' AND principal = 'owner'
-                     AND state IN ('rejected', 'failed');
-                 INSERT INTO schema_migrations(version) VALUES (131);",
+                     AND state IN ('rejected', 'failed');",
         );
-        migrate!(migration_missing(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION), None =>
+        migrate!(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION =>
             "CREATE INDEX attention_native_turn_activity
                  ON events(agent, generation, json_extract(data, '$.turn_id'), seq, ts, source)
                  WHERE native_id IS NOT NULL
                    AND source NOT IN ('daemon', 'os', 'git', 'workspace_process')
                    AND kind IN ('turn.started', 'turn.completed', 'message.completed',
                                 'tool.started', 'tool.completed', 'request.opened',
-                                'request.resolved', 'request.closed');
-                 INSERT INTO schema_migrations(version) VALUES (132);",
+                                'request.resolved', 'request.closed');",
         );
-        if migration_missing(AUTH_LOGIN_UNKNOWN_VERSION) {
+        if current < AUTH_LOGIN_UNKNOWN_VERSION {
             self.migrate_auth_login_unknown(AUTH_LOGIN_UNKNOWN_VERSION)?;
         }
         migrate!(ATTENTION_ENDPOINTS_CUSTODY_VERSION =>
@@ -377,7 +363,7 @@ impl Store {
                  );
                  CREATE INDEX broken_native_sessions_recent ON broken_native_sessions(recorded_at DESC);",
         );
-        migrate!(migration_missing(CHILD_CLEANUP_VERSION), None =>
+        migrate!(CHILD_CLEANUP_VERSION =>
             "CREATE TABLE child_cleanup (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
                      child_generation INTEGER NOT NULL CHECK(child_generation > 0),
@@ -395,31 +381,17 @@ impl Store {
                         OR (plan_id IS NOT NULL AND apply_id IS NOT NULL AND notice_id IS NOT NULL))
                  ) WITHOUT ROWID;
                  CREATE INDEX child_cleanup_due ON child_cleanup(not_before, child, child_generation)
-                     WHERE state = 'pending' OR (state = 'kept' AND notice_delivered = 0);
-                 INSERT INTO schema_migrations(version) VALUES (137);",
+                     WHERE state = 'pending' OR (state = 'kept' AND notice_delivered = 0);",
         );
-        // Migration 139 shipped before 138. Use the receipt rather than the
-        // maximum version to decide whether parked SEND custody is available.
-        let has_restart_deferred_sends: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
-                [RESTART_DEFERRED_SENDS_VERSION],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !has_restart_deferred_sends {
-            self.migrate_sql(
-                "CREATE TABLE IF NOT EXISTS restart_deferred_sends (
-                   command_id TEXT PRIMARY KEY NOT NULL REFERENCES commands(id) ON DELETE CASCADE,
-                   restart_id TEXT NOT NULL,
-                   native_scope TEXT NOT NULL,
-                   native_ref TEXT NOT NULL,
-                   sealed INTEGER NOT NULL DEFAULT 0 CHECK (sealed IN (0, 1))
-                 );",
-                Some(RESTART_DEFERRED_SENDS_VERSION),
-            )?;
-        }
+        migrate!(RESTART_DEFERRED_SENDS_VERSION =>
+            "CREATE TABLE IF NOT EXISTS restart_deferred_sends (
+               command_id TEXT PRIMARY KEY NOT NULL REFERENCES commands(id) ON DELETE CASCADE,
+               restart_id TEXT NOT NULL,
+               native_scope TEXT NOT NULL,
+               native_ref TEXT NOT NULL,
+               sealed INTEGER NOT NULL DEFAULT 0 CHECK (sealed IN (0, 1))
+             );",
+        );
         // An earlier private build recorded 138 before it tracked the seal.
         if !self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('restart_deferred_sends') WHERE name='sealed')",
@@ -430,7 +402,7 @@ impl Store {
                     DEFAULT 0 CHECK (sealed IN (0, 1));",
             ).map_err(sql_error!())?;
         }
-        if migration_missing(RESTART_CONTINUATION_BRIEF_VERSION) {
+        if current < RESTART_CONTINUATION_BRIEF_VERSION {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -495,7 +467,7 @@ impl Store {
         migrate!(FLUENT_READ_REVISIONS_VERSION =>
             include_str!("../migrations/fluent_read_revisions.sql"),
         );
-        if migration_missing(DESKTOP_USAGE_LOOKUP_VERSION) {
+        if current < DESKTOP_USAGE_LOOKUP_VERSION {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1738,36 +1710,10 @@ impl Store {
                     None,
                 )?;
             }
-            self.migrate_sql(
-                "CREATE INDEX IF NOT EXISTS commands_prune_roots ON commands(created_at, id)
-                    WHERE parent_command IS NULL;
-                 CREATE INDEX IF NOT EXISTS completion_digests_pending_cursor
-                    ON completion_digests(delivered_at, created_at, id);
-                 CREATE INDEX IF NOT EXISTS agents_list_archived_state
-                    ON agents(archived, state, id);
-                 CREATE INDEX IF NOT EXISTS workspaces_start_command
-                    ON workspaces(start_command_id);
-                   INSERT INTO schema_migrations(version) VALUES (58);",
-                None,
-            )?;
         }
-        // Migration 58 historically could commit before these two steps.
-        // Check their own receipts so a restart can finish an interrupted upgrade.
-        let (has_56, has_57): (bool, bool) = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 56),
-                    EXISTS(SELECT 1 FROM schema_migrations WHERE version = 57)",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(sql_error!())?;
-        if !has_56 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            tx.execute_batch(
+        for (version, sql) in [
+            (
+                56,
                 // Events and write receipts can both expire while a turn survives.
                 // Only exact retained evidence can classify a pre-56 completion.
                 "ALTER TABLE turns ADD COLUMN resolution_source TEXT
@@ -1798,20 +1744,26 @@ impl Store {
                     AND terminal_sources.turn_id = turns.turn_id
                     AND turns.state = 'completed';
                  INSERT INTO schema_migrations(version) VALUES (56);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if !has_57 {
-            self.migrate_sql(
+            ),
+            (
+                57,
                 "ALTER TABLE project_assignments ADD COLUMN workspace_path TEXT;
                  ALTER TABLE project_assignments ADD COLUMN workspace_adopted INTEGER NOT NULL DEFAULT 0
                      CHECK(workspace_adopted IN (0, 1));
                  INSERT INTO schema_migrations(version) VALUES (57);",
-                None,
-            )?;
-        }
-        for (version, sql) in [
+            ),
+            (
+                58,
+                "CREATE INDEX IF NOT EXISTS commands_prune_roots ON commands(created_at, id)
+                    WHERE parent_command IS NULL;
+                 CREATE INDEX IF NOT EXISTS completion_digests_pending_cursor
+                    ON completion_digests(delivered_at, created_at, id);
+                 CREATE INDEX IF NOT EXISTS agents_list_archived_state
+                    ON agents(archived, state, id);
+                 CREATE INDEX IF NOT EXISTS workspaces_start_command
+                    ON workspaces(start_command_id);
+                 INSERT INTO schema_migrations(version) VALUES (58);",
+            ),
             (
                 59,
                 "ALTER TABLE turns ADD COLUMN effective_model TEXT;
@@ -3177,15 +3129,7 @@ impl Store {
                 self.migrate_sql(sql, Some(version))?;
             }
         }
-        let has_provider_recovery: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
-                [TASK_PROVIDER_RECOVERY_VERSION],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !has_provider_recovery {
+        if current < TASK_PROVIDER_RECOVERY_VERSION {
             self.migrate_sql(
                 "ALTER TABLE messages ADD COLUMN owner_wait_closed_at INTEGER;
                  CREATE UNIQUE INDEX messages_open_owner_wait ON messages(thread)
@@ -3554,16 +3498,7 @@ impl Store {
                 self.migrate_sql(sql, Some(version))?;
             }
         }
-        // The retention branch recorded 187 before it included extension config.
-        let has_extension_config: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
-                [EXTENSION_CONFIG_VERSION],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !has_extension_config {
+        if current < EXTENSION_CONFIG_VERSION {
             self.migrate_sql(
                 "CREATE TABLE accepted_definitions_v186 (
                      kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),

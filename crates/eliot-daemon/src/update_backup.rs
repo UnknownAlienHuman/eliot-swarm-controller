@@ -9,8 +9,8 @@ use eliot_core::{Error, Result};
 use eliot_plugin::file_identity;
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord, SourceReceipt};
 use eliot_store::{
-    RuntimeSourceWatermark, Store, TaskControlReader, oversized_worktree_acl_journal,
-    read_task_control_store,
+    ProjectionReaders, RuntimeSourceWatermark, Store, TaskControlReader,
+    oversized_worktree_acl_journal, read_task_control_store,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -771,8 +771,7 @@ pub(crate) fn copy_store_to_private_root(
         ));
     }
     let target = DataDir::open_existing(destination)?;
-    let store = Store::open_read_only(&source)?;
-    copy_database(target.path(), id, &store)?;
+    ProjectionReaders::new(source).read(|store| copy_database(target.path(), id, store))?;
     update_backup_path(target.path(), id)
 }
 

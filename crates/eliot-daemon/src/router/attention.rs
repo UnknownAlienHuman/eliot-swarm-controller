@@ -14,7 +14,7 @@ use eliot_core::api::{
     AttentionThreshold, AttentionThresholdPair, AttentionThresholdsResponse, SourceState,
 };
 use eliot_core::{Agent, AgentState, Result};
-use eliot_store::{AttentionVersionReader, CodeProgressState, Store};
+use eliot_store::{AttentionVersionReader, CodeProgressState};
 use incidents::{
     activity_context, child_attention_activity, deliver_active_incident, desired_incident,
     freeze_loss_report, freeze_report, incident_id, loss_incident_id, loss_report_already_complete,
@@ -394,10 +394,10 @@ async fn pair_thresholds_for_agent(
             }
             version
         };
-        let store = Store::open_read_only(&path)?;
-        let include_git = store.attention_pair_code_eligible(&key.profile, &key.project)?;
-        let (native_gaps_ms, git_gaps_ms) =
-            store.attention_quiet_gaps(&key.profile, &key.project, include_git)?;
+        let (native_gaps_ms, git_gaps_ms) = router.inner.projection_readers.read(|store| {
+            let include_git = store.attention_pair_code_eligible(&key.profile, &key.project)?;
+            store.attention_quiet_gaps(&key.profile, &key.project, include_git)
+        })?;
         let thresholds = pair_attention_thresholds(&native_gaps_ms, &git_gaps_ms, config);
         // The sampled data version must also cover the completed read snapshot.
         let mut cache = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -429,26 +429,29 @@ impl Router {
     /// Current profile and project thresholds for doctor.
     pub(super) async fn attention_thresholds(&self) -> Result<AttentionThresholdsResponse> {
         let config = self.inner.attention;
-        let db_path = self.inner.data_root.join("eliot.db");
+        let readers = Arc::clone(&self.inner.projection_readers);
         let (pairs, truncated) = tokio::task::spawn_blocking(move || {
-            let store = eliot_store::Store::open_read_only(&db_path)?;
-            let mut profile_pairs = store
-                .attention_profile_pairs(eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS + 1)?;
-            let truncated = profile_pairs.len() > eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS;
-            profile_pairs.truncate(eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS);
-            let mut pairs = Vec::with_capacity(profile_pairs.len());
-            for (profile, project, code_eligible) in profile_pairs {
-                let (native_gaps_ms, git_gaps_ms) =
-                    store.attention_quiet_gaps(&profile, &project, code_eligible)?;
-                let thresholds = pair_attention_thresholds(&native_gaps_ms, &git_gaps_ms, config);
-                pairs.push(AttentionThresholdPair {
-                    profile,
-                    project,
-                    no_progress: thresholds.no_progress,
-                    no_code_progress: thresholds.no_code_progress,
-                });
-            }
-            Ok::<_, eliot_core::Error>((pairs, truncated))
+            readers.read(|store| {
+                let mut profile_pairs = store
+                    .attention_profile_pairs(eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS + 1)?;
+                let truncated =
+                    profile_pairs.len() > eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS;
+                profile_pairs.truncate(eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS);
+                let mut pairs = Vec::with_capacity(profile_pairs.len());
+                for (profile, project, code_eligible) in profile_pairs {
+                    let (native_gaps_ms, git_gaps_ms) =
+                        store.attention_quiet_gaps(&profile, &project, code_eligible)?;
+                    let thresholds =
+                        pair_attention_thresholds(&native_gaps_ms, &git_gaps_ms, config);
+                    pairs.push(AttentionThresholdPair {
+                        profile,
+                        project,
+                        no_progress: thresholds.no_progress,
+                        no_code_progress: thresholds.no_code_progress,
+                    });
+                }
+                Ok((pairs, truncated))
+            })
         })
         .await
         .map_err(|_| {

@@ -50,6 +50,19 @@
 
 ---
 
+### Store open and migration receipts (STORE-2/6/7), 2026-12-12
+
+Measured on Windows with rusqlite 0.43.0 and SQLite 3.54.1. A temporary Rust probe ran against frozen base `87508bd66` and candidate `a4af6ccb1`. The base's `Store::open` migrated a fresh file to v208 in WAL mode with 205 receipts (90, 93 and 177 are unused). After setting the retention watermark to 17 and closing SQLite, each run used separate copies of that same file. Each deletion removed one row from `schema_migrations`, leaving 204 receipts and a maximum of 208.
+
+| Probe | Base | Candidate |
+| --- | --- | --- |
+| Delete receipt 1, 42, 56, 95, 121, 138, 169, 176, 186, 199, 206 or 207, one per copy. Open read-only, then writable. | All 12 readers succeeded. Writers silently kept eight gaps, recreated 138 and returned SQL errors for 56, 169 and 186. | All 24 opens returned `InvalidStore` naming the missing version. Each gap and watermark 17 remained intact. Both modes accepted complete v208 and rejected v209 as `Unsupported` (`schema.rs:114,128-166,193`). |
+| Abort receipt 56 with a SQLite trigger during migration, remove it and reopen. | Version 58 had already committed. | Last receipt was 55. Both builds resumed to all 205 receipts (`schema.rs:1716-1766`). |
+| Keep a reader open while a second connection advances the watermark to 71 and runs a TRUNCATE checkpoint with zero busy timeout. | Reader still saw 17, checkpoint busy=1. | Reader saw 71, busy=0 (`lib.rs:1795-1819`). |
+| Request WAL on an immutable DELETE-mode copy and on an in-memory database. | The copy reached a later capacity write error. Memory opened. | Both failed at open with `Unavailable` naming the returned mode, `delete` or `memory` (`lib.rs:1905-1913`). |
+
+Source references are under `crates/eliot-store/src/` at the candidate. The probe used no production data. The Rust diff across nine files was +163/−224 (net −61).
+
 ### Статус механизмов (правило 11)
 
 | Механизм | Статус | Зачем в первой волне или как мерим |

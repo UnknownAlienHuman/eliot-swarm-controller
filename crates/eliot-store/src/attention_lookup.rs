@@ -16,13 +16,8 @@ pub struct AttentionVersionReader {
 
 impl AttentionVersionReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let store = Store::open_read_only(path)?;
-        store
-            .connection
-            .execute_batch("ROLLBACK")
-            .map_err(sql_error!())?;
         Ok(Self {
-            connection: store.connection,
+            connection: Store::open_read_only(path)?.connection,
         })
     }
 
