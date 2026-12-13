@@ -185,11 +185,19 @@ pub(super) fn artifact_tombstone_select(plans: &str) -> String {
     )
 }
 
+// A completed apply is still needed until the outer Agent deletion settles.
+// Use an uncorrelated set so a retention pass reads the write ledger once.
+const UNBOUND_DELETE_PLAN: &str = "p.id NOT IN (
+    SELECT COALESCE(json_extract(result,'$.__eliot_agent_delete.binding.cleanup.request.plan_id'),'')
+    FROM writes WHERE method='agent.delete'
+      AND json_extract(result,'$.__eliot_agent_delete.state')='pending'
+)";
+
 pub(super) fn settled_cleanup_plan_select() -> String {
     format!(
         "SELECT p.id FROM cleanup_plans p JOIN writes w ON w.id = p.apply_id
              WHERE w.method = 'cleanup.apply'
-               AND {CLEANUP_PLAN_AGE}
+               AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
                AND json_extract(w.result, '$.state') IS NOT 'running'
                AND json_type(w.result, '$.items') = 'array'
                AND NOT EXISTS (
@@ -217,7 +225,7 @@ pub(super) fn settled_cleanup_plan_select() -> String {
 pub(super) fn stale_cleanup_plan_select() -> String {
     format!(
         "SELECT p.id FROM cleanup_plans p
-        WHERE p.apply_id IS NULL AND {CLEANUP_PLAN_AGE}
+        WHERE p.apply_id IS NULL AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
         ORDER BY p.id LIMIT :plan_limit"
     )
 }
@@ -289,6 +297,109 @@ pub struct RegisteredBranches {
 pub enum CleanupJobReceipt {
     Apply(CleanupApplyResponse),
     Bulk(CleanupJobStatus),
+}
+
+/// The outer delete owns only the identity of the work. The consumed plan
+/// and its existing apply receipt remain the authority for every effect.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum AgentDeleteCleanup {
+    Empty,
+    Apply {
+        request: CleanupApplyRequest,
+        plan_digest: Vec<u8>,
+    },
+}
+
+pub(super) fn unproven_agent_delete() -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        "Agent deletion has no matching settled cleanup proof",
+    )
+}
+
+impl AgentDeleteCleanup {
+    pub(super) fn freeze(plan: &CleanupPlan) -> Result<Self> {
+        if plan.items.is_empty() {
+            return Ok(Self::Empty);
+        }
+        Ok(Self::Apply {
+            request: CleanupApplyRequest {
+                id: Ulid::generate().to_string(),
+                plan_id: plan.plan_id.clone(),
+                delete_remote: false,
+                artifacts: None,
+            },
+            plan_digest: canonical::digest_serializable(plan)?,
+        })
+    }
+
+    pub(super) fn into_request(self) -> Option<CleanupApplyRequest> {
+        match self {
+            Self::Empty => None,
+            Self::Apply { request, .. } => Some(request),
+        }
+    }
+
+    /// Read only. begin_cleanup_apply also admits new work on a miss.
+    pub(super) fn require_settled(&self, tx: &Transaction<'_>) -> Result<()> {
+        let Self::Apply {
+            request,
+            plan_digest,
+        } = self
+        else {
+            return Ok(());
+        };
+        let raw: String = tx
+            .query_row(
+                "SELECT body FROM cleanup_plans WHERE principal='owner' AND id=?1 AND apply_id=?2",
+                params![request.plan_id, request.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?
+            .ok_or_else(unproven_agent_delete)?;
+        let plan: CleanupPlan = serde_json::from_str(&raw).map_err(|_| unproven_agent_delete())?;
+        let response: CleanupApplyResponse = replay_cleanup_write(
+            tx,
+            "owner",
+            &request.id,
+            "cleanup.apply",
+            &canonical::digest_serializable(request)?,
+        )
+        .map_err(|error| match error.code {
+            ErrorCode::IdConflict | ErrorCode::SourceIntegrity => unproven_agent_delete(),
+            _ => error,
+        })?
+        .ok_or_else(unproven_agent_delete)?;
+        if request.delete_remote
+            || request.artifacts.is_some()
+            || plan.plan_id != request.plan_id
+            || plan.items.is_empty()
+            || plan.truncated
+            || canonical::digest_serializable(&plan)? != *plan_digest
+            || response.plan_id != request.plan_id
+            || response.id.is_some()
+            || response.state.is_some()
+            || response.items.len() != plan.items.len()
+        {
+            return Err(unproven_agent_delete());
+        }
+        for (item, outcome) in plan.items.iter().zip(&response.items) {
+            if item.verdict != "safe"
+                || item.artifact.id != outcome.artifact_id
+                || outcome.outcome != "removed"
+                || confirmed_native_effects(
+                    item.native_cascade.as_deref().unwrap_or_default(),
+                    outcome,
+                )
+                .is_err()
+            {
+                return Err(unproven_agent_delete());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An apply can read back its exact workspace command even after a crash
@@ -3270,6 +3381,26 @@ fn transition_native_cascade_artifact(
     Ok(())
 }
 
+fn confirmed_native_effects<'a>(
+    cascade: &[CleanupNativeChild],
+    outcome: &'a CleanupItemOutcome,
+) -> Result<HashSet<&'a str>> {
+    let confirmed: HashSet<_> = outcome.native_effects.iter().map(String::as_str).collect();
+    if confirmed.len() != outcome.native_effects.len()
+        || confirmed
+            .iter()
+            .any(|id| !cascade.iter().any(|child| child.native_ref == *id))
+        || (outcome.outcome == "removed"
+            && cascade.iter().any(|child| {
+                !child.already_removed() && !confirmed.contains(child.native_ref.as_str())
+            }))
+        || (matches!(outcome.outcome.as_str(), "skipped" | "failed") && !confirmed.is_empty())
+    {
+        return Err(native_cascade_custody_changed());
+    }
+    Ok(confirmed)
+}
+
 fn settle_native_cascade(
     tx: &Transaction<'_>,
     principal: &str,
@@ -3304,19 +3435,7 @@ fn settle_native_cascade(
         return Err(native_cascade_custody_changed());
     }
     transition_native_cascade_artifact(tx, root, "unknown", "unknown")?;
-    let confirmed: HashSet<_> = outcome.native_effects.iter().map(String::as_str).collect();
-    if confirmed.len() != outcome.native_effects.len()
-        || confirmed
-            .iter()
-            .any(|id| !cascade.iter().any(|child| child.native_ref == *id))
-        || (outcome.outcome == "removed"
-            && cascade.iter().any(|child| {
-                !child.already_removed() && !confirmed.contains(child.native_ref.as_str())
-            }))
-        || (matches!(outcome.outcome.as_str(), "skipped" | "failed") && !confirmed.is_empty())
-    {
-        return Err(native_cascade_custody_changed());
-    }
+    let confirmed = confirmed_native_effects(cascade, outcome)?;
     // A transport or partial failure must never restore a possible effect.
     let refused = outcome.reason.as_deref() == Some(ErrorCode::NativeDeleteRefused.as_str());
     for child in cascade {
@@ -3722,9 +3841,10 @@ fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<
     // outcome is invented here, only the unusable plan row is deleted.
     let stranded = tx
         .execute(
-            "DELETE FROM cleanup_plans WHERE id IN (
+            &format!(
+                "DELETE FROM cleanup_plans WHERE id IN (
                  SELECT p.id FROM cleanup_plans p
-                 WHERE p.apply_id IS NOT NULL
+                 WHERE p.apply_id IS NOT NULL AND {UNBOUND_DELETE_PLAN}
                    AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.id = p.apply_id)
                    AND NOT EXISTS (
                        SELECT 1 FROM json_each(p.body, '$.items') i
@@ -3732,7 +3852,8 @@ fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<
                        WHERE json_extract(a.body, '$.state') = 'unknown'
                    )
                  ORDER BY p.id LIMIT ?1
-             )",
+             )"
+            ),
             [CLEANUP_PLAN_RECLAIM_BATCH],
         )
         .map_err(sql_error!())? as i64;

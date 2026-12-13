@@ -25,27 +25,22 @@ impl Router {
             .plan_agent_deletion(&agents, request.native_subtree)
             .await?;
         let mut store = self.inner.store.lock().await;
-        store.reserve_agent_delete(
+        let apply = store.reserve_agent_delete(
             &request.id,
             &request.agent,
             request.native_subtree_generation,
             &agents,
+            &plan,
             now_ms(),
         )?;
-        let apply = CleanupApplyRequest {
-            id: ulid::Ulid::generate().to_string(),
-            plan_id: plan.plan_id.clone(),
-            delete_remote: false,
-            artifacts: None,
-        };
-        let started = if plan.items.is_empty() {
-            Ok(None)
-        } else {
-            store
-                .retain_cleanup_plan("owner", &plan, now_ms())
-                .and_then(|()| store.begin_cleanup_apply("owner", &apply, now_ms(), false))
-                .map(|(_, response, attempt)| Some((response, attempt)))
-        };
+        let started = apply
+            .map(|apply| -> Result<_> {
+                store.retain_cleanup_plan("owner", &plan, now_ms())?;
+                let (_, response, attempt) =
+                    store.begin_cleanup_apply("owner", &apply, now_ms(), false)?;
+                Ok((apply, response, attempt))
+            })
+            .transpose();
         drop(store);
 
         // After reserving the write, settle the operation even if the client
@@ -53,7 +48,7 @@ impl Router {
         let router = self.clone();
         let outcome = tokio::spawn(async move {
             let result = async {
-                if let Some((mut response, _attempt)) = started? {
+                if let Some((apply, mut response, _attempt)) = started? {
                     router
                         .apply_cleanup_artifacts(
                             "owner",
@@ -62,14 +57,16 @@ impl Router {
                             &mut response,
                             CleanupApplyMode::AgentTree,
                         )
-                        .await?;
+                        .await
+                        // The attempt was already reserved. Losing settlement
+                        // cannot prove refusal or authorize another effect.
+                        .map_err(|error| error.with_code(ErrorCode::Unknown))?;
                     require_agent_delete_cleanup(&plan, &response)?;
                 }
                 router.inner.store.lock().await.finish_agent_delete(
                     &request.id,
                     &request.agent,
                     request.native_subtree_generation,
-                    &agents,
                     now_ms(),
                 )
             }

@@ -3,7 +3,7 @@ use super::*;
 use context::{UNDISPATCHED_SWARM_NOTE_SQL, withdraw_swarm_notes_tx};
 use eliot_core::ErrorCode;
 use eliot_core::NativeChildActivityState;
-use eliot_core::api::AgentTreeResponse;
+use eliot_core::api::{AgentTreeResponse, CleanupApplyRequest, CleanupPlan};
 
 fn delete_sql_error(error: rusqlite::Error, statement: &'static str) -> Error {
     if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
@@ -30,7 +30,7 @@ macro_rules! delete_db {
 #[derive(serde::Deserialize)]
 #[serde(from = "StoredAgentDeleteReceipt")]
 enum AgentDeleteReceipt {
-    Pending,
+    Pending(Value),
     Completed(AgentTreeResponse),
     Refused(Error),
 }
@@ -48,8 +48,13 @@ enum StoredAgentDeleteReceipt {
 #[derive(serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum AgentDeleteStage {
-    Pending,
-    Refused { error: AgentDeleteError },
+    Pending {
+        #[serde(default)]
+        binding: Value,
+    },
+    Refused {
+        error: AgentDeleteError,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -63,8 +68,8 @@ impl From<StoredAgentDeleteReceipt> for AgentDeleteReceipt {
         match receipt {
             StoredAgentDeleteReceipt::Completed(result) => Self::Completed(result),
             StoredAgentDeleteReceipt::Staged {
-                stage: AgentDeleteStage::Pending,
-            } => Self::Pending,
+                stage: AgentDeleteStage::Pending { binding },
+            } => Self::Pending(binding),
             StoredAgentDeleteReceipt::Staged {
                 stage: AgentDeleteStage::Refused { error },
             } => {
@@ -89,8 +94,8 @@ fn agent_delete_payload(agent: &str, native_subtree_generation: Option<i64>) -> 
     payload
 }
 
-fn agent_delete_pending_value() -> Value {
-    json!({"__eliot_agent_delete":{"state":"pending"}})
+fn agent_delete_pending_value(binding: &impl serde::Serialize) -> Value {
+    json!({"__eliot_agent_delete":{"state":"pending", "binding":binding}})
 }
 
 fn agent_delete_error_value(error: &Error) -> Value {
@@ -103,17 +108,6 @@ fn agent_delete_error_value(error: &Error) -> Value {
             }
         }
     })
-}
-
-fn agent_delete_replay_result(receipt: AgentDeleteReceipt) -> Result<AgentTreeResponse> {
-    match receipt {
-        AgentDeleteReceipt::Pending => Err(Error::new(
-            ErrorCode::Unknown,
-            "Agent deletion has an unsettled external cleanup receipt",
-        )),
-        AgentDeleteReceipt::Completed(value) => Ok(value),
-        AgentDeleteReceipt::Refused(error) => Err(error),
-    }
 }
 
 fn agent_delete_receipt_tx(
@@ -377,30 +371,25 @@ fn unknown_generations_drained(tx: &Transaction<'_>, agent: i64) -> Result<bool>
     Ok(true)
 }
 
-fn verify_agent_delete_snapshot(expected: &[Agent], current: &[Agent]) -> Result<()> {
-    let mut expected_ids = expected
+fn agent_delete_tree(agents: &[Agent]) -> Result<Vec<(i64, i64)>> {
+    let mut tree = agents
         .iter()
         .map(|agent| Ok((parse_agent_id(&agent.id)?, agent.generation)))
         .collect::<Result<Vec<_>>>()?;
-    let mut current_ids = current
-        .iter()
-        .map(|agent| Ok((parse_agent_id(&agent.id)?, agent.generation)))
-        .collect::<Result<Vec<_>>>()?;
-    expected_ids.sort_unstable();
-    current_ids.sort_unstable();
-    if expected_ids.windows(2).any(|pair| pair[0].0 == pair[1].0) || expected_ids != current_ids {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "Agent tree membership or generation changed since delete inspection",
-        ));
-    }
-    Ok(())
+    tree.sort_unstable();
+    Ok(tree)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AgentDeleteBinding {
+    tree: Vec<(i64, i64)>,
+    cleanup: cleanup::AgentDeleteCleanup,
 }
 
 impl Store {
     /// Read and preflight a tree before the manager plans external cleanup.
-    /// An exact completed write replays; a reserved write stays unknown until
-    /// the manager settles it.
+    /// A retry can only settle from the original reservation. It never plans
+    /// another cleanup, even when the retained evidence is incomplete.
     pub fn inspect_agent_delete(
         &mut self,
         id: &str,
@@ -408,22 +397,57 @@ impl Store {
         native_subtree_generation: Option<i64>,
         now: i64,
     ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
+        self.inspect_or_finish_agent_delete(id, agent, native_subtree_generation, now, true)
+    }
+
+    /// Only inspection may return an unreserved tree for planning. Both the
+    /// live finisher and exact-ID replay settle inside the same transaction.
+    fn inspect_or_finish_agent_delete(
+        &mut self,
+        id: &str,
+        agent: &str,
+        native_subtree_generation: Option<i64>,
+        now: i64,
+        allow_inspection: bool,
+    ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
         self.ensure_committed_reads()?;
         let payload = agent_delete_payload(agent, native_subtree_generation);
-        if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
-            return Ok((Some(agent_delete_replay_result(result)?), Vec::new()));
-        }
-        self.ensure_writer_healthy()?;
-
         let digest = canonical::digest(&payload)?;
+        // Completed reads remain available even when writes are faulted.
+        let preflight =
+            match replay_cleanup_write(&self.connection, "owner", id, "agent.delete", &digest)? {
+                Some(AgentDeleteReceipt::Completed(result)) => {
+                    return Ok((Some(result), Vec::new()));
+                }
+                Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
+                Some(AgentDeleteReceipt::Pending(_)) => false,
+                None => allow_inspection,
+            };
+        self.ensure_writer_healthy()?;
         let outcome = (|| {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if let Some(receipt) = agent_delete_receipt_tx(&tx, id, &digest)? {
-                return agent_delete_replay_result(receipt)
-                    .map(|result| (Some(result), Vec::new()));
+            match agent_delete_receipt_tx(&tx, id, &digest)? {
+                Some(AgentDeleteReceipt::Pending(binding)) => {
+                    let result = Self::finish_agent_delete_tx(
+                        tx,
+                        &self.write_faulted,
+                        id,
+                        agent,
+                        &digest,
+                        binding,
+                        now,
+                    )?;
+                    return Ok((Some(result), Vec::new()));
+                }
+                Some(AgentDeleteReceipt::Completed(result)) => {
+                    return Ok((Some(result), Vec::new()));
+                }
+                Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
+                None if !preflight => return Err(cleanup::unproven_agent_delete()),
+                None => {}
             }
             validate_id_age(id, now)?;
             let root = parse_agent_id(agent)?;
@@ -446,7 +470,7 @@ impl Store {
         if outcome.is_err() && !self.connection.is_autocommit() {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "Agent delete inspection rollback could not be verified",
+                "Agent deletion rollback could not be verified",
             ));
         }
         outcome
@@ -460,13 +484,14 @@ impl Store {
         agent: &str,
         native_subtree_generation: Option<i64>,
         expected: &[Agent],
+        plan: &CleanupPlan,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<Option<CleanupApplyRequest>> {
         self.ensure_committed_reads()?;
         let payload = agent_delete_payload(agent, native_subtree_generation);
         if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
             return match result {
-                AgentDeleteReceipt::Pending => Err(Error::new(
+                AgentDeleteReceipt::Pending(_) => Err(Error::new(
                     ErrorCode::Unknown,
                     "Agent deletion already has an unsettled external cleanup receipt",
                 )),
@@ -478,7 +503,7 @@ impl Store {
             };
         }
         self.ensure_writer_healthy()?;
-        let outcome = self.reserve_agent_delete_inner(id, agent, expected, now, &payload);
+        let outcome = self.reserve_agent_delete_inner(id, agent, expected, plan, now, &payload);
         self.fault_on_persistence_error(&outcome);
         if outcome.is_err() && !self.connection.is_autocommit() {
             return Err(Error::new(
@@ -494,9 +519,10 @@ impl Store {
         id: &str,
         agent: &str,
         expected: &[Agent],
+        plan: &CleanupPlan,
         now: i64,
         payload: &Value,
-    ) -> Result<()> {
+    ) -> Result<Option<CleanupApplyRequest>> {
         let digest = canonical::digest(payload)?;
         let tx = self
             .connection
@@ -504,7 +530,7 @@ impl Store {
             .map_err(sql_error!())?;
         if let Some(receipt) = agent_delete_receipt_tx(&tx, id, &digest)? {
             return match receipt {
-                AgentDeleteReceipt::Pending => Err(Error::new(
+                AgentDeleteReceipt::Pending(_) => Err(Error::new(
                     ErrorCode::Unknown,
                     "Agent deletion already has an unsettled external cleanup receipt",
                 )),
@@ -518,13 +544,26 @@ impl Store {
         validate_id_age(id, now)?;
         let root = parse_agent_id(agent)?;
         let (members, current) = current_agent_tree_tx(&tx, root, None, true)?;
-        verify_agent_delete_snapshot(expected, &current)?;
+        let tree = agent_delete_tree(expected)?;
+        if tree.windows(2).any(|pair| pair[0].0 == pair[1].0)
+            || tree != agent_delete_tree(&current)?
+        {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "Agent tree membership or generation changed since delete inspection",
+            ));
+        }
         prepare_delete_tree_tx(&tx, &members)?;
         tx.execute_batch("DELETE FROM deleted_agents; DELETE FROM deleted_commands;")
             .map_err(sql_error!())?;
-        let result = encode_json(&agent_delete_pending_value())?;
+        let binding = AgentDeleteBinding {
+            tree,
+            cleanup: cleanup::AgentDeleteCleanup::freeze(plan)?,
+        };
+        let result = encode_json(&agent_delete_pending_value(&binding))?;
         insert_write_tx(&tx, id, "owner", "agent.delete", &digest, &result, now)?;
-        commit_transaction(tx, &self.write_faulted)
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(binding.cleanup.into_request())
     }
 
     /// Finish a reserved delete after external cleanup. The retained write,
@@ -535,57 +574,37 @@ impl Store {
         id: &str,
         agent: &str,
         native_subtree_generation: Option<i64>,
-        expected: &[Agent],
         now: i64,
     ) -> Result<AgentTreeResponse> {
-        self.ensure_committed_reads()?;
-        let payload = agent_delete_payload(agent, native_subtree_generation);
-        if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
-            match result {
-                AgentDeleteReceipt::Pending => {}
-                AgentDeleteReceipt::Completed(result) => return Ok(result),
-                AgentDeleteReceipt::Refused(error) => return Err(error),
-            }
-        }
-        self.ensure_writer_healthy()?;
-        let outcome = self.finish_agent_delete_inner(id, agent, expected, now, &payload);
-        self.fault_on_persistence_error(&outcome);
-        if outcome.is_err() && !self.connection.is_autocommit() {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Agent deletion rollback could not be verified",
-            ));
-        }
-        outcome
+        self.inspect_or_finish_agent_delete(id, agent, native_subtree_generation, now, false)?
+            .0
+            .ok_or_else(cleanup::unproven_agent_delete)
     }
 
-    fn finish_agent_delete_inner(
-        &mut self,
+    fn finish_agent_delete_tx(
+        tx: Transaction<'_>,
+        write_faulted: &WriterFault,
         id: &str,
         agent: &str,
-        expected: &[Agent],
+        digest: &[u8],
+        pending: Value,
         now: i64,
-        payload: &Value,
     ) -> Result<AgentTreeResponse> {
-        let digest = canonical::digest(payload)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        match agent_delete_receipt_tx(&tx, id, &digest)? {
-            Some(AgentDeleteReceipt::Pending) => {}
-            Some(AgentDeleteReceipt::Completed(result)) => return Ok(result),
-            Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
-            None => {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "Agent deletion has no cleanup reservation",
-                ));
-            }
-        }
+        // A legacy pending marker has no binding and cannot authorize deletion.
+        let binding: AgentDeleteBinding = serde::Deserialize::deserialize(&pending)
+            .map_err(|_| cleanup::unproven_agent_delete())?;
+        binding.cleanup.require_settled(&tx)?;
         let root = parse_agent_id(agent)?;
-        let (members, current) = current_agent_tree_tx(&tx, root, None, false)?;
-        verify_agent_delete_snapshot(expected, &current)?;
+        let (members, current) =
+            current_agent_tree_tx(&tx, root, None, false).map_err(|error| match error.code {
+                ErrorCode::NotFound | ErrorCode::Busy | ErrorCode::StaleGeneration => {
+                    cleanup::unproven_agent_delete()
+                }
+                _ => error,
+            })?;
+        if binding.tree != agent_delete_tree(&current)? {
+            return Err(cleanup::unproven_agent_delete());
+        }
         delete_tree_tx(&tx, &members, &current, now)?;
         let result = AgentTreeResponse {
             agent: agent.to_owned(),
@@ -598,8 +617,8 @@ impl Store {
             AgentDeleteWriteResult {
                 result_json: &encode_json(&result)?,
                 id,
-                digest: &digest,
-                pending_json: &encode_json(&agent_delete_pending_value())?,
+                digest,
+                pending_json: &encode_json(&agent_delete_pending_value(&pending))?,
             },
         )
         .map_err(delete_sql_error!())?;
@@ -613,7 +632,7 @@ impl Store {
             if tx.is_autocommit()
                 && error.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation)
             {
-                self.write_faulted.defer_recovery();
+                write_faulted.defer_recovery();
                 return Err(sql_error!(error, "COMMIT").with_code(ErrorCode::Unknown));
             }
             return Err(delete_sql_error(error, sql_site!("COMMIT")));
@@ -639,8 +658,8 @@ impl Store {
             ));
         };
         match result {
-            AgentDeleteReceipt::Pending if error.code == ErrorCode::Unknown => return Ok(()),
-            AgentDeleteReceipt::Pending => {}
+            AgentDeleteReceipt::Pending(_) if error.code == ErrorCode::Unknown => return Ok(()),
+            AgentDeleteReceipt::Pending(_) => {}
             AgentDeleteReceipt::Completed(_) | AgentDeleteReceipt::Refused(_) => return Ok(()),
         }
         self.ensure_writer_healthy()?;
@@ -667,8 +686,8 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        match agent_delete_receipt_tx(&tx, id, &digest)? {
-            Some(AgentDeleteReceipt::Pending) => {}
+        let pending = match agent_delete_receipt_tx(&tx, id, &digest)? {
+            Some(AgentDeleteReceipt::Pending(binding)) => binding,
             Some(AgentDeleteReceipt::Completed(_) | AgentDeleteReceipt::Refused(_)) => {
                 return Ok(());
             }
@@ -678,7 +697,7 @@ impl Store {
                     "Agent deletion has no cleanup reservation to fail",
                 ));
             }
-        }
+        };
         let root = parse_agent_id(agent)?;
         if load_agent_by_num(&tx, root)?.is_none() {
             return Err(Error::new(
@@ -692,7 +711,7 @@ impl Store {
                 result_json: &encode_json(&agent_delete_error_value(error))?,
                 id,
                 digest: &digest,
-                pending_json: &encode_json(&agent_delete_pending_value())?,
+                pending_json: &encode_json(&agent_delete_pending_value(&pending))?,
             },
         )
         .map_err(sql_error!())?;

@@ -1319,8 +1319,16 @@ pub(super) fn prune_write_select(
                ))
                AND NOT (method = 'goal.round'
                         AND json_extract(result, '$.outcome') IS json_extract(:running_goal, '$'))
-               AND NOT (method = 'cleanup.apply' AND EXISTS(
-                   SELECT 1 FROM {plans} p WHERE p.apply_id=writes.id
+               AND NOT (method = 'agent.delete'
+                        AND json_extract(result,'$.__eliot_agent_delete.state') IS 'pending')
+               AND NOT (method = 'cleanup.apply' AND (
+                   EXISTS(SELECT 1 FROM {plans} p WHERE p.apply_id=writes.id)
+                   OR id IN (
+                       SELECT json_extract(result,'$.__eliot_agent_delete.binding.cleanup.request.id')
+                       FROM writes WHERE method='agent.delete'
+                         AND json_extract(result,'$.__eliot_agent_delete.state')='pending'
+                         AND json_type(result,'$.__eliot_agent_delete.binding.cleanup.request.id')='text'
+                   )
                ))
                AND NOT (method = 'cleanup.apply_all' AND (
                    json_extract(result, '$.state') IS 'running'
