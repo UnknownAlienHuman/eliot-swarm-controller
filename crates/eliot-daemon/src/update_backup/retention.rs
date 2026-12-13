@@ -166,15 +166,19 @@ pub(crate) fn sweep_runtime_retention(
         return Ok(());
     }
     let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
-    let _operator = match DataDir::open_existing(root)?.acquire_operator_lock(true) {
-        Ok(lock) => lock,
-        Err(error) if error.code == ErrorCode::OperatorBusy => return Ok(()),
-        Err(error) => return Err(error),
-    };
+    // Discovery only selects candidates. Recheck custody under a fresh transition
+    // lock for each unit, leaving the operator free between removals.
     let entries = retention_entries(&plugins, after.as_deref())?;
-    *after = entries.journal.as_ref().map(|(name, _)| name.clone());
-    observation.journal.clone_from(after);
+    let try_operator = || match crate::platform::data_dir::lock_transition(root) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.code == ErrorCode::OperatorBusy => Ok(None),
+        Err(error) => Err(error),
+    };
     let result = if let Some((name, last_part)) = entries.journal {
+        let Some(_operator) = try_operator()? else {
+            return Ok(());
+        };
+        *after = Some(name.clone());
         settle_journal_retention(
             root,
             &plugins,
@@ -185,15 +189,21 @@ pub(crate) fn sweep_runtime_retention(
             policy,
         )
     } else {
+        *after = None;
         Ok(())
     };
+    observation.journal.clone_from(after);
     #[cfg(windows)]
-    if !entries.temps.is_empty() {
-        let parent = std::sync::Arc::new(crate::platform::script_file::Directory::open(&plugins)?);
+    {
         // A refused record must not strand unrelated scratch. Report the first
         // failure with its own binding and retry surviving records next pass.
         let mut failure = None;
         for name in entries.temps {
+            let Some(_operator) = try_operator()? else {
+                break;
+            };
+            let parent =
+                std::sync::Arc::new(crate::platform::script_file::Directory::open(&plugins)?);
             let mut target = None;
             if let Err(error) = settle_runtime_temp(&parent, &name, store, &mut target, remove_temp)
                 && failure.is_none()
