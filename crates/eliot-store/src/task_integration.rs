@@ -2329,19 +2329,28 @@ pub(crate) fn queued_publication_blocker_on(
     if step.is_some() {
         return Ok(step);
     }
-    let head: Option<(String, String)> = db!(conn
+    let head: Option<(String, String, Option<String>)> = db!(conn
         .query_row(
-            "SELECT t.id,t.status FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+            "SELECT t.id,t.status,json_extract(m.text,'$.reason')
+             FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             LEFT JOIN messages m ON m.thread='task:' || t.id AND m.recipient=0
+               AND m.owner_wait_closed_at IS NULL
              WHERE p.repo_common_dir=?1 AND t.status IN ('queued','review') AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket,t.id LIMIT 1",
             [&repository],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional());
-    if let Some((head, status)) = head
+    if let Some((head, status, reason)) = head
         && head != task
     {
+        if reason.as_deref() == Some("integration_workflow_changed") {
+            return Ok(Some(format!(
+                "This repository's publication queue is waiting for the Owner to re-admit Task {head} \
+                 after a workflow change. See that Task's owner action."
+            )));
+        }
         return Ok(Some(format!(
             "Waiting behind Task {head} ({status}) at the head of this repository's publication queue."
         )));
@@ -2406,10 +2415,18 @@ fn verify_admission(
         ));
     }
     verify_publication_target(conn, &summary.project_id, transport)?;
-    let (workflow_rev, workflow) = accepted_task_workflow(conn)?;
+    let (workflow_rev, mut workflow) = accepted_task_workflow(conn)?;
     if workflow_rev != candidate.workflow_rev {
         let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
-        let compatible = pinned.is_some_and(|pinned| {
+        let compatible = pinned.is_some_and(|mut pinned| {
+            // Resource reservations affect scheduling only. Compare every other field by default.
+            for check in pinned
+                .checks
+                .values_mut()
+                .chain(workflow.checks.values_mut())
+            {
+                check.exclusive = None;
+            }
             pinned.checks == workflow.checks
                 && pinned.review == workflow.review
                 && pinned.merge == workflow.merge

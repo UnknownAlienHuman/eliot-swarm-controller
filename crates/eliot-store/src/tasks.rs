@@ -3522,10 +3522,8 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             ),
         ),
         "integration_workflow_changed" => (
-            "Swarm will recheck whether the current publication policy can use the existing evidence.",
-            Some(
-                "Restore the prior check/review policy or re-admit the work for checks and review under the new policy.",
-            ),
+            "This Task is still queued. Its evidence no longer matches the workflow, so this repository's FIFO queue is waiting.",
+            None,
         ),
         "integration_hardened_forge_steps" => (
             "Swarm will recheck the project publication policy.",
@@ -4008,7 +4006,19 @@ pub(super) fn task_owner_wait_on(
             wait.owner_action = None;
         }
     }
-    if reason == "infra:cloud_import" {
+    if reason == "integration_workflow_changed" {
+        let rev: i64 = db!(
+            conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
+                .get(0))
+        );
+        wait.owner_action = Some(format!(
+            "Restore a compatible workflow or re-admit this queued Task for fresh checks and review. \
+             To re-admit, run `swarm task stop --task-id {task} --expected-rev {rev} --reason readmit` to release its FIFO ticket. \
+             Wait for blocked:owner_stop before editing. Save the full definition from `swarm task get --task-id {task} --section definition` (the text field) as task.json. \
+             Run `swarm task edit --task-id {task} --expected-rev {rev} --definition task.json` to invalidate the old result. \
+             Use the applied revision in `swarm task resume --task-id {task} --expected-rev <new-rev>` to return the Task to Ready."
+        ));
+    } else if reason == "infra:cloud_import" {
         wait.next_at_ms = db!(conn
             .query_row(
                 "SELECT rr.next_poll_at_ms FROM tasks t JOIN task_remote_runtimes rr
