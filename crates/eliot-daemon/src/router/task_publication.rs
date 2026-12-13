@@ -1008,14 +1008,14 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         rebuild: &IntegrationRebuildInput,
-        work: TaskCheckStep,
+        mut work: TaskCheckStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
         if let TaskCheckStep::Run(run) = &work
             && run.running
         {
             if let Some(outcome) = self.recover_frozen_check(run).await? {
-                let events = self.inner.store.lock().await.settle_integration_check(
+                let (events, _) = self.inner.store.lock().await.settle_integration_check(
                     &step.id,
                     run,
                     outcome,
@@ -1025,93 +1025,125 @@ impl Router {
             }
             return Ok(false);
         }
-        // A retained CheckRun is reconciled first. Starting further work still
-        // requires the selected target and publication admissions to be current.
-        self.inner
-            .store
-            .lock()
-            .await
-            .begin_integration_preparation(&step.id, now_ms())?;
-        let Some(scan) = self
-            .scan_integration_range(
-                step,
-                &rebuild.base,
-                &rebuild.tree,
-                &rebuild.commit,
-                None,
-                shutdown.clone(),
-            )
-            .await?
-        else {
-            return if *shutdown.borrow() {
-                Ok(false)
-            } else {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-                    .map(|()| false)
-            };
-        };
-        match work {
-            TaskCheckStep::Run(mut run) => {
-                let Some(outcome) = self
-                    .execute_frozen_check(
-                        CheckPhase::Rebuild(&step.id),
-                        &mut run,
-                        FrozenCheckInput {
-                            checkout: &step.transport.canonical_checkout,
-                            common_dir: &step.transport.common_dir,
-                            base: &rebuild.base,
-                            tree: &rebuild.tree,
-                            commit: &rebuild.commit,
-                        },
-                        shutdown,
-                    )
-                    .await?
-                else {
-                    return Ok(false);
-                };
-                let events = self.inner.store.lock().await.settle_integration_check(
-                    &step.id,
-                    &run,
-                    outcome,
-                    now_ms(),
-                )?;
-                self.publish_locked(&events);
+        // At most one extra ready check on this repository worker turn.
+        for allow_followup in [true, false] {
+            if publication_stopping(&shutdown) {
+                return Ok(false);
             }
-            TaskCheckStep::Empty => {
-                let events = self.inner.store.lock().await.finish_integration_rebuild(
-                    &step.id,
-                    &scan,
-                    now_ms(),
-                )?;
-                let rebuilt_ready = events.iter().any(|event| {
-                    committed_rebuild_for(event, &step.id, &step.candidate.author.task, rebuild)
-                });
-                self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
-                return Ok(rebuilt_ready);
-            }
-            TaskCheckStep::Rejected(_) => {
-                self.finish_publication(
+            // A retained CheckRun is reconciled first. Starting further work still
+            // requires the selected target and publication admissions to be current.
+            self.inner
+                .store
+                .lock()
+                .await
+                .begin_integration_preparation(&step.id, now_ms())?;
+            let Some(scan) = self
+                .scan_integration_range(
                     step,
-                    IntegrationOutcome::Rejected,
-                    Some(&rebuild.base),
-                    true,
+                    &rebuild.base,
+                    &rebuild.tree,
+                    &rebuild.commit,
+                    None,
+                    shutdown.clone(),
                 )
-                .await?;
+                .await?
+            else {
+                return if *shutdown.borrow() {
+                    Ok(false)
+                } else {
+                    self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                        .await
+                        .map(|()| false)
+                };
+            };
+            match work {
+                TaskCheckStep::Run(mut run) => {
+                    let Some(outcome) = self
+                        .execute_frozen_check(
+                            CheckPhase::Rebuild(&step.id),
+                            &mut run,
+                            FrozenCheckInput {
+                                checkout: &step.transport.canonical_checkout,
+                                common_dir: &step.transport.common_dir,
+                                base: &rebuild.base,
+                                tree: &rebuild.tree,
+                                commit: &rebuild.commit,
+                            },
+                            shutdown.clone(),
+                        )
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    let mut store = self.inner.store.lock().await;
+                    let (events, passed) =
+                        store.settle_integration_check(&step.id, &run, outcome, now_ms())?;
+                    self.publish_locked(&events);
+                    if allow_followup && passed && !publication_stopping(&shutdown) {
+                        let current = match store.integration_step(&step.id) {
+                            Ok(current) => current,
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::NotFound | ErrorCode::StaleSubject
+                                ) =>
+                            {
+                                return Ok(false);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if current.id == step.id
+                            && current.phase == IntegrationPhase::MergeTestSending
+                            && current.candidate == step.candidate
+                            && current.transport == step.transport
+                            && !current.origin_wait_expired
+                            && !current.access_unknown
+                            && current.rebuild.as_ref() == Some(rebuild)
+                        {
+                            let next = store.integration_check_work(&current.id)?;
+                            if matches!(&next, TaskCheckStep::Run(next) if !next.running) {
+                                work = next;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                TaskCheckStep::Empty => {
+                    let events = self.inner.store.lock().await.finish_integration_rebuild(
+                        &step.id,
+                        &scan,
+                        now_ms(),
+                    )?;
+                    let rebuilt_ready = events.iter().any(|event| {
+                        committed_rebuild_for(event, &step.id, &step.candidate.author.task, rebuild)
+                    });
+                    self.publish_locked(&events);
+                    self.cleanup_publication_view(&step.id);
+                    return Ok(rebuilt_ready);
+                }
+                TaskCheckStep::Rejected(_) => {
+                    self.finish_publication(
+                        step,
+                        IntegrationOutcome::Rejected,
+                        Some(&rebuild.base),
+                        true,
+                    )
+                    .await?;
+                }
+                TaskCheckStep::Missing(detail) => {
+                    let detail = self.secret_policy_snapshot().redact_bounded(&detail, 4096);
+                    let events = self.inner.store.lock().await.settle_task_integration(
+                        &step.id,
+                        IntegrationOutcome::Unexpected,
+                        Some(&rebuild.base),
+                        Some(&detail),
+                        now_ms(),
+                    )?;
+                    self.publish_locked(&events);
+                    self.cleanup_publication_view(&step.id);
+                }
             }
-            TaskCheckStep::Missing(detail) => {
-                let detail = self.secret_policy_snapshot().redact_bounded(&detail, 4096);
-                let events = self.inner.store.lock().await.settle_task_integration(
-                    &step.id,
-                    IntegrationOutcome::Unexpected,
-                    Some(&rebuild.base),
-                    Some(&detail),
-                    now_ms(),
-                )?;
-                self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
-            }
+            break;
         }
         Ok(false)
     }
