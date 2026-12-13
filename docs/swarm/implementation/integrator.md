@@ -15,7 +15,8 @@
 - Доказательство merge — достижимость IntegrationStep.new_oid (фактически отправленного squash-коммита) из origin/main (merge-base --is-ancestor); трейлеры Swarm-Task/Swarm-Gen — только индекс.
 - Write the public action on the first line of an explicit Goal. Its first sentence supplies the subject if safe and within 72 characters. Otherwise use the checked paths, then the file count for long paths, credentials or control characters, and generic wording for an empty diff. Never truncate the subject.
 - At squash, Store revalidates admission and reads the matching definition, required checks and accepted executor submission. Rebuilds preserve `tasks.done_seq` and the Task, revision, generation and Attempt fence. Retention protects that event while the change awaits publication. The body includes the file count and check summary even if older retention already removed the submission.
-- Redact the full executor result and screen its lines, the Goal sentence and check names for local identity, credentials and private forms. Preserve public result paragraphs. Count rejected checks in aggregate. Keep private launch prompts and source requests out of public prose. Only issue numbers are extracted from the request, criteria and constraints. Each distinct `issue #N` there, in the Goal or in the result contributes a `Closes #N` line.
+- Redact the full executor result and screen its lines, the Goal sentence and check names for local identity, credentials and private forms. Preserve public result paragraphs. Count rejected checks in aggregate. Keep private launch prompts and source requests out of public prose. Only issue numbers may be extracted from the request, criteria and constraints.
+- At squash, render issue mentions as plain references. Only an explicit `Closes #N` or `Fixes #N` directive at the start of a line or clause in the admitted Goal or criteria authorizes one closing line for that exact issue. Quoted examples, source requests, constraints, executor prose, check names and paths cannot authorize closure.
 - Betterleaks v2 scans the exact outgoing commit patch and frozen title/description under the same frozen executable, rules, and scan configuration. The title and description are supplied on scanner stdin. The clean receipt is bound to the outgoing OID and is required before publication. Rebuilds and retries scan their own exact outgoing OID and text.
 - PR create and update use the exact title and description recovered from `IntegrationStep.new_oid`. The journal stores that complete text with the operation marker and Candidate digest before the API effect.
 - Before sending a main push, prove locally with `git merge-base --is-ancestor <old_oid> <new_oid>` that the recorded update is a fast-forward. A failed ancestry check stops the step before sending. Recheck rev, gen and owner controls, then use `--force-with-lease=refs/heads/main:<old_oid>` for the server-enforced expected-old update. Main history must never be rewritten.
@@ -25,6 +26,17 @@
 - Команды проверок берутся из main и work-truth.git, а не из ветки агента.
 
 **Зависит от.** [store.md](store.md), [automata.md](automata.md) (IntegrationStep, переходы integrating), [security.md](security.md) (режимы и секреты), [github.md](plugins/github.md) (owner credential или App), [checks.md](plugins/checks.md).
+
+**Issue closure verification (#2303, 2026-12-13).** In a temporary Git repository, the integrator’s prepared squash message and the PR body built from the same commit agreed on every closing target.
+
+| Input | Closing targets at `f2f24e5a1` | Closing targets at `e4620fea7` | Text observed on both surfaces at `e4620fea7` |
+| --- | --- | --- | --- |
+| Criterion `C1: Closes #7` | None | #7 | `Closes #7` once |
+| Goal `Related issue #8` | #8 | None | `Related issue #8` |
+| Executor result `Closes #9` | #9 | None | `Refs #9` |
+| Task #2303 goal and criteria | #8, #2303 | #2303 | `Closes #2303` once, plain references to #7, #8 and #9 |
+
+Rereading each OID after changing the in-memory goal returned identical commit bytes. The run made no GitHub mutations.
 
 **Статус.** Журнал с чтением origin проверялся в прежнем прототипе; целевое доказательство через достижимость OID и настоящий GitHub ещё требуют прогона. Подробности — [STATUS.md](../STATUS.md).
 
