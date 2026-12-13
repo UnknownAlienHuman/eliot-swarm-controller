@@ -1081,11 +1081,13 @@ fn delete_tree_tx(
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
     delete_db!(cleanup::delete_agent_tree_artifacts_tx(tx));
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
-    delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));
-    delete_db!(tx.execute(
-        "DELETE FROM git_checkpoint_restore_points WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    if !retention::restore_needs_refs(tx)? {
+        delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));
+        delete_db!(tx.execute(
+            "DELETE FROM git_checkpoint_restore_points WHERE agent IN (SELECT id FROM deleted_agents)",
+            []
+        ));
+    }
     delete_db!(work_truth::delete_agent_tree_git_work_tasks_tx(tx));
     delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(coordination::delete_agent_tree_messages(tx));

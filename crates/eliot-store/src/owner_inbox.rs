@@ -11,6 +11,9 @@ use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod legacy_restore;
+use legacy_restore::project_legacy_restores;
+
 pub(super) trait OwnerInboxItemSink {
     fn push(&mut self, item: OwnerInboxItem);
 }
@@ -197,6 +200,7 @@ pub(super) fn project_into(
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
+    project_legacy_restores(connection, now, items, None)?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
     project_repeated_failures(connection, now, items, None)?;
     if let Some(item) = artifact_capacity_item(connection)? {
@@ -218,6 +222,13 @@ pub(crate) fn project_item(
     subject: &str,
     now: i64,
 ) -> eliot_core::Result<Option<OwnerInboxItem>> {
+    if kind == OwnerInboxKind::WorkNotInGit
+        && let Some(id) = subject.strip_prefix("checkpoint.restore:")
+    {
+        let mut items = Vec::new();
+        project_legacy_restores(db, now, &mut items, Some(id))?;
+        return Ok(items.pop());
+    }
     if kind == OwnerInboxKind::Stuck
         && let Some(cause) = subject.strip_prefix("repeat:")
     {

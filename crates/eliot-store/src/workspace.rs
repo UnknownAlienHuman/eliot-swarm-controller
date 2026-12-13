@@ -4,6 +4,7 @@ use eliot_core::ErrorCode;
 mod actions;
 mod checkout;
 mod git_effect;
+mod legacy_restore;
 mod persistence;
 mod preparation;
 mod queries;
@@ -15,6 +16,7 @@ pub(super) use git_effect::{
     preserve_native_git_write_marker, preserve_workspace_stop_id,
     preserve_worktree_creation_identity,
 };
+pub(super) use legacy_restore::{reconcile_checkpoint_restores, restore_reservation};
 pub(super) use persistence::{
     admit_workspace_preparation, delete_agent_tree_workspaces_tx, persist_workspace,
     reconcile_no_write_removal_tx, record_work_commit_outcome_tx, resolve_legacy_removal_tx,

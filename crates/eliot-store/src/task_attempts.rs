@@ -4918,7 +4918,11 @@ pub(super) mod runtime {
             .as_ref()
             .and_then(|workspace| workspace.preparation.as_ref())
         {
-            crate::cleanup::require_cache_workspace_unreserved(tx, &preparation.worktree_path)?;
+            crate::cleanup::require_workspace_unreserved(
+                tx,
+                &preparation.worktree_path,
+                Some(&preparation.repo_common_dir),
+            )?;
         }
         let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
@@ -5155,7 +5159,7 @@ mod workspaces {
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
-            crate::cleanup::require_cache_workspace_unreserved(tx, &input.worktree_path)?;
+            crate::cleanup::require_workspace_unreserved(tx, &input.worktree_path, Some(&input.repo_common_dir))?;
             let launch = if intent.attempt.role == AttemptRole::Executor {
                 workspace_binding_on(tx, scope)?
             } else {
@@ -5675,7 +5679,11 @@ mod workspaces {
             .as_ref()
             .and_then(|workspace| workspace.preparation.as_ref())
         {
-            crate::cleanup::require_cache_workspace_unreserved(conn, &preparation.worktree_path)?;
+            crate::cleanup::require_workspace_unreserved(
+                conn,
+                &preparation.worktree_path,
+                Some(&preparation.repo_common_dir),
+            )?;
         }
         let state = conn
         .query_row(

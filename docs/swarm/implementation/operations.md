@@ -89,7 +89,7 @@ Context-note cursor подтверждает обработку факта по�
 - `swarm usage --task TASK` and Fluent Task detail show recent turns per retained Attempt, its recorded active wall time, and native child turns linked to the parent turn. Task detail reads a committed snapshot on a read-only connection. The usage summary covers the displayed Attempt turns and labels its scope when earlier turns are omitted. Token subtotals sum reported values. Billed USD and estimated USD appear separately. Missing USD evidence and unresolved turns leave the complete USD amount unknown. A resumed Attempt keeps its accounting, while replacement Attempts and split children keep their own ledgers. Agent, project and tree usage reads show recent turns by Agent and include registered native children. Codex child model evidence comes from its own session's exact turn record or a reroute notification for that child turn. Missing model and token evidence stays unknown. Input, cache and reasoning counters retain their native attribution and may overlap.
 - A late turn report adds evidence to the exact original source and turn after its terminal receipt, including the frozen revision for Task receipts. A provider charge stays in its original unit. A Task Runtime's own turn can show an estimate from its frozen route price when no provider charge was reported. Native child charges use the child's reported evidence.
 - `swarm task get --task-id TASK --section detail` and Fluent Task detail show retained Attempt history, native turn and source receipts, and the Stop scope and exact OIDs recorded for stop-time WIP. The bounded read reports truncation.
-- Removing the legacy reset controller did not settle retained reset intents. Current startup no longer supplies that controller's former reset gate; a successful boot does not prove that an interrupted apply completed. Existing unfinished resets require a compatibility/recovery path tied to their original decision and checkout before writes resume. Keep this separate from normal Task worktree operation; new work uses the Task and Git lifecycle rather than reviving legacy reset automation.
+- For inherited checkpoint reservations see [Legacy checkpoint recovery](#legacy-checkpoint-recovery).
 - Хранение: Event — 30 дней; Stop, Verdict и Gate — без срока; Delivery в финале — 7 дней; id внешних вызовов — 7 дней, повтор отсутствующего receipt старше окна получает id\_expired, а не исполняется заново. Точный сохранённый receipt продолжает readback исхода. При миграции Store отсутствующий id из прежнего окна остаётся fenced, а retention watermark движется только вперёд вместе с удалением receipt, поэтому откат системных часов не оживляет удалённый id. Pending trigger сохраняет необходимые source/definition и admission receipt до разрешения по config.md; runtime journal ограничен по байтам и кадрируется с CRC. Обрезается только структурно неполный последний кадр; полный кадр с ошибкой CRC/sequence требует recovery, не молчаливого пропуска. При переполнении CLI агента получает ошибку, а не ложный успех. Формат Store/control.log и восстановление полного диска — [store.md](store.md), runtime journal — [runtime.md](runtime.md).
 - `swarm maintenance run` applies the bounded retention pass now and reports pruned counts (owner only).
 - Store retention cadence does not require a full private Git collection. P7b3 keeps work-truth GC under its existing owner and exclusive lane, with threshold-based explicit Git maintenance and a bounded cadence; no-detach keeps that lane tied to the actual process. Its maintenance invocation must override the normal gc.auto=0 suppression deliberately, while ordinary Git calls keep it. Object expiry respects retained refs and recovery obligations; an empty SQLite retention pass does not itself justify gc --prune=now.
@@ -243,7 +243,33 @@ Worktree-private refs, unverified work, and transferred custody keep the
 checkout. Removal uses the existing worktree receipt and leaves branch refs
 and Agent history available.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. Legacy reset settlement and its startup check were retired; current startup does not prove that old reset intents are drained. P9c verifies supported upgrade/rollback paths and resolves remaining obligations under their original checkout identity, without new reset admission. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview; P7b1 removes only its periodic discovery, keeping explicit preview and disk-pressure reclamation. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview; P7b1 removes only its periodic discovery, keeping explicit preview and disk-pressure reclamation. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
+
+#### Legacy checkpoint recovery
+
+The Owner inbox lists each pending `checkpoint.restore:<id>`. Preserve the private checkpoint refs, Store, WAL, and checkout before recovery. Versions before 127 have no intent table. Version 127 added the original checkout and Git common directory, and 128 added namespace and custody error fields. An unbound pending receipt remains Unknown without reserving a guessed path. Both applying states fence the original checkout, its ancestors and descendants, and Git writers sharing its common directory. Before rolling back to a release without this gate, verify that its Store has no unresolved reservations before opening dispatch.
+
+A copy can predate later file or index changes (see #2218, legacy writer at 8d2660f3). Never replay the restore. On writable open, Workspace releases only a matching original success with no outstanding custody evidence. It reconstructs the old request digest using the retained ref, Agent, generation and checkout. A different path spelling can prevent proof. Keep the reservation if evidence is missing or contradictory.
+
+For a snapshot taken before completion, prefer the complete matching Store and WAL. To recover one missing outcome, stop the daemon and verify the original writer has exited, the exact checkout and common directory still identify the original worktree, and its HEAD, index and files agree with the retained checkpoint and later successful receipt. Use an offline **copy** of the upgraded Store. Attach the verified later Store snapshot with its WAL as read-only `proof` and bind the original `:id`, `:workspace` and `:common_dir` exactly. In an immediate transaction run the following statement.
+
+```sql
+UPDATE main.writes AS w SET result = s.result
+FROM proof.writes AS s, main.checkpoint_restore_intents AS r
+WHERE w.id = :id AND w.principal = 'owner' AND w.method = 'checkpoint.restore'
+  AND w.result = 'null' AND r.id = w.id
+  AND r.workspace = :workspace AND r.common_dir = :common_dir
+  AND r.writer_boot IS NULL AND r.writer_identity IS NULL
+  AND r.writer_namespace IS NULL AND r.custody_error IS NULL
+  AND s.id = w.id AND s.principal = w.principal AND s.method = w.method
+  AND s.payload_digest = w.payload_digest AND s.created_at = w.created_at
+  AND json_type(s.result, '$.Ok') = 'object'
+  AND NOT EXISTS (SELECT 1 FROM proof.checkpoint_restore_intents WHERE id = w.id)
+  AND (SELECT id FROM main.store_identity WHERE singleton = 1)
+    = (SELECT id FROM proof.store_identity WHERE singleton = 1);
+```
+
+Require exactly one changed row and successful integrity and foreign-key checks before committing the copy. Reopen it through the writable Store and check that only the intended reservation cleared and the original result remains. If any check fails, discard the candidate and retain the original evidence. Follow normal Store recovery and journal verification before returning to service. Never edit a signed backup, clear custody fields or drop an intent by hand.
 
 ### Рестарт, обновление, откат, упаковка
 

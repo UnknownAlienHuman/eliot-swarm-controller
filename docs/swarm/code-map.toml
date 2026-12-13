@@ -5216,6 +5216,24 @@ edits = [{ stage = 2, what = "Keep the keyset and exact Agent-generation binding
 take = "Keep paged reads of retained Agent work bindings."
 
 [[entry]]
+path = "crates/eliot-store/src/owner_inbox/legacy_restore.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Project inherited checkpoint obligations from their original receipts."
+why = "The Owner needs to distinguish scoped reservations from unbound Unknown outcomes."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/workspace/legacy_restore.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Fence inherited restores and settle exact original successes on writable open."
+why = "Supported Store upgrades retain checkpoint reservations across writer retirement."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/workspace.rs"
 fate = "keep"
 stage = 0

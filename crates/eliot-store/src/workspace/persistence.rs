@@ -426,6 +426,7 @@ pub(crate) fn admit_workspace_preparation(
             Some(naming) => finalize_generated_naming(tx, input, &agent.id, naming)?,
             None => (input.requested_branch.clone(), input.worktree_path.clone()),
         };
+        cleanup::require_workspace_unreserved(tx, &worktree_path, Some(&input.repo_common_dir))?;
         let branch_reserved = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspaces
@@ -486,6 +487,11 @@ pub(crate) fn admit_workspace_preparation(
         }
         events.push(workspace_event(tx, &workspace, now)?);
     } else if let Some(mut workspace) = load_workspace(tx, agent_num)? {
+        cleanup::require_workspace_unreserved(
+            tx,
+            &workspace.worktree_path,
+            Some(&workspace.repo_common_dir),
+        )?;
         if workspace.phase != WorkspacePhase::Ready
             || workspace_cancel_requested(&workspace)
             || workspace.target_generation != agent.generation

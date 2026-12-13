@@ -472,6 +472,7 @@ impl Store {
             )
             .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;
+        workspace::reconcile_checkpoint_restores(&mut store)?;
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)
     }

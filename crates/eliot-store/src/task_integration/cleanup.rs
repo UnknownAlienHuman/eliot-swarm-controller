@@ -809,13 +809,17 @@ fn cancel_unstarted_cleanup_tx(
 }
 
 fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) -> Result<()> {
-    let workspace = &step
+    let preparation = step
         .workspace
         .preparation
         .as_ref()
-        .ok_or_else(cleanup_integrity)?
-        .worktree_path;
-    crate::cleanup::require_cache_workspace_unreserved(tx, workspace)?;
+        .ok_or_else(cleanup_integrity)?;
+    let workspace = &preparation.worktree_path;
+    crate::cleanup::require_workspace_unreserved(
+        tx,
+        workspace,
+        Some(&preparation.repo_common_dir),
+    )?;
     crate::work_truth::require_workspace_agents_idle(tx, workspace, None)?;
     if Store::has_open_git_sources_within_on(tx, workspace)? {
         return Err(Error::new(

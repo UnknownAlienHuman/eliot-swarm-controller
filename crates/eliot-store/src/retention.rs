@@ -1301,6 +1301,27 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
 const WRITE_INCLUDED: &str = "method NOT LIKE 'inference.%'";
 
+// The original writer stored JSON null before applying. A missing intent
+// cannot supply a checkout for this receipt or turn it into a known failure.
+pub(super) const UNKNOWN_RESTORE: &str = "method = 'checkpoint.restore' AND CASE
+    WHEN NOT json_valid(result) THEN 1
+    ELSE json_type(result) = 'null' OR json_extract(result, '$.Err.code') IS 'unknown' END";
+
+pub(super) fn restore_needs_refs(db: &Connection) -> Result<bool> {
+    // The old receipt stores only a digest of the request.
+    // Restoring into another checkout was legal. Preserve candidate refs
+    // without retaining the deleted Agent or blocking unrelated worktrees.
+    db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM checkpoint_restore_intents)
+            OR EXISTS(SELECT 1 FROM writes WHERE principal='owner' AND {UNKNOWN_RESTORE})"
+        ),
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 fn has_retention_table(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
@@ -1331,6 +1352,7 @@ pub(super) fn prune_write_select(
     format!(
         "SELECT id FROM writes WHERE {WRITE_AGE}
                AND {WRITE_INCLUDED}
+               AND NOT ({UNKNOWN_RESTORE})
                AND NOT EXISTS (SELECT 1 FROM launch_intents q WHERE q.id = writes.id)
                {trigger_pin}
                {restore_pin}
@@ -1444,9 +1466,9 @@ mod legacy_restore_receipt_tests {
             2
         );
 
-        // Old read-only snapshots lack the legacy table.
+        // Even without the legacy table a pending receipt stays unscoped Unknown.
         db.execute_batch("DROP TABLE checkpoint_restore_intents;")
             .unwrap();
-        assert_eq!(preview(&db), ["restore-finished", "restore-pending"]);
+        assert_eq!(preview(&db), ["restore-finished"]);
     }
 }

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 mod reservations;
 pub(crate) use reservations::{
-    CacheWorkspaceSlot, cache_workspace_slot, require_cache_workspace_unreserved,
+    CacheWorkspaceSlot, cache_workspace_slot, require_workspace_unreserved,
 };
 
 type ReservedCleanup = (CleanupPlan, CleanupApplyResponse, Option<Arc<Vec<String>>>);
@@ -2738,7 +2738,11 @@ impl Store {
         }
         for (index, item) in plan.items.iter().enumerate() {
             if attempted(item)
-                && let Err(error) = require_cache_workspace_unreserved(&tx, &item.artifact.path)
+                && let Err(error) = require_workspace_unreserved(
+                    &tx,
+                    &item.artifact.path,
+                    item.artifact.git.as_ref().map(|git| git.common.as_str()),
+                )
             {
                 if !automatic || error.code != ErrorCode::Busy {
                     return Err(error);

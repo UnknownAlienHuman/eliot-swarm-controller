@@ -48,7 +48,6 @@ fn migration_helper(path: &str, function: &str) -> bool {
 fn without_writer(table: &str) -> Option<&'static str> {
     match table {
         "git_checkpoint_intents"
-        | "checkpoint_restore_intents"
         | "agent_result_reads"
         | "assignment_waits"
         | "paused_assignment_timers"

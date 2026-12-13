@@ -81,6 +81,9 @@ pub(crate) fn repo_git_write_conflicts_tx(
     command_id: &str,
     common_dir: &str,
 ) -> Result<bool> {
+    if workspace::restore_reservation(tx, None, Some(common_dir))?.is_some() {
+        return Ok(true);
+    }
     let current_rowid: i64 = if command_id.is_empty() {
         // An event-driven writer starts behind already-admitted Git commands.
         i64::MAX

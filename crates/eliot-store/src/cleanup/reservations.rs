@@ -32,10 +32,17 @@ pub(crate) fn cache_workspace_slot(connection: &Connection) -> Result<CacheWorks
     Ok(slot)
 }
 
-pub(crate) fn require_cache_workspace_unreserved(
+pub(crate) fn require_workspace_unreserved(
     connection: &Connection,
     path: &str,
+    common_dir: Option<&str>,
 ) -> Result<()> {
+    if let Some(id) = workspace::restore_reservation(connection, Some(path), common_dir)? {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            format!("legacy checkpoint restore {id} is unresolved; inspect the Owner inbox"),
+        ));
+    }
     let busy: bool = connection
         .query_row("SELECT swarm_cache_workspace_busy(?1)", [path], |row| {
             row.get(0)
@@ -80,6 +87,9 @@ impl Store {
     }
 
     fn reserve_cache_workspace(&self, path: &str) -> Result<Option<Arc<String>>> {
+        if workspace::restore_reservation(&self.connection, Some(path), None)?.is_some() {
+            return Ok(None);
+        }
         if self
             .cleanup_attempts
             .iter()

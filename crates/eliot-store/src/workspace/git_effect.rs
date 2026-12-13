@@ -143,7 +143,11 @@ impl Store {
                 "workspace preparation changed before native Git reservation",
             ));
         }
-        cleanup::require_cache_workspace_unreserved(&tx, &workspace.worktree_path)?;
+        cleanup::require_workspace_unreserved(
+            &tx,
+            &workspace.worktree_path,
+            Some(&workspace.repo_common_dir),
+        )?;
         let command = load_command_record(&tx, command_id)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, "workspace Git command was not found")
         })?;

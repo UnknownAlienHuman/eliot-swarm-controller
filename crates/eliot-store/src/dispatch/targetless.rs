@@ -84,11 +84,11 @@ pub(super) fn dispatch_tx(
                 "stored Git command has an Agent binding",
             ));
         }
-        let common_dir = match verb {
+        let (checkout, common_dir) = match verb {
             "git.fetch" => {
                 let frozen = projects::decode_frozen_git_fetch(&command.command.args)?;
                 projects::validate_git_fetch_intent_tx(tx, &command.command.principal, &frozen)?;
-                frozen.common_dir
+                (frozen.canonical_checkout, frozen.common_dir)
             }
             _ => {
                 let frozen = projects::decode_frozen_git_integrate(&command.command.args)?;
@@ -97,11 +97,13 @@ pub(super) fn dispatch_tx(
                     &command.command.principal,
                     &frozen,
                 )?;
-                frozen.common_dir
+                (frozen.canonical_checkout, frozen.common_dir)
             }
         };
         projects::validate_project_command_dispatch_tx(tx, command)?;
-        if repo_git_write_conflicts_tx(tx, id, &common_dir)? {
+        if workspace::restore_reservation(tx, Some(&checkout), None)?.is_some()
+            || repo_git_write_conflicts_tx(tx, id, &common_dir)?
+        {
             super::queue_repository_write_tx(tx, command, now, events)?;
             let command = load_command(tx, id)?
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "queued Git command disappeared"))?;

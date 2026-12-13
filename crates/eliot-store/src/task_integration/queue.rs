@@ -392,6 +392,11 @@ pub(super) fn verify_admission(
     if let Some(train) = &candidate.train {
         return train.verify(conn, candidate, transport);
     }
+    crate::cleanup::require_workspace_unreserved(
+        conn,
+        &transport.canonical_checkout,
+        Some(&transport.common_dir),
+    )?;
     let task = &candidate.author.task;
     let summary = task_summary(conn, task)?;
     if current_candidate(conn, task)? != *candidate {
