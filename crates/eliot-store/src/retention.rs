@@ -1315,7 +1315,9 @@ pub(super) fn prune_write_select(
                AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
                                AND c.state IN ('accepted','queued','dispatched','unknown'))
                AND NOT (method = 'mail.send' AND EXISTS (
-                   SELECT 1 FROM messages m WHERE m.delivery_id = writes.id AND m.read_at IS NULL
+                   SELECT 1 FROM messages m WHERE m.read_at IS NULL
+                   AND m.delivery_id IN (writes.id, CASE WHEN writes.principal='trigger'
+                       THEN json_extract(writes.result,'$.deliveries[0].delivery_id') END)
                ))
                AND NOT (method = 'goal.round'
                         AND json_extract(result, '$.outcome') IS json_extract(:running_goal, '$'))
@@ -1349,6 +1351,7 @@ mod legacy_restore_receipt_tests {
             "PRAGMA foreign_keys=ON;
              CREATE TABLE writes(
                  id TEXT PRIMARY KEY NOT NULL,
+                 principal TEXT,
                  method TEXT NOT NULL,
                  result TEXT,
                  created_at INTEGER NOT NULL
@@ -1366,7 +1369,7 @@ mod legacy_restore_receipt_tests {
                  applying INTEGER NOT NULL DEFAULT 0,
                  writer_identity TEXT
              );
-             INSERT INTO writes VALUES
+             INSERT INTO writes(id,method,result,created_at) VALUES
                 ('restore-pending','checkpoint.restore',NULL,0),
                 ('restore-finished','checkpoint.restore','{}',0),
                 ('ordinary','example','{}',0);

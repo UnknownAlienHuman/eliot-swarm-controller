@@ -43,7 +43,7 @@ impl Router {
     ) -> Result<RpcReply<CommandSubmitResponse>> {
         let request = params.decode();
         let result = match request {
-            Ok(request) => self.submit_decoded(request, principal, context).await,
+            Ok(request) => self.submit_decoded(request, principal, context, None).await,
             Err(error) => Err(error),
         };
         // Mark a preflight refusal only when this exact ID was never admitted.
@@ -108,14 +108,15 @@ impl Router {
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
         let request = eliot_core::api::discovery::decode_params(params.clone())?;
-        self.submit_decoded(request, principal, context).await
+        self.submit_decoded(request, principal, context, None).await
     }
 
-    async fn submit_decoded(
+    pub(super) async fn submit_decoded(
         &self,
         mut request: CommandSubmitRequest,
         principal: &Principal,
         context: SubmissionContext<'_>,
+        notice: Option<eliot_store::NoticeClaim>,
     ) -> Result<Value> {
         if let Some(scope) = request.task_configure_scope()? {
             require_owner(principal)?;
@@ -278,6 +279,10 @@ impl Router {
                 }
                 return Err(error);
             }
+        };
+        let submission = match notice {
+            Some(claim) => submission.with_notice(claim),
+            None => submission,
         };
         let direct_launch = submission.request().verb == "launch"
             && submission.request().args["owner_override"] != true;

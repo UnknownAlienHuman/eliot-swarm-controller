@@ -2299,6 +2299,7 @@ fn submit_tx_mode(
 ) -> Result<Admission> {
     let CommandSubmission {
         mut request,
+        notice,
         event,
         continuation_text,
         launch_owner_rules,
@@ -2530,6 +2531,9 @@ fn submit_tx_mode(
         }
     };
 
+    if let Some(cause) = notice.filter(|cause| !cause.trigger_path.is_empty()) {
+        super::bind_notice_tx(tx, &request, &mut events, cause)?;
+    }
     let interactive_owner_launch = request.verb == "launch"
         && principal == "owner"
         && !linked_switch_launch

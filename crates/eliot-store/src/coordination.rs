@@ -709,6 +709,7 @@ pub struct NoticeClaim {
     pub count: i64,
     pub generation: i64,
     pub inline_text: Option<String>,
+    pub(super) cause: eliot_core::EventCause,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2394,14 +2395,18 @@ impl Store {
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "digest mail delivered nothing"))?;
             Self::mark_digest_delivered_in_tx(&tx, &request.id, &delivery_id, now)?;
         } else {
+            let mut receipt = serde_json::to_value(&value)
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
+            if let Some((_, cause)) = &trigger {
+                receipt["_trigger_origin"] = json!(cause);
+            }
             retain_write_tx(
                 &tx,
                 &request.id,
                 &receipt_principal,
                 MAIL_SEND_METHOD,
                 payload_digest,
-                &serde_json::to_value(&value)
-                    .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
+                &receipt,
                 now,
             )?;
         }
@@ -3102,6 +3107,7 @@ impl Store {
         // Count-only attention spends its one wake on claim. Inline
         // attention spends it when the exact turn shows model progress.
         let inline_text = inline_mail_wake_tx(&tx, &agent, num, notice_command, count)?;
+        let cause = notice_cause_tx(&tx, num, notice_command)?;
         db!(tx.execute(
             "INSERT OR IGNORE INTO attention_wakes(recipient, thread, woken_at)
                  SELECT DISTINCT ?1, m.thread, ?2 FROM messages m
@@ -3117,6 +3123,7 @@ impl Store {
             count,
             generation: agent.generation,
             inline_text,
+            cause,
         }))
     }
 
@@ -3366,16 +3373,81 @@ fn bind_inline_mail_tx(
 
 /// Count unread rows that can wake this recipient. Legacy advisory copies
 /// stay in the inbox until read or explicitly purged.
+fn pending_notice_mail() -> String {
+    format!(
+        "FROM messages m WHERE m.recipient = ?1 AND m.read_at IS NULL
+             AND m.wake = 1 AND m.inline_wake_retries < 2
+             AND (COALESCE(m.thread, '') NOT LIKE 'attention-%'
+                  OR ({ATTENTION_WAKING_THREAD_SQL}))"
+    )
+}
+
+// Both the inline digest and the count-only wake cover this exact snapshot.
+// Collect the stable IDs once, in delivery order, before releasing the claim.
+fn notice_cause_tx(
+    tx: &Transaction<'_>,
+    num: i64,
+    command: &str,
+) -> Result<eliot_core::EventCause> {
+    let mut cause = super::ordinary_command_cause(command);
+    let mut stmt = db!(tx.prepare_cached(&format!(
+        "SELECT m.delivery_id,w.id,w.result FROM
+          (SELECT id,delivery_id {} ) m
+          JOIN writes w ON w.id=substr(m.delivery_id,1,instr(m.delivery_id,'/')-1)
+          WHERE w.method='mail.send' AND w.principal='trigger' ORDER BY m.id",
+        pending_notice_mail()
+    )));
+    let mut rows = db!(stmt.query([num]));
+    while let Some(row) = db!(rows.next()) {
+        let delivery: String = db!(row.get(0));
+        let firing: String = db!(row.get(1));
+        let receipt: String = db!(row.get(2));
+        let gap = || {
+            Error::new(
+                ErrorCode::HistoryGap,
+                "trigger delivery lacks its accepted origin",
+            )
+        };
+        let mut receipt = serde_json::from_str::<Value>(&receipt).map_err(|_| gap())?;
+        if receipt
+            .pointer("/deliveries/0/delivery_id")
+            .and_then(Value::as_str)
+            != Some(&delivery)
+        {
+            return Err(gap());
+        }
+        let origin = if let Some(marker) = receipt.get_mut("_trigger_origin") {
+            serde_json::from_value::<eliot_core::EventCause>(marker.take()).ok()
+        } else {
+            // Pre-upgrade receipts may still have their immutable delivery
+            // Event. Only its original, already recorded cause can continue.
+            let raw: Option<String> = db!(tx.query_row(
+                "SELECT CASE WHEN count(*)=1 THEN cause END FROM events
+                 WHERE kind='mail.delivered' AND source='daemon' AND agent=?1
+                   AND json_extract(data,'$.delivery_id')=?2",
+                params![num, delivery],
+                |row| row.get(0)
+            ));
+            super::decode_event_cause(raw.as_deref(), Some(&firing))
+        }
+        .filter(|c| c.command_id == firing && !c.trigger_path.is_empty() && c.validate().is_ok())
+        .ok_or_else(gap)?;
+        for id in origin.trigger_path {
+            if !cause.trigger_path.contains(&id) {
+                cause.trigger_path.push(id);
+                if cause.trigger_path.len() == eliot_core::api::MAX_TRIGGERS {
+                    return Ok(cause);
+                }
+            }
+        }
+    }
+    Ok(cause)
+}
+
 pub(super) fn notice_pending_count_tx(tx: &Transaction<'_>, num: i64) -> Result<Option<i64>> {
     let unread: i64 = tx
         .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM messages m WHERE m.recipient = ?1 AND m.read_at IS NULL
-                 AND m.wake = 1
-                 AND m.inline_wake_retries < 2
-                 AND (COALESCE(m.thread, '') NOT LIKE 'attention-%'
-                      OR ({ATTENTION_WAKING_THREAD_SQL}))"
-            ),
+            &format!("SELECT COUNT(*) {}", pending_notice_mail()),
             params![num],
             |row| row.get(0),
         )

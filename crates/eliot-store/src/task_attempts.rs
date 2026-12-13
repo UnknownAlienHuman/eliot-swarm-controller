@@ -731,7 +731,7 @@ fn settle_task_budget_values_tx(
     ));
     let charge = json!({"task_id":scope.task,"scope":scope,"receipt_seq":receipt_seq,
         "active_elapsed_ms":elapsed,"usd":cost,"reservation_unresolved":unresolved});
-    insert_task_event(tx, now, "task.budget_charged", charge).map(Some)
+    insert_task_event(tx, now, "task.budget_charged", &scope.task, charge).map(Some)
 }
 
 fn measured_task_elapsed(data: &Value) -> Option<i64> {
@@ -2346,6 +2346,7 @@ pub(super) mod runtime {
                             tx,
                             now,
                             "task.revision_acknowledged",
+                            &request.scope.task,
                             json!({
                                 "scope": request.scope,
                                 "task_md_digest": request.task_md_digest
@@ -2463,13 +2464,11 @@ pub(super) mod runtime {
                     return Ok(events);
                 }
                 let message = format!("{detail}. Swarm will recheck eligible operations and keep the Workspace reserved while custody is uncertain.");
-                events.push(insert_daemon_event(
+                events.push(insert_task_event(
                     tx,
                     now,
                     "x.user.notify",
-                    "daemon",
-                    None,
-                    None,
+                    &scope.task,
                     json!({
                         "title": "Task runtime operation is blocked",
                         "message": message,
@@ -2682,6 +2681,7 @@ pub(super) mod runtime {
                     tx,
                     now,
                     "task.launch_unknown",
+                    &scope.task,
                     serde_json::json!({
                         "task_id": scope.task,
                         "rev": scope.rev,
@@ -3234,6 +3234,7 @@ pub(super) mod runtime {
                     tx,
                     now,
                     "task.turn_superseded",
+                    &scope.task,
                     json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}),
                 )?];
                 if !revision_turn
@@ -3306,6 +3307,7 @@ pub(super) mod runtime {
                     tx,
                     now,
                     "task.revision_acknowledged",
+                    &scope.task,
                     json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}),
                 )?);
             }
@@ -3314,6 +3316,7 @@ pub(super) mod runtime {
                     tx,
                     now,
                     "task.turn_started",
+                    &scope.task,
                     json!({"scope":scope,"turn_id":turn_id}),
                 )?);
             }
@@ -3601,7 +3604,7 @@ pub(super) mod runtime {
                 } else {
                     "The scheduler will retry when prior custody is closed and admission permits."
                 };
-                events.push(insert_daemon_event(tx, now, "x.user.notify", "daemon", None, None, json!({
+                events.push(insert_task_event(tx, now, "x.user.notify", &scope.task, json!({
                     "title": "Task launch failed", "message": message, "task_id": scope.task,
                     "attempt_id": scope.attempt_id, "operation_id": scope.op_id,
                 }))?);
@@ -3898,6 +3901,7 @@ pub(super) mod runtime {
                     tx,
                     now,
                     "task.false_done_continuation",
+                    &scope.task,
                     json!({"scope":scope}),
                 )?);
             }
@@ -4034,7 +4038,7 @@ pub(super) mod runtime {
                 if changed == 0 {
                     return Ok(Vec::new());
                 }
-                Ok(vec![insert_task_event(tx, now, event, json!({"task_id":scope.task,"attempt_id":scope.attempt_id,"operation_id":scope.op_id}))?])
+                Ok(vec![insert_task_event(tx, now, event, &scope.task, json!({"task_id":scope.task,"attempt_id":scope.attempt_id,"operation_id":scope.op_id}))?])
             })
         }
 
@@ -4274,6 +4278,7 @@ pub(super) mod runtime {
                         tx,
                         now,
                         "task.runtime_adopted",
+                        &start.task,
                         json!({"start":start,"readback_op_id":readback.op_id,"process":identity}),
                     )?],
                 })
@@ -4315,7 +4320,7 @@ pub(super) mod runtime {
                 // Claim TTL still owns revocation of this fenced start.
                 let mut change = Self::mark_task_start_unknown_on(tx, start, NativeWorkEvidence::Unknown, now)?;
                 settle_task_readback_on(tx, start, now)?;
-                change.events.push(insert_task_event(tx, now, "task.custody_reaped", json!({"start":start,"proof":proof}))?);
+                change.events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"proof":proof}))?);
                 change.value = false;
                 return Ok(change);
             }
@@ -4333,7 +4338,7 @@ pub(super) mod runtime {
                         return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
                     }
                     let mut change = Self::record_task_stop_proof_on(tx, &scope, &proof, wip, now)?;
-                    change.events.push(insert_task_event(tx, now, "task.custody_reaped", json!({"start":start,"stop":scope,"proof":proof}))?);
+                    change.events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"stop":scope,"proof":proof}))?);
                     return Ok(change);
                 }
                 (state, scope, Vec::new())
@@ -4493,7 +4498,7 @@ pub(super) mod runtime {
                    AND state IN ('planned','sending','unknown','applied')",
                 params![start.task, start.r#gen, start.attempt_id, now],
             ).map_err(sql_error!())?;
-            events.push(insert_task_event(tx, now, "task.custody_reaped", json!({"start":start,"stop":stop_scope,"proof":proof}))?);
+            events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"stop":stop_scope,"proof":proof}))?);
             Ok(Change { value: retry, events })
         })
         }
@@ -4832,6 +4837,7 @@ pub(super) mod runtime {
                 tx,
                 now,
                 "task.start_reconciled",
+                &start.task,
                 json!({"scope":start}),
             )?);
         }
@@ -6808,7 +6814,7 @@ pub(crate) fn persist_task_execution_transition_tx(
                 TaskExecutionFact::StopConfirmed { .. } => "task.stop_confirmed",
                 TaskExecutionFact::StopUnknown { .. } => "task.stop_unknown",
             };
-            insert_task_event(tx, now, kind, json!(fact))
+            insert_task_event(tx, now, kind, &transition.state.task_id, json!(fact))
         })
         .collect::<Result<_>>()?;
     events.extend(manager_failed);
@@ -6866,6 +6872,7 @@ fn record_manager_exit_tx(
                 tx,
                 now,
                 "task.manager_failed",
+                &state.task_id,
                 json!({"task_id":state.task_id,"attempt_id":attempt.id,"aux_restarts":restarts}),
             )
         })
@@ -7609,6 +7616,7 @@ impl Store {
                                 tx,
                                 now,
                                 "task.hold_lifted",
+                                &turn.scope.task,
                                 json!({"scope":turn.scope}),
                             )?);
                         }
@@ -7659,7 +7667,7 @@ impl Store {
                     };
                     if let Some(scope) = active_hold {
                         super::tasks::set_provider_wait_tx(tx, &task, Some(&scope))?;
-                        events.push(insert_task_event(tx, now, "task.provider_wait_relinked", json!({"task_id":task,"hold_scope":scope}))?);
+                        events.push(insert_task_event(tx, now, "task.provider_wait_relinked", &task, json!({"task_id":task,"hold_scope":scope}))?);
                         continue;
                     }
                 }
@@ -7870,6 +7878,7 @@ fn enter_task_cyber_policy_tx(
         } else {
             TASK_CYBER_POLICY_REFUSED
         },
+        &scope.task,
         json!({
             "task_id": scope.task,
             "rev": scope.rev,
@@ -8702,13 +8711,7 @@ impl Store {
             // Earlier daemons deserialize the nested request with a strict DTO.
             let event_request = TaskFactRequest { rev: None, ..request.clone() };
             let data = json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev});
-            let event = if kind == TaskFactKind::Done {
-                super::trigger_checkpoints::insert_task_lineage_event(
-                    tx, now, kind.event(), &scope.task, data,
-                )?
-            } else {
-                insert_task_event(tx, now, kind.event(), data)?
-            };
+            let event = insert_task_event(tx, now, kind.event(), &scope.task, data)?;
             let value = TaskFactReceipt {
                 scope: receipt_scope,
                 seq: event.seq,
@@ -8817,7 +8820,7 @@ impl Store {
             let receipt = admit_task_plan_tx(tx, request, &principal, None, now)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             events.push(insert_task_event(
-                tx, now, "task.plan_pending", json!({"task_id":scope.task,"scope":scope,"plan_pending_id":receipt.plan_pending_id}),
+                tx, now, "task.plan_pending", &scope.task, json!({"task_id":scope.task,"scope":scope,"plan_pending_id":receipt.plan_pending_id}),
             )?);
             Ok(Change {
                 value: receipt,
@@ -8850,6 +8853,7 @@ impl Store {
                 tx,
                 now,
                 "task.plan_replayed",
+                task_id,
                 json!({"task_id":task_id,"receipt":receipt}),
             )
         })
@@ -9068,6 +9072,7 @@ impl Store {
                     tx,
                     now,
                     "task.cancel_pending",
+                    &request.task_id,
                     json!({"task_id":request.task_id,"cancel_id":request.id}),
                 )?;
                 super::tasks::record_task_control_tx(
@@ -9364,7 +9369,7 @@ impl Store {
                     };
                     events.extend(admit_auxiliary_attempt_tx(tx, &state, admitted.clone(), &input.op_id, qualification, now)?);
                     super::tasks::clear_task_plan_readiness_tx(tx, &candidate.task_id)?;
-                    events.push(insert_task_event(tx, now, "task.manager_admitted", json!({"task_id":candidate.task_id,"rev":state.rev,"gen":state.r#gen,"attempt_id":admitted.id}))?);
+                    events.push(insert_task_event(tx, now, "task.manager_admitted", &candidate.task_id, json!({"task_id":candidate.task_id,"rev":state.rev,"gen":state.r#gen,"attempt_id":admitted.id}))?);
                     attempt = Some(admitted);
                 }
             } else if blocker.is_none() {
@@ -10396,6 +10401,7 @@ impl Store {
                     tx,
                     now,
                     "task.claim_blocked",
+                    &input.task_id,
                     json!(blocker),
                 )?);
                 coordination::sync_owner_wait_tx(tx, &key, None, now)?;

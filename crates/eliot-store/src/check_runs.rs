@@ -353,7 +353,7 @@ impl Store {
                         scope: scope.clone(), outcome: eliot_core::TaskCheckTransition::Red, continuation: None,
                     })?;
                     let mut events = persist_task_result_transition_tx(tx, &result_transition, now)?;
-                    events.push(insert_daemon_event(tx, now, "task.remote_result_rejected", "task", None, None, json!({
+                    events.push(insert_task_event(tx, now, "task.remote_result_rejected", &scope.task, json!({
                         "scope":scope,"provider":vendor,"repository_id":repository_id,"task_id":task_id,
                         "session_id":session_id,"terminal_id":terminal_id,"branch":branch,"oid":oid,
                         "base":base,"tree":tree,"detail":error.message,
@@ -378,7 +378,7 @@ impl Store {
             }
             replace_task_check_result_tx(tx, &scope.task, &result)?;
             let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-            events.push(super::trigger_checkpoints::insert_task_lineage_event(tx, now, "task.result_change", &scope.task, json!({
+            events.push(insert_task_event(tx, now, "task.result_change", &scope.task, json!({
                 "scope":scope,"source":vendor,"vendor":vendor,"repository_id":repository_id,
                 "provider_task_id":task_id,"provider_session_id":session_id,"terminal_id":terminal_id,
                 "branch":branch,"base":base,"tree":tree,"oid":oid,
@@ -584,7 +584,7 @@ impl Store {
             if changed == 0 {
                 return Ok(Vec::new());
             }
-            Ok(vec![insert_daemon_event(tx,now,"task.secret_scan_retry_interrupted","task",None,None,
+            Ok(vec![insert_task_event(tx,now,"task.secret_scan_retry_interrupted",&writer.task,
                 json!({"task_id":writer.task,"check_run_id":writer.id}))?])
         })
     }
@@ -676,13 +676,11 @@ impl Store {
                 events = persist_task_result_transition_tx(tx, &transition, now)?;
                 bind_task_secret_scan_tx(tx, scope, key)?;
             }
-            events.push(insert_daemon_event(
+            events.push(insert_task_event(
                 tx,
                 now,
                 "task.secret_scan_retry_settled",
-                "task",
-                None,
-                None,
+                &scope.task,
                 json!({"scope":scope,"check_run_id":retry.id,"status":status,"error":reason}),
             )?);
             Ok(events)
@@ -908,7 +906,7 @@ impl Store {
             let data = json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"verification_rejected":rejected,"false_done":transition.state.false_done,
             });
-            let event = super::trigger_checkpoints::insert_task_lineage_event(tx, now, event_kind, &scope.task, data)?;
+            let event = insert_task_event(tx, now, event_kind, &scope.task, data)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
@@ -1175,7 +1173,7 @@ impl Store {
                     && state.status == TaskStatus::Checking
                     && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result, run)?
                 {
-                    let event = insert_daemon_event(tx, now, "task.check_rearmed", "task", None, None, json!({
+                    let event = insert_task_event(tx, now, "task.check_rearmed", &scope.task, json!({
                         "scope":scope, "interrupted_check_run_id":run.id, "check_run_id":retry_id,
                     }))?;
                     return Ok(vec![event]);
@@ -1206,7 +1204,7 @@ impl Store {
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
                 scope: scope.clone(), outcome: disposition, continuation,
             })?;
-            let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
+            let event = insert_task_event(tx, now, event_kind, &scope.task, json!({
                 "scope":scope,"check_run_id":run.as_ref().map(|run| &run.id),"check_run_ids":check_run_ids,
                 "exit_code":exit_code,"reason":reason,"detail":findings,"false_done":transition.state.false_done,
             }))?;
@@ -1406,13 +1404,11 @@ impl Store {
                  )",
                 params![scope.task, now],
             ));
-            events.push(insert_daemon_event(
+            events.push(insert_task_event(
                 tx,
                 now,
                 event_kind,
-                "task",
-                None,
-                None,
+                &scope.task,
                 json!({"scope":scope}),
             )?);
             Ok(events)

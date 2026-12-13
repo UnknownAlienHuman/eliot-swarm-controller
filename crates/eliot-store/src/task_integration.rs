@@ -1003,7 +1003,7 @@ impl Store {
                 secret_scan: Some(Box::new(scan.clone())),
             }))?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
-            let event = insert_task_event(tx, now, "task.step_rebased", json!({
+            let event = insert_task_event(tx, now, "task.step_rebased", &scope.task, json!({
                 "task_id":scope.task,"step_id":id,"base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
                 "review_required":review,"carried_review":admission.carried_review.as_ref().map(|review| &review.receipt),
                 "original_patch":rebuild.original_patch,"rebuilt_patch":rebuild.rebuilt_patch,
@@ -1515,17 +1515,11 @@ impl Store {
                 return Ok(gate_events);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
-            let event = if matches!(outcome, Published | Rejected | LeaseLost | Unexpected | NotSent) {
-                let mut data = json!({"task_id":task,"step_id":id});
-                if let Some(detail) = detail {
-                    data["detail"] = json!(detail);
-                }
-                crate::trigger_checkpoints::insert_task_lineage_event(tx, now, event_kind, task, data)?
-            } else if let Some(detail) = detail {
-                insert_task_event(tx, now, event_kind, json!({"task_id":task,"step_id":id,"detail":detail}))?
-            } else {
-                integration_event(tx, task, id, event_kind, now)?
-            };
+            let mut data = json!({"task_id":task,"step_id":id});
+            if let Some(detail) = detail {
+                data["detail"] = json!(detail);
+            }
+            let event = insert_task_event(tx, now, event_kind, task, data)?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             if outcome == AccessUnknown {
                 sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
@@ -2263,6 +2257,7 @@ fn retry_rebuild_check(
         tx,
         now,
         "task.rebuild_check_recovered",
+        &scope.task,
         json!({"task_id":scope.task,"step_id":step.id,"interrupted_check_id":id,"check_id":retry}),
     )
     .map(Some)
@@ -2823,12 +2818,13 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
     let row = db!(conn.query_row(
         "SELECT kind,state,input,transport,new_oid,sender_boot,sender_armed,sender_process,sender_started,admissions,updated_at,
                 COALESCE(outcome='remote_unreadable',0) AND state<>'unknown',
-                COALESCE(outcome='access_unknown',0) AND state='unknown'
+                COALESCE(outcome='access_unknown',0) AND state='unknown',task_id,rev,gen
          FROM integration_steps WHERE id=?1",
         [id], |row| Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, String>(3)?, row.get(4)?, row.get(5)?, row.get(6)?,
             row.get::<_, Option<String>>(7)?, row.get(8)?, row.get::<_, Option<String>>(9)?, row.get(10)?, row.get(11)?, row.get(12)?,
+            row.get::<_,String>(13)?, row.get::<_,i64>(14)?, row.get::<_,i64>(15)?,
         )),
     ));
     let phase = match (row.0.as_str(), row.1.as_str()) {
@@ -2874,10 +2870,17 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
         }
         _ => (None, false),
     };
+    let candidate: TaskPublicationCandidate = decode_step(&row.2)?;
+    let author = &candidate.author;
+    if row.13 != author.task || row.14 != author.rev || row.15 != author.r#gen {
+        return Err(stale(
+            "IntegrationStep does not match its frozen Task author",
+        ));
+    }
     Ok(TaskIntegrationStep {
         id: id.to_owned(),
         phase,
-        candidate: decode_step(&row.2)?,
+        candidate,
         transport: decode_step(&row.3)?,
         new_oid: row.4,
         rebuild,
@@ -2928,7 +2931,7 @@ fn integration_event(
     kind: &str,
     now: i64,
 ) -> Result<Event> {
-    insert_task_event(tx, now, kind, json!({"task_id":task,"step_id":id}))
+    insert_task_event(tx, now, kind, task, json!({"task_id":task,"step_id":id}))
 }
 
 fn require_sender_write(count: usize) -> Result<()> {
@@ -3751,6 +3754,7 @@ mod cleanup {
             tx,
             now,
             "task.workspace_cleanup_wait",
+            &scope.task,
             json!({"task_id":scope.task,"step_id":step.id,"workspace_id":scope.attempt_id,"reason":reason}),
         )?])
     }

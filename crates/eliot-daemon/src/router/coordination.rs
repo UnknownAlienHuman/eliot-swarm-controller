@@ -478,15 +478,26 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             match store.notice_claim(recipient, &notice_id, now_ms()) {
                 Ok(claim) => claim,
+                Err(error) if error.code == ErrorCode::HistoryGap => {
+                    drop(store);
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "mail.notice_history_gap",
+                        &[("recipient", recipient)],
+                        Some(&error),
+                    );
+                    return;
+                }
                 Err(_) => return,
             }
         };
-        let Some(claim) = claim else {
+        let Some(mut claim) = claim else {
             return;
         };
         let has_inline = claim.inline_text.is_some();
         let text = claim
             .inline_text
+            .take()
             .unwrap_or_else(|| format!("{} unread: mail.inbox, then mail.ack", claim.count));
         let mut args = json!({"text": text, "notice_kind": "mail"});
         if has_inline {
@@ -499,11 +510,14 @@ impl Router {
             "expected_generation": claim.generation,
             "args": args,
         });
-        if self
-            .submit(&params, &Principal::Owner, "daemon.mail_notice")
-            .await
-            .is_err()
-        {
+        let submitted = match eliot_core::api::discovery::decode_params(params) {
+            Ok(request) => {
+                self.submit_decoded(request, &Principal::Owner, Default::default(), Some(claim))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if submitted.is_err() {
             let mut store = self.inner.store.lock().await;
             let _ = store.notice_release(recipient, &notice_id);
         }

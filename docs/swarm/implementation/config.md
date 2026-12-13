@@ -254,12 +254,12 @@ filters. Both use ordinary Task or mail admission.
 The legacy behavior at `f0814bc8` allowed actions to feed their own matching
 events. In the current scheduler, a matched event with proven ancestry
 cannot reserve a firing for the same trigger or any earlier trigger in
-that chain. A different trigger can still react. Known Task results and
-new children in accepted automatic plans retain their original ancestry;
-missing proof for a known origin suspends that reaction. Historical paths
-without proof of birth and other indirect actions are not all covered:
-keep matching filters narrow and disable an affected trigger through
-`triggers.edit` if necessary. See the [causal rule](operations.md#триггеры-расписание-и-события).
+that chain. A different trigger can still react. Store carries the path through
+Task and runtime events, newly created plan and follow-up children, and mail
+notices. A notice includes the stable trigger IDs of its claimed deliveries.
+A known source without proof stops the dependent reaction with `history_gap`.
+Historical records without any evidence of origin remain unattributed.
+See the [causal rule](operations.md#триггеры-расписание-и-события).
 
 Move required check and review behavior to the accepted workflow and Project
 policy. Enter a folder's new cron schedule explicitly and keep its assignment

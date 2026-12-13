@@ -184,6 +184,7 @@ impl Store {
                 tx,
                 stop_now_ms(),
                 "task.stop_callback",
+                &scope.task,
                 json!({
                     "scope":scope, "runtime_id":callback.runtime.op_id,
                     "turn_id":callback.turn_id, "invocation_id":callback.invocation_id,
@@ -480,6 +481,7 @@ fn settle_task_detector_steer_tx(
         tx,
         now,
         "task.detector_steer",
+        &steer.scope.task,
         json!({"scope":steer.scope,"steer_id":steer.op_id,"state":outcome,"turn_id":turn_id}),
     )?);
     Ok(events)
@@ -855,6 +857,7 @@ pub(crate) fn record_task_turn_observation_tx(
         tx,
         now,
         "task.stop",
+        &scope.task,
         json!({
             "scope":scope, "reason":"no_progress", "action":action, "source_seq":event.seq,
             "no_progress_turns":counters.no_progress_turns,
@@ -976,6 +979,7 @@ pub(super) fn settle_missing_submission_tx(
         tx,
         now,
         "task.stop",
+        &scope.task,
         json!({
             "scope": scope, "reason": "false_done", "source_seq": source_seq,
             "action": if analysis { "analysis" } else { "steer" },

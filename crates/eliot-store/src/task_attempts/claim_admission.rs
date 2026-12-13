@@ -869,7 +869,7 @@ impl Store {
                 crate::tasks::pin_task_workflow_tx(tx, &current.task_id, workflow_rev)?;
                 events.extend(persist_task_execution_transition_tx(tx, &review, None, now)?);
                 events.push(insert_task_event(
-                    tx, now, "task.aggregate_report_ready", json!({"task_id":current.task_id,"rev":current.rev,"gen":current.r#gen}),
+                    tx, now, "task.aggregate_report_ready", &current.task_id, json!({"task_id":current.task_id,"rev":current.rev,"gen":current.r#gen}),
                 )?);
                 state = review.state;
             }
@@ -973,7 +973,7 @@ impl Store {
                 )?;
             }
             events.push(insert_task_event(
-                tx, now, "task.aggregate_review_admitted", json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
+                tx, now, "task.aggregate_review_admitted", &scope.task, json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
             )?);
             Ok(events)
         })
@@ -1069,13 +1069,7 @@ impl Store {
                 now,
             )?);
             if admission.receipt.status == TaskPlanStatus::AppliedRevision {
-                retain_applied_plan_child_trigger_births_tx(
-                    tx,
-                    request,
-                    &admission.receipt,
-                    &mut events,
-                    now,
-                )?;
+                request.validate_response(&admission.receipt)?;
             }
             if let Some(split) = &admission.analysis {
                 analysis::finish_split_plan_tx(tx, request, split, &admission.receipt, now)?;
@@ -1083,78 +1077,6 @@ impl Store {
             Ok(events)
         })
     }
-}
-
-fn retain_applied_plan_child_trigger_births_tx(
-    tx: &Transaction<'_>,
-    request: &TaskPlanRequest,
-    reply: &TaskPlanResponse,
-    events: &mut [Event],
-    now: i64,
-) -> Result<()> {
-    use crate::trigger_checkpoints::{
-        PLAN_CHILD_TRIGGER_METHOD, PLAN_CHILD_TRIGGER_PRINCIPAL, PlanChildTriggerBirth,
-        TaskTriggerBirth, plan_child_trigger_birth_id, task_trigger_birth,
-    };
-    if !request
-        .full_next_child_set
-        .0
-        .iter()
-        .any(|slot| matches!(slot, core::api::TaskPlanChild::New { .. }))
-    {
-        return Ok(());
-    }
-    let origin = match task_trigger_birth(tx, &request.task_id)? {
-        TaskTriggerBirth::Untracked => return Ok(()),
-        TaskTriggerBirth::Unknown => None,
-        TaskTriggerBirth::Proven(origin) => Some(*origin),
-    };
-    request.validate_response(reply)?;
-    for (slot, (entry, child)) in request
-        .full_next_child_set
-        .0
-        .iter()
-        .zip(&reply.child_ids)
-        .enumerate()
-    {
-        if !matches!(entry, core::api::TaskPlanChild::New { .. }) {
-            continue;
-        }
-        let event = events
-            .iter_mut()
-            .find(|event| {
-                event.kind == "task.created"
-                    && event.data["task_id"].as_str() == Some(child)
-                    && event.data["parent_id"].as_str() == Some(request.task_id.as_str())
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    String::from("Applied plan child birth event is missing"),
-                )
-            })?;
-        let proof = PlanChildTriggerBirth {
-            child: child.clone(),
-            parent: request.task_id.clone(),
-            plan: request.id.clone(),
-            slot,
-            origin: origin.clone(),
-        };
-        crate::tasks::insert_task_admission_tx(
-            tx,
-            &plan_child_trigger_birth_id(child),
-            PLAN_CHILD_TRIGGER_PRINCIPAL,
-            PLAN_CHILD_TRIGGER_METHOD,
-            &canonical::digest_serializable(&proof)?,
-            child,
-            &proof,
-            now,
-        )?;
-        if let Some(cause) = &origin {
-            crate::annotate_new_event_cause_tx(tx, event, cause.clone())?;
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn pending_task_plan_on(

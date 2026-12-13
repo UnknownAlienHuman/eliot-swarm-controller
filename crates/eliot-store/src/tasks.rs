@@ -308,6 +308,7 @@ pub(super) fn task_gate_event(
         tx,
         now,
         kind,
+        &gate.task_id,
         json!({"task_id":gate.task_id,"gate_id":gate.id,"rev":gate.rev,"gen":gate.r#gen,"subject":gate.subject}),
     )
 }
@@ -812,7 +813,13 @@ impl<'a> TaskAdmission<'a> {
                 event_data["reason"] = reason.clone();
             }
         }
-        let event = insert_task_event(tx, now, event_kind, event_data)?;
+        // A trigger owns its admission events, including a replay of a folder
+        // brief whose existing Task may have a different birth.
+        let event = if trigger.is_some() || method == "triggers.folder_intake" {
+            insert_daemon_event(tx, now, event_kind, "task", None, None, event_data)?
+        } else {
+            insert_task_event(tx, now, event_kind, &task_id, event_data)?
+        };
         // Correction order and the pause lookup need the admission position
         // after event retention. A pausing Stop receipt is a wrapper object;
         // other Stop receipts are replayed whole and stay unchanged.
@@ -1067,10 +1074,13 @@ impl DelegatedTaskFence {
                 if method != "task.create" {
                     record_project_manager_receipt_tx(tx, id, method, actor, lease)?;
                 }
-                insert_task_event(
+                insert_daemon_event(
                     tx,
                     now,
                     LOCAL_MANAGER_MUTATION,
+                    "task",
+                    None,
+                    None,
                     json!({"request_id": id, "actor": actor, "project_id": project, "method": method,
                         "epoch": lease.epoch, "revision": lease.revision, "outcome": outcome}),
                 )
@@ -1493,10 +1503,13 @@ impl RemoteFence {
         project: &str,
         outcome: Value,
     ) -> Result<Event> {
-        insert_task_event(
+        insert_daemon_event(
             tx,
             now,
             "remote.mutation",
+            "task",
+            None,
+            None,
             json!({
                 "request_id": request_id,
                 "principal_type": "remote_manager",
@@ -1750,6 +1763,7 @@ impl Store {
                         tx,
                         now,
                         "task.review_reservation_expired",
+                        &task,
                         json!({"task_id":task}),
                     )
                 })
@@ -1847,6 +1861,7 @@ impl Store {
                 tx,
                 now,
                 "task.child_cancelled",
+                task_id,
                 json!({"task_id":task_id,"child_task_id":child}),
             )?])
         })
@@ -2686,6 +2701,7 @@ pub(super) fn settle_task_plan_admission_tx(
         tx,
         now,
         "task.plan_settled",
+        task_id,
         json!({"task_id":task_id,"receipt":receipt}),
     )
 }
@@ -2756,7 +2772,7 @@ pub(super) fn commit_task_plan_tx(
     validate_children(tx, request)?;
 
     let mut members = Vec::with_capacity(request.full_next_child_set.0.len());
-    for child in &request.full_next_child_set.0 {
+    for (slot, child) in request.full_next_child_set.0.iter().enumerate() {
         match child {
             TaskPlanChild::Retained {
                 task_id,
@@ -2777,7 +2793,13 @@ pub(super) fn commit_task_plan_tx(
             } => {
                 let child_id = ulid::Ulid::generate().to_string();
                 events.push(insert_task_plan_child_tx(
-                    tx, parent, &child_id, definition, now,
+                    tx,
+                    parent,
+                    &child_id,
+                    definition,
+                    &request.id,
+                    slot,
+                    now,
                 )?);
                 members.push(TaskPlanMember {
                     task_id: child_id,
@@ -2833,6 +2855,8 @@ fn insert_task_plan_child_tx(
     parent: &TaskSummary,
     child_id: &str,
     definition: &TaskDefinition,
+    operation: &str,
+    slot: usize,
     now: i64,
 ) -> Result<Event> {
     check_dependencies(tx, child_id, &definition.depends)?;
@@ -2869,12 +2893,7 @@ fn insert_task_plan_child_tx(
     ));
     insert_revision(tx, child_id, 1, None, &definition)?;
     sync_task_wait_tx(tx, child_id, held_reason, now)?;
-    insert_task_event(
-        tx,
-        now,
-        "task.created",
-        json!({"task_id":child_id,"parent_id":parent.task_id,"rev":1,"status":status}),
-    )
+    insert_child_created_event(tx, now, &parent.task_id, child_id, operation, slot, status)
 }
 
 fn settled_plan_child_subtree_on(
@@ -4558,7 +4577,13 @@ pub(super) fn bind_dependency_gate_tx(
         Some(&wait),
         now,
     )?;
-    insert_task_event(tx, now, "task.dependency_proposed", json!(view))
+    insert_task_event(
+        tx,
+        now,
+        "task.dependency_proposed",
+        &view.task_id,
+        json!(view),
+    )
 }
 
 pub(crate) fn dependency_task_gate_on(
@@ -5559,6 +5584,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 tx,
                 now,
                 "task.dependency_edit_rejected",
+                task,
                 json!({"task_id":task,"edit_id":edit_id,"reason":error.message}),
             )?);
             pending_edit = None;
@@ -5586,6 +5612,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 tx,
                 now,
                 "task.integration_cancel_suppressed",
+                task,
                 json!({"task_id":task,"cancel_id":cancel_id,"edit_id":pending_edit}),
             )
             .map(Some);
@@ -5596,6 +5623,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 tx,
                 now,
                 "task.integration_stop_after_merge",
+                task,
                 json!({"task_id":task}),
             )
             .map(Some);
@@ -5603,7 +5631,15 @@ pub(super) fn settle_deferred_integration_controls_tx(
         let (request, mut receipt) = deferred_task_edit_on(tx, &edit_id)?;
         let parent = task_summary(tx, task)?;
         let child_id = ulid::Ulid::generate().to_string();
-        insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
+        insert_task_plan_child_tx(
+            tx,
+            &parent,
+            &child_id,
+            &request.definition,
+            &edit_id,
+            0,
+            now,
+        )?;
         if stop {
             let stage = if request.definition.mode == TaskMode::Aggregate {
                 "held"
@@ -5627,6 +5663,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
             tx,
             now,
             "task.integration_follow_up_created",
+            task,
             json!({"task_id":task,"edit_id":edit_id,"follow_up_task_id":child_id}),
         )
         .map(Some);
@@ -5645,6 +5682,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
             tx,
             now,
             "task.integration_cancel_applied",
+            task,
             json!({"task_id":task,"cancel_id":cancel_id,"edit_id":pending_edit}),
         )
         .map(Some);
@@ -5655,6 +5693,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
             tx,
             now,
             "task.integration_stop_applied",
+            task,
             json!({"task_id":task}),
         )
         .map(Some);
@@ -5689,6 +5728,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
         tx,
         now,
         "task.integration_edit_applied",
+        task,
         json!({"task_id":task,"edit_id":edit_id,"rev":rev}),
     )
     .map(Some)

@@ -6852,6 +6852,39 @@ fn admit_command(
     )
 }
 
+// Notice claim and command admission are separate transactions. Bind only
+// the Store's frozen claim to its new send, never to a later inbox snapshot.
+fn bind_notice_tx(
+    tx: &Transaction<'_>,
+    request: &SubmitCommand,
+    events: &mut [Event],
+    cause: core::EventCause,
+) -> Result<()> {
+    validate_event_cause_shape(&cause, Some(&request.id))?;
+    let changed = tx.execute(
+        "UPDATE commands SET cause=?1 WHERE id=?2 AND principal='owner' AND verb='send'
+            AND json_extract(args,'$.notice_kind')='mail'
+            AND EXISTS(SELECT 1 FROM mail_notices WHERE recipient=commands.target AND open_notice_command=?2)",
+        params![encode_json(&cause)?, request.id],
+    ).map_err(sql_error!())?;
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "mail notice claim changed before admission",
+        ));
+    }
+    for event in events {
+        if event
+            .cause
+            .as_ref()
+            .is_some_and(|old| old.command_id == request.id)
+        {
+            annotate_admission_event_cause_tx(tx, event, &cause)?;
+        }
+    }
+    Ok(())
+}
+
 fn ordinary_command_cause(command_id: &str) -> core::EventCause {
     core::EventCause {
         command_id: command_id.to_owned(),
@@ -6996,18 +7029,25 @@ pub struct DirectLaunchArbitration<'a> {
 /// Keeping both private binds the validation to the original digest input.
 pub struct CommandSubmission {
     request: SubmitCommand,
+    notice: Option<core::EventCause>,
     event: Option<core::api::UserEventCommand>,
     continuation_text: Option<String>,
     launch_owner_rules: Option<OwnerRulesSnapshot>,
 }
 
 impl CommandSubmission {
+    pub fn with_notice(mut self, claim: NoticeClaim) -> Self {
+        self.notice = Some(claim.cause);
+        self
+    }
+
     pub fn user_event(request: SubmitCommand) -> Result<Self> {
         let event = core::api::UserEventCommand::decode(&request.verb, request.args.clone())?;
         event.validate_admission()?;
         Ok(Self {
             request,
             event: Some(event),
+            notice: None,
             continuation_text: None,
             launch_owner_rules: None,
         })
@@ -7025,6 +7065,7 @@ impl CommandSubmission {
             request,
             event: None,
             continuation_text: Some(text),
+            notice: None,
             launch_owner_rules: None,
         })
     }
@@ -7048,6 +7089,7 @@ impl From<SubmitCommand> for CommandSubmission {
         Self {
             request,
             event: None,
+            notice: None,
             continuation_text: None,
             launch_owner_rules: None,
         }
@@ -7588,8 +7630,54 @@ fn insert_daemon_event(
     )
 }
 
-fn insert_task_event(tx: &Transaction<'_>, ts: i64, kind: &str, data: Value) -> Result<Event> {
-    insert_daemon_event(tx, ts, kind, "task", None, None, data)
+// The parent operation's final receipt is written later in the transaction.
+// Freeze its origin once for both the new Task and its creation event.
+fn insert_child_created_event(
+    tx: &Transaction<'_>,
+    now: i64,
+    parent: &str,
+    child: &str,
+    operation: &str,
+    slot: usize,
+    status: core::api::TaskStatus,
+) -> Result<Event> {
+    let mut input = DaemonEventInput::new(
+        now,
+        "task.created",
+        "task",
+        None,
+        None,
+        json!({"task_id":child, "parent_id":parent, "rev":1, "status":status}),
+    );
+    input.cause =
+        trigger_checkpoints::record_child_birth_tx(tx, parent, child, operation, slot, now)?;
+    insert_daemon_event_input(tx, input)
+}
+
+fn insert_task_event(
+    tx: &Transaction<'_>,
+    ts: i64,
+    kind: &str,
+    task: &str,
+    data: Value,
+) -> Result<Event> {
+    let family = if kind == "x.user.notify" {
+        "daemon"
+    } else {
+        "task"
+    };
+    let mut input = DaemonEventInput::new(ts, kind, family, None, None, data);
+    input.cause = trigger_checkpoints::task_event_cause(tx, task)?;
+    let event = insert_daemon_event_input(tx, input)?;
+    // Both refusal DTOs lack a Task field. Keep their wire shape and bind
+    // their producer in the same column used for scoped runtime events.
+    if kind == "task.claim_blocked" {
+        db!(tx.execute(
+            "UPDATE events SET task_id=?1 WHERE seq=?2",
+            params![task, event.seq]
+        ));
+    }
+    Ok(event)
 }
 
 fn insert_daemon_event_input(tx: &Transaction<'_>, event: DaemonEventInput<'_>) -> Result<Event> {
@@ -7763,6 +7851,7 @@ fn insert_task_native_event(
     data.insert("scope".to_owned(), json!(scope));
     data.insert("runtime_id".to_owned(), json!(runtime_id));
     data.insert("current".to_owned(), Value::Bool(current));
+    event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
     let stored = insert_event(tx, event)?;
     db!(tx.execute(
         "UPDATE events
@@ -7790,7 +7879,11 @@ fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Even
             )
         })?;
         fields.insert("outcome".to_owned(), json!(core::TurnOutcome::Unknown));
-        if let Some(cause) = event.cause.as_ref() {
+        if let Some(cause) = event
+            .cause
+            .as_ref()
+            .filter(|c| event.agent.is_some() || c.trigger_path.is_empty())
+        {
             fields
                 .entry("command_id")
                 .or_insert_with(|| json!(cause.command_id));

@@ -204,18 +204,18 @@ impl TriggerAdmission<'_> {
     }
 }
 
-pub(super) enum TaskTriggerBirth {
+enum TaskTriggerBirth {
     Untracked,
     Unknown,
     Proven(Box<core::EventCause>),
 }
 
-pub(super) const PLAN_CHILD_TRIGGER_PRINCIPAL: &str = "internal:task-plan-child";
-pub(super) const PLAN_CHILD_TRIGGER_METHOD: &str = "task.plan.child_birth";
+const PLAN_CHILD_TRIGGER_PRINCIPAL: &str = "internal:task-plan-child";
+const PLAN_CHILD_TRIGGER_METHOD: &str = "task.plan.child_birth";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PlanChildTriggerBirth {
+struct PlanChildTriggerBirth {
     pub child: String,
     pub parent: String,
     pub plan: String,
@@ -223,11 +223,46 @@ pub(super) struct PlanChildTriggerBirth {
     pub origin: Option<core::EventCause>,
 }
 
-pub(super) fn plan_child_trigger_birth_id(child: &str) -> String {
+fn plan_child_trigger_birth_id(child: &str) -> String {
     format!("task-plan-child-birth/{child}")
 }
 
-pub(super) fn task_trigger_birth(tx: &Transaction<'_>, task: &str) -> Result<TaskTriggerBirth> {
+pub(super) fn record_child_birth_tx(
+    tx: &Transaction<'_>,
+    parent: &str,
+    child: &str,
+    operation: &str,
+    slot: usize,
+    now: i64,
+) -> Result<Option<core::EventCause>> {
+    let origin = match task_trigger_birth(tx, parent)? {
+        TaskTriggerBirth::Untracked => return Ok(None),
+        TaskTriggerBirth::Unknown => None,
+        TaskTriggerBirth::Proven(origin) => Some(*origin),
+    };
+    // The existing companion binds a creation operation and its output slot.
+    // A deferred edit produces exactly one follow-up.
+    let proof = PlanChildTriggerBirth {
+        child: child.to_owned(),
+        parent: parent.to_owned(),
+        plan: operation.to_owned(),
+        slot,
+        origin,
+    };
+    crate::tasks::insert_task_admission_tx(
+        tx,
+        &plan_child_trigger_birth_id(child),
+        PLAN_CHILD_TRIGGER_PRINCIPAL,
+        PLAN_CHILD_TRIGGER_METHOD,
+        &canonical::digest_serializable(&proof)?,
+        child,
+        &proof,
+        now,
+    )?;
+    Ok(proof.origin)
+}
+
+fn task_trigger_birth(tx: &Transaction<'_>, task: &str) -> Result<TaskTriggerBirth> {
     let companion = plan_child_trigger_birth_id(task);
     let mut query = tx
         .prepare_cached(
@@ -309,8 +344,6 @@ fn planned_child_trigger_origin(
     digest: &[u8],
     raw: &str,
 ) -> Result<TaskTriggerBirth> {
-    use eliot_core::api::{TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus};
-
     let Ok(proof) = serde_json::from_str::<PlanChildTriggerBirth>(raw) else {
         return Ok(TaskTriggerBirth::Unknown);
     };
@@ -322,45 +355,7 @@ fn planned_child_trigger_origin(
     {
         return Ok(TaskTriggerBirth::Unknown);
     }
-    let evidence: Option<(Vec<u8>, String)> = tx
-        .query_row(
-            "SELECT digest,receipt FROM task_admissions
-             WHERE id=?1 AND task_id=?2 AND method='task.plan'",
-            params![proof.plan, proof.parent],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some((request_digest, raw_plan)) = evidence else {
-        return Ok(TaskTriggerBirth::Unknown);
-    };
-    #[derive(serde::Deserialize)]
-    struct AppliedPlanReceipt {
-        request: TaskPlanRequest,
-        receipt: TaskPlanResponse,
-    }
-    let Ok(applied) = serde_json::from_str::<AppliedPlanReceipt>(&raw_plan) else {
-        return Ok(TaskTriggerBirth::Unknown);
-    };
-    let request = &applied.request;
-    let reply = &applied.receipt;
-    if request.id != proof.plan
-        || request.task_id != proof.parent
-        || canonical::digest_serializable(request)?.as_slice() != request_digest
-        || reply.status != TaskPlanStatus::AppliedRevision
-        || request.validate_response(reply).is_err()
-        || reply.child_ids.get(proof.slot).map(String::as_str) != Some(child)
-        || !matches!(
-            request.full_next_child_set.0.get(proof.slot),
-            Some(TaskPlanChild::New { .. })
-        )
-        || request
-            .full_next_child_set
-            .0
-            .iter()
-            .zip(&reply.child_ids)
-            .any(|(slot, id)| matches!(slot,TaskPlanChild::Retained {task_id,..} if task_id != id))
-    {
+    if !verified_child_slot(tx, &proof)? {
         return Ok(TaskTriggerBirth::Unknown);
     }
     Ok(match proof.origin {
@@ -375,112 +370,183 @@ fn planned_child_trigger_origin(
     })
 }
 
-pub(super) fn insert_task_lineage_event(
-    tx: &Transaction<'_>,
-    now: i64,
-    kind: &str,
-    task: &str,
-    data: Value,
-) -> Result<Event> {
-    let mut event = insert_task_event(tx, now, kind, data)?;
-    if let TaskTriggerBirth::Proven(cause) = task_trigger_birth(tx, task)? {
-        annotate_new_event_cause_tx(tx, &mut event, *cause)?;
-    }
-    Ok(event)
+fn verified_follow_up(tx: &Transaction<'_>, proof: &PlanChildTriggerBirth) -> Result<bool> {
+    use eliot_core::api::TaskEditDisposition;
+    let edit = match crate::tasks::task_edit_receipt_on(tx, &proof.plan) {
+        Ok(Some(edit)) if edit.task_id == proof.parent && proof.slot == 0 => edit,
+        Err(e) if e.code != ErrorCode::SourceIntegrity => return Err(e),
+        _ => return Ok(false),
+    };
+    Ok(edit.response.is_some_and(|reply| {
+        reply.id == proof.plan && reply.task_id == proof.parent &&
+        matches!(reply.edit_disposition, Some(TaskEditDisposition::FollowUpTaskId(id)) if id == proof.child)
+    }))
 }
 
+fn verified_child_slot(tx: &Transaction<'_>, proof: &PlanChildTriggerBirth) -> Result<bool> {
+    use eliot_core::api::{TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus};
+    let evidence: Option<(Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT digest,receipt FROM task_admissions
+             WHERE id=?1 AND task_id=?2 AND method='task.plan'",
+            params![proof.plan, proof.parent],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some((request_digest, raw_plan)) = evidence else {
+        return verified_follow_up(tx, proof);
+    };
+    #[derive(serde::Deserialize)]
+    struct AppliedPlanReceipt {
+        request: TaskPlanRequest,
+        receipt: TaskPlanResponse,
+    }
+    let Ok(applied) = serde_json::from_str::<AppliedPlanReceipt>(&raw_plan) else {
+        return Ok(false);
+    };
+    let request = &applied.request;
+    let reply = &applied.receipt;
+    Ok(request.id == proof.plan
+        && request.task_id == proof.parent
+        && canonical::digest_serializable(request)?.as_slice() == request_digest
+        && reply.status == TaskPlanStatus::AppliedRevision
+        && request.validate_response(reply).is_ok()
+        && reply.child_ids.get(proof.slot) == Some(&proof.child)
+        && matches!(
+            request.full_next_child_set.0.get(proof.slot),
+            Some(TaskPlanChild::New { .. })
+        )
+        && !request.full_next_child_set.0.iter().zip(&reply.child_ids)
+            .any(|(slot, id)| matches!(slot, TaskPlanChild::Retained { task_id, .. } if task_id != id)))
+}
+
+pub(super) fn task_event_cause(
+    tx: &Transaction<'_>,
+    task: &str,
+) -> Result<Option<core::EventCause>> {
+    Ok(match task_trigger_birth(tx, task)? {
+        TaskTriggerBirth::Proven(cause) => Some(*cause),
+        TaskTriggerBirth::Untracked | TaskTriggerBirth::Unknown => None,
+    })
+}
+
+// Legacy data can identify a missing proof, never supply the path to follow.
+// Only decode Store-owned fields. In remote_result_rejected the top-level
+// task_id is the provider's ID, not the Task that submitted the result.
 fn lineage_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
     let task = match kind {
-        "task.done"
-        | "task.done_submitted"
-        | "task.result_change"
-        | "task.result_no_change"
-        | "task.result_report"
-        | "task.false_done"
-        | "task.result_unavailable" => match (data.get("task_id"), data.pointer("/scope/task")) {
+        "task.remote_result_rejected" => data.pointer("/scope/task")?.as_str(),
+        "task.custody_reaped" | "task.runtime_adopted" => data.pointer("/start/task")?.as_str(),
+        _ => match (data.get("task_id"), data.pointer("/scope/task")) {
             (Some(left), Some(right)) if left == right => left.as_str(),
             (Some(value), None) | (None, Some(value)) => value.as_str(),
             _ => None,
         },
-        "task.step_merged"
-        | "task.step_rejected"
-        | "task.step_lease_lost"
-        | "task.step_unexpected"
-        | "task.step_not_sent_exhausted"
-        | "task.integration_not_sent"
-        | "task.created" => data["task_id"].as_str(),
-        _ => None,
     }?;
     validate_ulid(task).ok().map(|_| task)
 }
 
 fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
-    let evidence: Option<(String, Option<String>, String, String)> = tx
-        .query_row(
-            "SELECT source,cause,kind,
-                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.done_submitted','task.step_merged','task.step_rejected','task.step_lease_lost','task.step_unexpected','task.step_not_sent_exhausted','task.integration_not_sent','task.created','task.result_change','task.result_no_change','task.result_report','task.false_done','task.result_unavailable') THEN data ELSE '' END
-             FROM events WHERE seq=?1",
-            [seq],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT source,cause,kind,family,task_id,data,
+                agent IS NOT NULL AND generation IS NOT NULL AND native_id IS NOT NULL
+         FROM events WHERE seq=?1",
         )
-        .optional()
         .map_err(sql_error!())?;
-    match evidence {
-        Some((source, None, kind, data)) => {
-            if source == "daemon"
-                && matches!(
-                    kind.as_str(),
-                    "task.done"
-                        | "task.done_submitted"
-                        | "task.step_merged"
-                        | "task.step_rejected"
-                        | "task.step_lease_lost"
-                        | "task.step_unexpected"
-                        | "task.step_not_sent_exhausted"
-                        | "task.integration_not_sent"
-                        | "task.created"
-                        | "task.result_change"
-                        | "task.result_no_change"
-                        | "task.result_report"
-                        | "task.false_done"
-                        | "task.result_unavailable"
+    let mut rows = stmt.query([seq]).map_err(sql_error!())?;
+    let row = rows
+        .next()
+        .map_err(sql_error!())?
+        .ok_or_else(|| Error::new(ErrorCode::HistoryGap, "pending trigger Event is missing"))?;
+    let source: String = row.get(0).map_err(sql_error!())?;
+    let raw: Option<String> = row.get(1).map_err(sql_error!())?;
+    let scoped: Option<String> = row.get(4).map_err(sql_error!())?;
+    let agent_native: bool = row.get(6).map_err(sql_error!())?;
+    if let Some(raw) = raw {
+        let cause = serde_json::from_str::<core::EventCause>(&raw)
+            .ok()
+            .filter(|cause| {
+                cause.validate().is_ok()
+                    && (cause.trigger_path.is_empty()
+                        || source == "daemon"
+                        || agent_native
+                        || scoped.is_some()
+                            && matches!(
+                                source.as_str(),
+                                "runtime" | "native_readback" | "runtime_exit"
+                            ))
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::HistoryGap,
+                    "pending Event causal proof is unreadable",
                 )
-            {
-                let data: Value = serde_json::from_str(&data).map_err(|_| {
-                    Error::new(ErrorCode::HistoryGap, "unreadable Task event ancestry")
-                })?;
-                let task = lineage_task(&kind, &data).ok_or_else(|| {
-                    Error::new(ErrorCode::HistoryGap, "Task event has no exact identity")
-                })?;
-                if !matches!(task_trigger_birth(tx, task)?, TaskTriggerBirth::Untracked) {
-                    return Err(Error::new(
-                        ErrorCode::HistoryGap,
-                        "trigger-created Task event has no retained causal proof",
-                    ));
-                }
+            })?;
+        if !cause.trigger_path.is_empty() {
+            return Ok(cause.trigger_path);
+        }
+        // Older inline notices had an ordinary command cause. A retained
+        // trigger delivery tied to that exact command rules out a fresh root.
+        if agent_native || source == "daemon" {
+            let missing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages m JOIN writes w
+                    ON w.id=substr(m.delivery_id,1,instr(m.delivery_id,'/')-1)
+                 WHERE m.presentation_command=?1 AND w.principal='trigger' AND w.method='mail.send')",
+                [&cause.command_id], |r| r.get(0),
+            ).map_err(sql_error!())?;
+            if missing {
+                return Err(Error::new(
+                    ErrorCode::HistoryGap,
+                    "mail notice lacks its retained trigger ancestry",
+                ));
             }
-            Ok(Vec::new())
         }
-        Some((source, Some(raw), _, _)) => {
-            let cause = serde_json::from_str::<core::EventCause>(&raw)
-                .ok()
-                .filter(|cause| {
-                    cause.validate().is_ok()
-                        && (cause.trigger_path.is_empty() || source == "daemon")
-                })
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::HistoryGap,
-                        "pending Event causal proof is unreadable",
-                    )
-                })?;
-            Ok(cause.trigger_path)
-        }
-        None => Err(Error::new(
-            ErrorCode::HistoryGap,
-            "pending trigger Event is missing",
-        )),
     }
+    let kind: String = row.get(2).map_err(sql_error!())?;
+    let family: Option<String> = row.get(3).map_err(sql_error!())?;
+    if source == "daemon" && kind == "mail.delivered" {
+        let encoded: String = row.get(5).map_err(sql_error!())?;
+        let delivery = serde_json::from_str::<Value>(&encoded)
+            .map_err(|_| Error::new(ErrorCode::HistoryGap, "unreadable mail delivery"))?;
+        if let Some(id) = delivery["delivery_id"].as_str()
+            && let Some((firing, _)) = id.split_once('/')
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM writes WHERE id=?1 AND principal='trigger' AND method='mail.send')",
+                [firing], |r| r.get::<_,bool>(0),
+            ).map_err(sql_error!())?
+        {
+            return Err(Error::new(ErrorCode::HistoryGap, "trigger delivery lacks its retained cause"));
+        }
+    }
+    let data: Value;
+    let task = if let Some(task) = scoped.as_deref() {
+        task
+    } else if source == "daemon"
+        && (family.as_deref() == Some("task")
+            && kind.starts_with("task.")
+            && kind != "task.manager_mutation"
+            || kind == "x.user.notify")
+    {
+        let encoded: String = row.get(5).map_err(sql_error!())?;
+        data = serde_json::from_str(&encoded)
+            .map_err(|_| Error::new(ErrorCode::HistoryGap, "unreadable Task event ancestry"))?;
+        if kind == "x.user.notify" && data.get("task_id").is_none() {
+            return Ok(Vec::new());
+        }
+        lineage_task(&kind, &data)
+            .ok_or_else(|| Error::new(ErrorCode::HistoryGap, "Task event has no exact identity"))?
+    } else {
+        return Ok(Vec::new());
+    };
+    if !matches!(task_trigger_birth(tx, task)?, TaskTriggerBirth::Untracked) {
+        return Err(Error::new(
+            ErrorCode::HistoryGap,
+            "trigger-created Task event has no retained causal proof",
+        ));
+    }
+    Ok(Vec::new())
 }
 
 fn can_follow(path: &[String], trigger_id: &str) -> bool {
@@ -765,7 +831,7 @@ mod task_completion_cause_tests {
              CREATE TABLE completion_digests(id TEXT);
              CREATE TABLE events(seq INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,family TEXT,
                  agent TEXT,generation INTEGER,source TEXT,native_id TEXT,cursor TEXT,
-                 payload_digest BLOB,data TEXT,subject TEXT,cause TEXT);",
+                 payload_digest BLOB,data TEXT,subject TEXT,cause TEXT,task_id TEXT);",
         )
         .unwrap();
         let tx = db.transaction().unwrap();
@@ -819,7 +885,7 @@ mod task_completion_cause_tests {
             ("task.done", json!({"scope":{"task":task}})),
             ("task.step_merged", json!({"task_id":task})),
         ] {
-            let committed = insert_task_lineage_event(&tx, 3, kind, task, data).unwrap();
+            let committed = insert_task_event(&tx, 3, kind, task, data).unwrap();
             assert_eq!(committed.cause.as_ref(), Some(&cause));
             completion_seqs.push(committed.seq);
             let path = event_trigger_path(&tx, committed.seq).unwrap();
@@ -839,8 +905,7 @@ mod task_completion_cause_tests {
             [],
         )
         .unwrap();
-        let legacy =
-            insert_task_lineage_event(&tx, 4, "task.done", task, json!({"task_id":task})).unwrap();
+        let legacy = insert_task_event(&tx, 4, "task.done", task, json!({"task_id":task})).unwrap();
         assert!(legacy.cause.is_none());
         assert_eq!(
             event_trigger_path(&tx, legacy.seq).unwrap_err().code,
@@ -854,8 +919,7 @@ mod task_completion_cause_tests {
         )
         .unwrap();
         let malformed =
-            insert_task_lineage_event(&tx, 5, "task.step_merged", task, json!({"task_id":task}))
-                .unwrap();
+            insert_task_event(&tx, 5, "task.step_merged", task, json!({"task_id":task})).unwrap();
         assert!(malformed.cause.is_none());
         assert_eq!(
             event_trigger_path(&tx, malformed.seq).unwrap_err().code,
@@ -864,14 +928,17 @@ mod task_completion_cause_tests {
 
         let unrelated = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
         let ordinary =
-            insert_task_lineage_event(&tx, 6, "task.done", unrelated, json!({"task_id":unrelated}))
+            insert_task_event(&tx, 6, "task.done", unrelated, json!({"task_id":unrelated}))
                 .unwrap();
         assert!(ordinary.cause.is_none());
         assert!(event_trigger_path(&tx, ordinary.seq).unwrap().is_empty());
-        let ambiguous = insert_task_event(
+        let ambiguous = insert_daemon_event(
             &tx,
             7,
             "task.done",
+            "task",
+            None,
+            None,
             json!({"task_id":task,"scope":{"task":unrelated}}),
         )
         .unwrap();
