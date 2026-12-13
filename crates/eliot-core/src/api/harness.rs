@@ -1830,10 +1830,7 @@ impl ModelsCatalogWatchRequest {
 }
 
 fn validate_catalog_revision(revision: Option<&str>) -> Result<()> {
-    if let Some(revision) = revision
-        && (!matches!(revision.as_bytes().first(), Some(b'0'..=b'7'))
-            || super::agent_lifecycle::validate_ulid(revision).is_err())
-    {
+    if revision.is_some_and(|id| !crate::ids::is_canonical_ulid(id)) {
         return Err(Error::new(
             ErrorCode::Invalid,
             "catalogue revision must be a ULID",

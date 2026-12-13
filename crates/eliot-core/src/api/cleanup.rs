@@ -784,11 +784,7 @@ pub struct CleanupJobStatus {
 }
 
 fn cleanup_id(id: &str) -> Result<()> {
-    if id.len() != 26
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    {
+    if !crate::ids::is_canonical_ulid(id) {
         return Err(Error::new(ErrorCode::Invalid, "cleanup id must be a ULID"));
     }
     Ok(())

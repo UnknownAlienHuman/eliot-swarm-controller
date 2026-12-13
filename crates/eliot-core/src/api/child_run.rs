@@ -18,14 +18,6 @@ pub const MAX_CHILD_RUN_COMMITS: usize = 32;
 /// Maximum serialized bytes in one shared child-result facts DTO.
 pub const MAX_CHILD_RUN_FACTS_BYTES: usize = 10 * 1024;
 
-fn valid_child_run_id(id: &str) -> bool {
-    id.len() == 26
-        && matches!(id.as_bytes().first(), Some(b'0'..=b'7'))
-        && id
-            .bytes()
-            .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&byte))
-}
-
 /// Initial request or continuation for the same child operation.
 ///
 /// MCP callers may omit id; the existing MCP mutation wrapper mints it and
@@ -61,9 +53,7 @@ pub struct ChildRunRequest {
 
 impl ChildRunRequest {
     pub fn validate(&self) -> Result<()> {
-        if !valid_child_run_id(&self.id) {
-            return Err(Error::invalid_mutation_id());
-        }
+        crate::ids::validate_mutation_id(&self.id)?;
         if self
             .wait_ms
             .is_some_and(|wait| wait > MAX_CHILD_RUN_WAIT_MS)
@@ -327,7 +317,7 @@ pub struct ChildRunResponse {
 
 impl ChildRunResponse {
     pub fn validate(&self) -> Result<()> {
-        if !valid_child_run_id(&self.id)
+        if !crate::ids::is_canonical_ulid(&self.id)
             || self.generation.is_some_and(|generation| generation < 0)
             || self.agent.is_some() != self.generation.is_some()
             || (self.branch.is_some() && self.agent.is_none())

@@ -878,7 +878,7 @@ impl GoalRoundCloseRequest {
     }
 
     pub fn validate_response(&self, response: &GoalRoundCloseResponse) -> Result<()> {
-        if super::agent_lifecycle::validate_ulid(&response.id).is_err()
+        if !crate::ids::is_canonical_ulid(&response.id)
             || response.agent != self.agent
             || response.round != self.round
             || response.generation < 1

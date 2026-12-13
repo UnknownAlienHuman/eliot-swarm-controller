@@ -1,8 +1,27 @@
-//! The canonical Agent row parser extracted from Store. Event filters retain
+//! Canonical identifiers shared by request validators. Event filters retain
 //! their separate nonempty-string grammar and do not use this parser.
 
-use crate::ErrorCode;
-use crate::{Error, Result};
+use crate::{Error, ErrorCode, Result};
+
+/// Match Store admission. Decoding alone accepts lowercase and truncates overflow.
+pub(crate) fn is_canonical_ulid(id: &str) -> bool {
+    ulid::Ulid::from_string(id)
+        .is_ok_and(|value| value.array_to_str(&mut [0; ulid::ULID_LEN]) == id)
+}
+
+pub(crate) fn validate_ulid(id: &str) -> Result<()> {
+    if !is_canonical_ulid(id) {
+        return Err(Error::new(ErrorCode::Invalid, "id must be a ULID"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_mutation_id(id: &str) -> Result<()> {
+    if !is_canonical_ulid(id) {
+        return Err(Error::invalid_mutation_id());
+    }
+    Ok(())
+}
 
 /// Parse the exact `a<positive i64>` representation without normalization.
 pub fn parse_agent_id(id: &str) -> Result<i64> {

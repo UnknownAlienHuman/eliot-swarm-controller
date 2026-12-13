@@ -1421,7 +1421,7 @@ impl RoutesGetRequest {
 }
 impl RoutesEditRequest {
     pub fn validate(&self) -> Result<()> {
-        super::agent_lifecycle::validate_ulid(&self.id)?;
+        crate::ids::validate_ulid(&self.id)?;
         if self.expected_rev < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -1462,7 +1462,7 @@ impl WorkflowGetRequest {
 }
 impl WorkflowEditRequest {
     pub fn validate(&self) -> Result<()> {
-        super::agent_lifecycle::validate_ulid(&self.id)?;
+        crate::ids::validate_ulid(&self.id)?;
         if self.expected_rev < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -1713,7 +1713,7 @@ impl TriggersGetRequest {
                 ));
             }
             if let Some(pending) = &checkpoint.pending {
-                super::agent_lifecycle::validate_ulid(&pending.id)?;
+                crate::ids::validate_ulid(&pending.id)?;
             }
         }
         Ok(())
@@ -1722,7 +1722,7 @@ impl TriggersGetRequest {
 
 impl TriggersEditRequest {
     pub fn validate(&self) -> Result<()> {
-        super::agent_lifecycle::validate_ulid(&self.id)?;
+        crate::ids::validate_ulid(&self.id)?;
         if self.expected_rev < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -1773,7 +1773,7 @@ impl super::discovery::Checked for RouteQualifyRequest {
     type Reply = RouteQualification;
     const METHOD: &'static str = super::discovery::MethodHandler::RouteQualify.name();
     fn check(&self) -> Result<()> {
-        super::agent_lifecycle::validate_ulid(&self.id)?;
+        crate::ids::validate_ulid(&self.id)?;
         require_id(&self.route_id, "route id")
     }
     fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
@@ -1800,7 +1800,7 @@ impl super::discovery::Checked for TriggersGetRequest {
 
 impl TriggerFolderIntakeRequest {
     pub fn validate(&self) -> Result<()> {
-        super::agent_lifecycle::validate_ulid(&self.id)?;
+        crate::ids::validate_ulid(&self.id)?;
         require_id(&self.trigger_id, "trigger id")?;
         if self.expected_rev < 1 {
             return Err(Error::invalid_field(
@@ -1820,7 +1820,7 @@ impl TriggerFolderIntakeRequest {
     }
 
     pub fn validate_response(&self, reply: &super::TaskMutationResponse) -> Result<()> {
-        super::agent_lifecycle::validate_ulid(&reply.task_id)?;
+        crate::ids::validate_ulid(&reply.task_id)?;
         if reply.id != reply.task_id
             || reply.rev != 1
             || reply.status != super::TaskStatus::Ready

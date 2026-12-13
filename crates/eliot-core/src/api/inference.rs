@@ -23,12 +23,7 @@ pub const MAX_INFERENCE_CLIENTS: i64 = 16;
 pub const MAX_INFERENCE_DEADLINE_MS: u64 = 120_000;
 
 pub fn inference_id(id: &str) -> Result<()> {
-    if id.len() != 26
-        || !matches!(id.as_bytes()[0], b'0'..=b'7')
-        || !id
-            .bytes()
-            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
-    {
+    if !crate::ids::is_canonical_ulid(id) {
         return Err(Error::new(ErrorCode::Invalid, "expected a literal ULID"));
     }
     Ok(())

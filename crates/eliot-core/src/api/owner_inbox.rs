@@ -263,7 +263,7 @@ pub struct OwnerDecideRequest {
 
 impl OwnerDecideRequest {
     pub fn validate(&self) -> Result<()> {
-        super::launch_queue::validate_id(&self.id)?;
+        crate::ids::validate_mutation_id(&self.id)?;
         if !valid_key(&self.item.subject)
             || !valid_key(&self.item.revision)
             || self.choice.is_empty()
@@ -307,7 +307,7 @@ pub struct OwnerBulkDecideRequest {
 
 impl OwnerBulkDecideRequest {
     pub fn validate(&self) -> Result<()> {
-        super::launch_queue::validate_id(&self.id)?;
+        crate::ids::validate_mutation_id(&self.id)?;
         if !self.decisions.is_empty() {
             if !self.items.is_empty() || self.decisions.len() > MAX_BULK_OWNER_DECISIONS {
                 return Err(Error::invalid_field(

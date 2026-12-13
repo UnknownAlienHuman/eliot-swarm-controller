@@ -18,7 +18,7 @@ pub struct FailedCustodyResolveRequest {
 
 impl FailedCustodyResolveRequest {
     pub fn validate(&self) -> Result<()> {
-        super::launch_queue::validate_id(&self.id)?;
+        crate::ids::validate_mutation_id(&self.id)?;
         crate::parse_agent_id(&self.agent)?;
         if self.generation <= 0 || self.reason.trim().is_empty() || self.reason.len() > 512 {
             return Err(Error::new(

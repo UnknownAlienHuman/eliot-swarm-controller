@@ -1,17 +1,5 @@
 //! Owner-only durable Agent tree presentation and record removal.
-use crate::ErrorCode;
-use crate::{Error, Result, parse_agent_id};
-pub(crate) fn validate_ulid(id: &str) -> Result<()> {
-    if id.len() == 26
-        && id
-            .bytes()
-            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
-    {
-        Ok(())
-    } else {
-        Err(Error::new(ErrorCode::Invalid, "id must be a ULID"))
-    }
-}
+use crate::{Error, ErrorCode, Result, ids::validate_ulid, parse_agent_id};
 use serde::{Deserialize, Serialize};
 
 #[derive(

@@ -91,11 +91,8 @@ fn complete_provider(text: &str) -> Option<Kind> {
 fn ordinary_identifier(text: &str) -> bool {
     let bytes = text.as_bytes();
     (bytes.len() == 40 && bytes.iter().all(u8::is_ascii_hexdigit))
-        || (bytes.len() == 26
-            && matches!(bytes[0], b'0'..=b'7')
-            && bytes.iter().all(|byte| {
-                matches!(byte.to_ascii_uppercase(), b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z')
-            }))
+        || (bytes.len() == ulid::ULID_LEN
+            && crate::ids::is_canonical_ulid(&text.to_ascii_uppercase()))
 }
 
 fn field_kind(text: &str) -> Option<Kind> {

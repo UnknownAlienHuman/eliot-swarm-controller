@@ -1,5 +1,4 @@
-use crate::ErrorCode;
-use crate::{Error, Result, SubmitCommand};
+use crate::{Error, ErrorCode, Result, SubmitCommand, ids::validate_mutation_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +11,7 @@ pub struct LaunchQueueRequest {
 
 impl LaunchQueueRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_id(&self.id)?;
+        validate_mutation_id(&self.id)?;
         if !self.args.is_object()
             || self.args.get("assignment").is_some()
             || self.args.get("owner_override").is_some()
@@ -40,7 +39,7 @@ pub struct LaunchIntentGetRequest {
 
 impl LaunchIntentGetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_id(&self.id)
+        validate_mutation_id(&self.id)
     }
 }
 
@@ -126,7 +125,7 @@ pub struct ManagerBudgetRequest {
 
 impl ManagerBudgetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_id(&self.id)?;
+        validate_mutation_id(&self.id)?;
         if self.project.is_empty()
             || self.expected_revision <= 0
             || (self.max_live.is_none() && self.priority.is_none() && self.paused.is_none())
@@ -148,16 +147,4 @@ pub struct ManagerBudgetView {
     pub priority: u8,
     #[serde(default)]
     pub paused: bool,
-}
-
-pub(super) fn validate_id(id: &str) -> Result<()> {
-    if id.len() != 26
-        || !matches!(id.as_bytes().first(), Some(b'0'..=b'7'))
-        || !id
-            .bytes()
-            .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&byte))
-    {
-        return Err(Error::invalid_mutation_id());
-    }
-    Ok(())
 }

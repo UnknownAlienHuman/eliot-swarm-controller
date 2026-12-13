@@ -1219,7 +1219,7 @@ impl EventCause {
                     "invalid trigger event ancestry",
                 ));
             }
-            api::agent_lifecycle::validate_ulid(&self.command_id)?;
+            ids::validate_ulid(&self.command_id)?;
         }
         Ok(())
     }
