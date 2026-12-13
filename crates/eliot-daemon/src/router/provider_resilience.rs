@@ -216,11 +216,23 @@ impl Router {
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(HashMap::new());
             }
-            let task_events = store.maintain_task_provider_holds(now)?;
-            self.publish_locked(&task_events);
-            if !task_events.is_empty() {
-                self.signal_progress();
-                self.signal_launch_arbitration();
+            let mut after = None;
+            loop {
+                let page = store.maintain_task_provider_holds(now, after)?;
+                self.publish_locked(&page.events);
+                if !page.events.is_empty() {
+                    self.signal_progress();
+                    self.signal_launch_arbitration();
+                }
+                after = page.value;
+                if after.is_none() {
+                    break;
+                }
+                drop(store);
+                store = self.inner.store.lock().await;
+                if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                    return Ok(HashMap::new());
+                }
             }
             let recovery = store.prepare_provider_hold_recovery(now)?;
             self.publish_locked(&recovery);
@@ -589,34 +601,15 @@ impl Router {
         &self,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut after = 0;
-        let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
-        while !*shutdown.borrow() {
-            let page = self.inner.store.lock().await.ended_provider_probes(after)?;
-            if page.is_empty() {
-                break;
-            }
-            for (id, agent_id) in page {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-                // One attempt per blocked artifact per start: a fenced
-                // unknown artifact stays for the Owner inbox item, and the
-                // next start retries it after `artifact reconcile`.
-                if !attempted.insert(agent_id.clone()) {
-                    after = id;
-                    continue;
-                }
-                if let Err(error) = self
-                    .finish_provider_probe(
-                        ProviderProbeWork {
-                            send_command_id: None,
-                            agent_id: agent_id.clone(),
-                        },
-                        shutdown.clone(),
+        self.recover_custody_pages(
+            shutdown,
+            eliot_store::Store::ended_provider_probes,
+            |agent_id| async move {
+                if let Err(error) = self.cleanup_ended_provider_probe(&agent_id).await
+                    && !matches!(
+                        error.code,
+                        ErrorCode::NativeDeleteRefused | ErrorCode::ProviderProbeArtifactUnknown
                     )
-                    .await
-                    && error.code != ErrorCode::NativeDeleteRefused
                 {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -625,11 +618,9 @@ impl Router {
                         Some(&error),
                     );
                 }
-                after = id;
-            }
-            tokio::task::yield_now().await;
-        }
-        Ok(())
+            },
+        )
+        .await
     }
 
     /// Always attempt cleanup after settling or stopping an owned probe.
@@ -779,9 +770,8 @@ impl Router {
             };
             match inspected {
                 Ok(_) => break,
-                // An unknown artifact is an uncertain effect: never settle
-                // it automatically. Return at once so the Owner inbox item
-                // carries the exact `swarm artifact reconcile` command.
+                // The shared native custody scan owns readback for probes too.
+                // Do not start a second reader from the deletion retry loop.
                 Err(error) if error.code == ErrorCode::ProviderProbeArtifactUnknown => {
                     return Err(error);
                 }

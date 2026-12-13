@@ -20,6 +20,8 @@ pub(crate) struct InfraRetry {
     pub kind: InfraRetryKind,
     pub failures: u32,
     pub next_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_profile: Option<(String, String)>,
 }
 
 // A queued retry may race with later custody evidence. The transaction that

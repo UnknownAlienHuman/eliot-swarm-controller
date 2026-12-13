@@ -44,6 +44,7 @@ pub(super) fn schedule_local_retry_tx(
             kind,
             failures,
             next_at: Some(next_at),
+            failed_profile: None,
         }),
     )?;
     Ok(next_at)
@@ -102,6 +103,53 @@ pub(super) fn observe_local_transition_tx(
         }
     }
     Ok(())
+}
+
+/// Only a confirmed pre-effect refusal can steer a fresh claim away from the
+/// failed profile. Keep the existing retry deadline and custody checks.
+pub(super) fn retain_profile_failure_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    route: &str,
+    detail: &str,
+) -> Result<()> {
+    if let Some(mut retry) = task_infra_retry_on(tx, task)?
+        && retry.kind == InfraRetryKind::Launch
+    {
+        retry.failed_profile = Some((route.to_owned(), detail.to_owned()));
+        write_task_infra_retry_tx(tx, task, Some(&retry))?;
+    }
+    Ok(())
+}
+
+pub(super) fn launch_failure_on(conn: &Connection, task: &str) -> Result<Option<(String, String)>> {
+    Ok(task_infra_retry_on(conn, task)?
+        .filter(|retry| retry.kind == InfraRetryKind::Launch && retry.next_at.is_none())
+        .and_then(|retry| retry.failed_profile))
+}
+
+impl Store {
+    pub fn previous_executor_failure(&self, scope: &CommandScope) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        if let Some((route, detail)) = launch_failure_on(&self.connection, &scope.task)? {
+            return Ok(Some(format!(
+                "Previous executor launch failed on route {route}. {detail}"
+            )));
+        }
+        // A result without a resumable session returns to Ready. The next
+        // executor gets the same evidence as a parked continuation.
+        Ok(db!(self
+            .connection
+            .query_row(
+                "SELECT CASE WHEN status='failed' AND exit_code IS NULL
+                    AND json_extract(local_receipt,'$.completed.Rejected')=findings THEN findings END
+                 FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3-1
+                   AND status IN ('passed','failed','error') ORDER BY finished_at DESC LIMIT 1",
+                params![scope.task, scope.rev, scope.r#gen],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()).flatten())
+    }
 }
 
 pub struct TaskInfraProbe {

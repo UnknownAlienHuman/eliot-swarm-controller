@@ -760,7 +760,7 @@ impl OwnedChild {
         #[cfg(not(windows))]
         {
             let _ = (namespace, agent, generation);
-            Self::spawn(command).map_err(AgentSpawnError::NotSpawned)
+            Self::spawn_report(command)
         }
     }
 
@@ -1435,7 +1435,7 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
 }
 
 #[cfg(any(windows, unix))]
-fn spawn_io_error(action: &str, error: std::io::Error) -> AgentSpawnError {
+pub(super) fn spawn_io_error(action: &str, error: std::io::Error) -> AgentSpawnError {
     #[cfg(windows)]
     let invalid_image = {
         use windows_sys::Win32::Foundation::{

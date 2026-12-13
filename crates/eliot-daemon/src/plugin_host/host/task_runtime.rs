@@ -1024,8 +1024,10 @@ impl PluginHost {
             )
             .await
             .map_err(|spawn_error| match spawn_error {
-                crate::platform::custody::AgentSpawnError::NotSpawned(error)
-                | crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error) => {
+                crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error) => {
+                    error.with_code(ErrorCode::ProfileError)
+                }
+                crate::platform::custody::AgentSpawnError::NotSpawned(error) => {
                     error.with_code(ErrorCode::NativeNotDispatched)
                 }
                 crate::platform::custody::AgentSpawnError::Uncertain(error) => {

@@ -337,6 +337,7 @@ pub struct ServerLaunch {
 /// per-reader config (no model turn, no inference, no MCP server, no
 /// context-hook plugin, no skill copy).
 pub struct ArchiveServerLaunch {
+    pub presence_only: bool,
     pub program: OsString,
     pub workspace: PathBuf,
     pub instance_dir: PathBuf,
@@ -813,15 +814,31 @@ impl OwnedServer {
                 format!("OpenCode archive reader config could not be written: {error}"),
             )
         })?;
-        let native_scope = store
-            .bind_scope(
-                &launch.program,
-                &context,
-                &data_dir,
-                Some(&launch.native_scope),
-                envelope,
-            )
-            .await?;
+        // Presence must prove the database before serve can create anything.
+        // Resolve with exactly the config, workspace and environment used below.
+        let (native_scope, presence_db) = if launch.presence_only {
+            let verified = store
+                .presence_database(
+                    &launch.program,
+                    &context,
+                    &data_dir,
+                    &launch.native_scope,
+                    envelope,
+                )
+                .await?;
+            (launch.native_scope, Some(verified))
+        } else {
+            let scope = store
+                .bind_scope(
+                    &launch.program,
+                    &context,
+                    &data_dir,
+                    Some(&launch.native_scope),
+                    envelope,
+                )
+                .await?;
+            (scope, None)
+        };
         let port = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|error| {
@@ -848,6 +865,9 @@ impl OwnedServer {
         let capture = SecretPolicy::new(capture);
         let http = OpenCodeHttp::new(port, password.clone(), &native_directory)?;
         let mut command = context.command(&launch.program);
+        if let Some(database) = presence_db {
+            command.env("OPENCODE_DB", database);
+        }
         #[cfg(windows)]
         eliot_plugin::native_cli::hide_console(&mut command);
         command

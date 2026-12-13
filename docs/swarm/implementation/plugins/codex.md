@@ -4,6 +4,8 @@
 
 **Владеет.** JSON-RPC транспорт к app-server; привязка native thread/turn ids к Runtime; отображение hooks и ошибок на общий контракт runtime.
 
+Для сверки custody завершённого Agent метод `native.session_presence` проверяет сохранённые scope, home и root, затем вызывает `thread/read` с точным ID без чтения ходов. Успешное чтение подтверждает наличие thread. Только явный признак архива подтверждает архивирование. Ошибка чтения, несовпадение ID или неподтверждённое завершение процесса чтения оставляют исход неизвестным. Проверка не вызывает archive или delete. Основание и проверка приведены в [code-map](../../code-map.toml).
+
 **Вход и выход.** Общий контракт из [README.md](README.md). Внешний API использует thread/start или thread/resume, turn/start, turn/steer и turn/interrupt; stream events переводятся в turn/tool/error events.
 
 **Verification.** Private Windows app-server probes with isolated Codex homes read back trusted session-only hook declarations on 0.172.0 and 0.173.0. On 2026-12-04 the 0.173.0 probe read back both hooks on start and after reopening and resuming the exact thread. A private Windows Task stand on 2026-12-04 observed Stop and automatic PostCompact tied to the bound thread and turn on 0.173.0. A Stop command timeout, a nonzero command exit, and disabled optional hooks all allowed the native turn to complete. Codex provides no Stop invocation ID; Task Stop decisions use the ID the Swarm hook command mints per Stop execution ([hooks.md](../hooks.md#bounded-task-stop-decision)). [0.172.0 release](https://github.com/openai/codex/releases/tag/rust-v0.172.0), [0.173.0 release](https://github.com/openai/codex/releases/tag/rust-v0.173.0)

@@ -2510,8 +2510,7 @@ fn project_holds(
 }
 
 /// An unknown artifact fences deletion of its ended maintenance probe.
-/// Surface each blocker with the exact Owner reconcile command; recovery
-/// never settles the uncertain effect itself.
+/// Keep the Owner fallback visible until readback proves the exact outcome.
 fn project_probe_recovery_artifacts(
     db: &Connection,
     now: i64,
@@ -2582,15 +2581,15 @@ fn project_probe_recovery_artifacts(
         projected.outcome_unknown = true;
         let agent_id = format!("a{agent}");
         projected.detail = Some(format!(
-            "Ended provider probe {agent_id} keeps unknown artifact {artifact_id}; deletion stays fenced until the Owner reconciles it."
+            "Ended provider probe {agent_id} keeps unknown artifact {artifact_id}. Deletion waits for custody to settle."
         ));
         projected.instructions = Some(if native_session {
             format!(
-                "The probe session cannot be re-read. Take responsibility with `swarm artifact reconcile {artifact_id} --release-custody \"<reason>\"`, then restart the daemon so probe recovery deletes {agent_id}."
+                "Swarm retries native readback when supported. If the original store is unavailable, use `swarm artifact reconcile {artifact_id} --release-custody \"<reason>\"` to keep the session outside Swarm cleanup."
             )
         } else {
             format!(
-                "Re-read the retained path with `swarm artifact reconcile {artifact_id}`, then restart the daemon so probe recovery deletes {agent_id}."
+                "Re-read the retained path with `swarm artifact reconcile {artifact_id}`. Probe cleanup retries automatically."
             )
         });
         tally(

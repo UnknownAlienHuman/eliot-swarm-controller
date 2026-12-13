@@ -2,6 +2,112 @@ use super::*;
 use eliot_core::ErrorCode;
 
 impl Router {
+    async fn read_native_presence(&self, id: &str) -> Result<(ArtifactView, bool)> {
+        let artifact;
+        let mut agent = {
+            let store = self.inner.store.lock().await;
+            self.check_cleanup_worker_shutdown()?;
+            artifact = store.unknown_cleanup_artifact(id)?;
+            ownership::require_native_cleanup_ownership(&store, &artifact)?;
+            let agent = store
+                .get_agent(&artifact.agent)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Artifact Agent is missing"))?;
+            if artifact.kind != ArtifactKind::NativeSession
+                || HarnessCapabilities::of(&agent.harness)
+                    .native_archive
+                    .is_none()
+                || agent.profile_snapshot["harness"] != agent.harness
+                || !swarm_created_session_agent(&agent)
+                || agent.generation != artifact.generation
+                || !store.artifact_reconciliation_quiescent(&artifact)?
+            {
+                return Err(Error::new(
+                    ErrorCode::ReadbackUnavailable,
+                    "Native custody cannot be verified for this generation",
+                ));
+            }
+            agent
+        };
+        // A failed start retains the exact subject on the artifact before the
+        // Agent has a session binding. Never change the Agent row to adopt it.
+        let reference = if artifact.purpose == "failed native start" {
+            native_session_reference(&artifact)?
+        } else {
+            frozen_archive_profile(&agent, &artifact)?.1
+        };
+        agent.native_scope = Some(artifact.identity.clone());
+        let present = self
+            .inner
+            .plugin_host
+            .native_session_present(&agent, &reference)
+            .await?;
+        Ok((artifact, present))
+    }
+
+    async fn reconcile_native_session(&self, id: &str) -> Result<()> {
+        let (artifact, present) = self.read_native_presence(id).await?;
+        let mut store = self.inner.store.lock().await;
+        self.check_cleanup_worker_shutdown()?;
+        ownership::require_native_cleanup_ownership(&store, &artifact)?;
+        store.settle_native_session_readback(&artifact, present, now_ms())
+    }
+
+    pub(crate) async fn reconcile_native_sessions(
+        &self,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.recover_custody_pages(
+            shutdown,
+            eliot_store::Store::unknown_native_sessions,
+            |id| async move {
+                if let Err(error) = self.reconcile_native_session(&id).await {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.native_session_readback_failed",
+                        &[("artifact_id", &id)],
+                        Some(&error),
+                    );
+                }
+            },
+        )
+        .await
+    }
+
+    // Keep a page of IDs and at most one reader pool of work in flight.
+    // Refill on each completion, even when a sibling from an earlier page is slow.
+    pub(in crate::router) async fn recover_custody_pages<
+        K: Default + Copy,
+        F: Future<Output = ()>,
+    >(
+        &self,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+        page: impl Fn(&eliot_store::Store, K, usize) -> Result<Vec<(K, String)>>,
+        recover: impl Fn(String) -> F,
+    ) -> Result<()> {
+        let readers = crate::router::plugin_host::PluginHost::SESSION_READERS;
+        let mut after = K::default();
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        while !*shutdown.borrow() {
+            let rows = {
+                let store = self.inner.store.lock().await;
+                page(&store, after, readers)?
+            };
+            let Some((last, _)) = rows.last() else { break };
+            after = *last;
+            for (_, id) in rows {
+                if pending.len() == readers {
+                    pending.next().await;
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                pending.push(recover(id));
+            }
+        }
+        while pending.next().await.is_some() {}
+        Ok(())
+    }
+
     pub(in crate::router) async fn artifact_reconcile(
         &self,
         params: RpcParams<'_, ArtifactReconcileRequest>,
@@ -29,9 +135,7 @@ impl Router {
             }
             self.check_cleanup_admission()?;
             let artifact = store.unknown_cleanup_artifact(&request.artifact)?;
-            if !store
-                .artifact_reconciliation_quiescent(&artifact, request.release_custody.is_some())?
-            {
+            if !store.artifact_reconciliation_quiescent(&artifact)? {
                 return Err(Error::new(
                     ErrorCode::AgentNotQuiescent,
                     "artifact Agent custody is still active",
@@ -51,13 +155,14 @@ impl Router {
         }
         let mut absence = None;
         let mut present = None;
-        if request.release_custody.is_none() {
-            if artifact.kind == ArtifactKind::NativeSession {
-                return Err(Error::new(
-                    ErrorCode::ReadbackUnavailable,
-                    "use --release-custody to keep the native session outside Swarm's cleanup custody",
-                ));
-            }
+        let native = artifact.kind == ArtifactKind::NativeSession;
+        let (artifact, native_absent) = if native && request.release_custody.is_none() {
+            let (observed, present) = self.read_native_presence(&artifact.id).await?;
+            (observed, !present)
+        } else {
+            (artifact, false)
+        };
+        if request.release_custody.is_none() && !native {
             let (_, absent) = self
                 .cleanup_preflight(&artifact, CLEANUP_PLAN_MAX_PREFLIGHT)
                 .await?;
@@ -78,6 +183,9 @@ impl Router {
         }
         let mut store = self.inner.store.lock().await;
         self.check_cleanup_admission()?;
+        if native && request.release_custody.is_none() {
+            ownership::require_native_cleanup_ownership(&store, &artifact)?;
+        }
         if let Some((missing, parent)) = &absence {
             crate::workspace_git::confirm_worktree_absence(missing, parent)?;
         }
@@ -87,7 +195,7 @@ impl Router {
         cleanup_reply(store.reconcile_cleanup_artifact(
             &artifact,
             &request,
-            absence.is_some(),
+            native_absent || absence.is_some(),
             now_ms(),
         )?)
     }

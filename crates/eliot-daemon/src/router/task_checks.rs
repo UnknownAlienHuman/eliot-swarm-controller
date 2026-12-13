@@ -145,7 +145,7 @@ impl Router {
         }
         run.running = true;
         let policy = self.secret_policy_snapshot();
-        let outcome = async {
+        let outcome: Result<Option<TaskCheckOutcome>> = async {
             if policy.contains_value(&serde_json::json!(run.command.argv)) {
                 return Ok(Some(TaskCheckOutcome::Error(
                     "The check command contains a known credential.".to_owned(),
@@ -206,8 +206,19 @@ impl Router {
                 | ProcessOutcome::Unknown {
                     quiescent: false, ..
                 } => return Ok(None),
+                ProcessOutcome::ProgramUnrunnable(error)
+                    if matches!(phase, CheckPhase::Initial(_)) =>
+                {
+                    return Ok(Some(TaskCheckOutcome::Rejected(format!(
+                        "Required check {} cannot start. {}",
+                        run.check_id,
+                        policy.redact_bounded(&error.message, 4096),
+                    ))));
+                }
                 ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
-                    return Err(error);
+                    return Ok(Some(TaskCheckOutcome::Error(
+                        policy.redact_bounded(&error.message, 4096),
+                    )));
                 }
                 ProcessOutcome::Failed {
                     reason: ProcessFailure::Timeout,

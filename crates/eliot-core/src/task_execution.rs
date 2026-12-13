@@ -810,6 +810,7 @@ pub enum TaskCheckTransition {
     GreenQueue,
     GreenReview,
     Red,
+    InfraRework,
     Error,
     SecretFound,
     SecretScannerUnavailable,
@@ -1471,6 +1472,10 @@ pub fn reduce_task_execution(
                 TaskCheckTransition::Error => CHECK_ERROR,
                 TaskCheckTransition::SecretFound => CHECK_SECRET_FOUND,
                 TaskCheckTransition::SecretScannerUnavailable => CHECK_SECRET_UNAVAILABLE,
+                // A deterministic runner defect needs executor rework without
+                // charging a false completion to the submitted result.
+                TaskCheckTransition::InfraRework if continuation.is_some() => CHECK_RED_RESUME,
+                TaskCheckTransition::InfraRework => CHECK_RED_READY,
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done >= 2 {

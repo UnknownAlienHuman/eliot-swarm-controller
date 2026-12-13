@@ -1788,6 +1788,23 @@ impl Router {
                 TASK_INITIAL_INPUT.to_owned()
             }
         };
+        if fresh_start
+            && intent.attempt.role == AttemptRole::Executor
+            && let Some(evidence) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .previous_executor_failure(&intent.scope)?
+        {
+            let safe = self
+                .secret_policy_snapshot()
+                .redact_bounded(&evidence, 4096);
+            initial_input.push_str(&format!(
+                "\n\nPrevious executor evidence follows. Review it before continuing.\n\n{}",
+                eliot_core::fence_untrusted_text(&safe)
+            ));
+        }
         if let Some(handoff) = handoff {
             initial_input.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
@@ -1896,10 +1913,9 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
-        let input = self
+        let (input, mut store) = self
             .task_claim_input(&task, Some(AttemptRole::Executor))
             .await?;
-        let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
             Ok(change) => self.publish_locked(&change.events),
@@ -2037,15 +2053,11 @@ impl Router {
             .lock()
             .await
             .task_cyber_policy_refusal(task_id)?;
-        let input = self
+        let (input, mut store) = self
             .task_claim_input(&task, Some(AttemptRole::Executor))
             .await?;
-        let events = self
-            .inner
-            .store
-            .lock()
-            .await
-            .reconcile_task_replacement(&input, now_ms())?;
+        let events = store.reconcile_task_replacement(&input, now_ms())?;
+        drop(store);
         self.publish_locked(&events);
         if let (Some(refusal), Some(route)) = (refusal, &input.route_binding)
             && events
@@ -2161,10 +2173,9 @@ impl Router {
         task: &TaskClaimCandidate,
         needs_owner: bool,
     ) -> Result<TaskManagerStartResponse> {
-        let input = self
+        let (input, mut store) = self
             .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager))
             .await?;
-        let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         let change = match principal {
             Some(principal) => {
@@ -2178,11 +2189,13 @@ impl Router {
         Ok(change.value)
     }
 
+    // Keep the Store guard from the final qualification check through the
+    // synchronous claim transaction. All external discovery runs before it.
     async fn task_claim_input(
         &self,
         task: &TaskClaimCandidate,
         role: Option<AttemptRole>,
-    ) -> Result<TaskClaimInput> {
+    ) -> Result<(TaskClaimInput, crate::rpc_latency::StoreGuard<'_>)> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -2193,7 +2206,7 @@ impl Router {
             external_blockers: Vec::new(),
         };
         let Some(role) = role else {
-            return Ok(input);
+            return Ok((input, self.inner.store.lock().await));
         };
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
@@ -2202,7 +2215,7 @@ impl Router {
                 retry_at_ms: Some(now_ms().saturating_add(30_000)),
                 detail: Some(detail),
             });
-            return Ok(input);
+            return Ok((input, self.inner.store.lock().await));
         }
         let routes = {
             let store = self.inner.store.lock().await;
@@ -2242,7 +2255,6 @@ impl Router {
             }
             Ok(routes) => {
                 let mut route_errors = Vec::new();
-                let mut capacity_fallback = None;
                 for (revision, route) in routes {
                     match self.task_route_qualification(&route, true).await {
                         Ok(qualification) => {
@@ -2258,44 +2270,41 @@ impl Router {
                                 });
                                 continue;
                             };
-                            if self
-                                .inner
-                                .store
-                                .lock()
-                                .await
-                                .task_route_capacity_available(&binding)?
-                            {
-                                input.route_binding = Some(binding);
-                                input.qualification_binding = Some(qualification);
-                                break;
+                            let store = self.inner.store.lock().await;
+                            if !store.task_route_is_qualified(&binding, &qualification)? {
+                                route_errors.push(self.task_claim_route_error(
+                                    route.id,
+                                    &Error::new(
+                                        ErrorCode::ProfileError,
+                                        "Task route is stale or unqualified",
+                                    ),
+                                ));
+                                continue;
                             }
-                            if capacity_fallback.is_none() {
-                                capacity_fallback = Some((binding, qualification));
+                            if let Some(blocker) = store.task_route_blocker(&binding)? {
+                                route_errors.push(blocker);
+                                continue;
                             }
+                            input.route_binding = Some(binding);
+                            input.qualification_binding = Some(qualification);
+                            return Ok((input, store));
                         }
                         Err(error) => {
                             route_errors.push(self.task_claim_route_error(route.id, &error));
                         }
                     }
                 }
-                if input.route_binding.is_none()
-                    && let Some((binding, qualification)) = capacity_fallback
-                {
-                    input.route_binding = Some(binding);
-                    input.qualification_binding = Some(qualification);
-                }
-                if input.route_binding.is_none() {
-                    input.external_blockers = route_errors;
-                    let mut store = self.inner.store.lock().await;
-                    let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
-                    self.publish_locked(&events);
-                }
+                input.external_blockers = route_errors;
+                let mut store = self.inner.store.lock().await;
+                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                self.publish_locked(&events);
+                return Ok((input, store));
             }
             Err(error) => input
                 .external_blockers
                 .push(self.task_claim_route_error(task.project_id.clone(), &error)),
         }
-        Ok(input)
+        Ok((input, self.inner.store.lock().await))
     }
 
     async fn ensure_disk_reserve_for_new_claim(&self, project_id: &str) -> Result<()> {

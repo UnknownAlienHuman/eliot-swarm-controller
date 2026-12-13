@@ -1721,17 +1721,14 @@ impl Router {
                 "No committed diff against the Workspace base.".to_owned(),
             ));
         }
-        if let Some(rejection) = self
+        let newer_main = self
             .newer_main_result_rejection(
                 std::path::Path::new(&input.worktree_path),
                 &input.base_oid,
                 &workspace.commit,
                 rework.as_ref().is_some_and(|work| !work.starts_on_main()),
             )
-            .await?
-        {
-            return Ok(TaskDoneObservation::Unavailable(rejection));
-        }
+            .await?;
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
             .find(|project| project.id == registration.id)
@@ -1741,24 +1738,21 @@ impl Router {
                     "The Task project is no longer configured",
                 )
             })?;
-        let verification_rejection = super::goal_scope::task_result_finding(
-            &workspace.paths,
-            &definition.scope,
-            project.policy.as_ref(),
-            frozen_check_inputs.as_deref(),
-        )
-        .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
-        if submission.request.no_change
-            && workspace.commit != input.base_oid
-            && verification_rejection.is_none()
-        {
-            let detail = "No-change review requires the Workspace at its frozen base commit.";
-            return Ok(if rework.is_some() {
-                TaskDoneObservation::MissingChange(detail.to_owned())
-            } else {
-                TaskDoneObservation::Unavailable(detail.to_owned())
+        let verification_rejection = newer_main
+            .or_else(|| {
+                super::goal_scope::task_result_finding(
+                    &workspace.paths,
+                    &definition.scope,
+                    project.policy.as_ref(),
+                    frozen_check_inputs.as_deref(),
+                )
+            })
+            .map(|finding| self.secret_policy_snapshot().redact_text(&finding))
+            .or_else(|| {
+                (submission.request.no_change && workspace.commit != input.base_oid).then(|| {
+                    "No-change review requires the Workspace at its frozen base commit.".to_owned()
+                })
             });
-        }
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,
             detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),

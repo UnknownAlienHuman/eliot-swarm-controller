@@ -152,16 +152,13 @@ pub(crate) fn spawn_detached(
         .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
     command.kill_on_drop(false);
     let child = command.spawn().map_err(|error| {
-        let code = error.raw_os_error();
-        let kind = if code == Some(ERROR_ACCESS_DENIED as i32) {
-            ErrorCode::ProcessCustodyUnproven
-        } else {
-            ErrorCode::NativeNotDispatched
-        };
-        crate::platform::custody::AgentSpawnError::NotSpawned(Error::new(
-            kind,
-            format!("spawn detached Windows Runtime: {error}"),
-        ))
+        if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            return crate::platform::custody::AgentSpawnError::NotSpawned(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                format!("spawn detached Windows Runtime: {error}"),
+            ));
+        }
+        crate::platform::custody::spawn_io_error("spawn detached Windows Runtime", error)
     })?;
     let pid = child.id().ok_or_else(|| {
         crate::platform::custody::AgentSpawnError::Uncertain(custody_error(

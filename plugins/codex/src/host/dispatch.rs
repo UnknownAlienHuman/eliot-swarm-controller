@@ -503,6 +503,7 @@ impl CodexPlugin {
             "model.list" => self.model_list(&request.params).await,
             "quota.read" => self.quota_read(&request.params).await,
             "native.archive" => self.native_archive(&request.params).await,
+            "native.session_presence" => self.native_session_presence(&request.params).await,
             "native.unarchive" => self.native_unarchive(&request.params).await,
             "native.delete" => self.native_delete(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,

@@ -7,6 +7,7 @@ use super::{
 };
 use eliot_core::ErrorCode;
 mod admin;
+mod task_probes;
 use admin::{clear_hold_tx, get, get_many, list_page};
 
 use eliot_core::{
@@ -304,20 +305,65 @@ pub(super) fn task_probe_scope_on(connection: &Connection, op: &str) -> Result<O
         .map_err(sql_error!())
 }
 
-pub(super) fn refresh_unknown_task_probes_tx(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "UPDATE provider_holds SET probe_outcome_unknown=1
-         WHERE task_probe_op IS NOT NULL AND probe_outcome_unknown=0 AND EXISTS (
-           SELECT 1 FROM task_runtime_intents i
-           JOIN task_attempt_custody c ON c.attempt_id=i.attempt_id
-           WHERE i.op_id=task_probe_op AND
-             (i.state='unknown' OR c.turn_start_state='unknown'
-              OR (i.state='applied' AND c.stop_proof_json IS NOT NULL))
-         )",
-        [],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
+pub(super) fn refresh_unknown_task_probes_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    after: &mut Option<String>,
+) -> Result<Change<Vec<(i64, TaskTurnOutcome)>>> {
+    let mut events = Vec::new();
+    let mut recovered = Vec::new();
+    let page = task_probes::readback(tx, after.as_deref().unwrap_or_default())?;
+    // Advance past unresolved claims too. The next sweep revisits them.
+    *after = page
+        .last()
+        .filter(|_| page.len() == PROVIDER_HOLD_RELEASE_BATCH)
+        .map(|claim| claim.op.clone());
+    for task_probes::Claim {
+        hold,
+        op,
+        absent,
+        uncertain,
+        terminal,
+    } in page
+    {
+        if let Some(turn) = terminal {
+            recovered.push(turn);
+            continue;
+        }
+        if absent {
+            release_unsent_task_probe_tx(tx, &hold, &op, now)?;
+            if let Some(retained) = get(tx, &hold)? {
+                sync_hold_wait_tx(tx, &retained, None, now)?;
+            }
+            events.push(super::insert_daemon_event(
+                tx,
+                now,
+                "provider.hold_probe_finished",
+                "provider",
+                None,
+                None,
+                json!({"scope":hold, "reason":"task_probe_unsent", "op_id":op}),
+            )?);
+            continue;
+        }
+        if uncertain
+            && tx
+                .execute(
+                    "UPDATE provider_holds SET probe_outcome_unknown=1
+             WHERE scope=?1 AND task_probe_op=?2 AND probe_outcome_unknown=0",
+                    params![hold, op],
+                )
+                .map_err(sql_error!())?
+                == 1
+            && let Some(retained) = get(tx, &hold)?
+        {
+            sync_hold_wait_tx(tx, &retained, None, now)?;
+        }
+    }
+    Ok(Change {
+        value: recovered,
+        events,
+    })
 }
 
 pub(super) fn task_probe_policy(connection: &Connection) -> Result<core::api::ProbeDefinition> {
@@ -666,6 +712,24 @@ fn settle_task_provider_probe_tx(
             events,
         });
     }
+    if outcome.outcome == core::TurnOutcome::Interrupted {
+        // An interrupted trial proves neither recovery nor a new restriction.
+        // Release the reservation, retain the Hold and update its retry deadline.
+        return Ok(Change {
+            value: Some(TaskProviderTransition::Held {
+                scope: hold.to_owned(),
+                attempts: vec![outcome.scope.clone()],
+            }),
+            events: vec![reschedule_task_probe_tx(
+                tx,
+                hold,
+                &outcome.scope,
+                false,
+                policy,
+                now,
+            )?],
+        });
+    }
     if outcome.provider_policy_refusal() {
         // A policy check can reject before quota or model service is
         // evaluated, so the refusal says nothing about the held restriction:
@@ -693,6 +757,7 @@ fn settle_task_provider_probe_tx(
         });
     }
     let lifted = outcome.outcome == core::TurnOutcome::Success
+        && outcome.provider_restriction.is_none()
         && tx
             .execute(
                 "DELETE FROM provider_holds
@@ -749,7 +814,7 @@ fn settle_task_provider_probe_tx(
 pub(super) fn release_unsent_task_probe_tx(
     tx: &Transaction<'_>,
     hold: &str,
-    scope: &core::CommandScope,
+    op: &str,
     now: i64,
 ) -> Result<()> {
     tx.execute(
@@ -762,7 +827,7 @@ pub(super) fn release_unsent_task_probe_tx(
                 updated_at=CASE WHEN updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)
                                 THEN ?3 ELSE updated_at END
          WHERE scope=?1 AND task_probe_op=?2",
-        params![hold, scope.op_id, now],
+        params![hold, op, now],
     )
     .map_err(sql_error!())?;
     Ok(())
@@ -816,6 +881,9 @@ fn reschedule_task_probe_tx(
             params![hold, &scope.op_id, next_automatic_probe_at(now, 0),],
         )
         .map_err(sql_error!())?;
+        if let Some(retained) = get(tx, hold)? {
+            sync_hold_wait_tx(tx, &retained, None, now)?;
+        }
         return super::insert_daemon_event(
             tx,
             now,
@@ -1742,7 +1810,11 @@ impl Store {
 
     /// Keyset page of ended maintenance Agents, independent of the hold
     /// result. Successful probes also need their scratch and session removed.
-    pub fn ended_provider_probes(&self, after: i64) -> Result<Vec<(i64, String)>> {
+    pub fn ended_provider_probes(
+        &self,
+        after: i64,
+        page_size: usize,
+    ) -> Result<Vec<(i64, String)>> {
         self.ensure_committed_reads()?;
         let harnesses: Vec<_> = core::api::SUPPORTED_HARNESSES
             .iter()
@@ -1757,13 +1829,14 @@ impl Store {
                AND harness IN (SELECT value FROM json_each(?2))
                AND state IN ('stopped','failed','lost')
                AND json_extract(profile_snapshot, '$._provider_probe') = 1
-             ORDER BY id LIMIT 64",
+             ORDER BY id LIMIT ?3",
             )
             .map_err(sql_error!())?;
         let rows = query
-            .query_map(params![after, encode_json(&json!(harnesses))?], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_map(
+                params![after, encode_json(&json!(harnesses))?, page_size as i64],
+                |row| row.get::<_, i64>(0),
+            )
             .map_err(sql_error!())?;
         rows.map(|row| {
             row.map(|id| (id, super::format_agent_id(id)))

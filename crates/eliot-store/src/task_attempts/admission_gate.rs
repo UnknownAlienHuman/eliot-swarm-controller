@@ -524,8 +524,15 @@ impl Store {
         project: &str,
     ) -> Result<Vec<(i64, RouteDefinition)>> {
         self.ensure_committed_reads()?;
-        let prior: Option<(String, String)> = self
-            .connection
+        Self::manager_routes_on(&self.connection, task, project)
+    }
+
+    pub(super) fn manager_routes_on(
+        conn: &Connection,
+        task: &str,
+        project: &str,
+    ) -> Result<Vec<(i64, RouteDefinition)>> {
+        let prior: Option<(String, String)> = conn
             .query_row(
                 "SELECT a.attempt_id,a.route_binding_json FROM tasks t JOIN task_attempts a
                ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
@@ -537,21 +544,13 @@ impl Store {
             .map_err(sql_error!())?;
         if let Some((attempt, raw)) = prior {
             let binding = decode_runtime_json(&raw)?;
-            if provider_holds::task_route_hold_on(&self.connection, &binding, None)?.is_some() {
-                return Ok(provider_fallback_routes_on(
-                    &self.connection,
-                    project,
-                    &attempt,
-                    "manager",
-                )?
-                .candidates);
+            if provider_holds::task_route_hold_on(conn, &binding, None)?.is_some() {
+                return Ok(
+                    provider_fallback_routes_on(conn, project, &attempt, "manager")?.candidates,
+                );
             }
         }
-        Ok(
-            selected_project_route_on(&self.connection, project, AttemptRole::Manager)?
-                .into_iter()
-                .collect(),
-        )
+        initial_project_routes_on(conn, project, AttemptRole::Manager)
     }
 
     pub(crate) fn claim_task_gate_on(
@@ -673,11 +672,12 @@ pub(super) fn selected_for_task_on(
         .next())
 }
 
-fn selected_routes_for_task_on(
+pub(super) fn selected_routes_for_task_on(
     conn: &Connection,
     task: &str,
     project: &str,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
+    // A launch pin is the complete candidate set, even after profile failure.
     if let Some(route) =
         super::super::tasks::task_launch_binding_on(conn, task)?.and_then(|binding| binding.route)
     {
@@ -685,16 +685,26 @@ fn selected_routes_for_task_on(
             .into_iter()
             .collect());
     }
-    let Some(proposal) = replacement_context_on(conn, task)? else {
-        return Ok(selected_executor_route_on(conn, project)?
-            .into_iter()
-            .collect());
+    let Some(proposal) = replacement_context_on(conn, task)?.filter(|p| p.reason.uses_fallback())
+    else {
+        let mut routes = initial_project_routes_on(conn, project, AttemptRole::Executor)?;
+        if routes.len() > 1 {
+            if let Some(gate) = read_executor_gate_on(conn, task)?
+                && matches!(
+                    gate.view.state,
+                    TaskGateState::Open | TaskGateState::Approved
+                )
+                && let TaskGateSubject::Claim { route_binding } = gate.view.subject
+            {
+                // Keep an existing claim choice first while it is eligible.
+                // The claim transaction still checks its basis and qualification.
+                routes.sort_by_key(|(_, route)| route.id != route_binding.route_id);
+            } else if let Some((failed, _)) = super::infra::launch_failure_on(conn, task)? {
+                routes.sort_by_key(|(_, route)| route.id == failed);
+            }
+        }
+        return Ok(routes);
     };
-    if !proposal.reason.uses_fallback() {
-        return Ok(selected_executor_route_on(conn, project)?
-            .into_iter()
-            .collect());
-    }
     let retained = match read_executor_gate_on(conn, task)?.and_then(|gate| gate.replacement) {
         Some(gate) => Some(gate),
         None => pending_replacement_on(conn, task)?,
@@ -965,6 +975,9 @@ fn provider_fallback_routes_on(
             continue;
         };
         for id in &source.fallback {
+            if id == &source.id {
+                continue;
+            }
             let Some(route) = routes.route.iter().find(|route| &route.id == id) else {
                 continue;
             };
@@ -1598,23 +1611,28 @@ fn selected_executor_route_on(
     conn: &Connection,
     project: &str,
 ) -> Result<Option<(i64, RouteDefinition)>> {
-    selected_project_route_on(conn, project, AttemptRole::Executor)
+    Ok(
+        initial_project_routes_on(conn, project, AttemptRole::Executor)?
+            .into_iter()
+            .next(),
+    )
 }
 
-fn selected_project_route_on(
+/// Explicit fallbacks inherit the same project and role filters as the primary.
+fn initial_project_routes_on(
     conn: &Connection,
     project: &str,
     role: AttemptRole,
-) -> Result<Option<(i64, RouteDefinition)>> {
+) -> Result<Vec<(i64, RouteDefinition)>> {
     if project.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let accepted = definitions::routes(conn)?;
     let Some(routes) = accepted.definition else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let mut eligible = routes
         .route
@@ -1626,12 +1644,21 @@ fn selected_project_route_on(
         .collect::<Vec<_>>();
     eligible.sort_by_key(|route| std::cmp::Reverse(route.priority));
     if eligible.len() > 1 && eligible[0].priority == eligible[1].priority {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    Ok(eligible
-        .into_iter()
-        .next()
-        .map(|route| (accepted.routes_rev, route)))
+    let Some(primary) = eligible.first() else {
+        return Ok(Vec::new());
+    };
+    let mut candidates = vec![(accepted.routes_rev, primary.clone())];
+    let mut seen = std::collections::HashSet::from([primary.id.as_str()]);
+    for id in &primary.fallback {
+        if seen.insert(id.as_str())
+            && let Some(route) = eligible.iter().find(|route| &route.id == id)
+        {
+            candidates.push((accepted.routes_rev, route.clone()));
+        }
+    }
+    Ok(candidates)
 }
 
 fn route_basis_on(
@@ -1655,7 +1682,12 @@ fn route_basis_on(
                 .find(|(_, route)| route.id == binding.route_id);
             (selected, Some(fallback.sources))
         }
-        _ => (selected_executor_route_on(conn, project)?, None),
+        _ => {
+            let selected = initial_project_routes_on(conn, project, AttemptRole::Executor)?
+                .into_iter()
+                .find(|(_, route)| route.id == binding.route_id);
+            (selected, None)
+        }
     };
     let Some((_, route)) = selected else {
         return Ok(None);

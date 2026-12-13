@@ -208,6 +208,73 @@ impl CodexPlugin {
         Ok(json!({"archived": true}))
     }
 
+    /// Prove whether a retained thread still exists in its exact frozen
+    /// Codex store. A successful exact `thread/read` is presence evidence;
+    /// only an explicit archived marker proves retirement. Reader failures
+    /// remain errors because they cannot establish absence.
+    pub(super) async fn native_session_presence(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Codex",
+            "native.session_presence",
+        )?;
+        let params: NativeArchiveParams =
+            decode(raw, "Codex native.session_presence params are invalid")?;
+        let profile = &params.profile;
+        ensure_reader_harness(profile, "codex", "Codex", "native.session_presence")?;
+        if params.native_ref.is_empty()
+            || params.native_ref.len() > 512
+            || params.native_ref.chars().any(char::is_control)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex thread reference is invalid",
+            ));
+        }
+        let environment = params.target_environment.unwrap_or_else(|| json!({}));
+        let (launch, secrets, metadata_secrets) = self.reader_launch(profile, &environment)?;
+        let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "presence requires a frozen profile",
+            )
+        })?)?;
+        crate::discovery::verify_archive_scope(&binding)?;
+        if params.native_scope.as_deref() != Some(binding.native_scope.as_str()) {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "Codex presence scope differs from the retained store",
+            ));
+        }
+        let cwd = launch.cwd.clone();
+        let launch = crate::discovery::pinned_launch_for_binding(&launch, &binding)?;
+        let (mut probe, drainer, initialized) =
+            crate::discovery::start_initialized_reader(launch, &metadata_secrets, &secrets).await?;
+        let result = async {
+            let client = probe.client();
+            crate::discovery::verify_initialized_store(
+                &client,
+                &initialized,
+                &binding,
+                &cwd,
+                &metadata_secrets,
+            )
+            .await?;
+            let thread = crate::host::read_owned_thread(&client, &params.native_ref).await?;
+            Ok(json!({
+                "native_scope": binding.native_scope,
+                "native_ref": params.native_ref,
+                "present": thread.get("archived").and_then(Value::as_bool) != Some(true),
+            }))
+        }
+        .await;
+        let cleanup = crate::discovery::finish_reader(&mut probe, Some(drainer)).await;
+        let result = result.map_err(|error: Error| probe.client().diagnostic_error(error));
+        drop(probe);
+        cleanup?;
+        result
+    }
+
     /// Delete from the exact frozen store through a dedicated app-server reader.
     /// It performs no turn or inference and never opens raw session files to delete them.
     pub(super) async fn native_delete(&self, raw: &Value) -> Result<Value> {

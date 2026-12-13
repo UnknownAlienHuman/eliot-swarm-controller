@@ -3492,7 +3492,7 @@ pub(super) mod runtime {
                     wait,
                 })?;
                 if let Some(hold) = provider_holds::task_probe_scope_on(tx, &scope.op_id)? {
-                    provider_holds::release_unsent_task_probe_tx(tx, &hold, scope, now)?;
+                    provider_holds::release_unsent_task_probe_tx(tx, &hold, &scope.op_id, now)?;
                 }
                 super::super::tasks::set_provider_wait_tx(tx, &scope.task, None)?;
                 tx.execute(
@@ -3567,6 +3567,14 @@ pub(super) mod runtime {
                         "The scheduler will retry when prior custody is closed and admission permits."
                     };
                     if let TaskLaunchRefusal::Profile(reason) = refusal {
+                        if current_start_absent && native_work == NativeWorkEvidence::ConfirmedAbsent
+                            && intent.attempt.role == AttemptRole::Executor
+                            && transition.state.held_reason.as_deref() == Some("infra")
+                        {
+                            super::infra::retain_profile_failure_tx(
+                                tx, &scope.task, &intent.attempt.route_binding.route_id, reason,
+                            )?;
+                        }
                         detail = format!("{reason} — {recovery}");
                         &detail
                     } else {
@@ -7282,33 +7290,54 @@ fn task_account_capacity_blocker_on(
 }
 
 impl Store {
-    pub fn task_route_capacity_available(&self, binding: &AcceptedRouteBinding) -> Result<bool> {
+    pub fn task_route_is_qualified(
+        &self,
+        binding: &AcceptedRouteBinding,
+        qualification: &RouteQualificationBinding,
+    ) -> Result<bool> {
         self.ensure_committed_reads()?;
-        Ok(task_account_capacity_blocker_on(&self.connection, binding, None)?.is_none())
+        admission_gate::qualified_binding_matches(&self.connection, binding, qualification)
+    }
+
+    pub fn task_route_blocker(
+        &self,
+        binding: &AcceptedRouteBinding,
+    ) -> Result<Option<ClaimBlocker>> {
+        self.ensure_committed_reads()?;
+        task_account_blocker_on(&self.connection, binding, None)
     }
 }
 
 impl Store {
-    pub fn maintain_task_provider_holds(&mut self, now: i64) -> Result<Vec<core::Event>> {
+    pub fn maintain_task_provider_holds(
+        &mut self,
+        now: i64,
+        mut after: Option<String>,
+    ) -> Result<Change<Option<String>>> {
         self.ensure_committed_reads()?;
         let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
         let waiting: bool = self
             .connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE status='held' AND held_reason='provider')
-                   OR EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
             .map_err(sql_error!())?;
         if turns.is_empty() && !waiting {
-            return Ok(Vec::new());
+            return Ok(Change::without_events(None));
         }
         self.task_write(|tx| {
             let policy = provider_holds::task_probe_policy(tx)?;
-            let mut events = Vec::new();
-            for (seq, turn) in &turns {
-                if provider_holds::task_turn_start_receipt_pending(tx, turn)? {
+            let recovered = provider_holds::refresh_unknown_task_probes_tx(tx, now, &mut after)?;
+            let mut events = recovered.events;
+            for (live, (seq, turn)) in recovered
+                .value
+                .iter()
+                .map(|row| (false, row))
+                .chain(turns.iter().map(|row| (true, row)))
+            {
+                if live && provider_holds::task_turn_start_receipt_pending(tx, turn)? {
                     break;
                 }
                 let change =
@@ -7373,11 +7402,15 @@ impl Store {
                     }
                     None => {}
                 }
-                events.extend(detector::settle_missing_submission_tx(tx, *seq, turn, now)?);
-                provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
+                if live {
+                    events.extend(detector::settle_missing_submission_tx(tx, *seq, turn, now)?);
+                    provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
+                }
             }
-            provider_holds::refresh_unknown_task_probes_tx(tx)?;
-            Ok(events)
+            Ok(Change {
+                value: after,
+                events,
+            })
         })
     }
 
@@ -9102,6 +9135,12 @@ impl Store {
                     "The claim Gate requires an explicit Owner manager assignment"));
             } else if let Some((route, qualification)) = route {
                 blocker = role_route_admission_blocker_on(tx, &candidate.project_id, route, qualification, None)?;
+                if blocker.is_none() && !Store::manager_routes_on(tx, &candidate.task_id, &candidate.project_id)?
+                    .iter().any(|(_, allowed)| allowed.id == route.route_id)
+                {
+                    blocker = Some(manager_blocker(ClaimBlockerReason::RouteQualification,
+                        &route.route_id, "The selected manager route is no longer permitted"));
+                }
                 if blocker.is_none() {
                     let ordinal: i64 = db!(tx.query_row(
                         "SELECT COALESCE(MAX(n),0) FROM task_attempts WHERE task_id=?1 AND role='manager'",
@@ -9861,13 +9900,15 @@ impl Store {
         }
         let route_ok = match (&input.route_binding, &input.qualification_binding) {
             (Some(route), Some(qualification)) => {
-                let current_route = admission_gate::selected_for_task_on(
+                let candidates = admission_gate::selected_routes_for_task_on(
                     tx,
                     &input.task_id,
                     &definition.project_id,
                 )?;
-                current_route.is_some_and(|(_, current)| {
-                    current.id == route.route_id
+                candidates.iter().any(|(revision, current)| {
+                    *revision == route.routes_rev
+                        && qualification.target.matches_route(current)
+                        && current.id == route.route_id
                         && current.harness == route.harness
                         && current.model == route.model
                         && current.account == route.account_id

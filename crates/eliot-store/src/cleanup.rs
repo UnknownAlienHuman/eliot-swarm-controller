@@ -6,6 +6,7 @@ use eliot_core::api::*;
 use rusqlite::named_params;
 use std::time::Instant;
 
+mod reconciliation;
 mod reservations;
 pub(crate) use reservations::{
     CacheWorkspaceSlot, cache_workspace_slot, require_workspace_unreserved,
@@ -2207,91 +2208,29 @@ impl Store {
         Ok(artifact)
     }
 
-    pub fn unknown_cleanup_artifact(&self, id: &str) -> Result<ArtifactView> {
-        self.ensure_committed_reads()?;
-        let body: String = self
-            .connection
-            .query_row("SELECT body FROM artifacts WHERE id=?1", [id], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact absent"))?;
-        let artifact: ArtifactView = serde_json::from_str(&body)
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact row"))?;
-        if artifact.state != "unknown" {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "artifact custody is no longer unknown",
-            ));
-        }
-        if self
-            .cleanup_attempts
-            .iter()
-            .any(|attempt| attempt.strong_count() != 0)
-        {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "an artifact cleanup attempt is still running",
-            ));
-        }
-        Ok(artifact)
-    }
-
-    pub fn artifact_reconciliation_quiescent(
-        &self,
-        artifact: &ArtifactView,
-        release_custody: bool,
-    ) -> Result<bool> {
-        if release_custody
-            && artifact.kind == ArtifactKind::NativeSession
-            && artifact.purpose == STARTUP_NATIVE_SESSION_PURPOSE
-        {
-            let Some(agent) = self.get_agent(&artifact.agent)? else {
-                return Ok(false);
-            };
-            return Ok(agent.generation == artifact.generation
-                && (cleanup_terminal(agent.state) || agent.state == AgentState::Lost)
-                && capacity::has_owned_exit_and_reader_drain_tx(
-                    &self.connection,
-                    parse_agent_id(&agent.id)?,
-                    artifact.generation,
-                )?);
-        }
-        self.cleanup_agent_quiescent(artifact)
-    }
-
-    pub fn reconcile_cleanup_artifact(
+    fn settle_artifact_readback(
         &mut self,
         observed: &ArtifactView,
-        request: &ArtifactReconcileRequest,
+        id: &str,
+        release: Option<&String>,
         absent: bool,
+        owner_payload: Option<&Value>,
         now: i64,
     ) -> Result<ArtifactView> {
-        self.ensure_writer_healthy()?;
-        request.validate()?;
-        let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "artifact reconciliation cannot encode"))?;
-        if let Some(replay) =
-            self.cleanup_replay("owner", &request.id, "artifact.reconcile", &payload)?
-        {
-            return Ok(replay);
-        }
-        validate_external_call_id(&self.connection, &request.id, now)?;
-        let mut artifact = self.unknown_cleanup_artifact(&request.artifact)?;
+        let mut artifact = self.unknown_cleanup_artifact(&observed.id)?;
         if encode_json(&artifact)? != encode_json(observed)? {
             return Err(Error::new(
                 ErrorCode::IdentityChanged,
                 "artifact custody changed during readback",
             ));
         }
-        if !self.artifact_reconciliation_quiescent(&artifact, request.release_custody.is_some())? {
+        if !self.artifact_reconciliation_quiescent(&artifact)? {
             return Err(Error::new(
                 ErrorCode::AgentNotQuiescent,
                 "artifact Agent custody is still active",
             ));
         }
-        artifact.state = if request.release_custody.is_some() {
+        artifact.state = if release.is_some() {
             "released"
         } else if absent {
             "removed"
@@ -2300,8 +2239,8 @@ impl Store {
         }
         .to_owned();
         artifact.reconciliation = Some(ArtifactReconciliation {
-            id: request.id.clone(),
-            owner_reason: request.release_custody.clone(),
+            id: id.to_owned(),
+            owner_reason: release.cloned(),
         });
         let tx = self
             .connection
@@ -2317,16 +2256,18 @@ impl Store {
             params![encode_json(&artifact)?, path, artifact.id],
         )
         .map_err(sql_error!())?;
-        retain_write_tx(
-            &tx,
-            &request.id,
-            "owner",
-            "artifact.reconcile",
-            &canonical::digest(&payload)?,
-            &serde_json::to_value(&artifact)
-                .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?,
-            now,
-        )?;
+        if let Some(payload) = owner_payload {
+            retain_write_tx(
+                &tx,
+                id,
+                "owner",
+                "artifact.reconcile",
+                &canonical::digest(payload)?,
+                &serde_json::to_value(&artifact)
+                    .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?,
+                now,
+            )?;
+        }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(artifact)
     }
@@ -2828,7 +2769,16 @@ impl Store {
                 .iter()
                 .zip(&response.items)
                 .filter(|(_, outcome)| outcome.outcome == "unknown")
-                .map(|(item, _)| item.artifact.path.clone())
+                .flat_map(|(item, _)| {
+                    // A root DELETE also owns its registered descendants until settlement.
+                    std::iter::once(item.artifact.path.clone()).chain(
+                        item.native_cascade
+                            .iter()
+                            .flatten()
+                            .filter_map(|child| child.artifact.as_ref())
+                            .map(|artifact| artifact.path.clone()),
+                    )
+                })
                 .collect(),
         );
         self.cleanup_attempts

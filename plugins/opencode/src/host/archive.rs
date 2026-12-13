@@ -30,6 +30,52 @@ struct RetiredStorePathContext<'a> {
 }
 
 impl OpenCodePlugin {
+    async fn session_inventory(
+        server: &OwnedServer,
+        native_scope: &str,
+        native_ref: &str,
+        envelope: Instant,
+    ) -> Result<crate::native::client::ArchiveSessionInventory> {
+        if server.native_scope() != native_scope {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "OpenCode archive reader store differs from the retained native scope",
+            ));
+        }
+        let http = server.http();
+        let present = http
+            .archive_session_present(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
+            .await
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!(
+                        "OpenCode archive session readback is unconfirmed ({}); no replay",
+                        error.message
+                    ),
+                )
+            })?;
+        let before = http
+            .archive_session_inventory(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
+            .await
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!(
+                        "OpenCode complete childless-list proof failed ({}); no replay",
+                        error.message
+                    ),
+                )
+            })?;
+        if before.target_present != present {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "OpenCode exact session readback disagreed with the complete session list; no replay",
+            ));
+        }
+        Ok(before)
+    }
+
     /// Remove one terminal Swarm-created OpenCode session through the
     /// documented `DELETE /api/session/{id}` call. A dedicated reader plugin
     /// instance runs a short-lived owned server on the exact retained per-Agent
@@ -39,7 +85,7 @@ impl OpenCodePlugin {
     /// children is refused because OpenCode DELETE recursively removes them.
     /// The stopped isolated reader has no live Agent turn. Raw store files are
     /// never touched.
-    pub(super) async fn native_archive(&self, raw: &Value) -> Result<Value> {
+    pub(super) async fn native_archive(&self, raw: &Value, read_only: bool) -> Result<Value> {
         ensure_dedicated_reader(
             self.session.is_some() || self.failed_start.is_some(),
             "OpenCode",
@@ -129,6 +175,7 @@ impl OpenCodePlugin {
         secrets.push(initialized.credential.clone());
         let mut server = OwnedServer::spawn_archive_reader(
             ArchiveServerLaunch {
+                presence_only: read_only,
                 program: OsString::from(program),
                 workspace: PathBuf::from(workspace),
                 instance_dir: PathBuf::from(&initialized.instance_dir),
@@ -141,7 +188,25 @@ impl OpenCodePlugin {
             phase_deadline(envelope, ARCHIVE_SPAWN_BUDGET),
         )
         .await?;
-        let result = if let Some(candidate) = retired_candidate.as_ref() {
+        let result = if read_only {
+            Self::session_inventory(&server, native_scope, &params.native_ref, envelope)
+                .await
+                .and_then(|inventory| {
+                    // An initialized but empty replacement store also returns
+                    // 404 and an empty list. Neither proves the old session gone.
+                    if inventory.session_count == 0 {
+                        return Err(Error::new(
+                            ErrorCode::NativeScopeUnverified,
+                            "An empty OpenCode store cannot prove retained session absence",
+                        ));
+                    }
+                    Ok(json!({
+                        "native_scope": native_scope,
+                        "native_ref": params.native_ref,
+                        "present": inventory.target_present
+                    }))
+                })
+        } else if let Some(candidate) = retired_candidate.as_ref() {
             Self::verify_retired_store(&server, &params.native_ref, candidate, envelope).await
         } else {
             Self::archive_retained_session(&server, native_scope, &params.native_ref, envelope)
@@ -237,6 +302,7 @@ impl OpenCodePlugin {
         secrets.push(initialized.credential.clone());
         let mut server = OwnedServer::spawn_archive_reader(
             ArchiveServerLaunch {
+                presence_only: false,
                 program: OsString::from(program),
                 workspace: PathBuf::from(workspace),
                 instance_dir: PathBuf::from(&initialized.instance_dir),
@@ -293,44 +359,9 @@ impl OpenCodePlugin {
         native_ref: &str,
         envelope: Instant,
     ) -> Result<Value> {
-        if server.native_scope() != native_scope {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "OpenCode archive reader store differs from the retained native scope",
-            ));
-        }
+        let before = Self::session_inventory(server, native_scope, native_ref, envelope).await?;
         let http = server.http();
-        let present = http
-            .archive_session_present(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "OpenCode archive session readback is unconfirmed ({}); no replay",
-                        error.message
-                    ),
-                )
-            })?;
-        let before = http
-            .archive_session_inventory(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "OpenCode complete childless-list proof failed ({}); no replay",
-                        error.message
-                    ),
-                )
-            })?;
-        if before.target_present != present {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "OpenCode exact session readback disagreed with the complete session list; no replay",
-            ));
-        }
-        if !present {
+        if !before.target_present {
             return Ok(json!({"archived": true}));
         }
         if before.has_children {
@@ -396,39 +427,9 @@ impl OpenCodePlugin {
         candidate: &RetiredStoreCandidate,
         envelope: Instant,
     ) -> Result<Value> {
-        if server.native_scope() != candidate.native_scope.as_str() {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "OpenCode retired-store reader differs from the retained native scope",
-            ));
-        }
-
-        let http = server.http();
-        let present = http
-            .archive_session_present(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "OpenCode retired-store target readback is unconfirmed ({}); no mutation",
-                        error.message
-                    ),
-                )
-            })?;
-        let inventory = http
-            .archive_session_inventory(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "OpenCode retired-store inventory is unconfirmed ({}); no mutation",
-                        error.message
-                    ),
-                )
-            })?;
-        if present || inventory.target_present || inventory.session_count != 0 {
+        let inventory =
+            Self::session_inventory(server, &candidate.native_scope, native_ref, envelope).await?;
+        if inventory.target_present || inventory.session_count != 0 {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
                 "OpenCode retired store still contains a session; no mutation",

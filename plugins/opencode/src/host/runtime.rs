@@ -412,7 +412,8 @@ impl OpenCodePlugin {
             "initialize" => self.initialize(&request.params),
             "model.list" => self.model_list(&request.params).await,
             "quota.read" => crate::quota::read(&request.params).await,
-            "native.archive" => self.native_archive(&request.params).await,
+            "native.archive" => self.native_archive(&request.params, false).await,
+            "native.session_presence" => self.native_archive(&request.params, true).await,
             "native.delete" => self.native_delete(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => {

@@ -7,9 +7,9 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, bind_task_secret_scan_tx, record_report_gate_tx,
-    record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
-    task_summary,
+    InfraRetryKind, PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, bind_task_secret_scan_tx,
+    record_report_gate_tx, record_task_queue_ticket_tx, replace_task_check_result_tx,
+    settle_task_submission_tx, task_infra_retry_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -1192,9 +1192,19 @@ impl Store {
                     "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
                 ),
-                TaskCheckOutcome::Rejected(findings) => (
-                    "failed", None, Some(findings), None, None, TaskCheckTransition::Red, "task.checks_red",
-                ),
+                // A missing build product can be temporary. Only a repeated
+                // pre-spawn refusal on the same frozen check warrants rework.
+                TaskCheckOutcome::Rejected(detail) => match &run {
+                    Some(run) if repeated_spawn_refusal(tx, task, run)? => (
+                        "failed", None, Some(detail), None, None, TaskCheckTransition::InfraRework, "task.checks_red",
+                    ),
+                    Some(_) => (
+                        "error", None, None, Some(detail), None, TaskCheckTransition::Error, "task.check_infra",
+                    ),
+                    None => (
+                        "failed", None, Some(detail), None, None, TaskCheckTransition::Red, "task.checks_red",
+                    ),
+                },
                 TaskCheckOutcome::Error(reason) => (
                     "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
                 ),
@@ -1262,7 +1272,7 @@ impl Store {
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
-            if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
+            if disposition == TaskCheckTransition::Red && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
@@ -1828,6 +1838,29 @@ pub(crate) fn publication_check_receipts_on(
         receipts.push((id.clone(), key));
     }
     Ok(receipts)
+}
+
+fn repeated_spawn_refusal(tx: &Transaction<'_>, task: &str, run: &TaskCheckRun) -> Result<bool> {
+    if !task_infra_retry_on(tx, task)?
+        .is_some_and(|retry| retry.kind == InfraRetryKind::Checking && retry.next_at.is_none())
+    {
+        return Ok(false);
+    }
+    // A retry of a different check, or a prior timeout/permission error,
+    // supplies no evidence about this executable. Compare typed receipts.
+    Ok(db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM check_runs cur JOIN check_runs prior
+           ON prior.task_id=cur.task_id AND prior.rev=cur.rev AND prior.gen=cur.gen
+          AND prior.attempt_id=cur.attempt_id AND prior.subject_key=cur.subject_key
+          AND prior.check_id=cur.check_id AND prior.attempt_n=cur.attempt_n-1
+         WHERE cur.id=?1 AND cur.status='running' AND prior.status='error'
+           AND json_extract(prior.local_receipt,'$.completed.Rejected') IS NOT NULL
+           AND json_extract(cur.local_receipt,'$.completed.Rejected') IS NOT NULL
+           AND json_extract(prior.local_receipt,'$.process') IS NULL
+           AND json_extract(cur.local_receipt,'$.process') IS NULL)",
+        [&run.id],
+        |row| row.get(0)
+    )))
 }
 
 fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool {

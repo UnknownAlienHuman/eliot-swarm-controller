@@ -245,6 +245,7 @@ pub(crate) fn task_owner_wait_on(
             && retry.next_at.is_some()
         {
             wait.next_at_ms = retry.next_at;
+            wait.owner_action = None;
             wait.next_step = match retry.kind {
                 InfraRetryKind::Checking => "Swarm will retry the outstanding checks on the same frozen result after prior custody closes.",
                 _ => "Swarm will recheck admission for one bounded launch after prior custody closes.",
@@ -326,10 +327,9 @@ pub(crate) fn task_owner_wait_on(
                 .map_err(sql_error!())?;
             if let Some(last) = last {
                 detail.push_str(&format!(" Last launch failure: {last}"));
-                wait.owner_action = Some(match wait.owner_action.take() {
-                    Some(action) => format!("{action} Last recorded failure: {last}"),
-                    None => format!("Last recorded failure: {last}"),
-                });
+                if let Some(action) = &mut wait.owner_action {
+                    action.push_str(&format!(" Last recorded failure: {last}"));
+                }
             }
         }
         wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);

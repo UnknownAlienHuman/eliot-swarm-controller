@@ -29,12 +29,12 @@ pub(super) async fn run(
     shutdown: watch::Receiver<bool>,
     reporter: WorkerReporter,
 ) -> Result<()> {
-    router.recover_ended_provider_probes(&shutdown).await?;
     reporter.running("maintenance");
     let reactions_enabled = initial.attention.provider_refusal.enabled;
     tokio::try_join!(
         run_retention(
             store.clone(),
+            router.clone(),
             data_root,
             Arc::clone(&policy),
             initial,
@@ -413,6 +413,7 @@ fn record_maintenance_result(
 
 async fn run_retention(
     store: crate::rpc_latency::StoreHandle,
+    router: crate::router::Router,
     data_root: PathBuf,
     policy: Arc<SecretPolicy>,
     initial: config::DaemonConfig,
@@ -427,11 +428,21 @@ async fn run_retention(
         WORK_TRUTH_GC_INTERVAL,
     );
     git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recovery = tokio::task::JoinSet::<Result<()>>::new();
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
     // the configured cadence for subsequent passes.
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
+            Some(joined) = recovery.join_next(), if !recovery.is_empty() => {
+                if let Err(error) = joined
+                    .map_err(|error| maintenance_join_error("native custody recovery", &error))
+                    .and_then(|result| result)
+                {
+                    logging::record(&policy, "daemon.custody_recovery_failed", &[], Some(&error));
+                }
+                continue;
+            }
             _ = git_gc.tick() => {
                 if *shutdown.borrow() {
                     return Ok(());
@@ -450,6 +461,19 @@ async fn run_retention(
         }
         if *shutdown.borrow() {
             return Ok(());
+        }
+        // Reuse retention's startup and periodic wake. A slow inventory scan
+        // or reader must not stall retention or enqueue overlapping sweeps.
+        if recovery.is_empty() {
+            let router = router.clone();
+            let shutdown = shutdown.clone();
+            recovery.spawn(async move {
+                tokio::try_join!(
+                    router.reconcile_native_sessions(&shutdown),
+                    router.recover_ended_provider_probes(&shutdown),
+                )?;
+                Ok(())
+            });
         }
         match config::load_daemon_config(&data_root) {
             Ok(reloaded) => {

@@ -93,15 +93,43 @@ impl SessionStore {
             return Ok(self.private_scope(data_dir));
         }
         let database = Self::resolved_database(program, context, deadline).await?;
-        let scope = format!(
-            "{NATIVE_SCOPE}{:016x}:{:016x}",
-            scope_hash(data_dir),
-            scope_hash(&database)
-        );
+        let scope = native_scope(data_dir, &database);
         if retained.is_some_and(|previous| previous != scope || !database.is_file()) {
             return Err(scope_unverified());
         }
         Ok(scope)
+    }
+
+    /// A presence query cannot use a newly created database as negative
+    /// evidence. Pin serve to this verified path for every retained store kind.
+    pub(crate) async fn presence_database(
+        self,
+        program: &OsStr,
+        context: &ReaderContext<'_>,
+        data_dir: &Path,
+        retained: &str,
+        deadline: Instant,
+    ) -> Result<PathBuf> {
+        let resolved = Self::resolved_database(program, context, deadline).await?;
+        let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|_| scope_unverified());
+        let database = canonical(&resolved)?;
+        let metadata = std::fs::metadata(&database).map_err(|_| scope_unverified())?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(scope_unverified());
+        }
+        // retained() has already matched the private directory digest.
+        let matches = match self {
+            Self::Native => native_scope(data_dir, &resolved) == retained,
+            Self::LegacyLogin => {
+                let expected = context.database.ok_or_else(scope_unverified)?;
+                database == canonical(expected)?
+            }
+            Self::Environment | Self::Isolated => database.starts_with(canonical(data_dir)?),
+        };
+        if !matches {
+            return Err(scope_unverified());
+        }
+        Ok(database)
     }
 
     /// Ask the installed OpenCode binary for the database selected by this
@@ -131,6 +159,14 @@ impl SessionStore {
         }
         Ok(PathBuf::from(path))
     }
+}
+
+fn native_scope(data_dir: &Path, database: &Path) -> String {
+    format!(
+        "{NATIVE_SCOPE}{:016x}:{:016x}",
+        scope_hash(data_dir),
+        scope_hash(database)
+    )
 }
 
 fn scope_hash(path: &Path) -> u64 {
