@@ -434,8 +434,9 @@ impl Component for SplitShell {
                     self.icon_set = crate::app_window::set_icon();
                 }
                 // The size the window restores to is read from its
-                // placement as it closes (`window_place`).
-                self.window = Some(size.width);
+                // placement as it closes (`window_place`); a minimized
+                // window lays out by the width it restores to.
+                self.window = Some(crate::window_place::restored_width().unwrap_or(size.width));
                 self.post_layout();
             }
             SplitMsg::Pressed(edge, info) => {

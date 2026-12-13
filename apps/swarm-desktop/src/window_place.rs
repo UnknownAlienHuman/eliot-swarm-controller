@@ -14,10 +14,12 @@
 //! it is created, first activated and destroyed:
 //! - `HCBT_CREATEWND`: the window is noted, unchanged.
 //! - `HCBT_ACTIVATE`, the first one (inside WinUI's first show, before
-//!   XAML draws): a window closed maximized is maximized. `WS_MAXIMIZE`
-//!   at creation does not survive WinUI's first `ShowWindow` (observed
-//!   live); a window still minimized by its start-up show restores
-//!   maximized, which Reactor's own maximized placement would not keep.
+//!   XAML draws): a window closed maximized is maximized, and a start asked
+//!   to be minimized is minimized right after that show returns. Neither
+//!   the start's show command nor `WS_MAXIMIZE` at creation survives
+//!   WinUI's first show (observed live: `start /min` opened a restored
+//!   window over the owner's work); a minimized window restores maximized,
+//!   which Reactor's own maximized placement would not keep.
 //! - `HCBT_DESTROYWND`: its placement (`GetWindowPlacement`) is read once
 //!   for the one `[desktop]` write after the window closes: the normal
 //!   place, the normal client size (the inverse of the creation's frame
@@ -46,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentThreadId, GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW,
@@ -57,10 +59,10 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBT_CREATEWNDW, CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
     GetWindowLongW, GetWindowPlacement, HCBT_ACTIVATE, HCBT_CREATEWND, HCBT_DESTROYWND, HHOOK,
-    IsIconic, IsWindowVisible, SW_HIDE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SetWindowPlacement, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_CBT, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CHILD,
-    WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    IsIconic, IsWindowVisible, KillTimer, SW_HIDE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SetTimer, SetWindowPlacement,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
 };
 
 /// Where the window was when it closed.
@@ -126,7 +128,9 @@ thread_local! {
     static CLOSED: Cell<Option<Closed>> = const { Cell::new(None) };
     /// The window opens maximized at its first activation.
     static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
-    /// The start asked for an activated window (see [`started_to_activate`]).
+    /// The start asked for a minimized window (see [`start_show`]).
+    static MINIMIZE: Cell<bool> = const { Cell::new(false) };
+    /// The start asked for an activated window (see [`start_show`]).
     static ACTIVATE: Cell<bool> = const { Cell::new(true) };
 }
 
@@ -142,7 +146,23 @@ pub struct Hook(HHOOK);
 /// saved placement's maximized state.
 pub fn install(saved: Option<crate::settings::WindowPlacement>) -> Result<Hook, String> {
     MAXIMIZE.set(saved.is_some_and(|saved| saved.maximized));
-    ACTIVATE.set(started_to_activate());
+    let show = start_show();
+    ACTIVATE.set(show.is_none_or(|show| {
+        !matches!(
+            show,
+            SW_HIDE
+                | SW_SHOWMINIMIZED
+                | SW_SHOWNOACTIVATE
+                | SW_MINIMIZE
+                | SW_SHOWMINNOACTIVE
+                | SW_SHOWNA
+        )
+    }));
+    MINIMIZE.set(
+        show.is_some_and(|show| {
+            matches!(show, SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE)
+        }),
+    );
     // SAFETY: `cbt` has the HOOKPROC signature; a null module with the
     // current thread's id installs a thread-local hook.
     let hook = unsafe {
@@ -168,9 +188,10 @@ impl Hook {
     }
 }
 
-/// `CBTProc`: note the WinUI window as it is created, maximize it at its
-/// first activation when it closed maximized, read its placement as it is
-/// destroyed; every event passes on unchanged.
+/// `CBTProc`: note the WinUI window as it is created; at its first
+/// activation minimize it right after when the start asked so, and maximize
+/// it when it closed maximized; read its placement as it is destroyed;
+/// every event passes on unchanged.
 unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let window = wparam as HWND;
     if code == HCBT_CREATEWND as i32 && WINDOW.get().is_null() && is_winui(window) {
@@ -181,8 +202,17 @@ unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
             WINDOW.set(window);
             WINDOW_ID.store(window as isize, Ordering::Relaxed);
         }
-    } else if code == HCBT_ACTIVATE as i32 && window == WINDOW.get() && MAXIMIZE.take() {
-        maximize(window);
+    } else if code == HCBT_ACTIVATE as i32 && window == WINDOW.get() {
+        if MINIMIZE.take() {
+            // Once WinUI's first show returns, not inside its activation:
+            // minimizing the window being activated made it the foreground
+            // window although the start asked for none (observed live).
+            // SAFETY: a thread timer with a callback, no window.
+            unsafe { SetTimer(std::ptr::null_mut(), 0, 0, Some(minimize)) };
+        }
+        if MAXIMIZE.take() {
+            maximize(window);
+        }
     } else if code == HCBT_DESTROYWND as i32 && !window.is_null() && window == WINDOW.get() {
         CLOSED.set(placement(window));
     }
@@ -190,26 +220,17 @@ unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Whether the starter asked for an activated window (Microsoft Learn:
-/// `STARTUPINFOW`, `ShowWindow`): a show command that is minimized, hidden
-/// or without activation did not.
-fn started_to_activate() -> bool {
+/// The show command the starter asked for, if any (Microsoft Learn:
+/// `STARTUPINFOW`, `ShowWindow`). A show command that is minimized, hidden
+/// or without activation did not ask for an activated window.
+fn start_show() -> Option<i32> {
     let mut startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
     // SAFETY: cb is set; the structure is written in place.
     unsafe { GetStartupInfoW(&mut startup) };
-    startup.dwFlags & STARTF_USESHOWWINDOW == 0
-        || !matches!(
-            i32::from(startup.wShowWindow),
-            SW_HIDE
-                | SW_SHOWMINIMIZED
-                | SW_SHOWNOACTIVATE
-                | SW_MINIMIZE
-                | SW_SHOWMINNOACTIVE
-                | SW_SHOWNA
-        )
+    (startup.dwFlags & STARTF_USESHOWWINDOW != 0).then_some(i32::from(startup.wShowWindow))
 }
 
 /// Programmatic keyboard focus may go to a control now: the start asked for
@@ -245,6 +266,38 @@ pub fn hidden() -> bool {
     // window answers false, which only resumes the reads.
     !window.is_null()
         && (unsafe { IsIconic(window) } != 0 || unsafe { IsWindowVisible(window) } == 0)
+}
+
+/// `TIMERPROC` of the one-shot timer set at the first activation: minimize
+/// the window without activating anything.
+unsafe extern "system" fn minimize(_: HWND, _: u32, timer: usize, _: u32) {
+    // SAFETY: this thread's timer, ended at its first call.
+    unsafe { KillTimer(std::ptr::null_mut(), timer) };
+    let window = WINDOW.get();
+    if !window.is_null() {
+        // SAFETY: the WinUI window of this thread.
+        unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+    }
+}
+
+/// While the window is minimized, the client width in DIPs it restores to
+/// (`None` otherwise). A start that is minimized lays WinUI's root out
+/// while the client is the minimized frame, and the restore changes no root
+/// size, so nothing reports the real width afterwards (observed live).
+pub fn restored_width() -> Option<f64> {
+    let window = WINDOW_ID.load(Ordering::Relaxed) as HWND;
+    // SAFETY: a read-only query on this process's window handle.
+    if window.is_null() || unsafe { IsIconic(window) } == 0 {
+        return None;
+    }
+    let restored = placement(window)?;
+    if !restored.maximized {
+        return Some(f64::from(restored.width));
+    }
+    // SAFETY: a live window; NEAREST always returns a monitor.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let work = monitor_info(monitor)?.rcWork;
+    Some(f64::from(work.right - work.left) * 96.0 / f64::from(monitor_dpi(monitor)))
 }
 
 /// Maximize the window, or, while its start-up show keeps it minimized,
