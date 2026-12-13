@@ -657,23 +657,16 @@ fn harness_rows(
     if models.is_empty() {
         if named {
             rows.push(group_heading(inputs, code, label, &version, searching));
-            match reply
-                .failures
-                .iter()
-                .find(|failure| failure.harness == code)
-            {
-                Some(failure) if all.is_empty() => rows.push(Row::Failure {
-                    key: format!("failure:{code}"),
-                    text: failure_text(label, failure),
-                }),
-                _ => rows.push(note(
+            match failure_row(reply, code, label) {
+                Some(failure) if all.is_empty() => rows.push(failure),
+                failure => rows.extend(failure.into_iter().chain([note(
                     &format!("{code}:none"),
                     if all.is_empty() {
                         "No models reported by this harness right now."
                     } else {
                         "Every model is hidden. Manage models shows them again."
                     },
-                )),
+                )])),
             }
         }
         return;
@@ -687,6 +680,7 @@ fn harness_rows(
         }
     );
     rows.push(heading);
+    rows.extend(failure_row(reply, code, label));
     if collapsed {
         return;
     }
@@ -720,6 +714,19 @@ fn harness_rows(
         item.hidden = !visible(inputs, model);
         rows.push(Row::Choice(item));
     }
+}
+
+/// A harness's failed catalogue read, shown under its own heading even when
+/// some of its models were read (a profile's source can fail alone).
+fn failure_row(reply: &ModelsCatalogResponse, code: &str, label: &str) -> Option<Row> {
+    let failure = reply
+        .failures
+        .iter()
+        .find(|failure| failure.harness == code)?;
+    Some(Row::Failure {
+        key: format!("failure:{code}"),
+        text: failure_text(label, failure),
+    })
 }
 
 /// A failed harness read in plain words.
@@ -819,6 +826,7 @@ fn claude_rows(
         }
     );
     rows.push(heading);
+    rows.extend(failure_row(reply, code, label));
     if collapsed {
         return;
     }
