@@ -626,7 +626,7 @@ pub async fn events_read(
 
 /// Long-poll for the first event after `after` matching `filter`, waiting
 /// at most `wait_ms`: the reply's `next` is the cursor to wait from next.
-pub async fn events_wait(
+async fn events_wait(
     data_dir: &Path,
     after: i64,
     filter: &EventsFilter,
@@ -639,6 +639,50 @@ pub async fn events_wait(
         filter: filter.clone(),
     };
     call(data_dir, &params).await
+}
+
+/// One live step for a filtered projection. Only the returned scan cursor
+/// may be committed with the rows. Dropping this future drops the whole step.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Coalesce a bounded event burst before waking the UI."
+)]
+pub async fn event_batch(
+    data_dir: &Path,
+    after: i64,
+    filter: &EventsFilter,
+    wake: bool,
+) -> Result<EventsSubscribeResponse> {
+    use crate::live::{COALESCE_MS, DRAIN_LIMIT, DRAIN_PAGES, WAKE_WAIT_MS};
+
+    let mut batch = if wake {
+        let page = events_wait(data_dir, after, filter, WAKE_WAIT_MS).await?;
+        if page.lagged || (page.events.is_empty() && !page.truncated) {
+            return Ok(page);
+        }
+        tokio::time::sleep(Duration::from_millis(COALESCE_MS)).await;
+        page
+    } else {
+        EventsSubscribeResponse {
+            events: Vec::new(),
+            next: after,
+            high_water: after,
+            truncated: true,
+            lagged: false,
+        }
+    };
+    for _ in 0..DRAIN_PAGES {
+        let page = events_read(data_dir, batch.next, DRAIN_LIMIT, filter).await?;
+        let advanced = page.next > batch.next;
+        batch.events.extend(page.events);
+        batch.next = page.next;
+        batch.high_water = page.high_water;
+        batch.truncated = page.truncated;
+        if !advanced || !batch.truncated {
+            break;
+        }
+    }
+    Ok(batch)
 }
 
 /// Read `(from, through]` for the filter to the end. Events above `through`

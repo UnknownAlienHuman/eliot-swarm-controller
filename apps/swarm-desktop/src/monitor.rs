@@ -3,13 +3,12 @@
 //!
 //! One refresh reads one bounded multi-state `agent.list` page with joined
 //! observations and scoped state totals (and, every `STOPPED_EVERY`
-//! refreshes, the stopped rows for Recently stopped), for the selected
-//! Agent only, `agent.get`, `usage.summary`, `diagnose` and unread mail, and, while
-//! the pane's Agents tab shows, its task's tree (one `agent.list` by
-//! hierarchy root). No per-Agent timers,
+//! refreshes, the stopped rows for Recently stopped) or the pane's task
+//! tree (one `agent.list` by hierarchy root). Chat owns the Agent read
+//! for Details, including its optional usage, diagnosis and mail. No per-Agent timers,
 //! no `agent.stats` per row, at most `MAX_CONCURRENT_READS` reads at once,
-//! and only while the monitor is open. The app's sidebar cadence owns the
-//! one bounded attention read for both surfaces; it has its own cursor.
+//! and only while the monitor is open. A single fleet subscription supplies
+//! attention reports to the sidebar and Monitor even with no chat open.
 //!
 //! The panel shows what matters: Needs attention (waiting for the owner,
 //! failed, lost, a controlled Agent whose state is not confirmed, or an open
@@ -32,64 +31,22 @@ use std::path::Path;
 use std::pin::Pin;
 
 use eliot_core::api::{
-    AgentGetResponse, AgentListRequest, AgentListResponse, AgentListRow, DiagnoseResponse,
-    ObservationView, ProcessStatsView, UsageSummaryResponse, WorkSummaryView, stats_coverage_name,
+    ATTENTION_EVENT_KIND as ATTENTION_KIND, AgentGetResponse, AgentListRequest, AgentListResponse,
+    AgentListRow, DiagnoseResponse, ObservationView, ProcessStatsView, UsageSummaryResponse,
+    WorkSummaryView, stats_coverage_name,
 };
 use eliot_core::{AgentState, NativeChildActivityState};
 use futures_util::StreamExt;
 
 use crate::client::{self, MAX_CONCURRENT_READS};
 
-/// Refresh period while the monitor is open.
-pub const PERIOD_MS: u64 = 2_000;
 /// A refresh that reads a list (the fleet, the task's tree) starts at least
 /// this long after the last one: the sidebar's cadence, so the one list
 /// read that feeds both is never more frequent than the sidebar's own.
 pub const LIST_PERIOD_MS: u64 = 10_000;
-/// Without an event, the fleet (its CPU and memory samples) is read again
-/// after this long; an event reads it at once (no sooner than
-/// [`PERIOD_MS`] after the last read).
-pub const QUIET_PERIOD_MS: u64 = 10_000;
 /// While the window is minimized or hidden the reads pause; it is checked
 /// this often, locally (no daemon request).
 pub const HIDDEN_CHECK_MS: u64 = 500;
-/// The events that change what the fleet shows: lifecycle, turns,
-/// requests and attention reports (not tool or token traffic).
-pub const FLEET_KINDS: [&str; 14] = [
-    "agent.created",
-    "agent.failed",
-    "agent.lost",
-    "agent.stopped",
-    "session.ready",
-    "session.ended",
-    "turn.started",
-    "turn.completed",
-    "turn.unknown",
-    "turn.resolved",
-    "request.opened",
-    "request.closed",
-    "request.resolved",
-    ATTENTION_KIND,
-];
-
-/// The event filter the fleet follows: every Agent's [`FLEET_KINDS`], or
-/// one Agent's while only its Details show.
-pub fn fleet_filter(agent: Option<&str>) -> eliot_core::api::EventsFilter {
-    eliot_core::api::EventsFilter {
-        agents: agent.map(str::to_owned).into_iter().collect(),
-        kinds: FLEET_KINDS.iter().map(|kind| (*kind).to_owned()).collect(),
-        sources: Vec::new(),
-    }
-}
-/// The event filter the pane's Agents tab follows: these Agents' fleet
-/// events (the task's tree as last read, and its root).
-pub fn tree_filter(agents: Vec<String>) -> eliot_core::api::EventsFilter {
-    eliot_core::api::EventsFilter {
-        agents,
-        kinds: FLEET_KINDS.iter().map(|kind| (*kind).to_owned()).collect(),
-        sources: Vec::new(),
-    }
-}
 
 /// Rows the Agents tab reads of one task's tree (managers, workers and
 /// observed subagents, stopped ones included).
@@ -110,11 +67,6 @@ pub const STOPPED_EVERY: u64 = 10;
 pub const RECENT_MS: i64 = 24 * 60 * 60 * 1000;
 /// How far back the first attention read starts.
 pub const ATTENTION_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-/// The daemon's typed attention report kind (`docs/spec/monitoring.md`).
-pub const ATTENTION_KIND: &str = "x.user.agent.attention";
-/// `events.read` calls one refresh spends on attention reports (each scans
-/// at most 1,000 journal rows server-side).
-pub const ATTENTION_SCAN_PAGES: usize = 4;
 /// Loss origins (`swarm why`) read per refresh; more continue next time.
 pub const LOSS_READS: usize = 4;
 /// UI-only samples kept per Agent series.
@@ -1086,13 +1038,44 @@ impl DetailParts {
 /// One refresh. None means a successful read was reused.
 #[derive(Clone, Debug)]
 pub struct DetailUpdate {
-    agent: AgentGetResponse,
+    pub agent: AgentGetResponse,
     usage: Option<Result<UsageSummaryResponse, String>>,
     diagnosis: Option<Result<DiagnoseResponse, String>>,
     mail: Option<Result<eliot_core::api::MailInboxResponse, String>>,
 }
 
 impl DetailUpdate {
+    /// The conversation owns the Agent read. Only request auxiliary data
+    /// while Details is visible, reusing its successful parts per generation.
+    pub async fn read(
+        data_dir: &Path,
+        agent: AgentGetResponse,
+        panel: bool,
+        cached: Option<(i64, DetailParts)>,
+        diagnose_loss: bool,
+    ) -> Self {
+        let due = if panel {
+            DetailParts::due(agent.agent.generation, cached)
+        } else {
+            DetailParts::default()
+        };
+        let id = &agent.agent.id;
+        Self {
+            usage: read_detail_part(due.usage, client::usage_summary(data_dir, id)).await,
+            diagnosis: read_detail_part(
+                due.diagnosis || diagnose_loss,
+                client::diagnose(data_dir, id),
+            )
+            .await,
+            mail: read_detail_part(due.mail, client::mail_inbox(data_dir, id, MAIL_ROWS)).await,
+            agent,
+        }
+    }
+
+    pub fn diagnosis(&self) -> Option<&DiagnoseResponse> {
+        self.diagnosis.as_ref()?.as_ref().ok()
+    }
+
     fn failures(&self) -> DetailParts {
         DetailParts {
             usage: matches!(self.usage, Some(Err(_))),
@@ -1186,16 +1169,13 @@ pub struct MonitorSnapshot {
     pub counts: Vec<(AgentState, Result<usize, String>)>,
     /// The stopped rows, when this refresh read them.
     pub stopped: Option<Result<AgentListResponse, String>>,
-    pub detail: Option<Result<DetailUpdate, String>>,
     /// The Agents tab's tree, when this refresh read it.
     pub tree: Option<(String, Result<AgentListResponse, String>)>,
     /// `swarm why` summaries of the lost or failed generations it read.
     pub losses: Vec<((String, i64), Result<DiagnoseResponse, String>)>,
     pub read_at_ms: i64,
-    /// The fleet was read (the Agents page shows); else only Details.
+    /// The fleet was read (the Agents page shows); else only the tree.
     pub fleet: bool,
-    /// The event cursor the next wait starts from.
-    pub event_cursor: Option<i64>,
     /// Fleet rows shown without their observation or left out, and why
     /// (the other rows still update).
     pub row_notes: Vec<client::RowNote>,
@@ -1203,20 +1183,13 @@ pub struct MonitorSnapshot {
 
 impl MonitorSnapshot {
     /// Whether any read of this refresh failed: the fleet and its counts,
-    /// the stopped rows, the task's tree, the
-    /// Details (and their usage, diagnosis and mail when read this time)
-    /// or a loss diagnosis.
+    /// the stopped rows, the task's tree or a loss diagnosis.
     pub fn failed(&self) -> bool {
         self.groups.iter().any(|(_, page)| page.is_err())
             || self.counts.iter().any(|(_, count)| count.is_err())
             || matches!(self.stopped, Some(Err(_)))
             || matches!(self.tree, Some((_, Err(_))))
             || self.losses.iter().any(|(_, summary)| summary.is_err())
-            || match &self.detail {
-                Some(Err(_)) => true,
-                Some(Ok(read)) => read.failures() != DetailParts::default(),
-                None => false,
-            }
     }
 }
 
@@ -1479,17 +1452,6 @@ pub struct TreeRead {
 }
 
 impl TreeRead {
-    /// The Agents the next wait follows: the rows read and the root.
-    pub fn agents(&self) -> Vec<String> {
-        let mut agents: Vec<String> = self.rows.iter().map(|row| row.id.clone()).collect();
-        if let Some(root) = &self.root
-            && !agents.contains(root)
-        {
-            agents.push(root.clone());
-        }
-        agents
-    }
-
     /// The direct children of `parent`, in creation order.
     pub fn children(&self, parent: &str) -> Vec<&MonitorRow> {
         let mut children: Vec<&MonitorRow> = self
@@ -1545,7 +1507,7 @@ impl Monitor {
     pub fn finish_attention_read(
         &mut self,
         request: u64,
-        read: Option<Result<AttentionRead, String>>,
+        read: Option<eliot_core::Result<AttentionRead>>,
     ) -> bool {
         if !self.attention_reading || request != self.attention_request {
             return false;
@@ -1556,7 +1518,14 @@ impl Monitor {
                 self.take_attention(read);
                 self.attention_error = None;
             }
-            Some(Err(error)) => self.attention_error = Some(format!("attention reports: {error}")),
+            Some(Err(error)) => {
+                if error.code == eliot_core::ErrorCode::HistoryGap {
+                    // A pruned recovery may have closed any cached incident.
+                    self.incidents.clear();
+                    self.attention_cursor = None;
+                }
+                self.attention_error = Some(format!("attention reports: {error}"));
+            }
             None => {}
         }
         true
@@ -1794,10 +1763,6 @@ impl Monitor {
             }
         }
         if !snapshot.fleet {
-            // Only Details were read: the fleet and stopped rows stay as last read.
-            if let Some(detail) = snapshot.detail {
-                self.take_detail(detail, snapshot.read_at_ms);
-            }
             self.retire_older_incidents();
             return;
         }
@@ -1815,9 +1780,6 @@ impl Monitor {
         self.take_fleet(&snapshot.groups, &snapshot.counts, snapshot.read_at_ms);
         if snapshot.groups.iter().all(|(_, page)| page.is_ok()) {
             self.row_notes = snapshot.row_notes;
-        }
-        if let Some(detail) = snapshot.detail {
-            self.take_detail(detail, snapshot.read_at_ms);
         }
         self.retire_older_incidents();
         // A failed loss read is retried by a later refresh.
@@ -1919,7 +1881,7 @@ impl Monitor {
             .map(|detail| (detail.read.agent.agent.generation, detail.retry))
     }
 
-    fn take_detail(&mut self, result: Result<DetailUpdate, String>, read_at_ms: i64) {
+    pub fn take_detail(&mut self, result: Result<DetailUpdate, String>, read_at_ms: i64) {
         self.detail_errors.clear();
         let read = match result {
             Ok(read) => read,
@@ -2002,7 +1964,6 @@ type ReadFuture<'a> = Pin<Box<dyn Future<Output = Read> + 'a>>;
 enum Read {
     Fleet(Result<(AgentListResponse, Vec<client::RowNote>), String>),
     Stopped(Result<AgentListResponse, String>),
-    Detail(Box<Result<DetailUpdate, String>>),
     Tree(String, Result<AgentListResponse, String>),
     Loss((String, i64), Result<DiagnoseResponse, String>),
     Cancelled,
@@ -2019,55 +1980,53 @@ async fn read_detail_part<T>(
     }
 }
 
-/// The attention reports after `cursor` (or, on the first read, from
-/// `ATTENTION_WINDOW_MS` back) toward the current high-water mark, at most
-/// `ATTENTION_SCAN_PAGES` reads per refresh. A backlog larger than that
-/// continues from where this refresh stopped, so a busy journal never holds
-/// a refresh for thousands of calls.
+/// Seed the fleet cache from the retained window, then subscribe from the
+/// last installed page, even if the initial scan exhausted its budget.
+/// The chat filter is Agent-scoped and cannot cover other Agents' reports.
 pub async fn read_attention(
     data_dir: &Path,
     cursor: Option<i64>,
     now_ms: i64,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<AttentionRead, String> {
+) -> eliot_core::Result<AttentionRead> {
     let filter = eliot_core::api::EventsFilter {
-        agents: Vec::new(),
         kinds: vec![ATTENTION_KIND.to_owned()],
-        sources: Vec::new(),
+        ..Default::default()
     };
-    let bounds = client::events_bounds(data_dir, &filter)
-        .await
-        .map_err(|error| error.to_string())?;
-    let from = match cursor {
-        // A cursor below the retention floor restarts at the floor.
-        Some(cursor) => cursor.max(bounds.pruned_through),
-        None => client::seq_before(
-            data_dir,
-            now_ms - ATTENTION_WINDOW_MS,
-            bounds.pruned_through,
-            bounds.hi,
-            cancelled,
-        )
-        .await
-        .map_err(|error| error.to_string())?,
+    let after = match cursor {
+        Some(after) => after,
+        None => {
+            let bounds = client::events_bounds(data_dir, &filter).await?;
+            match client::seq_before(
+                data_dir,
+                now_ms.saturating_sub(ATTENTION_WINDOW_MS),
+                bounds.pruned_through,
+                bounds.hi,
+                cancelled,
+            )
+            .await
+            {
+                // The unfiltered time probe may have a higher retention floor
+                // than this topic. Scan from the topic's own floor in that case.
+                Err(error) if error.code == eliot_core::ErrorCode::HistoryGap => {
+                    bounds.pruned_through
+                }
+                result => result?,
+            }
+        }
     };
-    let scan = client::scan_events_budgeted(
-        data_dir,
-        from,
-        bounds.hi,
-        &filter,
-        ATTENTION_SCAN_PAGES,
-        cancelled,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let mut batch = client::event_batch(data_dir, after, &filter, cursor.is_some()).await?;
+    if batch.lagged {
+        // Replay the retained journal from the cache, never the lagged tip.
+        batch = client::event_batch(data_dir, after, &filter, false).await?;
+    }
     Ok(AttentionRead {
-        reports: scan
+        reports: batch
             .events
             .iter()
             .filter_map(AttentionReport::from_event)
             .collect(),
-        next: scan.next,
+        next: batch.next,
     })
 }
 
@@ -2159,9 +2118,6 @@ fn take_fleet(
 pub struct RefreshPlan {
     /// The Agents page shows: read the fleet and (now and then) the stopped rows.
     pub fleet: bool,
-    pub selected: Option<String>,
-    /// Cached generation and pending retries for `selected`. None forces a full read.
-    pub cached_detail_generation: Option<(i64, DetailParts)>,
     pub stopped: bool,
     /// Lost or failed generations whose loss origin to read.
     pub losses: Vec<(String, i64)>,
@@ -2178,8 +2134,6 @@ pub async fn refresh(
     let read_at_ms = crate::handoff::now_ms();
     let RefreshPlan {
         fleet,
-        selected,
-        cached_detail_generation,
         stopped,
         losses,
         tree,
@@ -2208,38 +2162,6 @@ pub async fn refresh(
                     .await
                     .map_err(|error| error.to_string()),
             )
-        }));
-    }
-    if let Some(agent) = selected {
-        reads.push(Box::pin(async move {
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let read = match client::get_agent(data_dir, &agent).await {
-                Ok(read) => read,
-                Err(error) => return Read::Detail(Box::new(Err(error.to_string()))),
-            };
-            let due = DetailParts::due(read.agent.generation, cached_detail_generation);
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let usage = read_detail_part(due.usage, client::usage_summary(data_dir, &agent)).await;
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let diagnosis =
-                read_detail_part(due.diagnosis, client::diagnose(data_dir, &agent)).await;
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let mail =
-                read_detail_part(due.mail, client::mail_inbox(data_dir, &agent, MAIL_ROWS)).await;
-            Read::Detail(Box::new(Ok(DetailUpdate {
-                agent: read,
-                usage,
-                diagnosis,
-                mail,
-            })))
         }));
     }
     if let Some(root) = tree {
@@ -2281,12 +2203,10 @@ pub async fn refresh(
         groups: Vec::new(),
         counts: Vec::new(),
         stopped: None,
-        detail: None,
         tree: None,
         losses: Vec::new(),
         read_at_ms,
         fleet,
-        event_cursor: None,
         row_notes: Vec::new(),
     };
     if cancelled() || results.iter().any(|read| matches!(read, Read::Cancelled)) {
@@ -2296,7 +2216,6 @@ pub async fn refresh(
         match result {
             Read::Fleet(page) => take_fleet(&mut snapshot, page),
             Read::Stopped(page) => snapshot.stopped = Some(page),
-            Read::Detail(detail) => snapshot.detail = Some(*detail),
             Read::Tree(root, page) => snapshot.tree = Some((root, page)),
             Read::Loss(key, summary) => snapshot.losses.push((key, summary)),
             Read::Cancelled => {}
@@ -2355,7 +2274,7 @@ pub fn sidebar_rows(snapshot: &MonitorSnapshot) -> Option<SidebarRows> {
 /// How old cached panel data must be before a panel says when it was
 /// read: several missed refreshes, not the one in flight, so a healthy
 /// panel never shows the line.
-pub const STALE_AFTER_MS: i64 = 5 * PERIOD_MS as i64;
+pub const STALE_AFTER_MS: i64 = 2 * crate::live::WAKE_WAIT_MS as i64;
 
 /// "Last read <local date and time>" for a cached read.
 pub fn last_read_label(at_ms: i64) -> Option<String> {

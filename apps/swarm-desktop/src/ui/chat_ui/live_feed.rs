@@ -5,6 +5,7 @@ impl DesktopApp {
     /// command ledger lives independently of the selected conversation.
     pub(in crate::ui) fn stop_subscription(&mut self) {
         self.chat.epoch += 1;
+        self.configure.loading = None;
         for task in [self.chat.live_task.take(), self.chat.read_task.take()]
             .into_iter()
             .flatten()
@@ -17,6 +18,11 @@ impl DesktopApp {
     fn read_hints(&self, snapshot: bool) -> feed::Hints {
         let convo = self.chat.convo.as_ref();
         feed::Hints {
+            panel: self.chat_details_shown(),
+            cached: self
+                .monitor
+                .data
+                .cached_detail_generation(convo.map(Conversation::agent), self.monitor.detail_due),
             waiting: convo.map(Conversation::waiting_locals).unwrap_or_default(),
             diagnosed: self
                 .chat
@@ -152,7 +158,7 @@ impl DesktopApp {
         if self.chat.subscription.detail_invalidated() {
             return;
         }
-        let detail = detail_from(&projection.detail);
+        let detail = detail_from(&projection.detail.agent);
         let target = ConversationTarget {
             agent: detail.agent.clone(),
             generation: detail.generation,
@@ -174,7 +180,12 @@ impl DesktopApp {
                 .iter()
                 .any(|request| request.binding.request.as_ref() == Some(id))
         });
-        if let Some(summary) = projection.diagnosis {
+        if let Some(summary) = projection.detail.diagnosis().filter(|_| {
+            matches!(
+                detail.state,
+                eliot_core::AgentState::Failed | eliot_core::AgentState::Lost
+            )
+        }) {
             let words = if detail.state == eliot_core::AgentState::Failed {
                 summary
                     .summary
@@ -183,9 +194,15 @@ impl DesktopApp {
                     .find(|line| !line.is_empty())
                     .map(str::to_owned)
             } else {
-                monitor::restart_loss(&summary).then(|| "Stopped by a Swarm restart".to_owned())
+                monitor::restart_loss(summary).then(|| "Stopped by a Swarm restart".to_owned())
             };
             self.chat.loss = Some((detail.agent.clone(), detail.generation, words));
+        }
+        if self.chat_details_shown() && self.monitor.selected.as_ref() == Some(&detail.agent) {
+            self.monitor.detail_due = false;
+            self.monitor
+                .data
+                .take_detail(Ok(projection.detail), crate::handoff::now_ms());
         }
         self.chat.detail = Some(detail);
         self.show_control_failure();

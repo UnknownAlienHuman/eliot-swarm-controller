@@ -112,6 +112,14 @@ During shutdown the old daemon logged SQLite code 8 and stayed alive after loggi
 
 The earlier two-Agent run from `78160d4e` to `16b1e696` also returned `ready` (08:39–08:43 UTC, restart `01M9Q90CM50NBY381TY445X5T1`).
 
+### P10a WinUI 3, 2026-12-13
+
+**Измерено.** Windows, 13.12.2026, приватный стенд на базе `0ea5e2ef4` с изменениями P10a. В WinUI 3 через UI Automation (OpenCode, `opencode/muse-ember-1.1-free`) для a1/g1 выбраны Effort low и Send. `agent.get` вернул ревизию 1, Details различил запрошенный low и подтверждённый OpenCode default. В чате появился ответ `P10A_OK` (turn.completed 53). У a3/g1 кнопка Approve once после события request.opened 147 дала один command.applied 153 и request.resolved 154, панель сменилась ответом `P10A_REQUEST`, ход окончен 158. После выбора medium у a3 и перехода к a1 в a1 остался low. Порядок прихода позднего ответа не форсировался.
+
+**Проверено по коду.** Источники относительно `apps/swarm-desktop/src/` — курсор и проекция `client.rs:650`, `feed.rs:85,139,277`, `chat.rs:1229`, `ui/chat_ui.rs:580,650,689`, `ui/chat_ui/live_feed.rs:151`, `ui/monitor_ui.rs:488`. Привязка действий и исходов — `ui/chat_ui/drafts.rs:118`, `ui/chat_ui.rs:1069,1279,1374`, `ui/configure_ui.rs:77,212`, `state.rs:253`. Удаление скрытых веток и защита от поздней страницы — `nav.rs:252,281`, `ui/shell_ui.rs:1797`. Ветка configure проверяет владельца мутации и совпадение Agent, generation и epoch. Неустановленный исход оставляет прежний ID. Потерю ответа configure в этом запуске не вызывали.
+
+**Измерено отдельным вызовом кода Monitor.** Подписка на отчёты всех Agents использует тот же клиент с отдельным фильтром и курсором (`ui/shell_ui.rs:801,2413`, `monitor.rs:1507,1611,1986`). При потере двух изолированных процессов OpenCode клиент Monitor на реальном IPC прочёл первый `x.user.agent.attention` (181) до курсора 215, освободил a1/g1 по снимку g2 без recovery, затем с 215 получил инцидент a2/g1 (226, next 227) и сохранил его для состояния Lost. Чтение кэша и подписки проверено отдельно от отрисовки свёрнутого окна. Стенд удалён через `stand down`.
+
 ### UI-1. Исход мутации в desktop, 2026-12-13 UTC
 
 - **Воспроизведено на Windows.** На main `282e3caef` и `b9fa800d7` после `busy`, `timeout` или `internal` ledger выдавал новый ID для того же ключа, а команда считалась завершённой. В `8f32277f9` все четыре пути сохраняли ID после отказа `frame_too_large`. На `b9fa800d7` и `ab458813e` только Inbox продолжал ждать после `unsupported`, `stale_revision`, `stale_generation` или `stale_turn`.

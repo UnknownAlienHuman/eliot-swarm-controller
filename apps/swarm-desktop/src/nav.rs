@@ -289,9 +289,11 @@ pub fn retain_branches(
         .filter(|row| row.expanded)
         .map(|row| row.agent.id.as_str())
         .collect();
+    // During a move the same child can still occur in two loaded pages.
+    // Keep only the edge that actually produced the visible row.
     let children: HashSet<_> = rows
         .filter(|row| row.depth > 0)
-        .map(|row| row.agent.id.as_str())
+        .filter_map(|row| Some((row.agent.parent.as_deref()?, row.agent.id.as_str())))
         .collect();
     expanded.retain(|id| parents.contains(id.as_str()));
     branches.retain(|id, branch| {
@@ -299,7 +301,7 @@ pub fn retain_branches(
             return false;
         }
         if let Branch::Loaded { children: page, .. } = branch {
-            page.retain(|child| children.contains(child.id.as_str()));
+            page.retain(|child| children.contains(&(id.as_str(), child.id.as_str())));
         }
         true
     });

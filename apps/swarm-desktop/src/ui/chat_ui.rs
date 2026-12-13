@@ -657,11 +657,12 @@ impl DesktopApp {
                         let delivery = *delivery;
                         self.chat.pace.reset();
                         self.link_answered();
+                        let retry = self.chat.decisions_error.is_some()
+                            || self.chat.goal_error.is_some()
+                            || (self.chat_details_shown() && !crate::window_place::hidden());
                         let Some(convo) = self.chat.convo.as_mut() else {
                             return;
                         };
-                        let retry =
-                            self.chat.decisions_error.is_some() || self.chat.goal_error.is_some();
                         let next = self.chat.subscription.receive(convo, &delivery, retry);
                         if !matches!(next, Next::Resnapshot { .. }) {
                             if !delivery.events.is_empty() {
@@ -709,7 +710,7 @@ impl DesktopApp {
                     || read
                         .projection
                         .as_ref()
-                        .is_some_and(|p| p.detail.agent.generation != generation)
+                        .is_some_and(|p| p.detail.agent.agent.generation != generation)
                 {
                     self.follow_next(
                         Next::Resnapshot {

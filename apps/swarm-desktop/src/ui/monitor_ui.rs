@@ -1,8 +1,7 @@
 //! The right panel: the monitor (an overview of what is live, by state
 //! and by project, above every task as one compact row, its workers and
-//! subagents nested under it) and the open Agent's details (settings,
-//! coverage, resources, usage), on one refresh chain that runs only while
-//! the panel is open.
+//! subagents nested under it). The open Agent's Details ride the
+//! conversation subscription. Fleet and tree reads run only while shown.
 
 use std::collections::BTreeMap;
 
@@ -78,8 +77,6 @@ pub(super) struct MonitorState {
     pub(super) stopped_open: bool,
     /// What the list is narrowed to (a group, a project, or both).
     pub(super) filter: Filter,
-    /// The event cursor the next scheduled read waits from.
-    pub(super) event_cursor: Option<i64>,
     /// Read the selected Agent's usage and diagnosis at the next read.
     pub(super) detail_due: bool,
     /// The Agents page's filter chip and grouping.
@@ -245,11 +242,8 @@ impl DesktopApp {
                     if snapshot.tree.is_some() {
                         self.monitor.tree_started_ms = Some(snapshot.read_at_ms);
                     }
-                    self.monitor.event_cursor = snapshot.event_cursor;
-                    let fleet = snapshot.fleet;
-                    let tree = snapshot.tree.is_some();
                     // Any read of the refresh that failed (fleet, stopped,
-                    // attention, tree, Details, losses) asks whether the
+                    // tree, losses) asks whether the
                     // daemon runs (itself paced) and waits longer before the
                     // next, with the same growing pauses as every retry.
                     let failed = snapshot.failed();
@@ -261,15 +255,8 @@ impl DesktopApp {
                         self.nav.pace.reset();
                         self.take_fleet_rows(rows);
                     }
-                    // A refresh that read a list (the fleet, the task's tree)
-                    // comes again at the sidebar's cadence; Details alone at
-                    // the Monitor's.
-                    let period = if fleet || tree {
-                        monitor::LIST_PERIOD_MS
-                    } else {
-                        monitor::PERIOD_MS
-                    };
-                    let delay = self.monitor.pace.next(!failed, period);
+                    // Fleet samples and counts have no journal event.
+                    let delay = self.monitor.pace.next(!failed, monitor::LIST_PERIOD_MS);
                     if failed {
                         self.link_suspect(context);
                     } else {
@@ -428,15 +415,16 @@ impl DesktopApp {
         }
     }
 
-    /// Whether what shows runs the Monitor's refresh chain: the Agents
-    /// page, or the pane's Details or Agents tab (the Inbox reads with the
-    /// sidebar's poll; Changes and Terminal read on their own).
-    pub(super) fn monitor_panel(&self) -> bool {
-        self.main == Main::Agents
-            || (self.panel_shown() && matches!(self.panel, Panel::Details | Panel::Agents))
+    pub(super) fn chat_details_shown(&self) -> bool {
+        self.panel_shown() && self.panel == Panel::Details
     }
 
-    /// After every update: neither the Agents page nor Details shows any
+    /// Only fleet and tree views have their own sampling cadence.
+    pub(super) fn monitor_panel(&self) -> bool {
+        self.main == Main::Agents || (self.panel_shown() && self.panel == Panel::Agents)
+    }
+
+    /// After every update: neither the Agents page nor its tree shows any
     /// more, so the running read (a wait or a read) is cancelled now
     /// rather than at its next result.
     pub(super) fn sync_monitor(&mut self) {
@@ -513,6 +501,11 @@ impl DesktopApp {
             return;
         }
         self.monitor.epoch += 1;
+        if self.chat_details_shown() {
+            self.monitor.refreshing = false;
+            self.refresh_chat(context);
+            return;
+        }
         let data_dir = match self.data_dir.clone() {
             Ok(data_dir) => data_dir,
             Err(error) => {
@@ -522,19 +515,7 @@ impl DesktopApp {
             }
         };
         let epoch = self.monitor.epoch;
-        // The fleet only while the Agents page shows; the selected Agent
-        // only while its Details show; its usage and diagnosis only when
-        // the selection or its generation changed.
         let fleet = self.main == Main::Agents;
-        // Opening or explicitly refreshing the fleet also asks the shared reader now.
-        if fleet && delay_ms == 0 {
-            self.load_attention_reports(context);
-        }
-        let selected = self
-            .monitor
-            .selected
-            .clone()
-            .filter(|_| shown && self.panel == Panel::Details);
         // A tree read starts at least LIST_PERIOD_MS after the last one,
         // however it is asked for (an event, the tab, a selection,
         // Refresh), as the Agents page's scheduled reads do; a scheduled
@@ -551,22 +532,8 @@ impl DesktopApp {
         if tree.is_some() {
             self.monitor.tree_started_ms = Some(now + (delay_ms + spacing_ms) as i64);
         }
-        let detail_due = std::mem::take(&mut self.monitor.detail_due);
-        let cached_detail_generation = self
-            .monitor
-            .data
-            .cached_detail_generation(selected.as_deref(), detail_due);
-        let filter = match &tree {
-            Some(root) if self.monitor.data.tree.root.as_ref() == Some(root) => {
-                monitor::tree_filter(self.monitor.data.tree.agents())
-            }
-            Some(root) => monitor::tree_filter(vec![root.clone()]),
-            None => monitor::fleet_filter(if fleet { None } else { selected.as_deref() }),
-        };
         let plan = monitor::RefreshPlan {
             fleet,
-            selected,
-            cached_detail_generation,
             stopped: self.monitor.data.wants_stopped(),
             losses: if fleet {
                 self.monitor.data.loss_reads()
@@ -575,85 +542,27 @@ impl DesktopApp {
             },
             tree,
         };
-        let cursor = self.monitor.event_cursor;
         let refresh_gate = self.monitor.refresh_gate.clone();
         self.monitor.refreshing = true;
         self.monitor.task = Some(context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
-            if spacing_ms > 0 && !feed::backoff(spacing_ms, &cancelled) {
-                return Message::Monitor(MonitorMsg::MonitorLoaded(epoch, None));
-            }
-            // A scheduled read (`delay_ms` > 0) waits at least that long,
-            // then for one of the fleet's events, at most QUIET_PERIOD_MS
-            // in all. Nothing is read while the window is minimized or
-            // hidden; the first read after it shows again is immediate.
-            if delay_ms > 0 && !feed::backoff(delay_ms, &cancelled) {
-                return Message::Monitor(MonitorMsg::MonitorLoaded(epoch, None));
-            }
-            let paused = |cancelled: &dyn Fn() -> bool| -> bool {
-                let mut paused = false;
+            let snapshot = client::block_on(async {
+                if delay_ms + spacing_ms > 0
+                    && !feed::pause(delay_ms + spacing_ms, &cancelled).await
+                {
+                    return None;
+                }
                 while crate::window_place::hidden() {
-                    paused = true;
-                    if !feed::backoff(monitor::HIDDEN_CHECK_MS, cancelled) {
-                        break;
+                    if !feed::pause(monitor::HIDDEN_CHECK_MS, &cancelled).await {
+                        return None;
                     }
                 }
-                paused
-            };
-            let woke = paused(&cancelled);
-            let snapshot = client::block_on(async {
                 // A cancelled epoch may still have an IPC read in flight.
                 let _guard = refresh_gate.lock().await;
                 if cancelled() {
                     return None;
                 }
-                let wait = monitor::QUIET_PERIOD_MS.saturating_sub(delay_ms);
-                // A delay that already covers the quiet period reads now.
-                if delay_ms > 0 && !woke && wait > 0 {
-                    // Wait from the tip read before the last read: an event
-                    // committed since wakes it at once. Without a cursor, or
-                    // when the wait fails, the quiet period passes instead.
-                    // Cancellable: leaving the page drops the long-poll.
-                    let waited = match cursor {
-                        Some(after) => {
-                            match feed::cancellable(
-                                client::events_wait(&data_dir, after, &filter, wait),
-                                &cancelled,
-                            )
-                            .await
-                            {
-                                None => return None,
-                                Some(reply) => reply.is_ok(),
-                            }
-                        }
-                        None => false,
-                    };
-                    // Inside the runtime: `pause`, never `backoff` (it
-                    // starts its own runtime).
-                    if !waited && !feed::pause(wait, &cancelled).await {
-                        return None;
-                    }
-                    while crate::window_place::hidden() {
-                        if !feed::pause(monitor::HIDDEN_CHECK_MS, &cancelled).await {
-                            return None;
-                        }
-                    }
-                }
-                if cancelled() {
-                    return None;
-                }
-                // The tip before this read: the next wait starts there, so
-                // nothing committed during the read is missed.
-                let tip = client::events_bounds(&data_dir, &filter)
-                    .await
-                    .ok()
-                    .map(|bounds| bounds.hi);
-                monitor::refresh(&data_dir, plan, &cancelled)
-                    .await
-                    .map(|mut snapshot| {
-                        snapshot.event_cursor = tip;
-                        snapshot
-                    })
+                monitor::refresh(&data_dir, plan, &cancelled).await
             });
             Message::Monitor(MonitorMsg::MonitorLoaded(epoch, snapshot.map(Box::new)))
         }));

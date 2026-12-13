@@ -180,9 +180,8 @@ pub(super) enum ShellMsg {
     AttentionLoaded(u64, Fallible<AgentPage>),
     /// The archived counts a refresh read (its list epoch).
     ArchivedLoaded(u64, Fallible<nav::Archived>),
-    /// The Monitor's attention reports, read on the sidebar's cadence
-    /// while the panel is closed (the cursor the read started from).
-    AttentionReports(u64, Option<Fallible<monitor::AttentionRead>>),
+    /// Fleet attention subscription, fenced by the active read.
+    AttentionReports(u64, Option<eliot_core::Result<monitor::AttentionRead>>),
     /// The replies of one sidebar refresh, together: one window render.
     Refreshed(Vec<ShellMsg>),
     /// An inbox read that replied with the sidebar's refresh.
@@ -801,16 +800,22 @@ impl DesktopApp {
             ShellMsg::Task(msg) => self.task_update(msg, context),
             ShellMsg::AttentionReports(request, read) => {
                 let read = if self.daemon_down() { None } else { read };
-                let status = read.as_ref().map(Result::is_ok);
+                let status = read.as_ref().map(|result| {
+                    result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| live::classify(&error.code))
+                });
                 if self.monitor.data.finish_attention_read(request, read) {
                     self.monitor.attention_task = None;
                     match status {
-                        Some(true) => {
+                        Some(Ok(())) => {
                             self.reconcile_incidents();
                             self.link_answered();
+                            self.load_attention_reports(context);
                         }
-                        Some(false) => self.link_suspect(context),
-                        None => {}
+                        Some(Err(live::ErrorClass::Transient)) => self.link_suspect(context),
+                        _ => {}
                     }
                 }
             }
@@ -1301,7 +1306,11 @@ impl DesktopApp {
                 if self.main == Main::Task && !self.task.reading {
                     self.read_task_detail(context);
                 }
-                self.load_attention_reports(context);
+                // Resume a hidden window or retry a failed read on the existing
+                // sidebar cadence. A healthy subscription chains its own pages.
+                if self.monitor.attention_task.is_none() {
+                    self.load_attention_reports(context);
+                }
                 self.nav.batch = Some(Vec::new());
                 // While the Agents page shows, its fleet read (the Monitor's
                 // chain) feeds the sidebar's rows instead (`take_fleet_rows`),
@@ -2400,8 +2409,7 @@ impl DesktopApp {
         }
     }
 
-    /// The sidebar tick also serves the Monitor's reports. The read is not
-    /// batched with navigation: catching up a busy journal cannot delay it.
+    /// The fleet cursor survives selection changes and a hidden window.
     pub(super) fn load_attention_reports(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;

@@ -14,12 +14,11 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use eliot_core::api::{AgentGetResponse, GenerationBoundary};
+use eliot_core::api::GenerationBoundary;
 use eliot_core::{Event, Turn};
 
 use crate::chat::{Conversation, Coverage, InputFailure, InputText, Invalidation, text_hash};
 use crate::client;
-use crate::live::{COALESCE_MS, DRAIN_LIMIT, DRAIN_PAGES};
 use crate::markdown::{self, Doc};
 
 /// `events.read` pages one snapshot reads at most. Each page holds at most
@@ -124,15 +123,16 @@ pub struct Hints {
     pub waiting: Vec<String>,
     pub check_inbox: bool,
     pub diagnosed: Option<i64>,
+    pub panel: bool,
+    pub cached: Option<(i64, crate::monitor::DetailParts)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Projection {
-    pub detail: AgentGetResponse,
+    pub detail: crate::monitor::DetailUpdate,
     pub goal: Result<Option<eliot_core::api::GoalView>, String>,
     pub decisions: Result<Vec<eliot_core::api::OwnerInboxItem>, String>,
     pub holds: Vec<eliot_core::ProviderHold>,
-    pub diagnosis: Option<eliot_core::api::DiagnoseResponse>,
     pub waiting: Vec<(String, Result<Option<InputFailure>, String>)>,
 }
 
@@ -161,14 +161,9 @@ async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Proj
     } else {
         Vec::new()
     };
-    let diagnosis = if matches!(current.state, AgentState::Lost | AgentState::Failed)
+    let diagnose_loss = matches!(current.state, AgentState::Lost | AgentState::Failed)
         && !current.observe_only
-        && hints.diagnosed != Some(current.generation)
-    {
-        client::diagnose(data_dir, agent).await.ok()
-    } else {
-        None
-    };
+        && hints.diagnosed != Some(current.generation);
     let ended = current.state.is_terminal();
     let mut waiting = Vec::new();
     if current.active_turn.is_none() && (ended || current.state == AgentState::Idle) {
@@ -180,11 +175,17 @@ async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Proj
         }
     }
     Ok(Projection {
-        detail,
+        detail: crate::monitor::DetailUpdate::read(
+            data_dir,
+            detail,
+            hints.panel,
+            hints.cached,
+            diagnose_loss,
+        )
+        .await,
         goal,
         decisions,
         holds,
-        diagnosis,
         waiting,
     })
 }
@@ -284,7 +285,7 @@ pub async fn snapshot(
     let bounds = client::events_bounds(data_dir, &filter).await?;
     let projection = projection(data_dir, agent, hints).await?;
     let results = client::agent_results(data_dir, agent, depth.result_limit).await?;
-    if projection.detail.agent.generation != results.generation {
+    if projection.detail.agent.agent.generation != results.generation {
         return Err(eliot_core::Error::new(
             eliot_core::ErrorCode::Unknown,
             "Agent generation changed during snapshot",
@@ -384,10 +385,6 @@ pub(crate) async fn cancellable<F: Future>(
 
 /// One live step. `wake` long-polls for the first event and then drains the
 /// burst; otherwise only drains. `Ok(None)` means the task was cancelled.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "This event drain owns its bounded burst-coalescing wait."
-)]
 pub fn deliver(
     data_dir: &Path,
     agent: &str,
@@ -397,63 +394,22 @@ pub fn deliver(
 ) -> Fallible<Option<Delivery>> {
     client::block_on(async {
         let filter = client::chat_filter(agent);
-        let mut events = Vec::new();
-        let mut cursor = after;
-        if wake {
-            let Some(page) = cancellable(
-                client::events_wait(data_dir, after, &filter, crate::live::WAKE_WAIT_MS),
-                cancelled,
-            )
-            .await
-            else {
-                return Ok(None);
-            };
-            let page = page?;
-            let woke = !page.events.is_empty();
-            events.extend(page.events);
-            cursor = page.next;
-            if page.lagged || (!woke && !page.truncated) {
-                let docs = parse_docs(Conversation::markdown_texts(&[], &events));
-                return Ok(Some(Delivery {
-                    after,
-                    events,
-                    next: cursor,
-                    truncated: page.truncated,
-                    lagged: page.lagged,
-                    docs,
-                }));
-            }
-            // Coalesce the rest of the burst into this one UI update.
-            tokio::time::sleep(Duration::from_millis(COALESCE_MS)).await;
-        }
-        let mut truncated = false;
-        for _ in 0..DRAIN_PAGES {
-            let Some(page) = cancellable(
-                client::events_read(data_dir, cursor, DRAIN_LIMIT, &filter),
-                cancelled,
-            )
-            .await
-            else {
-                return Ok(None);
-            };
-            let page = page?;
-            events.extend(page.events);
-            truncated = page.truncated;
-            if page.next <= cursor {
-                break;
-            }
-            cursor = page.next;
-            if !truncated {
-                break;
-            }
-        }
-        let docs = parse_docs(Conversation::markdown_texts(&[], &events));
+        let Some(batch) = cancellable(
+            client::event_batch(data_dir, after, &filter, wake),
+            cancelled,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let batch = batch?;
+        let docs = parse_docs(Conversation::markdown_texts(&[], &batch.events));
         Ok(Some(Delivery {
             after,
-            events,
-            next: cursor,
-            truncated,
-            lagged: false,
+            events: batch.events,
+            next: batch.next,
+            truncated: batch.truncated,
+            lagged: batch.lagged,
             docs,
         }))
     })
