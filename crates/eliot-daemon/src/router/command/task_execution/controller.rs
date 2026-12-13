@@ -116,7 +116,7 @@ impl Router {
         let mut configuration = self.launch_arbitration_receiver();
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
-        self.recover_task_starts(&mut queue.deferred).await?;
+        let mut recoveries = self.recover_task_starts(&mut queue).await?;
         let mut cursor = None;
         let mut wakes = Wakes {
             rebuild: true,
@@ -187,6 +187,22 @@ impl Router {
                 Ok(()) = journal.changed(), if !queue.deferred.is_empty() => {
                     queue.ready.extend(queue.deferred.drain());
                 }
+                Some(first) = recoveries.join_next(), if !recoveries.is_empty() => {
+                    let mut completed = Some(first);
+                    while let Some(result) = completed {
+                        let (task, deferred) = result.map_err(|_| {
+                            Error::new(ErrorCode::WorkerTaskFailed, "Task start recovery did not complete")
+                        })??;
+                        let again = queue.reconciling.remove(&task).expect("active recovery");
+                        if deferred && !again {
+                            queue.deferred.insert(task);
+                        } else {
+                            // The initial rebuild may have preceded the recovery's last write.
+                            queue.wake(&task);
+                        }
+                        completed = recoveries.try_join_next();
+                    }
+                }
                 Some(first) = reconciles.join_next_with_id(), if !reconciles.is_empty() => {
                     let mut completed = Some(first);
                     while let Some(worker) = completed {
@@ -256,7 +272,10 @@ impl Router {
         }
     }
 
-    async fn recover_task_starts(&self, deferred: &mut HashSet<String>) -> Result<()> {
+    async fn recover_task_starts(
+        &self,
+        queue: &mut TaskQueue,
+    ) -> Result<JoinSet<Result<(String, bool)>>> {
         // Read all starts from one snapshot before any adoption changes
         // custody. Keep operation order within each Task, never across Tasks.
         let readers = self.inner.projection_readers.clone();
@@ -272,8 +291,18 @@ impl Router {
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Task recovery reader failed"))??;
 
+        // Only wholly planned claims qualify. Rearm them before the first
+        // deadline scan, independently of retained Runtime readback.
+        self.inner
+            .store
+            .lock()
+            .await
+            .rearm_task_planned_claims_on_boot(now_ms())?;
+
         let mut workers = JoinSet::new();
         for (task, scopes) in starts {
+            // Use the normal per-Task exclusion for both ready keys and deadlines.
+            queue.reconciling.insert(task.clone(), false);
             let router = self.clone();
             workers.spawn(async move {
                 let mut failures = HashSet::new();
@@ -293,24 +322,10 @@ impl Router {
                             .await?;
                     }
                 }
-                Ok::<_, Error>(failures)
+                Ok((task, !failures.is_empty()))
             });
         }
-        while let Some(result) = workers.join_next().await {
-            let failures = result.map_err(|_| {
-                Error::new(
-                    ErrorCode::WorkerTaskFailed,
-                    "Task start recovery did not complete",
-                )
-            })??;
-            deferred.extend(failures);
-        }
-        self.inner
-            .store
-            .lock()
-            .await
-            .rearm_task_planned_claims_on_boot(now_ms())?;
-        Ok(())
+        Ok(workers)
     }
 
     async fn read_task_wakes(
