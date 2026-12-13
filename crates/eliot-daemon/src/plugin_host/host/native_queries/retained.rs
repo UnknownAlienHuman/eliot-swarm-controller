@@ -15,7 +15,8 @@ struct SessionProof {
 }
 
 impl PluginHost {
-    pub(crate) const SESSION_READERS: usize = MAX_LAUNCH_READERS;
+    // Size the recovery window to the metadata pool it can actually use.
+    pub(crate) const SESSION_READERS: usize = MAX_READERS;
 
     pub(crate) async fn native_session_present(
         &self,
@@ -109,7 +110,8 @@ impl PluginHost {
         }
         let environment = Value::Object(build_process_environment(&profile)?);
         let registration = if query == SessionQuery::Presence {
-            self.wait_metadata_reader().await?
+            // Wait behind queued discovery reads without taking a launch permit.
+            self.register_metadata_reader_slot(self.discovery_slot().await?, None)?
         } else {
             self.register_metadata_reader()?
         };

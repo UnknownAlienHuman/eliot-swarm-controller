@@ -564,7 +564,7 @@ impl PluginHost {
             params.effort_override = if caps.effort { overlay.effort } else { None };
             params.config_revision = Some(overlay.revision);
         }
-        let registration = self.wait_metadata_reader().await?;
+        let registration = self.wait_launch_reader().await?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_start_plan(agent.harness, environment, params, is_resume, stop_rx)
                 .await
@@ -673,7 +673,7 @@ impl PluginHost {
             target_environment: environment,
             workspace: workspace.to_owned(),
         };
-        let registration = self.wait_metadata_reader().await?;
+        let registration = self.wait_launch_reader().await?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_profile_store(params, stop_rx).await
         })
@@ -1215,7 +1215,7 @@ impl PluginHost {
         }
     }
 
-    /// One interactive reader slot for a catalogue or quota read. The
+    /// One metadata slot for catalogue, quota, qualification or presence reads. The
     /// desktop asks every harness's quota and the unified catalogue together
     /// when it connects, so a read waits briefly for a slot within the
     /// four-reader bound instead of failing a transient full pool (the
@@ -1255,7 +1255,7 @@ impl PluginHost {
     // Admitted launches wait fairly before opening any metadata process. The
     // permit stays with the reader until confirmed custody closure; unknown
     // cleanup never frees capacity. Closing admission wakes all queued waiters.
-    async fn wait_metadata_reader(&self) -> Result<ReaderRegistration> {
+    async fn wait_launch_reader(&self) -> Result<ReaderRegistration> {
         let slot = self
             .state
             .launch_reader_slots
