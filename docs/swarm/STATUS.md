@@ -38,11 +38,15 @@
 
 Рабочий маршрут и инструкция продолжения — [remote-mcp.md](implementation/remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи); роль устройства — [muse-gadget.md](implementation/plugins/muse-gadget.md). Статус реализации по-прежнему задаёт [backlog](backlog.md), эта запись фиксирует только основания наблюдений.
 
+### Циклы модулей (SCC), 13.12.2026
+
+На `f2f24e5a1` команда `swarm-dev scc <каталог src> --json` для каждого из четырёх крейтов (`eliot-core`, `eliot-daemon`, `eliot-plugin`, `eliot-store`) показала `max_cycle = 0` и `cycles = []`. Результат совпадает с [порогами](tools/ratchet.toml#L14-L17) и [составом циклов](tools/ratchet.toml#L38-L41).
+
 ### Реализация этапа 0 после #1270, 01.12.2026
 
 База — `e251d0da`. Удалены Claude/Antigravity quota readers, keyring helpers и OpenCode Go quota export; Console usage сохранён. Memory API проверяет metadata файла входа и узкий payload-фильтр. External route отделён от quota readback и использует собранное окружение запуска; старые no-readback snapshots не применяют квотную политику. Text warning Antigravity сохраняется как Failure с диагностическим hint; старые однозначно атрибутированные Hold очищает Store. Это результат чтения кода и реализации; наличие входа и доступность CLI не подтверждены реальным запуском.
 
-Локально выполнен `SWARM_RATCHET_BASE_REF=origin/main python3 -I docs/swarm/tools/ratchet.py`: 239 строк переходов, 14 counters, 0 проблем; target_docs — 0 ошибок; code-map — 527 записей, 608 Rust-файлов, 0 inferred, 0 ошибок. `git diff --check` — без ошибок. Удалено ребро daemon → rusqlite; остаются два исключения desktop. SCC core/daemon/plugin/store: 4/32/4/4, составы сверены с исходниками base тем же анализатором. Прежнее plugin=5 включало ложное ребро из комментария/литерала; это исправление измерения, не рефакторинг цикла.
+Локально выполнен `SWARM_RATCHET_BASE_REF=origin/main python3 -I docs/swarm/tools/ratchet.py`: 239 строк переходов, 14 counters, 0 проблем; target_docs — 0 ошибок; code-map — 527 записей, 608 Rust-файлов, 0 inferred, 0 ошибок. `git diff --check` — без ошибок. Удалено ребро daemon → rusqlite. На этапе 0 оставались два исключения desktop. В замере SCC для eliot-plugin анализатор перестал учитывать ложное ребро из комментария или литерала. Код цикла не менялся.
 
 Сборочная приёмка точного head SHA — ручной Rust workflow, Linux и Windows, fmt и Clippy; результат хранится в PR реализации. Полные test suites не запускаются до готовности продукта. Windows Memory API с приватным входом и реальные vendor CLI в этой среде не запускались; исходники и Clippy не закрывают эту квалификацию. Доноры и будущие этапы этим срезом повторно целиком не аудированы.
 

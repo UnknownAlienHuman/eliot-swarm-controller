@@ -6,7 +6,6 @@ use crate::{
 };
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
 use std::sync::LazyLock;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -377,7 +376,7 @@ fn path_join(dir: &str, child: &str) -> String {
 }
 
 impl<'a> Index<'a> {
-    fn new(root: &Path, meta: &Metadata, files: &'a Sources, rust: &[&'a str]) -> Result<Self> {
+    fn new(meta: &Metadata, files: &'a Sources, rust: &[&'a str]) -> Result<Self> {
         let units = rust
             .iter()
             .map(|&file| {
@@ -400,7 +399,7 @@ impl<'a> Index<'a> {
             for target in &package.targets {
                 let name = target
                     .src_path
-                    .strip_prefix(root)?
+                    .strip_prefix(&meta.workspace_root)?
                     .to_str()
                     .ok_or("non-UTF-8 Cargo target source filename")?
                     .replace('\\', "/");
@@ -625,7 +624,6 @@ impl<'a> Index<'a> {
 }
 
 pub(super) fn build<'a>(
-    root: &Path,
     meta: &Metadata,
     files: &'a Sources,
     rust: &[&'a str],
@@ -692,7 +690,7 @@ pub(super) fn build<'a>(
         "Vec",
         "VecDeque",
     ];
-    let index = Index::new(root, meta, files, rust)?;
+    let index = Index::new(meta, files, rust)?;
     let mut typed = BTreeMap::<_, BTreeSet<_>>::new();
     let mut methods = BTreeMap::<_, BTreeSet<_>>::new();
     for (&file, info) in &index.units {

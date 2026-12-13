@@ -202,7 +202,7 @@ pub(crate) fn run() -> Result<()> {
                 .ok_or("manifest has no parent")?
                 .join("src");
             let path = src
-                .strip_prefix(&ws.root)?
+                .strip_prefix(&meta.workspace_root)?
                 .to_str()
                 .ok_or("non-UTF-8 Cargo package source root")?
                 .replace('\\', "/");

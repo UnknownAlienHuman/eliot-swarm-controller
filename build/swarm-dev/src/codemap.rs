@@ -358,7 +358,7 @@ pub(crate) fn check(
             ));
         }
     }
-    let graph = refs::build(&ws.root, meta, files, &rust)?;
+    let graph = refs::build(meta, files, &rust)?;
     for ((from, to), mut references) in graph {
         let (Some(a), Some(b)) = (owned.get(from), owned.get(to)) else {
             continue;

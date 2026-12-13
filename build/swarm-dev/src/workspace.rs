@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 pub(crate) struct Metadata {
+    pub(crate) workspace_root: PathBuf,
     packages: Vec<Package>,
     workspace_members: BTreeSet<String>,
 }
@@ -118,6 +119,10 @@ impl Workspace {
             "cargo",
             &["metadata", "--no-deps", "--locked", "--format-version", "1"],
         )?)?;
+        // Cargo paths share its root spelling. Windows canonical paths can add a verbatim prefix.
+        if metadata.workspace_root.canonicalize()? != self.root {
+            return Err("Cargo workspace root differs from the Git root".into());
+        }
         if metadata.members().count() != metadata.workspace_members.len() {
             return Err("incomplete Cargo workspace metadata".into());
         }
