@@ -24,6 +24,70 @@ pub(crate) struct PreparedSecretScan {
     revision: String,
     environment: LocalProcessEnvironment,
     publication_text: Option<Vec<u8>>,
+    files: Option<ScanFiles>,
+}
+
+// Hold both objects across handoffs so IDs cannot be recycled. Windows denies
+// in-place writes but permits replacement. On Unix also compare the inode's
+// change time (restoring mtime does not restore ctime).
+struct ScanFiles {
+    repository: fs::File,
+    scanner: fs::File,
+    #[cfg(unix)]
+    stamp: (i64, i64, u64, std::time::SystemTime),
+}
+
+impl ScanFiles {
+    fn open(root: &Path, scanner: &Path) -> Option<Self> {
+        let mut directory = fs::File::options();
+        let mut executable = fs::File::options();
+        directory.read(true);
+        executable.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            };
+            directory.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            executable.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        let repository = directory.open(root).ok()?;
+        let scanner = executable.open(scanner).ok()?;
+        #[cfg(unix)]
+        let stamp = {
+            use std::os::unix::fs::MetadataExt;
+            let stat = scanner.metadata().ok()?;
+            // Do not infer a change token from a coarse timestamp.
+            if stat.ctime_nsec() == 0 {
+                return None;
+            }
+            (
+                stat.ctime(),
+                stat.ctime_nsec(),
+                stat.len(),
+                stat.modified().ok()?,
+            )
+        };
+        Some(Self {
+            repository,
+            scanner,
+            #[cfg(unix)]
+            stamp,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.stamp != other.stamp {
+            return false;
+        }
+        let same = |a: &fs::File, b: &fs::File| {
+            eliot_plugin::file_identity(a)
+                .is_ok_and(|id| eliot_plugin::file_identity(b).ok() == Some(id))
+        };
+        same(&self.repository, &other.repository) && same(&self.scanner, &other.scanner)
+    }
 }
 
 impl PreparedSecretScan {
@@ -58,7 +122,7 @@ impl PreparedSecretScan {
         })
     }
 
-    pub(crate) fn with_publication_text(mut self, text: Vec<u8>) -> Self {
+    fn with_publication_text(mut self, text: Vec<u8>) -> Self {
         let publication_digest = sha256_hex(&text);
         let command_identity = format!(
             "{}\n{}\n{publication_digest}",
@@ -142,7 +206,7 @@ impl PreparedSecretScan {
             outcome = settled_secret_scan_outcome(output)?;
         }
         if outcome != SecretScanOutcome::Unavailable
-            && executable_digest(&self.scanner)
+            && executable_digest(&self.scanner, None)
                 .await
                 .is_ok_and(|digest| digest == self.scanner_digest)
             && ensure_no_scan_ignore(Path::new(&self.source)).is_ok()
@@ -230,18 +294,83 @@ pub(crate) async fn prepare_secret_scan_bound(
     tree: &str,
     tip: &str,
 ) -> Result<PreparedSecretScan> {
+    prepare_bound(workspace, expected_common, [base, tree, tip], None, None).await
+}
+
+impl PreparedSecretScan {
+    pub(crate) async fn for_publication(
+        workspace: &str,
+        common: &str,
+        range: [&str; 3],
+        text: Option<&str>,
+        previous: Option<Self>,
+    ) -> Result<Self> {
+        prepare_bound(workspace, Some(common), range, text, previous).await
+    }
+}
+
+async fn prepare_bound(
+    workspace: &str,
+    expected_common: Option<&str>,
+    [base, tree, tip]: [&str; 3],
+    text: Option<&str>,
+    previous: Option<PreparedSecretScan>,
+) -> Result<PreparedSecretScan> {
     if ![base, tree, tip].into_iter().all(is_git_oid) {
         return Err(unavailable("Secret scan requires full Git object IDs"));
     }
     let mut environment = LocalProcessEnvironment::capture()?;
     let common_dir = secret_scan_repository(workspace, expected_common).await?;
     let scanner = scan_executable(&environment, SECRET_SCANNER)?;
-    let scanner_digest = executable_digest(&scanner).await?;
     let root = Path::new(&common_dir);
     ensure_no_scan_ignore(root)?;
     let source = git_path_argument(root)?;
-    let deadline = Instant::now() + REF_READ_BUDGET;
     let git = GitProbe::new()?;
+    if read_git_line(
+        &git,
+        root,
+        &["rev-parse", "--is-shallow-repository"],
+        Instant::now() + REF_READ_BUDGET,
+    )
+    .await?
+        != "false"
+    {
+        return Err(unavailable(
+            "Secret scan could not prove the complete frozen Git range",
+        ));
+    }
+    let mut files = text.and_then(|_| ScanFiles::open(root, &scanner));
+    // GitProbe disables replacement objects. The same full base therefore
+    // selects the same self-contained rules blob (or embedded defaults).
+    // The scanner's other inputs are the cleared, explicit environment and
+    // the executable itself. Keep checking the mutable repository state.
+    if let Some(scan) = previous
+        && scan.key.base == base
+        && scan.key.tree == tree
+        && scan.key.tip == tip
+        && scan.publication_text.as_deref() == text.map(str::as_bytes)
+        && scan.source == source
+        && scan.scanner == scanner
+        && scan
+            .files
+            .as_ref()
+            .zip(files.as_ref())
+            .is_some_and(|(a, b)| a.matches(b))
+    {
+        let mut current = environment.clone();
+        if let Some(rules) = scan.environment.get("BETTERLEAKS_CONFIG_TOML") {
+            current.set("BETTERLEAKS_CONFIG_TOML", rules);
+        }
+        if current.digest() == scan.key.environment_digest {
+            return Ok(scan);
+        }
+    }
+    let pinned = files.as_ref().and_then(|f| f.scanner.try_clone().ok());
+    if pinned.is_none() {
+        files = None;
+    }
+    let scanner_digest = executable_digest(&scanner, pinned).await?;
+    let deadline = Instant::now() + REF_READ_BUDGET;
     let live_tree = read_git_line(
         &git,
         root,
@@ -256,17 +385,7 @@ pub(crate) async fn prepare_secret_scan_bound(
         deadline,
     )
     .await?;
-    if live_tree != tree
-        || live_base != base
-        || read_git_line(
-            &git,
-            root,
-            &["rev-parse", "--is-shallow-repository"],
-            deadline,
-        )
-        .await?
-            != "false"
-    {
+    if live_tree != tree || live_base != base {
         return Err(unavailable(
             "Secret scan could not prove the complete frozen Git range",
         ));
@@ -290,7 +409,7 @@ pub(crate) async fn prepare_secret_scan_bound(
             "Betterleaks v2 version or effective configuration hash is unavailable",
         ));
     }
-    if executable_digest(&scanner).await? != scanner_digest {
+    if executable_digest(&scanner, None).await? != scanner_digest {
         return Err(unavailable(
             "Betterleaks executable changed during scan preparation",
         ));
@@ -303,7 +422,7 @@ pub(crate) async fn prepare_secret_scan_bound(
         }))
         .map_err(|_| unavailable("Secret scan command identity is malformed"))?,
     );
-    Ok(PreparedSecretScan {
+    let scan = PreparedSecretScan {
         key: SecretScanKey {
             base: base.to_owned(),
             tree: tree.to_owned(),
@@ -318,6 +437,11 @@ pub(crate) async fn prepare_secret_scan_bound(
         revision,
         environment,
         publication_text: None,
+        files,
+    };
+    Ok(match text {
+        Some(text) => scan.with_publication_text(text.as_bytes().to_vec()),
+        None => scan,
     })
 }
 
@@ -401,13 +525,14 @@ fn scan_executable(environment: &LocalProcessEnvironment, name: &str) -> Result<
         .ok_or_else(|| unavailable(format!("{name} is unavailable on the daemon's PATH")))
 }
 
-async fn executable_digest(path: &Path) -> Result<String> {
+async fn executable_digest(path: &Path, pinned: Option<fs::File>) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut file = fs::File::open(path)
+        let mut file = pinned
+            .map_or_else(|| fs::File::open(path), Ok)
             .map_err(|_| unavailable("Secret scan executable is unreadable"))?;
         let mut hash = Sha256::new();
         let mut buffer = [0_u8; 8192];

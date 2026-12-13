@@ -6,6 +6,7 @@ impl Router {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
         approved_wake: Option<(&str, &eliot_core::api::SecretScanKey)>,
+        previous: &mut PublicationScan,
     ) -> Result<()> {
         let expected_merge_decision = approved_wake.map(|(decision, _)| decision);
         if expected_merge_decision.is_none() {
@@ -49,7 +50,7 @@ impl Router {
                     .await;
             }
         };
-        let text = match git.frozen_publication_text(step).await {
+        let text = match previous.text(&git, step).await {
             Ok(text) => text,
             Err(error) => {
                 return self
@@ -60,17 +61,21 @@ impl Router {
         let scan = if let Some((_, expected_scan)) = approved_wake {
             let lock = self.inner.workspaces.check_lock(&step.transport.common_dir);
             let _guard = lock.lock().await;
-            self.prepare_integration_scan(step, old_oid, &step.candidate.tree, new_oid, Some(&text))
-                .await
-                .filter(|(scan, _)| scan.key == *expected_scan)
-                .map(|(scan, _)| scan.key)
+            self.prepare_integration_scan(
+                step,
+                [old_oid, &step.candidate.tree, new_oid],
+                Some(&text),
+                None,
+            )
+            .await
+            .filter(|(scan, _)| scan.key == *expected_scan)
+            .map(|(scan, _)| scan.key)
         } else {
             self.scan_integration_range(
                 step,
-                old_oid,
-                &step.candidate.tree,
-                new_oid,
+                [old_oid, &step.candidate.tree, new_oid],
                 Some(&text),
+                previous,
                 shutdown.clone(),
             )
             .await?
@@ -280,6 +285,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
+        previous: &mut PublicationScan,
     ) -> Result<PublicationProgress> {
         if !matches!(step.phase, IntegrationPhase::BranchPlanned) {
             let TaskForgeIntent::Branch { head_ref, .. } =
@@ -323,7 +329,7 @@ impl Router {
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
-        let text = match git.frozen_publication_text(step).await {
+        let text = match previous.text(&git, step).await {
             Ok(text) => text,
             Err(error) => {
                 return self
@@ -335,10 +341,9 @@ impl Router {
         let scan = match self
             .scan_integration_range(
                 step,
-                &step.candidate.base,
-                &step.candidate.tree,
-                &new_oid,
+                [&step.candidate.base, &step.candidate.tree, &new_oid],
                 Some(&text),
+                previous,
                 shutdown.clone(),
             )
             .await
@@ -485,6 +490,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
+        previous: &mut PublicationScan,
     ) -> Result<PublicationProgress> {
         if !matches!(step.phase, IntegrationPhase::PrPlanned) {
             let TaskForgeIntent::PullRequest { github, intent } =
@@ -523,7 +529,7 @@ impl Router {
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
-        let text = match git.frozen_publication_text(step).await {
+        let text = match previous.text(&git, step).await {
             Ok(text) => text,
             Err(error) => {
                 return self
@@ -535,10 +541,9 @@ impl Router {
         let scan = match self
             .scan_integration_range(
                 step,
-                &step.candidate.base,
-                &step.candidate.tree,
-                &new_oid,
+                [&step.candidate.base, &step.candidate.tree, &new_oid],
                 Some(&text),
+                previous,
                 shutdown.clone(),
             )
             .await

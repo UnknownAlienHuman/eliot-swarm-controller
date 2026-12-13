@@ -238,10 +238,9 @@ impl Router {
                 let Some(scan) = self
                     .scan_integration_range(
                         step,
-                        &rebuild.base,
-                        &rebuild.tree,
-                        &rebuild.commit,
+                        [&rebuild.base, &rebuild.tree, &rebuild.commit],
                         None,
+                        &mut PublicationScan::default(),
                         shutdown.clone(),
                     )
                     .await?

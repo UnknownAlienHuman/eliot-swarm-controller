@@ -5,9 +5,7 @@ mod prepare;
 use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
-use crate::git_integration::{
-    IntegrationLease, PreparedSecretScan, boot_id, prepare_secret_scan_bound, sender_closed,
-};
+use crate::git_integration::{IntegrationLease, PreparedSecretScan, boot_id, sender_closed};
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
@@ -28,6 +26,28 @@ use ulid::Ulid;
 
 const MAX_REPOSITORIES: usize = 8;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+// Only carried across immediate branch -> PR -> push handoffs, which require
+// an identical Candidate (including all train members) and frozen transport.
+#[derive(Default)]
+struct PublicationScan {
+    passed: Option<(TaskPublicationText, PreparedSecretScan)>,
+}
+
+impl PublicationScan {
+    async fn text(
+        &self,
+        git: &PublicationGit,
+        step: &TaskIntegrationStep,
+    ) -> Result<TaskPublicationText> {
+        if let Some((text, scan)) = &self.passed
+            && scan.key.tip == outgoing_oid(step)?
+        {
+            return Ok(text.clone());
+        }
+        git.frozen_publication_text(step).await
+    }
+}
 
 enum ExternalCiPreflight {
     NotRequired,
@@ -515,8 +535,13 @@ impl Router {
         {
             return Ok(None);
         }
-        self.send_publication(&step, shutdown, Some((decision, &scan)))
-            .await?;
+        self.send_publication(
+            &step,
+            shutdown,
+            Some((decision, &scan)),
+            &mut PublicationScan::default(),
+        )
+        .await?;
         Ok(Some(step.id))
     }
 
@@ -623,12 +648,13 @@ impl Router {
         // One rebuild, then merge test -> squash -> branch -> PR -> main push.
         // A second movement of main must yield this worker's slot.
         const MAX_IMMEDIATE_HANDOFFS: usize = 5;
+        let mut scan = PublicationScan::default();
         for handoffs in 0..=MAX_IMMEDIATE_HANDOFFS {
             if handoffs != 0 && publication_stopping(&shutdown) {
                 break;
             }
             let id = match self
-                .advance_publication_step(&step, shutdown.clone())
+                .advance_publication_step(&step, shutdown.clone(), &mut scan)
                 .await?
             {
                 PublicationProgress::NextStep(id) => id,
@@ -744,6 +770,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
+        scan: &mut PublicationScan,
     ) -> Result<PublicationProgress> {
         use IntegrationPhase::*;
         if !step.phase.effect_pending() {
@@ -857,13 +884,13 @@ impl Router {
                     }
                 }
             }
-            PushPlanned => self.send_publication(step, shutdown, None).await?,
+            PushPlanned => self.send_publication(step, shutdown, None, scan).await?,
             PushSending | PushUnknown => self.reconcile_publication(step, shutdown).await?,
             BranchPlanned | BranchSending | BranchUnknown => {
-                return self.drive_branch_publication(step, shutdown).await;
+                return self.drive_branch_publication(step, shutdown, scan).await;
             }
             PrPlanned | PrSending | PrUnknown => {
-                return self.drive_pr_publication(step, shutdown).await;
+                return self.drive_pr_publication(step, shutdown, scan).await;
             }
         }
         Ok(PublicationProgress::Idle)
@@ -947,27 +974,24 @@ impl Router {
     async fn prepare_integration_scan(
         &self,
         step: &TaskIntegrationStep,
-        base: &str,
-        tree: &str,
-        oid: &str,
+        range: [&str; 3],
         publication_text: Option<&TaskPublicationText>,
+        previous: Option<PreparedSecretScan>,
     ) -> Option<(PreparedSecretScan, std::sync::Arc<eliot_core::SecretPolicy>)> {
-        let mut scan = prepare_secret_scan_bound(
+        let rendered =
+            publication_text.map(|text| format!("{}\n\n{}", text.title, text.description));
+        let scan = PreparedSecretScan::for_publication(
             &step.transport.canonical_checkout,
-            Some(&step.transport.common_dir),
-            base,
-            tree,
-            oid,
+            &step.transport.common_dir,
+            range,
+            rendered.as_deref(),
+            previous,
         )
         .await
         .ok()?;
         let policy = self.secret_policy_snapshot();
-        if let Some(text) = publication_text {
-            let rendered = format!("{}\n\n{}", text.title, text.description);
-            if policy.contains_native_secret(&rendered) {
-                return None;
-            }
-            scan = scan.with_publication_text(rendered.into_bytes());
+        if rendered.is_some_and(|s| policy.contains_native_secret(&s)) {
+            return None;
         }
         Some((scan, policy))
     }
@@ -975,16 +999,20 @@ impl Router {
     async fn scan_integration_range(
         &self,
         step: &TaskIntegrationStep,
-        base: &str,
-        tree: &str,
-        oid: &str,
+        range: [&str; 3],
         publication_text: Option<&TaskPublicationText>,
+        previous: &mut PublicationScan,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<eliot_core::api::SecretScanKey>> {
         let lock = self.inner.workspaces.check_lock(&step.transport.common_dir);
         let _guard = lock.lock().await;
         let Some((scan, policy)) = self
-            .prepare_integration_scan(step, base, tree, oid, publication_text)
+            .prepare_integration_scan(
+                step,
+                range,
+                publication_text,
+                previous.passed.take().map(|(_, scan)| scan),
+            )
             .await
         else {
             return Ok(None);
@@ -995,9 +1023,18 @@ impl Router {
             .lock()
             .await
             .integration_scan_scope(&step.id)?;
-        let passed = self.run_task_scan(&scope, &scan, policy, shutdown).await?
-            == Some(SecretScanOutcome::Passed);
-        Ok(passed.then_some(scan.key))
+        // Reuse only the preparation. Store still verifies scope, unresolved
+        // custody and the exact clean receipt for every Step.
+        if self.run_task_scan(&scope, &scan, policy, shutdown).await?
+            != Some(SecretScanOutcome::Passed)
+        {
+            return Ok(None);
+        }
+        let key = scan.key.clone();
+        if let Some(text) = publication_text {
+            previous.passed = Some((text.clone(), scan));
+        }
+        Ok(Some(key))
     }
 
     async fn reconcile_publication(
