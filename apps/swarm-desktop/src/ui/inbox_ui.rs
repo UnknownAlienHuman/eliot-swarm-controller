@@ -298,7 +298,13 @@ fn kind_word(kind: OwnerInboxKind) -> &'static str {
 
 /// A kind's count in the navigation ("2 requests").
 fn kind_count(kind: OwnerInboxKind, count: usize) -> String {
-    let (one, many) = match kind {
+    let (one, many) = kind_nouns(kind);
+    eliot_core::count_words(count as u64, one, many)
+}
+
+/// A kind's item in words, one and many ("unconfirmed command").
+fn kind_nouns(kind: OwnerInboxKind) -> (&'static str, &'static str) {
+    match kind {
         OwnerInboxKind::HarnessRequest => ("request", "requests"),
         OwnerInboxKind::UnknownCommand => ("unconfirmed command", "unconfirmed commands"),
         OwnerInboxKind::UnknownTurn => ("unconfirmed turn", "unconfirmed turns"),
@@ -319,8 +325,7 @@ fn kind_count(kind: OwnerInboxKind, count: usize) -> String {
             "project check with unknown outcome",
             "project checks with unknown outcomes",
         ),
-    };
-    eliot_core::count_words(count as u64, one, many)
+    }
 }
 
 /// The navigation's counter: every kind with items, "Nothing waiting" else.
@@ -363,8 +368,9 @@ pub(super) fn choice_words(choice: &str) -> String {
 
 /// The Agent an item is about, from its subject (`a12`, `a12:g1:…`).
 fn subject_agent(subject: &str) -> Option<&str> {
-    // A kind may lead its subject with a word (`waiting:a4:g1`).
-    subject.split(':').take(2).find(|part| {
+    // A kind may lead its subject with words (`waiting:a4:g1`,
+    // `handoff:agent:a1:1`).
+    subject.split(':').find(|part| {
         part.strip_prefix('a').is_some_and(|digits| {
             !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
         })
@@ -1411,9 +1417,11 @@ impl DesktopApp {
                 None
             }
         });
+        // The Agent's name, else the kind in words; the raw subject (an id)
+        // stays under the reason as secondary text.
         let mut subject = match agent {
             Some(agent) => self.agent_title(agent),
-            None => item.subject.clone(),
+            None => choice_words(kind_nouns(item.kind).0),
         };
         if let Some(group) = item.group.as_ref().filter(|group| group.affected > 1) {
             subject.push_str(&format!(" · {} affected", group.affected));
@@ -1633,6 +1641,13 @@ impl DesktopApp {
                     }),
             ),
         ];
+        text.push(KeyedView::new(
+            "id",
+            controls::secondary(item.subject.clone())
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .is_text_selection_enabled(true)
+                .automation_name(format!("ID {}", item.subject)),
+        ));
         if let Some(audits) = self.goal_audits(item) {
             text.push(KeyedView::new("audits", audits));
         }
