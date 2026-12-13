@@ -1727,9 +1727,10 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
 pub(super) fn required_result_checks(
     conn: &Connection,
     task: &str,
-    rev: i64,
+    workflow_rev: i64,
 ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
-    let mut current = required_task_checks(conn, rev)?;
+    // The caller supplies the result's frozen workflow, including on rebuild.
+    let mut current = required_task_checks(conn, workflow_rev)?;
     let launch_check = super::tasks::task_launch_check_binding_on(conn, task)?;
     if let Some(binding) = &launch_check {
         let Some((_, current_command)) = current
@@ -2768,6 +2769,33 @@ pub(super) struct ExternalCiProgress {
 type ExternalCiRequirements = std::collections::BTreeMap<String, eliot_core::api::ExternalCiCheck>;
 type ExternalCiObservations = std::collections::BTreeMap<String, ExternalCiObservation>;
 
+impl ExternalCiProgress {
+    pub(super) fn terminal(&self, now: i64) -> bool {
+        // The first read can precede creation of the expected producer's run.
+        self.state == ExternalCiState::Failed
+            || (self.state != ExternalCiState::Passed && now >= self.deadline_at)
+    }
+}
+
+pub(super) fn close_external_ci_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    step: &str,
+    now: i64,
+    expired: bool,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE check_runs SET status=CASE
+            WHEN NOT ?4 THEN 'superseded'
+            WHEN json_extract(ci_receipt,'$.observation.state') IN ('missing','wrong_producer') THEN 'failed'
+            ELSE 'error' END,
+         reason=CASE WHEN ?4 THEN 'external_ci_deadline' END, finished_at=?3
+         WHERE task_id=?1 AND status='queued' AND json_extract(ci_receipt,'$.subject.step_id')=?2",
+        params![task, step, now, expired],
+    ));
+    Ok(())
+}
+
 pub(super) fn prepare_external_ci_tx(
     tx: &Transaction<'_>,
     author: &CommandScope,
@@ -2796,7 +2824,7 @@ pub(super) fn prepare_external_ci_tx(
     }
     let progress =
         external_ci_progress(rows.iter().map(|(_, _, row)| row), &scope.outgoing_oid, now)?;
-    if progress.next_probe_at <= now {
+    if progress.next_probe_at <= now && !progress.terminal(now) {
         for (key, status, previous) in rows {
             if status == "queued" {
                 continue;
@@ -2870,6 +2898,7 @@ pub(super) fn settle_external_ci_tx(
         let status = match observation.state {
             ExternalCiState::Passed => "passed",
             ExternalCiState::Failed => "failed",
+            ExternalCiState::Missing | ExternalCiState::WrongProducer if expired => "failed",
             _ if expired => "error",
             _ => "queued",
         };
@@ -3061,6 +3090,10 @@ fn ci_finding(
             check.name,
             observation.result.as_deref().unwrap_or("failure"),
             observation.native_id.unwrap_or_default()
+        )),
+        ExternalCiState::Missing => Some(format!(
+            "Required external CI '{}' is missing for {oid}.",
+            check.name
         )),
         ExternalCiState::WrongProducer => Some(format!(
             "Check the external CI producer configured for '{}' and rerun it for {oid}.",

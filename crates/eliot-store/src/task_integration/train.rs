@@ -127,13 +127,13 @@ impl Train {
             return Ok(false);
         }
         // Check the actual ordered prefix again inside the admission transaction.
-        // A review reservation or a re-queued follower must never be skipped.
+        // Review tickets retain priority only after acceptance.
         let mut stmt = db!(conn.prepare_cached(
             "SELECT t.id,t.queue_ticket,t.status FROM tasks t
              JOIN project_registrations p ON p.id=t.project_id
              WHERE t.queue_ticket<=?3 AND p.repo_common_dir=(SELECT p.repo_common_dir FROM project_registrations p
                 JOIN tasks h ON h.project_id=p.id WHERE h.id=?1)
-               AND t.status IN ('queued','review') AND t.queue_ticket>0
+               AND t.status='queued' AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket LIMIT ?2"
         ));
@@ -169,7 +169,10 @@ impl Train {
             .members
             .first()
             .ok_or_else(|| stale("Empty publication train"))?;
-        if head.candidate.author != stack.author || !self.current(conn)? {
+        if head.candidate.author != stack.author
+            || head.candidate.workflow_rev != stack.workflow_rev
+            || !self.current(conn)?
+        {
             return Err(stale("FIFO train changed before admission")
                 .with_where("publication.admission.workflow"));
         }
@@ -187,8 +190,17 @@ impl Train {
         let mut evidence = Vec::with_capacity(self.members.len());
         let mut parent = &head.squash.base;
         let checks = required_result_checks(conn, &stack.author.task, stack.workflow_rev)?;
+        let ci = frozen_ci_on(conn, &transport.repository, stack.workflow_rev)?;
         for member in &self.members {
             let source = &member.candidate;
+            // A retained unsent train can predate frozen CI admission. Rebuild
+            // its compatible prefix instead of applying the head's CI to all.
+            if source.workflow_rev != stack.workflow_rev
+                && frozen_ci_on(conn, &transport.repository, source.workflow_rev)? != ci
+            {
+                return Err(stale("Train members require different external CI")
+                    .with_where("publication.admission.workflow"));
+            }
             let squash = &member.squash;
             if source.train.is_some()
                 || &squash.base != parent
@@ -268,7 +280,7 @@ impl Store {
              JOIN project_registrations p ON p.id=t.project_id
              LEFT JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE p.repo_common_dir=?1 AND t.queue_ticket>?2 AND (?3 IS NULL OR t.queue_ticket<=?3)
-               AND t.status IN ('queued','review') AND json_extract(t.result,'$.kind')='change'
+               AND t.status='queued' AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket LIMIT ?4"
         ));
         let mut rows = db!(statement.query(params![
@@ -278,6 +290,7 @@ impl Store {
             MAX_TOOL_BATCHES_PER_GROUP as i64 - 1
         ]));
         let checks = required_result_checks(conn, &head.author.task, head.workflow_rev)?;
+        let ci = frozen_ci_on(conn, &step.transport.repository, head.workflow_rev)?;
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
             if db!(row.get::<_, String>(2)) != step.transport.repository
@@ -309,6 +322,9 @@ impl Store {
             bytes += member_bytes(&candidate, &proof, false)?;
             if bytes > MAX_TOOL_GROUP_BYTES
                 || required_result_checks(conn, &task, candidate.workflow_rev)? != checks
+                || (candidate.workflow_rev != head.workflow_rev
+                    && frozen_ci_on(conn, &step.transport.repository, candidate.workflow_rev)?
+                        != ci)
             {
                 break;
             }

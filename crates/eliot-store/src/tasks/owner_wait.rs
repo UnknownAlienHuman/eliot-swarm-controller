@@ -207,18 +207,20 @@ pub(crate) fn task_owner_wait_on(
             wait.owner_action = None;
         }
     }
-    if reason == "integration_workflow_changed" {
-        let rev: i64 = db!(
-            conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
-                .get(0))
-        );
-        wait.owner_action = Some(format!(
-            "Restore a compatible workflow or re-admit this queued Task for fresh checks and review. \
-             To re-admit, run `swarm task stop --task-id {task} --expected-rev {rev} --reason readmit` to release its FIFO ticket. \
-             Wait for blocked:owner_stop before editing. Save the full definition from `swarm task get --task-id {task} --section definition` (the text field) as task.json. \
-             Run `swarm task edit --task-id {task} --expected-rev {rev} --definition task.json` to invalidate the old result. \
-             Use the applied revision in `swarm task resume --task-id {task} --expected-rev <new-rev>` to return the Task to Ready."
-        ));
+    if eliot_core::TaskExecutionState::publication_verdict(reason) {
+        let summary = task_summary(conn, task)?;
+        if summary.held_reason.as_deref() == Some(reason) {
+            let action = wait.owner_action.take().unwrap_or_default();
+            wait.owner_action = Some(format!(
+                "{action} After correction run `swarm task resume --task-id {task} --expected-rev {}` to recheck the Candidate. If its result or evidence is missing, resume returns the Task to an executor.",
+                summary.rev
+            ));
+            wait.next_step = if matches!(reason, "integration_unexpected" | "integration_failed") {
+                "Only this Task is held. Resume revalidates publication before any send."
+            } else {
+                "Only this Task is held. A workflow or project registration change triggers fresh admission."
+            }.into();
+        }
     } else if reason == "infra:cloud_import" {
         wait.next_at_ms = db!(conn
             .query_row(

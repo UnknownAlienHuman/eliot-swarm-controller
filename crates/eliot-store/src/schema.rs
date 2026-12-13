@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = WORKSPACE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_GATE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -100,6 +100,7 @@ const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
 const SESSION_USAGE_SUBJECT_VERSION: i64 = 208;
 const TASK_MAIL_VERSION: i64 = 209;
 const WORKSPACE_VERSION: i64 = 210;
+const PUBLICATION_GATE_VERSION: i64 = 211;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -508,6 +509,27 @@ impl Store {
         if current < WORKSPACE_VERSION {
             self.migrate_workspaces()?;
         }
+        migrate!(PUBLICATION_GATE_VERSION =>
+            "UPDATE integration_steps SET outcome='gate_wait'
+               WHERE kind='push_main' AND state='planned' AND outcome IS NULL
+                 AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=integration_steps.task_id
+                   AND t.status='held' AND t.held_reason='gate:merge'
+                   AND json_extract(t.gate_wait,'$.subject.step_id')=integration_steps.id)
+                 AND NOT EXISTS (SELECT 1 FROM check_runs c WHERE c.task_id=integration_steps.task_id
+                   AND json_extract(c.ci_receipt,'$.subject.step_id')=integration_steps.id);
+             CREATE INDEX tasks_publication_held ON tasks(id)
+                WHERE status='held' AND held_reason GLOB 'integration_*';
+             CREATE INDEX events_publication_blocked ON events(json_extract(data,'$.task_id'),seq DESC)
+                WHERE kind='task.publication_blocked';
+             CREATE INDEX integration_steps_recoverable ON integration_steps(task_id,rev,gen)
+                WHERE kind='merge_test' AND state='failed' AND outcome='unexpected';
+             CREATE INDEX integration_steps_parked ON integration_steps(common_dir,updated_at,id)
+                WHERE kind='push_main' AND state='planned' AND outcome='gate_wait';
+             DROP INDEX integration_steps_repo_open;
+             CREATE UNIQUE INDEX integration_steps_repo_open ON integration_steps(common_dir)
+               WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+                 AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait');",
+        );
         Ok(())
     }
 

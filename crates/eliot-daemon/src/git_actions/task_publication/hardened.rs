@@ -131,7 +131,7 @@ pub async fn helper_stdio(action: &str) -> Result<()> {
             let reply =
                 tokio::time::timeout(TIMEOUT, credential(&request.binding, Some(request.effect)))
                     .await
-                    .unwrap_or_else(|_| Err(refuse("policy", "GitHub qualification timed out")))
+                    .unwrap_or_else(|_| Err(refuse("unreadable", "GitHub qualification timed out")))
                     .and_then(|(_, evidence)| {
                         evidence.ok_or_else(|| {
                             refuse("policy", "GitHub qualification evidence is missing")
@@ -400,14 +400,20 @@ async fn read_json(request: reqwest::RequestBuilder) -> Result<(StatusCode, Head
     let mut response = request
         .send()
         .await
-        .map_err(|_| refuse("policy", "GitHub readback is unavailable"))?;
+        .map_err(|_| refuse("unreadable", "GitHub readback is unavailable"))?;
     let status = response.status();
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(refuse(
+            "unreadable",
+            "GitHub readback is temporarily unavailable",
+        ));
+    }
     let headers = response.headers().clone();
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| refuse("policy", "GitHub readback was interrupted"))?
+        .map_err(|_| refuse("unreadable", "GitHub readback was interrupted"))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE {
             return Err(refuse(

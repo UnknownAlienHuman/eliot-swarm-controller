@@ -244,7 +244,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         "integration_preflight" => (
             "Swarm will recheck the frozen Candidate, its admissions and the registered publication target.",
             Some(
-                "If the wait persists, inspect the Task's workflow, review evidence and approved origin endpoint.",
+                "Inspect the frozen Candidate, check and review evidence, and approved origin endpoint.",
             ),
         ),
         "integration_target_configuration" => (
@@ -268,10 +268,6 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             Some(
                 "Read the current Gate with swarm task gate. Use swarm task gate-decide to approve or reject it.",
             ),
-        ),
-        "integration_workflow_changed" => (
-            "This Task is still queued. Its evidence no longer matches the workflow, so this repository's FIFO queue is waiting.",
-            None,
         ),
         "integration_hardened_forge_steps" => (
             "Swarm will recheck the project publication policy.",
@@ -368,7 +364,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "integration_ci_deadline" => (
-            "The CI wait expired. Swarm will try another bounded read at the recorded recovery time.",
+            "The CI deadline expired for this outgoing OID. This publication step is closed.",
             Some("Inspect the required CI checks and rerun them on the published OID."),
         ),
         "integration_origin_unreadable" => (

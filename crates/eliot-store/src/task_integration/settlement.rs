@@ -278,7 +278,10 @@ pub(super) fn push_evidence(
                         now >= *observed
                             && now.saturating_sub(*observed) < ci.recovery_ms.min(60_000)
                     })
-                    .ok_or_else(|| ci_stale("External CI requires a current exact readback"))?,
+                    .ok_or_else(|| {
+                        ci_stale("External CI requires a current exact readback")
+                            .with_where("publication.admission.refresh_ci")
+                    })?,
             ),
         };
         let checks = passing_external_ci_on(

@@ -235,6 +235,40 @@ fn resume_tx(
             Vec::new(),
         );
     }
+    if state
+        .held_reason
+        .as_deref()
+        .is_some_and(TaskExecutionState::publication_verdict)
+    {
+        if task_has_open_integration_tx(tx, task)? || task_infra_custody_open_on(tx, task)? {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Publication or Runtime custody is still open",
+            ));
+        }
+        let target = Store::publication_resume_target_on(tx, &state)?;
+        if target == TaskStatus::Ready {
+            // An explicit resume can ask a new executor to replace lost evidence.
+            crate::tasks::set_integration_task_result_tx(tx, task, None)?;
+        }
+        let transition = reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::OwnerResume {
+                expected_rev: request.expected_rev,
+                target,
+                held_reason: None,
+                resume: None,
+            },
+        )?;
+        let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        return outcome(
+            transition.state,
+            &request.id,
+            "task.owner_resumed",
+            false,
+            events,
+        );
+    }
     if state.executor_blocked() || state.held_reason.as_deref() == Some("auth_required") {
         if task_infra_custody_open_on(tx, task)? {
             return Err(Error::new(

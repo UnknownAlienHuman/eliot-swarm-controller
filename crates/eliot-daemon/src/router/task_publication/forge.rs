@@ -214,6 +214,11 @@ impl Router {
             .external_ci_work(&step.id, now_ms())?;
         let probe = match work {
             TaskExternalCiWork::NotRequired => return Ok(ExternalCiPreflight::NotRequired),
+            TaskExternalCiWork::Settled(events) => {
+                self.publish_locked(&events);
+                self.cleanup_publication_view(&step.id);
+                return Ok(ExternalCiPreflight::Waiting);
+            }
             TaskExternalCiWork::Waiting => return Ok(ExternalCiPreflight::Waiting),
             TaskExternalCiWork::Probe(probe) => probe,
         };
@@ -275,6 +280,11 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&events);
+        if !events.is_empty() {
+            // Nonterminal probes only update the wait. Events here close
+            // the planned Step, including a policy change during readback.
+            self.cleanup_publication_view(&step.id);
+        }
         Ok(match observed_at {
             Some(observed_at) => ExternalCiPreflight::Ready(observed_at),
             None => ExternalCiPreflight::Waiting,
@@ -771,8 +781,9 @@ impl Router {
     ) -> Result<PublicationProgress> {
         let retain_view = matches!(
             &outcome,
-            TaskForgeOutcome::Unknown | TaskForgeOutcome::Unreadable | TaskForgeOutcome::Conflict
-        );
+            TaskForgeOutcome::Unknown | TaskForgeOutcome::Unreadable
+        ) || (step.phase.effect_pending()
+            && matches!(&outcome, TaskForgeOutcome::Conflict));
         let (events, successor) =
             self.inner
                 .store

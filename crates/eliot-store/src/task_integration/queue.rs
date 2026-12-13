@@ -7,7 +7,7 @@ macro_rules! publication_queue_heads {
             "WITH heads AS (
              SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
              FROM tasks t JOIN project_registrations p ON p.id=t.project_id
-             WHERE t.status IN ('queued','review') AND t.queue_ticket>0
+             WHERE t.status='queued' AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change' ",
             $repository_filter,
             "
@@ -19,32 +19,37 @@ macro_rules! publication_queue_heads {
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
          WHERE t.status='queued' AND a.status IN ('parked','stopped')
            AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
-                          AND s.state IN ('planned','sending','unknown'))
+                          AND s.state IN ('planned','sending','unknown')
+                          AND NOT (s.kind='push_main' AND s.state='planned' AND s.outcome IS 'gate_wait'))
          )"
         )
     };
 }
 
 impl Store {
-    pub fn task_publication_work(&self, after: Option<&str>) -> Result<Vec<TaskPublicationWork>> {
+    pub fn task_publication_work(&self, now: i64) -> Result<Vec<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{}, work AS (
                  SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
                  WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
-                   AND NOT COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)
+                   AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
+                   AND (outcome IS NOT 'remote_unreadable' OR state='unknown' OR updated_at<=?1)
                  UNION ALL
                  SELECT common_dir,task_id,project_id FROM queued_publications
              )
              SELECT common_dir,operation_id,project_id FROM work
-             ORDER BY (?1 IS NOT NULL AND common_dir<=?1),common_dir,operation_id LIMIT 32",
+             ORDER BY common_dir,operation_id",
             publication_queue_heads!("")
         )));
-        let rows = db!(statement.query_map([after], |row| Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))));
+        let rows = db!(statement.query_map(
+            [now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS)],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        ));
         rows.map(|row| {
             let (common_dir, id, project_id) = row.map_err(sql_error!())?;
             match project_id {
@@ -53,11 +58,7 @@ impl Store {
                     project_id,
                     common_dir,
                 }),
-                None => Ok(TaskPublicationWork::Step {
-                    id,
-                    common_dir,
-                    recovering: false,
-                }),
+                None => Ok(TaskPublicationWork::Step { id, common_dir }),
             }
         })
         .collect()
@@ -184,17 +185,17 @@ impl Store {
         &self,
         repository: &str,
         step: &str,
-    ) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
+    ) -> Result<Option<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
         publication_ready_head_on(&self.connection, repository, Some(step))
     }
 
-    /// Re-read an exact repository only after a busy slot observed a committed
-    /// wake and its candidate worker exited without planning a Step.
+    /// Re-read the eligible head after a stale hint or an unproven worker
+    /// exit. Open effects and parked gates follow the normal FIFO predicate.
     pub fn publication_after_unadmitted_wake(
         &self,
         repository: &str,
-    ) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
+    ) -> Result<Option<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
         publication_ready_head_on(&self.connection, repository, None)
     }
@@ -202,26 +203,6 @@ impl Store {
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
         self.ensure_committed_reads()?;
         current_candidate(&self.connection, task)
-    }
-
-    pub fn expired_origin_step(
-        &self,
-        now: i64,
-        after: Option<&str>,
-    ) -> Result<Option<TaskPublicationWork>> {
-        self.ensure_committed_reads()?;
-        let due = now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS);
-        Ok(db!(self.connection.query_row(
-            "SELECT id,common_dir FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending')
-               AND outcome='remote_unreadable' AND updated_at<=?1
-             ORDER BY (?2 IS NOT NULL AND common_dir<=?2),common_dir,updated_at,id LIMIT 1",
-            params![due, after],
-            |row| Ok(TaskPublicationWork::Step {
-                id: row.get(0)?,
-                common_dir: row.get(1)?,
-                recovering: true,
-            }),
-        ).optional()))
     }
 
     pub fn integration_step(&self, id: &str) -> Result<TaskIntegrationStep> {
@@ -234,23 +215,6 @@ impl Store {
         let summary = task_summary(&self.connection, &step.candidate.author.task)?;
         verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
         Ok(())
-    }
-
-    pub fn wait_for_publication_preflight(
-        &mut self,
-        candidate: &TaskPublicationCandidate,
-        reason: &str,
-        now: i64,
-    ) -> Result<()> {
-        self.task_write(|tx| {
-            let task = &candidate.author.task;
-            if task_summary(tx, task)?.status == TaskStatus::Queued
-                && current_candidate(tx, task)? == *candidate
-            {
-                sync_task_wait_tx(tx, task, Some(reason), now)?;
-            }
-            Ok(())
-        })
     }
 }
 
@@ -293,6 +257,7 @@ pub(crate) fn queued_publication_blocker_on(
             "SELECT s.id,s.task_id,s.kind,s.state,s.outcome,t.status,t.held_reason
              FROM integration_steps s JOIN tasks t ON t.id=s.task_id
              WHERE s.common_dir=?1 AND s.kind<>'cleanup' AND s.state IN ('planned','sending','unknown')
+               AND NOT (s.kind='push_main' AND s.state='planned' AND s.outcome IS 'gate_wait')
              ORDER BY s.updated_at,s.id LIMIT 1",
             [&repository],
             |row| {
@@ -325,28 +290,20 @@ pub(crate) fn queued_publication_blocker_on(
     if step.is_some() {
         return Ok(step);
     }
-    let head: Option<(String, String, Option<String>)> = db!(conn
+    let head: Option<(String, String)> = db!(conn
         .query_row(
-            "SELECT t.id,t.status,json_extract(m.text,'$.reason')
+            "SELECT t.id,t.status
              FROM tasks t JOIN project_registrations p ON p.id=t.project_id
-             LEFT JOIN messages m ON m.thread='task:' || t.id AND m.recipient=0
-               AND m.owner_wait_closed_at IS NULL
-             WHERE p.repo_common_dir=?1 AND t.status IN ('queued','review') AND t.queue_ticket>0
+             WHERE p.repo_common_dir=?1 AND t.status='queued' AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket,t.id LIMIT 1",
             [&repository],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional());
-    if let Some((head, status, reason)) = head
+    if let Some((head, status)) = head
         && head != task
     {
-        if reason.as_deref() == Some("integration_workflow_changed") {
-            return Ok(Some(format!(
-                "This repository's publication queue is waiting for the Owner to re-admit Task {head} \
-                 after a workflow change. See that Task's owner action."
-            )));
-        }
         return Ok(Some(format!(
             "Waiting behind Task {head} ({status}) at the head of this repository's publication queue."
         )));
@@ -419,31 +376,28 @@ pub(super) fn verify_admission(
         ));
     }
     verify_publication_target(conn, &summary.project_id, transport)?;
-    let (workflow_rev, mut workflow) = accepted_task_workflow(conn)?;
-    if workflow_rev != candidate.workflow_rev {
-        let pinned = crate::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
-        let compatible = pinned.is_some_and(|mut pinned| {
-            // Resource reservations affect scheduling only. Compare every other field by default.
-            for check in pinned
-                .checks
-                .values_mut()
-                .chain(workflow.checks.values_mut())
-            {
-                check.exclusive = None;
-            }
-            pinned.checks == workflow.checks
-                && pinned.review == workflow.review
-                && pinned.merge == workflow.merge
-                && pinned.limits.check_ttl_min == workflow.limits.check_ttl_min
-                && pinned.limits.check_output_max_mib == workflow.limits.check_output_max_mib
-        });
-        if !compatible {
-            return Err(stale(
-                "The current publication policy requires new check or review evidence",
-            )
-            .with_where("publication.admission.workflow"));
-        }
-    }
+    // The candidate keeps the workflow revision under which its local checks
+    // and review were admitted. A later edit does not invalidate that frozen
+    // evidence. Current merge, forge and target authority is checked at their
+    // live effect boundaries.
+    let (workflow_rev, _) = accepted_task_workflow(conn)?;
+    let ResultEvidence { checks, review } = result_evidence_on(conn, candidate, summary.review)?;
+    Ok(json!({
+        "workflow_rev":workflow_rev,"merge_gate":"auto",
+        "check_workflow_rev":candidate.workflow_rev,"checks":checks,"review":review,
+    }))
+}
+
+struct ResultEvidence {
+    checks: Vec<(String, String)>,
+    review: Option<(String, String)>,
+}
+
+fn result_evidence_on(
+    conn: &Connection,
+    candidate: &TaskPublicationCandidate,
+    review_required: bool,
+) -> Result<ResultEvidence> {
     let checks = publication_check_receipts_on(
         conn,
         &candidate.author,
@@ -451,16 +405,12 @@ pub(super) fn verify_admission(
         &candidate.check_runs,
     )?;
     let review = publication_review_on(conn, candidate)?.map(|review| review.receipt);
-    let review_required = summary.review || checks.is_empty();
-    if review_required && review.is_none() {
+    if (review_required || checks.is_empty()) && review.is_none() {
         return Err(stale(
             "Publication requires an accepted Verdict for the exact Candidate",
         ));
     }
-    Ok(json!({
-        "workflow_rev":workflow_rev,"merge_gate":"auto",
-        "check_workflow_rev":candidate.workflow_rev,"checks":checks,"review":review,
-    }))
+    Ok(ResultEvidence { checks, review })
 }
 
 pub(super) fn verify_publication_target(
@@ -747,17 +697,24 @@ fn publication_ready_head_on(
     conn: &Connection,
     repository: &str,
     settled_step: Option<&str>,
-) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
-    let tx = conn.unchecked_transaction().map_err(sql_error!())?;
-    let mut statement = db!(tx.prepare_cached(&format!(
-            "{} SELECT q.task_id,q.project_id,q.queue_ticket FROM queued_publications q
+) -> Result<Option<TaskPublicationWork>> {
+    // Decode in start_publication, so a malformed current candidate takes
+    // the same durable verdict path as a head found by the periodic scan.
+    let mut statement = db!(conn.prepare_cached(&format!(
+            "{} SELECT q.task_id,q.project_id FROM queued_publications q
                JOIN tasks t ON t.id=q.task_id
                WHERE q.common_dir=?1 AND t.pending_edit_id IS NULL
                  AND t.held_reason IS NULL AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
                  AND (?2 IS NULL OR EXISTS (
                    SELECT 1 FROM integration_steps s WHERE s.id=?2 AND s.common_dir=?1
                    AND s.sender_armed=0 AND s.sender_process IS NULL AND (
-                     (s.kind='push_main' AND s.state='done' AND (s.outcome='published' OR (
+                     (s.kind IN ('push_branch','pr') AND s.state='failed' AND s.task_id<>q.task_id
+                       AND s.outcome IN ('not_sent','lease_lost')) OR
+                     (s.sender_started=0 AND (
+                       (s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait')
+                       OR (s.state='failed' AND (s.task_id<>q.task_id OR s.outcome='train_split'))
+                       OR (s.kind='merge_test' AND s.state='done' AND s.outcome='rebased' AND s.task_id<>q.task_id)
+                     )) OR (s.kind='push_main' AND s.state='done' AND (s.outcome='published' OR (
                        s.outcome='empty_squash' AND s.observed_oid=s.new_oid
                        AND CASE WHEN json_valid(s.input) THEN json_extract(s.input,'$.base') END=s.observed_oid
                      ))) OR (
@@ -772,37 +729,68 @@ fn publication_ready_head_on(
                  ))",
             publication_queue_heads!("AND p.repo_common_dir=?1")
         )));
-    let next = db!(statement
-        .query_row(params![repository, settled_step], |row| Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        )))
-        .optional());
-    match next {
-        Some((task, project, ticket)) => match current_candidate(&tx, &task) {
-            Ok(candidate) => Ok(Some((project, candidate, ticket))),
-            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        },
-        None => Ok(None),
-    }
+    statement
+        .query_row(params![repository, settled_step], |row| {
+            Ok(TaskPublicationWork::Candidate {
+                task_id: row.get(0)?,
+                project_id: row.get(1)?,
+                common_dir: repository.to_owned(),
+            })
+        })
+        .optional()
+        .map_err(sql_error!())
 }
 
 pub(super) fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCandidate> {
     let state = load_task_execution_state_on(conn, task)?;
     let publishing = matches!(state.status, TaskStatus::Queued | TaskStatus::Integrating)
         || (state.status == TaskStatus::Held && state.held_reason.as_deref() == Some(MERGE_HOLD));
-    if !publishing
-        || !state.current_attempt.as_ref().is_some_and(|attempt| {
-            matches!(
-                attempt.status,
-                AttemptStatus::Parked | AttemptStatus::Stopped
-            )
-        })
-    {
+    if !publishing {
+        return Err(stale("Task has no drained queued Candidate"));
+    }
+    drained_result_on(conn, &state)
+}
+
+impl Store {
+    /// Both automatic and Owner readmission use the same frozen evidence.
+    /// Only an explicit resume may request a replacement result from an executor.
+    pub(crate) fn publication_resume_target_on(
+        conn: &Connection,
+        state: &eliot_core::TaskExecutionState,
+    ) -> Result<TaskStatus> {
+        let evidence = drained_result_on(conn, state).and_then(|candidate| {
+            let summary = task_summary(conn, &state.task_id)?;
+            result_evidence_on(conn, &candidate, summary.review)
+        });
+        match evidence {
+            Ok(_) => Ok(TaskStatus::Queued),
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::StaleSubject
+                        | ErrorCode::NotFound
+                        | ErrorCode::Unsupported
+                        | ErrorCode::SourceIntegrity
+                ) =>
+            {
+                Ok(TaskStatus::Ready)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn drained_result_on(
+    conn: &Connection,
+    state: &eliot_core::TaskExecutionState,
+) -> Result<TaskPublicationCandidate> {
+    let task = state.task_id.as_str();
+    if !state.current_attempt.as_ref().is_some_and(|attempt| {
+        matches!(
+            attempt.status,
+            AttemptStatus::Parked | AttemptStatus::Stopped
+        )
+    }) {
         return Err(stale("Task has no drained queued Candidate"));
     }
     let Some(TaskResult::Change {
@@ -1043,7 +1031,7 @@ mod rebuild_fifo_tests {
                  '{\"kind\":\"change\"}','{}',NULL,NULL,NULL,'[]');",
         )
         .unwrap();
-        assert!(select("step", "repo", 7).is_none());
+        assert!(select("step", "repo", 7).is_some());
         db.execute_batch(
             "DELETE FROM tasks WHERE id='earlier';
              UPDATE tasks SET pending_edit_id='pending-edit';",

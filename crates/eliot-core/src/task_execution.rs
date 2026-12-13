@@ -498,6 +498,33 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
+    /// Only terminal, pre-main verdicts can be readmitted by the Owner.
+    /// Unknown effects keep their exclusive reconciliation path.
+    pub fn publication_verdict(reason: &str) -> bool {
+        matches!(
+            reason,
+            "integration_unexpected"
+                | "integration_failed"
+                | "integration_preflight"
+                | "integration_target_configuration"
+                | "integration_ci_configuration"
+                | "integration_ci_hardened"
+                | "integration_ci_deadline"
+                | "integration_forge_conflict"
+                | "integration_forge_failed"
+                | "integration_hardened_target"
+                | "integration_hardened_forge_steps"
+                | "integration_hardened_credential"
+                | "integration_hardened_scope"
+                | "integration_hardened_os"
+                | "integration_hardened_network"
+                | "integration_hardened_merge"
+                | "integration_hardened_visibility"
+                | "integration_hardened_bypass"
+                | "integration_hardened_policy"
+        )
+    }
+
     pub fn accepts_remote_result(&self) -> bool {
         (self.status == TaskStatus::Running
             || self.status == TaskStatus::Held
@@ -570,6 +597,10 @@ pub enum TaskExecutionEvent {
         aux_restarts: u32,
     },
     IntegrationStarted,
+    PublicationInputsChanged,
+    PublicationBlocked {
+        reason: String,
+    },
     IntegrationChecksRecovered,
     IntegrationChecksRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
@@ -1150,6 +1181,29 @@ pub fn reduce_task_execution(
     let mut intents = Vec::new();
     let mut facts = Vec::new();
     match event {
+        TaskExecutionEvent::PublicationInputsChanged => {
+            if state.status != TaskStatus::Held
+                || !state
+                    .held_reason
+                    .as_deref()
+                    .is_some_and(TaskExecutionState::publication_verdict)
+            {
+                return Err(invalid_transition(
+                    "Task has no terminal publication verdict",
+                ));
+            }
+            state.status = TaskStatus::Queued;
+            state.held_reason = None;
+        }
+        TaskExecutionEvent::PublicationBlocked { reason } => {
+            if !matches!(state.status, TaskStatus::Queued | TaskStatus::Integrating)
+                || !TaskExecutionState::publication_verdict(reason)
+            {
+                return Err(invalid_transition("Invalid publication verdict"));
+            }
+            state.status = TaskStatus::Held;
+            state.held_reason = Some(reason.clone());
+        }
         TaskExecutionEvent::IntegrationStarted => {
             INTEGRATION_START.apply_task(&mut state)?;
         }
@@ -2452,10 +2506,10 @@ pub fn reduce_task_execution(
             }
             if state.status == TaskStatus::Integrating
                 || (CANCEL_HELD.applies(state.status)
-                    && state
-                        .held_reason
-                        .as_deref()
-                        .is_some_and(|reason| reason.starts_with("integration_")))
+                    && state.held_reason.as_deref().is_some_and(|reason| {
+                        reason.starts_with("integration_")
+                            && !TaskExecutionState::publication_verdict(reason)
+                    }))
             {
                 return Err(Error::new(
                     ErrorCode::TransitionNotAllowed,
@@ -2526,8 +2580,19 @@ pub fn reduce_task_execution(
         } => {
             let executor_wait =
                 state.executor_blocked() || state.held_reason.as_deref() == Some("auth_required");
+            let publication = state
+                .held_reason
+                .as_deref()
+                .is_some_and(TaskExecutionState::publication_verdict);
             if *expected_rev != state.rev
-                || (!executor_wait && state.held_reason.as_deref() != Some("blocked:owner_stop"))
+                || (publication
+                    && !matches!(
+                        (target, held_reason, resume),
+                        (TaskStatus::Queued | TaskStatus::Ready, None, None)
+                    ))
+                || (!publication
+                    && !executor_wait
+                    && state.held_reason.as_deref() != Some("blocked:owner_stop"))
                 || (executor_wait
                     && !matches!(
                         (target, held_reason, resume),

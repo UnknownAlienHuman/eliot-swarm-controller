@@ -2,6 +2,8 @@
 
 mod cleanup;
 mod forge;
+mod holds;
+use holds::*;
 mod merge_gate;
 mod queue;
 mod settlement;
@@ -172,6 +174,7 @@ pub enum TaskForgeOutcome {
 
 pub enum TaskExternalCiWork {
     NotRequired,
+    Settled(Vec<Event>),
     Waiting,
     Probe(Box<TaskExternalCiProbe>),
 }
@@ -254,7 +257,6 @@ pub enum TaskPublicationWork {
     Step {
         id: String,
         common_dir: String,
-        recovering: bool,
     },
     Candidate {
         task_id: String,
@@ -264,16 +266,11 @@ pub enum TaskPublicationWork {
 }
 
 impl TaskPublicationWork {
-    pub fn repository_and_recovery(&self) -> (&str, bool) {
+    pub fn repository(&self) -> &str {
         match self {
-            Self::Step {
-                common_dir,
-                recovering,
-                ..
-            } => (common_dir, *recovering),
-            Self::Candidate { common_dir, .. } | Self::ApprovedMerge { common_dir, .. } => {
-                (common_dir, false)
-            }
+            Self::Step { common_dir, .. }
+            | Self::Candidate { common_dir, .. }
+            | Self::ApprovedMerge { common_dir, .. } => common_dir,
         }
     }
 }
@@ -301,43 +298,52 @@ impl Store {
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            let step = read_step(tx, id)?;
-            if step.phase.effect_pending() {
-                return Err(stale("An authorized push requires publication readback"));
-            }
-            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
-                return Ok(events);
-            }
-            let task = &step.candidate.author.task;
-            let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
-            let state = load_task_execution_state_on(tx, task)?;
-            if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
-                return Err(stale("Task changed while requalifying its publish target"));
-            }
-            let outcome = if step.origin_wait_expired {
-                IntegrationTaskOutcome::NotSent
-            } else {
-                IntegrationTaskOutcome::Rebased { review: false }
-            };
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
-            db!(tx.execute(
-                "UPDATE integration_steps SET state='failed',outcome='requalification_required',updated_at=?2 WHERE id=?1",
-                params![id, now],
-            ));
-            supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-            apply_task_execution_state_tx(tx, &transition.state, now)?;
-            let event = integration_event(tx, task, id, "task.integration_requalification_required", now)?;
-            // An origin-expired step no longer owns a queue ticket.
-            if step.origin_wait_expired {
-                set_publication_result_tx(tx, task, event.seq, None)?;
-            }
-            sync_task_wait_tx(tx, task, Some(reason), now)?;
-            events.push(event);
-            Ok(events)
-        })
+        self.task_write(|tx| requalify_tx(tx, id, reason, now))
     }
+}
 
+fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Result<Vec<Event>> {
+    let step = read_step(tx, id)?;
+    if step.phase.effect_pending() {
+        return Err(stale("An authorized push requires publication readback"));
+    }
+    if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+        return Ok(events);
+    }
+    let task = &step.candidate.author.task;
+    let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
+    let state = load_task_execution_state_on(tx, task)?;
+    if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
+        return Err(stale("Task changed while requalifying its publish target"));
+    }
+    let outcome = if step.origin_wait_expired {
+        IntegrationTaskOutcome::NotSent
+    } else {
+        IntegrationTaskOutcome::Rebased { review: false }
+    };
+    let transition =
+        reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
+    db!(tx.execute(
+        "UPDATE integration_steps SET state='failed',outcome='requalification_required',updated_at=?2 WHERE id=?1",
+        params![id, now],
+    ));
+    supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    let event = integration_event(
+        tx,
+        task,
+        id,
+        "task.integration_requalification_required",
+        now,
+    )?;
+    // Both parked gates and expired origin waits released their tickets.
+    crate::tasks::record_task_queue_ticket_tx(tx, task, event.seq)?;
+    sync_task_wait_tx(tx, task, Some(reason), now)?;
+    events.push(event);
+    Ok(events)
+}
+
+impl Store {
     pub fn wait_for_integration_origin(
         &mut self,
         id: &str,
@@ -651,75 +657,37 @@ impl Store {
         })
     }
 
-    /// Reopen a rebuild that an older release held after resolving the
-    /// interrupted local check. An edited, superseded or occupied subject stays held.
-    pub fn recover_held_rebuilds(&mut self, now: i64) -> Result<Vec<Event>> {
+    /// Only approved sends need the exclusive repository slot. Invalidations
+    /// and pending controls settle separately, even while that slot is busy.
+    pub fn activate_approved_merge_gates(
+        &mut self,
+        repository: Option<&str>,
+    ) -> Result<Vec<TaskPublicationWork>> {
         self.ensure_task_control_durable()?;
-        let candidates = {
-            let mut statement = db!(self.connection.prepare_cached(
-                "SELECT s.id,t.id,c.id FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-                 JOIN json_each(s.admissions,'$.check_runs') r
-                 JOIN check_runs c ON c.id=r.value AND c.task_id=t.id AND c.rev=t.rev AND c.gen=t.gen
-                 WHERE s.kind='merge_test' AND s.state='failed' AND s.outcome='unexpected'
-                   AND t.status='held' AND t.held_reason='integration_unexpected'
-                   AND s.rev=t.rev AND s.gen=t.gen AND s.updated_at=t.updated_at
-                   AND c.detector_fingerprint='integration' AND c.status='error' AND c.reason=?1
-                   AND json_extract(c.local_receipt,'$.cleanup_pending')=0
-                   AND json_extract(c.local_receipt,'$.completed.Error')=?1
-                   AND NOT EXISTS (SELECT 1 FROM integration_steps newer
-                       WHERE newer.task_id=s.task_id AND newer.rev=s.rev AND newer.gen=s.gen AND newer.id>s.id)
-                   AND NOT EXISTS (SELECT 1 FROM integration_steps active WHERE active.common_dir=s.common_dir
-                       AND active.kind<>'cleanup' AND active.state IN ('planned','sending','unknown'))
-                 ORDER BY s.updated_at,s.id LIMIT 32",
-            ));
-            let rows = db!(
-                statement.query_map([super::check_runs::CHECK_INTERRUPTED], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-            );
-            db!(rows.collect::<rusqlite::Result<Vec<_>>>())
-        };
-        let mut events = Vec::new();
-        for (id, task, interrupted) in candidates {
-            let recovered = self.task_write(|tx| {
-                let state = load_task_execution_state_on(tx, &task)?;
-                let active = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM integration_steps active, integration_steps original
-                     WHERE original.id=?1 AND active.common_dir=original.common_dir AND active.kind<>'cleanup'
-                       AND active.state IN ('planned','sending','unknown'))",
-                    [&id], |row| row.get::<_, bool>(0),
-                ));
-                if active || integration_control_pending(tx, &task)? {
-                    return Ok(None);
-                }
-                let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
-                apply_task_execution_state_tx(tx, &transition.state, now)?;
-                db!(tx.execute("UPDATE integration_steps SET state='sending',outcome=NULL WHERE id=?1", [&id]));
-                let mut step = read_step(tx, &id)?;
-                verify_admission(tx, &step.candidate, &step.transport)?;
-                restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, &interrupted)?;
-                retry_rebuild_check(tx, &mut step, &interrupted, now)?
-                    .map(Some).ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))
-            });
-            match recovered {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) => {}
-                Err(error)
-                    if matches!(
-                        error.code,
-                        ErrorCode::StaleSubject
-                            | ErrorCode::NotAllowed
-                            | ErrorCode::NotFound
-                            | ErrorCode::Unsupported
-                    ) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(events)
+        self.task_write(|tx| {
+            let filter = if repository.is_some() { "AND s.common_dir=?1" } else { "" };
+            let mut statement = db!(tx.prepare_cached(&format!(
+                "WITH ready AS (
+                    SELECT s.id, row_number() OVER (
+                        PARTITION BY s.common_dir ORDER BY s.updated_at,s.id
+                    ) AS position
+                    FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+                    WHERE s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait'
+                      AND t.status='integrating' AND t.held_reason IS NULL {filter}
+                      AND json_extract(t.gate_wait,'$.state')='approved'
+                      AND NOT EXISTS (SELECT 1 FROM integration_steps a
+                        WHERE a.common_dir=s.common_dir AND a.kind<>'cleanup'
+                          AND a.state IN ('planned','sending','unknown')
+                          AND NOT (a.kind='push_main' AND a.state='planned' AND a.outcome IS 'gate_wait'))
+                )
+                UPDATE integration_steps SET outcome=NULL WHERE id IN
+                    (SELECT id FROM ready WHERE position=1) RETURNING id,common_dir"
+            )));
+            let rows = db!(statement.query_map(rusqlite::params_from_iter(repository), |row| {
+                Ok(TaskPublicationWork::Step { id: row.get(0)?, common_dir: row.get(1)? })
+            }));
+            Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+        })
     }
 
     pub fn finish_integration_rebuild(
@@ -912,11 +880,12 @@ impl Store {
             if let Some(receipt) = qualified.hardened_receipt {
                 admissions["hardened_github"] = json!(receipt);
             }
-            db!(tx.execute(
+            require_sender_write(db!(tx.execute(
                 "UPDATE integration_steps
-                 SET state='sending',admissions=?2,sender_boot=?3,updated_at=?4 WHERE id=?1",
+                 SET state='sending',admissions=?2,sender_boot=?3,updated_at=?4 WHERE id=?1
+                   AND outcome IS NOT 'gate_wait'",
                 params![id, encode_json(&admissions)?, sender_boot, now],
-            ));
+            )))?;
             if let Some(train) = &step.candidate.train {
                 for member in train.members.iter().skip(1) {
                     let follower=&member.candidate.author.task;
@@ -1102,9 +1071,17 @@ fn reject_main_step_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
     )))
 }
 
+fn reopen_rebuild_tx(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    require_sender_write(db!(tx.execute(
+        "UPDATE integration_steps SET state='sending',outcome=NULL WHERE id=?1
+         AND kind='merge_test' AND state='failed' AND outcome='unexpected'",
+        [id],
+    )))
+}
+
 fn postpone_main_gate_probe_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
     require_sender_write(db!(tx.execute(
-        "UPDATE integration_steps SET updated_at=?2 WHERE id=?1 AND kind='push_main' AND state='planned'",
+        "UPDATE integration_steps SET outcome='gate_wait',updated_at=?2 WHERE id=?1 AND kind='push_main' AND state='planned'",
         params![id, now],
     )))
 }

@@ -519,6 +519,12 @@ fn project_task_controls(
             ));
         }
     }
+    let resumable = resumable
+        || (task
+            .held_reason
+            .as_deref()
+            .is_some_and(eliot_core::TaskExecutionState::publication_verdict)
+            && !task_has_open_integration_tx(db, task_id)?);
     if resumable || pause_pending {
         if !resumable || !super::tasks::task_infra_custody_open_on(db, task_id)? {
             choices.push(action("resume_task", "task.resume", args.clone()));
@@ -3285,10 +3291,7 @@ fn project_task_owner_wait(
         }
         // The retained queued notice is written once on entry; its blocker
         // changes without a new notice, so read the current queue fence.
-        if row.status == TaskStatus::Queued && wait.reason == "integration_workflow_changed" {
-            // Keep guidance current even for a notice retained across an upgrade.
-            wait = super::tasks::task_owner_wait_on(db, &row.task_id, &wait.reason)?;
-        } else if row.status == TaskStatus::Queued
+        if row.status == TaskStatus::Queued
             && wait.reason == "queued"
             && let Some(blocker) =
                 super::task_integration::queued_publication_blocker_on(db, &row.task_id)?

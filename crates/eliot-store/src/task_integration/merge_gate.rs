@@ -10,6 +10,16 @@ use eliot_core::api::{TaskGateDecisionRequest, TaskGateState, TaskGateSubject, T
 
 pub(super) const MERGE_HOLD: &str = "gate:merge";
 
+const INVALIDATED_GATES: &str = "SELECT s.id FROM integration_steps s
+    JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
+    LEFT JOIN project_registrations p ON p.id=t.project_id
+    WHERE s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait'
+      AND (t.pending_edit_id IS NOT NULL OR json_array_length(t.pending)>0
+        OR json_extract(t.gate_wait,'$.workflow_rev') IS NOT
+            (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
+        OR json_extract(t.gate_wait,'$.policy_rev') IS NOT COALESCE(t.policy_rev,0)
+        OR json_extract(t.gate_wait,'$.subject.registration_rev') IS NOT p.revision)";
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct MergeGate {
     #[serde(flatten)]
@@ -22,6 +32,32 @@ pub(super) struct MergeGate {
 }
 
 impl Store {
+    pub fn invalidated_merge_gates(&self) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut statement = db!(self.connection.prepare_cached(&format!(
+            "{INVALIDATED_GATES} ORDER BY s.common_dir,s.updated_at,s.id"
+        )));
+        let rows = db!(statement.query_map([], |row| row.get(0)));
+        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+    }
+
+    /// Never claim the send slot to retire an unsent proposal. Recheck after
+    /// each writer handoff so a concurrent decision or cancellation wins.
+    pub fn requalify_invalidated_merge_gate(&mut self, id: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let invalidated = db!(tx.query_row(
+                &format!("SELECT EXISTS({INVALIDATED_GATES} AND s.id=?1)"),
+                [id],
+                |row| row.get::<_, bool>(0),
+            ));
+            if !invalidated {
+                return Ok(Vec::new());
+            }
+            requalify_tx(tx, id, "queued", now)
+        })
+    }
+
     /// Resolve only an acknowledged current Owner merge decision to an
     /// existing planned push. This read cannot dispatch or settle the Step.
     pub fn approved_merge_gate_wake_step(
@@ -261,7 +297,11 @@ fn gate_scope_matches(conn: &Connection, gate: &MergeGate, wake_only: bool) -> R
         return Ok(false);
     }
     if wake_only
-        && (step.origin_wait_expired
+        && (db!(conn.query_row(
+            "SELECT outcome IS 'gate_wait' FROM integration_steps WHERE id=?1",
+            [step_id],
+            |row| row.get::<_, bool>(0)
+        )) || step.origin_wait_expired
             || step.transport.hardened.is_some()
             || step.sender_armed
             || step.sender_process.is_some()
@@ -343,6 +383,22 @@ fn gate_basis(
     origin_tree: &str,
     hardened_receipt: Option<&str>,
 ) -> Result<String> {
+    // A fresh observation has a new local CheckRun id. Bind the decision
+    // to the ordered remote run, repository and producer identities instead.
+    // The actual send still records and verifies every fresh CheckRun id.
+    let mut evidence = evidence.clone();
+    if let Some(fields) = evidence.as_object_mut()
+        && let Some(receipts) = fields
+            .get_mut("merge_ci_receipts")
+            .and_then(Value::as_array_mut)
+    {
+        for receipt in receipts {
+            if let Some(fields) = receipt.as_object_mut() {
+                fields.remove("id");
+            }
+        }
+        fields.remove("ci_check_runs");
+    }
     Ok(core::task_revision_digest(
         encode_json(&(
             &step.id,
@@ -402,7 +458,7 @@ pub(super) fn admit_owner_gate_tx(
                 json!({"gate":gate.view,"decision_id":decision}),
             ));
         }
-        // Push the next routine probe to the back of the existing worker scan.
+        // Leave the exact unsent proposal parked until a decision or invalidation.
         postpone_main_gate_probe_tx(tx, &step.id, now)?;
         sync_task_wait_tx(tx, task, Some(MERGE_HOLD), now)?;
         return Ok(OwnerGateAdmission::Waiting(Vec::new()));

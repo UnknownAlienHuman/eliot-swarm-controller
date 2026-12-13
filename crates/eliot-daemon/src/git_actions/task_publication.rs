@@ -1011,7 +1011,7 @@ impl PublicationGit {
     }
 
     pub(crate) async fn qualify_target(&self) -> Result<String> {
-        self.tip().await?.ok_or_else(|| {
+        self.tip().await.map_err(origin_read_error)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
                 "The approved Git endpoint does not advertise refs/heads/main",
@@ -1083,6 +1083,7 @@ impl PublicationGit {
         self.fetch_ref_tip_until(MAIN, READBACK_REF, deadline)
             .await
             .0
+            .map_err(origin_read_error)
     }
 
     async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
@@ -1281,6 +1282,14 @@ pub(crate) fn write_check_output(
     write_private_file_new(&output.join(format!("{id}.stdout")), stdout)?;
     write_private_file_new(&output.join(format!("{id}.stderr")), stderr)?;
     crate::platform::data_dir::sync_directory(&output)
+}
+
+fn origin_read_error(error: Error) -> Error {
+    if error.code == ErrorCode::Unavailable {
+        error.with_where("publication.origin.read")
+    } else {
+        error
+    }
 }
 
 fn successful(result: ProcessResult) -> Result<Vec<u8>> {

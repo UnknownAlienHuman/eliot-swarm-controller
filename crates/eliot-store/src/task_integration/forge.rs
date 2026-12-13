@@ -5,26 +5,13 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
-            let task = &step.candidate.author.task;
-            let policy = external_ci_policy_on(tx, &step);
-            let mut probe = match policy {
-                Ok(None) => return Ok(TaskExternalCiWork::NotRequired),
+            let mut probe = match external_ci_policy_on(tx, &step) {
                 Ok(Some(probe)) => probe,
-                Err(error)
-                    if error.failure_where.as_deref()
-                        == Some("publication.admission.ci_configuration") =>
-                {
-                    sync_task_wait_tx(tx, task, Some("integration_ci_configuration"), now)?;
-                    return Ok(TaskExternalCiWork::Waiting);
+                Ok(None) => return Ok(TaskExternalCiWork::NotRequired),
+                Err(error) => {
+                    return settle_ci_policy_error_tx(tx, &step, error, now)
+                        .map(TaskExternalCiWork::Settled);
                 }
-                Err(error)
-                    if error.failure_where.as_deref()
-                        == Some("publication.admission.ci_hardened") =>
-                {
-                    sync_task_wait_tx(tx, task, Some("integration_ci_hardened"), now)?;
-                    return Ok(TaskExternalCiWork::Waiting);
-                }
-                Err(error) => return Err(error),
             };
             verify_admission(tx, &step.candidate, &step.transport)?;
             let progress = prepare_external_ci_tx(
@@ -35,8 +22,12 @@ impl Store {
                 now.saturating_add(probe.recovery_ms),
                 now,
             )?;
+            if progress.terminal(now) {
+                return settle_ci_verdict(tx, &step, &progress, now)
+                    .map(TaskExternalCiWork::Settled);
+            }
             if progress.state != ExternalCiState::Passed {
-                sync_external_ci_wait(tx, task, &progress, now)?;
+                sync_external_ci_wait(tx, &step, &progress, now)?;
             }
             if now < progress.next_probe_at {
                 return Ok(TaskExternalCiWork::Waiting);
@@ -63,8 +54,10 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
-            let Some(current) = external_ci_policy_on(tx, &step)? else {
-                return Ok((None, Vec::new()));
+            let current = match external_ci_policy_on(tx, &step) {
+                Ok(Some(current)) => current,
+                Ok(None) => return Ok((None, Vec::new())),
+                Err(error) => return Ok((None, settle_ci_policy_error_tx(tx, &step, error, now)?)),
             };
             if current.scope != probe.scope
                 || current.github != probe.github
@@ -85,18 +78,8 @@ impl Store {
                 current.recovery_ms,
                 now,
             )?;
-            if progress.state == ExternalCiState::Failed
-                && task_summary(tx, &step.candidate.author.task)?.status == TaskStatus::Integrating
-            {
-                let events = settle_integration_tx(
-                    tx,
-                    id,
-                    IntegrationOutcome::Red,
-                    Some(&step.candidate.base),
-                    progress.finding.as_deref(),
-                    now,
-                )?;
-                return Ok((None, events));
+            if progress.terminal(now) {
+                return Ok((None, settle_ci_verdict(tx, &step, &progress, now)?));
             }
             if progress.state == ExternalCiState::Passed {
                 let task = &step.candidate.author.task;
@@ -114,7 +97,7 @@ impl Store {
                 )?;
                 return Ok((Some(now), Vec::new()));
             }
-            sync_external_ci_wait(tx, &step.candidate.author.task, &progress, now)?;
+            sync_external_ci_wait(tx, &step, &progress, now)?;
             Ok((None, Vec::new()))
         })
     }
@@ -412,6 +395,33 @@ pub(super) fn verify_forge_predecessor(
         .ok_or_else(|| stale("Main publication has no matching configured forge receipt"))
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct FrozenCi {
+    requirements: BTreeMap<String, ExternalCiCheck>,
+    recovery_ms: i64,
+}
+
+/// The candidate owns the checks and their deadline. The target and its
+/// authority are still read from the live registration at each effect.
+pub(super) fn frozen_ci_on(
+    conn: &Connection,
+    repository: &str,
+    workflow_rev: i64,
+) -> Result<Option<FrozenCi>> {
+    let mut workflow = crate::definitions::workflow_at_revision(conn, workflow_rev)?
+        .ok_or_else(|| stale("Candidate workflow revision is missing"))?;
+    Ok(workflow
+        .external_ci
+        .remove(repository)
+        .filter(|checks| !checks.is_empty())
+        .map(|requirements| FrozenCi {
+            requirements,
+            recovery_ms: i64::try_from(workflow.limits.integrate_ttl_min)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(60_000),
+        }))
+}
+
 pub(super) fn external_ci_policy_on(
     conn: &Connection,
     step: &TaskIntegrationStep,
@@ -419,11 +429,11 @@ pub(super) fn external_ci_policy_on(
     if step.phase != IntegrationPhase::PushPlanned {
         return Err(ci_stale("External CI requires the planned main step"));
     }
-    let (workflow_rev, mut workflow) = accepted_task_workflow(conn)?;
-    let Some(requirements) = workflow
-        .external_ci
-        .remove(&step.transport.repository)
-        .filter(|checks| !checks.is_empty())
+    let workflow_rev = step.candidate.workflow_rev;
+    let Some(FrozenCi {
+        requirements,
+        recovery_ms,
+    }) = frozen_ci_on(conn, &step.transport.repository, workflow_rev)?
     else {
         return Ok(None);
     };
@@ -457,9 +467,6 @@ pub(super) fn external_ci_policy_on(
     } else {
         None
     };
-    let recovery_ms = i64::try_from(workflow.limits.integrate_ttl_min)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(60_000);
     let scope = ExternalCiScope {
         step_id: step.id.clone(),
         workflow_rev,
@@ -482,27 +489,86 @@ pub(super) fn external_ci_policy_on(
 
 fn sync_external_ci_wait(
     tx: &Transaction<'_>,
-    task: &str,
+    step: &TaskIntegrationStep,
     progress: &ExternalCiProgress,
     now: i64,
 ) -> Result<()> {
-    let reason = if now >= progress.deadline_at {
-        "integration_ci_deadline"
-    } else {
-        match progress.state {
-            ExternalCiState::Failed => "integration_ci_failed",
-            ExternalCiState::WrongProducer => "integration_ci_producer",
-            ExternalCiState::Unreadable => "integration_ci_unreadable",
-            ExternalCiState::Missing => "integration_ci_missing",
-            ExternalCiState::Pending | ExternalCiState::Passed => "integration_ci_pending",
-        }
+    let reason = match progress.state {
+        ExternalCiState::Failed => "integration_ci_failed",
+        ExternalCiState::WrongProducer => "integration_ci_producer",
+        ExternalCiState::Unreadable => "integration_ci_unreadable",
+        ExternalCiState::Missing => "integration_ci_missing",
+        ExternalCiState::Pending | ExternalCiState::Passed => "integration_ci_pending",
     };
-    let mut wait = task_owner_wait_on(tx, task, reason)?;
-    wait.next_at_ms = Some(progress.next_probe_at);
-    if let Some(finding) = &progress.finding {
-        wait.owner_action = Some(finding.clone());
+    let mut wait = task_owner_wait_on(tx, &step.candidate.author.task, reason)?;
+    wait.next_at_ms = Some(progress.next_probe_at.min(progress.deadline_at));
+    crate::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("task:{}", step.candidate.author.task),
+        Some(&wait),
+        now,
+    )
+}
+
+/// Policy can change during a probe. Close the same planned Step and its
+/// queued CI intents before returning either preflight or readback work.
+fn settle_ci_policy_error_tx(
+    tx: &Transaction<'_>,
+    step: &TaskIntegrationStep,
+    error: Error,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let reason = match error.failure_where.as_deref() {
+        Some("publication.admission.ci_hardened") => "integration_ci_hardened",
+        Some("publication.admission.ci_configuration") => "integration_ci_configuration",
+        _ => return Err(error),
+    };
+    hold_publication_tx(tx, step, reason, now)
+}
+
+fn settle_ci_verdict(
+    tx: &Transaction<'_>,
+    step: &TaskIntegrationStep,
+    progress: &ExternalCiProgress,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let rejected = matches!(
+        progress.state,
+        ExternalCiState::Failed | ExternalCiState::Missing | ExternalCiState::WrongProducer
+    );
+    let combined = step
+        .candidate
+        .train
+        .as_ref()
+        .is_some_and(|t| t.members.len() > 1);
+    if !rejected && !combined {
+        return hold_publication_tx(tx, step, "integration_ci_deadline", now);
     }
-    crate::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), Some(&wait), now)
+    crate::check_runs::close_external_ci_tx(
+        tx,
+        &step.candidate.author.task,
+        &step.id,
+        now,
+        now >= progress.deadline_at,
+    )?;
+    // CI identifies the outgoing tip, never an individual member of a stack.
+    // Close its runs before releasing either half back to the FIFO.
+    if combined {
+        let detail = if rejected {
+            progress.finding.as_deref()
+        } else {
+            Some("integration_ci_deadline")
+        };
+        return release_train_tx(tx, step, true, detail, now);
+    }
+    settle_integration_tx(
+        tx,
+        &step.id,
+        IntegrationOutcome::Red,
+        Some(&step.candidate.base),
+        progress.finding.as_deref(),
+        now,
+    )
 }
 
 fn pr_receipt_matches(receipt: &TaskPrReceipt, intent: &TaskPrIntent) -> bool {
@@ -554,7 +620,13 @@ fn settle_forge(
         ));
     }
     let unknown_reason = match outcome {
-        Conflict => Some("integration_forge_conflict"),
+        Conflict if !step.phase.effect_pending() => {
+            return Ok((
+                hold_publication_tx(tx, step, "integration_forge_conflict", now)?,
+                None,
+            ));
+        }
+        Conflict => Some("integration_forge_readback"),
         Unreadable => Some("integration_forge_unreadable"),
         Unknown => Some("integration_forge_readback"),
         _ => None,
@@ -707,14 +779,13 @@ fn settle_forge(
                     if error.failure_where.as_deref()
                         == Some("publication.target.registration") =>
                 {
-                    let transition = reduce_task_execution(
-                        &state,
-                        &TaskExecutionEvent::IntegrationSettled {
-                            outcome: IntegrationTaskOutcome::Rebased { review: false },
-                        },
-                    )?;
-                    apply_task_execution_state_tx(tx, &transition.state, now)?;
-                    sync_task_wait_tx(tx, task, Some("integration_target_configuration"), now)?;
+                    events.push(block_task_tx(
+                        tx,
+                        task,
+                        Some(&step.id),
+                        "integration_target_configuration",
+                        now,
+                    )?);
                     return Ok((events, None));
                 }
                 Err(error) => return Err(error),
@@ -741,14 +812,15 @@ fn settle_forge(
         }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
     } else {
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::IntegrationSettled {
-                outcome: IntegrationTaskOutcome::RetryExhausted,
-            },
-        )?;
-        apply_task_execution_state_tx(tx, &transition.state, now)?;
-        sync_task_wait_tx(tx, task, Some("integration_forge_failed"), now)?;
+        // The forge outcome is terminal. Persist the same reason for the
+        // Task, its Owner action and automatic input-change readmission.
+        events.push(block_task_tx(
+            tx,
+            task,
+            Some(&step.id),
+            "integration_forge_failed",
+            now,
+        )?);
     }
     Ok((events, successor))
 }

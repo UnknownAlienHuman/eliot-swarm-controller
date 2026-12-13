@@ -24,7 +24,6 @@ use tokio::{
 };
 use ulid::Ulid;
 
-const MAX_REPOSITORIES: usize = 8;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 // Only carried across immediate branch -> PR -> push handoffs, which require
@@ -84,8 +83,8 @@ enum PublicationProgress {
 }
 
 enum PublicationExit {
-    NoProof,
-    Unadmitted,
+    RecheckHead,
+    Waiting,
     CheckReady(String),
     Rebuilt(String, i64),
     Released(String),
@@ -93,110 +92,50 @@ enum PublicationExit {
 
 impl PublicationExit {
     fn after_step(step: Option<String>) -> Self {
-        step.map_or(Self::NoProof, Self::Released)
+        step.map_or(Self::RecheckHead, Self::Released)
     }
 
-    fn next_head(
-        &self,
-        store: &eliot_store::Store,
+    fn next_work(
+        self,
+        store: &mut eliot_store::Store,
         repository: &str,
-    ) -> Result<Option<PublicationHint>> {
+    ) -> Result<Option<(TaskPublicationWork, Option<PublicationHint>)>> {
+        // A committed check leaves the same Step in the repository slot.
+        // The new worker reads its current phase and custody before acting.
+        if !matches!(self, Self::CheckReady(_))
+            && let Some(work) = store.activate_approved_merge_gates(Some(repository))?.pop()
+        {
+            return Ok(Some((work, None)));
+        }
         let next = match self {
-            Self::Released(step) => store.publication_after_released_step(repository, step)?,
-            Self::Unadmitted => store.publication_after_unadmitted_wake(repository)?,
-            Self::Rebuilt(step, ticket) => store
-                .publication_after_rebuild(step, repository, *ticket)?
-                .map(|(project, candidate)| (project, candidate, *ticket)),
-            Self::NoProof | Self::CheckReady(_) => None,
+            Self::CheckReady(id) => Some(TaskPublicationWork::Step {
+                id,
+                common_dir: repository.to_owned(),
+            }),
+            Self::Released(step) => store.publication_after_released_step(repository, &step)?,
+            Self::RecheckHead => store.publication_after_unadmitted_wake(repository)?,
+            Self::Rebuilt(step, ticket) => {
+                if let Some((project_id, candidate)) =
+                    store.publication_after_rebuild(&step, repository, ticket)?
+                {
+                    let work = TaskPublicationWork::Candidate {
+                        task_id: candidate.author.task.clone(),
+                        project_id,
+                        common_dir: repository.to_owned(),
+                    };
+                    return Ok(Some((work, Some((candidate, ticket)))));
+                }
+                // An older review ticket may have become eligible meanwhile.
+                store.publication_after_released_step(repository, &step)?
+            }
+            Self::Waiting => None,
         };
-        Ok(next.map(|(_, candidate, ticket)| (candidate, ticket)))
+        Ok(next.map(|work| (work, None)))
     }
-}
-
-#[derive(Default)]
-struct PublicationSchedule {
-    last_repository: Option<String>,
-    last_recovery_repository: Option<String>,
-    // Between polls remember only the proof needed to revisit a repository.
-    // NoProof keeps unrelated advances from repeating an external probe.
-    exits: HashMap<String, PublicationExit>,
-    refill: bool,
-    recovery_due: bool,
-    // Saturation can defer one durable hint. Re-read its proof on admission.
-    saturated_wake: Option<SaturatedWake>,
 }
 
 struct PublicationSlot {
-    recovering: bool,
     approved_merge_wake: Option<Box<eliot_core::Event>>,
-    fifo_wake: bool,
-}
-
-struct SaturatedWake {
-    event: eliot_core::Event,
-    // Only the exact dispatched Step identity can consume a retained approval.
-    merge_step: Option<String>,
-}
-
-fn take_saturated_wake(
-    pending: &mut Option<SaturatedWake>,
-    running: usize,
-    periodic_due: bool,
-) -> Option<SaturatedWake> {
-    pending.take_if(|_| running < MAX_REPOSITORIES && !periodic_due)
-}
-
-fn consume_dispatched_merge_wake(pending: &mut Option<SaturatedWake>, work: &TaskPublicationWork) {
-    if let TaskPublicationWork::Step { id, .. } | TaskPublicationWork::ApprovedMerge { id, .. } =
-        work
-    {
-        let _ = pending.take_if(|wake| wake.merge_step.as_ref() == Some(id));
-    }
-}
-
-// The caller has just re-read the exact Store Gate; this only chooses its slot.
-fn place_approved_merge_wake(
-    running: &mut HashMap<String, PublicationSlot>,
-    pending: &mut Option<SaturatedWake>,
-    work: TaskPublicationWork,
-    fresh: bool,
-) -> Option<TaskPublicationWork> {
-    let TaskPublicationWork::ApprovedMerge {
-        id,
-        common_dir,
-        event,
-    } = work
-    else {
-        return None;
-    };
-    if let Some(slot) = running.get_mut(&common_dir) {
-        if fresh {
-            slot.approved_merge_wake = Some(event);
-        }
-        return None;
-    }
-    if running.len() >= MAX_REPOSITORIES {
-        *pending = Some(SaturatedWake {
-            event: *event,
-            merge_step: Some(id),
-        });
-        return None;
-    }
-    let work = TaskPublicationWork::ApprovedMerge {
-        id,
-        common_dir,
-        event,
-    };
-    consume_dispatched_merge_wake(pending, &work);
-    Some(work)
-}
-
-fn candidate_wake_slot(running: &mut HashMap<String, PublicationSlot>, repository: &str) -> bool {
-    if let Some(slot) = running.get_mut(repository) {
-        slot.fifo_wake = true;
-        return false;
-    }
-    true
 }
 
 type PublicationHint = (TaskPublicationCandidate, i64);
@@ -210,46 +149,11 @@ impl Router {
     ) -> Result<()> {
         let mut workers = JoinSet::new();
         let mut running: HashMap<String, PublicationSlot> = HashMap::new();
-        let mut schedule = PublicationSchedule::default();
         let mut next_check = Instant::now();
         let mut events = self.inner.bus.subscribe();
         let mut events_open = true;
         self.note_worker_task_running(Self::TASK_PUBLICATION);
-        let recovered = self
-            .inner
-            .store
-            .lock()
-            .await
-            .recover_held_rebuilds(now_ms())?;
-        self.publish_locked(&recovered);
         while !*shutdown.borrow() {
-            // Don't let a steady stream of deferred candidates steal every
-            // vacancy from the periodic scan (including origin recovery).
-            if let Some(wake) = take_saturated_wake(
-                &mut schedule.saturated_wake,
-                running.len(),
-                schedule.recovery_due || Instant::now() >= next_check,
-            ) {
-                self.admit_publication_wake(
-                    wake.event,
-                    false,
-                    &mut schedule.saturated_wake,
-                    &shutdown,
-                    &mut workers,
-                    &mut running,
-                )
-                .await;
-            }
-            if schedule.refill && running.len() < MAX_REPOSITORIES && Instant::now() < next_check {
-                self.schedule_publication(
-                    &shutdown,
-                    &mut workers,
-                    &mut running,
-                    &mut schedule,
-                    false,
-                )
-                .await?;
-            }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -268,20 +172,30 @@ impl Router {
                     }
                     if let Some(event) = slot.approved_merge_wake
                         && let Ok(Some(work)) = self.approved_merge_work(event).await
-                        && work.repository_and_recovery().0 == repository
+                        && work.repository() == repository
                         && !publication_stopping(&shutdown)
                     {
-                        consume_dispatched_merge_wake(&mut schedule.saturated_wake, &work);
                         self.spawn_publication_work(work, None, &shutdown, &mut workers, &mut running);
                         continue;
                     }
-                    let exit = match exit {
-                        _ if slot.recovering => PublicationExit::NoProof,
-                        PublicationExit::Unadmitted if !slot.fifo_wake => PublicationExit::NoProof,
-                        exit => exit,
+                    // A stale hint or a worker error can race a committed
+                    // release. Only the Store can tell whether a head is ready.
+                    let next = {
+                        let mut store = self.inner.store.lock().await;
+                        exit.next_work(&mut store, &repository)
                     };
-                    schedule.refill |= !matches!(exit, PublicationExit::NoProof);
-                    schedule.exits.insert(repository, exit);
+                    match next {
+                        Ok(Some((work, hint))) if !publication_stopping(&shutdown) => {
+                            self.spawn_publication_work(work, hint, &shutdown, &mut workers, &mut running);
+                        }
+                        Err(error) => crate::logging::record(
+                            &self.secret_policy_snapshot(),
+                            "task.publication_failed",
+                            &[("operation", &repository)],
+                            Some(&error),
+                        ),
+                        _ => {}
+                    }
                 }
                 received = events.recv(), if events_open => match received {
                     Ok(event) if matches!(
@@ -289,7 +203,7 @@ impl Router {
                         "task.review_accepted" | "task.checks_green" | "task.owner_resumed" | "task.gate_approved"
                     ) && event.source == "daemon" && !publication_stopping(&shutdown) => {
                         self.admit_publication_wake(
-                            event, true, &mut schedule.saturated_wake, &shutdown, &mut workers, &mut running,
+                            event, &shutdown, &mut workers, &mut running,
                         ).await;
                     }
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
@@ -297,7 +211,7 @@ impl Router {
                 },
                 () = tokio::time::sleep_until(next_check) => {
                     self.schedule_publication(
-                        &shutdown, &mut workers, &mut running, &mut schedule, true,
+                        &shutdown, &mut workers, &mut running,
                     ).await?;
                     next_check = Instant::now() + RECHECK_INTERVAL;
                 }
@@ -314,8 +228,6 @@ impl Router {
     async fn admit_publication_wake(
         &self,
         event: eliot_core::Event,
-        fresh: bool,
-        saturated_wake: &mut Option<SaturatedWake>,
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
@@ -330,7 +242,11 @@ impl Router {
             if publication_stopping(shutdown) {
                 return;
             }
-            if let Some(work) = place_approved_merge_wake(running, saturated_wake, work, fresh) {
+            if let Some(slot) = running.get_mut(work.repository()) {
+                if let TaskPublicationWork::ApprovedMerge { event, .. } = work {
+                    slot.approved_merge_wake = Some(event);
+                }
+            } else {
                 self.spawn_publication_work(work, None, shutdown, workers, running);
             }
             return;
@@ -340,21 +256,10 @@ impl Router {
             .store
             .lock()
             .await
-            .publication_wake_work(&event, |repository| {
-                candidate_wake_slot(running, repository)
-            });
+            .publication_wake_work(&event, |repository| !running.contains_key(repository));
         if let Ok(Some((work, candidate, ticket))) = work
             && !publication_stopping(shutdown)
         {
-            if running.len() >= MAX_REPOSITORIES {
-                // Only an eligible FIFO head can replace a retained hint.
-                // Re-read its proof on release; do not cache the work.
-                *saturated_wake = Some(SaturatedWake {
-                    event,
-                    merge_step: None,
-                });
-                return;
-            }
             self.spawn_publication_work(
                 work,
                 Some((candidate, ticket)),
@@ -369,7 +274,8 @@ impl Router {
         &self,
         event: Box<eliot_core::Event>,
     ) -> Result<Option<TaskPublicationWork>> {
-        let store = self.inner.store.lock().await;
+        let mut store = self.inner.store.lock().await;
+        store.activate_approved_merge_gates(None)?;
         let Some((id, _)) = store.approved_merge_gate_wake_step(&event)? else {
             return Ok(None);
         };
@@ -386,95 +292,42 @@ impl Router {
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
-        schedule: &mut PublicationSchedule,
-        periodic: bool,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
-        if periodic {
-            schedule.exits.clear();
-            let events = store.release_expired_integration_review_reservations(now_ms())?;
-            self.publish_locked(&events);
-            schedule.recovery_due = !running.values().any(|slot| slot.recovering);
+        let invalidated = self.inner.store.lock().await.invalidated_merge_gates()?;
+        for step in invalidated {
+            if publication_stopping(shutdown) {
+                return Ok(());
+            }
+            let mut store = self.inner.store.lock().await;
+            self.publish_locked(&store.requalify_invalidated_merge_gate(&step, now_ms())?);
         }
-        // Keep a due periodic probe for the next vacancy under sustained load.
-        schedule.refill = running.len() >= MAX_REPOSITORIES;
-        if schedule.refill {
-            return Ok(());
+        let changed = self.inner.store.lock().await.changed_publication_inputs()?;
+        for (task, seq) in changed {
+            if publication_stopping(shutdown) {
+                return Ok(());
+            }
+            let mut store = self.inner.store.lock().await;
+            if let Some(event) = store.recheck_publication_inputs(&task, seq, now_ms())? {
+                self.publish_locked(&[event]);
+            }
         }
-        let mut recovery = if std::mem::take(&mut schedule.recovery_due) {
-            store.expired_origin_step(now_ms(), schedule.last_recovery_repository.as_deref())?
-        } else {
-            None
+        let work = {
+            let mut store = self.inner.store.lock().await;
+            let now = now_ms();
+            self.publish_locked(&store.release_expired_integration_review_reservations(now)?);
+            store.activate_approved_merge_gates(None)?;
+            self.publish_locked(&store.recover_held_rebuilds(now)?);
+            store.task_publication_work(now)?
         };
-        let start = schedule.last_repository.clone();
-        let mut after = start.clone();
-        let mut first = None;
-        loop {
-            let work = store.task_publication_work(after.as_deref())?;
-            if work.is_empty() && recovery.is_none() {
-                return Ok(());
+        for item in work {
+            if publication_stopping(shutdown) {
+                break;
             }
-            for work in recovery.take().into_iter().chain(work) {
-                if publication_stopping(shutdown) {
-                    return Ok(());
-                }
-                let (repository, recovering) = work.repository_and_recovery();
-                if recovering {
-                    schedule.last_recovery_repository = Some(repository.to_owned());
-                } else {
-                    // Store pages wrap around. Skip blocked repositories even
-                    // across page boundaries, stopping after one full rotation.
-                    if first.as_deref() == Some(repository) {
-                        return Ok(());
-                    }
-                    first.get_or_insert_with(|| repository.to_owned());
-                    after = Some(repository.to_owned());
-                }
-                if running.contains_key(repository) {
-                    continue;
-                }
-                if running.len() >= MAX_REPOSITORIES {
-                    schedule.refill = true;
-                    return Ok(());
-                }
-                let hint = match schedule.exits.get(repository) {
-                    None => None,
-                    Some(PublicationExit::NoProof) => continue,
-                    Some(PublicationExit::CheckReady(step)) => {
-                        if !matches!(&work, TaskPublicationWork::Step { id, .. } if id == step) {
-                            continue;
-                        }
-                        None
-                    }
-                    Some(exit) => {
-                        let TaskPublicationWork::Candidate { task_id, .. } = &work else {
-                            continue;
-                        };
-                        match exit.next_head(&store, repository) {
-                            Ok(Some(hint)) if hint.0.author.task == *task_id => Some(hint),
-                            Ok(_) => continue,
-                            Err(error) => {
-                                crate::logging::record(
-                                    &self.secret_policy_snapshot(),
-                                    "task.publication_failed",
-                                    &[("operation", repository)],
-                                    Some(&error),
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                };
-                if !recovering {
-                    schedule.last_repository = Some(repository.to_owned());
-                }
-                consume_dispatched_merge_wake(&mut schedule.saturated_wake, &work);
-                self.spawn_publication_work(work, hint, shutdown, workers, running);
-            }
-            if after == start {
-                return Ok(());
+            if !running.contains_key(item.repository()) {
+                self.spawn_publication_work(item, None, shutdown, workers, running);
             }
         }
+        Ok(())
     }
 
     fn spawn_publication_work(
@@ -485,19 +338,17 @@ impl Router {
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
     ) {
-        let (repository, recovering) = work.repository_and_recovery();
-        let repository = repository.to_owned();
+        let repository = work.repository().to_owned();
         running.insert(
             repository.clone(),
             PublicationSlot {
-                recovering,
                 approved_merge_wake: None,
-                fifo_wake: false,
             },
         );
         let router = self.clone();
         let shutdown = shutdown.clone();
         workers.spawn(async move {
+            let scheduled_step = matches!(work, TaskPublicationWork::Step { .. });
             let (id, result) = match work {
                 TaskPublicationWork::ApprovedMerge { id, event, .. } => {
                     let result = router
@@ -545,15 +396,31 @@ impl Router {
             let exit = match result {
                 Ok(exit) => exit,
                 Err(error) => {
-                    // Keep the repository's journal fence. A failed operation
-                    // must not drop publication workers for other repositories.
+                    // A committed send always retains its readback path, even
+                    // if the worker failed before returning its next Step.
+                    if scheduled_step && !publication_stopping(&shutdown) {
+                        let recorded = router.inner.store.lock().await.record_publication_failure(
+                            &id,
+                            publication_wait_reason(&error),
+                            now_ms(),
+                        );
+                        match recorded {
+                            Ok(events) => router.publish_locked(&events),
+                            Err(write_error) => crate::logging::record(
+                                &router.secret_policy_snapshot(),
+                                "task.publication_wait_failed",
+                                &[("operation", &id)],
+                                Some(&write_error),
+                            ),
+                        }
+                    }
                     crate::logging::record(
                         &router.secret_policy_snapshot(),
                         "task.publication_failed",
                         &[("operation", &id)],
                         Some(&error),
                     );
-                    PublicationExit::NoProof
+                    PublicationExit::RecheckHead
                 }
             };
             (repository, exit)
@@ -606,15 +473,17 @@ impl Router {
         wake_ticket: Option<i64>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationExit> {
-        let candidate = match self.inner.store.lock().await.integration_candidate(task) {
+        let candidate = self.inner.store.lock().await.integration_candidate(task);
+        let candidate = match candidate {
             Ok(candidate) => candidate,
-            Err(error) if publication_preflight_wait(&error) => {
-                return Ok(PublicationExit::Unadmitted);
+            Err(error) => {
+                return self
+                    .record_preflight_error(task, None, wake_ticket, &error)
+                    .await;
             }
-            Err(error) => return Err(error),
         };
         if hinted.is_some_and(|hinted| hinted != candidate) {
-            return Ok(PublicationExit::Unadmitted);
+            return Ok(PublicationExit::RecheckHead);
         }
         match self
             .prepare_publication(&candidate, project, repository, wake_ticket, &shutdown)
@@ -624,25 +493,39 @@ impl Router {
                 self.advance_scheduled_publication(step, repository, shutdown)
                     .await
             }
-            Ok(None) => Ok(PublicationExit::Unadmitted),
-            // An old hint cannot record a wait. An error may also have come
-            // from decoding a Step after commit, so it is not no-effect proof.
-            Err(error) if wake_ticket.is_some() && publication_preflight_wait(&error) => {
-                Ok(PublicationExit::NoProof)
+            Ok(None) => Ok(PublicationExit::RecheckHead),
+            Err(error) => {
+                self.record_preflight_error(task, Some(&candidate), wake_ticket, &error)
+                    .await
             }
-            Err(error) if publication_preflight_wait(&error) => self
-                .inner
-                .store
-                .lock()
-                .await
-                .wait_for_publication_preflight(
-                    &candidate,
-                    publication_wait_reason(&error),
-                    now_ms(),
-                )
-                .map(|()| PublicationExit::NoProof),
-            Err(error) => Err(error),
         }
+    }
+
+    async fn record_preflight_error(
+        &self,
+        task: &str,
+        candidate: Option<&TaskPublicationCandidate>,
+        ticket: Option<i64>,
+        error: &Error,
+    ) -> Result<PublicationExit> {
+        let Some(events) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .wait_for_publication_preflight(
+                task,
+                candidate,
+                ticket,
+                publication_wait_reason(error),
+                now_ms(),
+            )?
+        else {
+            // This exact queued head is waiting for a remote probe.
+            return Ok(PublicationExit::Waiting);
+        };
+        self.publish_locked(&events);
+        Ok(PublicationExit::RecheckHead)
     }
 
     async fn prepare_publication(
@@ -699,28 +582,29 @@ impl Router {
     ) -> Result<PublicationExit> {
         let mut scan = PublicationScan::default();
         // Only forward, same-publication phase edges stay in this worker.
-        // A new check or rebuilt head competes for a slot through the scheduler.
+        // A new check or rebuilt head returns to the scheduler.
         while !publication_stopping(&shutdown) {
-            let id = match self
+            let progress = match self
                 .advance_publication_step(&step, shutdown.clone(), &mut scan)
-                .await?
+                .await
             {
+                Ok(progress) => progress,
+                Err(error) if !step.phase.effect_pending() => {
+                    // The Store rechecks the journal in case sending committed before the error.
+                    self.defer_unsent_publication(&step, error, &shutdown)
+                        .await?;
+                    return Ok(PublicationExit::Released(step.id));
+                }
+                Err(error) => return Err(error),
+            };
+            let id = match progress {
                 PublicationProgress::NextStep(id) => id,
                 PublicationProgress::CheckReady => return Ok(PublicationExit::CheckReady(step.id)),
                 PublicationProgress::RebuiltReady(ticket) => {
                     return Ok(PublicationExit::Rebuilt(step.id, ticket));
                 }
-                PublicationProgress::Released => return Ok(PublicationExit::Released(step.id)),
-                PublicationProgress::Idle => {
-                    return Ok(PublicationExit::after_step(
-                        matches!(
-                            step.phase,
-                            IntegrationPhase::PushPlanned
-                                | IntegrationPhase::PushSending
-                                | IntegrationPhase::PushUnknown
-                        )
-                        .then_some(step.id),
-                    ));
+                PublicationProgress::Released | PublicationProgress::Idle => {
+                    return Ok(PublicationExit::Released(step.id));
                 }
             };
             if publication_stopping(&shutdown) {
@@ -780,7 +664,7 @@ impl Router {
             }
             step = next;
         }
-        Ok(PublicationExit::NoProof)
+        Ok(PublicationExit::RecheckHead)
     }
 
     async fn advance_publication_step(
@@ -1084,14 +968,8 @@ impl Router {
         }
         let reason = publication_wait_reason(&error);
         let location = error.failure_where.as_deref();
-        if matches!(
-            location,
-            Some(
-                "publication.admission.external_ci"
-                    | "publication.admission.ci_configuration"
-                    | "publication.admission.ci_hardened"
-            )
-        ) {
+        if location == Some("publication.admission.refresh_ci") {
+            // A fresh exact observation is required again before sending.
             return Ok(());
         }
         if location == Some("publication.admission.scope") && !step.origin_wait_expired {
@@ -1099,36 +977,22 @@ impl Router {
                 .finish_publication(step, IntegrationOutcome::Rejected, None, true)
                 .await;
         }
-        let refresh = matches!(
-            reason,
-            "integration_target_configuration" | "integration_workflow_changed"
-        ) && location != Some("publication.target.ref");
-        let events = if refresh {
-            self.inner
-                .store
-                .lock()
-                .await
-                .requalify_unpublished_integration(&step.id, reason, now_ms())?
-        } else if matches!(
+        let remote = matches!(
             reason,
             "integration_target_access" | "integration_origin_unreadable"
-        ) || location == Some("publication.target.ref")
-            || reason.starts_with("integration_hardened_")
-        {
-            self.inner
-                .store
-                .lock()
-                .await
-                .wait_for_integration_origin(&step.id, reason, now_ms())?
-        } else if publication_preflight_wait(&error) {
-            return self
-                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                .await;
+        );
+        let mut store = self.inner.store.lock().await;
+        let events = if remote {
+            store.wait_for_integration_origin(&step.id, reason, now_ms())?
+        } else if location == Some("publication.admission.workflow") {
+            // Train membership changed. Rebuild from the current eligible prefix.
+            store.requalify_unpublished_integration(&step.id, "queued", now_ms())?
         } else {
-            return Err(error);
+            store.hold_unsent_publication(&step.id, reason, now_ms())?
         };
+        drop(store);
         self.publish_locked(&events);
-        if refresh {
+        if !remote && !events.is_empty() {
             self.cleanup_publication_view(&step.id);
         }
         Ok(())
@@ -1229,26 +1093,12 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
     })
 }
 
-fn publication_preflight_wait(error: &Error) -> bool {
-    publication_wait_reason(error) != "integration_preflight"
-        || matches!(
-            error.code,
-            ErrorCode::StaleSubject
-                | ErrorCode::StaleRevision
-                | ErrorCode::Unavailable
-                | ErrorCode::NotFound
-                | ErrorCode::NotAllowed
-                | ErrorCode::Busy
-                | ErrorCode::IdentityChanged
-                | ErrorCode::SecretInConfig
-                | ErrorCode::UnsafeDataDir
-                | ErrorCode::UnsafePrivateFile
-        )
-}
-
 fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
-        Some("publication.admission.workflow") => "integration_workflow_changed",
+        Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
+            "integration_ci_configuration"
+        }
+        Some("publication.admission.ci_hardened") => "integration_ci_hardened",
         Some("publication.hardened.target") => "integration_hardened_target",
         Some("publication.hardened.forge_steps") => "integration_hardened_forge_steps",
         Some("publication.hardened.credential") => "integration_hardened_credential",
@@ -1259,11 +1109,18 @@ fn publication_wait_reason(error: &Error) -> &'static str {
         Some("publication.hardened.visibility") => "integration_hardened_visibility",
         Some("publication.hardened.bypass") => "integration_hardened_bypass",
         Some("publication.hardened.policy") => "integration_hardened_policy",
-        Some(location) if location.starts_with("publication.target.") => {
-            "integration_target_configuration"
-        }
+        // A successful remote read with no advertised main is a definite
+        // target error. Only a failed read has publication.origin.read.
+        Some(
+            "publication.target.ref"
+            | "publication.target.registration"
+            | "publication.target.configuration"
+            | "publication.target.helper",
+        ) => "integration_target_configuration",
         _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
-        _ if error.code == ErrorCode::Unavailable => "integration_origin_unreadable",
+        Some("publication.origin.read" | "publication.hardened.unreadable") => {
+            "integration_origin_unreadable"
+        }
         _ => "integration_preflight",
     }
 }
