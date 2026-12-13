@@ -234,15 +234,12 @@ impl MutationLedger {
     }
 }
 
-/// Whether a failed submission left its outcome uncertain (lost reply,
-/// daemon unavailable, or a reply that did not match the request, which
-/// proves nothing about what the daemon did). Only then may the same
-/// mutation id be reused by a retry; a definite refusal ends that action,
-/// and nothing ever retries with a new id on its own.
+/// Keep the original id for readback even when a bad reply stops live reads.
 pub fn uncertain(error: &eliot_core::Error) -> bool {
+    use crate::live::ErrorClass;
     matches!(
-        error.code.as_str(),
-        "unknown" | "unavailable" | crate::live::INVALID_REPLY
+        crate::live::classify(&error.code),
+        ErrorClass::Transient | ErrorClass::Unconfirmed
     )
 }
 

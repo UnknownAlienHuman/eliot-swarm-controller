@@ -145,19 +145,11 @@ fn decision_outcome(
     let result = match reply {
         Ok(reply) => reply,
         Err(error) => {
-            use eliot_core::ErrorCode;
             // A transport or decoding failure cannot prove that the daemon
             // refused any individual item. Keep the original IDs for readback.
             return if !readback
-                && matches!(
-                    error.code,
-                    ErrorCode::FrameTooLarge
-                        | ErrorCode::IdConflict
-                        | ErrorCode::IdExpired
-                        | ErrorCode::Invalid
-                        | ErrorCode::NotAllowed
-                        | ErrorCode::SecretInPayload
-                ) {
+                && crate::live::classify(&error.code) == crate::live::ErrorClass::Refused
+            {
                 BatchOutcome::refused(&error.user_message(), false)
             } else {
                 BatchOutcome::refused(

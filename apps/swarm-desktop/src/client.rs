@@ -219,7 +219,7 @@ pub async fn list_agents_by_row(
 }
 
 /// A daemon reply that does not match what was asked (`what`): its own code
-/// ([`crate::live::INVALID_REPLY`]), so a read shows it instead of retrying,
+/// ([`ErrorCode::InvalidReply`]), so a read shows it instead of retrying,
 /// and a mutation keeps its id (its outcome is unknown: a retry reads back
 /// instead of acting again, see [`crate::state::uncertain`]).
 pub fn invalid_reply(method: &str, what: &str) -> Error {

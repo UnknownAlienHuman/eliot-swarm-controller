@@ -32,10 +32,6 @@ const BACKOFF_MAX_MS: u64 = 15_000;
 /// Failed reconnects in a row after which the live line offers Start Swarm
 /// instead of only counting attempts.
 pub const OFFER_START_AFTER: u32 = 3;
-/// The desktop's code for a daemon reply that fails its own checks
-/// (`validate_response`, or a shape the reply type does not decode): the
-/// message names what did not match. Retrying gets the same reply.
-pub const INVALID_REPLY: &str = "invalid_reply";
 
 /// What the UI shows about live delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,25 +86,32 @@ pub enum Next {
     Stop { reason: String },
 }
 
-/// How a daemon error code affects live delivery.
+/// Live reads and mutation readback share the same transport failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorClass {
     /// The cursor fell below the retention floor.
     HistoryGap,
     /// Transport or transient daemon state: back off and resnapshot.
     Transient,
+    /// Stop live reads, but the reply cannot rule out a committed mutation.
+    Unconfirmed,
+    /// An explicit refusal, even for a batch or Task turn submission.
+    Refused,
     /// Authentication, authorization or configuration: surface, do not loop.
     Fatal,
 }
 
-pub fn classify(code: &str) -> ErrorClass {
+pub fn classify(code: &eliot_core::ErrorCode) -> ErrorClass {
+    use eliot_core::ErrorCode::*;
     match code {
-        "history_gap" => ErrorClass::HistoryGap,
-        // The same reply comes back on every retry: show it, stop.
-        INVALID_REPLY => ErrorClass::Fatal,
-        "unavailable" | "unknown" | "busy" | "timeout" | "internal" | "frame_too_large" => {
-            ErrorClass::Transient
+        HistoryGap => ErrorClass::HistoryGap,
+        Unavailable | Unknown | Busy | Timeout | Internal => ErrorClass::Transient,
+        AdmissionUnknown | InvalidReply | InvalidResponse | SourceIntegrity | Unrecognized(_) => {
+            ErrorClass::Unconfirmed
         }
+        // An oversized request is refused. An undeliverable response returns Unknown.
+        FrameTooLarge | IdConflict | IdExpired | Invalid | NotAllowed | SecretInPayload
+        | Unsupported | StaleRevision | StaleGeneration | StaleTurn => ErrorClass::Refused,
         _ => ErrorClass::Fatal,
     }
 }
@@ -178,14 +181,14 @@ pub fn after_page(after: i64, next: i64, truncated: bool, lagged: bool) -> Next 
 pub fn after_error(error: &eliot_core::Error) -> Next {
     let code = error.code.as_str();
     let message = error.message.as_str();
-    match classify(code) {
+    match classify(&error.code) {
         ErrorClass::HistoryGap => Next::Resnapshot {
             reason: "cursor fell below the retention floor".to_owned(),
         },
         ErrorClass::Transient => Next::Backoff {
             reason: eliot_core::reason_message(code, message),
         },
-        ErrorClass::Fatal => Next::Stop {
+        ErrorClass::Fatal | ErrorClass::Refused | ErrorClass::Unconfirmed => Next::Stop {
             reason: eliot_core::reason_message(code, message),
         },
     }

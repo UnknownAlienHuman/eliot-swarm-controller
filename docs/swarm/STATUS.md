@@ -8,6 +8,12 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### UI-1. Исход мутации в desktop, 2026-12-13 UTC
+
+- **Воспроизведено на Windows.** На main `282e3caef` и `b9fa800d7` после `busy`, `timeout` или `internal` ledger выдавал новый ID для того же ключа, а команда считалась завершённой. В `8f32277f9` все четыре пути сохраняли ID после отказа `frame_too_large`. На `b9fa800d7` и `ab458813e` только Inbox продолжал ждать после `unsupported`, `stale_revision`, `stale_generation` или `stale_turn`.
+- **Проверено запуском на `650518d4e`.** Временная Rust-проба без сети проверила 20 кодов, отсутствие квитанции и восемь состояний команды. При первой отправке ledger, команда, Inbox и Task признали все пять отказов окончательными. Запрос в 4 МиБ до добавления перевода строки отклонён до отправки (`crates/eliot-client/src/rpc.rs:1158-1167`). При недоставленном ответе (`unknown`, `crates/eliot-daemon/src/daemon.rs:1998-2004`), `busy`, `timeout` и `internal` все четыре пути сохранили ID.
+- **Граница проверки.** Проба использовала общий классификатор `apps/swarm-desktop/src/live.rs:104-117`, `state.rs:230-255` и ветви ошибок из `ui/inbox_ui.rs:147-160` и `ui/task_ui.rs:286-295`. Ошибка чтения квитанции оставила Inbox и Task в ожидании. При повторе Task с прежним ID четыре отказа из ревью также не сняли ожидание. WinUI и демон не запускались, повтор внешнего эффекта на стенде не проверялся.
+
 ### CORE-1 — native stdin, 2026-12-12
 
 - **Measured on Windows.** A throwaway Rust probe ran the `NativeWriter` implementation from each revision with `LinesCodec` and an inert `AsyncWrite` replacing `ChildStdin`. It accepted `abc` from `abcdef\n`, then blocked until the 80 ms send deadline. After `Unknown`, the probe restored writability and called `close_input` through a clone, then `shutdown_input`.

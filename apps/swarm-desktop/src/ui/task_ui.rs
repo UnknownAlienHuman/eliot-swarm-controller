@@ -290,19 +290,8 @@ impl DesktopApp {
                         } else if !readback {
                             operation.awaiting_receipt = error.failure_where.as_deref()
                                 != Some("client.rpc.before_send")
-                                && !matches!(
-                                    error.code,
-                                    ErrorCode::Invalid
-                                        | ErrorCode::NotAllowed
-                                        | ErrorCode::Unsupported
-                                        | ErrorCode::SecretInPayload
-                                        | ErrorCode::FrameTooLarge
-                                        | ErrorCode::IdConflict
-                                        | ErrorCode::IdExpired
-                                        | ErrorCode::StaleRevision
-                                        | ErrorCode::StaleGeneration
-                                        | ErrorCode::StaleTurn
-                                );
+                                && crate::live::classify(&error.code)
+                                    != crate::live::ErrorClass::Refused;
                         }
                         operation.error = Some(
                             if readback
