@@ -14,7 +14,8 @@ pub use crate::daemon::require_local_store_owner;
 pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{
     DaemonLock, OperatorLock, StandRemovalLock, check_directory_chain, create_stand_root,
-    lock_stand_removal, lock_transition, validate_stand_directory, write_stand_record,
+    lock_stand_removal, lock_transition, lock_update_transition, validate_stand_directory,
+    write_stand_record,
 };
 pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,

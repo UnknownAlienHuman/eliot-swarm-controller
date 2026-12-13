@@ -201,7 +201,19 @@ impl Journal {
         path: &Path,
         last_part: u64,
         validate_file: impl Fn(&Path) -> Result<()>,
+        prove: impl FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>>,
+    ) -> Result<()> {
+        Self::reconcile_restore_guarded(path, last_part, validate_file, prove, || Ok(()))
+    }
+
+    /// Online retirement must yield to an updater between durable ACKs. A
+    /// refused guard leaves the remaining frames pending for the next scan.
+    pub fn reconcile_restore_guarded<G>(
+        path: &Path,
+        last_part: u64,
+        validate_file: impl Fn(&Path) -> Result<()>,
         mut prove: impl FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>>,
+        mut before_append: impl FnMut() -> Result<G>,
     ) -> Result<()> {
         validate_file(path)?;
         let mut root = private_file().open(path).map_err(|_| journal_io())?;
@@ -236,6 +248,7 @@ impl Journal {
             }
         }
         for (seq, digest, ack) in acknowledgements {
+            let _guard = before_append()?;
             state.append(ack_record(seq, digest, &ack))?;
         }
         Ok(())

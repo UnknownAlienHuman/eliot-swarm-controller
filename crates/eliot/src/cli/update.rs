@@ -28,7 +28,7 @@ use eliot_daemon::operator::{
     RESTART_CONTINUATION_BRIEF_SCHEMA, RollbackReaderCheck, RollbackReaders,
     STORE_REPLACEMENT_PROTOCOL, binary_sha256, check_rollback_readers, continue_after_restart,
     copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
-    lock_offline, lock_transition, record_update_health_decision, replacement_data_dir,
+    lock_offline, lock_update_transition, record_update_health_decision, replacement_data_dir,
     require_update_journal_drain, restore_update_backup, running_binary, update_backup_path,
     verify_update_backup, verify_update_unpublished,
 };
@@ -252,7 +252,10 @@ async fn run_update(
     if identity.principal != "owner" {
         return Err(Failure::new(3, "daemon update requires the local Owner"));
     }
-    let _transition = lock_transition(&data_dir).map_err(Failure::for_read)?;
+    let _transition = lock_update_transition(&data_dir)
+        .await
+        .map_err(Failure::for_read)?;
+    check_same_daemon(&data_dir, &old)?;
     require_lossless_restart_drain(&data_dir).await?;
     let running = running_binary(&old).map_err(Failure::for_read)?;
     let running_hash = binary_sha256(&running).map_err(Failure::for_read)?;

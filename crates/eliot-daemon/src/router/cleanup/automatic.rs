@@ -780,8 +780,6 @@ impl Router {
                 &mut observation,
                 retention_ms,
                 &policy,
-                #[cfg(windows)]
-                remove_runtime_temp,
             );
             (after, observation, result)
         })
@@ -974,31 +972,6 @@ impl Router {
         }
         Ok(())
     }
-}
-
-#[cfg(windows)]
-fn remove_runtime_temp(parent: Arc<Directory>, name: &str, identity: &str) -> Result<()> {
-    let path = parent.path.join(name);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "Runtime temporary directory could not be inspected",
-            ));
-        }
-    }
-    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-    let tree = CleanupTree::open(parent, &path, deadline, true)?;
-    if tree.creation_identity()? != identity || tree.contains_daemon_lock {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "Runtime temporary directory custody changed",
-        ));
-    }
-    tree.remove(|| std::time::Instant::now() >= deadline)?;
-    Ok(())
 }
 
 struct TerminalScratchRefusal {

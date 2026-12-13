@@ -8,6 +8,52 @@ use std::time::Duration;
 
 pub(crate) const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 
+/// Pin the whole tree before entering the operator transition. The removal
+/// uses only those handles and the remainder of the original scan budget.
+#[cfg(windows)]
+pub(crate) fn prepare_runtime_temp_removal(
+    parent: std::sync::Arc<Directory>,
+    name: &str,
+    identity: &str,
+) -> eliot_core::Result<impl FnOnce() -> eliot_core::Result<()>> {
+    use eliot_core::{Error, ErrorCode};
+    use std::time::Instant;
+
+    let path = parent.path.join(name);
+    let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let absent = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Err(Error::new(
+            ErrorCode::Unavailable,
+            "Runtime temporary directory could not be inspected",
+        )),
+    };
+    let tree = if absent(&path)? {
+        None
+    } else {
+        let tree = super::CleanupTree::open(parent, &path, deadline, true)?;
+        if tree.creation_identity()? != identity || tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Runtime temporary directory custody changed",
+            ));
+        }
+        Some(tree)
+    };
+    Ok(move || {
+        if let Some(tree) = tree {
+            tree.remove(|| Instant::now() >= deadline)?;
+        } else if !absent(&path)? {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Runtime temporary directory reappeared",
+            ));
+        }
+        Ok(())
+    })
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "Recursive directory removal is centralized in daemon cleanup."

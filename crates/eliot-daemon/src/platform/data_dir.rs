@@ -25,6 +25,64 @@ pub fn lock_transition(path: &Path) -> Result<OperatorLock> {
     DataDir::open_existing(path)?.acquire_operator_lock(true)
 }
 
+// Serialize entry only. An updater keeps its place while the current removal
+// finishes. Retention never queues and drops this guard before doing any work.
+// The original operator lock still excludes startup, stands and older releases.
+fn transition_entry(root: &DataDir) -> Result<OperatorLock> {
+    #[cfg(windows)]
+    {
+        let path = fs::canonicalize(root.path())
+            .map_err(|error| io_error("resolve operator data root", error))?;
+        let hash = eliot_core::api::inference::sha256_hex(
+            path.to_string_lossy().to_lowercase().as_bytes(),
+        );
+        eliot_client::platform::windows::try_acquire_global_event(&format!(
+            r"Global\EliotSwarmOperatorEntry.{hash}"
+        ))?
+        .ok_or_else(|| Error::new(ErrorCode::OperatorBusy, "operator transition is pending"))
+    }
+    #[cfg(not(windows))]
+    {
+        // Advisory directory lock, independent of operator.lock. No stale
+        // waiter file to clean up after process exit or stand removal.
+        let directory =
+            File::open(root.path()).map_err(|error| io_error("open operator data root", error))?;
+        eliot_client::data_dir::lock_operator_file(directory, true)
+    }
+}
+
+pub(crate) fn lock_retention(path: &Path) -> Result<OperatorLock> {
+    let root = DataDir::open_existing(path)?;
+    let _entry = transition_entry(&root)?;
+    root.acquire_operator_lock(true)
+}
+
+pub async fn lock_update_transition(path: &Path) -> Result<OperatorLock> {
+    use tokio::time::{Instant, sleep_until};
+
+    async fn acquire(
+        deadline: Instant,
+        attempt: impl Fn() -> Result<OperatorLock>,
+    ) -> Result<OperatorLock> {
+        loop {
+            match attempt() {
+                Err(error)
+                    if error.code == ErrorCode::OperatorBusy && Instant::now() < deadline =>
+                {
+                    // Older daemons leave only short gaps between removals.
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(10))).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    let root = DataDir::open_existing(path)?;
+    let deadline = Instant::now() + eliot_client::startup::STARTUP_WAIT;
+    let _entry = acquire(deadline, || transition_entry(&root)).await?;
+    acquire(deadline, || lock_transition(path)).await
+}
+
 /// Hold the Windows fence across removal even after daemon.lock is closed.
 pub struct StandRemovalLock {
     path: PathBuf,
