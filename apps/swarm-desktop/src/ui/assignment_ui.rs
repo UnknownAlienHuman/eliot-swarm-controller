@@ -95,12 +95,8 @@ pub(super) enum AssignMsg {
     NoteOpened(u64),
     NoteChanged(u64, String),
     NoteSend(u64),
-    /// The note settled: the project, its ledger key.
-    NoteSent(
-        String,
-        String,
-        Box<MutationResult<ProjectBroadcastResponse>>,
-    ),
+    /// The sending dialog's epoch and the note's ledger key.
+    NoteSent(u64, String, Box<MutationResult<ProjectBroadcastResponse>>),
     Closed,
 }
 
@@ -122,6 +118,7 @@ pub(super) enum Dialog {
     Note {
         project: String,
         text: String,
+        outcome: Option<Result<ProjectBroadcastResponse, String>>,
     },
 }
 
@@ -142,8 +139,6 @@ pub(super) struct AssignState {
     outcomes: HashMap<String, (String, bool)>,
     /// The last transfer result by project.
     transfers: HashMap<String, ProjectTransferResult>,
-    /// The last note result by project, or its error.
-    notes: HashMap<String, Result<ProjectBroadcastResponse, String>>,
 }
 
 /// The project page's summary group, read by the page.
@@ -480,10 +475,10 @@ impl DesktopApp {
                 if project_epoch != self.project.epoch || self.assignment.dialog.is_some() {
                     return;
                 }
-                self.assignment.notes.remove(&project);
                 self.assignment.dialog = Some(Dialog::Note {
                     project,
                     text: String::new(),
+                    outcome: None,
                 });
             }
             AssignMsg::NoteChanged(dialog_epoch, value) => {
@@ -491,63 +486,75 @@ impl DesktopApp {
                     && let Some(Dialog::Note {
                         project: bound,
                         text,
+                        outcome,
                     }) = &mut self.assignment.dialog
                     && *bound == project
                     && *text != value
                 {
                     *text = value;
+                    *outcome = None;
                 }
             }
             AssignMsg::NoteSend(dialog_epoch) => {
                 let Some(Dialog::Note {
                     project: bound,
                     text,
-                }) = &self.assignment.dialog
+                    outcome,
+                }) = &mut self.assignment.dialog
                 else {
                     return;
                 };
                 if dialog_epoch != self.dialog.epoch || bound != &project {
                     return;
                 }
-                let text = text.clone();
                 if text.trim().is_empty() {
                     return;
                 }
                 let Ok(data_dir) = self.data_dir.clone() else {
                     return;
                 };
-                let key = format!("{project}:note:{}", note_digest(&text));
+                let key = note_key(&project, text);
                 if !self.assignment.running.insert(key.clone()) {
                     return;
                 }
                 let id = self.assignment.ledger.id_for(&key);
-                self.assignment.notes.remove(&project);
+                *outcome = None;
+                let text = text.clone();
                 let _task = context.spawn_background(move |_| {
-                    let request = ProjectBroadcastRequest {
-                        id,
-                        project: project.clone(),
-                        text,
-                    };
+                    let request = ProjectBroadcastRequest { id, project, text };
                     let result = client::block_on(client::project_broadcast(&data_dir, &request));
                     Message::Project(ProjectMsg::Assign(AssignMsg::NoteSent(
-                        project,
+                        dialog_epoch,
                         key,
                         Box::new(result),
                     )))
                 });
             }
-            AssignMsg::NoteSent(id, key, result) => {
+            AssignMsg::NoteSent(dialog_epoch, key, result) => {
                 self.assignment.running.remove(&key);
                 self.assignment.ledger.settle(&key, &result);
-                let note = match *result {
+                let Some(Dialog::Note {
+                    project: bound,
+                    text,
+                    outcome,
+                }) = &mut self.assignment.dialog
+                else {
+                    return;
+                };
+                if dialog_epoch != self.dialog.epoch
+                    || *bound != project
+                    || key != note_key(bound, text)
+                {
+                    return;
+                }
+                *outcome = Some(match *result {
                     Ok(reply) => Ok(reply),
                     Err(error) if crate::state::uncertain(&error) => Err(format!(
                         "Not confirmed ({}). Sending it again retries the same note.",
                         error.user_message()
                     )),
                     Err(error) => Err(error.user_message()),
-                };
-                self.assignment.notes.insert(id, note);
+                });
             }
             AssignMsg::Closed => self.assignment.dialog = None,
         }
@@ -1216,10 +1223,11 @@ impl DesktopApp {
             Dialog::Note {
                 project: bound,
                 text,
+                outcome,
             } => {
                 let dialog_epoch = self.dialog.epoch;
                 let current = bound.as_str() == project;
-                let key = format!("{project}:note:{}", note_digest(text));
+                let key = note_key(bound, text);
                 let sending = self.assignment.running.contains(&key);
                 let working: Vec<String> = self
                     .project_task_rows()
@@ -1267,7 +1275,7 @@ impl DesktopApp {
                             ))),
                     ),
                 ];
-                match self.assignment.notes.get(project) {
+                match outcome {
                     Some(Ok(reply)) => {
                         rows.push(KeyedView::new(
                             "sent",
@@ -1310,7 +1318,7 @@ impl DesktopApp {
                     )),
                     None => {}
                 }
-                let sent = matches!(self.assignment.notes.get(project), Some(Ok(_)));
+                let sent = matches!(outcome, Some(Ok(_)));
                 let footer = dialog_ui::actions(
                     close(if sent { "Close" } else { "Cancel" }, context),
                     (!sent).then(|| {
@@ -1610,6 +1618,10 @@ impl DesktopApp {
             tokens::layout::HANDOFF_DIALOG_WIDTH,
         )
     }
+}
+
+fn note_key(project: &str, text: &str) -> String {
+    format!("{project}:note:{}", note_digest(text))
 }
 
 /// A stable digest of a text, for a ledger key.
