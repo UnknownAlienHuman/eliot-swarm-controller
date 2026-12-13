@@ -306,13 +306,10 @@ pub struct RetiredNativeStore {
     pub shared: bool,
 }
 
-/// `native.delete`: permanently delete exactly one retained native session
-/// of a terminal Swarm-created Agent through a dedicated reader instance
-/// with no turn and no inference. Unlike archive, delete frees the native
-/// store through the harness's own supported mechanism (Codex `codex
-/// delete`, Antigravity `agy conversations clean`, OpenCode `DELETE
-/// /api/session/{id}`, Claude's retained transcript file). Raw store files
-/// outside the harness's own resolution are never touched.
+/// `native.delete` targets one retained session of a terminal Swarm-created
+/// Agent through a dedicated reader with no turn or inference. Codex
+/// `thread/delete` can also remove spawned descendants. The reader reports
+/// witnessed references in [`NativeDeleteEvidence`] for cleanup settlement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeDeleteParams {

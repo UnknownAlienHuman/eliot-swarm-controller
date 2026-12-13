@@ -247,11 +247,31 @@ quota decisions, routing, and hold settlement.
 | `agent.models` | exact Agent and generation ([`AgentModelsParams`](../../crates/eliot-plugin/src/protocol.rs)) | Read the owned session's model catalogue. OpenCode advertises `models` and returns `AgentModelCatalogue` with the exact binding. A control request can preempt this bounded read. |
 | `discover` | frozen profile, target environment without Agent identity, optional exact scope/cursor, `archived` (default `false`), bounded limit | read-only native-subject metadata page |
 | `native.archive` | shared [`NativeArchiveParams`](../../crates/eliot-plugin/src/protocol.rs): frozen profile, exact native reference, retained store selectors for Codex, and the Agent id, retained native scope and workspace for OpenCode | invoke archive/delete for the selected retained native session of a terminal Swarm-created Agent through the documented native call; a native root operation can also affect descendants (Codex `thread/archive`, OpenCode `DELETE /api/session/{id}` on an owned reader server bound to the retained store). OpenCode returns `native_archive_refused` for a confirmed refusal and reports uncertainty if exact readback is unavailable after an ambiguous response. The daemon owns all cleanup policy and keeps raw store files out of cleanup. Other harnesses return `unsupported` |
-| `native.delete` | shared [`NativeDeleteParams`](../../crates/eliot-plugin/src/protocol.rs): frozen profile, exact native reference, and the Agent id, retained native scope and workspace | invoke the harness-documented deletion for the selected retained native session of a terminal Swarm-created Agent; the native operation can also delete spawned descendants (Codex `codex delete`, Antigravity `agy conversations clean`, OpenCode `DELETE /api/session/{id}`, Claude's retained transcript file). Returns `{"deleted": true}`; a missing session counts as deleted. A handler refuses (`native_delete_refused`) only before any native mutation, so a refusal proves no effect; Antigravity refuses isolated `--gemini-dir` sessions the conversations CLI cannot address. Other harnesses return `unsupported` |
+| `native.delete` | shared [`NativeDeleteParams`](../../crates/eliot-plugin/src/protocol.rs): frozen profile, exact native reference, Agent id, retained native scope and workspace | Delete the retained session of a terminal Swarm-created Agent. Codex uses app-server `thread/delete` and returns [`NativeDeleteEvidence`](../../crates/eliot-plugin/src/protocol.rs#L341) as described below. Antigravity (`agy conversations clean`), OpenCode (`DELETE /api/session/{id}`) and Claude (retained transcript file) acknowledge success with `{"deleted": true}`. A `native_delete_refused` response proves no mutation. Antigravity refuses isolated `--gemini-dir` sessions the conversations CLI cannot address. Other harnesses return `unsupported`. |
 | `profile.store` (L3) | shared [`ProfileStoreParams`](../../crates/eliot-plugin/src/protocol.rs) | Return [`ProfileStoreResult`](../../crates/eliot-plugin/src/protocol.rs): the effective `NativeStoreBinding` and optional plugin-owned startup projection, using the caller's actual prepared workspace and one bounded, owned metadata reader. Store freezes both with the exact launch dispatch; success requires confirmed reader cleanup. It creates no model or thread, performs no native control and publishes no Agent events. This is outside the L1/L2 first-harness subset. |
 | `shutdown` | none | close owned paths, drain, exit; never kill an adopted service |
 
-Codex archive/delete targets a root and can affect its spawned descendants; it is not a single-artifact operation. In Codex 0.175.0, `codex delete --force` delegates to app-server `thread/delete`. The current Eliot reply carries only `deleted: true`; the Codex result/settlement correction remains open in P9e1, followed by the shared cleanup work in P9e. Migration must settle every affected registered artifact through the existing cleanup owner and retain unresolved descendants, rather than mark only the requested root complete. Archive success alone does not prove every descendant was archived. [Native API](https://learn.chatgpt.com/docs/app-server#delete-a-thread).
+**Codex cleanup.** The [dedicated reader](../../plugins/codex/src/discovery.rs#L615)
+pins the retained `CODEX_HOME` and SQLite root and verifies both on the same
+app-server connection before calling [`thread/delete`](https://learn.chatgpt.com/docs/app-server#delete-a-thread).
+Current configuration cannot redirect cleanup. A missing thread, including
+one looked up in another store, never proves deletion.
+
+The reader reports the exact `thread/deleted` IDs in `deleted_native_refs`.
+The [host rejects a boolean-only reply](../../crates/eliot-daemon/src/plugin_host/host/native_queries.rs#L1801).
+The reader sets `deleted` to true only after it witnesses the requested root's
+notification, drains the stream and confirms cleanup. If the reply is lost, it
+uses notifications from that same request. An unsupported method refuses
+only this operation. Neither case triggers another mutation.
+
+The [cleanup owner](../../crates/eliot-daemon/src/router/cleanup.rs#L4019)
+matches those IDs to the registered descendants reserved for this root.
+It [settles confirmed descendants](../../crates/eliot-store/src/cleanup.rs#L3273)
+under the original cleanup ID. The root stays unresolved until `deleted` is
+true and every registered descendant is confirmed or already removed.
+After a possible mutation, unconfirmed effects stay `unknown`. A confirmed
+refusal leaves previously registered descendants `registered`. A successful
+`thread/archive` reply alone cannot settle descendant artifacts.
 
 The native command envelope carries the stable verb spelling. Host and adapter
 dispatch use the shared typed verb. The frozen launch model and effort share one

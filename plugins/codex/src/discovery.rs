@@ -4,7 +4,7 @@
 use crate::{
     host::{contextual_error, native_scope},
     native::{
-        NativeClient, NativeFrame, NativeLaunch, NativeProcess,
+        NativeClient, NativeFrame, NativeLaunch, NativeProcess, StreamState,
         startup_retry::{native_start_failed, state_runtime_init_signature},
         types::{
             NativeClientInfo, NativeDiscoveryConfigReadResponse, NativeDiscoverySourceKind,
@@ -637,7 +637,6 @@ pub(crate) async fn delete_thread(
         )
     })
     .await?;
-    let mut retain_partial = false;
     let result = async {
         let client = probe.client();
         let deadline = Instant::now() + DELETE_TIMEOUT;
@@ -650,55 +649,43 @@ pub(crate) async fn delete_thread(
         .map_err(|error| delete_refused(*error.message))?;
         evidence.send_modify(|state| state.armed = true);
         drop(evidence); // Only the native drainer owns the sender after arming.
-        retain_partial = true;
-        let response = client
+        match client
             .call("thread/delete", json!({"threadId": &thread_id}), deadline)
             .await
-            .map_err(|error| {
-                if error.code == ErrorCode::NativeNotDispatched
-                    || error.failure_where.as_deref()
-                        == Some("plugin.codex.native.response.method_not_found")
-                {
-                    retain_partial = false;
-                    delete_refused("Codex thread/delete did not dispatch a supported operation")
-                } else {
-                    // The supported server does not send any delete notices
-                    // with a negative application reply. Contradictory data is not proof.
-                    retain_partial = error.code != ErrorCode::NativeRejected;
-                    delete_unknown()
-                }
-            })?;
-        if !response.as_object().is_some_and(|body| body.is_empty()) {
-            retain_partial = false;
-            return Err(delete_unknown());
+        {
+            Ok(body) if body.as_object().is_some_and(|body| body.is_empty()) => {}
+            // The reply may be lost after the effect. Reconcile only from
+            // this request's pinned notification stream, never a second delete.
+            Err(error) if error.code == ErrorCode::Unknown => {}
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                return Err(delete_refused("Codex thread/delete was not dispatched"));
+            }
+            Err(error)
+                if error.failure_where.as_deref()
+                    == Some("plugin.codex.native.response.method_not_found") =>
+            {
+                return Err(delete_refused("Codex thread/delete is unsupported"));
+            }
+            // A malformed acknowledgement or explicit rejection contradicts
+            // any delete notices. Do not use them to settle this operation.
+            _ => return Err(delete_unknown()),
         }
-        // On rust-v0.175.0 the required root notice is sent after its
-        // descendants. Absence from the observed set is never proof.
-        let state = timeout_at(
+        // On rust-v0.175.0 the root notice follows the descendants. Even
+        // on EOF or timeout, inspect the final set only after draining.
+        let _ = timeout_at(
             deadline,
             notices.wait_for(|state| state.invalid || state.ids.contains(&thread_id)),
         )
-        .await
-        .map_err(|_| delete_unknown())?
-        .map_err(|_| delete_unknown())?;
-        if state.invalid {
-            return Err(delete_unknown());
-        }
+        .await;
         Ok(())
     }
     .await;
     let cleanup = finish_reader(&mut probe, Some(drainer)).await;
     let evidence = notices.borrow();
-    if evidence.invalid
-        || (result
-            .as_ref()
-            .is_err_and(|error| error.code == ErrorCode::NativeDeleteRefused)
-            && !evidence.ids.is_empty())
-    {
+    if evidence.invalid || (result.is_err() && !evidence.ids.is_empty()) {
         return Err(delete_unknown());
     }
-    let deleted = result.is_ok() && cleanup.is_ok();
-    if !deleted && (!retain_partial || evidence.ids.is_empty()) {
+    if evidence.ids.is_empty() {
         cleanup?;
         result?;
         return Err(delete_unknown());
@@ -706,7 +693,9 @@ pub(crate) async fn delete_thread(
     let deleted_native_refs: Vec<_> = evidence.ids.iter().cloned().collect();
     reject_secrets(&json!(&deleted_native_refs), metadata_secrets).map_err(|_| delete_unknown())?;
     Ok(eliot_plugin::protocol::NativeDeleteEvidence {
-        deleted,
+        deleted: cleanup.is_ok()
+            && *probe.stream_state().borrow() == StreamState::Closed
+            && evidence.ids.contains(&thread_id),
         deleted_native_refs,
     })
 }
@@ -1199,18 +1188,21 @@ pub(crate) fn pinned_launch_for_binding(
 ) -> Result<NativeLaunch> {
     let (_, root) = binding_paths(binding)?;
     let mut pinned = pinned_launch(launch, root)?;
-    pinned.environment.retain(|(name, _)| {
-        let name = name.to_string_lossy();
-        if cfg!(windows) {
-            !name.eq_ignore_ascii_case("CODEX_HOME")
-        } else {
-            name != "CODEX_HOME"
-        }
-    });
-    pinned.environment.push((
-        OsString::from("CODEX_HOME"),
-        OsString::from(eliot_core::display_path(&binding.home)),
-    ));
+    for (key, path) in [
+        ("CODEX_HOME", &binding.home),
+        ("CODEX_SQLITE_HOME", &binding.root),
+    ] {
+        pinned.environment.retain(|(name, _)| {
+            if cfg!(windows) {
+                !name.eq_ignore_ascii_case(std::ffi::OsStr::new(key))
+            } else {
+                name != key
+            }
+        });
+        pinned
+            .environment
+            .push((key.into(), eliot_core::display_path(path).into()));
+    }
     Ok(pinned)
 }
 
