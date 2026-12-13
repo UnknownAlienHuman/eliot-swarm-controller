@@ -3958,7 +3958,7 @@ target = "runtime.md"
 take = "Verify exact session and idle state with adapter-proven terminal evidence; unresolved native input stays fenced."
 why = "Codex and Muse use the existing helper during native session recovery."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse ResumePreflight verification after proven family exit. Preserve exact native session compatibility and avoid automatic reuse of unresolved native input.", refs = ["crates/eliot-plugin/src/resume.rs:25", "crates/eliot-plugin/src/resume.rs:62", "plugins/codex/src/host.rs:4801", "plugins/muse/src/host/history.rs:208"] }]
+edits = [{ stage = 6, what = "Reuse ResumePreflight verification after proven family exit. Preserve exact native session compatibility and avoid automatic reuse of unresolved native input.", refs = ["crates/eliot-plugin/src/resume.rs:25", "crates/eliot-plugin/src/resume.rs:62", "plugins/codex/src/host/readback.rs:283", "plugins/muse/src/host/history.rs:208"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/settle.rs"
@@ -5749,7 +5749,7 @@ take = "Preserve the callback initialization, native resume and compaction. Reco
 why = "read_effective_profile installs three ordinary tool callbacks at host.rs:931-950. Native compaction is dispatched at :1406."
 src = "checked"
 edits = [
-  { stage = 12, what = "P8d4: ordinary Claude acknowledges the exact command and turn; only matching terminal evidence settles the existing Store command. Retain duplicate control suppression and bounded queue readback. Owner and idle handling stay unchanged.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events.rs:924-936", "plugins/claude/src/events.rs:3677-3700", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host.rs:6492-6500"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
+  { stage = 12, what = "P8d4: ordinary Claude acknowledges the exact command and turn; only matching terminal evidence settles the existing Store command. Retain duplicate control suppression and bounded queue readback. Owner and idle handling stay unchanged.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events.rs:924-936", "plugins/claude/src/events.rs:3677-3700", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host/agent_commands.rs:1018-1027"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
   { stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] },
   { stage = 10, what = "Qualify the effective, explicitly selected native sandbox settings through the existing launch and readback. Check the shell protection separately from file tools, hooks and MCP.", refs = ["plugins/claude/src/host.rs:2105", "plugins/claude/src/host.rs:2197-2217"], symbols = ["launch_session"] },
 ]
@@ -5898,21 +5898,30 @@ path = "plugins/codex/src/host.rs"
 fate = "keep"
 stage = 8
 target = "plugins/codex.md"
+take = "Keep the Codex host entry points and sibling readback exports."
+why = "The host wires the nested Codex adapter modules into the existing plugin API."
+src = "checked"
+
+[[entry]]
+path = "plugins/codex/src/host/"
+fate = "keep"
+stage = 8
+target = "plugins/codex.md"
 take = "Extend the authenticated Task Runtime for qualified callbacks and current context. Keep existing prompt, scoped turn control and explicit compact readback."
-why = "The managed Task adapter publishes scoped facts at host.rs:858 and :1418. Revision acknowledgement starts at :2905; ordinary explicit compact starts at :4856."
+why = "The nested host modules retain scoped Task facts, revision handling, turn control and Agent compaction."
 src = "checked"
 edits = [
-  { stage = 12, what = "Move legacy polling and attach preflight onto scoped source receipts and bounded inventory. Keep managed Runtime identity checks before reading or attaching.", refs = ["plugins/codex/src/host.rs:1749", "plugins/codex/src/host.rs:2345", "plugins/codex/src/host.rs:2357"], symbols = ["Option::poll_live", "crate::observe::validate_attach_binding", "crate::observe::validate_attach_preparation"] },
-  { stage = 8, what = "Qualify Task callbacks on the existing Runtime and restore current context at a safe revision boundary. Keep the native turn-control and ordinary Agent compaction receipts.", refs = ["plugins/codex/src/host.rs:858","plugins/codex/src/host.rs:1418","plugins/codex/src/host.rs:2905","plugins/codex/src/host.rs:3098","plugins/codex/src/host.rs:4856"], symbols = ["serve_task_facts","task_revision_changed","task_turn_control","compact_command"] },
+  { stage = 12, what = "Move legacy polling and attach preflight onto scoped source receipts and bounded inventory. Keep managed Runtime identity checks before reading or attaching.", symbols = ["Option::poll_live", "crate::observe::validate_attach_binding", "crate::observe::validate_attach_preparation"] },
+  { stage = 8, what = "Qualify Task callbacks on the existing Runtime and restore current context at a safe revision boundary. Keep the native turn-control and ordinary Agent compaction receipts.", refs = ["plugins/codex/src/host/readers.rs:24", "plugins/codex/src/host/task_facts.rs:44", "plugins/codex/src/host/task_input.rs:37", "plugins/codex/src/host/task_input.rs:164", "plugins/codex/src/host/agent_commands.rs:63"], symbols = ["serve_task_facts","task_revision_changed","task_turn_control","compact_command"] },
   { stage = 3, what = "Observe native events and verified process-family activity for Task and Agent turns; commit a stalled-turn receipt through the source journal.", symbols = ["serve_task_facts", "commit_task_notification"] },
-  { stage = 12, what = "use crate::{observe...} (host.rs:2) и attach наблюдателя сессии (host.rs:929-985) отключаются на этапе 12" },
-  { stage = 2, what = "Adapt the Codex start boundary for a fenced Task start and a receipt tied to the same op_id and Attempt. Preserve native Agent starts and reuse process custody and readback.", refs = ["plugins/codex/src/host.rs:1758", "plugins/codex/src/host.rs:1125", "plugins/codex/src/host.rs:1851", "plugins/codex/src/host.rs:2074", "plugins/codex/src/host.rs:1999"], symbols = ["CodexPlugin::start", "validate_start", "continue_start", "dispatch_thread_start"] },
-  { stage = 3, what = "Replace the Task-only notification drain with authenticated native lifecycle, tool and usage evidence. Provision the Task business endpoint without enabling existing Owner MCP credentials or trusting environment labels.", refs = ["plugins/codex/src/host.rs:1214-1221", "plugins/codex/src/host.rs:1249-1302", "plugins/codex/src/host.rs:1310-1345", "plugins/codex/src/host.rs:1440-1457"], symbols = ["task_start"] },
-  { stage = 6, what = "Replace retained Stage 3 pending batch files with journal frames after old work drains. Preserve native session resume, safe-boundary credential rotation and the distinct authenticated source.", refs = ["plugins/codex/src/host.rs:1083", "plugins/codex/src/host.rs:1992"] },
-  { stage = 7, what = "Retain the exact native.turn_evidence source for original-turn readback.", refs = ["plugins/codex/src/host.rs:1407"], symbols = ["crate::history::read"] },
-  { stage = 12, what = "Keep Codex notifications on the Codex native client. The scanner matches notify by name against the Antigravity client.", refs = ["plugins/codex/src/host.rs:4599"], symbols = ["NativeClient::notify"] },
-  { stage = 12, what = "Replace the in-host Codex session watcher with bounded read-only session inventory and observation. Keep managed runtime source receipts on the shared path.", refs = ["plugins/codex/src/host.rs:2", "plugins/codex/src/host.rs:1711", "plugins/codex/src/host.rs:1725", "plugins/codex/src/host.rs:2346", "plugins/codex/src/host.rs:2347"], symbols = ["crate::observe", "crate::observe::ObserverSession", "crate::observe::ObserverSession::live_poll_enabled", "ObserverSession::poll_live", "crate::observe::failed_attach_result", "crate::observe::ObserverSession::attach"] },
-  { stage = 12, what = "P1b: retain the exact Task native subject immediately after thread/start, through later hook/MCP readiness failures. task_start_readback must expose it or confirmed cleanup. The daemon already holds process identity; this is not a proved process leak. Reuse the existing start owner.", refs = ["plugins/codex/src/host.rs:2849-2864", "plugins/codex/src/host.rs:3223-3320", "plugins/codex/src/host.rs:3396-3412"] },
+  { stage = 12, what = "use crate::{observe...} и attach наблюдателя сессии отключаются на этапе 12" },
+  { stage = 2, what = "Adapt the Codex start boundary for a fenced Task start and a receipt tied to the same op_id and Attempt. Preserve native Agent starts and reuse process custody and readback.", refs = ["plugins/codex/src/host/task_start.rs:237", "plugins/codex/src/host/agent_start.rs:25", "plugins/codex/src/host/plan.rs:298", "plugins/codex/src/host/agent_start.rs:129", "plugins/codex/src/host/agent_start.rs:369"], symbols = ["CodexPlugin::start", "validate_start", "continue_start", "dispatch_thread_start"] },
+  { stage = 3, what = "Replace the Task-only notification drain with authenticated native lifecycle, tool and usage evidence. Provision the Task business endpoint without enabling existing Owner MCP credentials or trusting environment labels.", refs = ["plugins/codex/src/host/task_start.rs:494", "plugins/codex/src/host/task_start.rs:738-772", "plugins/codex/src/host/task_facts.rs:63", "plugins/codex/src/host/task_facts.rs:477"], symbols = ["task_start"] },
+  { stage = 6, what = "Replace retained Stage 3 pending batch files with journal frames after old work drains. Preserve native session resume, safe-boundary credential rotation and the distinct authenticated source.", refs = ["plugins/codex/src/host/task_facts.rs:685", "plugins/codex/src/host/task_facts.rs:744"] },
+  { stage = 7, what = "Retain the exact native.turn_evidence source for original-turn readback.", refs = ["plugins/codex/src/host/dispatch.rs:501"], symbols = ["crate::history::read"] },
+  { stage = 12, what = "Keep Codex notifications on the Codex native client. The scanner matches notify by name against the Antigravity client.", refs = ["plugins/codex/src/host/native_setup.rs:260"], symbols = ["NativeClient::notify"] },
+  { stage = 12, what = "Replace the in-host Codex session watcher with bounded read-only session inventory and observation. Keep managed runtime source receipts on the shared path.", symbols = ["crate::observe", "crate::observe::ObserverSession", "crate::observe::ObserverSession::live_poll_enabled", "ObserverSession::poll_live", "crate::observe::failed_attach_result", "crate::observe::ObserverSession::attach"] },
+  { stage = 12, what = "P1b: retain the exact Task native subject immediately after thread/start, through later hook/MCP readiness failures. task_start_readback must expose it or confirmed cleanup. The daemon already holds process identity; this is not a proved process leak. Reuse the existing start owner.", refs = ["plugins/codex/src/host/task_start.rs:257-259", "plugins/codex/src/host/task_start.rs:674-715", "plugins/codex/src/host/task_start.rs:800-811"] },
 ]
 
 [[entry]]
