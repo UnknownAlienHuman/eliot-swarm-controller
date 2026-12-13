@@ -81,17 +81,86 @@ pub(super) fn release_deleted_checkout_owners_tx(
             .query_row([key.as_ref()], |row| row.get(0))
             .optional()
             .map_err(sql_error!())?;
-        if root.is_some_and(|root| core::workspace_path_key(&root) == key) {
-            release
-                .execute(params![
-                    key.as_ref(),
-                    parse_agent_id(&agent.id)?,
-                    agent.generation
-                ])
-                .map_err(sql_error!())?;
-        }
+        let owner = parse_agent_id(&agent.id)?;
+        let key = match root {
+            Some(root) if core::workspace_path_key(&root) == key => key,
+            Some(_) => continue,
+            None => {
+                let Some(key) = proven_legacy_checkout_key_tx(tx, agent, owner, workspace)? else {
+                    continue;
+                };
+                key.into()
+            }
+        };
+        release
+            .execute(params![key.as_ref(), owner, agent.generation])
+            .map_err(sql_error!())?;
     }
     Ok(())
+}
+
+/// A nested cwd can have a root-keyed fence. Only one rejected Owner switch
+/// and its applied Stop in this deletion may bind that cwd to a settled root.
+fn proven_legacy_checkout_key_tx(
+    tx: &Transaction<'_>,
+    agent: &Agent,
+    owner: i64,
+    cwd: &str,
+) -> Result<Option<String>> {
+    let candidates: Vec<(String, String, String)> = tx
+        .prepare_cached(
+            "SELECT fence.checkout_key, fence.checkout_root, parent.id
+             FROM switch_checkout_owners fence
+             JOIN commands stop ON stop.target=fence.agent AND stop.generation=fence.generation
+             JOIN deleted_commands selected_stop ON selected_stop.id=stop.id
+             JOIN commands parent ON parent.id=stop.parent_command
+             JOIN deleted_commands selected_parent ON selected_parent.id=parent.id
+             WHERE fence.agent=?1 AND fence.generation=?2 AND fence.switch_command IS NULL
+               AND stop.verb='stop' AND stop.link_kind='switch' AND stop.ordinal=3 AND stop.state='applied'
+               AND parent.method='swarm.switch' AND parent.verb='switch' AND parent.target IS NULL
+               AND parent.principal='owner' AND parent.state='rejected'
+               AND json_extract(parent.args,'$.from')=?3
+               AND json_extract(parent.args,'$.from_generation')=?2
+               AND json_extract(parent.args,'$.switch_source_stop_command')=stop.id
+               AND json_extract(parent.args,'$.switch_source_checkout')=?4
+               AND json_extract(parent.args,'$.switch_source_checkout_root')=fence.checkout_root
+               AND json_extract(parent.args,'$.switch_source_checkout_key')=fence.checkout_key
+               AND NOT EXISTS (SELECT 1 FROM agent_successors successor
+                               WHERE successor.agent=?1 AND successor.generation=?2)
+             LIMIT 2",
+        )
+        .map_err(sql_error!())?
+        .query_map(params![owner, agent.generation, agent.id, cwd], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    let [(key, root, parent)] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    if !std::path::Path::new(root).is_absolute()
+        || !std::path::Path::new(cwd).is_absolute()
+        || core::workspace_path_key(root) != key.as_str()
+        || !workspace::managed_path_contains(root, cwd)
+        || !capacity::has_owned_exit_and_reader_drain_tx(tx, owner, agent.generation)?
+    {
+        return Ok(None);
+    }
+    match require_retained_switch_source_exit(tx, parent) {
+        Ok(()) => Ok(Some(key.clone())),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::SourceIntegrity
+                    | ErrorCode::ProcessCustodyUnproven
+                    | ErrorCode::NotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub type SwitchLiveCheckout = (String, i64, String, String);
