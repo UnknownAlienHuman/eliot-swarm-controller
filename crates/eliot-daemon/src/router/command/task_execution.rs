@@ -34,11 +34,6 @@ use ulid::Ulid;
 mod cloud;
 
 const BATCH: usize = 32;
-/// Concurrent Task dispatch workers. A check run holds its worker for the
-/// whole build, so a small pool stopped every other admission (reviewers,
-/// claims, runtime starts) while checks ran. Account and Route capacity bound
-/// the real work; this only keeps the controller's own task set finite.
-const DISPATCH_LIMIT: usize = 64;
 const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
 
@@ -132,26 +127,16 @@ impl Router {
                 return Ok(());
             }
             let mut in_flight = HashMap::new();
-            let mut controls = 0;
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
-                controls += usize::from(dispatch.control());
             }
             let excluded = queue.keys.union(&deferred).cloned().collect();
-            let control_capacity = controls < DISPATCH_LIMIT;
-            let work_capacity = workers.len() - controls < DISPATCH_LIMIT;
             // The deadline only enqueues a Task. Reconciliation checks the
             // current journal and Task state before admitting or dispatching it.
             let readers = self.inner.projection_readers.clone();
             let (in_flight, deadline) = tokio::task::spawn_blocking(move || {
                 let deadline = readers.read(|store| {
-                    store.next_task_controller_deadline(
-                        now_ms(),
-                        &in_flight,
-                        &excluded,
-                        work_capacity,
-                        control_capacity,
-                    )
+                    store.next_task_controller_deadline(now_ms(), &in_flight, &excluded)
                 })?;
                 Ok::<_, Error>((in_flight, deadline))
             })
@@ -221,11 +206,11 @@ impl Router {
                     if deferred.contains(&key) {
                         continue;
                     }
-                    let admit = work_capacity && !in_flight.contains_key(&key);
+                    let admit = !in_flight.contains_key(&key);
                     match self.reconcile_task(&key, admit, bus).await {
                         Ok(Some(dispatch)) => {
                             let available = if dispatch.control() {
-                                control_capacity && !in_flight.get(&key).copied().unwrap_or_default()
+                                !in_flight.get(&key).copied().unwrap_or_default()
                             } else { admit };
                             if !available {
                                 waiting.push(key);

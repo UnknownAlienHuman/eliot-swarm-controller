@@ -4715,8 +4715,6 @@ pub(super) mod runtime {
             now: i64,
             in_flight: &std::collections::HashMap<String, bool>,
             queued_or_deferred: &std::collections::HashSet<String>,
-            work_capacity: bool,
-            control_capacity: bool,
         ) -> Result<Option<(String, i64)>> {
             self.ensure_committed_reads()?;
             self.connection.prepare_cached(
@@ -4731,7 +4729,7 @@ pub(super) mod runtime {
                         JOIN json_each(r.receipt,'$.claim_blockers') b
                         WHERE (t.status='ready' OR t.held_reason='gate:claim') AND t.mode='direct'
                           AND json_extract(r.receipt,'$.task.rev')=t.rev
-                             AND ?4 AND t.id NOT IN (SELECT key FROM json_each(?2))
+                             AND t.id NOT IN (SELECT key FROM json_each(?2))
                     ),
                     deadlines AS (
                         SELECT task_id,deadline FROM ({TASK_CLAIM_EXPIRATIONS})
@@ -4744,25 +4742,23 @@ pub(super) mod runtime {
                           WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
                             AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
                          UNION ALL SELECT task_id,deadline FROM dispatch WHERE
-                           CASE WHEN control THEN ?6 ELSE ?4 AND task_id NOT IN (SELECT key FROM json_each(?2)) END
-                        UNION ALL SELECT task_id,deadline FROM infra_probes WHERE ?4 AND closed AND deadline IS NOT NULL
+                           control OR task_id NOT IN (SELECT key FROM json_each(?2))
+                        UNION ALL SELECT task_id,deadline FROM infra_probes WHERE closed AND deadline IS NOT NULL
                            AND task_id NOT IN (SELECT key FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM local_infra_retries
                            WHERE task_id NOT IN (SELECT key FROM json_each(?2))
-                        UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
+                        UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK}
                            AND t.id NOT IN (SELECT key FROM json_each(?2))
-                        UNION ALL SELECT task_id,deadline FROM ({}) WHERE ?6
-                             AND task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
+                        UNION ALL SELECT task_id,deadline FROM ({}) WHERE task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})
-                          WHERE ?4
-                           AND task_id NOT IN (SELECT key FROM json_each(?2))
+                          WHERE task_id NOT IN (SELECT key FROM json_each(?2))
                     )
                     SELECT task_id,deadline FROM deadlines
-                    WHERE task_id NOT IN (SELECT value FROM json_each(?5))
+                    WHERE task_id NOT IN (SELECT value FROM json_each(?4))
                     ORDER BY deadline,task_id LIMIT 1", detector::task_detector_steer_dispatch_sql())
             ).map_err(sql_error!())?.query_row(
                  params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
-                     work_capacity, encode_runtime_json(queued_or_deferred)?, control_capacity],
+                     encode_runtime_json(queued_or_deferred)?],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(sql_error!())
         }
