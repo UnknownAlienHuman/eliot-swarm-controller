@@ -4378,6 +4378,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/store/"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Connection setup, SQLite pragmas, commit handling and the Store reads and writes re-exported by the crate root."
+why = "These modules split the original Store implementation by responsibility under the same writer."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/lib.rs"
 fate = "keep"
 stage = 9

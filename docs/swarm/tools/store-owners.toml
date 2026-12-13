@@ -67,7 +67,7 @@ callers = ["src/router/wake.rs"]
 
 [[table]]
 name = "agents"
-owner = "src/lib.rs"
+owner = "src/store/agents.rs"
 legacy_writers = []
 callers = [
     "src/daemon.rs",
@@ -243,7 +243,7 @@ callers = [
 
 [[table]]
 name = "commands"
-owner = "src/lib.rs"
+owner = "src/store/commands.rs"
 legacy_writers = []
 callers = [
     "src/daemon.rs",
@@ -313,7 +313,7 @@ callers = ["src/router.rs"]
 
 [[table]]
 name = "events"
-owner = "src/lib.rs"
+owner = "src/store/events.rs"
 legacy_writers = []
 callers = [
     "src/automation.rs",
@@ -725,7 +725,7 @@ callers = ["src/config/settings.rs"]
 
 [[table]]
 name = "source_owners"
-owner = "src/lib.rs"
+owner = "src/store/sources.rs"
 legacy_writers = []
 callers = ["src/monitor.rs"]
 
@@ -783,7 +783,7 @@ callers = [
 
 [[table]]
 name = "turn_insertion_sequence"
-owner = "src/lib.rs"
+owner = "src/store/turns.rs"
 legacy_writers = []
 callers = ["src/monitor.rs", "src/plugin_host/host/source_intake.rs", "src/router/command_verbs.rs"]
 
@@ -867,7 +867,7 @@ callers = ["src/router/task_records.rs"]
 
 [[table]]
 name = "turns"
-owner = "src/lib.rs"
+owner = "src/store/turns.rs"
 legacy_writers = []
 callers = [
     "src/monitor.rs",
@@ -936,13 +936,13 @@ callers = [
 
 [[table]]
 name = "external_call_id_policy"
-owner = "src/lib.rs"
+owner = "src/store/receipts.rs"
 legacy_writers = []
 callers = ["src/maintenance.rs", "src/router.rs", "src/router/config_ops.rs"]
 
 [[table]]
 name = "writes"
-owner = "src/lib.rs"
+owner = "src/store/receipts.rs"
 legacy_writers = []
 callers = [
     "src/daemon.rs",
