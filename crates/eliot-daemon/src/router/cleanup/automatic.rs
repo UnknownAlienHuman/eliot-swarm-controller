@@ -9,12 +9,6 @@ const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
 const TRANSIENT_SCRATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
-fn transient_scratch_error(error: &Error) -> bool {
-    // canonical_root reports a missing checkout as Unavailable. Observe it
-    // like other refusals until the workspace changes, even on the first pass.
-    error.code == ErrorCode::Unavailable && error.message.as_str() != "workspace cannot be resolved"
-}
-
 #[derive(Default)]
 pub(in crate::router) struct AutomaticCleanupState {
     reported_observations: HashMap<String, ([u8; 32], Instant)>,
@@ -678,7 +672,8 @@ impl Router {
             .remove(&key);
         if previous
             .as_ref()
-            .is_some_and(|refusal| !refusal.observation.changed(&workspace))
+            .and_then(|refusal| refusal.observation.as_ref())
+            .is_some_and(|observation| !observation.changed(&workspace))
             && let Some(mut refusal) = previous
         {
             refusal.seen = true;
@@ -692,17 +687,21 @@ impl Router {
         let previous_diagnostic = previous.map(|refusal| refusal.diagnostic);
         let observation = TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
         let mut attempts = 0;
-        let outcome = loop {
+        let (outcome, observation) = loop {
             attempts += 1;
             let outcome = self
                 .inner
                 .workspaces
                 .reclaim_terminal_scratch(&workspace)
                 .await;
-            let retry = attempts <= TRANSIENT_SCRATCH_RETRIES
-                && outcome.as_ref().is_err_and(transient_scratch_error);
-            if !retry {
-                break outcome;
+            // Only the checkout itself is observed for restoration. The frozen
+            // source or its registry can recover without a checkout change.
+            let transient = outcome.as_ref().is_err_and(|error| {
+                error.code == ErrorCode::Unavailable
+                    && observation.root_stamp != Err(std::io::ErrorKind::NotFound)
+            });
+            if !transient || attempts > TRANSIENT_SCRATCH_RETRIES {
+                break (outcome, (!transient).then_some(observation));
             }
             tokio::time::sleep_until(Instant::now() + TRANSIENT_SCRATCH_RETRY_DELAY).await;
         };
@@ -713,30 +712,25 @@ impl Router {
             }
             Ok(None) => {}
             Err(error) => {
-                // Transient preflight failures stay out of the refusal map
-                // even after the retry: only proven persistent refusals earn
-                // change-based suppression.
-                if !transient_scratch_error(&error) {
-                    let diagnostic = (
-                        error.code.clone(),
-                        Sha256::digest(error.message.as_bytes()).into(),
+                let diagnostic = (
+                    error.code.clone(),
+                    Sha256::digest(error.message.as_bytes()).into(),
+                );
+                let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
+                self.inner
+                    .automatic_cleanup
+                    .lock_recover()
+                    .terminal_scratch_refusals
+                    .insert(
+                        key,
+                        TerminalScratchRefusal {
+                            seen: true,
+                            observation,
+                            diagnostic,
+                        },
                     );
-                    let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
-                    self.inner
-                        .automatic_cleanup
-                        .lock_recover()
-                        .terminal_scratch_refusals
-                        .insert(
-                            key,
-                            TerminalScratchRefusal {
-                                seen: true,
-                                observation,
-                                diagnostic,
-                            },
-                        );
-                    if repeated {
-                        return Ok(());
-                    }
+                if repeated {
+                    return Ok(());
                 }
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
@@ -975,16 +969,23 @@ impl Router {
 
 struct TerminalScratchRefusal {
     seen: bool,
-    observation: TerminalScratchObservation,
+    // Retryable failures retain only their diagnostic for log deduplication.
+    observation: Option<TerminalScratchObservation>,
     diagnostic: (ErrorCode, [u8; 32]),
 }
 
 #[cfg(windows)]
+type ScratchStamp = std::result::Result<(u64, u64, u32), std::io::ErrorKind>;
+#[cfg(not(windows))]
+type ScratchStamp = std::result::Result<(std::time::SystemTime, u64), std::io::ErrorKind>;
+
 struct TerminalScratchObservation {
     workspace_update: i64,
-    root_stamp: Option<(u64, u64, u32)>,
-    dot_git_stamp: Option<(u64, u64, u32)>,
+    root_stamp: ScratchStamp,
+    dot_git_stamp: ScratchStamp,
+    #[cfg(windows)]
     worktree: Option<crate::platform::windows::DirectoryChange>,
+    #[cfg(windows)]
     git_admin: Option<crate::platform::windows::DirectoryChange>,
 }
 
@@ -1027,23 +1028,16 @@ impl TerminalScratchObservation {
 
     // Windows subtree notifications omit the watched directory's own metadata.
     // The stamps also detect an absent or unavailable root being restored.
-    fn stamp(path: &Path) -> Option<(u64, u64, u32)> {
+    fn stamp(path: &Path) -> ScratchStamp {
         use std::os::windows::fs::MetadataExt;
 
-        let metadata = std::fs::symlink_metadata(path).ok()?;
-        Some((
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.kind())?;
+        Ok((
             metadata.creation_time(),
             metadata.last_write_time(),
             metadata.file_attributes(),
         ))
     }
-}
-
-#[cfg(not(windows))]
-struct TerminalScratchObservation {
-    workspace_update: i64,
-    root_stamp: Option<(std::time::SystemTime, u64)>,
-    dot_git_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 #[cfg(not(windows))]
@@ -1064,8 +1058,11 @@ impl TerminalScratchObservation {
             || self.dot_git_stamp != Self::stamp(&root.join(".git"))
     }
 
-    fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-        let metadata = std::fs::symlink_metadata(path).ok()?;
-        Some((metadata.modified().ok()?, metadata.len()))
+    fn stamp(path: &Path) -> ScratchStamp {
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.kind())?;
+        Ok((
+            metadata.modified().map_err(|error| error.kind())?,
+            metadata.len(),
+        ))
     }
 }
