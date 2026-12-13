@@ -141,6 +141,15 @@ fn current_agent_tree_tx(
     } else {
         "agent.delete"
     };
+    if archived != Some(false) {
+        let pending = cleanup::pending_native_only_agents(tx)?;
+        if let Some(agent) = members.iter().find(|id| pending.contains(id)) {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                format!("a{agent} has unsettled native descendants"),
+            ));
+        }
+    }
     let blocking_command_sql = format!(
         "SELECT c.id,c.state,c.generation FROM commands c WHERE c.target=?1
            AND (c.state IN ('accepted','queued','dispatched') OR (c.state='unknown' AND NOT ?2))
@@ -873,6 +882,7 @@ pub(crate) const CUSTODY_VISIBLE_STATES: &str = "'stopped','failed','lost'";
 pub(crate) fn default_list_custody_agents(connection: &Connection) -> Result<Vec<i64>> {
     use std::collections::BTreeSet;
     let mut agents = BTreeSet::new();
+    agents.extend(cleanup::pending_native_only_agents(connection)?);
     let mut statement = connection
         // Without planner statistics SQLite can scan the covering index over
         // every retained process, including exited ones.

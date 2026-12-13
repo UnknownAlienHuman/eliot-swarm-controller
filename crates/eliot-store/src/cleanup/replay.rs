@@ -99,6 +99,7 @@ impl AgentDeleteCleanup {
                 || item.artifact.id != outcome.artifact_id
                 || outcome.outcome != "removed"
                 || confirmed_native_effects(
+                    &item.artifact,
                     item.native_cascade.as_deref().unwrap_or_default(),
                     outcome,
                 )
@@ -108,6 +109,98 @@ impl AgentDeleteCleanup {
             }
         }
         Ok(())
+    }
+}
+
+impl Store {
+    /// Single-session maintenance cannot infer the outcome of a recursive
+    /// operation. Look up its original, still unresolved receipt instead.
+    pub fn pending_native_cleanup(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, CleanupApplyRequest, CleanupItemOutcome)>> {
+        let row: Option<(String,String,String)> = self.connection.query_row(
+            "SELECT p.principal,json_extract(p.body,'$.apply_request'),r.value
+             FROM cleanup_plans p JOIN writes w ON w.id=p.apply_id AND w.method='cleanup.apply'
+             CROSS JOIN json_each(w.result,'$.items') r
+             WHERE json_type(p.body,'$.apply_request')='object'
+               AND json_extract(r.value,'$.outcome')='unknown'
+               AND json_type(r.value,'$.native_cascade')='array'
+               AND (json_extract(r.value,'$.artifact_id')=?1 OR EXISTS(
+                  SELECT 1 FROM json_each(r.value,'$.native_cascade') c WHERE json_extract(c.value,'$.artifact.id')=?1))
+             LIMIT 1",
+            [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional().map_err(sql_error!())?;
+        row.map(|(principal, request, item)| {
+            Ok((
+                principal,
+                decode_typed_json(&request)?,
+                decode_typed_json(&item)?,
+            ))
+        })
+        .transpose()
+    }
+
+    pub fn reserve_native_recovery(
+        &mut self,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        plan: &CleanupPlan,
+        response: &CleanupApplyResponse,
+    ) -> Result<Option<Arc<Vec<String>>>> {
+        self.ensure_committed_reads()?;
+        if plan.items.is_empty()
+            || !response
+                .items
+                .iter()
+                .any(|r| r.outcome == "unknown" && r.native_cascade.is_some())
+        {
+            return Ok(None);
+        }
+        let valid: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cleanup_plans WHERE id=?1 AND apply_id=?2 AND principal=?3
+               AND assignment_binding IS ?4 AND json_extract(body,'$.apply_request')=?5)",
+            params![request.plan_id,request.id,principal,project_assignment::coordination_binding(&self.connection,principal)?,encode_json(request)?],
+            |row| row.get(0)
+        ).map_err(sql_error!())?;
+        if !valid
+            || response.plan_id != request.plan_id
+            || plan.plan_id != request.plan_id
+            || plan.items.len() != response.items.len()
+        {
+            return Ok(None);
+        }
+        let mut recover = false;
+        for (item, result) in plan.items.iter().zip(&response.items) {
+            if !item.artifact.workspace_native_session()
+                || result.outcome != "unknown"
+                || result.native_cascade.is_none()
+            {
+                continue;
+            }
+            if result.artifact_id != item.artifact.id
+                || item.native_cascade != result.native_cascade
+                || !request.selects(&result.artifact_id)
+                || item.verdict != "safe"
+                || item
+                    .native_cascade
+                    .iter()
+                    .flatten()
+                    .filter_map(|c| c.artifact.as_ref())
+                    .any(|a| !request.selects(&a.id))
+            {
+                return Err(native_cascade_custody_changed());
+            }
+            confirmed_native_effects(
+                &item.artifact,
+                item.native_cascade.as_deref().unwrap_or_default(),
+                result,
+            )?;
+            self.require_cleanup_attempt_idle(&item.artifact)?;
+            require_native_cascade_root(&self.connection, &item.artifact, result)?;
+            recover = true;
+        }
+        Ok(recover.then(|| self.track_cleanup_attempt(plan, response)))
     }
 }
 
@@ -165,6 +258,7 @@ pub(super) fn reconcile_worktrees(
             continue;
         }
         let settled = CleanupItemOutcome {
+            native_cascade: None,
             native_effects: Vec::new(),
             artifact_id: artifact.id.clone(),
             outcome: "removed".to_owned(),

@@ -47,7 +47,7 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };

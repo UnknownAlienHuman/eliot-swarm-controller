@@ -89,11 +89,11 @@ pub enum HttpOutcome {
 }
 
 /// Validated facts from one complete, unfiltered native session listing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ArchiveSessionInventory {
     pub target_present: bool,
-    pub has_children: bool,
-    pub session_count: usize,
+    /// Every row from the complete, unfiltered session listing.
+    pub sessions: Vec<SessionInfo>,
 }
 
 impl HttpOutcome {
@@ -461,14 +461,12 @@ impl OpenCodeHttp {
         let mut seen_ids = HashSet::new();
         let mut inventory = ArchiveSessionInventory {
             target_present: false,
-            has_children: false,
-            session_count: 0,
+            sessions: Vec::new(),
         };
 
         loop {
             let page = self.list_sessions(cursor.as_deref(), deadline).await?;
             for session in page.data {
-                inventory.session_count = inventory.session_count.saturating_add(1);
                 if verified_segment(&session.id).is_err() || !seen_ids.insert(session.id.clone()) {
                     return Err(Error::new(
                         ErrorCode::NativeReadback,
@@ -509,9 +507,7 @@ impl OpenCodeHttp {
                     }
                     inventory.target_present = true;
                 }
-                if session.parent_id.as_deref() == Some(session_id) {
-                    inventory.has_children = true;
-                }
+                inventory.sessions.push(session);
             }
 
             match page.cursor.next {
@@ -539,7 +535,7 @@ impl OpenCodeHttp {
     }
 
     /// `DELETE /api/session/{id}` removes the session and any child sessions.
-    /// The caller first proves the exact retained session has no children.
+    /// The caller first verifies all affected rows against the frozen subtree.
     /// `Ok(true)` is the native 204; `Ok(false)` is a native 404 that still
     /// requires complete-list confirmation.
     pub async fn delete_session(
@@ -1296,7 +1292,7 @@ fn readback_error(what: &str, response: &RawResponse) -> Error {
 /// Path segments carry only server-issued ids; anything else is refused
 /// before it can reach the URL. No byte was sent, so this is provably
 /// not dispatched, never unknown.
-fn verified_segment(segment: &str) -> std::result::Result<&str, HttpOutcome> {
+pub(crate) fn verified_segment(segment: &str) -> std::result::Result<&str, HttpOutcome> {
     if segment.trim().is_empty()
         || segment.len() > 256
         || !segment

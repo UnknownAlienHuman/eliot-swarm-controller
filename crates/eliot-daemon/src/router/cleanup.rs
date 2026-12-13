@@ -38,9 +38,9 @@ use inventory::{
 };
 pub(super) use inventory::{prepare_chat_root, swarm_preparation_failure};
 use native::{
-    before_native_cascade_dispatch, frozen_archive_profile, frozen_delete_profile,
-    native_archive_supported, native_delete_supported, native_session_artifact,
-    native_session_reference, swarm_created_session_agent,
+    before_native_cascade_dispatch, frozen_session_profile, native_archive_supported,
+    native_delete_supported, native_session_artifact, native_session_reference,
+    swarm_created_session_agent,
 };
 pub(super) use native::{native_session_custody, needs_owner_native_subtree};
 #[cfg(windows)]

@@ -10443,6 +10443,7 @@ impl Store {
         native_scope: &str,
         native_ref: &str,
     ) -> Result<()> {
+        crate::cleanup::require_native_cleanup_unreserved(connection, native_scope, native_ref)?;
         let managed: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope=?1 AND native_ref=?2)

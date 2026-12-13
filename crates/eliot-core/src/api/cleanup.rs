@@ -147,6 +147,12 @@ pub struct ArtifactView {
 }
 
 impl ArtifactView {
+    pub fn workspace_native_session(&self) -> bool {
+        self.kind == ArtifactKind::NativeSession
+            && super::HarnessCapabilities::of(&self.purpose).native_archive
+                == Some(super::harness::NativeArchiveBinding::Workspace)
+    }
+
     /// Directory classes discovered under an exact generation's owned root.
     pub fn is_owned_cleanup_child(&self) -> bool {
         (self.kind == ArtifactKind::Build && self.purpose == SWARM_CARGO_TARGET_ARTIFACT_PURPOSE)
@@ -529,8 +535,7 @@ pub struct CleanupCandidate {
     /// ordinary planned tip and cannot dispatch removal from this candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_retirement: Option<StoppedWorktreeRetirement>,
-    /// Existing child artifact custody reserved with an explicit Owner root
-    /// deletion. None is no verified delegation to perform a cascade.
+    /// Exact collateral subjects. None grants no recursive deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_cascade: Option<Vec<CleanupNativeChild>>,
     pub bytes: Option<u64>,
@@ -663,7 +668,11 @@ pub struct CleanupItemOutcome {
     pub artifact_id: String,
     pub outcome: String,
     pub reason: Option<String>,
-    /// Exact retained child native references proved by this operation;
+    /// Original recursive effect, including children with no ledger row.
+    /// Absence on a legacy receipt grants no recovery authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_cascade: Option<Vec<CleanupNativeChild>>,
+    /// Proved native references, including the workspace root when absent.
     /// missing IDs are not successful (they stay unknown on a partial effect).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_effects: Vec<String>,

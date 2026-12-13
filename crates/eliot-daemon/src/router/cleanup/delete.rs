@@ -99,7 +99,44 @@ impl Router {
     ) -> Result<CleanupPlan> {
         let mut items = Vec::new();
         for agent in agents {
-            if let Some(artifact) = self.agent_delete_session(agent).await? {
+            let mut sessions: Vec<_> = self
+                .agent_delete_session(agent)
+                .await?
+                .into_iter()
+                .collect();
+            if swarm_created_session_agent(agent)
+                && agent.state.is_terminal()
+                && native_delete_supported(&agent.harness)
+                && !needs_owner_native_subtree(agent)
+            {
+                let store = self.inner.store.lock().await;
+                sessions = store.native_cleanup_history(agent)?;
+                for (scope, reference) in store.agent_native_sessions(&agent.id)? {
+                    if store
+                        .known_native_session_artifact(
+                            &agent.id,
+                            &format!("native:{scope}:{reference}"),
+                        )?
+                        .is_none()
+                    {
+                        return Err(Error::new(
+                            ErrorCode::NativeScopeUnverified,
+                            "retained session history lacks artifact custody",
+                        ));
+                    }
+                }
+            }
+            for artifact in sessions {
+                if items.iter().any(|item: &CleanupCandidate| {
+                    item.native_cascade.iter().flatten().any(|child| {
+                        child
+                            .artifact
+                            .as_ref()
+                            .is_some_and(|row| row.id == artifact.id)
+                    })
+                }) {
+                    continue;
+                }
                 let delete = agent.state.is_terminal() && native_delete_supported(&agent.harness);
                 let native_cascade = if needs_owner_native_subtree(agent) {
                     if !native_subtree {
@@ -122,7 +159,7 @@ impl Router {
                 } else {
                     None
                 };
-                items.push(CleanupCandidate {
+                let mut item = CleanupCandidate {
                     native_cascade,
                     stopped_retirement: None,
                     artifact,
@@ -135,7 +172,9 @@ impl Router {
                     }
                     .to_owned(),
                     detail: None,
-                });
+                };
+                self.prepare_native_cleanup("owner", &mut item).await?;
+                items.push(item);
             }
 
             if let Some(mut artifact) = self.agent_delete_worktree(agent).await? {
@@ -290,11 +329,13 @@ impl Router {
                     "native session custody is absent",
                 )
             })?;
-        if agent.state.is_terminal() && native_delete_supported(&agent.harness) {
-            frozen_delete_profile(agent, &artifact)?;
-        } else {
-            frozen_archive_profile(agent, &artifact)?;
+        if artifact.state != "registered" {
+            return Err(Error::new(
+                ErrorCode::NativeDeleteRefused,
+                "native custody is unresolved",
+            ));
         }
+        frozen_session_profile(agent, &artifact)?;
         Ok(Some(artifact))
     }
 

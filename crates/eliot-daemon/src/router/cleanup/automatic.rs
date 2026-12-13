@@ -918,18 +918,13 @@ impl Router {
         // effect settles. Only the admission transition needs the writer.
         let (_worker, _attempt, plan, mut response) = {
             let mut store = self.inner.store.lock().await;
-            self.check_cleanup_admission()?;
+            let worker = self.claim_cleanup_worker(&request.id)?;
             let (plan, response, attempt) =
                 store.begin_automatic_cleanup_apply(&request, now_ms())?;
             let Some(attempt) = attempt else {
                 return Ok(Some(response));
             };
-            (
-                self.claim_cleanup_worker(&request.id),
-                attempt,
-                plan,
-                response,
-            )
+            (worker, attempt, plan, response)
         };
         self.apply_cleanup_artifacts(
             "owner",

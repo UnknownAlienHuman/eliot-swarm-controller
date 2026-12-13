@@ -277,6 +277,17 @@ pub struct ProfileStoreParams {
 pub struct NativeArchiveParams {
     pub profile: Value,
     pub native_ref: String,
+    /// Request the exact transitive native subtree in session presence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subtree_inventory: bool,
+    /// Exact descendants authorized for a recursive OpenCode archive.
+    /// `Some(vec![])` authorizes the root only; `None` grants no subtree
+    /// authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_descendants: Option<Vec<String>>,
+    /// Evidence already settled by this apply. A reappearing ID is a conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_absent: Vec<String>,
     /// Read-only verification of an already retired, empty legacy store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_retired_store: bool,

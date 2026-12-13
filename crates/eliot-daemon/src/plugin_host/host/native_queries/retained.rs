@@ -1,16 +1,20 @@
 //! Exact retained native session metadata and archive operations.
 use super::*;
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq)]
 enum SessionQuery {
     Archive,
     Retired,
     Presence,
+    Inventory,
+    Subtree(Vec<String>, Vec<String>),
 }
 
 #[derive(Default)]
 struct SessionProof {
     present: Option<bool>,
+    descendants: Vec<String>,
+    deletion: Option<NativeDeleteEvidence>,
     retired: Option<RetiredNativeStore>,
 }
 
@@ -34,6 +38,40 @@ impl PluginHost {
                 "Native presence proof is missing",
             )
         })
+    }
+
+    pub(crate) async fn native_subtree_inventory(
+        &self,
+        agent: &eliot_core::Agent,
+        root: &str,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .run_native_archive(
+                agent.profile_snapshot.clone(),
+                root,
+                agent,
+                SessionQuery::Inventory,
+            )
+            .await?
+            .descendants)
+    }
+
+    pub(crate) async fn archive_native_subtree(
+        &self,
+        agent: &eliot_core::Agent,
+        root: &str,
+        descendants: Vec<String>,
+        confirmed: &[String],
+    ) -> Result<NativeDeleteEvidence> {
+        self.run_native_archive(
+            agent.profile_snapshot.clone(),
+            root,
+            agent,
+            SessionQuery::Subtree(descendants, confirmed.to_vec()),
+        )
+        .await?
+        .deletion
+        .ok_or_else(|| Error::new(ErrorCode::Unknown, "native subtree evidence missing"))
     }
 
     /// Archive one terminal native session through the harness's own
@@ -174,6 +212,15 @@ impl PluginHost {
             // its native process to start. Codex pins its store through the
             // frozen binding inside the profile.
             let request = NativeArchiveParams {
+                subtree_inventory: query == SessionQuery::Inventory,
+                confirmed_absent: match &query {
+                    SessionQuery::Subtree(_, ids) => ids.clone(),
+                    _ => Vec::new(),
+                },
+                expected_descendants: match &query {
+                    SessionQuery::Subtree(ids, _) => Some(ids.clone()),
+                    _ => None,
+                },
                 verify_retired_store: query == SessionQuery::Retired,
                 target_environment: Some(if workspace_bound {
                     environment
@@ -191,7 +238,7 @@ impl PluginHost {
             let request = serde_json::to_value(&request).map_err(|_| {
                 Error::new(ErrorCode::Invalid, "native.archive params cannot encode")
             })?;
-            if query == SessionQuery::Presence {
+            if matches!(query, SessionQuery::Presence | SessionQuery::Inventory) {
                 const METHOD: &str = "native.session_presence";
                 let value = reader.client.call(METHOD, request.clone()).await?;
                 reject_reserved_metadata(&value, &metadata_secrets, METHOD)?;
@@ -206,7 +253,17 @@ impl PluginHost {
                 }
                 return Ok(SessionProof {
                     present: value["present"].as_bool(),
-                    retired: None,
+                    descendants: if query == SessionQuery::Inventory {
+                        serde_json::from_value(value["descendants"].clone()).map_err(|_| {
+                            Error::new(
+                                ErrorCode::NativeScopeUnverified,
+                                "native subtree inventory missing",
+                            )
+                        })?
+                    } else {
+                        Vec::new()
+                    },
+                    ..SessionProof::default()
                 });
             }
             archive_dispatched = true;
@@ -221,6 +278,31 @@ impl PluginHost {
                         "native.archive result is malformed",
                     )
                 })?;
+            if let SessionQuery::Subtree(expected, _) = &query {
+                let refs: Vec<String> =
+                    serde_json::from_value(value["deleted_native_refs"].clone()).map_err(|_| {
+                        Error::new(ErrorCode::Unknown, "missing native subtree readback")
+                    })?;
+                let unique: HashSet<_> = refs.iter().collect();
+                if unique.len() != refs.len()
+                    || refs
+                        .iter()
+                        .any(|id| Some(id) != agent.native_ref.as_ref() && !expected.contains(id))
+                    || (archived && refs.len() != expected.len() + 1)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "native subtree readback differs",
+                    ));
+                }
+                return Ok(SessionProof {
+                    deletion: Some(NativeDeleteEvidence {
+                        deleted: archived,
+                        deleted_native_refs: refs,
+                    }),
+                    ..SessionProof::default()
+                });
+            }
             if !archived {
                 return Err(Error::new(
                     ErrorCode::NativeArchiveFailed,
@@ -236,8 +318,8 @@ impl PluginHost {
                 })?;
                 return serde_json::from_value(proof)
                     .map(|proof| SessionProof {
-                        present: None,
                         retired: Some(proof),
+                        ..SessionProof::default()
                     })
                     .map_err(|_| {
                         Error::new(
@@ -254,7 +336,10 @@ impl PluginHost {
         };
         let result = result.map_err(|error| {
             let refused = workspace_bound && error.code == ErrorCode::NativeArchiveRefused;
-            let error = if archive_dispatched && !refused && query == SessionQuery::Archive {
+            let error = if archive_dispatched
+                && !refused
+                && matches!(query, SessionQuery::Archive | SessionQuery::Subtree(..))
+            {
                 Error::new(
                     ErrorCode::Unknown,
                     "native.archive may have taken effect; no replay",

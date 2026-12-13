@@ -5,7 +5,7 @@ const ARCHIVE_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_s
 
 /// Total bound for one `native.archive` reader dispatch: the owned reader
 /// server spawn/readiness, the store-scope proof, one session read, exhaustive
-/// childless-list preflight, one DELETE and complete post-delete readback. The
+/// inventory, bounded subtree removal and complete readback. The
 /// shutdown share below is reserved after it, and the pair fits inside the
 /// daemon's 25 s reader deadline; cancellation kills the helper and never replays.
 const ARCHIVE_ENVELOPE: std::time::Duration = std::time::Duration::from_secs(18);
@@ -62,7 +62,7 @@ impl OpenCodePlugin {
                 Error::new(
                     ErrorCode::Unknown,
                     format!(
-                        "OpenCode complete childless-list proof failed ({}); no replay",
+                        "OpenCode complete session inventory failed ({}); no replay",
                         error.message
                     ),
                 )
@@ -81,8 +81,7 @@ impl OpenCodePlugin {
     /// instance runs a short-lived owned server on the exact retained per-Agent
     /// store and directory, proves that store derives the retained native scope,
     /// and proves the exact target's presence against a complete inventory.
-    /// An absent target is already archived; a present target with native
-    /// children is refused because OpenCode DELETE recursively removes them.
+    /// Recursive removal requires the exact authorized subtree.
     /// The stopped isolated reader has no live Agent turn. Raw store files are
     /// never touched.
     pub(super) async fn native_archive(&self, raw: &Value, read_only: bool) -> Result<Value> {
@@ -175,7 +174,9 @@ impl OpenCodePlugin {
         secrets.push(initialized.credential.clone());
         let mut server = OwnedServer::spawn_archive_reader(
             ArchiveServerLaunch {
-                presence_only: read_only,
+                // Subtree cleanup must pin the database resolved from the
+                // retained selectors before serve can create or switch one.
+                presence_only: read_only || params.expected_descendants.is_some(),
                 program: OsString::from(program),
                 workspace: PathBuf::from(workspace),
                 instance_dir: PathBuf::from(&initialized.instance_dir),
@@ -194,23 +195,44 @@ impl OpenCodePlugin {
                 .and_then(|inventory| {
                     // An initialized but empty replacement store also returns
                     // 404 and an empty list. Neither proves the old session gone.
-                    if inventory.session_count == 0 {
+                    if inventory.sessions.is_empty() {
                         return Err(Error::new(
                             ErrorCode::NativeScopeUnverified,
                             "An empty OpenCode store cannot prove retained session absence",
                         ));
                     }
-                    Ok(json!({
+                    let mut response = json!({
                         "native_scope": native_scope,
                         "native_ref": params.native_ref,
                         "present": inventory.target_present
-                    }))
+                    });
+                    if params.subtree_inventory {
+                        response["descendants"] = json!(subtree_descendants(
+                            &params.native_ref,
+                            &inventory.sessions,
+                            &BTreeSet::new(),
+                            server.http().directory(),
+                        )?);
+                    }
+                    Ok(response)
                 })
         } else if let Some(candidate) = retired_candidate.as_ref() {
             Self::verify_retired_store(&server, &params.native_ref, candidate, envelope).await
+        } else if let Some(expected) = params.expected_descendants.as_deref() {
+            Self::archive_retained_subtree(
+                &server,
+                native_scope,
+                &params.native_ref,
+                expected,
+                &params.confirmed_absent,
+                envelope,
+            )
+            .await
         } else {
-            Self::archive_retained_session(&server, native_scope, &params.native_ref, envelope)
-                .await
+            Err(Error::new(
+                ErrorCode::NativeArchiveRefused,
+                "OpenCode native.archive requires an exact authorized subtree inventory",
+            ))
         };
         // The reader server is ours: end it on every path. An unconfirmed
         // termination after a successful delete leaves the outcome unknown,
@@ -231,14 +253,8 @@ impl OpenCodePlugin {
         }
     }
 
-    /// Permanently delete one retained OpenCode session through the
-    /// documented `DELETE /api/session/{id}` call. A dedicated reader plugin
-    /// instance runs a short-lived owned server on the exact retained per-Agent
-    /// store and directory, proves that store derives the retained native scope,
-    /// and deletes through the same retained-session reconciliation as archive
-    /// (exact presence proof, complete inventory, child refusal, post-delete
-    /// absence proof). An absent target counts as deleted. The stopped isolated
-    /// reader has no live Agent turn. Raw store files are never touched.
+    /// Refuse the legacy single-reference delete API: it carries no exact
+    /// subtree authorization and would duplicate native.archive's effect.
     pub(super) async fn native_delete(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
             self.session.is_some() || self.failed_start.is_some(),
@@ -247,175 +263,105 @@ impl OpenCodePlugin {
         )?;
         let params: NativeDeleteParams = decode(raw, "OpenCode native.delete params are invalid")?;
         ensure_reader_harness(&params.profile, "opencode", "OpenCode", "native.delete")?;
-        if params.native_ref.is_empty()
-            || params.native_ref.len() > 512
-            || params.native_ref.chars().any(char::is_control)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "OpenCode native.delete needs a native session reference",
-            ));
-        }
-        let agent_id = params
-            .agent_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "OpenCode native.delete needs the retained Agent id",
-                )
-            })?;
-        let native_scope = params
-            .native_scope
-            .as_deref()
-            .filter(|scope| !scope.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "OpenCode native.delete needs the retained native scope",
-                )
-            })?;
-        let workspace = params.workspace.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "OpenCode native.delete needs the retained Agent workspace",
-            )
-        })?;
-        let program = required_native_cmd(
-            &params.profile,
-            "OpenCode native.delete requires a discovered native cmd",
-        )?;
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("OpenCode"))?;
-        let TargetEnvironment {
-            variables: environment,
-            mut secrets,
-        } = target_environment(
-            params.target_environment.as_ref(),
-            params.profile.get("pass_env"),
-            "OpenCode",
-        )?;
-        let envelope = Instant::now() + ARCHIVE_ENVELOPE;
-        secrets.push(initialized.credential.clone());
-        let mut server = OwnedServer::spawn_archive_reader(
-            ArchiveServerLaunch {
-                presence_only: false,
-                program: OsString::from(program),
-                workspace: PathBuf::from(workspace),
-                instance_dir: PathBuf::from(&initialized.instance_dir),
-                store_root: PathBuf::from(&initialized.store_root),
-                agent_id: agent_id.to_owned(),
-                native_scope: native_scope.to_owned(),
-                environment: environment.clone(),
-            },
-            &secrets,
-            phase_deadline(envelope, ARCHIVE_SPAWN_BUDGET),
-        )
-        .await?;
-        let result =
-            Self::archive_retained_session(&server, native_scope, &params.native_ref, envelope)
-                .await
-                .map(|_| json!({"deleted": true}))
-                .map_err(|error| {
-                    if error.code == ErrorCode::NativeArchiveRefused {
-                        Error::new(ErrorCode::NativeDeleteRefused, (*error.message).clone())
-                    } else {
-                        error
-                    }
-                });
-        // The reader server is ours: end it on every path. An unconfirmed
-        // termination after a successful delete leaves the outcome unknown,
-        // never a claimed delete.
-        let stopped = server
-            .terminate(true, Instant::now() + ARCHIVE_SHUTDOWN_BUDGET)
-            .await;
-        match (result, stopped) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Ok(_), Err(error)) => Err(server.diagnostic_error(Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "OpenCode native.delete server cleanup is unconfirmed ({})",
-                    error.message
-                ),
-            ))),
-            (Err(error), _) => Err(server.diagnostic_error(error)),
-        }
+        Err(Error::new(
+            ErrorCode::NativeDeleteRefused,
+            "OpenCode native.delete has no subtree authorization; use native.archive",
+        ))
     }
 
-    /// Reconcile exact session reads with a complete unfiltered inventory on
-    /// the reader serving the exact retained store. An absent target is
-    /// archived independently of retained children. A present target with any
-    /// native child is refused before recursive DELETE; after DELETE, proven
-    /// target absence establishes this target's archive even if child rows
-    /// remain. HTTP 400/401 and a proven child of a present target are
-    /// definitive refusals; every other uncertain outcome stays unknown,
-    /// never replayed.
-    async fn archive_retained_session(
+    /// Reconcile an exact authorized subtree on the presence-pinned retained
+    /// store. Every DELETE is preceded by a complete inventory check and
+    /// followed by readback; unknown outcomes are never resent before that
+    /// readback proves the target still exists.
+    async fn archive_retained_subtree(
         server: &OwnedServer,
         native_scope: &str,
         native_ref: &str,
+        expected_descendants: &[String],
+        confirmed_absent: &[String],
         envelope: Instant,
     ) -> Result<Value> {
-        let before = Self::session_inventory(server, native_scope, native_ref, envelope).await?;
-        let http = server.http();
-        if !before.target_present {
-            return Ok(json!({"archived": true}));
-        }
-        if before.has_children {
+        let expected: BTreeSet<String> = expected_descendants.iter().cloned().collect();
+        if expected.len() != expected_descendants.len()
+            || expected
+                .iter()
+                .any(|id| crate::native::client::verified_segment(id).is_err() || id == native_ref)
+        {
             return Err(Error::new(
-                ErrorCode::NativeArchiveRefused,
-                "OpenCode session has native child sessions and was kept",
+                ErrorCode::Invalid,
+                "OpenCode expected subtree contains an invalid or duplicate identity",
             ));
         }
 
-        let delete_deadline = envelope
-            .checked_sub(ARCHIVE_SHUTDOWN_BUDGET)
-            .unwrap_or_else(Instant::now);
-        match http.delete_session(native_ref, delete_deadline).await {
-            Ok(_) => {
-                let after = http
-                    .archive_session_inventory(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
-                    .await
-                    .map_err(|error| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            format!(
-                                "OpenCode delete readback is unconfirmed ({}); no replay",
-                                error.message
-                            ),
-                        )
-                    })?;
-                if after.target_present {
+        let http = server.http();
+        let mut absent: BTreeSet<_> = confirmed_absent.iter().cloned().collect();
+        let mut dispatched = false;
+        let mut last_target = None;
+        loop {
+            // This list is both the previous DELETE's readback and the next
+            // one's preflight. Missing parents bridge only the frozen set.
+            let inventory =
+                Self::session_inventory(server, native_scope, native_ref, envelope).await?;
+            let present: BTreeSet<_> = inventory
+                .sessions
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect();
+            let descendants =
+                subtree_descendants(native_ref, &inventory.sessions, &expected, http.directory());
+            let in_scope = descendants.is_ok_and(|ids| {
+                ids.iter().all(|id| expected.contains(id))
+                    && expected
+                        .iter()
+                        .all(|id| !present.contains(id.as_str()) || ids.contains(id))
+            }) && absent.iter().all(|id| !present.contains(id.as_str()));
+            if !in_scope {
+                if !dispatched {
                     return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "OpenCode DELETE completed without proving the target absent; no replay",
+                        ErrorCode::NativeArchiveRefused,
+                        "OpenCode subtree or ownership changed",
                     ));
                 }
-                Ok(json!({"archived": true}))
+                break;
             }
-            Err(HttpOutcome::Rejected {
-                status: Some(400 | 401),
-                reason,
-            }) => Err(Error::new(
-                ErrorCode::NativeArchiveRefused,
-                format!("OpenCode definitively refused session delete ({reason})"),
-            )),
-            Err(HttpOutcome::Rejected { reason, .. }) => Err(Error::new(
-                ErrorCode::Unknown,
-                format!("OpenCode delete refusal was not authoritative ({reason}); no replay"),
-            )),
-            Err(HttpOutcome::Unknown { reason }) => Err(Error::new(
-                ErrorCode::Unknown,
-                format!("OpenCode session delete is unconfirmed ({reason}); no replay"),
-            )),
-            Err(HttpOutcome::NotDispatched { reason }) => Err(Error::new(
-                ErrorCode::Unknown,
-                format!("OpenCode session delete was not dispatched ({reason}); no replay"),
-            )),
+            absent.extend(
+                std::iter::once(native_ref)
+                    .chain(expected.iter().map(String::as_str))
+                    .filter(|id| !present.contains(id))
+                    .map(str::to_owned),
+            );
+            if absent.len() == expected.len() + 1 {
+                return Ok(json!({"archived":true,"deleted_native_refs":absent}));
+            }
+            if last_target
+                .as_ref()
+                .is_some_and(|id: &String| present.contains(id.as_str()))
+            {
+                break;
+            }
+            // Only a root of the remaining forest can start a cascade.
+            let target = inventory.sessions.iter().find(|row| {
+                row.id == native_ref
+                    || expected.contains(&row.id)
+                        && row
+                            .parent_id
+                            .as_deref()
+                            .is_some_and(|parent| !present.contains(parent))
+            });
+            let Some(target) = target else { break };
+            let deadline = envelope
+                .checked_sub(ARCHIVE_SHUTDOWN_BUDGET)
+                .unwrap_or_else(Instant::now);
+            if Instant::now() >= deadline {
+                break;
+            }
+            dispatched = true;
+            last_target = Some(target.id.clone());
+            // An acknowledgement, rejection or lost response all require
+            // readback. Never send a second DELETE for the same subject.
+            let _ = http.delete_session(&target.id, deadline).await;
         }
+        Ok(json!({"archived":false,"deleted_native_refs":absent}))
     }
 
     /// Prove that a historical OpenCode transfer store is already retired.
@@ -429,7 +375,7 @@ impl OpenCodePlugin {
     ) -> Result<Value> {
         let inventory =
             Self::session_inventory(server, &candidate.native_scope, native_ref, envelope).await?;
-        if inventory.target_present || inventory.session_count != 0 {
+        if inventory.target_present || !inventory.sessions.is_empty() {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
                 "OpenCode retired store still contains a session; no mutation",
@@ -444,6 +390,51 @@ impl OpenCodePlugin {
             }
         }))
     }
+}
+
+/// Enumerate the exact transitive child set from a complete native listing.
+/// Authorized IDs also bridge missing parent rows left by an interrupted
+/// parent-first cascade; only rows actually present in the listing are output.
+fn subtree_descendants(
+    root: &str,
+    sessions: &[SessionInfo],
+    authorized: &BTreeSet<String>,
+    directory: &str,
+) -> Result<BTreeSet<String>> {
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    let mut present = HashSet::new();
+    for row in sessions {
+        present.insert(row.id.as_str());
+        if let Some(parent) = row.parent_id.as_deref() {
+            children.entry(parent).or_default().push(row);
+        }
+    }
+    let mut pending = vec![root];
+    pending.extend(
+        authorized
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !present.contains(id)),
+    );
+    let mut descendants = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        for row in children.remove(id).unwrap_or_default() {
+            if row.id == root
+                || row
+                    .location
+                    .as_ref()
+                    .is_none_or(|loc| loc.directory != directory)
+                || !descendants.insert(row.id.clone())
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "OpenCode subtree relationship or directory is unverified",
+                ));
+            }
+            pending.push(row.id.as_str());
+        }
+    }
+    Ok(descendants)
 }
 
 fn retired_store_candidate(

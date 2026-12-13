@@ -33,7 +33,7 @@ impl Router {
         let reference = if artifact.purpose == "failed native start" {
             native_session_reference(&artifact)?
         } else {
-            frozen_archive_profile(&agent, &artifact)?.1
+            frozen_session_profile(&agent, &artifact)?.1
         };
         agent.native_scope = Some(artifact.identity.clone());
         let present = self
@@ -45,6 +45,26 @@ impl Router {
     }
 
     async fn reconcile_native_session(&self, id: &str) -> Result<()> {
+        {
+            let mut store = self.inner.store.lock().await;
+            if let Some((principal, request, _)) = store.pending_native_cleanup(id)? {
+                if !self.cleanup_worker_is_live(&request.id)
+                    && store
+                        .cleanup_replay::<CleanupApplyResponse>(
+                            &principal,
+                            &request.id,
+                            "cleanup.apply",
+                            &encoded(&request)?,
+                        )?
+                        .is_some()
+                {
+                    let (plan, response, _) =
+                        store.begin_cleanup_apply(&principal, &request, now_ms(), true)?;
+                    self.resume_native_apply(&mut store, &principal, &request, &plan, &response)?;
+                }
+                return Ok(());
+            }
+        }
         let (artifact, present) = self.read_native_presence(id).await?;
         let mut store = self.inner.store.lock().await;
         self.check_cleanup_worker_shutdown()?;

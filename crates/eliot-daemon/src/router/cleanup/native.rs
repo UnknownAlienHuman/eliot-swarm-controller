@@ -1,108 +1,127 @@
 use super::*;
 
 impl Router {
-    /// Delete every native session recorded for one terminal
-    /// Swarm-created Agent (retained projection plus per-generation
-    /// session identities) through each harness's own delete. Only
-    /// sessions this Agent created are ever addressed: attached or
-    /// observed sessions belong to their own producer, and live Agents
-    /// never reach here. A definitive failure fails the item; an
-    /// uncertain effect stays unknown and is never replayed as skipped.
-    pub(super) async fn cleanup_delete_native_sessions(
+    pub(super) async fn prepare_native_cleanup(
+        &self,
+        principal: &str,
+        item: &mut CleanupCandidate,
+    ) -> Result<()> {
+        let artifact = &item.artifact;
+        let (agent, root) = {
+            let store = self.inner.store.lock().await;
+            let agent = store.native_cleanup_owner(principal, artifact)?;
+            let (_, root) = frozen_session_profile(&agent, artifact)?;
+            (agent, root)
+        };
+        if artifact.workspace_native_session() {
+            let ids = self
+                .inner
+                .plugin_host
+                .native_subtree_inventory(&agent, &root)
+                .await?;
+            let store = self.inner.store.lock().await;
+            store.native_cleanup_owner(principal, artifact)?;
+            item.native_cascade =
+                Some(store.native_cleanup_children(principal, artifact, &ids, None)?);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cleanup_native_session(
         &self,
         principal: &str,
         item: &CleanupCandidate,
-        agent: &Agent,
         automatic: bool,
+        confirmed: &[String],
     ) -> Result<CleanupRemoval> {
         let artifact = &item.artifact;
         let prepare = async {
-            {
-                let store = self.inner.store.lock().await;
-                if !store.cleanup_authorized(principal, artifact)?
-                    || !store.cleanup_agent_quiescent(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::AgentNotQuiescent,
-                        "native session authority changed",
-                    ));
-                }
-            }
-            let (profile, frozen_scope) = frozen_delete_profile(agent, artifact)?;
-            let sessions = {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .agent_native_sessions(&agent.id)?
-            };
-            // One frozen profile is reused for this whole list. A historical
-            // session from another store cannot be addressed by that profile,
-            // and refusal must precede even the first same-store delete.
-            require_delete_session_scopes(frozen_scope.as_deref(), &sessions)?;
-            self.check_cleanup_worker_shutdown()?;
-            Ok((profile, frozen_scope, sessions))
-        };
-        let (profile, frozen_scope, sessions) = prepare
-            .await
-            .map_err(|error| before_native_cascade_dispatch(item, error))?;
-        if let Some(scope) = frozen_scope.as_deref() {
+            let store = self.inner.store.lock().await;
+            let agent = store.native_cleanup_owner(principal, artifact)?;
+            let (profile, root) = frozen_session_profile(&agent, artifact)?;
+            let cascade = item.native_cascade.as_deref();
             let refuse = || {
                 Error::new(
                     ErrorCode::NativeDeleteRefused,
-                    "permanent frozen-store cleanup requires exact Owner subtree authorization",
+                    "native cleanup subject changed",
                 )
             };
-            let expected = item
-                .native_cascade
-                .as_deref()
-                .filter(|_| principal == "owner" && !automatic)
-                .ok_or_else(refuse)?;
-            let root = native_session_reference(artifact).map_err(|_| refuse())?;
-            if sessions.as_slice() != [(scope.to_owned(), root.clone())]
-                || self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .frozen_native_delete_artifacts(agent, true)
-                    .map_err(|_| refuse())?
-                    != expected
-            {
+            if automatic {
                 return Err(refuse());
             }
-            let evidence = self
-                .inner
-                .plugin_host
-                .delete_native_session(profile, scope, &root, agent)
-                .await
-                .map_err(frozen_native_cascade_dispatch_error)?;
-            let confirmed: Vec<_> = expected
-                .iter()
-                .filter(|child| evidence.deleted_native_refs.contains(&child.native_ref))
-                .map(|child| child.native_ref.clone())
-                .collect();
-            let complete = evidence.deleted
-                && expected
-                    .iter()
-                    .all(|child| child.already_removed() || confirmed.contains(&child.native_ref));
-            return Ok(CleanupRemoval::NativeCascade {
-                complete,
-                confirmed,
-            });
-        }
-        delete_session_batch(&sessions, |scope, reference| {
-            let profile = profile.clone();
-            async move {
-                self.inner
-                    .plugin_host
-                    .delete_native_session(profile, scope, reference, agent)
-                    .await
-                    .map(|_| ())
+            if artifact.workspace_native_session() {
+                let expected = cascade.ok_or_else(refuse)?;
+                let ids: Vec<_> = expected.iter().map(|c| c.native_ref.clone()).collect();
+                if store.native_cleanup_children(principal, artifact, &ids, Some(confirmed))?
+                    != expected
+                {
+                    return Err(refuse());
+                }
+            } else if needs_owner_native_subtree(&agent) {
+                let sessions = store.agent_native_sessions(&agent.id)?;
+                require_delete_session_scopes(Some(&artifact.identity), &sessions)?;
+                if principal != "owner"
+                    || sessions.as_slice() != [(artifact.identity.clone(), root.clone())]
+                    || store.frozen_native_delete_artifacts(&agent, true)?
+                        != cascade.ok_or_else(refuse)?
+                {
+                    return Err(refuse());
+                }
+            } else if cascade.is_some() {
+                return Err(refuse());
             }
-        })
-        .await?;
-        Ok(CleanupRemoval::NativeSessionsDeleted)
+            self.check_cleanup_worker_shutdown()?;
+            Ok((agent, profile, root))
+        };
+        let (agent, profile, root) = prepare
+            .await
+            .map_err(|e| before_native_cascade_dispatch(item, e))?;
+        let host = &self.inner.plugin_host;
+        let evidence = if artifact.workspace_native_session() {
+            let ids = item
+                .native_cascade
+                .iter()
+                .flatten()
+                .map(|c| c.native_ref.clone())
+                .collect();
+            host.archive_native_subtree(&agent, &root, ids, confirmed)
+                .await
+                .map_err(|error| {
+                    if error.code == ErrorCode::NativeArchiveRefused {
+                        Error::new(ErrorCode::NativeDeleteRefused, *error.message)
+                    } else {
+                        Error::new(ErrorCode::Unknown, *error.message)
+                    }
+                })?
+        } else if agent.state.is_terminal() && native_delete_supported(&agent.harness) {
+            host.delete_native_session(profile, &artifact.identity, &root, &agent)
+                .await
+                .map_err(frozen_native_cascade_dispatch_error)?
+        } else {
+            host.archive_native_session(profile, &root, &agent)
+                .await
+                .map_err(|error| Error::new(ErrorCode::Unknown, *error.message))?;
+            return Ok(CleanupRemoval::Removed(0));
+        };
+        let Some(expected) = &item.native_cascade else {
+            return Ok(CleanupRemoval::NativeSessionsDeleted);
+        };
+        let mut confirmed: Vec<_> = expected
+            .iter()
+            .filter(|child| evidence.deleted_native_refs.contains(&child.native_ref))
+            .map(|child| child.native_ref.clone())
+            .collect();
+        if artifact.workspace_native_session() && evidence.deleted_native_refs.contains(&root) {
+            confirmed.push(root);
+        }
+        Ok(cascade_removal(
+            evidence.deleted,
+            expected
+                .iter()
+                .filter(|child| !child.already_removed())
+                .map(|child| child.native_ref.as_str()),
+            confirmed,
+        ))
     }
 }
 
@@ -135,7 +154,7 @@ pub(super) fn native_session_reference(artifact: &ArtifactView) -> Result<String
     Ok(reference.to_owned())
 }
 
-pub(super) fn frozen_archive_profile(
+pub(super) fn frozen_session_profile(
     agent: &Agent,
     artifact: &ArtifactView,
 ) -> Result<(Value, String)> {
@@ -146,7 +165,8 @@ pub(super) fn frozen_archive_profile(
         || agent.generation != artifact.generation
         || agent.native_scope.as_deref() != Some(artifact.identity.as_str())
         || agent.native_ref.as_deref() != Some(reference.as_str())
-        || !native_archive_supported(&agent.harness)
+        || !(native_archive_supported(&agent.harness)
+            || agent.state.is_terminal() && native_delete_supported(&agent.harness))
         || artifact.purpose != agent.harness
         || profile["harness"] != agent.harness.as_str()
     {
@@ -212,57 +232,6 @@ pub(super) fn native_delete_supported(harness: &str) -> bool {
     eliot_core::api::HarnessCapabilities::of(harness).native_delete
 }
 
-pub(super) fn frozen_delete_profile(
-    agent: &Agent,
-    artifact: &ArtifactView,
-) -> Result<(Value, Option<String>)> {
-    let reference = native_session_reference(artifact)?;
-    let profile = agent.profile_snapshot.clone();
-    if !swarm_created_session_agent(agent)
-        || agent.id != artifact.agent
-        || agent.generation != artifact.generation
-        || agent.native_scope.as_deref() != Some(artifact.identity.as_str())
-        || agent.native_ref.as_deref() != Some(reference.as_str())
-        || !native_delete_supported(&agent.harness)
-        || artifact.purpose != agent.harness
-        || profile["harness"] != agent.harness.as_str()
-    {
-        return Err(Error::new(
-            ErrorCode::NativeScopeUnverified,
-            "delete identity differs from the frozen native store",
-        ));
-    }
-    if eliot_core::api::HarnessCapabilities::of(&agent.harness).native_archive
-        == Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore)
-    {
-        let binding: eliot_core::NativeStoreBinding = profile
-            .get("native_store_binding")
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeScopeUnverified,
-                    "delete requires the frozen native store",
-                )
-            })
-            .and_then(|value| {
-                serde_json::from_value(value).map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeScopeUnverified,
-                        "frozen delete store is malformed",
-                    )
-                })
-            })?;
-        if binding.native_scope != artifact.identity {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "delete identity differs from the frozen native store",
-            ));
-        }
-        return Ok((profile, Some(binding.native_scope)));
-    }
-    Ok((profile, None))
-}
-
 fn require_delete_session_scopes(
     frozen_scope: Option<&str>,
     sessions: &[(String, String)],
@@ -295,38 +264,16 @@ pub(super) fn before_native_cascade_dispatch(item: &CleanupCandidate, error: Err
     }
 }
 
-/// A later pre-effect refusal proves only that call did not delete anything. Earlier
-/// acknowledgements may already represent permanent effects, so the shared
-/// cleanup item cannot be marked skipped after even one acknowledgement.
-async fn delete_session_batch<'a, F>(
-    sessions: &'a [(String, String)],
-    mut delete: impl FnMut(&'a str, &'a str) -> F,
-) -> Result<()>
-where
-    F: std::future::Future<Output = Result<()>> + Send,
-{
-    for (index, (scope, reference)) in sessions.iter().enumerate() {
-        delete(scope, reference).await.map_err(|error| {
-            if index != 0 {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "native session cleanup may be partial after an earlier acknowledgement; later result: {}",
-                        error.code.as_str()
-                    ),
-                )
-            } else if matches!(
-                error.code.as_str(),
-                "unavailable" | "unknown" | "cancelled" | "busy" | "native_readback" | "source_integrity"
-            ) {
-                // Transport, timeout or shutdown may have followed dispatch.
-                Error::new(ErrorCode::Unknown, (*error.message).clone())
-            } else {
-                error
-            }
-        })?;
+fn cascade_removal<'a>(
+    deleted: bool,
+    mut expected: impl Iterator<Item = &'a str>,
+    confirmed: Vec<String>,
+) -> CleanupRemoval {
+    let complete = deleted && expected.all(|id| confirmed.iter().any(|seen| seen == id));
+    CleanupRemoval::NativeCascade {
+        complete,
+        confirmed,
     }
-    Ok(())
 }
 
 pub(super) fn native_session_artifact(agent: &Agent) -> Option<ArtifactView> {
@@ -388,41 +335,27 @@ mod frozen_delete_scope_tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn native_delete_batch_preserves_partial_effect_and_stops_after_refusal() {
-        let sessions = ["first", "second", "third"].map(|id| ("store".into(), id.into()));
-        let refused = || Error::new(ErrorCode::NativeDeleteRefused, "fixture refusal");
-        let mut dispatched = Vec::new();
-        let first = delete_session_batch(&sessions, |_, id| {
-            dispatched.push(id.to_owned());
-            std::future::ready(Err(refused()))
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(first.code, ErrorCode::NativeDeleteRefused);
-        assert_eq!(dispatched, ["first"]);
-
-        dispatched.clear();
-        let later = delete_session_batch(&sessions, |_, id| {
-            dispatched.push(id.to_owned());
-            std::future::ready(if id == "second" {
-                Err(refused())
-            } else {
-                Ok(())
-            })
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(later.code, ErrorCode::Unknown);
-        assert_eq!(dispatched, ["first", "second"]);
-
-        dispatched.clear();
-        delete_session_batch(&sessions, |_, id| {
-            dispatched.push(id.to_owned());
-            std::future::ready(Ok(()))
-        })
-        .await
-        .unwrap();
-        assert_eq!(dispatched, ["first", "second", "third"]);
+    #[test]
+    fn native_delete_batch_preserves_partial_effect_and_stops_after_refusal() {
+        let sessions = ["first", "second", "third"];
+        let refused = Error::new(ErrorCode::NativeDeleteRefused, "fixture refusal");
+        assert_eq!(
+            frozen_native_cascade_dispatch_error(refused).code,
+            ErrorCode::NativeDeleteRefused
+        );
+        let first = vec!["first".to_owned()];
+        // Acknowledgements belong to the exact affected sessions. A later
+        // refusal cannot turn a partial batch into a skip or success.
+        for deleted in [false, true] {
+            assert!(matches!(
+                cascade_removal(deleted, sessions.into_iter(), first.clone()),
+                CleanupRemoval::NativeCascade { complete: false, confirmed } if confirmed == first
+            ));
+        }
+        let all = sessions.map(str::to_owned).to_vec();
+        assert!(matches!(
+            cascade_removal(true, sessions.into_iter(), all.clone()),
+            CleanupRemoval::NativeCascade {complete:true,confirmed} if confirmed == all
+        ));
     }
 }

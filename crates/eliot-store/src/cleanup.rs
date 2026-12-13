@@ -38,6 +38,35 @@ const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
 
+// Registered descendants have their own unknown rows. For a native-only
+// descendant, the still-open receipt is the only durable source of work once
+// the root is removed. Seek these roots by ID, never scan all tombstones.
+const PENDING_NATIVE_ONLY: &str = "
+    SELECT a.id FROM cleanup_plans p
+    CROSS JOIN writes w ON w.id=p.apply_id AND w.method='cleanup.apply'
+    CROSS JOIN json_each(w.result,'$.items') r
+    CROSS JOIN artifacts a ON a.id=json_extract(r.value,'$.artifact_id')
+    WHERE json_extract(r.value,'$.outcome')='unknown'
+      AND a.cleanup_state='removed' AND json_extract(a.body,'$.kind')='native_session'
+      AND EXISTS (
+        SELECT 1 FROM json_each(r.value,'$.native_cascade') c
+        WHERE json_extract(c.value,'$.artifact') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM json_each(r.value,'$.native_effects') e
+                          WHERE e.value=json_extract(c.value,'$.native_ref'))
+      )";
+
+pub(super) fn pending_native_only_agents(connection: &Connection) -> Result<HashSet<i64>> {
+    connection
+        .prepare_cached(&format!(
+            "SELECT agent FROM artifacts WHERE id IN ({PENDING_NATIVE_ONLY})"
+        ))
+        .map_err(sql_error!())?
+        .query_map([], |row| row.get(0))
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sql_error!())
+}
+
 pub(super) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
@@ -177,7 +206,8 @@ pub(super) fn settled_cleanup_plan_select() -> String {
                          WHERE json_extract(i.value, '$.artifact.id') = json_extract(r.value, '$.artifact_id')
                            AND json_extract(i.value, '$.artifact.kind') <> 'project_registration'
                            AND (
-                               (json_type(a.body, '$.reconciliation') = 'object'
+                               (json_type(r.value, '$.native_cascade') IS NOT 'array'
+                                AND json_type(a.body, '$.reconciliation') = 'object'
                                 AND json_extract(a.body, '$.state') IN ('registered','removed','released'))
                                OR (a.id IS NULL AND NOT EXISTS (
                                    SELECT 1 FROM agents g WHERE g.id =
@@ -248,7 +278,11 @@ fn manual_inventory_sql(project: bool, cutoff: bool) -> String {
         "SELECT body, seq, agent, generation, cleanup_created FROM artifacts INDEXED BY {index}
          WHERE cleanup_rank = :rank AND seq <= :snapshot
            AND cleanup_state IN ('registered','unknown')
-           AND (:owner OR cleanup_state = 'registered')
+           AND (:owner OR cleanup_state = 'registered' OR json_extract(body,'$.kind')='native_session')
+           {project_filter} {range}
+         UNION ALL
+         SELECT body, seq, agent, generation, cleanup_created FROM artifacts
+         WHERE :rank=2 AND seq <= :snapshot AND id IN ({PENDING_NATIVE_ONLY})
            {project_filter} {range}
          ORDER BY {order} LIMIT :limit"
     )
@@ -1295,6 +1329,13 @@ impl Store {
             }
             return commit_transaction(tx, &self.write_faulted);
         }
+        if artifact.kind == ArtifactKind::NativeSession {
+            let reference = artifact
+                .path
+                .strip_prefix(&format!("native:{}:", artifact.identity))
+                .ok_or_else(native_cascade_custody_changed)?;
+            require_native_cleanup_unreserved(&tx, &artifact.identity, reference)?;
+        }
         let existing_path: Option<String> = tx
             .query_row(
                 "SELECT body FROM artifacts WHERE path=?1",
@@ -1481,6 +1522,192 @@ impl Store {
                 .flatten();
         }
         Ok(false)
+    }
+
+    /// Agent deletion must account for every retained independent session
+    /// before it can retire the Agent rows.
+    pub fn native_cleanup_history(&self, agent: &Agent) -> Result<Vec<ArtifactView>> {
+        let mut rows = self.connection.prepare_cached(
+            "SELECT body FROM artifacts WHERE agent=?1 AND json_extract(body,'$.kind')='native_session'
+             AND json_extract(body,'$.state') NOT IN ('removed','released') ORDER BY seq LIMIT ?2"
+        ).map_err(sql_error!())?;
+        let items = rows
+            .query_map(
+                params![parse_agent_id(&agent.id)?, MAX_CLEANUP_ITEMS as i64 + 1],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sql_error!())?
+            .map(|body| decode_typed_json::<ArtifactView>(&body.map_err(sql_error!())?))
+            .collect::<Result<Vec<_>>>()?;
+        if items.len() > MAX_CLEANUP_ITEMS || items.iter().any(|item| item.state != "registered") {
+            return Err(native_cascade_custody_changed());
+        }
+        Ok(items)
+    }
+
+    /// Resolve exactly the registered session, never all sessions of its Agent.
+    pub fn native_cleanup_owner(&self, principal: &str, artifact: &ArtifactView) -> Result<Agent> {
+        let mut agent = self
+            .get_agent(&artifact.agent)?
+            .ok_or_else(native_cascade_custody_changed)?;
+        let reference = artifact
+            .path
+            .strip_prefix(&format!("native:{}:", artifact.identity))
+            .ok_or_else(native_cascade_custody_changed)?;
+        if artifact.kind != ArtifactKind::NativeSession
+            || !matches!(artifact.state.as_str(), "registered" | "unknown")
+            || artifact.project != agent.project
+            || artifact.purpose != agent.harness
+            || agent.observe_only
+            || agent.origin != core::AgentOrigin::Eliot
+            || self
+                .generation_custody_namespace(&agent.id, artifact.generation)?
+                .as_deref()
+                != Some(self.custody_namespace()?.as_str())
+            || !self.cleanup_authorized(principal, artifact)?
+            || !self.cleanup_agent_quiescent(artifact)?
+        {
+            return Err(native_cascade_custody_changed());
+        }
+        self.require_native_session_exclusive(&agent, &artifact.identity, reference)?;
+        if agent.generation != artifact.generation
+            || agent.native_ref.as_deref() != Some(reference)
+            || agent.native_scope.as_ref() != Some(&artifact.identity)
+        {
+            if !self.native_history_matches(&agent, artifact)? {
+                return Err(native_cascade_custody_changed());
+            }
+            agent.generation = artifact.generation;
+            agent.native_scope = Some(artifact.identity.clone());
+            agent.native_ref = Some(reference.to_owned());
+        }
+        Ok(agent)
+    }
+
+    fn native_history_matches(&self, agent: &Agent, artifact: &ArtifactView) -> Result<bool> {
+        if artifact.kind != ArtifactKind::NativeSession
+            || artifact.purpose != agent.harness
+            || !agent.state.is_terminal()
+            || agent.generation < artifact.generation
+            || HarnessCapabilities::of(&agent.harness).native_archive
+                == Some(core::api::harness::NativeArchiveBinding::FrozenStore)
+            || (artifact.workspace_native_session()
+                && agent.native_scope.as_ref() != Some(&artifact.identity))
+        {
+            return Ok(false);
+        }
+        self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2 AND kind='session.ready'
+                AND source='stream' AND json_extract(data,'$.native_scope')=?3
+                AND 'native:'||?3||':'||json_extract(data,'$.native_ref')=?4)",
+            params![parse_agent_id(&agent.id)?,artifact.generation,artifact.identity,artifact.path],
+            |row| row.get(0)
+        ).map_err(sql_error!())
+    }
+
+    /// Native-only descendants inherit the producer's custody without a new row.
+    pub fn native_cleanup_children(
+        &self,
+        principal: &str,
+        root: &ArtifactView,
+        references: &[String],
+        confirmed: Option<&[String]>,
+    ) -> Result<Vec<CleanupNativeChild>> {
+        self.ensure_committed_reads()?;
+        let producer = self
+            .get_agent(&root.agent)?
+            .ok_or_else(native_cascade_custody_changed)?;
+        let scope = &root.identity;
+        let mut seen = HashSet::new();
+        if references.len() >= MAX_CLEANUP_ITEMS {
+            return Err(Error::new(
+                ErrorCode::NativeDeleteRefused,
+                "native subtree exceeds cleanup bound",
+            ));
+        }
+        references.iter().map(|reference| {
+            let path = format!("native:{scope}:{reference}");
+            if path == root.path || reference.is_empty() || reference.len() > 512
+                || reference.chars().any(char::is_control) || !seen.insert(reference)
+            {
+                return Err(native_cascade_custody_changed());
+            }
+            let mut artifact = self.known_artifact_path(&path)?;
+            if artifact.is_none() && self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE path='retired:'||id
+                 AND json_extract(body,'$.kind')='native_session' AND json_extract(body,'$.path')=?1)",
+                [&path], |row| row.get::<_,bool>(0)
+            ).map_err(sql_error!())? {
+                return Err(native_cascade_custody_changed());
+            }
+            let owner = if let Some(row) = &artifact {
+                let child = self.get_agent(&row.agent)?.ok_or_else(native_cascade_custody_changed)?;
+                if child.id != producer.id {
+                    let observed: bool = self.connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM native_child_registrations
+                         WHERE child=?1 AND producer=?2 AND producer_generation=?3
+                         AND json_extract(request,'$.native_scope')=?4 AND json_extract(request,'$.native_ref')=?5)",
+                        params![parse_agent_id(&child.id)?,parse_agent_id(&root.agent)?,root.generation,scope,reference], |r| r.get(0)
+                    ).map_err(sql_error!())?;
+                    if child.root != producer.root || child.harness != producer.harness
+                        || child.project != producer.project || !child.state.is_terminal()
+                        || child.native_scope.as_ref() != Some(scope) || child.native_ref.as_ref() != Some(reference)
+                        || self.native_child_archive_blocker(&child)?.is_some()
+                        || !(observed && child.observe_only && child.origin == core::AgentOrigin::Native
+                            || !child.observe_only && child.origin == core::AgentOrigin::Eliot
+                            && child.parent.as_ref() == Some(&producer.id))
+                        || self.generation_custody_namespace(&child.id, child.generation)?.as_deref()
+                            != Some(self.custody_namespace()?.as_str())
+                    {
+                        return Err(native_cascade_custody_changed());
+                    }
+                }
+                child
+            } else {producer.clone()};
+            self.require_native_session_exclusive(&owner, scope, reference)?;
+            if let Some(row) = &mut artifact {
+                let state = match confirmed {
+                    Some(ids) if ids.contains(reference) => "removed",
+                    Some(_) => "unknown",
+                    None => "registered",
+                };
+                if row.generation != owner.generation || row.kind != ArtifactKind::NativeSession || row.path != path
+                    || row.identity != *scope || row.purpose != root.purpose
+                    || row.project != root.project || row.state != state
+                    || !self.cleanup_authorized(principal,row)? || !self.cleanup_agent_quiescent(row)?
+                {
+                    return Err(native_cascade_custody_changed());
+                }
+                row.state = "registered".to_owned();
+            }
+            Ok(CleanupNativeChild {
+                agent: owner.id, generation: owner.generation, native_ref: reference.clone(), artifact,
+            })
+        }).collect()
+    }
+
+    fn require_native_session_exclusive(
+        &self,
+        agent: &Agent,
+        scope: &str,
+        reference: &str,
+    ) -> Result<()> {
+        let conflict: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope=?1 AND native_ref=?2 AND id<>?3)
+                OR EXISTS(SELECT 1 FROM task_attempt_custody WHERE native_scope=?1 AND native_ref=?2)
+                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)
+                OR EXISTS(SELECT 1 FROM task_adoption_pending WHERE native_scope=?1 AND native_ref=?2)
+                OR EXISTS(SELECT 1 FROM processes WHERE state IN ('running','unknown')
+                   AND (owner GLOB 'agent:a'||?3||'#*' OR owner GLOB 'workspace:a'||?3||'#*'))",
+            params![scope,reference,parse_agent_id(&agent.id)?], |r| r.get(0)
+        ).map_err(sql_error!())?;
+        if conflict || scope.trim().is_empty() || reference.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::NativeDeleteRefused,
+                "native session custody is not exclusive",
+            ));
+        }
+        Ok(())
     }
 
     pub fn cleanup_authorized(&self, principal: &str, artifact: &ArtifactView) -> Result<bool> {
@@ -1790,10 +2017,16 @@ impl Store {
                 let owned_root = include_ownership_roots
                     && matches!(caller, Sender::Owner)
                     && artifact.state == "ownership_root";
+                // Only the receipt-backed arm of the manual query returns
+                // removed roots. They describe pending children, never a new effect.
+                let pending_children =
+                    manual && artifact.state == "removed" && artifact.workspace_native_session();
                 if rank_of(artifact.kind, &artifact.purpose) != rank
                     || (artifact.state != "registered"
                         && !owned_root
-                        && !(owner_review && artifact.state == "unknown"))
+                        && !pending_children
+                        && !(artifact.state == "unknown"
+                            && (owner_review || artifact.kind == ArtifactKind::NativeSession)))
                 {
                     continue;
                 }
@@ -2314,13 +2547,12 @@ impl Store {
         listing: Option<&str>,
         now: i64,
     ) -> Result<()> {
-        if plan.items.len()
-            + plan
-                .items
-                .iter()
-                .filter_map(|item| item.native_cascade.as_ref().map(Vec::len))
-                .sum::<usize>()
-            > MAX_CLEANUP_ITEMS
+        if plan.items.len() > MAX_CLEANUP_ITEMS
+            || plan.items.iter().any(|item| {
+                item.native_cascade
+                    .as_ref()
+                    .is_some_and(|c| c.len() >= MAX_CLEANUP_ITEMS)
+            })
         {
             return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
         }
@@ -2501,16 +2733,32 @@ impl Store {
         let mut plan = self.cleanup_plan(principal, &request.plan_id)?;
         validate_external_call_id(&self.connection, &request.id, now)?;
         let mut selected_plan = None;
-        if let Some(selected) = &request.artifacts
-            && selected.iter().any(|id| {
+        if let Some(selected) = &request.artifacts {
+            // Nested bindings are explicitly selectable but never a second dispatch.
+            let selected: Vec<_> =
+                selected
+                    .iter()
+                    .filter(|id| {
+                        !plan.items.iter().any(|root| {
+                            root.verdict == "safe"
+                                && root.artifact.workspace_native_session()
+                                && request.selects(&root.artifact.id)
+                                && root.native_cascade.iter().flatten().any(|child| {
+                                    child.artifact.as_ref().is_some_and(|a| a.id == **id)
+                                })
+                        })
+                    })
+                    .cloned()
+                    .collect();
+            if selected.iter().any(|id| {
                 !plan
                     .items
                     .iter()
                     .any(|item| item.verdict == "safe" && item.artifact.id == *id)
-            })
-        {
-            plan.items = self.cleanup_listing_selection(principal, &plan, selected)?;
-            selected_plan = Some(encode_json(&plan)?);
+            }) {
+                plan.items = self.cleanup_listing_selection(principal, &plan, &selected)?;
+                selected_plan = Some(encode_json(&plan)?);
+            }
         }
         let tx = self
             .connection
@@ -2533,8 +2781,35 @@ impl Store {
         mode: CleanupAdmission,
     ) -> Result<CleanupApplyResponse> {
         let job = mode == CleanupAdmission::Job;
-        let attempted =
-            |item: &CleanupCandidate| item.verdict == "safe" && request.selects(&item.artifact.id);
+        let mut covered = HashSet::new();
+        for root in plan.items.iter().filter(|item| {
+            item.verdict == "safe"
+                && request.selects(&item.artifact.id)
+                && item.artifact.workspace_native_session()
+        }) {
+            for child in root
+                .native_cascade
+                .iter()
+                .flatten()
+                .filter_map(|c| c.artifact.as_ref())
+            {
+                if !request.selects(&child.id)
+                    || child.expires_at.is_some_and(|expiry| expiry > now)
+                    || !Self::cleanup_authorized_at(tx, principal, child)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeDeleteRefused,
+                        "select every authorized native descendant with its root",
+                    ));
+                }
+                covered.insert(child.id.as_str());
+            }
+        }
+        let attempted = |item: &CleanupCandidate| {
+            item.verdict == "safe"
+                && request.selects(&item.artifact.id)
+                && !covered.contains(item.artifact.id.as_str())
+        };
         let mut response = CleanupApplyResponse {
             id: job.then(|| request.id.clone()),
             state: job.then_some(CleanupJobState::Running),
@@ -2544,6 +2819,7 @@ impl Store {
                 .items
                 .iter()
                 .map(|item| CleanupItemOutcome {
+                    native_cascade: item.native_cascade.clone().filter(|_| attempted(item)),
                     native_effects: Vec::new(),
                     artifact_id: item.artifact.id.clone(),
                     detail: None,
@@ -2558,6 +2834,8 @@ impl Store {
                     reason: Some(
                         if attempted(item) {
                             "attempt_reserved"
+                        } else if covered.contains(item.artifact.id.as_str()) {
+                            "native_cascade"
                         } else if item.verdict == "safe" {
                             "not_selected"
                         } else {
@@ -2584,8 +2862,9 @@ impl Store {
         }
         let changed = tx
             .execute(
-                "UPDATE cleanup_plans SET apply_id=?1,body=COALESCE(?3,body) WHERE id=?2 AND apply_id IS NULL",
-                params![request.id, request.plan_id, selected_plan],
+                "UPDATE cleanup_plans SET apply_id=?1,body=json_set(COALESCE(?3,body),'$.apply_request',json(?4))
+                 WHERE id=?2 AND apply_id IS NULL AND principal=?5",
+                params![request.id, request.plan_id, selected_plan, encode_json(request)?,principal],
             )
             .map_err(sql_error!())?;
         if changed != 1 {
@@ -2703,11 +2982,14 @@ impl Store {
                     continue;
                 }
                 if let Some(cascade) = &item.native_cascade {
-                    if principal != "owner" || item.artifact.kind != ArtifactKind::NativeSession {
+                    let workspace = item.artifact.workspace_native_session();
+                    if (!workspace && principal != "owner")
+                        || item.artifact.kind != ArtifactKind::NativeSession
+                    {
                         return Err(native_cascade_custody_changed());
                     }
                     for child in cascade {
-                        if child.agent == item.artifact.agent
+                        if (!workspace && child.agent == item.artifact.agent)
                             || child.generation <= 0
                             || child.native_ref.is_empty()
                         {
@@ -2846,6 +3128,11 @@ impl Store {
         let Some(agent) = self.get_agent(&artifact.agent)? else {
             return Ok(false);
         };
+        if (artifact.kind == ArtifactKind::Worktree || artifact.purpose == "Swarm chat directory")
+            && workspace_has_unknown_native_session(&self.connection, &agent, &artifact.path)?
+        {
+            return Ok(false);
+        }
         let probe = agent.is_automatic_provider_probe();
         let owned_child = self.contains_owned_cleanup_child(artifact)?;
         let archived_idle_cargo = owned_child
@@ -2874,7 +3161,10 @@ impl Store {
         // process, and open-attempt checks. Live agents keep the strict rule.
         let ended_tree = cleanup_terminal(agent.state) || agent.state == AgentState::Lost;
         if artifact.generation > agent.generation
-            || (agent.generation != artifact.generation && !owned_child && !workspace_bound)
+            || (agent.generation != artifact.generation
+                && !owned_child
+                && !workspace_bound
+                && !self.native_history_matches(&agent, artifact)?)
             || !(ended_tree || archived_idle_cargo)
         {
             return Ok(false);
@@ -3068,7 +3358,7 @@ impl Store {
         &mut self,
         principal: &str,
         request: &CleanupApplyRequest,
-        response: &CleanupApplyResponse,
+        response: &mut CleanupApplyResponse,
         artifact: &ArtifactView,
         outcome: &CleanupItemOutcome,
     ) -> Result<()> {
@@ -3077,8 +3367,43 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        Self::settle_cleanup_item_tx(&tx, principal, request, response, artifact, outcome)?;
-        commit_transaction(tx, &self.write_faulted)
+        if artifact.kind != ArtifactKind::NativeSession {
+            Self::settle_cleanup_item_tx(&tx, principal, request, response, artifact, outcome)?;
+            return commit_transaction(tx, &self.write_faulted);
+        }
+        let mut outcome = outcome.clone();
+        settle_native_cascade(&tx, principal, request, artifact, &mut outcome)?;
+        let mut settled = response.clone();
+        let root = settled
+            .items
+            .iter_mut()
+            .find(|item| item.artifact_id == artifact.id)
+            .ok_or_else(native_cascade_custody_changed)?;
+        *root = outcome.clone();
+        for child in outcome.native_cascade.iter().flatten() {
+            if let Some(row) = &child.artifact
+                && let Some(item) = settled
+                    .items
+                    .iter_mut()
+                    .find(|item| item.artifact_id == row.id)
+            {
+                item.outcome = if child.already_removed()
+                    || outcome.native_effects.contains(&child.native_ref)
+                {
+                    "removed"
+                } else if outcome.outcome == "unknown" {
+                    "unknown"
+                } else {
+                    "skipped"
+                }
+                .to_owned();
+                item.reason = Some("native_cascade".to_owned());
+            }
+        }
+        Self::settle_cleanup_item_tx(&tx, principal, request, &settled, artifact, &outcome)?;
+        commit_transaction(tx, &self.write_faulted)?;
+        *response = settled;
+        Ok(())
     }
 
     fn settle_cleanup_item_tx(
@@ -3090,13 +3415,13 @@ impl Store {
         outcome: &CleanupItemOutcome,
     ) -> Result<()> {
         update_cleanup_receipt(tx, principal, request, response)?;
-        if artifact.kind == ArtifactKind::NativeSession {
-            settle_native_cascade(tx, principal, request, artifact, outcome)?;
-        }
         if artifact.kind != ArtifactKind::Worktree || outcome.outcome == "removed" {
             let mut updated = artifact.clone();
             updated.state = match outcome.outcome.as_str() {
                 "removed" => "removed",
+                // The receipt covers the whole cascade. This row covers only
+                // its exact root, which can disappear before any child does.
+                _ if native_root_absent(artifact, outcome) => "removed",
                 "skipped" | "failed" if artifact.state == "ownership_root" => "ownership_root",
                 "skipped" | "failed" => "registered",
                 _ => "unknown",
@@ -3161,6 +3486,79 @@ impl Store {
     }
 }
 
+/// Native artifact paths name sessions, not directories. Check every unknown
+/// binding, including older generations and observed children of a producer.
+pub(crate) fn workspace_has_unknown_native_session(
+    connection: &Connection,
+    owner: &Agent,
+    path: &str,
+) -> Result<bool> {
+    let mut statement = connection
+        .prepare_cached(&format!(
+            "SELECT a.id=?1 OR COALESCE(a.root,a.id)=?2 OR n.producer IS ?1
+                OR COALESCE(p.root,p.id,0)=?2
+                OR COALESCE(json_extract(ar.body,'$.tree[#-1]') GLOB ?3,0),
+                a.workspace,p.workspace
+         FROM (
+             SELECT agent,body FROM artifacts INDEXED BY artifacts_unknown_agent
+             WHERE json_extract(body,'$.state')='unknown'
+               AND json_extract(body,'$.kind')='native_session'
+             UNION ALL
+             SELECT agent,body FROM artifacts WHERE id IN ({PENDING_NATIVE_ONLY})
+         ) ar
+         JOIN agents a ON a.id=ar.agent
+         LEFT JOIN native_child_registrations n ON n.child=a.id
+         LEFT JOIN agents p ON p.id=n.producer"
+        ))
+        .map_err(sql_error!())?;
+    let mut rows = statement
+        .query(params![
+            parse_agent_id(&owner.id)?,
+            parse_agent_id(&owner.root)?,
+            format!("{}:*", owner.root),
+        ])
+        .map_err(sql_error!())?;
+    let path = cleanup_path(path);
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        if row.get::<_, bool>(0).map_err(sql_error!())? {
+            return Ok(true);
+        }
+        for column in [1, 2] {
+            if let Some(workspace) = row.get::<_, Option<String>>(column).map_err(sql_error!())?
+                && cleanup_path(&workspace).starts_with(&path)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A child with no artifact is still reserved by its original root receipt.
+pub(crate) fn require_native_cleanup_unreserved(
+    connection: &Connection,
+    scope: &str,
+    reference: &str,
+) -> Result<()> {
+    let reserved: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cleanup_plans p JOIN writes w ON w.id=p.apply_id
+          CROSS JOIN json_each(w.result,'$.items') r
+          JOIN artifacts a ON a.id=json_extract(r.value,'$.artifact_id')
+          WHERE w.method='cleanup.apply' AND json_extract(r.value,'$.outcome')='unknown'
+            AND json_extract(a.body,'$.kind')='native_session' AND json_extract(a.body,'$.identity')=?1
+            AND (a.path='native:'||?1||':'||?2 OR EXISTS(
+              SELECT 1 FROM json_each(r.value,'$.native_cascade') c WHERE json_extract(c.value,'$.native_ref')=?2)))",
+        params![scope,reference], |r| r.get(0)
+    ).map_err(sql_error!())?;
+    if reserved {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "native session cleanup is unresolved",
+        ));
+    }
+    Ok(())
+}
+
 fn native_cascade_custody_changed() -> Error {
     Error::new(
         ErrorCode::SourceIntegrity,
@@ -3168,13 +3566,11 @@ fn native_cascade_custody_changed() -> Error {
     )
 }
 
-fn transition_native_cascade_artifact(
-    tx: &Transaction<'_>,
+fn native_cascade_binding(
+    connection: &Connection,
     expected: &ArtifactView,
-    before: &str,
-    after: &str,
-) -> Result<()> {
-    let current: String = tx
+) -> Result<(String, ArtifactView)> {
+    let current: String = connection
         .query_row(
             "SELECT body FROM artifacts WHERE id=?1 AND agent=?2 AND generation=?3 AND path=?4",
             params![
@@ -3188,9 +3584,48 @@ fn transition_native_cascade_artifact(
         .optional()
         .map_err(sql_error!())?
         .ok_or_else(native_cascade_custody_changed)?;
+    let row = decode_typed_json::<ArtifactView>(&current)?;
+    Ok((current, row))
+}
+
+fn native_root_absent(root: &ArtifactView, receipt: &CleanupItemOutcome) -> bool {
+    root.workspace_native_session()
+        && receipt
+            .native_effects
+            .iter()
+            .any(|id| root.path == format!("native:{}:{id}", root.identity))
+}
+
+/// A removed root is a recovery anchor only for the original receipt that
+/// proved it absent. Older partial settlements can still have an unknown row.
+fn require_native_cascade_root(
+    connection: &Connection,
+    root: &ArtifactView,
+    prior: &CleanupItemOutcome,
+) -> Result<()> {
+    let (_, mut current) = native_cascade_binding(connection, root)?;
+    if current.state != "unknown"
+        && !(current.state == "removed" && native_root_absent(root, prior))
+    {
+        return Err(native_cascade_custody_changed());
+    }
+    current.state.clone_from(&root.state);
+    if current != *root {
+        return Err(native_cascade_custody_changed());
+    }
+    Ok(())
+}
+
+fn transition_native_cascade_artifact(
+    tx: &Transaction<'_>,
+    expected: &ArtifactView,
+    before: &str,
+    after: &str,
+) -> Result<()> {
+    let (current, row) = native_cascade_binding(tx, expected)?;
     let mut bound = expected.clone();
     bound.state = before.to_owned();
-    if decode_typed_json::<ArtifactView>(&current)? != bound {
+    if row != bound {
         return Err(native_cascade_custody_changed());
     }
     bound.state = after.to_owned();
@@ -3208,19 +3643,28 @@ fn transition_native_cascade_artifact(
 }
 
 fn confirmed_native_effects<'a>(
+    root: &ArtifactView,
     cascade: &[CleanupNativeChild],
     outcome: &'a CleanupItemOutcome,
 ) -> Result<HashSet<&'a str>> {
     let confirmed: HashSet<_> = outcome.native_effects.iter().map(String::as_str).collect();
     if confirmed.len() != outcome.native_effects.len()
-        || confirmed
-            .iter()
-            .any(|id| !cascade.iter().any(|child| child.native_ref == *id))
+        || confirmed.iter().any(|id| {
+            !cascade.iter().any(|child| child.native_ref == *id)
+                && !(root.workspace_native_session()
+                    && root.path == format!("native:{}:{id}", root.identity))
+        })
+        || (outcome.outcome == "removed"
+            && root.workspace_native_session()
+            && outcome.native_cascade.is_some()
+            && !native_root_absent(root, outcome))
         || (outcome.outcome == "removed"
             && cascade.iter().any(|child| {
                 !child.already_removed() && !confirmed.contains(child.native_ref.as_str())
             }))
-        || (matches!(outcome.outcome.as_str(), "skipped" | "failed") && !confirmed.is_empty())
+        || (matches!(outcome.outcome.as_str(), "skipped" | "failed")
+            && !confirmed.is_empty()
+            && outcome.reason.as_deref() != Some(ErrorCode::NativeDeleteRefused.as_str()))
     {
         return Err(native_cascade_custody_changed());
     }
@@ -3232,7 +3676,7 @@ fn settle_native_cascade(
     principal: &str,
     request: &CleanupApplyRequest,
     root: &ArtifactView,
-    outcome: &CleanupItemOutcome,
+    outcome: &mut CleanupItemOutcome,
 ) -> Result<()> {
     // One existing apply plan and receipt own every sibling effect.
     let raw: String = tx
@@ -3257,13 +3701,50 @@ fn settle_native_cascade(
             Err(native_cascade_custody_changed())
         };
     };
-    if principal != "owner" {
+    if (principal != "owner" && !root.workspace_native_session())
+        || outcome.native_cascade.as_ref() != Some(cascade)
+    {
         return Err(native_cascade_custody_changed());
     }
-    transition_native_cascade_artifact(tx, root, "unknown", "unknown")?;
-    let confirmed = confirmed_native_effects(cascade, outcome)?;
-    // A transport or partial failure must never restore a possible effect.
-    let refused = outcome.reason.as_deref() == Some(ErrorCode::NativeDeleteRefused.as_str());
+    let receipt: CleanupApplyResponse = replay_cleanup_write(
+        tx,
+        principal,
+        &request.id,
+        "cleanup.apply",
+        &canonical::digest_serializable(request)?,
+    )?
+    .ok_or_else(native_cascade_custody_changed)?;
+    let prior = receipt
+        .items
+        .iter()
+        .find(|item| {
+            item.artifact_id == root.id
+                && item.outcome == "unknown"
+                && item.native_cascade.as_ref() == Some(cascade)
+        })
+        .ok_or_else(native_cascade_custody_changed)?;
+    require_native_cascade_root(tx, root, prior)?;
+    let previous = confirmed_native_effects(root, cascade, prior)?;
+    // A pre-dispatch refusal releases only the remaining reservations.
+    // Never reverse a committed child removal or lose its receipt on retry.
+    let refused = outcome.outcome == "skipped"
+        && outcome.reason.as_deref() == Some(ErrorCode::NativeDeleteRefused.as_str());
+    if refused {
+        outcome.native_effects.clone_from(&prior.native_effects);
+        // A native-only descendant has no independent ledger row. Keep its
+        // original recovery anchor until the retained inventory settles it.
+        if !previous.is_empty()
+            && cascade.iter().any(|child| {
+                child.artifact.is_none() && !previous.contains(child.native_ref.as_str())
+            })
+        {
+            outcome.outcome = "unknown".to_owned();
+        }
+    }
+    let confirmed = confirmed_native_effects(root, cascade, outcome)?;
+    if !previous.is_subset(&confirmed) {
+        return Err(native_cascade_custody_changed());
+    }
     for child in cascade {
         let Some(artifact) = &child.artifact else {
             continue;
@@ -3273,12 +3754,17 @@ fn settle_native_cascade(
         }
         let state = if confirmed.contains(child.native_ref.as_str()) {
             "removed"
-        } else if refused {
+        } else if refused && outcome.outcome == "skipped" {
             "registered"
         } else {
             "unknown"
         };
-        transition_native_cascade_artifact(tx, artifact, "unknown", state)?;
+        let before = if previous.contains(child.native_ref.as_str()) {
+            "removed"
+        } else {
+            "unknown"
+        };
+        transition_native_cascade_artifact(tx, artifact, before, state)?;
     }
     Ok(())
 }
@@ -3497,6 +3983,7 @@ fn validate_retired_opencode_agent(
         || receipt.purpose != agent.harness
         || receipt.path != path
         || receipt.state != "removed"
+        || pending_native_only_agents(connection)?.contains(&parse_agent_id(&agent.id)?)
     {
         return Err(Error::new(
             ErrorCode::NativeScopeUnverified,

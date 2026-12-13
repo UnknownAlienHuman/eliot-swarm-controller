@@ -10,15 +10,21 @@ impl Store {
         self.ensure_committed_reads()?;
         let mut query = self
             .connection
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT art.agent,art.rowid,art.id FROM artifacts art INDEXED BY artifacts_unknown_agent
-             JOIN agents a ON a.id=art.agent AND a.generation=art.generation
+             JOIN agents a ON a.id=art.agent AND a.generation>=art.generation
              WHERE json_extract(art.body,'$.state')='unknown'
                AND json_extract(art.body,'$.kind')='native_session'
                AND a.state IN ('failed','lost','stopped')
                AND (art.agent,art.rowid)>(?1,?2)
-             ORDER BY art.agent,art.rowid LIMIT ?3"
-            )
+             UNION ALL
+             SELECT art.agent,art.rowid,art.id FROM artifacts art
+             JOIN agents a ON a.id=art.agent AND a.generation>=art.generation
+             WHERE art.id IN ({PENDING_NATIVE_ONLY})
+               AND a.state IN ('failed','lost','stopped')
+               AND (art.agent,art.rowid)>(?1,?2)
+             ORDER BY 1,2 LIMIT ?3"
+            ))
             .map_err(sql_error!())?;
         query
             .query_map(params![after.0, after.1, page_size as i64], |row| {
@@ -47,6 +53,11 @@ impl Store {
                 "artifact custody is no longer unknown",
             ));
         }
+        self.require_cleanup_attempt_idle(&artifact)?;
+        Ok(artifact)
+    }
+
+    pub(super) fn require_cleanup_attempt_idle(&self, artifact: &ArtifactView) -> Result<()> {
         if self
             .cleanup_attempts
             .iter()
@@ -60,7 +71,7 @@ impl Store {
                 "an artifact cleanup attempt is still running",
             ));
         }
-        Ok(artifact)
+        Ok(())
     }
 
     pub fn artifact_reconciliation_quiescent(&self, artifact: &ArtifactView) -> Result<bool> {
@@ -77,6 +88,18 @@ impl Store {
                     parse_agent_id(&agent.id)?,
                     artifact.generation,
                 )?);
+        }
+        if artifact.kind == ArtifactKind::NativeSession && self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cleanup_plans p JOIN writes w ON w.id=p.apply_id
+               CROSS JOIN json_each(w.result,'$.items') r
+               WHERE w.method='cleanup.apply' AND json_extract(r.value,'$.outcome')='unknown'
+                 AND (json_extract(r.value,'$.artifact_id')=?1 OR EXISTS(
+                    SELECT 1 FROM json_each(p.body,'$.items') i, json_each(i.value,'$.native_cascade') c
+                    WHERE json_extract(i.value,'$.artifact.id')=json_extract(r.value,'$.artifact_id')
+                      AND json_extract(c.value,'$.artifact.id')=?1)))",
+            [&artifact.id],|r| r.get::<_,bool>(0)
+        ).map_err(sql_error!())? {
+            return Ok(false);
         }
         self.cleanup_agent_quiescent(artifact)
     }

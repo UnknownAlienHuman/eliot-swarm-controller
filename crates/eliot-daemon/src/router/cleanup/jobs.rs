@@ -8,12 +8,16 @@ const APPLY: &str = "cleanup.apply";
 const APPLY_ALL: &str = "cleanup.apply_all";
 const OWNER: &str = "owner";
 
-pub(super) struct CleanupWorker(Router);
+pub(super) struct CleanupWorker(Router, String);
 
 impl Drop for CleanupWorker {
     fn drop(&mut self) {
-        *self.0.inner.cleanup_worker.lock_recover() = None;
-        self.0.signal_progress();
+        let mut active = self.0.inner.cleanup_worker.lock_recover();
+        if active.as_deref() == Some(&self.1) {
+            *active = None;
+            drop(active);
+            self.0.signal_progress();
+        }
     }
 }
 
@@ -44,15 +48,20 @@ impl Router {
             if !active {
                 // The exact retry can also reconcile a previously dispatched
                 // worktree command whose durable applied result arrived late.
-                (_, retained, _) = store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
+                let (plan, response, _) =
+                    store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
+                retained = response;
+                if self.resume_native_apply(&mut store, &name, &request, &plan, &retained)? {
+                    retained.state = Some(CleanupJobState::Running);
+                    return cleanup_reply(visible_apply(retained, true));
+                }
             }
             return cleanup_reply(visible_apply(retained, active));
         }
-        self.check_cleanup_admission()?;
+        let worker = self.claim_cleanup_worker(&request.id)?;
         let (plan, mut response, attempt) =
             store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
         let accepted = visible_apply(response.clone(), true);
-        let worker = self.claim_cleanup_worker(&request.id);
         tokio::spawn(async move {
             let _attempt = attempt;
             let router = &worker.0;
@@ -76,6 +85,62 @@ impl Router {
             router.log_cleanup_error(&request.id, result.and(settle));
         });
         cleanup_reply(accepted)
+    }
+
+    /// Only the bound native items may run again. Ordinary commands, project
+    /// mutations and worktree removals keep their original dispatch fence.
+    pub(super) fn resume_native_apply(
+        &self,
+        store: &mut eliot_store::Store,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        plan: &CleanupPlan,
+        response: &CleanupApplyResponse,
+    ) -> Result<bool> {
+        let Ok(worker) = self.claim_cleanup_worker(&request.id) else {
+            return Ok(false);
+        };
+        let Some(attempt) = store.reserve_native_recovery(principal, request, plan, response)?
+        else {
+            return Ok(false);
+        };
+        let (principal, request, plan, mut response) = (
+            principal.to_owned(),
+            request.clone(),
+            plan.clone(),
+            response.clone(),
+        );
+        if response.state.is_some() {
+            response.state = Some(CleanupJobState::Running);
+            store.update_cleanup_job(&principal, &request.id, APPLY, &response, None)?;
+        }
+        tokio::spawn(async move {
+            let _attempt = attempt;
+            let router = &worker.0;
+            let result = router
+                .apply_cleanup_artifacts(
+                    &principal,
+                    &request,
+                    &plan,
+                    &mut response,
+                    CleanupApplyMode::Recovery,
+                )
+                .await;
+            let settle = if response.state.is_some() {
+                response.state = Some(settlement_state(&result));
+                router.inner.store.lock().await.update_cleanup_job(
+                    &principal,
+                    &request.id,
+                    APPLY,
+                    &response,
+                    None,
+                )
+            } else {
+                Ok(())
+            };
+            router.log_cleanup_error(&request.id, result.and(settle));
+        });
+        Ok(true)
     }
 
     pub(in crate::router) async fn cleanup_apply_all(
@@ -104,7 +169,6 @@ impl Router {
                 self.cleanup_worker_is_live(&request.id),
             )?);
         }
-        self.check_cleanup_admission()?;
         let mut status = CleanupJobStatus {
             id: request.id.clone(),
             state: CleanupJobState::Running,
@@ -117,6 +181,7 @@ impl Router {
         let accepted_value = encoded(&accepted)?;
         // The ordinary Store admission validates the ULID retry window on a
         // receipt miss, including after write-history retention prunes it.
+        let worker = self.claim_cleanup_worker(&request.id)?;
         store.record_write(
             &request.id,
             OWNER,
@@ -125,7 +190,6 @@ impl Router {
             &accepted_value,
             now_ms(),
         )?;
-        let worker = self.claim_cleanup_worker(&request.id);
         tokio::spawn(async move {
             let router = &worker.0;
             let result = router
@@ -160,13 +224,17 @@ impl Router {
     }
 
     pub(super) fn check_cleanup_admission(&self) -> Result<()> {
+        self.check_cleanup_slot(self.inner.cleanup_worker.lock_recover().as_deref())
+    }
+
+    fn check_cleanup_slot(&self, active: Option<&str>) -> Result<()> {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "daemon admission is closed",
             ));
         }
-        if self.inner.cleanup_worker.lock_recover().is_some() {
+        if active.is_some() {
             return Err(Error::new(
                 ErrorCode::Busy,
                 "a cleanup apply is already running",
@@ -176,12 +244,14 @@ impl Router {
     }
 
     // Admission and worker registration both run behind the Store lock.
-    pub(super) fn claim_cleanup_worker(&self, id: &str) -> CleanupWorker {
-        *self.inner.cleanup_worker.lock_recover() = Some(id.to_owned());
-        CleanupWorker(self.clone())
+    pub(super) fn claim_cleanup_worker(&self, id: &str) -> Result<CleanupWorker> {
+        let mut active = self.inner.cleanup_worker.lock_recover();
+        self.check_cleanup_slot(active.as_deref())?;
+        *active = Some(id.to_owned());
+        Ok(CleanupWorker(self.clone(), id.to_owned()))
     }
 
-    fn cleanup_worker_is_live(&self, id: &str) -> bool {
+    pub(super) fn cleanup_worker_is_live(&self, id: &str) -> bool {
         self.inner.cleanup_worker.lock_recover().as_deref() == Some(id)
     }
 

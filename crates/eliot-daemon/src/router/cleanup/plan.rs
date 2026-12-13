@@ -350,24 +350,48 @@ impl Router {
         // The Store page is also the durable plan/receipt boundary. Start all
         // its read-only probes together and restore ledger order for the cursor.
         let deadline = (Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT).min(call_deadline);
-        let middle =
-            futures_util::future::try_join_all(artifacts.into_iter().map(|item| async move {
-                if manual_listing {
-                    self.classify_manual_cleanup(item.artifact, deadline).await
-                } else {
-                    self.classify_cleanup_candidate(
-                        item.artifact,
-                        auto_cleanup_after_ms,
-                        bulk,
-                        call_deadline,
-                    )
+        let middle = futures_util::future::try_join_all(artifacts.into_iter().map(|item| async {
+            if manual_listing {
+                self.classify_manual_cleanup(item.artifact, deadline, &name)
                     .await
-                }
-            }))
-            .await?;
+            } else {
+                self.classify_cleanup_candidate(
+                    item.artifact,
+                    auto_cleanup_after_ms,
+                    bulk,
+                    call_deadline,
+                )
+                .await
+            }
+        }))
+        .await?;
         let (items, safe_shown, kept_shown) =
             merge_cleanup_page(shown_safe, middle, kept_projects, page.kept_skipped);
         plan.items = items;
+        for item in &mut plan.items {
+            if item.verdict == "safe"
+                && item
+                    .native_cascade
+                    .iter()
+                    .flatten()
+                    .filter_map(|child| child.artifact.as_ref())
+                    .any(|row| {
+                        request
+                            .older_than
+                            .is_some_and(|cutoff| row.created_at >= cutoff)
+                            || row
+                                .expires_at
+                                .is_some_and(|expiry| expiry > plan.created_at)
+                            || request
+                                .project
+                                .as_ref()
+                                .is_some_and(|project| &row.project != project)
+                    })
+            {
+                item.verdict = "keep".to_owned();
+                item.reason = ErrorCode::NativeDeleteRefused.as_str().to_owned();
+            }
+        }
         // Project rows consume page slots: when they displace artifact rows
         // off a full Store page, the listing continues even though the
         // Store reported no truncation of its own.
@@ -522,8 +546,13 @@ impl Router {
             }
         } else if candidate.artifact.kind == ArtifactKind::NativeSession {
             if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                candidate.verdict = "safe".to_owned();
-                candidate.bytes = None;
+                match self.prepare_native_cleanup("owner", &mut candidate).await {
+                    Ok(()) => candidate.verdict = "safe".to_owned(),
+                    Err(error) => {
+                        candidate.verdict = "failed".to_owned();
+                        cleanup_plan_refusal(&mut candidate, bulk, error);
+                    }
+                }
             }
         } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
             let scan_budget = if bulk {
@@ -559,6 +588,7 @@ impl Router {
         &self,
         artifact: ArtifactView,
         deadline: Instant,
+        principal: &str,
     ) -> Result<CleanupCandidate> {
         let mut candidate = CleanupCandidate {
             native_cascade: None,
@@ -571,6 +601,31 @@ impl Router {
         };
         if candidate.artifact.state != "registered" {
             candidate.reason.clone_from(&candidate.artifact.state);
+            if candidate.artifact.kind == ArtifactKind::NativeSession
+                && matches!(candidate.artifact.state.as_str(), "unknown" | "removed")
+                && let Some((author, request, outcome)) = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .pending_native_cleanup(&candidate.artifact.id)?
+                && (principal == "owner" || principal == author)
+            {
+                candidate.native_cascade = outcome.native_cascade.map(|mut children| {
+                    children.retain(|child| {
+                        !child.already_removed()
+                            && !outcome.native_effects.contains(&child.native_ref)
+                    });
+                    children
+                });
+                if candidate.artifact.state == "removed" {
+                    candidate.reason = "native_cascade_unproved".to_owned();
+                }
+                candidate.detail = Some(format!(
+                    "Unsettled cleanup.apply {} on plan {}",
+                    request.id, request.plan_id
+                ));
+            }
             return Ok(candidate);
         }
         let Ok(eligible) = timeout_at(
@@ -600,6 +655,8 @@ impl Router {
                         .await?;
                 }
                 ArtifactKind::NativeSession => {
+                    self.prepare_native_cleanup(principal, &mut candidate)
+                        .await?;
                     candidate.verdict = "safe".to_owned();
                 }
                 _ => {

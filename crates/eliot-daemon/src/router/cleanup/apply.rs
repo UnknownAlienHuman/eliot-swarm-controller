@@ -6,6 +6,7 @@ pub(super) const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_s
 #[derive(Clone, Copy)]
 pub(super) enum CleanupApplyMode<'a> {
     Manual,
+    Recovery,
     Automatic,
     ChildCompletion(&'a eliot_store::ChildCleanupJob),
     AgentTree,
@@ -23,7 +24,7 @@ pub(super) enum CleanupRemoval {
 }
 
 impl CleanupRemoval {
-    fn outcome(self, artifact_id: &str) -> CleanupItemOutcome {
+    fn outcome(self, item: &CleanupCandidate) -> CleanupItemOutcome {
         let (bytes_reclaimed, reason, native_effects, complete) = match self {
             Self::Removed(bytes) => (bytes, None, Vec::new(), true),
             Self::AlreadyAbsent => (0, Some("already_absent".to_owned()), Vec::new(), true),
@@ -47,7 +48,8 @@ impl CleanupRemoval {
         };
         CleanupItemOutcome {
             native_effects,
-            artifact_id: artifact_id.to_owned(),
+            native_cascade: item.native_cascade.clone(),
+            artifact_id: item.artifact.id.clone(),
             outcome: if complete { "removed" } else { "unknown" }.to_owned(),
             reason,
             detail: None,
@@ -131,6 +133,14 @@ impl Router {
                 if item.artifact.kind == ArtifactKind::ProjectRegistration
                     || item.verdict != "safe"
                     || response.items[index].outcome != "unknown"
+                    || response.items[index].reason.as_deref() == Some("native_cascade")
+                {
+                    continue;
+                }
+                let recovery = matches!(mode, CleanupApplyMode::Recovery);
+                if recovery
+                    && (!item.artifact.workspace_native_session()
+                        || response.items[index].native_cascade.is_none())
                 {
                     continue;
                 }
@@ -143,8 +153,7 @@ impl Router {
                     ));
                 }
                 let workspace = item.artifact.kind == ArtifactKind::Worktree
-                    || (matches!(mode, CleanupApplyMode::Bulk(_))
-                        && item.artifact.purpose == "Swarm chat directory");
+                    || item.artifact.purpose == "Swarm chat directory";
                 let blocked_workspace =
                     workspace
                         && item.reason != "already_absent"
@@ -153,13 +162,16 @@ impl Router {
                         )) || plan.items.iter().zip(&response.items).any(
                             |(session, outcome)| {
                                 session.artifact.kind == ArtifactKind::NativeSession
-                                    && (session.verdict == "safe"
-                                        || (session.verdict == "failed"
-                                            && (matches!(mode, CleanupApplyMode::Bulk(_))
-                                                || session.reason
-                                                    == ErrorCode::NativeDeleteRefused.as_str())))
-                                    && request.selects(&session.artifact.id)
                                     && outcome.outcome != "removed"
+                                    && (session.artifact.state == "unknown"
+                                        || outcome.outcome == "unknown"
+                                        || request.selects(&session.artifact.id)
+                                            && (session.verdict == "safe"
+                                                || session.verdict == "failed"
+                                                    && (matches!(mode, CleanupApplyMode::Bulk(_))
+                                                        || session.reason
+                                                            == ErrorCode::NativeDeleteRefused
+                                                                .as_str())))
                                     && (matches!(mode, CleanupApplyMode::AgentTree)
                                         || session.artifact.agent == item.artifact.agent
                                         || cleanup_tree_root(&session.artifact).is_some_and(
@@ -167,7 +179,29 @@ impl Router {
                                         ))
                             },
                         ));
-                let removal = if blocked_workspace {
+                let removal = if recovery {
+                    let prior = &response.items[index].native_effects;
+                    match self.cleanup_native_session(name, item, false, prior).await {
+                        Ok(CleanupRemoval::NativeCascade {
+                            confirmed,
+                            complete,
+                        }) if prior.iter().all(|id| confirmed.contains(id)) => {
+                            Ok(CleanupRemoval::NativeCascade {
+                                confirmed,
+                                complete,
+                            })
+                        }
+                        // A refusal only covers this dispatch. The Store carries
+                        // forward prior proof. A lost response alone proves nothing.
+                        Err(error)
+                            if error.code == ErrorCode::NativeDeleteRefused
+                                && !prior.is_empty() =>
+                        {
+                            Err(error)
+                        }
+                        _ => continue,
+                    }
+                } else if blocked_workspace {
                     Err(Error::new(
                         ErrorCode::NativeSessionKept,
                         "The tree's native session cleanup did not complete",
@@ -201,8 +235,9 @@ impl Router {
                 );
             }
             let outcome = match removal {
-                Ok(removal) => removal.outcome(&item.artifact.id),
+                Ok(removal) => removal.outcome(item),
                 Err(error) => CleanupItemOutcome {
+                    native_cascade: item.native_cascade.clone(),
                     native_effects: Vec::new(),
                     artifact_id: item.artifact.id.clone(),
                     detail: (matches!(
@@ -326,74 +361,9 @@ impl Router {
             return Ok(CleanupRemoval::Removed(0));
         }
         if artifact.kind == ArtifactKind::NativeSession {
-            // Local native stores are never deleted as files. Codex threads
-            // are archived through the harness app-server API and OpenCode
-            // sessions are deleted through the harness's documented session
-            // delete on the retained per-Agent store; every other harness
-            // has no documented archive surface and stays kept. Only a
-            // Swarm-created Agent's session is ever archived: attached or
-            // observed sessions belong to their own producer. Terminal
-            // agents on delete-capable harnesses delete every recorded
-            // native session instead of merely archiving it.
-            let agent = self
-                .inner
-                .store
-                .lock()
-                .await
-                .get_agent(&artifact.agent)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
-            if agent.state.is_terminal()
-                && swarm_created_session_agent(&agent)
-                && native_delete_supported(&agent.harness)
-            {
-                return self
-                    .cleanup_delete_native_sessions(principal, item, &agent, automatic)
-                    .await;
-            }
-            if !swarm_created_session_agent(&agent) || !native_archive_supported(&artifact.purpose)
-            {
-                return Err(Error::new(
-                    ErrorCode::NoNativeArchive,
-                    "harness has no native archive method",
-                ));
-            }
-            {
-                let store = self.inner.store.lock().await;
-                if !store.cleanup_authorized(principal, artifact)?
-                    || !store.cleanup_agent_quiescent(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::AgentNotQuiescent,
-                        "native session authority changed",
-                    ));
-                }
-            }
-            let (profile, native_ref) = frozen_archive_profile(&agent, artifact)?;
-            self.check_cleanup_worker_shutdown()?;
             return self
-                .inner
-                .plugin_host
-                .archive_native_session(profile, &native_ref, &agent)
-                .await
-                .map_err(|error| {
-                    if matches!(
-                        error.code.as_str(),
-                        "unavailable"
-                            | "unknown"
-                            | "cancelled"
-                            | "busy"
-                            | "native_readback"
-                            | "source_integrity"
-                            | "native_archive_failed"
-                    ) {
-                        // Transport, timeout or shutdown: the archive may or
-                        // may not have happened. Never claim a skip.
-                        Error::new(ErrorCode::Unknown, (*error.message).clone())
-                    } else {
-                        error
-                    }
-                })
-                .map(|()| CleanupRemoval::Removed(0));
+                .cleanup_native_session(principal, item, automatic, &[])
+                .await;
         }
         if artifact.kind == ArtifactKind::Worktree {
             return self
@@ -765,8 +735,9 @@ impl Router {
                 continue;
             }
             let outcome = match self.cleanup_remove("owner", item, &apply, false).await {
-                Ok(removal) => removal.outcome(&item.artifact.id),
+                Ok(removal) => removal.outcome(item),
                 Err(error) => CleanupItemOutcome {
+                    native_cascade: item.native_cascade.clone(),
                     native_effects: Vec::new(),
                     artifact_id: item.artifact.id.clone(),
                     detail: None,
@@ -785,7 +756,7 @@ impl Router {
             let _ = self.inner.store.lock().await.settle_cleanup_item(
                 "owner",
                 &apply,
-                &response,
+                &mut response,
                 &item.artifact,
                 &outcome,
             );

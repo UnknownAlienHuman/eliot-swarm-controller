@@ -242,6 +242,14 @@ pub(super) fn require_no_unsettled_workspace_writer(
     connection: &Connection,
     owner: &Agent,
 ) -> Result<()> {
+    if let Some(path) = &owner.workspace
+        && cleanup::workspace_has_unknown_native_session(connection, owner, path)?
+    {
+        return Err(Error::new(
+            ErrorCode::NativeSessionKept,
+            "Unresolved native session custody still requires this workspace",
+        ));
+    }
     // A terminal Agent row does not settle retained process or publisher
     // evidence. The existing Git observer drains separately before cleanup.
     if let Some(blocker) = crate::agent_custody::custody_blocker_tx(
