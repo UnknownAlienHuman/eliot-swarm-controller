@@ -182,6 +182,7 @@ impl Router {
         // handoff chain. Wake on the mailbox whose page it serves.
         let mailbox = match principal {
             Principal::Agent { id, .. } => request.agent.clone().or_else(|| Some(id.clone())),
+            Principal::Attempt(scope, _) => Some(format!("task:{}", scope.task)),
             _ => request.agent.clone(),
         };
         let mut poll = self.long_poll(request.wait_ms);
@@ -198,8 +199,11 @@ impl Router {
                 || !poll
                     .wake(|event| {
                         event.kind == "mail.delivered"
-                            && event.agent.is_some()
-                            && event.agent == mailbox
+                            && mailbox.as_ref().is_some_and(|address| {
+                                event.agent.as_ref() == Some(address)
+                                    || event.data.get("recipient").and_then(Value::as_str)
+                                        == Some(address)
+                            })
                     })
                     .await?
             {
@@ -432,7 +436,9 @@ impl Router {
 
     async fn wake_recipients(&self, response: &MailSendResponse) {
         for delivery in &response.deliveries {
-            self.offer_notice(&delivery.recipient).await;
+            if !delivery.recipient.starts_with("task:") {
+                self.offer_notice(&delivery.recipient).await;
+            }
         }
     }
 

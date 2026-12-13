@@ -256,7 +256,7 @@ pub(crate) enum CliCommand {
     Switch(SwitchArgs),
     /// Group chats into projects, move placement, or tag chats and Agents (Owner only).
     Chat(ChatArgs),
-    /// Send, read or acknowledge addressed Agent mail.
+    /// Send, read or acknowledge Agent or Task mail.
     Msg(MsgArgs),
     /// Read or decide Owner inbox items, or read Agent mail.
     #[command(args_conflicts_with_subcommands = true)]
@@ -2069,7 +2069,7 @@ pub(crate) struct TurnResolveArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum MsgCommand {
-    /// Read one page of unread mail for the current Agent mailbox.
+    /// Read unread mail. On a Task, --thread shows both directions including acknowledged messages.
     Inbox(InboxArgs),
     /// Queue one message to the named recipients.
     Send(MsgSendArgs),
@@ -2081,7 +2081,8 @@ pub(crate) enum MsgCommand {
 
 #[derive(Args)]
 pub(crate) struct MsgSendArgs {
-    #[arg(long, value_name = "AGENT")]
+    /// Agent id, or task:<id> for an Attempt on a contract:<name> thread.
+    #[arg(long, value_name = "ADDRESS")]
     pub(crate) to: Vec<String>,
     #[arg(value_name = "TEXT", required_unless_present = "text_file")]
     pub(crate) text: Option<String>,

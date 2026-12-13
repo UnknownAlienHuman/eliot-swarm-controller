@@ -59,6 +59,12 @@ pub struct WhoWorkerRow {
     pub chat: bool,
 }
 
+pub struct WhoAttemptRow {
+    pub attempt: eliot_core::api::WhoAttempt,
+    pub workspace: Option<String>,
+    pub base_oid: Option<String>,
+}
+
 /// Registered Git binding and retained Task scope for one bounded `who` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhoTaskAttributionRow {
@@ -133,6 +139,73 @@ impl Store {
         let response = ClaimListResponse { claims, truncated };
         request.validate_response(&response)?;
         Ok(response)
+    }
+
+    /// Resolve the Attempt before using the registered-project roster and
+    /// claim reads. The caller cannot widen the project filter.
+    pub fn attempt_who_project(
+        &self,
+        scope: &eliot_core::CommandScope,
+        project: Option<&str>,
+    ) -> Result<String> {
+        super::task_attempts::require_current_task_scope_on(&self.connection, scope)?;
+        let actual: String = self
+            .connection
+            .query_row(
+                "SELECT project_id FROM tasks WHERE id=?1",
+                [&scope.task],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if project.is_some_and(|p| p != actual) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Attempt can only list its own project",
+            ));
+        }
+        Ok(actual)
+    }
+
+    pub fn who_attempts(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+    ) -> Result<(Vec<WhoAttemptRow>, bool)> {
+        let project = self.resolve_who_scope(principal, project)?;
+        let mut query = self.connection.prepare(&format!(
+            "SELECT t.id,t.project_id,t.rev,t.gen,a.attempt_id,json_extract(a.route_binding_json,'$.route_id'),
+                    CASE WHEN c.workspace_state='ready' THEN json_extract(c.workspace_json,'$.worktree_path') END,
+                    json_extract(c.workspace_json,'$.base_oid'),a.role,t.status,t.held_reason
+             {}
+             LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+             WHERE (?1 IS NULL OR t.project_id=?1)
+             ORDER BY t.id LIMIT ?2", super::coordination::TASK_PEERS
+        )).map_err(sql_error!())?;
+        let limit = i64::try_from(MAX_WHO_TASKS + 1).unwrap_or(i64::MAX);
+        let mut peers = query.query(params![project, limit]).map_err(sql_error!())?;
+        let mut rows = Vec::new();
+        while let Some(r) = peers.next().map_err(sql_error!())? {
+            if !super::coordination::peer_role_matches(r)? {
+                continue;
+            }
+            rows.push(WhoAttemptRow {
+                attempt: eliot_core::api::WhoAttempt {
+                    task: db!(r.get(0)),
+                    project: db!(r.get(1)),
+                    rev: db!(r.get(2)),
+                    r#gen: db!(r.get(3)),
+                    attempt_id: db!(r.get(4)),
+                    route: db!(r.get(5)),
+                    changed_paths: Vec::new(),
+                    paths_complete: false,
+                },
+                workspace: db!(r.get(6)),
+                base_oid: db!(r.get(7)),
+            });
+        }
+        let truncated = rows.len() > MAX_WHO_TASKS;
+        rows.truncate(MAX_WHO_TASKS);
+        Ok((rows, truncated))
     }
 
     /// Current non-terminal Agents in `who` scope, oldest first, with a

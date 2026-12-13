@@ -50,6 +50,7 @@ fn dirty_path_set(dirty: &[GitPathStatus]) -> HashSet<&str> {
 /// claims, workspace ownership counts and the worker Agents.
 struct WhoInputs {
     rows: Vec<WhoWorkerRow>,
+    attempts: Vec<eliot_store::WhoAttemptRow>,
     truncated: bool,
     claims: ClaimListResponse,
     counts: HashMap<String, i64>,
@@ -152,12 +153,12 @@ impl Router {
         let request: WhoRequest = params.decode_with(|raw| {
             decode_coordination_request(raw, &self.inner.secrets, "who", WhoRequest::validate)
         })?;
-        let name = principal_name(principal);
         let inputs = self
-            .gather_who_inputs(&name, request.project.as_deref(), now_ms())
+            .gather_who_inputs(principal, request.project.as_deref(), now_ms())
             .await?;
         let WhoInputs {
             rows,
+            attempts,
             truncated: roster_truncated,
             claims,
             counts,
@@ -219,6 +220,7 @@ impl Router {
             build_shared_workspaces(&workers, &counts, &mut workspace_dirty, &mut encoded_bytes)?;
         truncated = truncated || shared_truncated;
 
+        let attempts = attempt_paths(attempts, &mut encoded_bytes, &mut truncated).await;
         let (task_commits, task_commits_truncated) = verified_task_commits(
             task_attributions,
             EVENT_RESPONSE_ENTRIES_MAX_BYTES - encoded_bytes,
@@ -226,6 +228,7 @@ impl Router {
         .await;
         truncated |= task_commits_truncated;
         let response = WhoResponse {
+            attempts,
             workers,
             shared,
             task_commits,
@@ -240,12 +243,22 @@ impl Router {
     /// observation already carries them.
     async fn gather_who_inputs(
         &self,
-        principal: &str,
+        caller: &Principal,
         project: Option<&str>,
         now: i64,
     ) -> Result<WhoInputs> {
         let store = self.inner.store.lock().await;
+        let name = principal_name(caller);
+        let bound;
+        let (principal, project) = if let Principal::Attempt(scope, _) = caller {
+            bound = store.attempt_who_project(scope, project)?;
+            // Use the registered Project ID for all four roster queries.
+            ("owner", Some(bound.as_str()))
+        } else {
+            (name.as_str(), project)
+        };
         let (rows, truncated) = store.who_workers(principal, project)?;
+        let (attempts, attempts_truncated) = store.who_attempts(principal, project)?;
         let (task_attributions, task_attributions_truncated) =
             store.who_task_attributions(principal, project)?;
         let claims = store.claim_list(
@@ -268,7 +281,8 @@ impl Router {
         }
         Ok(WhoInputs {
             rows,
-            truncated,
+            attempts,
+            truncated: truncated || attempts_truncated,
             claims,
             counts,
             agents,
@@ -321,6 +335,69 @@ impl Router {
                 .await;
         }
     }
+}
+
+async fn attempt_paths(
+    mut rows: Vec<eliot_store::WhoAttemptRow>,
+    bytes: &mut usize,
+    truncated: &mut bool,
+) -> Vec<eliot_core::api::WhoAttempt> {
+    // Git runs outside the writer lock. A missing or slow checkout must
+    // never make the Attempt invisible or look like a clean workspace.
+    if !rows.is_empty()
+        && let Ok(git) = crate::git_monitor::GitProbe::new()
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for chunk in rows.chunks_mut(6) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let mut reads = tokio::task::JoinSet::new();
+            for (index, row) in chunk.iter_mut().enumerate() {
+                let (Some(path), Some(base)) = (row.workspace.take(), row.base_oid.take()) else {
+                    continue;
+                };
+                let git = git.clone();
+                reads.spawn(async move {
+                    let state = git.scope_state(&path).await.ok()?;
+                    let mut paths = state.changed;
+                    let head = state.head?;
+                    if base != head {
+                        paths.extend(git.scope_committed(&state.root, &base, &head).await.ok()?);
+                    }
+                    paths.remove(".swarm/task.md");
+                    Some((index, paths))
+                });
+            }
+            while let Ok(Some(result)) = tokio::time::timeout_at(deadline, reads.join_next()).await
+            {
+                if let Ok(Some((index, paths))) = result {
+                    let attempt = &mut chunk[index].attempt;
+                    attempt.paths_complete = paths.len() <= MAX_WHO_PATHS;
+                    attempt.changed_paths = paths.into_iter().take(MAX_WHO_PATHS).collect();
+                }
+            }
+        }
+    }
+    let mut attempts = Vec::new();
+    for row in rows {
+        let mut attempt = row.attempt;
+        let size = |a: &eliot_core::api::WhoAttempt| {
+            serde_json::to_vec(a).map_or(usize::MAX, |v| v.len() + 1)
+        };
+        if bytes.saturating_add(size(&attempt)) > EVENT_RESPONSE_ENTRIES_MAX_BYTES {
+            attempt.changed_paths.clear();
+            attempt.paths_complete = false;
+        }
+        let next = bytes.saturating_add(size(&attempt));
+        if next > EVENT_RESPONSE_ENTRIES_MAX_BYTES {
+            *truncated = true;
+            break;
+        }
+        *bytes = next;
+        attempts.push(attempt);
+    }
+    attempts
 }
 
 /// Probe only retained exact OIDs in Store-registered Git checkouts. The

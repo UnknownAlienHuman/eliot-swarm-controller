@@ -1,6 +1,6 @@
 //! Addressed mail and shared-variable DTOs (L5.1).
 //!
-//! Delivery rows are per-recipient `<write-id>/<recipient-agent>` values bound
+//! Delivery rows are per-recipient `<write-id>/<recipient>` values bound
 //! to the recipient generation at admission. Reads never mark state; only an
 //! explicit `mail.ack` over exact delivery ids does. Variable writes carry an
 //! optional compare-and-swap version; an absent row reads as version 0.
@@ -121,7 +121,7 @@ pub struct MailSendRequest {
     #[serde(deserialize_with = "super::deserialize_string_list")]
     #[schemars(
         with = "MailIdentifierListSchema",
-        description = "One concrete canonical a<positive i64> Agent id or an array of 1 to 100 distinct ids."
+        description = "One address or up to 100 distinct addresses. Agents use a<number>. Task Attempts use task:<id> and a contract:<name> thread in their project."
     )]
     pub to: Vec<String>,
     #[serde(default)]
@@ -141,7 +141,7 @@ pub struct MailSendRequest {
     pub thread: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Exact <write-id>/<recipient-agent> delivery id, at most 512 bytes, no NUL."
+        description = "Exact <write-id>/<recipient> delivery id, at most 512 bytes, no NUL."
     )]
     pub reply_to_delivery: Option<String>,
 }
@@ -157,16 +157,15 @@ impl MailSendRequest {
         if self.to.is_empty() || self.to.len() > MAX_MAIL_RECIPIENTS {
             return Err(Error::invalid_field(
                 "params.to",
-                "1 to 100 concrete Agent ids",
+                "1 to 100 concrete addresses",
             ));
         }
         let mut seen = HashSet::new();
         for recipient in &self.to {
-            parse_agent_id(recipient).map_err(|e| {
-                e.with_field("params.to", "distinct canonical a<positive i64> Agent ids")
-            })?;
+            validate_mail_address(recipient)
+                .map_err(|e| e.with_field("params.to", "distinct Agent or Task addresses"))?;
             if !seen.insert(recipient) {
-                return Err(Error::invalid_field("params.to", "distinct Agent ids"));
+                return Err(Error::invalid_field("params.to", "distinct addresses"));
             }
         }
         validate_mail_text(&self.text).map_err(|e| {
@@ -187,7 +186,7 @@ impl MailSendRequest {
             validate_delivery_id(reply).map_err(|e| {
                 e.with_field(
                     "params.reply_to_delivery",
-                    "<write-id>/<recipient-agent> delivery id, at most 512 bytes, no NUL",
+                    "<write-id>/<recipient> delivery id, at most 512 bytes, no NUL",
                 )
             })?;
         }
@@ -305,7 +304,7 @@ impl MailDelivery {
         validate_delivery_id(&self.delivery_id)?;
         let service_sender = self.sender == "owner" || self.sender == SWARM_MAIL_SENDER;
         if !service_sender {
-            parse_agent_id(&self.sender)?;
+            validate_mail_address(&self.sender)?;
         }
         if service_sender && self.sender_generation.is_some() {
             return Err(Error::new(
@@ -323,7 +322,7 @@ impl MailDelivery {
                 "Agent mail carries its sender generation",
             ));
         }
-        parse_agent_id(&self.recipient)?;
+        validate_mail_address(&self.recipient)?;
         if self.recipient_generation < 0 || self.admitted_at < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -362,7 +361,7 @@ impl MailDelivery {
 pub struct MailInboxRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Owner must name an Agent mailbox; an Agent may omit for self or name a task-continuation predecessor for read-only access."
+        description = "Owner or authorized manager may name task:<id>. Attempts default to self. Agents may read their own or a handoff predecessor's mailbox."
     )]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,7 +385,7 @@ pub struct MailInboxRequest {
     /// Narrow the page to one exact `reply_to_delivery` reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Exact <write-id>/<recipient-agent> delivery id, at most 512 bytes, no NUL."
+        description = "Exact <write-id>/<recipient> delivery id, at most 512 bytes, no NUL."
     )]
     pub reply_to: Option<String>,
 }
@@ -400,11 +399,11 @@ impl MailInboxRequest {
         if self
             .agent
             .as_deref()
-            .is_some_and(|agent| parse_agent_id(agent).is_err())
+            .is_some_and(|agent| validate_mail_address(agent).is_err())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "mail mailbox must name an Agent",
+                "mail mailbox must name an Agent or Task",
             ));
         }
         if !(1..=MAX_MAIL_INBOX_ROWS).contains(&self.effective_limit()) {
@@ -449,6 +448,20 @@ impl MailInboxRequest {
         let mut recipient = None;
         for delivery in &response.deliveries {
             delivery.validate().map_err(|_| unproven())?;
+            // A named Task thread includes both directions, even after ACK.
+            if let Some(thread) = &self.thread
+                && delivery.recipient.starts_with("task:")
+            {
+                if delivery.thread.as_ref() != Some(thread)
+                    || self
+                        .agent
+                        .as_ref()
+                        .is_some_and(|a| a != &delivery.recipient && a != &delivery.sender)
+                {
+                    return Err(unproven());
+                }
+                continue;
+            }
             match recipient {
                 None => recipient = Some(delivery.recipient.as_str()),
                 Some(expected) if expected == delivery.recipient => {}
@@ -484,7 +497,7 @@ pub struct MailInboxResponse {
 pub struct MailReadRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Owner names a mailbox; an Agent may omit for self or name a task-continuation predecessor."
+        description = "Owner names a mailbox. Attempts read their own deliveries. Agents may read their own or a handoff predecessor's mailbox."
     )]
     pub agent: Option<String>,
     pub delivery_id: String,
@@ -495,11 +508,11 @@ impl MailReadRequest {
         if self
             .agent
             .as_deref()
-            .is_some_and(|agent| parse_agent_id(agent).is_err())
+            .is_some_and(|agent| validate_mail_address(agent).is_err())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "mail mailbox must name an Agent",
+                "mail mailbox must name an Agent or Task",
             ));
         }
         validate_delivery_id(&self.delivery_id)?;
@@ -545,11 +558,11 @@ impl MailAckRequest {
         if self
             .agent
             .as_deref()
-            .is_some_and(|agent| parse_agent_id(agent).is_err())
+            .is_some_and(|agent| validate_mail_address(agent).is_err())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "mail mailbox must name an Agent",
+                "mail mailbox must name an Agent or Task",
             ));
         }
         if self.deliveries.is_empty() || self.deliveries.len() > MAX_MAIL_ACK_IDS {
@@ -964,6 +977,17 @@ fn validate_mail_thread(thread: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_mail_address(address: &str) -> Result<()> {
+    if let Some(task) = address.strip_prefix("task:") {
+        crate::validate_command_id(task)?;
+        if task.trim() != task || task.contains('/') || task.chars().any(char::is_control) {
+            return Err(Error::new(ErrorCode::Invalid, "invalid Task mail address"));
+        }
+        return Ok(());
+    }
+    parse_agent_id(address).map(|_| ())
+}
+
 fn validate_delivery_id(delivery: &str) -> Result<()> {
     let Some((head, tail)) = delivery.split_once('/') else {
         return Err(Error::new(
@@ -977,8 +1001,7 @@ fn validate_delivery_id(delivery: &str) -> Result<()> {
             "mail delivery id is invalid",
         ));
     }
-    parse_agent_id(tail)?;
-    Ok(())
+    validate_mail_address(tail)
 }
 
 fn validate_var_scope_and_key(scope: Option<&str>, key: &str) -> Result<()> {
@@ -1552,6 +1575,7 @@ impl WhoRequest {
         if self.validate().is_err()
             || response.workers.len() > MAX_WHO_WORKERS
             || response.task_commits.len() > MAX_WHO_TASKS
+            || response.attempts.len() > MAX_WHO_TASKS
         {
             return Err(unproven());
         }
@@ -1570,6 +1594,21 @@ impl WhoRequest {
         }
         for shared in &response.shared {
             shared.validate().map_err(|_| unproven())?;
+        }
+        for attempt in &response.attempts {
+            if attempt.task.is_empty()
+                || attempt.attempt_id.is_empty()
+                || attempt.route.is_empty()
+                || attempt.rev <= 0
+                || attempt.r#gen < 0
+                || attempt.changed_paths.len() > MAX_WHO_PATHS
+                || self
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| project != &attempt.project)
+            {
+                return Err(unproven());
+            }
         }
         for attribution in &response.task_commits {
             attribution.validate().map_err(|_| unproven())?;
@@ -1758,8 +1797,23 @@ impl WhoSharedWorkspace {
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WhoAttempt {
+    pub project: String,
+    pub task: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+    pub route: String,
+    pub changed_paths: Vec<String>,
+    pub paths_complete: bool,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WhoResponse {
     pub workers: Vec<WhoWorker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<WhoAttempt>,
     pub shared: Vec<WhoSharedWorkspace>,
     #[serde(default)]
     pub task_commits: Vec<WhoTaskCommit>,

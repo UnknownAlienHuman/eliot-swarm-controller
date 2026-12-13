@@ -277,7 +277,7 @@ impl Router {
                 agent_id: None,
                 generation: None,
                 allowed_scopes: vec![format!("task:{}", scope.task)],
-                limits: "Task submissions require the active Attempt and revision.".to_owned(),
+                limits: "Use who for this project. Exchange queued mail with task:<id> on contract:<name> threads. Task submissions and mail require the active Attempt and revision.".to_owned(),
             }),
             _ => Err(Error::new(ErrorCode::NotAllowed, "principal has no discovery authority")),
         }

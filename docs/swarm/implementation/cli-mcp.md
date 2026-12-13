@@ -435,7 +435,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm watch [AGENT]` — follow new committed events; use --after to replay retained history.
 - `swarm result <AGENT>` — read an Agent's retained turn results.
 - `swarm history --view <VIEW> <AGENT>` — read a retained observer subject.
-- `swarm who` — show current workers and their file areas.
+- `swarm who [--project <PROJECT>]` — show ordinary Agent workers and live Task `attempts`. An Attempt is confined to its Project. Each Attempt reports task, rev, gen, attempt_id, route and bounded changed_paths from the owned Workspace (dirty and committed since base). Check paths_complete before treating an empty list as clean.
 - `swarm identity` — read your authenticated identity and allowed scopes.
 
 **lifecycle**
@@ -483,10 +483,14 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm chat group --generation <GENERATION> --turn-id <TURN_ID> --revision <REVISION> --rule <TAG=LITERAL> <AGENT>` — replace one Agent's tags by applying literal rules to a retained turn.
 
 **mail**
-- `swarm msg inbox [AGENT]` — read one page of unread mail for the current Agent mailbox.
+- `swarm msg inbox [ADDRESS]` — read one page of unread mail. A Task mailbox with `--thread` shows both directions of the retained conversation, including acknowledged deliveries.
 - `swarm msg send [text]` — queue one message to the named recipients.
 - `swarm msg show <DELIVERY> [AGENT]` — read one exact delivery without marking it.
 - `swarm msg ack [AGENT]` — acknowledge exact delivery ids.
+
+An Attempt proposes with `swarm msg send --no-wake --to task:<id> --thread contract:<name> "proposal"`. The other Attempt reads `swarm msg inbox` and replies on the same thread with `--to task:<sender-id> --reply-to <delivery>`. Both can read `swarm msg inbox --thread contract:<name>`. The Owner or authorized Project manager supplies either Task address to inspect that thread. Only the current recipient can acknowledge its Task mail. Task mail queues for explicit reading and never starts a native turn.
+
+Store checks both Attempts in the same Project and freezes each revision, generation and Attempt on the existing Delivery. A parked Attempt cannot exchange new mail. A retained thread between two Tasks stays bound to that pair of Attempts even without `--reply-to`. After a replacement or revision change, choose a new thread for a new proposal. The private stand check with two inert Attempts verified that a late reply after replacement returns `stale_generation` and leaves the replacement inbox empty.
 
 **inbox**
 - `swarm inbox [AGENT]` — read Owner inbox items, or Agent mail for one Agent.

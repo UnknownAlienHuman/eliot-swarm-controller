@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = SESSION_USAGE_SUBJECT_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_MAIL_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -98,6 +98,7 @@ const CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION: i64 = 205;
 const AGENT_JOURNAL_CURSOR_VERSION: i64 = 206;
 const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
 const SESSION_USAGE_SUBJECT_VERSION: i64 = 208;
+const TASK_MAIL_VERSION: i64 = 209;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -3944,6 +3945,23 @@ impl Store {
                     native_events::SESSION_USAGE_READY_SQL
                 ),
                 Some(SESSION_USAGE_SUBJECT_VERSION),
+            )?;
+        }
+        if current < TASK_MAIL_VERSION {
+            // Positive recipients are Agents, zero is Owner. Task mail has
+            // no Agent notice and binds both endpoints to the admitted rev.
+            self.migrate_sql(
+                "ALTER TABLE messages ADD COLUMN sender_attempt TEXT;
+                 ALTER TABLE messages ADD COLUMN sender_rev INTEGER;
+                 ALTER TABLE messages ADD COLUMN recipient_task TEXT;
+                 ALTER TABLE messages ADD COLUMN recipient_attempt TEXT;
+                 ALTER TABLE messages ADD COLUMN recipient_rev INTEGER
+                   CHECK (recipient <> -1 OR (wake=0 AND recipient_task IS NOT NULL
+                     AND recipient_attempt IS NOT NULL AND recipient_rev IS NOT NULL
+                     AND sender_attempt IS NOT NULL AND sender_rev IS NOT NULL));
+                 CREATE INDEX messages_task_inbox ON messages(recipient_task,recipient_attempt,recipient_rev,read_at,id)
+                   WHERE recipient=-1;",
+                Some(TASK_MAIL_VERSION),
             )?;
         }
         Ok(())

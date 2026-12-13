@@ -471,7 +471,10 @@ impl Router {
                 Ok(())
             }
             "agent.get" | "agent.result" => agent(text("id")),
-            "mail.inbox" => agent(text("agent")),
+            "mail.inbox" => match text("agent").and_then(|address| address.strip_prefix("task:")) {
+                Some(id) => task(Some(id)),
+                None => agent(text("agent")),
+            },
             "usage.summary" => match (text("agent"), text("project"), text("root")) {
                 (Some(id), None, None) | (None, None, Some(id)) => agent(Some(id)),
                 (None, Some(_), None) => project(text("project")),

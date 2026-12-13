@@ -130,7 +130,7 @@ pub use coordination::{
     MailInboxRequest, MailInboxResponse, MailLimits, MailMode, MailReadRequest, MailSendRequest,
     MailSendResponse, SWARM_MAIL_SENDER, VarDefinitionArgs, VarGetRequest, VarGetResponse,
     VarListCursor, VarListEntry, VarListRequest, VarListResponse, VarScope, VarSetRequest,
-    VarSetResponse, WhoRequest, WhoResponse, WhoSharedWorkspace, WhoTaskCommit,
+    VarSetResponse, WhoAttempt, WhoRequest, WhoResponse, WhoSharedWorkspace, WhoTaskCommit,
     WhoTaskCommitEvidence, WhoWorker, advisory_claim_matches, claim_glob_matches,
     claim_glob_matches_normalized, claim_globs_overlap_normalized, normalize_claim_glob,
     parse_var_scope,

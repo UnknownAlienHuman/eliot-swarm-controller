@@ -1081,16 +1081,16 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct goal_round_close(request, principal),
                 "Replay an exact retained Owner Goal round-close receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","round":"idle:1"};
             MailSend: "mail.send", $crate::api::MailSendRequest => $crate::api::MailSendResponse,
-                true, [Owner, Agent, RemoteManager], true, 30, direct mail_send(request, principal),
-                checked, "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};
+                true, [Owner, Agent, Attempt, RemoteManager], true, 30, direct mail_send(request, principal),
+                checked, "Queue Agent mail or send Task peer mail to task:<id> on a contract:<name> thread.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};
             MailInbox: "mail.inbox", $crate::api::MailInboxRequest => $crate::api::MailInboxResponse,
-                false, [Owner, Agent, RemoteManager], true, 30, direct mail_inbox(request, principal),
-                checked, "Page unread mail, long-polling up to 30 s with wait_ms; reading does not acknowledge.", {"limit":20,"wait_ms":30000};
+                false, [Owner, Agent, Attempt, RemoteManager], true, 30, direct mail_inbox(request, principal),
+                checked, "Page unread mail or both directions of a named Task thread. Reading does not acknowledge.", {"limit":20,"wait_ms":30000};
             MailRead: "mail.read", $crate::api::MailReadRequest => $crate::api::MailDelivery,
-                false, [Owner, Agent], false, 30, direct mail_read(request, principal),
+                false, [Owner, Agent, Attempt], false, 30, direct mail_read(request, principal),
                 checked, "Read one exact delivery id without acknowledging it.", {"delivery_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV/a1"};
             MailAck: "mail.ack", $crate::api::MailAckRequest => $crate::api::MailAckResponse,
-                true, [Owner, Agent], false, 30, direct mail_ack(request, principal),
+                true, [Owner, Agent, Attempt], false, 30, direct mail_ack(request, principal),
                 checked, "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
                 true, [Owner, Agent], false, 30, direct var_set(request, principal, owner_process),
@@ -1102,8 +1102,8 @@ macro_rules! swarm_methods {
                 false, [Owner, Agent], false, 30, direct var_list(request, principal),
                 checked, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10};
             Who: "who", $crate::api::WhoRequest => $crate::api::WhoResponse,
-                false, [Owner, Agent], false, 30, direct who(request, principal),
-                checked, "Read advisory Git/workspace attribution and work claims.", {};
+                false, [Owner, Agent, Attempt], false, 30, direct who(request, principal),
+                checked, "List live project Agents and Task Attempts, changed paths and advisory work claims.", {};
             ClaimSet: "claim.set", $crate::api::ClaimSetRequest => $crate::api::ClaimSetResponse,
                 true, [Owner, Agent], false, 30, direct claim_set(request, principal),
                 checked, "Set an expiring advisory work claim for an Agent.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};

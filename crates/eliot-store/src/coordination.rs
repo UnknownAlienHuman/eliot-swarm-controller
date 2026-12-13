@@ -725,6 +725,7 @@ pub struct MailSendResult {
     pub outcome: MailSendOutcome,
 }
 
+#[derive(Clone)]
 pub(super) enum Sender {
     Owner,
     Agent {
@@ -734,8 +735,13 @@ pub(super) enum Sender {
     },
 }
 
+enum MailAuthor {
+    Chat(Sender),
+    Attempt(String),
+}
+
 struct PreparedMailSend {
-    sender: Sender,
+    sender: MailAuthor,
     payload_digest: Vec<u8>,
 }
 
@@ -747,8 +753,114 @@ enum MailSendKind<'a> {
     Trigger(crate::TriggerAdmission<'a>),
 }
 
+// The numeric key remains the Agent id for existing mail. Task addresses
+// are disjoint from both Agent and Owner, and always use the full fence.
+struct Mailbox {
+    num: i64,
+    address: String,
+    generation: Option<i64>,
+    attempt: Option<String>,
+    rev: Option<i64>,
+}
+
+impl Mailbox {
+    fn agent(num: i64, generation: Option<i64>) -> Self {
+        Self {
+            num,
+            address: mailbox_name(num),
+            generation,
+            attempt: None,
+            rev: None,
+        }
+    }
+
+    fn task(address: String) -> Self {
+        Self {
+            num: -1,
+            address,
+            generation: None,
+            attempt: None,
+            rev: None,
+        }
+    }
+
+    fn task_address(&self) -> Option<&str> {
+        (self.num == -1).then_some(&self.address)
+    }
+}
+
+fn attempt_address(conn: &rusqlite::Connection, principal: &str) -> Result<(Mailbox, String)> {
+    let (attempt, rev) = principal
+        .strip_prefix("attempt:")
+        .and_then(|s| s.rsplit_once(':'))
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "expected a Task Attempt"))?;
+    let task: String = conn
+        .query_row(
+            "SELECT task_id FROM task_attempts WHERE attempt_id=?1",
+            [attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .ok_or_else(stale_mail)?;
+    let (mailbox, project) = current_task_mailbox(conn, &task)?;
+    if mailbox.attempt.as_deref() != Some(attempt) || mailbox.rev != rev.parse().ok() {
+        return Err(stale_mail());
+    }
+    Ok((mailbox, project))
+}
+
+fn stale_mail() -> Error {
+    Error::new(
+        ErrorCode::StaleGeneration,
+        "mail requires the original live Task Attempt and revision",
+    )
+}
+
+// Discovery and admission must agree on the current authorized Attempt.
+// An older start must not make a newer planned or refused launch addressable.
+pub(super) const TASK_PEERS: &str = "
+    FROM tasks t JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+      AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev
+      AND a.status IN ('starting','running')
+    JOIN task_runtime_intents i ON i.op_id=(
+        SELECT candidate.op_id FROM task_runtime_intents candidate
+        WHERE candidate.task_id=t.id AND candidate.gen=t.gen AND candidate.attempt_id=a.attempt_id
+          AND candidate.rev=t.rev AND candidate.kind IN ('start','revision_changed')
+        ORDER BY candidate.created_at DESC,candidate.op_id DESC LIMIT 1
+    ) AND (i.state='applied' OR (i.kind='start' AND i.state IN ('sending','unknown')))";
+
+pub(super) fn peer_role_matches(row: &rusqlite::Row<'_>) -> Result<bool> {
+    let role: eliot_core::AttemptRole =
+        super::parse_enum(&db!(row.get::<_, String>("role")), "Attempt role")?;
+    let status = super::parse_enum(&db!(row.get::<_, String>("status")), "Task status")?;
+    let held = db!(row.get::<_, Option<String>>("held_reason"));
+    Ok(role.matches_task(status, held.as_deref()))
+}
+
+fn current_task_mailbox(conn: &rusqlite::Connection, task: &str) -> Result<(Mailbox, String)> {
+    let mut query = db!(conn.prepare_cached(&format!(
+        "SELECT t.project_id,t.rev,t.gen,a.attempt_id,a.role,t.status,t.held_reason
+         {TASK_PEERS} WHERE t.id=?1"
+    )));
+    let mut rows = db!(query.query([task]));
+    let row = db!(rows.next()).ok_or_else(stale_mail)?;
+    if !peer_role_matches(row)? {
+        return Err(stale_mail());
+    }
+    Ok((
+        Mailbox {
+            generation: Some(db!(row.get(2))),
+            attempt: Some(db!(row.get(3))),
+            rev: Some(db!(row.get(1))),
+            ..Mailbox::task(format!("task:{task}"))
+        },
+        db!(row.get(0)),
+    ))
+}
+
 struct PreparedMailAck {
-    mailbox: i64,
+    mailbox: Mailbox,
     payload_digest: Vec<u8>,
 }
 
@@ -850,6 +962,12 @@ fn delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailDelivery> {
     })
 }
 
+// One selection for inbox pages, cursors, exact delivery reads and ACKs.
+// Owner and assigned manager reads omit the Attempt to inspect retained history.
+const INBOUND: &str = "m.recipient=?1 AND m.recipient_task IS ?2
+    AND (?3 IS NULL OR m.recipient_generation=?3)
+    AND (?4 IS NULL OR (m.recipient_attempt=?4 AND m.recipient_rev=?5))";
+
 const DELIVERY_COLUMNS: &str = "m.delivery_id,
     CASE WHEN m.sender = 'owner' AND EXISTS (
         SELECT 1 FROM completion_digests d
@@ -857,7 +975,7 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
           AND d.delivered_mail_id = m.delivery_id
     ) THEN 'swarm' ELSE m.sender END,
     m.sender_generation,
-    (SELECT 'a' || a.id FROM agents a WHERE a.id = m.recipient),
+    COALESCE(m.recipient_task, (SELECT 'a' || a.id FROM agents a WHERE a.id = m.recipient)),
     m.recipient_generation, m.thread, m.reply_to_delivery, m.mode, m.text,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
@@ -1132,13 +1250,13 @@ impl Store {
 
     fn prepare_mail_send(
         &self,
-        sender: Sender,
+        sender: MailAuthor,
         request: &MailSendRequest,
     ) -> Result<PreparedMailSend> {
         request.validate()?;
-        if let Sender::Agent {
+        if let MailAuthor::Chat(Sender::Agent {
             num, generation, ..
-        } = &sender
+        }) = &sender
         {
             let agent = load_agent_by_num(&self.connection, *num)?.ok_or_else(|| {
                 Error::new(
@@ -1181,13 +1299,20 @@ impl Store {
         request: &MailAckRequest,
     ) -> Result<PreparedMailAck> {
         request.validate()?;
-        let mailbox = self.resolve_mailbox(principal, request.agent.as_deref())?;
+        let mailbox = if principal.starts_with("attempt:") {
+            self.resolve_mailbox_read(principal, request.agent.as_deref())?
+        } else {
+            Mailbox::agent(
+                self.resolve_mailbox(principal, request.agent.as_deref())?,
+                None,
+            )
+        };
         Ok(PreparedMailAck {
-            mailbox,
             payload_digest: canonical::digest_serializable(&MailAckDigest {
-                agent: &mailbox_name(mailbox),
+                agent: &mailbox.address,
                 deliveries: &request.deliveries,
             })?,
+            mailbox,
         })
     }
 
@@ -1256,10 +1381,15 @@ impl Store {
     ) -> Result<MailSendResult> {
         let allow_digest_id = matches!(kind, MailSendKind::Digest);
         let sender = match kind {
-            MailSendKind::Ordinary => parse_sender(principal, "mail")?,
-            MailSendKind::Service if principal == "owner" => Sender::Owner,
-            MailSendKind::Digest if principal == SWARM_MAIL_SENDER => Sender::Owner,
-            MailSendKind::Trigger(_) => Sender::Owner,
+            MailSendKind::Ordinary if principal.starts_with("attempt:") => {
+                MailAuthor::Attempt(principal.to_owned())
+            }
+            MailSendKind::Ordinary => MailAuthor::Chat(parse_sender(principal, "mail")?),
+            MailSendKind::Service if principal == "owner" => MailAuthor::Chat(Sender::Owner),
+            MailSendKind::Digest if principal == SWARM_MAIL_SENDER => {
+                MailAuthor::Chat(Sender::Owner)
+            }
+            MailSendKind::Trigger(_) => MailAuthor::Chat(Sender::Owner),
             _ => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -1330,9 +1460,8 @@ impl Store {
         now: i64,
     ) -> Result<MailInboxResponse> {
         request.validate()?;
-        let (mailbox, mail_generation) =
-            self.resolve_mailbox_read(principal, request.agent.as_deref())?;
-        let mut deliveries = self.inbox_page(mailbox, mail_generation, request, now)?;
+        let mailbox = self.resolve_mailbox_read(principal, request.agent.as_deref())?;
+        let mut deliveries = self.inbox_page(&mailbox, request, now)?;
         enforce_page_bytes(&mut deliveries)?;
         let next = deliveries
             .last()
@@ -1367,26 +1496,36 @@ impl Store {
         now: i64,
     ) -> Result<MailDelivery> {
         request.validate()?;
-        let (mailbox, mail_generation) =
-            self.resolve_mailbox_read(principal, request.agent.as_deref())?;
+        let mailbox = self.resolve_mailbox_read(principal, request.agent.as_deref())?;
         let delivery: Option<MailDelivery> = self
             .connection
             .query_row(
                 &format!(
-                    "SELECT {DELIVERY_COLUMNS} FROM messages m
-                     WHERE m.delivery_id = ?1 AND m.recipient = ?2
-                       AND (?3 IS NULL OR m.recipient_generation = ?3)"
+                    "SELECT {DELIVERY_COLUMNS} FROM messages m WHERE {INBOUND} AND m.delivery_id=?6"
                 ),
-                params![request.delivery_id, mailbox, mail_generation],
+                params![
+                    mailbox.num,
+                    mailbox.task_address(),
+                    mailbox.generation,
+                    mailbox.attempt,
+                    mailbox.rev,
+                    request.delivery_id
+                ],
                 delivery_row,
             )
             .optional()
             .map_err(sql_error!())?;
         let Some(delivery) = delivery else {
-            return Err(absent_delivery_error(&request.delivery_id, mailbox, now));
+            return Err(absent_delivery_error(
+                &request.delivery_id,
+                &mailbox.address,
+                now,
+            ));
         };
-        if delivery.recipient != mailbox_name(mailbox)
-            || mail_generation.is_some_and(|generation| delivery.recipient_generation != generation)
+        if delivery.recipient != mailbox.address
+            || mailbox
+                .generation
+                .is_some_and(|generation| delivery.recipient_generation != generation)
         {
             return Err(Error::new(
                 ErrorCode::NotFound,
@@ -1914,11 +2053,25 @@ impl Store {
 
     /// Read-only access to a predecessor's retained mailbox. Acknowledgement
     /// and other mailbox operations continue to use the self-only resolver.
-    fn resolve_mailbox_read(
-        &self,
-        principal: &str,
-        agent: Option<&str>,
-    ) -> Result<(i64, Option<i64>)> {
+    fn resolve_mailbox_read(&self, principal: &str, agent: Option<&str>) -> Result<Mailbox> {
+        if principal.starts_with("attempt:") {
+            let (mailbox, _) = attempt_address(&self.connection, principal)?;
+            if agent.is_some_and(|name| name != mailbox.address) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Attempts read only their own mail",
+                ));
+            }
+            return Ok(mailbox);
+        }
+        if let Some(address) = agent
+            && let Some(task) = address.strip_prefix("task:")
+        {
+            if principal != "owner" {
+                self.require_project_manager_task(principal, task)?;
+            }
+            return Ok(Mailbox::task(address.to_owned()));
+        }
         if let Sender::Agent { id, generation, .. } = parse_sender(principal, "mail")?
             && let Some(predecessor) = agent.filter(|requested| *requested != id)
         {
@@ -1930,10 +2083,13 @@ impl Store {
                         "Agents read only their handoff mailboxes",
                     )
                 })?;
-            return Ok((parse_agent_id(predecessor)?, Some(handed_generation)));
+            return Ok(Mailbox::agent(
+                parse_agent_id(predecessor)?,
+                Some(handed_generation),
+            ));
         }
         self.resolve_mailbox(principal, agent)
-            .map(|mailbox| (mailbox, None))
+            .map(|mailbox| Mailbox::agent(mailbox, None))
     }
 
     fn resolve_mailbox(&self, principal: &str, agent: Option<&str>) -> Result<i64> {
@@ -2073,64 +2229,86 @@ impl Store {
 
     fn inbox_page(
         &self,
-        mailbox: i64,
-        mail_generation: Option<i64>,
+        mailbox: &Mailbox,
         request: &MailInboxRequest,
         now: i64,
     ) -> Result<Vec<MailDelivery>> {
-        let after_row: Option<i64> =
-            match request.after.as_deref() {
-                None => None,
-                Some(after) => {
-                    let row: Option<i64> = self
-                        .connection
-                        .query_row(
-                            "SELECT id FROM messages WHERE delivery_id = ?1 AND recipient = ?2
-                               AND (?3 IS NULL OR recipient_generation = ?3)",
-                            params![after, mailbox, mail_generation],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(sql_error!())?;
-                    Some(row.ok_or_else(|| {
-                    if delivery_may_be_pruned(after, mailbox, now) {
-                        Error::new(
-                            ErrorCode::HistoryGap,
-                            "mail inbox cursor names removed history; restart from the first page",
-                        )
-                    } else {
-                        Error::new(ErrorCode::Invalid, "mail inbox cursor names no delivery here")
-                    }
-                })?)
+        // A thread is a retained conversation. The default page remains
+        // unread inbound deliveries only. Scope the cursor by the same
+        // endpoints as the page, including the original outbound fence.
+        let conversation = mailbox.task_address().is_some() && request.thread.is_some();
+        let selection = if conversation {
+            format!(
+                "(({INBOUND}) OR (m.sender=?2 AND (?3 IS NULL OR m.sender_generation=?3)
+                AND (?4 IS NULL OR (m.sender_attempt=?4 AND m.sender_rev=?5)))) AND m.thread=?6"
+            )
+        } else {
+            INBOUND.to_owned()
+        };
+        let after_row: Option<i64> = if let Some(after) = &request.after {
+            let row = self
+                .connection
+                .query_row(
+                    &format!("SELECT m.id FROM messages m WHERE m.delivery_id=?7 AND {selection}"),
+                    params![
+                        mailbox.num,
+                        mailbox.task_address(),
+                        mailbox.generation,
+                        mailbox.attempt,
+                        mailbox.rev,
+                        request.thread,
+                        after
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            Some(row.ok_or_else(|| {
+                if delivery_may_be_pruned(after, &mailbox.address, now) {
+                    Error::new(
+                        ErrorCode::HistoryGap,
+                        "mail inbox cursor names removed history; restart from the first page",
+                    )
+                } else {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "mail inbox cursor names no delivery here",
+                    )
                 }
-            };
+            })?)
+        } else {
+            None
+        };
+        let unread = if conversation {
+            ""
+        } else {
+            "AND m.read_at IS NULL"
+        };
         let mut statement = self
             .connection
             .prepare(&format!(
-                "SELECT {DELIVERY_COLUMNS} FROM messages m
-                 WHERE m.recipient = ?1 AND m.read_at IS NULL
-                   AND (?2 IS NULL OR m.id > ?2)
-                   AND (?3 IS NULL OR m.recipient_generation = ?3)
-                   AND (?5 IS NULL OR m.thread = ?5)
-                   AND (?6 IS NULL OR m.reply_to_delivery = ?6)
-                 ORDER BY m.id ASC LIMIT ?4"
+                "SELECT {DELIVERY_COLUMNS} FROM messages m WHERE {selection} {unread}
+                AND (?6 IS NULL OR m.thread=?6) AND (?7 IS NULL OR m.reply_to_delivery=?7)
+                AND (?8 IS NULL OR m.id>?8) ORDER BY m.id ASC LIMIT ?9"
             ))
             .map_err(sql_error!())?;
-        let limit = i64::try_from(request.effective_limit()).unwrap_or(i64::MAX);
         let deliveries = statement
             .query_map(
                 params![
-                    mailbox,
+                    mailbox.num,
+                    mailbox.task_address(),
+                    mailbox.generation,
+                    mailbox.attempt,
+                    mailbox.rev,
+                    request.thread,
+                    request.reply_to,
                     after_row,
-                    mail_generation,
-                    limit,
-                    request.thread.as_deref(),
-                    request.reply_to.as_deref()
+                    i64::try_from(request.effective_limit()).unwrap_or(i64::MAX)
                 ],
                 delivery_row,
             )
             .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<MailDelivery>>>()
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
         for delivery in &deliveries {
             delivery.validate()?;
@@ -2425,12 +2603,12 @@ impl Store {
         tx: &Transaction<'_>,
         reply: &str,
         sender: &Sender,
-        recipients: &[eliot_core::Agent],
+        recipients: &[Mailbox],
         now: i64,
     ) -> Result<()> {
         let row: Option<(String, i64)> = tx
             .query_row(
-                "SELECT sender, recipient FROM messages WHERE delivery_id = ?1",
+                "SELECT sender, recipient FROM messages WHERE delivery_id = ?1 AND recipient>0",
                 params![reply],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -2457,7 +2635,7 @@ impl Store {
             participants.push(parse_agent_id(&sender_name)?);
         }
         for agent in recipients {
-            if !participants.contains(&parse_agent_id(&agent.id)?) {
+            if !participants.contains(&agent.num) {
                 return Err(Error::new(
                     ErrorCode::Invalid,
                     "a reply addresses only the original participants",
@@ -2482,7 +2660,7 @@ impl Store {
         prepared: &PreparedMailAck,
         now: i64,
     ) -> Result<Change<MailAckResponse>> {
-        let mailbox = prepared.mailbox;
+        let mailbox = &prepared.mailbox;
         let payload_digest = &prepared.payload_digest;
         let tx = self
             .connection
@@ -2518,33 +2696,31 @@ impl Store {
         }
         validate_external_call_id(&tx, &request.id, now)?;
 
-        for delivery in &request.deliveries {
-            let found: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM messages WHERE delivery_id = ?1 AND recipient = ?2
-                     )",
-                    params![delivery, mailbox],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            // A gap-eligible absent id may have been acked and then pruned
-            // (pruning deletes acknowledged rows only), or never issued;
-            // either way succeeding changes nothing, while failing would
-            // break a retried ack over removed history. The sibling update
-            // below is a no-op for it. Every other absent id still rejects
-            // the whole batch, and the remainder can only read `not_found`.
-            if !found && !delivery_may_be_pruned(delivery, mailbox, now) {
-                return Err(absent_delivery_error(delivery, mailbox, now));
-            }
+        if mailbox.attempt.is_some() {
+            attempt_address(&tx, principal)?;
         }
+        // An absent, expired ID is a no-op. A foreign or superseded row
+        // must never be updated, even if it has the same Task suffix.
+        let update = format!(
+            "UPDATE messages AS m SET read_at=COALESCE(read_at,?7), inline_ack_pending=0
+             WHERE {INBOUND} AND m.delivery_id=?6"
+        );
         for delivery in &request.deliveries {
-            db!(tx.execute(
-                "UPDATE messages SET read_at = COALESCE(read_at, ?1), inline_ack_pending = 0
-                 WHERE delivery_id = ?2 AND recipient = ?3
-                   AND (read_at IS NULL OR inline_ack_pending = 1)",
-                params![now, delivery, mailbox],
+            let changed = db!(tx.execute(
+                &update,
+                params![
+                    mailbox.num,
+                    mailbox.task_address(),
+                    mailbox.generation,
+                    mailbox.attempt,
+                    mailbox.rev,
+                    delivery,
+                    now
+                ],
             ));
+            if changed == 0 && !delivery_may_be_pruned(delivery, &mailbox.address, now) {
+                return Err(absent_delivery_error(delivery, &mailbox.address, now));
+            }
         }
         let value = MailAckResponse {
             acked: request.deliveries.clone(),
@@ -2690,7 +2866,7 @@ impl Store {
         };
         let (receipt, delivered) = Self::mail_effect_tx_with_sender(
             tx,
-            (&Sender::Owner, true, true),
+            (&MailAuthor::Chat(Sender::Owner), true, true),
             &definition,
             limits,
             &id,
@@ -2726,7 +2902,7 @@ impl Store {
     ) -> Result<(MailSendResponse, Vec<super::Event>)> {
         Self::mail_effect_tx_with_sender(
             tx,
-            (sender, false, true),
+            (&MailAuthor::Chat(sender.clone()), false, true),
             definition,
             limits,
             delivery_prefix,
@@ -2737,7 +2913,7 @@ impl Store {
 
     fn mail_effect_tx_with_sender(
         tx: &Transaction<'_>,
-        (sender, service_sender, wake): (&Sender, bool, bool),
+        (sender, service_sender, wake): (&MailAuthor, bool, bool),
         definition: &MailDefinitionArgs,
         limits: MailLimits,
         delivery_prefix: &str,
@@ -2754,64 +2930,97 @@ impl Store {
         let thread = thread.as_deref();
         let reply_to_delivery = reply_to_delivery.as_deref();
         let mut recipients = Vec::with_capacity(to.len());
-        for recipient in to {
-            let num = parse_agent_id(recipient)?;
-            let agent = load_agent_by_num(tx, num)?.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    format!("Agent {recipient} was not found"),
-                )
-            })?;
-            recipients.push(agent);
-        }
-        if let Some(reply) = reply_to_delivery {
-            Self::check_reply_participants_tx(tx, reply, sender, &recipients, now)?;
-        }
-        let addition = i64::try_from(text.len()).unwrap_or(i64::MAX);
-        for agent in &recipients {
-            let num = parse_agent_id(&agent.id)?;
-            let unread: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM messages WHERE recipient = ?1 AND read_at IS NULL",
-                    params![num],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if unread >= limits.max_unread_messages_per_agent {
-                return Err(Error::new(
-                    ErrorCode::MailboxFull,
-                    format!("mailbox {} has no unread room", agent.id),
-                ));
+        let author = match sender {
+            MailAuthor::Attempt(principal) => {
+                let thread = thread
+                    .filter(|t| {
+                        t.strip_prefix("contract:")
+                            .is_some_and(|name| !name.trim().is_empty())
+                    })
+                    .ok_or_else(|| Error::invalid_field("params.thread", "contract:<name>"))?;
+                let (author, project) = attempt_address(tx, principal)?;
+                for address in to {
+                    let task = address.strip_prefix("task:").ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NotAllowed,
+                            "Task contract mail requires task:<id> recipients",
+                        )
+                    })?;
+                    let (recipient, target_project) = current_task_mailbox(tx, task)?;
+                    if project != target_project || author.address == recipient.address {
+                        return Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "contract mail requires another Task in this project",
+                        ));
+                    }
+                    Self::check_task_thread(tx, &author, &recipient, thread, reply_to_delivery)?;
+                    recipients.push(recipient);
+                }
+                author
             }
-            let bytes: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) FROM messages
-                     WHERE recipient = ?1 AND (read_at IS NULL OR inline_ack_pending = 1)",
-                    params![num],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if bytes.saturating_add(addition) > limits.max_unread_bytes_per_agent {
-                return Err(Error::new(
-                    ErrorCode::MailboxFull,
-                    format!("mailbox {} has no unread room", agent.id),
-                ));
+            MailAuthor::Chat(sender) => {
+                for recipient in to {
+                    let num = parse_agent_id(recipient)?;
+                    let agent = load_agent_by_num(tx, num)?.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NotFound,
+                            format!("Agent {recipient} was not found"),
+                        )
+                    })?;
+                    recipients.push(Mailbox::agent(num, Some(agent.generation)));
+                }
+                if let Some(reply) = reply_to_delivery {
+                    Self::check_reply_participants_tx(tx, reply, sender, &recipients, now)?;
+                }
+                match sender {
+                    Sender::Owner => Mailbox {
+                        num: 0,
+                        address: if service_sender {
+                            SWARM_MAIL_SENDER
+                        } else {
+                            "owner"
+                        }
+                        .to_owned(),
+                        generation: None,
+                        attempt: None,
+                        rev: None,
+                    },
+                    Sender::Agent {
+                        num, generation, ..
+                    } => Mailbox::agent(*num, Some(*generation)),
+                }
             }
-        }
-        let (sender_name, sender_generation) = match sender {
-            Sender::Owner if service_sender => (SWARM_MAIL_SENDER.to_owned(), None),
-            Sender::Owner => ("owner".to_owned(), None),
-            Sender::Agent { id, generation, .. } => (id.clone(), Some(*generation)),
         };
+        let wake = wake && author.attempt.is_none();
+        let addition = i64::try_from(text.len()).unwrap_or(i64::MAX);
+        for recipient in &recipients {
+            let (unread, bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*) FILTER (WHERE read_at IS NULL), COALESCE(SUM(LENGTH(CAST(text AS BLOB))),0)
+                 FROM messages WHERE recipient=?1 AND recipient_task IS ?2 AND recipient_attempt IS ?3 AND recipient_rev IS ?4
+                 AND (read_at IS NULL OR inline_ack_pending=1)",
+                params![recipient.num, recipient.task_address(), recipient.attempt, recipient.rev],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).map_err(sql_error!())?;
+            if unread >= limits.max_unread_messages_per_agent
+                || bytes.saturating_add(addition) > limits.max_unread_bytes_per_agent
+            {
+                return Err(Error::new(
+                    ErrorCode::MailboxFull,
+                    format!("mailbox {} has no unread room", recipient.address),
+                ));
+            }
+        }
+        let sender_name = &author.address;
+        let sender_generation = author.generation;
         let mut deliveries = Vec::with_capacity(recipients.len());
         let mut events = Vec::with_capacity(recipients.len());
-        for agent in &recipients {
-            let num = parse_agent_id(&agent.id)?;
-            let delivery_id = format!("{delivery_prefix}/{}", agent.id);
+        for recipient in recipients {
+            let generation = recipient.generation.ok_or_else(stale_mail)?;
+            let delivery_id = format!("{delivery_prefix}/{}", recipient.address);
             let content_digest = canonical::digest_serializable(&MailContentDigest {
-                sender: &sender_name,
+                sender: sender_name,
                 sender_generation,
-                recipient: &agent.id,
+                recipient: &recipient.address,
                 mode: MailMode::Queue,
                 text,
                 thread,
@@ -2820,51 +3029,95 @@ impl Store {
             db!(tx.execute(
                 "INSERT INTO messages(delivery_id, sender, sender_generation, recipient,
                                       recipient_generation, thread, reply_to_delivery, mode, text,
-                                      content_digest, admitted_at, wake)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    delivery_id,
-                    sender_name,
-                    sender_generation,
-                    num,
-                    agent.generation,
-                    thread,
-                    reply_to_delivery,
-                    MailMode::Queue.as_str(),
-                    text,
-                    content_digest,
-                    now,
-                    wake,
-                ],
+                                      content_digest, admitted_at, wake, sender_attempt, sender_rev,
+                                      recipient_task,recipient_attempt,recipient_rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![delivery_id,sender_name,sender_generation,recipient.num,generation,
+                    thread,reply_to_delivery,MailMode::Queue.as_str(),text,content_digest,now,wake,
+                    author.attempt,author.rev,recipient.task_address(),recipient.attempt,recipient.rev],
             ));
-            // Bodyless wake fact bound to the recipient generation. A rule
-            // child's delivery carries that command's cause even though the
-            // event names the recipient, so rule depth still bounds loops.
-            let mut input = DaemonEventInput::new(
-                now,
-                "mail.delivered",
-                "coordination",
-                Some(num),
-                Some(agent.generation),
-                serde_json::to_value(MailDeliveredEvent {
-                    recipient: &agent.id,
-                    delivery_id: &delivery_id,
-                    sender: &sender_name,
-                    thread,
-                })
-                .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?,
-            );
-            if let Some(id) = command_id {
-                input.cause = super::command_cause_tx(tx, id)?;
-            }
-            events.push(insert_daemon_event_input(tx, input)?);
+            let mut data = serde_json::to_value(MailDeliveredEvent {
+                recipient: &recipient.address,
+                delivery_id: &delivery_id,
+                sender: sender_name,
+                thread,
+            })
+            .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?;
+            let event = if let Some(task) = recipient.address.strip_prefix("task:") {
+                data["task_id"] = json!(task);
+                data["gen"] = json!(generation);
+                data["rev"] = json!(recipient.rev);
+                data["attempt_id"] = json!(recipient.attempt);
+                super::insert_task_event(tx, now, "mail.delivered", task, data)?
+            } else {
+                let mut input = DaemonEventInput::new(
+                    now,
+                    "mail.delivered",
+                    "coordination",
+                    Some(recipient.num),
+                    Some(generation),
+                    data,
+                );
+                if let Some(id) = command_id {
+                    input.cause = super::command_cause_tx(tx, id)?;
+                }
+                insert_daemon_event_input(tx, input)?
+            };
+            events.push(event);
             deliveries.push(MailDeliverySummary {
                 delivery_id,
-                recipient: agent.id.clone(),
-                recipient_generation: agent.generation,
+                recipient: recipient.address,
+                recipient_generation: generation,
             });
         }
         Ok((MailSendResponse { deliveries }, events))
+    }
+
+    // A bare thread reply is just as capable of reaching a replacement as
+    // --reply-to. Pin this pair to the retained conversation in either direction.
+    fn check_task_thread(
+        tx: &Transaction<'_>,
+        from: &Mailbox,
+        to: &Mailbox,
+        thread: &str,
+        reply: Option<&str>,
+    ) -> Result<()> {
+        let matches: Option<bool> = tx
+            .query_row(
+                "SELECT CASE WHEN sender=?1 THEN
+                 sender_attempt=?3 AND sender_rev=?4 AND sender_generation=?5
+                 AND recipient_attempt=?6 AND recipient_rev=?7 AND recipient_generation=?8
+             ELSE
+                 sender_attempt=?6 AND sender_rev=?7 AND sender_generation=?8
+                 AND recipient_attempt=?3 AND recipient_rev=?4 AND recipient_generation=?5 END
+             FROM messages WHERE thread=?9 AND recipient=-1
+                 AND ((sender=?1 AND recipient_task=?2) OR (sender=?2 AND recipient_task=?1))
+                 AND (?10 IS NULL OR delivery_id=?10)
+             ORDER BY id DESC LIMIT 1",
+                params![
+                    from.address,
+                    to.address,
+                    from.attempt,
+                    from.rev,
+                    from.generation,
+                    to.attempt,
+                    to.rev,
+                    to.generation,
+                    thread,
+                    reply
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        match matches {
+            Some(false) => Err(stale_mail()),
+            None if reply.is_some() => Err(Error::new(
+                ErrorCode::NotFound,
+                "no matching Task delivery on this thread",
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Shared versioned-variable row effect on the caller's transaction.
@@ -3538,11 +3791,11 @@ fn mailbox_name(num: i64) -> String {
 /// keeps every younger mail row, so any other absent delivery never existed.
 /// Pure: a function of the caller's own input, so it leaks nothing across
 /// mailboxes — a foreign suffix never reads a gap.
-fn delivery_may_be_pruned(delivery_id: &str, mailbox: i64, now: i64) -> bool {
+fn delivery_may_be_pruned(delivery_id: &str, mailbox: &str, now: i64) -> bool {
     let Some((head, tail)) = delivery_id.split_once('/') else {
         return false;
     };
-    if tail != mailbox_name(mailbox) {
+    if tail != mailbox {
         return false;
     }
     history_expired(head.strip_prefix("rule:").unwrap_or(head), now)
@@ -3550,7 +3803,7 @@ fn delivery_may_be_pruned(delivery_id: &str, mailbox: i64, now: i64) -> bool {
 
 /// Error for an absent delivery of an already-authorized mailbox:
 /// `history_gap` when the delivery may have been pruned, else `not_found`.
-fn absent_delivery_error(delivery_id: &str, mailbox: i64, now: i64) -> Error {
+fn absent_delivery_error(delivery_id: &str, mailbox: &str, now: i64) -> Error {
     if delivery_may_be_pruned(delivery_id, mailbox, now) {
         Error::new(
             ErrorCode::HistoryGap,
