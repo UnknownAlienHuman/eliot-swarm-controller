@@ -496,71 +496,26 @@ fn keep_last_known(fresh: &mut [UiProject], shown: &[UiProject]) {
     }
 }
 
-/// The sidebar's grouping readback on a worker: every `chat.organization`
-/// group with its header and exact totals in one bounded server read (no
-/// per-project polling), plus the `organization.changed` rows committed
-/// after `changes_after`, so loaded rows refresh by id. Every poll reads
-/// it: an assignment or transfer decision moves no list watermark. Only
-/// the grouping fields are set; a failed read sets `stale` and its error
-/// lines, and the caller keeps the last server grouping (nothing is
-/// synthesized) and the cursor. Queue state is polled independently
-/// ([`load_queue_blocking`]).
+/// The fleet cursor covers placement changes. This snapshot supplies the
+/// current manager, transfer and totals, including changes without events.
 fn load_organization_blocking(
     data_dir: &Path,
     archived: eliot_core::api::ArchivedFilter,
-    changes_after: Option<i64>,
 ) -> nav::Organization {
-    client::block_on(async {
-        let changes = match changes_after {
-            Some(after) => Some(client::organization_changes(data_dir, after).await),
-            None => None,
-        };
-        let groups = client::chat_organization(data_dir, archived).await;
-        match (groups, changes) {
-            (Ok((groups, watermark)), None) => nav::Organization {
-                groups,
-                changes_after: Some(watermark),
-                ..nav::Organization::default()
-            },
-            (Ok((groups, _)), Some(Ok((changes, next)))) => nav::Organization {
-                groups,
-                changes_after: Some(next),
-                changes,
-                ..nav::Organization::default()
-            },
-            // The cursor fell below the retained changes (a delete prunes
-            // its rows' history): the grouping just read is whole, so the
-            // cursor restarts at its watermark instead of asking again for
-            // a history that is gone; the caller reads the rest whole.
-            (Ok((groups, watermark)), Some(Err(error))) if error.code == ErrorCode::HistoryGap => {
-                nav::Organization {
-                    groups,
-                    changes_after: Some(watermark),
-                    history_gap: true,
-                    ..nav::Organization::default()
-                }
-            }
-            (groups, changes) => {
-                let mut errors = Vec::new();
-                if let Err(error) = &groups {
-                    errors.push(format!("Projects not read: {}", error.user_message()));
-                }
-                if let Some(Err(error)) = &changes {
-                    errors.push(format!(
-                        "Project changes not read: {}",
-                        error.user_message()
-                    ));
-                }
-                errors.push("Project list stale: showing the last server grouping.".to_owned());
-                nav::Organization {
-                    stale: true,
-                    errors,
-                    changes_after,
-                    ..nav::Organization::default()
-                }
-            }
-        }
-    })
+    match client::block_on(client::chat_organization(data_dir, archived)) {
+        Ok(groups) => nav::Organization {
+            groups,
+            ..Default::default()
+        },
+        Err(error) => nav::Organization {
+            stale: true,
+            errors: vec![
+                format!("Projects not read: {}", error.user_message()),
+                "Project list stale: showing the last server grouping.".to_owned(),
+            ],
+            ..Default::default()
+        },
+    }
 }
 
 /// One queue-state read: the `launch.queue` waits (`None` when the read
@@ -970,7 +925,7 @@ impl Component for DesktopApp {
                 selection: Selection::default(),
                 projects: Vec::new(),
                 organization: nav::Organization::default(),
-                organization_loading: false,
+                organization_read: feed::Refresh::default(),
                 queue_loading: false,
                 agents: Vec::new(),
                 branches: HashMap::new(),

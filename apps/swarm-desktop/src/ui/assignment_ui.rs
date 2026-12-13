@@ -5,9 +5,8 @@
 //!
 //! Reads: `chat.organization`'s group header (manager, assignment,
 //! `needs_assignment`, `conflicting_roots`, `transfer`, team `totals`,
-//! `capacity`), `daemon.sidebar` for the fleet command count, and
-//! `project.assignment.get` with each project read, whose
-//! revision and epoch every mutation carries back. Mutations, each with
+//! `capacity`), and `daemon.sidebar` for the fleet command count. The
+//! group carries the assignment revision and epoch. Mutations, each with
 //! one mutation id kept until a settled reply (an uncertain outcome
 //! chosen again reuses it and is never a second effect; a settled one
 //! leaves the next press a fresh check, as `project.transfer` asks):
@@ -61,15 +60,13 @@ impl Step {
     }
 }
 
-/// Existing dialog epoch plus the version of its visible choices.
-type ChoiceStamp = (u64, u64);
+/// Dialog epoch, visible choices and the revision shown for this manager.
+type ChoiceStamp = (u64, u64, Option<i64>);
 
 #[derive(Clone, Debug)]
 pub(super) enum AssignMsg {
-    /// `project.assignment.get` for a project.
-    Loaded(String, Box<Fallible<ProjectAssignment>>),
     /// Name this root (its id and generation shown) the project's manager.
-    Claim(String, i64),
+    Claim(String, i64, String, Option<i64>),
     LaunchOpened,
     ProfilePicked(ChoiceStamp, String),
     LaunchConfirmed(ChoiceStamp, String),
@@ -85,7 +82,7 @@ pub(super) enum AssignMsg {
     TransferOpened,
     SuccessorPicked(ChoiceStamp, Successor),
     BriefChanged(u64, String),
-    Transfer(ChoiceStamp, Step, Option<Successor>),
+    Transfer(ChoiceStamp, Step, Option<Successor>, Option<String>),
     /// A transfer action settled: the dialog's epoch, the project, its
     /// ledger key, the step.
     TransferSettled(
@@ -127,9 +124,6 @@ pub(super) enum Dialog {
 
 #[derive(Default)]
 pub(super) struct AssignState {
-    /// `project.assignment.get` by project, as last read.
-    read: HashMap<String, Fallible<ProjectAssignment>>,
-    reading: HashSet<String>,
     pub(super) dialog: Option<Dialog>,
     // Even an unselected row can have a callback in the queue. Retire
     // those callbacks when the visible identities change.
@@ -149,6 +143,8 @@ pub(super) struct AssignState {
 /// The project page's summary group, read by the page.
 #[derive(Clone, PartialEq)]
 pub(super) struct ManagerView {
+    project: String,
+    revision: Option<i64>,
     agent: Option<ManagerLine>,
     /// A remote manager's identity in words.
     remote: Option<String>,
@@ -277,12 +273,12 @@ impl DesktopApp {
     pub(super) fn assign_update(&mut self, msg: AssignMsg, context: &ComponentContext<Self>) {
         let project = self.project.id.clone();
         match msg {
-            AssignMsg::Loaded(id, read) => {
-                self.assignment.reading.remove(&id);
-                self.assignment.read.insert(id, *read);
-            }
-            AssignMsg::Claim(agent, generation) => {
-                let revision = self.assignment_revision(&project).unwrap_or(0);
+            AssignMsg::Claim(agent, generation, shown_project, shown_revision) => {
+                let Some(revision) = shown_revision.filter(|rev| {
+                    shown_project == project && self.assignment_revision(&project) == Some(*rev)
+                }) else {
+                    return;
+                };
                 let key = format!("{project}:claim:{agent}:{generation}:{revision}");
                 let request = |id: String| {
                     client::AssignmentChange::Claim(ProjectAssignmentClaimRequest {
@@ -393,10 +389,9 @@ impl DesktopApp {
                 self.assignment.ledger.settle(&key, &result);
                 let outcome = match *result {
                     Ok(reply) => {
-                        self.assignment
-                            .read
-                            .insert(id.clone(), Ok(reply.assignment.clone()));
-                        assignment_words(&reply)
+                        let outcome = assignment_words(&reply);
+                        self.install_assignment(reply.assignment, None);
+                        outcome
                     }
                     Err(error) if crate::state::uncertain(&error) => (
                         format!(
@@ -410,10 +405,17 @@ impl DesktopApp {
                 self.assignment
                     .outcomes
                     .insert(id, (outcome.0, outcome.1, None));
-                self.reread_assignment(context);
+                self.invalidate_organization(context);
+                if self.main == Main::Project {
+                    self.read_project_members(context);
+                }
             }
             AssignMsg::TransferOpened => {
                 if self.assignment.dialog.is_none() {
+                    // A completed transfer belongs to the previous dialog.
+                    if self.open_intent(&project).is_none() {
+                        self.assignment.transfers.remove(&project);
+                    }
                     self.assignment.dialog = Some(Dialog::Transfer {
                         project,
                         successor: None,
@@ -447,9 +449,10 @@ impl DesktopApp {
                     *brief = text;
                 }
             }
-            AssignMsg::Transfer(stamp, step, chosen) => {
-                if stamp.0 == self.dialog.epoch
-                    && (step == Step::Cancel || stamp == self.assignment_choice_stamp())
+            AssignMsg::Transfer(stamp, step, chosen, intent) => {
+                if stamp == self.assignment_choice_stamp()
+                    && intent == self.open_intent(&project)
+                    && !self.assignment_busy(&project)
                 {
                     self.run_transfer(step, chosen, context);
                 }
@@ -460,10 +463,9 @@ impl DesktopApp {
                 let outcome = match *result {
                     Ok(reply) => {
                         let words = stage_words(&reply, |agent| self.agent_title(agent));
-                        self.assignment
-                            .read
-                            .insert(id.clone(), Ok(reply.assignment.clone()));
-                        self.assignment.transfers.insert(id.clone(), reply);
+                        if self.install_assignment(reply.assignment.clone(), Some(&reply)) {
+                            self.assignment.transfers.insert(id.clone(), reply);
+                        }
                         (format!("{}: {words}", step.words()), false)
                     }
                     Err(error) if crate::state::uncertain(&error) => (
@@ -479,7 +481,10 @@ impl DesktopApp {
                 self.assignment
                     .outcomes
                     .insert(id, (outcome.0, outcome.1, Some(dialog_epoch)));
-                self.reread_assignment(context);
+                self.invalidate_organization(context);
+                if self.main == Main::Project {
+                    self.read_project_members(context);
+                }
             }
             AssignMsg::NoteOpened(project_epoch) => {
                 if project_epoch != self.project.epoch || self.assignment.dialog.is_some() {
@@ -570,31 +575,43 @@ impl DesktopApp {
         }
     }
 
-    /// Read the open project's assignment (`project.assignment.get`).
-    pub(super) fn read_assignment(&mut self, context: &ComponentContext<Self>) {
-        let Ok(data_dir) = self.data_dir.clone() else {
-            return;
+    /// Keep one assignment in the shared header. A replay can return a
+    /// receipt for an older lease. The following organization read supplies
+    /// the matching manager row, transfer intent and team in one snapshot.
+    fn install_assignment(
+        &mut self,
+        assignment: ProjectAssignment,
+        transfer: Option<&ProjectTransferResult>,
+    ) -> bool {
+        let Some(group) = self
+            .nav
+            .organization
+            .groups
+            .iter_mut()
+            .find(|group| group.project.as_ref() == Some(&assignment.project))
+        else {
+            return false;
         };
-        let project = self.project.id.clone();
-        if project.is_empty() || !self.assignment.reading.insert(project.clone()) {
-            return;
+        if group
+            .assignment
+            .as_ref()
+            .is_some_and(|old| old.revision > assignment.revision)
+        {
+            return false;
         }
-        let _task = context.spawn_background(move |_| {
-            let read = client::block_on(client::assignment_get(&data_dir, &project))
-                .map_err(|error| error.user_message());
-            Message::Project(ProjectMsg::Assign(AssignMsg::Loaded(
-                project,
-                Box::new(read),
-            )))
-        });
-    }
-
-    /// After a mutation: the assignment, the project's groups and the
-    /// sidebar's organization (its header carries the transfer and team).
-    fn reread_assignment(&mut self, context: &ComponentContext<Self>) {
-        self.read_assignment(context);
-        self.read_project(context);
-        self.load_organization(context);
+        if group.assignment.as_ref().map(|a| &a.manager) != Some(&assignment.manager) {
+            group.manager = None;
+        }
+        if let Some(reply) = transfer
+            && group
+                .transfer
+                .as_ref()
+                .is_none_or(|intent| intent == &reply.intent)
+        {
+            group.transfer = (!finished(reply.outcome)).then(|| reply.intent.clone());
+        }
+        group.assignment = Some(assignment);
+        true
     }
 
     /// The project's organization group (its `chat.organization` header).
@@ -606,15 +623,8 @@ impl DesktopApp {
             .find(|group| group.project.as_deref() == Some(project))
     }
 
-    /// The assignment as last read: `project.assignment.get`, else the
-    /// organization header's.
     fn assignment_of(&self, project: &str) -> Option<&ProjectAssignment> {
-        match self.assignment.read.get(project) {
-            Some(Ok(assignment)) => Some(assignment),
-            _ => self
-                .org_group(project)
-                .and_then(|group| group.assignment.as_ref()),
-        }
+        self.org_group(project)?.assignment.as_ref()
     }
 
     fn assignment_revision(&self, project: &str) -> Option<i64> {
@@ -639,7 +649,11 @@ impl DesktopApp {
     }
 
     fn assignment_choice_stamp(&self) -> ChoiceStamp {
-        (self.dialog.epoch, self.assignment.choice_epoch)
+        (
+            self.dialog.epoch,
+            self.assignment.choice_epoch,
+            self.assignment_revision(&self.project.id),
+        )
     }
 
     /// Reconcile only the open selector's identities, not its rendered
@@ -697,18 +711,10 @@ impl DesktopApp {
         self.assignment.choice_epoch += 1;
     }
 
-    /// The open transfer intent: the header's, else the last result's
-    /// while it is not finished.
+    /// A retained transfer receipt describes a past action. Only the
+    /// committed group identifies an intent that is still open.
     fn open_intent(&self, project: &str) -> Option<String> {
-        self.org_group(project)
-            .and_then(|group| group.transfer.clone())
-            .or_else(|| {
-                self.assignment
-                    .transfers
-                    .get(project)
-                    .filter(|result| !finished(result.outcome))
-                    .map(|result| result.intent.clone())
-            })
+        self.org_group(project)?.transfer.clone()
     }
 
     /// Root Agents of the project the daemon may accept as its manager:
@@ -1061,6 +1067,8 @@ impl DesktopApp {
         let active =
             assignment.is_some_and(|assignment| assignment.state == ProjectAssignmentState::Active);
         Some(ManagerView {
+            project: project.to_owned(),
+            revision: assignment.map(|a| a.revision),
             agent,
             remote,
             state,
@@ -1097,10 +1105,7 @@ impl DesktopApp {
             team,
             queued_commands_count: self.inbox.queued_commands_count,
             capacity,
-            read_error: match self.assignment.read.get(project) {
-                Some(Err(error)) => Some(error.clone()),
-                _ => None,
-            },
+            read_error: self.nav.organization.errors.first().cloned(),
         })
     }
 
@@ -1600,7 +1605,7 @@ impl DesktopApp {
                     .is_enabled(!busy)
                     .automation_name("Cancel transfer")
                     .on_click(context.message(Message::Project(ProjectMsg::Assign(
-                        AssignMsg::Transfer(stamp, Step::Cancel, None),
+                        AssignMsg::Transfer(stamp, Step::Cancel, None, intent.clone()),
                     ))))
                     .content(controls::label(Step::Cancel.words())),
             ));
@@ -1614,7 +1619,7 @@ impl DesktopApp {
                     .automation_name(primary_label)
                     .on_click(match next {
                         Some(step) => context.message(Message::Project(ProjectMsg::Assign(
-                            AssignMsg::Transfer(stamp, step, chosen),
+                            AssignMsg::Transfer(stamp, step, chosen, intent),
                         ))),
                         None => context.message(Message::Menu(MenuMsg::Ignored)),
                     })
@@ -1750,6 +1755,8 @@ pub(super) fn summary_panel(
                                 .on_click(context.message(assign(AssignMsg::Claim(
                                     candidate.agent.clone(),
                                     candidate.generation,
+                                    manager.project.clone(),
+                                    manager.revision,
                                 ))))
                                 .content(controls::label("Assign")),
                         )),

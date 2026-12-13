@@ -88,6 +88,8 @@ pub(super) struct MonitorState {
     pub(super) liveness_seq: u64,
     /// The app-level attention read; separate from the panel refresh.
     pub(super) attention_task: Option<ComponentTask>,
+    pub(super) last_snapshot: Option<std::time::Instant>,
+    pub(super) replaying: bool,
     pub(super) autonomy: AutonomyState,
     /// The hierarchy root the chain last planned the Agents tab's tree
     /// for (`None`: no tree planned).

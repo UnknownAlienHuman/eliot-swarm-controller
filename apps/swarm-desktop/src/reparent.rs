@@ -43,6 +43,11 @@ pub const SEARCH_PAGE: usize = 200;
 /// the reads of each state's total.
 pub const SEARCH_BOUND: usize = 1_000;
 
+/// Identifies one open move picker. This is local UI request identity, not
+/// part of the daemon mutation's idempotency key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveDialogId(pub u64);
+
 /// One `agent.list` page as the search reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
@@ -178,9 +183,12 @@ pub fn unread_words(scope: Option<&str>, read: usize, unread: usize) -> Option<S
 }
 
 /// A move of one Agent (with its subtree) under a new parent, bound to the
-/// generations shown at click time.
+/// generations shown at click time and the picker that issued the request.
+/// The picker identity is deliberately absent from [`Self::key`], which
+/// identifies the daemon mutation across an uncertain retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveBinding {
+    pub dialog: MoveDialogId,
     pub source: String,
     pub source_generation: i64,
     pub parent: String,

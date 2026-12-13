@@ -1155,6 +1155,54 @@ impl AttentionReport {
     }
 }
 
+/// Fleet events are invalidations only. Never infer a Task transition,
+/// assignment or Owner choice from a journal payload.
+#[derive(Clone, Debug, Default)]
+pub struct FleetChanges {
+    pub rows: Vec<eliot_core::api::OrgRowChange>,
+    pub replaying: bool,
+    pub tasks: bool,
+    pub projects: bool,
+    pub inbox: bool,
+}
+
+impl FleetChanges {
+    fn from_events(events: &mut [eliot_core::Event]) -> eliot_core::Result<Self> {
+        use eliot_core::api::{ORGANIZATION_CHANGED_KIND, OrganizationChangedEvent, discovery};
+        let mut changes = Self::default();
+        for event in events {
+            if event.kind == ORGANIZATION_CHANGED_KIND {
+                let change: OrganizationChangedEvent =
+                    discovery::decode_reply_payload(&mut event.data).map_err(|_| {
+                        eliot_core::Error::new(
+                            eliot_core::ErrorCode::InvalidReply,
+                            "Malformed organization change",
+                        )
+                    })?;
+                change.validate()?;
+                changes.rows.extend(change.rows);
+            }
+            match event.kind.split('.').next().unwrap_or_default() {
+                "task" | "gate" | "check" | "integration" | "attempt" => changes.tasks = true,
+                "organization" | "project" | "agent" | "session" => changes.projects = true,
+                "turn"
+                    if !matches!(
+                        event.kind.as_str(),
+                        "turn.started" | "turn.completed" | "turn.unknown" | "turn.resolved"
+                    ) =>
+                {
+                    continue;
+                }
+                "request" | "turn" | "command" | "provider" | "owner" | "goal" | "trigger"
+                | "launch" | "handoff" | "auth" | "workspace" | "x" => (),
+                _ => continue,
+            }
+            changes.inbox = true;
+        }
+        Ok(changes)
+    }
+}
+
 /// The attention reports one refresh read and the cursor after them.
 #[derive(Clone, Debug)]
 pub struct AttentionRead {
@@ -1986,13 +2034,17 @@ async fn read_detail_part<T>(
 pub async fn read_attention(
     data_dir: &Path,
     cursor: Option<i64>,
+    replaying: bool,
     now_ms: i64,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> eliot_core::Result<AttentionRead> {
-    let filter = eliot_core::api::EventsFilter {
-        kinds: vec![ATTENTION_KIND.to_owned()],
-        ..Default::default()
-    };
+) -> eliot_core::Result<(AttentionRead, FleetChanges)> {
+    // Keep the topic filter until the historical scan catches up. Switching
+    // sooner could replay an entire fleet's transcripts or hit a higher floor.
+    let historical = cursor.is_none() || replaying;
+    let mut filter = eliot_core::api::EventsFilter::default();
+    if historical {
+        filter.kinds.push(ATTENTION_KIND.to_owned());
+    }
     let after = match cursor {
         Some(after) => after,
         None => {
@@ -2015,19 +2067,24 @@ pub async fn read_attention(
             }
         }
     };
-    let mut batch = client::event_batch(data_dir, after, &filter, cursor.is_some()).await?;
+    let mut batch = client::event_batch(data_dir, after, &filter, !historical).await?;
     if batch.lagged {
         // Replay the retained journal from the cache, never the lagged tip.
         batch = client::event_batch(data_dir, after, &filter, false).await?;
     }
-    Ok(AttentionRead {
-        reports: batch
-            .events
-            .iter()
-            .filter_map(AttentionReport::from_event)
-            .collect(),
-        next: batch.next,
-    })
+    let mut changes = FleetChanges::from_events(&mut batch.events)?;
+    changes.replaying = historical && batch.truncated;
+    Ok((
+        AttentionRead {
+            reports: batch
+                .events
+                .iter()
+                .filter_map(AttentionReport::from_event)
+                .collect(),
+            next: batch.next,
+        },
+        changes,
+    ))
 }
 
 fn list_request(state: AgentState, limit: usize, observations: bool) -> AgentListRequest {

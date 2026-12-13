@@ -35,8 +35,7 @@ use eliot_core::api::{
     EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
     EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary, HandoffRequest,
     HandoffResponse, HarnessModelsRequest, HarnessModelsResponse, LaunchIntentGetRequest,
-    LaunchIntentView, LaunchQueueListRequest, LaunchQueueRequest, LaunchQueueView,
-    ORGANIZATION_CHANGED_KIND, OrgGroupView, OrgRowChange, OrganizationChangedEvent,
+    LaunchIntentView, LaunchQueueListRequest, LaunchQueueRequest, LaunchQueueView, OrgGroupView,
     ReparentRequest, ReparentResponse, SwitchRequest, SwitchResponse, TurnPreviewWatchRequest,
     TurnPreviewWatchResponse, UsageSummaryRequest, UsageSummaryResponse,
     auth_login::{
@@ -970,27 +969,6 @@ pub async fn owner_decide_bulk(
     eliot_client::client_call_typed(data_dir, "owner.decide.bulk", request).await
 }
 
-/// The project's current manager assignment (`project.assignment.get`):
-/// identity, epoch, revision, state, workspace and start command.
-pub async fn assignment_get(
-    data_dir: &Path,
-    project: &str,
-) -> Result<eliot_core::api::ProjectAssignment> {
-    let request = eliot_core::api::ProjectAssignmentGetRequest {
-        project: project.to_owned(),
-    };
-    request.validate()?;
-    let reply: eliot_core::api::ProjectAssignment =
-        eliot_client::client_call_typed(data_dir, "project.assignment.get", &request).await?;
-    if reply.project != request.project {
-        return Err(invalid_reply(
-            "project.assignment.get",
-            "it names another project",
-        ));
-    }
-    Ok(reply)
-}
-
 /// One Owner assignment mutation: `project.assignment.claim` (a named
 /// manager at the revision shown), `.launch` (a manager on an approved
 /// profile) or `.release` (at the epoch shown). The same request (id
@@ -1267,14 +1245,12 @@ const ORGANIZATION_PAGES: usize = 8;
 
 /// Every `chat.organization` group (projects first, the no-project bucket
 /// last) with its header and exact totals, page by page, under the
-/// sidebar's archived filter, and the lowest event watermark the pages
-/// observed: one bounded read for the whole sidebar.
+/// sidebar's archived filter. The fleet subscription supplies row changes.
 pub async fn chat_organization(
     data_dir: &Path,
     archived: ArchivedFilter,
-) -> Result<(Vec<OrgGroupView>, i64)> {
+) -> Result<Vec<OrgGroupView>> {
     let mut groups = Vec::new();
-    let mut watermark = i64::MAX;
     let mut after = None;
     for _ in 0..ORGANIZATION_PAGES {
         let request = ChatOrganizationRequest {
@@ -1287,9 +1263,8 @@ pub async fn chat_organization(
         };
         let reply: ChatOrganizationResponse = call(data_dir, &request).await?;
         groups.extend(reply.groups);
-        watermark = watermark.min(reply.event_watermark);
         if !reply.groups_truncated {
-            return Ok((groups, watermark));
+            return Ok(groups);
         }
         after = reply.next_after;
     }
@@ -1297,36 +1272,6 @@ pub async fn chat_organization(
         ErrorCode::Unavailable,
         "more project groups than one sidebar read pages",
     ))
-}
-
-/// The `organization.changed` rows committed after `after`, page by page,
-/// and the exclusive cursor to read on from: each names an Agent, the group
-/// its row now reads in, its tags and link revision, so loaded rows refresh
-/// by id.
-pub async fn organization_changes(data_dir: &Path, after: i64) -> Result<(Vec<OrgRowChange>, i64)> {
-    let filter = EventsFilter {
-        kinds: vec![ORGANIZATION_CHANGED_KIND.to_owned()],
-        ..EventsFilter::default()
-    };
-    let mut rows = Vec::new();
-    let mut cursor = after;
-    for _ in 0..ORGANIZATION_PAGES {
-        let page = events_read(data_dir, cursor, EVENT_SCAN_ROWS, &filter).await?;
-        for mut event in page.events {
-            let change: OrganizationChangedEvent =
-                eliot_core::api::discovery::decode_reply_payload(&mut event.data).map_err(
-                    |_| Error::new(ErrorCode::Unknown, "organization change event is malformed"),
-                )?;
-            change.validate()?;
-            rows.extend(change.rows);
-        }
-        let more = page.truncated && page.next > cursor;
-        cursor = page.next;
-        if !more {
-            break;
-        }
-    }
-    Ok((rows, cursor))
 }
 
 /// `launch.intent.get`: one queued launch intent's current state, also

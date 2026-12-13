@@ -1,4 +1,4 @@
-//! Background reads that feed one conversation: snapshot, coalesced
+//! Background reads for chat and fleet projections: snapshot, coalesced
 //! reread and live wake/drain. Cancellable client reads for Reactor's
 //! one-shot background workers; no WinUI types, so they build everywhere.
 //!
@@ -14,7 +14,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use eliot_core::api::GenerationBoundary;
+use eliot_core::api::{GenerationBoundary, OwnerBulkDecideResponse, OwnerDecideRequest};
 use eliot_core::{Event, Turn};
 
 use crate::chat::{Conversation, Coverage, InputFailure, InputText, Invalidation, text_hash};
@@ -54,13 +54,137 @@ impl Depth {
     }
 }
 
+/// One outstanding read per projection. Events during a read request one
+/// more pass. A confirmed write also retires the older read's contents.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Refresh {
+    #[default]
+    Idle,
+    Reading,
+    Queued,
+    Superseded,
+}
+
+impl Refresh {
+    pub fn busy(self) -> bool {
+        self != Self::Idle
+    }
+
+    pub fn begin(&mut self) -> bool {
+        if self.busy() {
+            if *self == Self::Reading {
+                *self = Self::Queued;
+            }
+            return false;
+        }
+        *self = Self::Reading;
+        true
+    }
+
+    pub fn supersede(&mut self) {
+        if self.busy() {
+            *self = Self::Superseded;
+        }
+    }
+
+    pub fn finish(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Queued | Self::Superseded)
+    }
+}
+
+/// The daemon's exact admission receipt is the only source of pending
+/// status. An inconclusive read retains any earlier admission.
+pub enum DecisionReceipt {
+    Applied(eliot_core::api::OwnerBulkDecisionApplied),
+    Refused(String),
+    Unknown(String),
+}
+
+impl DecisionReceipt {
+    pub fn pending(&self) -> bool {
+        match self {
+            Self::Applied(receipt) => receipt.pending,
+            Self::Refused(_) => false,
+            Self::Unknown(_) => true,
+        }
+    }
+
+    fn refused(text: &str, uncertain: bool) -> Self {
+        if uncertain {
+            Self::Unknown(text.into())
+        } else {
+            Self::Refused(text.into())
+        }
+    }
+
+    pub fn read(
+        decision: &OwnerDecideRequest,
+        reply: &Fallible<OwnerBulkDecideResponse>,
+        readback: bool,
+    ) -> Self {
+        let result = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                // A transport or decoding failure cannot prove that the daemon
+                // refused any individual item. Keep the original IDs for readback.
+                return if !readback
+                    && crate::live::classify(&error.code) == crate::live::ErrorClass::Refused
+                {
+                    Self::refused(&error.user_message(), false)
+                } else {
+                    Self::refused(
+                        "No confirmed response from Swarm. Read pending decisions.",
+                        true,
+                    )
+                };
+            }
+        };
+        if let Some(outcome) = result
+            .applied
+            .iter()
+            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+        {
+            return Self::Applied(outcome.clone());
+        }
+        if let Some(outcome) = result
+            .skipped
+            .iter()
+            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+        {
+            return Self::refused(
+                &format!(
+                    "{}. Read the current item.",
+                    eliot_core::reason_words(&outcome.reason),
+                ),
+                false,
+            );
+        }
+        let failure = result
+            .failed
+            .iter()
+            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item);
+        Self::refused(
+            failure.map_or("No exact receipt returned.", |entry| entry.message.as_str()),
+            failure.is_none_or(|entry| entry.uncertain),
+        )
+    }
+}
+
 /// One cursor drives all reads for the selected conversation. During startup
 /// and recovery, accumulate changes until the snapshot is installed. A read
 /// never overtakes another read, including one requested by a mutation.
-#[derive(Default)]
 pub struct Subscription {
     pending: Invalidation,
-    ready: bool,
+    refresh: Refresh,
+}
+
+impl Default for Subscription {
+    fn default() -> Self {
+        Self {
+            pending: Invalidation::default(),
+            refresh: Refresh::Reading,
+        }
+    }
 }
 
 impl Subscription {
@@ -69,14 +193,13 @@ impl Subscription {
     }
 
     pub fn complete(&mut self) {
-        self.ready = true;
+        self.refresh.finish();
     }
 
     pub fn take(&mut self) -> Option<Invalidation> {
-        if !self.ready || !self.pending.any() {
+        if !self.pending.any() || !self.refresh.begin() {
             return None;
         }
-        self.ready = false;
         Some(std::mem::take(&mut self.pending))
     }
 

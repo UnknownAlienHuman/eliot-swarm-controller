@@ -650,18 +650,6 @@ pub struct Organization {
     /// The grouping read failed: headers show the last server grouping
     /// with a stale indicator, never a synthesized one.
     pub stale: bool,
-    /// The exclusive `organization.changed` cursor: rows committed after
-    /// it refresh the loaded Agents by id. Starts at the first projection
-    /// read's event watermark.
-    pub changes_after: Option<i64>,
-    /// The `organization.changed` rows the last read returned, applied to
-    /// the loaded Agents once ([`apply_changes`]).
-    pub changes: Vec<OrgRowChange>,
-    /// The last read's cursor fell below the retained changes
-    /// (`history_gap`): its grouping is whole and the cursor restarts at
-    /// its watermark, but changes in between are lost, so the projects and
-    /// rows are read again whole.
-    pub history_gap: bool,
 }
 
 impl Organization {

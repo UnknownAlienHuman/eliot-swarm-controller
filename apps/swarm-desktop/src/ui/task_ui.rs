@@ -45,18 +45,27 @@ struct TurnOperation {
     target: TurnTarget,
     action: TaskTurnAction,
     busy: bool,
-    awaiting_receipt: bool,
+    unconfirmed: bool,
     receipt: Option<TaskTurnControlReceipt>,
     error: Option<String>,
 }
 
 impl TurnOperation {
+    fn waiting(&self) -> bool {
+        self.receipt.as_ref().map_or(self.unconfirmed, |receipt| {
+            matches!(
+                receipt.state,
+                TaskTurnControlState::Unknown | TaskTurnControlState::Queued
+            )
+        })
+    }
+
     fn blocks_control(&self) -> bool {
-        self.busy || self.awaiting_receipt
+        self.busy || self.waiting()
     }
 
     fn can_retry(&self) -> bool {
-        !self.busy && self.awaiting_receipt && self.receipt.is_none()
+        !self.busy && self.unconfirmed && self.receipt.is_none()
     }
 }
 
@@ -71,7 +80,7 @@ struct TaskDraft {
 pub(super) struct TaskState {
     pub(super) id: String,
     seq: u64,
-    pub(super) reading: bool,
+    refresh: feed::Refresh,
     snapshot: Option<TaskGetResponse>,
     error: Option<String>,
     draft: Option<TaskDraft>,
@@ -100,16 +109,34 @@ impl TaskState {
 }
 
 impl DesktopApp {
-    pub(super) fn resnapshot_task_surfaces(&mut self, context: &ComponentContext<Self>) {
-        if matches!(self.main, Main::Project | Main::Task) {
-            self.resnapshot_project_tasks(context);
+    /// Events, recovery and explicit refresh all read the same confirmed
+    /// projections. Only pending operation IDs need separate receipt reads.
+    pub(super) fn refresh_owner_views(&mut self, tasks: bool, context: &ComponentContext<Self>) {
+        if tasks {
+            match self.main {
+                Main::Project => self.resnapshot_project_tasks(context),
+                Main::Task => self.refresh_task(context),
+                _ => {}
+            }
         }
-        if self.main == Main::Task {
-            self.read_task_detail(context);
+        if self.main == Main::Inbox {
+            self.refresh_inbox_page(context);
         }
-        if matches!(self.main, Main::Inbox | Main::Task) {
-            self.read_inbox(context);
-            self.read_inbox_counts(context);
+        self.read_inbox_counts(context);
+        if tasks || self.main == Main::Inbox {
+            self.read_pending_decisions(context);
+        }
+    }
+
+    fn refresh_task(&mut self, context: &ComponentContext<Self>) {
+        self.read_task_detail(context);
+        if self
+            .task
+            .turn_operations
+            .get(&self.task.id)
+            .is_some_and(TurnOperation::waiting)
+        {
+            self.read_task_turn_receipt(context);
         }
     }
 
@@ -130,15 +157,17 @@ impl DesktopApp {
             self.main = Main::Task;
             self.reprime_fields(context);
         }
-        self.read_task_detail(context);
+        self.refresh_task(context);
     }
 
     pub(super) fn read_task_detail(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
+        if !self.task.refresh.begin() {
+            return;
+        }
         self.task.seq += 1;
-        self.task.reading = true;
         let (seq, id) = (self.task.seq, self.task.id.clone());
         self.spawn_read(context, move || {
             let result = client::block_on(config_client::task_detail(&data_dir, id))
@@ -151,16 +180,8 @@ impl DesktopApp {
         match message {
             TaskMsg::Open(id) => self.visit_task(id, context),
             TaskMsg::Refresh => {
-                self.read_task_detail(context);
+                self.refresh_task(context);
                 self.read_pending_decisions(context);
-                if self
-                    .task
-                    .turn_operations
-                    .get(&self.task.id)
-                    .is_some_and(|op| op.awaiting_receipt)
-                {
-                    self.read_task_turn_receipt(context);
-                }
             }
             TaskMsg::Choose(item, action) => {
                 if self.task.decision_open
@@ -275,27 +296,24 @@ impl DesktopApp {
                         {
                             self.task.turn_text.clear();
                         }
-                        operation.awaiting_receipt = matches!(
-                            receipt.state,
-                            TaskTurnControlState::Unknown | TaskTurnControlState::Queued
-                        );
+                        operation.unconfirmed = false;
                         operation.receipt = Some(receipt);
                         operation.error = None;
                     }
                     Err(error) => {
-                        if !readback && operation.awaiting_receipt {
+                        if !readback && operation.unconfirmed {
                             // Store replay precedes the age check. An expired
                             // same-ID retry cannot admit a new operation.
-                            operation.awaiting_receipt = error.code != ErrorCode::IdExpired;
+                            operation.unconfirmed = error.code != ErrorCode::IdExpired;
                         } else if !readback {
-                            operation.awaiting_receipt = error.failure_where.as_deref()
+                            operation.unconfirmed = error.failure_where.as_deref()
                                 != Some("client.rpc.before_send")
                                 && crate::live::classify(&error.code)
                                     != crate::live::ErrorClass::Refused;
                         }
                         operation.error = Some(
                             if readback
-                                && operation.awaiting_receipt
+                                && operation.unconfirmed
                                 && error.code == ErrorCode::NotFound
                             {
                                 "No receipt yet. You can retry the original operation.".into()
@@ -311,14 +329,16 @@ impl DesktopApp {
             }
 
             TaskMsg::Loaded(seq, result) if seq == self.task.seq => {
-                self.task.reading = false;
+                let again = self.task.refresh.finish();
                 match *result {
                     Ok(snapshot) => {
                         self.task.snapshot = Some(snapshot);
                         self.task.error = None;
-                        self.read_decisions_after_connection(context);
                     }
                     Err(error) => self.task.error = Some(error),
+                }
+                if again {
+                    self.read_task_detail(context);
                 }
             }
             TaskMsg::Loaded(..) => {}
@@ -331,7 +351,7 @@ impl DesktopApp {
         action: TaskTurnAction,
         context: &ComponentContext<Self>,
     ) {
-        if self.task.reading
+        if self.task.refresh.busy()
             || self.task.error.is_some()
             || self.task.turn_target().as_ref() != Some(&target)
             || self
@@ -353,7 +373,7 @@ impl DesktopApp {
                 target,
                 action,
                 busy: false,
-                awaiting_receipt: false,
+                unconfirmed: false,
                 receipt: None,
                 error: None,
             },
@@ -449,7 +469,7 @@ impl DesktopApp {
     }
 
     fn task_has_choice(&self, item: &OwnerInboxItemRef, action: &OwnerAction) -> bool {
-        !self.task.reading
+        !self.task.refresh.busy()
             && self.task.error.is_none()
             && self
                 .task
@@ -581,7 +601,7 @@ impl DesktopApp {
                 vec![KeyedView::new(
                     "refresh",
                     controls::outlined()
-                        .is_enabled(!state.reading)
+                        .is_enabled(!state.refresh.busy())
                         .on_click(refresh.clone())
                         .content(controls::label("Refresh")),
                 )],
@@ -590,7 +610,7 @@ impl DesktopApp {
         if let Some(error) = &state.error {
             items.push(KeyedView::new(
                 "error",
-                page_ui::read_failed(error, "Retry", !state.reading, refresh),
+                page_ui::read_failed(error, "Retry", !state.refresh.busy(), refresh),
             ));
         }
         if let Some(turn_controls) = self.task_turn_view(context) {
@@ -606,10 +626,8 @@ impl DesktopApp {
                         .content(controls::label("Read pending decisions")),
                 ));
             }
-            if let Some((task, result)) = &self.inbox.task_outcome
-                && task == &state.id
-            {
-                items.push(KeyedView::new("decision-result", wrapped(result)));
+            if let Some(result) = self.inbox.decision_summary(Some(&state.id)) {
+                items.push(KeyedView::new("decision-result", wrapped(&result)));
             }
             if let Some(detail) = &snapshot.detail {
                 let mut controls = Vec::new();
@@ -663,7 +681,7 @@ impl DesktopApp {
                 }
             }
             items.extend(task_sections(snapshot));
-        } else if state.reading {
+        } else if state.refresh.busy() {
             items.push(KeyedView::new("loading", page_ui::quiet("Reading Task…")));
         }
         page_ui::page("Task detail", tokens::page::WIDTH, items)
@@ -674,7 +692,7 @@ impl DesktopApp {
         let operation = state.turn_operations.get(&state.id);
         let mut rows = Vec::new();
         if let Some(target) = state.turn_target() {
-            let enabled = !state.reading
+            let enabled = !state.refresh.busy()
                 && state.error.is_none()
                 && !operation.is_some_and(TurnOperation::blocks_control);
             let task_id = state.id.clone();
@@ -727,7 +745,7 @@ impl DesktopApp {
                     TaskTurnControlState::Unknown => "Outcome unknown",
                 },
                 None if operation.busy => "Waiting for receipt",
-                None if operation.awaiting_receipt => "Outcome unknown",
+                None if operation.unconfirmed => "Outcome unknown",
                 None => "Refused",
             };
             let label = if matches!(operation.action, TaskTurnAction::Steer { .. }) {
@@ -764,7 +782,7 @@ impl DesktopApp {
                         .content(controls::label("Retry original operation")),
                 ));
             }
-            if operation.awaiting_receipt || operation.receipt.is_some() {
+            if operation.unconfirmed || operation.receipt.is_some() {
                 rows.push(KeyedView::new(
                     "read-receipt",
                     controls::outlined()

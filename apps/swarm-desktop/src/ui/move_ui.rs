@@ -10,8 +10,10 @@
 //! The picker uses the shared dialog and native modal focus host.
 //! The move is the existing `swarm.reparent` with both
 //! generations bound at the click; the daemon's checks decide, and a
-//! refusal stays in the picker in words. An uncertain reply keeps the
-//! ledger entry, so Move again sends the same mutation id.
+//! refusal stays in the same picker in words. Each open picker has its own
+//! request identity, so late search or move replies cannot alter a reopened
+//! picker. An uncertain reply keeps the ledger entry, so Move again sends
+//! the same mutation id.
 
 use super::*;
 
@@ -19,21 +21,32 @@ use super::*;
 pub(super) enum MoveMsg {
     /// Open the picker for this task, bound to the generation shown.
     Open(UiAgent),
-    QueryChanged(String),
+    QueryChanged(reparent::MoveDialogId, String),
     /// The candidates read for this task and generation.
-    Searched(String, i64, Result<reparent::Managers, String>),
+    Searched(
+        reparent::MoveDialogId,
+        String,
+        i64,
+        Result<reparent::Managers, String>,
+    ),
     /// A task was picked to work under (its id).
-    Picked(String),
+    Picked(reparent::MoveDialogId, String),
     /// Move: the one confirmation, bound to both shown generations.
     Confirmed(reparent::MoveBinding),
-    Settled(reparent::MoveBinding, MutationResult<ReparentResponse>),
+    Settled(
+        reparent::MoveBinding,
+        String,
+        MutationResult<ReparentResponse>,
+    ),
     Closed,
+    ClosedFor(reparent::MoveDialogId),
 }
 
 /// The open picker: the task to move, its candidates, the search text,
 /// the picked task and the last refusal in words.
 #[derive(Clone, Debug)]
 pub(super) struct MoveDialog {
+    id: reparent::MoveDialogId,
     agent: UiAgent,
     search: Search,
     query: String,
@@ -64,8 +77,10 @@ impl DesktopApp {
         match msg {
             MoveMsg::Open(agent) => {
                 self.close_menu();
-                self.spawn_move_search(&agent, context);
+                let id = reparent::MoveDialogId(crate::flyout::next_epoch());
+                self.spawn_move_search(id, &agent, context);
                 self.menu.moving = Some(MoveDialog {
+                    id,
                     agent,
                     search: Search::Reading,
                     query: String::new(),
@@ -73,8 +88,9 @@ impl DesktopApp {
                     error: None,
                 });
             }
-            MoveMsg::Searched(source, generation, result) => {
+            MoveMsg::Searched(id, source, generation, result) => {
                 if let Some(dialog) = self.menu.moving.as_mut()
+                    && dialog.id == id
                     && dialog.agent.id == source
                     && dialog.agent.generation == generation
                 {
@@ -84,20 +100,31 @@ impl DesktopApp {
                     };
                 }
             }
-            MoveMsg::QueryChanged(text) => {
+            MoveMsg::QueryChanged(id, text) => {
                 if let Some(dialog) = self.menu.moving.as_mut()
+                    && dialog.id == id
                     && dialog.query != text
                 {
                     dialog.query = text;
                 }
             }
-            MoveMsg::Picked(id) => {
-                if let Some(dialog) = self.menu.moving.as_mut() {
-                    dialog.picked = Some(id);
+            MoveMsg::Picked(dialog_id, parent) => {
+                if let Some(dialog) = self.menu.moving.as_mut()
+                    && dialog.id == dialog_id
+                {
+                    dialog.picked = Some(parent);
                     dialog.error = None;
                 }
             }
             MoveMsg::Confirmed(binding) => {
+                if self
+                    .menu
+                    .moving
+                    .as_ref()
+                    .is_none_or(|dialog| dialog.id != binding.dialog)
+                {
+                    return;
+                }
                 if self.submitting() {
                     if let Some(dialog) = self.menu.moving.as_mut() {
                         dialog.error = Some("Waiting for the last action to settle.".to_owned());
@@ -117,17 +144,27 @@ impl DesktopApp {
                 let request = binding.request(mutation_id);
                 let _task = context.spawn_background(move |_| {
                     let result = client::block_on(client::reparent(&data_dir, &request));
-                    Message::Move(MoveMsg::Settled(binding, result))
+                    Message::Move(MoveMsg::Settled(binding, request.id, result))
                 });
             }
-            MoveMsg::Settled(binding, result) => {
+            MoveMsg::Settled(binding, id, result) => {
+                let key = binding.key();
+                if self.in_flight_key.as_ref() != Some(&key) || !self.ledger.owns(&key, &id) {
+                    return;
+                }
                 let uncertain = result.as_ref().err().is_some_and(crate::state::uncertain);
                 self.settle_mutation(!uncertain);
+                let current_dialog = self
+                    .menu
+                    .moving
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.id == binding.dialog);
                 let source = self.agent_title(&binding.source);
                 let parent = match self
                     .menu
                     .moving
                     .as_ref()
+                    .filter(|dialog| dialog.id == binding.dialog)
                     .and_then(|dialog| dialog.candidate(&binding.parent))
                 {
                     Some(agent) => self.agent_label(agent),
@@ -135,7 +172,9 @@ impl DesktopApp {
                 };
                 match result {
                     Ok(_) => {
-                        self.menu.moving = None;
+                        if current_dialog {
+                            self.menu.moving = None;
+                        }
                         self.set_status(format!("Moved “{source}” under “{parent}”."));
                     }
                     Err(error) => {
@@ -148,16 +187,17 @@ impl DesktopApp {
                             format!("Not moved: {}", error.user_message())
                         };
                         match self.menu.moving.as_mut() {
-                            Some(dialog) => {
+                            Some(dialog) if dialog.id == binding.dialog => {
                                 dialog.error = Some(line.clone());
                                 // A refusal may follow a moved generation or
                                 // state: read the candidates again.
                                 let agent = (!uncertain).then(|| dialog.agent.clone());
                                 self.set_status(line);
                                 if let Some(agent) = agent {
-                                    self.spawn_move_search(&agent, context);
+                                    self.spawn_move_search(binding.dialog, &agent, context);
                                 }
                             }
+                            Some(_) => self.set_status(line),
                             None => self.alert(line),
                         }
                     }
@@ -169,14 +209,29 @@ impl DesktopApp {
                 self.shell_update(ShellMsg::RefreshRequested, context);
             }
             MoveMsg::Closed => self.menu.moving = None,
+            MoveMsg::ClosedFor(id) => {
+                if self
+                    .menu
+                    .moving
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.id == id)
+                {
+                    self.menu.moving = None;
+                }
+            }
         }
     }
 
     /// Read the tasks `agent` can move under on a worker; the reply lands
-    /// only on the picker still open for that task and generation. The
-    /// search derives its scope filter from the source row itself, so it
-    /// cannot drift from what the picker offers.
-    fn spawn_move_search(&self, agent: &UiAgent, context: &ComponentContext<Self>) {
+    /// only on the picker that started it. The search derives its scope
+    /// filter from the source row itself, so it cannot drift from what the
+    /// picker offers.
+    fn spawn_move_search(
+        &self,
+        id: reparent::MoveDialogId,
+        agent: &UiAgent,
+        context: &ComponentContext<Self>,
+    ) {
         let source = agent.clone();
         let data_dir = self.data_dir.clone();
         let _task = context.spawn_background(move |_| {
@@ -205,6 +260,7 @@ impl DesktopApp {
                 Err(error) => Err(error),
             };
             Message::Move(MoveMsg::Searched(
+                id,
                 source.id.clone(),
                 source.generation,
                 result,
@@ -255,37 +311,41 @@ impl DesktopApp {
             .picked
             .as_deref()
             .and_then(|id| eligible.iter().copied().find(|agent| agent.id == id));
-        let rows: Vec<KeyedView> = matching
-            .iter()
-            .map(|agent| {
-                let selected = picked.is_some_and(|picked| picked.id == agent.id);
-                let label = self.agent_label(agent);
-                let mut note = format!(
-                    "{} · {}",
-                    crate::picker::harness_label(&agent.harness),
-                    monitor::state_words(agent.state)
-                );
-                if let Some(parent) = &agent.parent {
-                    note.push_str(&format!(" · works under “{}”", title_of(parent)));
-                }
-                KeyedView::new(
-                    format!("{}:{selected}", agent.id),
-                    controls::two_line_row(selected)
-                        .automation_name(format!("{label}, {note}"))
-                        .on_click(context.message(Message::Move(MoveMsg::Picked(agent.id.clone()))))
-                        .content(
-                            StackPanel::new()
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .children((
-                                    controls::body(label)
-                                        .text_trimming(TextTrimming::CharacterEllipsis),
-                                    controls::secondary(note)
-                                        .text_trimming(TextTrimming::CharacterEllipsis),
-                                )),
-                        ),
-                )
-            })
-            .collect();
+        let rows: Vec<KeyedView> =
+            matching
+                .iter()
+                .map(|agent| {
+                    let selected = picked.is_some_and(|picked| picked.id == agent.id);
+                    let label = self.agent_label(agent);
+                    let mut note = format!(
+                        "{} · {}",
+                        crate::picker::harness_label(&agent.harness),
+                        monitor::state_words(agent.state)
+                    );
+                    if let Some(parent) = &agent.parent {
+                        note.push_str(&format!(" · works under “{}”", title_of(parent)));
+                    }
+                    KeyedView::new(
+                        format!("{}:{selected}", agent.id),
+                        controls::two_line_row(selected)
+                            .automation_name(format!("{label}, {note}"))
+                            .on_click(context.message(Message::Move(MoveMsg::Picked(
+                                dialog.id,
+                                agent.id.clone(),
+                            ))))
+                            .content(
+                                StackPanel::new()
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .children((
+                                        controls::body(label)
+                                            .text_trimming(TextTrimming::CharacterEllipsis),
+                                        controls::secondary(note)
+                                            .text_trimming(TextTrimming::CharacterEllipsis),
+                                    )),
+                            ),
+                    )
+                })
+                .collect();
         let list: View = match &dialog.search {
             Search::Reading => {
                 controls::secondary(format!("Reading running or ready tasks {}…", scope.read()))
@@ -353,6 +413,7 @@ impl DesktopApp {
                 .automation_name(format!("Move under: {}", self.agent_label(parent)))
                 .on_click(context.message(Message::Move(MoveMsg::Confirmed(
                     reparent::MoveBinding {
+                        dialog: dialog.id,
                         source: dialog.agent.id.clone(),
                         source_generation: dialog.agent.generation,
                         parent: parent.id.clone(),
@@ -385,9 +446,10 @@ impl DesktopApp {
                             .text(dialog.query.clone())
                             .placeholder_text("Search tasks")
                             .automation_name("Search tasks to move under")
-                            .on_text_changed(crate::views::text_edits(
-                                context.callback(|text| Message::Move(MoveMsg::QueryChanged(text))),
-                            ))
+                            .on_text_changed(crate::views::text_edits(context.callback({
+                                let id = dialog.id;
+                                move |text| Message::Move(MoveMsg::QueryChanged(id, text))
+                            })))
                             .into(),
                     ),
                     Some(list),
@@ -399,7 +461,7 @@ impl DesktopApp {
                 controls::text_button()
                     .element_ref(&self.dialog.close)
                     .automation_name("Cancel move")
-                    .on_click(context.message(Message::Move(MoveMsg::Closed)))
+                    .on_click(context.message(Message::Move(MoveMsg::ClosedFor(dialog.id))))
                     .content(controls::label("Cancel"))
                     .into(),
                 confirm,

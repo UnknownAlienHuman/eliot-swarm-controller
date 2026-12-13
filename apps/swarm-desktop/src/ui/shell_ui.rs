@@ -181,7 +181,10 @@ pub(super) enum ShellMsg {
     /// The archived counts a refresh read (its list epoch).
     ArchivedLoaded(u64, Fallible<nav::Archived>),
     /// Fleet attention subscription, fenced by the active read.
-    AttentionReports(u64, Option<eliot_core::Result<monitor::AttentionRead>>),
+    AttentionReports(
+        u64,
+        Option<eliot_core::Result<(monitor::AttentionRead, monitor::FleetChanges)>>,
+    ),
     /// The replies of one sidebar refresh, together: one window render.
     Refreshed(Vec<ShellMsg>),
     /// An inbox read that replied with the sidebar's refresh.
@@ -297,7 +300,7 @@ impl ShellMsg {
             Self::QueueLoaded(read) => !read.errors.is_empty(),
             Self::ProjectsPolled(read) => read.is_err(),
             Self::Inbox(InboxMsg::Status(read)) => read.is_err(),
-            Self::Inbox(InboxMsg::Loaded(_, read)) => read.is_err(),
+            Self::Inbox(InboxMsg::Loaded(read)) => read.is_err(),
             Self::Task(super::task_ui::TaskMsg::Loaded(_, read)) => read.is_err(),
             _ => false,
         }
@@ -364,7 +367,7 @@ pub(super) struct ShellState {
     /// The sidebar's projects as the daemon groups and counts them.
     pub(super) organization: nav::Organization,
     /// An organization read is in flight (one at a time).
-    pub(super) organization_loading: bool,
+    pub(super) organization_read: feed::Refresh,
     /// A queue-state read is in flight (one at a time, independent of the
     /// grouping read).
     pub(super) queue_loading: bool,
@@ -522,8 +525,7 @@ impl DesktopApp {
                         // read again from the daemon.
                         self.set_status("Swarm is running again.");
                         self.load_queue(context);
-                        self.resnapshot_task_surfaces(context);
-                        self.read_pending_decisions(context);
+                        self.refresh_owner_views(true, context);
                         if self.chat.convo.is_some() {
                             self.start_snapshot(context);
                         }
@@ -539,7 +541,12 @@ impl DesktopApp {
                 Err(error) => self.link_failed(error, context),
             },
             ShellMsg::OrganizationLoaded(read) => {
-                self.nav.organization_loading = false;
+                let retired = self.nav.organization_read == feed::Refresh::Superseded;
+                let again = self.nav.organization_read.finish();
+                if retired {
+                    self.load_organization(context);
+                    return;
+                }
                 let read = *read;
                 let organization = &mut self.nav.organization;
                 // A failed read keeps the last server grouping (marked
@@ -549,26 +556,11 @@ impl DesktopApp {
                 }
                 organization.stale = read.stale;
                 organization.errors = read.errors;
-                organization.changes_after = read.changes_after;
-                // Organization changes (retag, attach, detach) refresh the
-                // affected loaded rows by id, so an older loaded row never
-                // keeps a stale placement or tags.
-                let changed =
-                    nav::apply_changes(&mut self.nav.agents, &mut self.nav.branches, &read.changes);
-                if changed > 0 {
-                    self.refresh_search();
-                }
                 if read.stale {
                     self.link_suspect(context);
                 }
-                // Changes were lost: one whole read of the projects (none
-                // when one is in flight, its reply is as new) and the rows.
-                if read.history_gap {
-                    if self.nav.project_reads == 0 {
-                        self.load_projects(context);
-                    }
-                    self.load_agents(context, None);
-                    self.resnapshot_task_surfaces(context);
+                if again {
+                    self.load_organization(context);
                 }
             }
             ShellMsg::QueueLoaded(read) => {
@@ -800,21 +792,61 @@ impl DesktopApp {
             ShellMsg::Task(msg) => self.task_update(msg, context),
             ShellMsg::AttentionReports(request, read) => {
                 let read = if self.daemon_down() { None } else { read };
-                let status = read.as_ref().map(|result| {
-                    result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|error| live::classify(&error.code))
-                });
+                let (read, status) = match read {
+                    Some(Ok((reports, changes))) => (Some(Ok(reports)), Some(Ok(changes))),
+                    Some(Err(error)) => {
+                        let class = live::classify(&error.code);
+                        (Some(Err(error)), Some(Err(class)))
+                    }
+                    None => (None, None),
+                };
                 if self.monitor.data.finish_attention_read(request, read) {
                     self.monitor.attention_task = None;
                     match status {
-                        Some(Ok(())) => {
+                        Some(Ok(changes)) => {
                             self.reconcile_incidents();
+                            if self.monitor.replaying && !changes.replaying {
+                                self.monitor.last_snapshot = None;
+                            }
+                            self.monitor.replaying = changes.replaying;
+                            if !changes.rows.is_empty()
+                                && nav::apply_changes(
+                                    &mut self.nav.agents,
+                                    &mut self.nav.branches,
+                                    &changes.rows,
+                                ) > 0
+                            {
+                                self.refresh_search();
+                            }
+                            // Lease writes and time-based waits can change without an event.
+                            let snapshot = self.monitor.last_snapshot.is_none_or(|last| {
+                                last.elapsed().as_millis() >= u128::from(LIST_REFRESH_MS)
+                            });
+                            if snapshot {
+                                self.monitor.last_snapshot = Some(std::time::Instant::now());
+                            }
+                            if snapshot || changes.projects {
+                                self.load_organization(context);
+                            }
+                            if snapshot || changes.inbox {
+                                self.refresh_owner_views(snapshot || changes.tasks, context);
+                            }
                             self.link_answered();
                             self.load_attention_reports(context);
                         }
-                        Some(Err(live::ErrorClass::Transient)) => self.link_suspect(context),
+                        Some(Err(class)) => {
+                            self.monitor.last_snapshot = None;
+                            if class == live::ErrorClass::HistoryGap {
+                                // The missing range may include placement changes.
+                                self.load_agents(context, None);
+                                self.load_projects(context);
+                                self.invalidate_organization(context);
+                                self.refresh_owner_views(true, context);
+                                self.load_attention_reports(context);
+                            } else if class == live::ErrorClass::Transient {
+                                self.link_suspect(context);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1301,10 +1333,7 @@ impl DesktopApp {
                     return;
                 }
                 if self.main == Main::Project {
-                    self.read_project(context);
-                }
-                if self.main == Main::Task && !self.task.reading {
-                    self.read_task_detail(context);
+                    self.read_project_members(context);
                 }
                 // Resume a hidden window or retry a failed read on the existing
                 // sidebar cadence. A healthy subscription chains its own pages.
@@ -1330,18 +1359,11 @@ impl DesktopApp {
                     self.load_search(context, None);
                 }
                 if self.preferences_loaded {
-                    self.load_organization(context);
                     self.load_queue(context);
                 }
                 // Refreshing Git metadata and an open launch policy's
                 // counter follow the daemon.
                 self.poll_projects(context);
-                // The navigation's inbox counts on every poll; the items
-                // only while the Inbox shows them.
-                self.read_inbox_counts(context);
-                if self.main == Main::Inbox {
-                    self.read_inbox(context);
-                }
                 let reads = self.nav.batch.take().unwrap_or_default();
                 if reads.is_empty() {
                     self.watch_list(LIST_REFRESH_MS, context);
@@ -2221,28 +2243,27 @@ impl DesktopApp {
         }
     }
     /// Re-read the organization readbacks the sidebar's projects show (one
-    /// read at a time; the list poll and every refresh ask again).
+    /// read at a time, with one follow-up for overlapping invalidations).
     pub(super) fn load_organization(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        if self.nav.organization_loading {
+        if !self.nav.organization_read.begin() {
             return;
         }
-        self.nav.organization_loading = true;
         let archived = if self.nav.show_archived {
             eliot_core::api::ArchivedFilter::Include
         } else {
             eliot_core::api::ArchivedFilter::Exclude
         };
-        let changes_after = self.nav.organization.changes_after;
         self.spawn_read(context, move || {
-            ShellMsg::OrganizationLoaded(Box::new(load_organization_blocking(
-                &data_dir,
-                archived,
-                changes_after,
-            )))
+            ShellMsg::OrganizationLoaded(Box::new(load_organization_blocking(&data_dir, archived)))
         });
+    }
+
+    pub(super) fn invalidate_organization(&mut self, context: &ComponentContext<Self>) {
+        self.nav.organization_read.supersede();
+        self.load_organization(context);
     }
 
     /// Re-read the queue state (`launch.queue` waits and this window's
@@ -2420,10 +2441,17 @@ impl DesktopApp {
         let Some((request, cursor)) = self.monitor.data.begin_attention_read() else {
             return;
         };
+        let replaying = self.monitor.replaying;
         self.monitor.attention_task = Some(context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
             let read = client::block_on(feed::cancellable(
-                monitor::read_attention(&data_dir, cursor, crate::handoff::now_ms(), &cancelled),
+                monitor::read_attention(
+                    &data_dir,
+                    cursor,
+                    replaying,
+                    crate::handoff::now_ms(),
+                    &cancelled,
+                ),
                 &cancelled,
             ));
             Message::Shell(ShellMsg::AttentionReports(request, read))
@@ -2431,6 +2459,7 @@ impl DesktopApp {
     }
 
     pub(super) fn stop_attention_reports(&mut self) {
+        self.monitor.last_snapshot = None;
         self.monitor.data.stop_attention_read();
         if let Some(task) = self.monitor.attention_task.take() {
             task.cancel();
