@@ -1817,25 +1817,11 @@ impl Router {
         executable: &eliot_core::api::RouteExecutableIdentity,
     ) -> Result<Value> {
         let mut profile =
-            if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
-                crate::adhoc::adhoc_snapshot(
-                    &binding.harness,
-                    None,
-                    None,
-                    None,
-                    crate::adhoc::AdhocAuth::Skip,
-                    None,
-                )?
-            } else {
-                self.resolve_profile_cached(&binding.process_profile_id)?
-            };
-        let digest = eliot_core::canonical_json_sha256(&profile).map_err(|_| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Task process profile could not be fingerprinted",
-            )
-        })?;
-        let profile_revision: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.route_profile_snapshot(&binding.harness, &binding.process_profile_id)?;
+        let profile_revision = crate::router::catalog::process_profile_revision(
+            &profile,
+            Some(&binding.process_profile_rev),
+        )?;
         if profile_revision != binding.process_profile_rev {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -2652,12 +2638,10 @@ impl Router {
         let router = self.clone();
         let needs_owner = route.harness == cloud::HARNESS
             || crate::adhoc::uses_qualified_executable(&route.harness);
-        let executable = saved
-            .as_ref()
-            .and_then(|record| record.binding.target.executable.clone());
+        let qualified = saved.as_ref().map(|record| record.binding.target.clone());
         let route = route.clone();
         let target = crate::adhoc::blocking_discovery(deadline, move || {
-            router.route_qualification_target(&route, executable.as_ref(), deadline)
+            router.route_qualification_target(&route, qualified.as_ref(), deadline)
         })
         .await??;
         let binding = RouteQualificationBinding {

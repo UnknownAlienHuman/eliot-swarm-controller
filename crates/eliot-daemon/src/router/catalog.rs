@@ -101,7 +101,7 @@ impl Router {
                             Ok(RouteQualificationBinding {
                                 target: router.route_qualification_target(
                                     &route,
-                                    record.binding.target.executable.as_ref(),
+                                    Some(&record.binding.target),
                                     deadline,
                                 )?,
                                 version: record.binding.version.clone(),
@@ -203,7 +203,7 @@ impl Router {
         let (route, target, process_profile) =
             crate::adhoc::blocking_discovery(deadline, move || {
                 let (mut target, process_profile) =
-                    router.inspect_route_profile(&route, deadline)?;
+                    router.inspect_route_profile(&route, None, deadline)?;
                 if verify_vendor.is_some()
                     && let Some(executable) = &mut target.executable
                 {
@@ -232,7 +232,7 @@ impl Router {
         {
             let mut profile = self.resolve_profile_cached(&target.process_profile_id)?;
             if profile.get("cyber_access_program").is_some() {
-                if Some(qualification_metadata_digest(&profile)?) != target.process_profile_rev {
+                if Some(process_profile_revision(&profile, None)?) != target.process_profile_rev {
                     return Err(Error::new(
                         ErrorCode::Conflict,
                         "Codex profile changed during route qualification",
@@ -274,9 +274,9 @@ impl Router {
         }
         let router = self.clone();
         let readback_deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-        let executable = binding.target.executable.clone();
+        let qualified = binding.target.clone();
         let current = crate::adhoc::blocking_discovery(readback_deadline, move || {
-            router.route_qualification_target(&route, executable.as_ref(), readback_deadline)
+            router.route_qualification_target(&route, Some(&qualified), readback_deadline)
         })
         .await??;
         if current != binding.target {
@@ -316,11 +316,13 @@ impl Router {
     pub(crate) fn route_qualification_target(
         &self,
         route: &RouteDefinition,
-        qualified: Option<&eliot_core::api::RouteExecutableIdentity>,
+        qualified: Option<&RouteQualificationTarget>,
         deadline: Instant,
     ) -> Result<RouteQualificationTarget> {
-        let (mut target, _) = self.inspect_route_profile(route, deadline)?;
-        if let (Some(current), Some(qualified)) = (&mut target.executable, qualified)
+        let revision = qualified.and_then(|target| target.process_profile_rev.as_deref());
+        let (mut target, _) = self.inspect_route_profile(route, revision, deadline)?;
+        if let Some(current) = &mut target.executable
+            && let Some(qualified) = qualified.and_then(|target| target.executable.as_ref())
             && current.file_revision_matches(qualified)
         {
             current.sha256.clone_from(&qualified.sha256);
@@ -356,19 +358,8 @@ impl Router {
         deadline: Instant,
     ) -> Result<Option<[u8; 32]>> {
         let mut profile =
-            if target.process_profile_id == crate::adhoc::adhoc_profile_name(&target.harness) {
-                crate::adhoc::adhoc_snapshot(
-                    &target.harness,
-                    None,
-                    None,
-                    None,
-                    crate::adhoc::AdhocAuth::Skip,
-                    None,
-                )?
-            } else {
-                self.resolve_profile_cached(&target.process_profile_id)?
-            };
-        if Some(qualification_metadata_digest(&profile)?) != target.process_profile_rev {
+            self.route_profile_snapshot(&target.harness, &target.process_profile_id)?;
+        if Some(process_profile_revision(&profile, None)?) != target.process_profile_rev {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Task hook profile changed during qualification",
@@ -490,12 +481,12 @@ impl Router {
         }
         let router = self.clone();
         let selected = route.clone();
-        let executable = retained
+        let qualified = retained
             .as_ref()
-            .and_then(|record| record.binding.target.executable.clone());
+            .map(|record| record.binding.target.clone());
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let target = crate::adhoc::blocking_discovery(deadline, move || {
-            router.route_qualification_target(&selected, executable.as_ref(), deadline)
+            router.route_qualification_target(&selected, qualified.as_ref(), deadline)
         })
         .await??;
         if target.executable.as_ref().is_some_and(|executable| {
@@ -615,12 +606,33 @@ impl Router {
         Ok(())
     }
 
+    pub(super) fn route_profile_snapshot(&self, harness: &str, profile: &str) -> Result<Value> {
+        use crate::adhoc::{AdhocAuth, adhoc_snapshot};
+        if profile == crate::adhoc::adhoc_profile_name(harness) {
+            adhoc_snapshot(harness, None, None, None, AdhocAuth::Skip, None)
+        } else {
+            self.resolve_profile_cached(profile)
+        }
+    }
+
     fn inspect_route_profile(
         &self,
         route: &RouteDefinition,
+        previous_revision: Option<&str>,
         deadline: Instant,
     ) -> Result<(RouteQualificationTarget, Option<HarnessProcessProfile>)> {
         let profile = route.qualification_profile();
+        let mut target = RouteQualificationTarget {
+            route_id: route.id.clone(),
+            harness: route.harness.clone(),
+            model: route.model.clone(),
+            account_id: route.account.clone(),
+            process_profile_id: profile.to_owned(),
+            process_profile_rev: None,
+            credential_selector: None,
+            executable: None,
+            restrictions: Default::default(),
+        };
         if route.harness == "copilot" {
             if route.model != "copilot-default" {
                 return Err(Error::new(
@@ -628,30 +640,21 @@ impl Router {
                     "Copilot Task routes require the copilot-default model selector",
                 ));
             }
-            let mut target = RouteQualificationTarget {
-                route_id: route.id.clone(),
-                harness: route.harness.clone(),
-                model: route.model.clone(),
-                account_id: route.account.clone(),
-                process_profile_id: profile.to_owned(),
-                process_profile_rev: Some(qualification_metadata_digest(&json!([
+            target.process_profile_rev = Some(qualification_metadata_digest(&json!([
+                "github-copilot-agent-tasks",
+                "2026-03-10",
+                route.model,
+                route.account,
+            ]))?);
+            // The Project's approved GitHub CLI and user binding are
+            // checked at Task admission, where the Project is available.
+            target.credential_selector = Some(CredentialRouteSelector {
+                identity: qualification_metadata_digest(&json!([
                     "github-copilot-agent-tasks",
-                    "2026-03-10",
-                    route.model,
                     route.account,
-                ]))?),
-                // The Project's approved GitHub CLI and user binding are
-                // checked at Task admission, where the Project is available.
-                credential_selector: Some(CredentialRouteSelector {
-                    identity: qualification_metadata_digest(&json!([
-                        "github-copilot-agent-tasks",
-                        route.account,
-                    ]))?,
-                    applicable: true,
-                }),
-                executable: None,
-                restrictions: Default::default(),
-            };
+                ]))?,
+                applicable: true,
+            });
             // Pin the adapter implementation, not a provider-side process. This
             // identity is only used to invalidate qualification after a binary
             // change; Task execution must route through the remote controller.
@@ -679,33 +682,12 @@ impl Router {
             }
             return Ok((target, None));
         }
-        let mut target = RouteQualificationTarget {
-            route_id: route.id.clone(),
-            harness: route.harness.clone(),
-            model: route.model.clone(),
-            account_id: route.account.clone(),
-            process_profile_id: profile.to_owned(),
-            process_profile_rev: None,
-            credential_selector: None,
-            executable: None,
-            restrictions: Default::default(),
-        };
-        let snapshot = if profile == crate::adhoc::adhoc_profile_name(&route.harness) {
-            crate::adhoc::adhoc_snapshot(
-                &route.harness,
-                None,
-                None,
-                None,
-                crate::adhoc::AdhocAuth::Skip,
-                None,
-            )
-        } else {
-            self.resolve_profile_cached(profile)
-        };
+        let snapshot = self.route_profile_snapshot(&route.harness, profile);
         let process_profile = if let Ok(snapshot) = snapshot
             && snapshot["harness"].as_str() == Some(&route.harness)
         {
-            target.process_profile_rev = Some(qualification_metadata_digest(&snapshot)?);
+            target.process_profile_rev =
+                Some(process_profile_revision(&snapshot, previous_revision)?);
             target.restrictions = crate::config::process_restrictions(&snapshot)?;
             let capabilities = HarnessCapabilities::of(&route.harness);
             if capabilities.task_route_minimum.is_some() {
@@ -2874,6 +2856,23 @@ async fn check_selected_route(
         return Err(Refusal::CredentialRouteNotApplicable);
     }
     Ok(())
+}
+
+pub(super) fn process_profile_revision(snapshot: &Value, previous: Option<&str>) -> Result<String> {
+    let mut identity = snapshot.clone();
+    if let Some(fields) = identity.as_object_mut() {
+        fields.remove("capacity_scopes");
+    }
+    let revision = qualification_metadata_digest(&identity)?;
+    // An existing qualification may still pin the full pre-upgrade snapshot.
+    // Never issue that digest on a fresh qualification or trust it after drift.
+    if let Some(previous) = previous
+        && previous != revision
+        && previous == qualification_metadata_digest(snapshot)?
+    {
+        return Ok(previous.to_owned());
+    }
+    Ok(revision)
 }
 
 fn qualification_metadata_digest(value: &Value) -> Result<String> {

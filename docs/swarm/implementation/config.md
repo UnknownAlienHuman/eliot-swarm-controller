@@ -57,6 +57,10 @@ config.toml without config_version uses version 1. Additive settings keep that v
 | ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
 | SecretRef | id и ссылка на источник, доступный нужному процессу; значение не экспортируется в work-truth.git. Provider key разрешён выбранному harness, forge credential — только forge-процессу Swarm. В local это разделение наследования, не ОС-изоляция same-user |
 
+При квалификации локального маршрута демон вычисляет `process_profile_rev` без поля `capacity_scopes` верхнего уровня. Изменение или удаление `max_live` у профиля или прокси не меняет эту ревизию. В снимке Attempt поле сохраняется для проверки допуска.
+
+При обновлении демон признаёт старую ревизию, пока совпадает хеш полного снимка. Чтобы перейти на новую ревизию, после завершения привязанных к старой ревизии Attempt заново квалифицируйте маршрут до первой правки ёмкости.
+
 The named launch profile selects an executable, model and environment allowlist. Ordinary local launches use the Owner's native harness configuration and login. Profile resolution can bind an inherited native home for exact session readback. The harness handles provider availability and sign-in. Private stands can bind their own home for test sessions.
 
 An explicitly adopted proxy or typed local provider uses its selected route and approved environment names. Its qualification covers the configured endpoint and process policy. Configured references belonging to other routes are excluded from the launch environment.
@@ -66,6 +70,7 @@ Use the optional `profiles.<id>.process_requirements` table to require OS isolat
 For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
+Source inspection verified the `process_profile_rev` calculation in `crates/eliot-daemon/src/router/catalog.rs:2892`, the Attempt comparison in `crates/eliot-daemon/src/router/command/task_execution.rs:1821` and the separate admission read in `crates/eliot-store/src/capacity.rs:1321`.
 Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
 Trigger feedback limitation on main `f0814bc8`: `crates/eliot-daemon/src/router/triggers.rs:331`, `crates/eliot-store/src/trigger_checkpoints.rs:251`, `crates/eliot-store/src/tasks.rs:796` and `crates/eliot-store/src/coordination.rs:2362`.
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
