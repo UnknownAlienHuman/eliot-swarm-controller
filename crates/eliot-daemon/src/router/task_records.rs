@@ -1623,7 +1623,7 @@ impl Router {
         if rework_present {
             return Ok(None);
         }
-        let Some(history) = self
+        let Some(newer) = self
             .inner
             .workspaces
             .task_result_newer_main_commits(root, base_oid, commit)
@@ -1632,16 +1632,21 @@ impl Router {
             return Ok(None);
         };
         // Reserve room for the event envelope, including cloud result metadata.
-        let commits = if history.len() <= eliot_core::limits::MAX_EVENT_BYTES * 3 / 4 {
+        let commits = if let Some(history) = &newer.history
+            && history.len() <= eliot_core::limits::MAX_EVENT_BYTES * 3 / 4
+        {
             history.lines().collect::<Vec<_>>().join(", ")
-        } else {
-            let oid =
-                crate::work_truth::retain_main_history(&self.inner.data_root, &history).await?;
+        } else if let Some(history) = &newer.history
+            && let Ok(oid) =
+                crate::work_truth::retain_main_history(&self.inner.data_root, history).await
+        {
             format!(
                 "{} ({} total, full OID list in work-truth.git blob {oid}, read from the daemon data directory with `git --git-dir=work-truth.git cat-file blob {oid}`)",
                 history.lines().take(3).collect::<Vec<_>>().join(", "),
                 history.lines().count(),
             )
+        } else {
+            format!("{} (full list unavailable)", newer.tips.join(", "))
         };
         Ok(Some(format!(
             "Task result includes newer main commits after its frozen base {base_oid}. \

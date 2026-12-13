@@ -17,6 +17,12 @@ pub(crate) struct TaskWorkspaceResult {
     pub rework_complete: bool,
 }
 
+pub(crate) struct NewerMainCommits {
+    /// One proven common commit at most per main ref, independent of listing success.
+    pub tips: Vec<String>,
+    pub history: Option<String>,
+}
+
 impl WorkspaceManager {
     /// Read the dedicated cloud Task pin. The presence of the object alone is
     /// not evidence that this generation pinned it.
@@ -330,7 +336,7 @@ impl WorkspaceManager {
         root: &Path,
         base_oid: &str,
         commit: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<NewerMainCommits>> {
         let git = GitProbe::new()?;
         let mut tips = Vec::new();
         for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
@@ -403,9 +409,8 @@ impl WorkspaceManager {
         // Local and remote main can differ. Walk the union once, excluding the
         // frozen history, so neither Task-only commits nor later main tips appear.
         tips.dedup();
-        newer_main_history(&git, root, base_oid, &tips)
-            .await
-            .map(Some)
+        let history = newer_main_history(&git, root, base_oid, &tips).await;
+        Ok(Some(NewerMainCommits { tips, history }))
     }
 
     pub(crate) async fn reconcile_revoked_task_workspace(
@@ -1278,7 +1283,7 @@ async fn newer_main_history(
     root: &Path,
     base: &str,
     tips: &[String],
-) -> Result<String> {
+) -> Option<String> {
     // Bound each Git capture even for SHA-256 repositories. Page over the same
     // immutable tips, never over moving main refs.
     const PAGE: usize = 8192;
@@ -1315,21 +1320,12 @@ async fn newer_main_history(
                 break;
             }
         }
-        let Some(page) = page else {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "Task result includes newer main commits after its frozen base {base}. \
-                 Verified common commits: {}. Git could not read the complete history.",
-                    tips.join(", ")
-                ),
-            ));
-        };
+        let page = page?;
         let rows = page.lines().count();
         history.push_str(&page);
         count += rows;
         if rows < PAGE {
-            return Ok(history);
+            return Some(history);
         }
     }
 }
