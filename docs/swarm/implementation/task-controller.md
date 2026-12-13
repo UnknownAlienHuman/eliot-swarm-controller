@@ -54,8 +54,10 @@ source binding commit with the cron cursor or the manual receipt in one Store
 transaction. Manual replay reads the original receipt before selecting a brief
 and preserves the scheduled cursor. Legacy source records remain admitted.
 Explicit owner inclusion can select an unadmitted brief below the legacy floor.
-Intake checks the existing stable-file or `.ready` evidence and limits active
-Tasks per assignment. Fresh Agent launch requests with the old
+Intake scans the directory and selects one eligible brief in filename order
+using stable-file or `.ready` evidence. Open Tasks, including held Tasks and
+those awaiting publication, do not block intake. Claim checks Account capacity.
+Fresh Agent launch requests with the old
 `assignment` argument are refused after exact receipt lookup.
 
 The accepted Task template names the required workflow checks. Preserve the

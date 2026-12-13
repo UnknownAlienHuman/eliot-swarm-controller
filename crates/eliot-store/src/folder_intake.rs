@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 pub struct FolderTaskInput {
     pub assignment_key: String,
     pub brief: String,
-    pub max_busy: u64,
     pub task: Option<TaskCreateRequest>,
     pub project_id: String,
     pub project_revision: i64,
@@ -124,17 +123,6 @@ fn admit_folder_task_tx(
     }
 
     assignment::validate_folder_source_on(tx, &input.assignment_key, &input.brief, include)?;
-    if let Some((blocking_tasks, count)) =
-        assignment::folder_task_blockers_on(tx, &input.assignment_key, input.max_busy)?
-    {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!(
-                "folder assignment is at capacity ({count} open Tasks, {} shown)",
-                blocking_tasks.len()
-            ),
-        ));
-    }
     let request = input.task.as_ref().ok_or_else(|| {
         Error::new(
             ErrorCode::StaleSubject,
@@ -256,7 +244,6 @@ fn validate_folder_input(
         task.definition != expected
     });
     if input.assignment_key != folder.key
-        || input.max_busy != folder.max_busy
         || input.project_id != template.project_id
         || task_definition_changed
     {

@@ -455,7 +455,6 @@ pub struct TriggerDefinition {
 pub struct TriggerFolderSource {
     pub key: String,
     pub path: String,
-    pub max_busy: u64,
 }
 
 fn trigger_enabled() -> bool {
@@ -1613,7 +1612,6 @@ impl TriggersDefinition {
                         .key
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                    || !(1..=1_000).contains(&folder.max_busy)
                     || folder.path.len() > 4096
                     || folder.path.chars().any(char::is_control)
                     || !std::path::Path::new(&folder.path).is_absolute()

@@ -492,10 +492,7 @@ impl DesktopApp {
             details.push(format!("Event {}", event.kind));
         }
         if let Some(folder) = &trigger.folder {
-            details.push(format!(
-                "Folder {} · max {} busy",
-                folder.path, folder.max_busy
-            ));
+            details.push(format!("Folder {}", folder.path));
         }
         let checkpoint = self
             .triggers

@@ -526,17 +526,10 @@ the original choice.
 Live Owner rules and history catch-up use the same managed-worktree preparation
 for targetless launch.
 
-Queue assignment is configured in the unified settings file and runs through the existing
-timer and ordinary `launch` path. Each firing reads the next bounded `.md` brief by
-filename and emits one routing-aware launch. In a `worktree`-mode project that launch
-gets the standard managed worktree an interactive top-level launch would get, frozen by
-the daemon and prepared by Store in the launch admission; a rule cannot name a worktree
-or base itself. `max_busy` counts unresolved launches,
-linked initial sends and live Agents; an unknown command holds its slot. Store records
-the admitted filename in the same transaction as the durable launch command. The name
-stays recorded after restart and command retention. An unknown launch keeps its original
-binding and outcome. The brief and any ready marker stay in the folder.
-This is an automation increment, not a Task/Issue/acceptance engine.
+Configure [folder triggers](../swarm/implementation/config.md) to admit briefs
+as [Tasks](../swarm/implementation/task-controller.md#folder-intake). Store
+records the assignment key and filename in the same transaction as the Task.
+The brief and any ready marker stay in the folder.
 
 ### CI notification recipes
 
@@ -640,46 +633,25 @@ Swarm rechecks the recipient and launch binding at admission. The normal inserti
 size, generation and context-point bounds apply. The manager interprets the review
 and decides what to do.
 
-The owner configures a global assignment under `[automation.assignments.<key>]`:
+### Folder briefs
 
-```toml
-[automation.assignments.muse-backlog]
-folder = "C:/Development/Rust/agent-briefs/20261114/backlog"
-workspace = "C:/Development/Rust/worktrees/main-20261113"
-role = "worker"
-max_busy = 2
-interval = "30s"
-enabled = true
-```
+A regular `.md` brief becomes ready when its size and modification time match
+across scans at least three seconds apart. To publish immediately, close the
+brief and create an empty regular file with the same name in `.ready`, such as
+`.ready/0010-review.md`. The marker must be at least as recent as the brief.
+The daemon checks the opened file's size and modification time across the read
+in both cases. Each firing selects the lexicographically first eligible ready
+name. The brief must contain nonblank UTF-8 text of at most 64 KiB.
 
-`key` identifies one queue. A regular `.md` brief becomes ready when its size
-and modification time match across scans at least three seconds apart. To
-publish immediately, close the brief and create an empty regular file with the
-same name in `.ready`, such as `.ready/0010-review.md`. The marker must be at
-least as recent as the brief. The daemon checks the opened file's size and
-modification time across the read in both cases. On each interval it selects
-the lexicographically first eligible ready name. The Store admits each exact
-filename at most once per key.
-
-An upgrade seeds admitted names from retained launch commands and freezes the
-legacy cursor as a floor. A name at or below that floor requires the Owner to
-select it explicitly with `swarm timer run assignment-KEY --include NAME`.
+Store admits each exact filename at most once per assignment key. An upgrade
+seeds admitted names from retained launch commands and freezes the legacy cursor
+as a floor. A name at or below that floor requires explicit Owner inclusion with
+`swarm triggers folder-intake ID --expected-rev REV --include NAME`.
 Explicit inclusion uses the same readiness and deduplication checks. Names
 above the floor can arrive in any order. New queues have no legacy floor.
 
-Each firing scans up to 500 entries in the briefs folder, excluding `.ready`.
-Overflow fails the slot before selection. Each brief is
-limited to the ordinary 64 KiB launch-text bound. Unsafe, oversized or invalid UTF-8
-briefs fail the slot visibly. An unreadable or missing briefs folder fails only that
-assignment's slot with its code. A scheduled check that starts no work advances to the next
-interval when the folder has no new brief (`not_found`), eligible briefs are settling
-(`brief_settling`), or only older names await explicit inclusion (`brief_requires_include`).
-Each skipped or rejected slot commits its code as the timer's `last_outcome`
-with the slot, and an admitted slot clears it, so timer reads show why the last check
-started nothing. An idle folder check advances the timer without a `rule.skipped`
-event. Other scheduled skips emit that event when their reason changes or when
-the slot carries a capacity diagnostic. A manual run changes neither
-`last_outcome` nor `last_key`.
+### Legacy assignment timers and launch arbitration
+
 A capacity, provider, workspace or transfer wait keeps the due slot. Timer and
 rule-list readback report the current wait code in `last_outcome` while the
 slot remains due.
@@ -732,14 +704,7 @@ profile keeps its model, account and route binding. The
 manager's Owner-granted priority orders fresh heads from highest to lowest. Within
 each priority tier, projects rotate after the last successful admission. At 30 seconds
 of waiting, heads take precedence in a single project rotation, so repeated priority
-changes cannot keep overtaking them. The selected brief filename, assignment
-key and capacity bound accompany the normal launch command for Store validation. Store
-maintains unresolved assignment membership transactionally with command and turn changes.
-It counts indexed unresolved membership, including unresolved launches,
-linked initial sends, and starting, running or unknown native turns. Counting stops
-at `max_busy` and excludes completed history. An unknown turn on a lost generation
-can release its assignment slot after 60 seconds from the persisted unknown transition
-once custody has closed. Its outcome remains unknown. Store checks admission history,
+changes cannot keep overtaking them. Store checks admission history,
 all applicable capacity bounds and provider holds in the normal launch transaction.
 A full scope keeps the due slot available for the next arbitration pass. Capacity waits
 re-arbitrate on committed `capacity.released` (not on `stop` acceptance), and a
@@ -791,9 +756,7 @@ ordinary launch's `args.goal` and `args.no_policy`; `goal` fields override polic
 defaults individually, while `no_policy` skips those defaults. Nullable member `null`
 and empty collections remain explicit; whole-object `goal = null` is invalid. Only an
 Owner may override `check`, `check_cwd` or `escalation`; an Agent or project-rule
-caller can tighten project policy or opt out. Settings-generated assignment timers add
-`assignment = { key, folder, max_busy }`; this
-form requires a role and obtains `text` from the next brief at timer admission.
+caller can tighten project policy or opt out.
 Launch text follows the ordinary launch/linked-send 64 KiB persisted-text bound. A
 nonblank text value uses the normal linked `send` admission and dispatch path. The launch
 and its linked initial `send` are one configured launch action and consume one configured-

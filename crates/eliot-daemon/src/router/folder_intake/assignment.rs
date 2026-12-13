@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const MAX_BRIEF_ENTRIES: usize = 500;
 const READY_DIRECTORY: &str = ".ready";
 const STABILITY_WINDOW: Duration = Duration::from_secs(3);
 pub(crate) const EMPTY_FOLDER: &str = "assignment.folder.empty";
@@ -32,7 +31,6 @@ pub(crate) async fn prepare_trigger_task_source(
         return Ok(eliot_store::FolderTaskInput {
             assignment_key: folder.key.clone(),
             brief: name.to_owned(),
-            max_busy: folder.max_busy,
             task: None,
             project_id: template.project_id.clone(),
             project_revision: 0,
@@ -55,7 +53,6 @@ pub(crate) async fn prepare_trigger_task_source(
     Ok(eliot_store::FolderTaskInput {
         assignment_key: folder.key.clone(),
         brief,
-        max_busy: folder.max_busy,
         task: Some(request),
         project_id: template.project_id.clone(),
         project_revision: project.revision,
@@ -223,7 +220,6 @@ fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
     let entries = fs::read_dir(root)
         .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot enumerate assignment folder"))?;
     let mut candidates = Vec::new();
-    let mut count = 0;
     for entry in entries {
         let entry = entry.map_err(|_| {
             Error::new(
@@ -232,16 +228,6 @@ fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
             )
         })?;
         let name = entry.file_name();
-        if name == READY_DIRECTORY {
-            continue;
-        }
-        count += 1;
-        if count > MAX_BRIEF_ENTRIES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "assignment folder exceeds the 500-entry scan bound",
-            ));
-        }
         let Ok(name) = name.into_string() else {
             continue;
         };

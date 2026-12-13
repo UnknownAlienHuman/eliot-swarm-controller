@@ -236,9 +236,11 @@ The applicable `routes.get`, `workflow.get`, `triggers.get` or `config.get` erro
 Формат записи включает `[[trigger]]`, уникальный `id`, `enabled` (по умолчанию true), `workflow` (`default`), ровно одно из `cron` или `on_event` и `action`. Cron задаёт пятичастное `expression` и обязательную IANA `timezone`. On_event задаёт `kind` и фильтр равенств разрешённых полей. Для `action.kind = "task"` CLI принимает `template` с путём к JSON-определению Task относительно файла триггеров либо встроенное `definition`. `triggers.edit` получает готовое определение Task и фиксирует его в принятой ревизии. Действие `message` принимает `to` с каноническим ID агента и `text`. `triggers.get` возвращает принятые определения и checkpoint.
 
 A cron trigger that creates a direct change Task can select a folder brief.
-Set `trigger.folder.key` to the original assignment key, `trigger.folder.path`
-to the absolute brief directory and `trigger.folder.max_busy` to its active
-Task limit. The accepted Task template supplies the registered Project, scope,
+Set `trigger.folder.key` to the original assignment key and `trigger.folder.path`
+to the absolute brief directory. These are the only folder fields. Previously
+accepted revisions remain readable. For edits after an upgrade, use
+`swarm triggers get` to obtain the current format.
+The accepted Task template supplies the registered Project, scope,
 goal and required workflow checks. Intake binds the brief text to
 `source_request`. Use
 `swarm triggers folder-intake ID --expected-rev REV [--include BRIEF]`

@@ -39,9 +39,9 @@ belong to [the Swarm backlog](swarm/backlog.md).
         and selected an OpenCode free profile that completed a native turn.
         `swarm quota` showed retained Owner and automation usage in the active
         Claude account windows.
-- [x] **S4 Assignment through automation.** Settings-managed existing rules/timers
-      keep a configured number of Agents busy on a brief queue through ordinary
-      routing-aware launch; retain exact command identity and unknown gates.
+- [x] **S4 Assignment through automation.** [Folder intake](swarm/implementation/task-controller.md#folder-intake)
+      admits each brief once per assignment key and filename. Task claim checks
+      Account capacity.
 
 S1-S4 are implemented. The configuration and automation specs own their contracts;
 fleet-wide and longer-running qualification remains in L7.

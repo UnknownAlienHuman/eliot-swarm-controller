@@ -1013,8 +1013,8 @@ pub fn is_definition_decode_failure(error: &Error) -> bool {
 
 fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, codec: i64, raw: &str) -> Result<T> {
     let decoded = match codec {
-        DEFINITION_CODEC => serde_json::from_str(raw).ok(),
-        0 => serde_json::from_str(raw)
+        DEFINITION_CODEC if kind != TRIGGERS => serde_json::from_str(raw).ok(),
+        0 | DEFINITION_CODEC => serde_json::from_str(raw)
             .ok()
             .or_else(|| serde_json::from_value(legacy_definition(kind, raw)?).ok()),
         _ => None,
@@ -1042,7 +1042,14 @@ fn legacy_definition(kind: &str, raw: &str) -> Option<Value> {
     let mut value = serde_json::from_str(raw).ok()?;
     unwrap_legacy_json(&mut value)?;
     let object = value.as_object_mut()?;
-    if kind == ROUTES
+    if kind == TRIGGERS {
+        // Accepted revisions can still be pinned by a firing. Keep new edits strict.
+        for trigger in object.get_mut("trigger")?.as_array_mut()? {
+            if let Some(folder) = trigger.get_mut("folder") {
+                folder.as_object_mut()?.remove("max_busy");
+            }
+        }
+    } else if kind == ROUTES
         && let Some(routes) = object.get_mut("route")
     {
         unwrap_legacy_json(routes)?;
