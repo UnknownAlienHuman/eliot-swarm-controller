@@ -167,14 +167,10 @@ pub(super) fn freeze_task_corrections_tx(
             }
         }
     }
-    if pending.is_empty() && !revision_input {
-        return Ok(request);
-    }
     // The admission sequence is unique and committed by both admission paths.
     // Receipts keep it; only an earlier release's receipt whose Event aged out
     // has none, and those sort first by admission time.
     pending.sort_unstable_by_key(|(seq, created, ..)| (seq.is_some(), seq.unwrap_or(0), *created));
-    let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     let mut selected = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
@@ -199,16 +195,34 @@ pub(super) fn freeze_task_corrections_tx(
         bytes += text.len();
     }
     for (_, _, row, index, text) in pending.into_iter().take(32 - bindings.len()) {
-        bytes += text.len();
-        if bytes > core::limits::MAX_TEXT_BYTES {
+        if bytes + text.len() > core::limits::MAX_TEXT_BYTES {
             break;
         }
+        bytes += text.len();
         let delivery = &outboxes[row].1.corrections[index];
         bindings.push(delivery.envelope.clone());
         request.correction_texts.push(text);
         selected.push((row, index));
         changed.insert(row);
     }
+    let mail = coordination::claim_task_mail_tx(
+        tx,
+        scope,
+        operation_id,
+        None,
+        32 - bindings.len(),
+        core::limits::MAX_TEXT_BYTES - bytes,
+    )?;
+    let mut new_deliveries: Vec<_> = edit.into_iter().collect();
+    for (binding, text) in mail {
+        bindings.push(binding.clone());
+        new_deliveries.push(binding);
+        request.correction_texts.push(text);
+    }
+    if bindings.is_empty() {
+        return Ok(request);
+    }
+    let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     request.corrections = Some(TaskInputCorrections {
         operation_id: operation_id.to_owned(),
         deliveries: bindings,
@@ -233,15 +247,17 @@ pub(super) fn freeze_task_corrections_tx(
         let (id, reason) = &outboxes[row];
         write_task_intent_reason_tx(tx, id, reason)?;
     }
-    if let Some(envelope) = edit {
+    if !new_deliveries.is_empty() {
         let mut reason = task_intent_reason_on(tx, &input.runtime.op_id)?;
-        reason.corrections.push(CorrectionDelivery {
-            envelope,
-            rev: scope.rev,
-            state: DeliveryState::Sending {
-                input: input.clone(),
-            },
-        });
+        for envelope in new_deliveries {
+            reason.corrections.push(CorrectionDelivery {
+                envelope,
+                rev: scope.rev,
+                state: DeliveryState::Sending {
+                    input: input.clone(),
+                },
+            });
+        }
         write_task_intent_reason_tx(tx, &input.runtime.op_id, &reason)?;
     }
     Ok(request)
@@ -267,7 +283,10 @@ pub(super) fn release_unsent_task_corrections_tx(
                 && input.scope == *scope
                 && input.operation_id == operation_id
             {
-                delivery.state = if still_authorized && delivery.envelope.envelope_id != scope.op_id
+                // Mail is reclaimed from its unread row, never from an Owner admission.
+                delivery.state = if still_authorized
+                    && delivery.envelope.envelope_id != scope.op_id
+                    && !delivery.envelope.envelope_id.starts_with("task-mail-")
                 {
                     DeliveryState::Stored
                 } else {
@@ -280,7 +299,7 @@ pub(super) fn release_unsent_task_corrections_tx(
             write_task_intent_reason_tx(tx, &id, &reason)?;
         }
     }
-    Ok(())
+    coordination::settle_task_mail_tx(tx, scope, operation_id, None)
 }
 
 pub(crate) fn settle_task_input_corrections(
@@ -329,6 +348,7 @@ pub(crate) fn settle_task_input_corrections(
     if count != receipt.input.deliveries.len() {
         return Err(invalid_receipt());
     }
+    coordination::settle_task_mail_tx(tx, scope, &receipt.input.operation_id, Some(now))?;
     if acknowledge_revision {
         let change = Store::record_task_turn_tx(
             tx,

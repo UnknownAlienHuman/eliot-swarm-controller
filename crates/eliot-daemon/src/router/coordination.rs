@@ -3,7 +3,8 @@
 //! Queueing, bounds, acknowledgement and compare-and-swap live in the Store;
 //! the Router only authenticates the caller, rejects known credentials in
 //! payloads, publishes committed events, and fans out at most one wake
-//! notice per routed recipient through the ordinary `send` path. A
+//! notice per Agent through the ordinary `send` path. Task mail can steer
+//! the current turn or join the next ordinary input. An Agent
 //! notice carries Store-selected mail content only when the complete
 //! presentation fits; otherwise it carries the unread count. Every suppression
 //! gate simply skips it.
@@ -436,10 +437,58 @@ impl Router {
 
     async fn wake_recipients(&self, response: &MailSendResponse) {
         for delivery in &response.deliveries {
-            if !delivery.recipient.starts_with("task:") {
+            if let Some(task) = delivery.recipient.strip_prefix("task:") {
+                if let Err(error) = self.offer_task_mail(task, &delivery.delivery_id).await
+                    && !matches!(
+                        error.code,
+                        ErrorCode::StaleTurn | ErrorCode::StaleGeneration
+                    )
+                {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "task.mail_unconfirmed",
+                        &[("context_id", task), ("delivery", &delivery.delivery_id)],
+                        Some(&error),
+                    );
+                }
+            } else {
                 self.offer_notice(&delivery.recipient).await;
             }
         }
+    }
+
+    async fn offer_task_mail(&self, task: &str, delivery: &str) -> Result<()> {
+        let host = &self.inner.plugin_host;
+        let Some((admission, action)) = self.inner.store.lock().await.admit_live_task_mail(
+            task,
+            delivery,
+            |scope| host.controls_task_attempt(scope),
+            now_ms(),
+        )?
+        else {
+            return Ok(());
+        };
+        {
+            let mut store = self.inner.store.lock().await;
+            if let Err(error) = store.check_task_turn_dispatch(&admission) {
+                store.release_unsent_task_mail(&admission)?;
+                return Err(error);
+            }
+        }
+        let result = host.dispatch_task_turn_control(&admission, action).await;
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.code,
+                ErrorCode::NativeNotDispatched | ErrorCode::StaleGeneration
+            )
+        }) {
+            self.inner
+                .store
+                .lock()
+                .await
+                .release_unsent_task_mail(&admission)?;
+        }
+        result
     }
 
     /// Offer one bounded notice to a routed recipient through the shared

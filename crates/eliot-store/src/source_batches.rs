@@ -1075,7 +1075,8 @@ impl Store {
                     runtime,
                     &scope,
                     event,
-                    current && refused.binary_search(&index).is_err(),
+                    current,
+                    refused.binary_search(&index).is_err().then_some(now),
                 )?;
             }
             if event.kind == "turn.notice"

@@ -439,20 +439,24 @@ fn settle_task_detector_steer_tx(
     if changed != 1 {
         return Ok(Vec::new());
     }
-    if outcome == TaskDispatchState::Refused {
-        corrections::release_unsent_task_corrections_tx(tx, &steer.scope, &steer.op_id)?;
-    }
-    settle_task_detector_turn_tx(tx, steer, turn_id, now)?;
-    let mut events = match outcome {
-        TaskDispatchState::Applied => turn_id,
+    let settled_turn = match outcome {
+        TaskDispatchState::Applied => {
+            if turn_id.is_some() {
+                coordination::settle_task_mail_tx(tx, &steer.scope, &steer.op_id, Some(now))?;
+            }
+            turn_id
+        }
         TaskDispatchState::Refused | TaskDispatchState::Superseded => {
+            corrections::release_unsent_task_corrections_tx(tx, &steer.scope, &steer.op_id)?;
             Some(steer.previous_turn_id.as_str())
         }
         _ => None,
-    }
-    .map(|id| settle_projected_missing_submission_tx(tx, &steer.scope, id, now))
-    .transpose()?
-    .unwrap_or_default();
+    };
+    settle_task_detector_turn_tx(tx, steer, turn_id, now)?;
+    let mut events = settled_turn
+        .map(|id| settle_projected_missing_submission_tx(tx, &steer.scope, id, now))
+        .transpose()?
+        .unwrap_or_default();
     let wait = (events.is_empty()
         && matches!(
             outcome,

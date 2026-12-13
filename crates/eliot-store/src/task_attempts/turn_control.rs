@@ -60,7 +60,117 @@ impl TaskTurnAdmission {
     }
 }
 
+fn prepare_turn_control(
+    tx: &Transaction<'_>,
+    scope: CommandScope,
+    action: TaskTurnAction,
+) -> Result<TaskTurnAdmission> {
+    require_current_task_scope_on(tx, &scope)?;
+    let runtime = task_source_runtime_on(tx, &scope)?.ok_or_else(no_live_turn)?;
+    let (turn_id, identity, finished): (String, String, bool) = db!(tx
+        .query_row(
+            "SELECT c.turn_id,c.process_identity_json,
+           EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?4
+              AND e.task_id=c.task_id AND e.task_gen=c.gen AND e.attempt_id=c.attempt_id
+              AND e.source='runtime' AND e.kind='turn.completed'
+              AND json_extract(e.data,'$.turn_id')=c.turn_id)
+         FROM task_attempt_custody c JOIN task_attempts a ON a.attempt_id=c.attempt_id
+         WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
+           AND a.status='running' AND c.turn_start_state='applied'
+           AND c.turn_id IS NOT NULL AND c.process_identity_json IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=c.attempt_id
+              AND s.state IN ('sending','unknown'))
+           AND NOT EXISTS(SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
+              AND r.kind='revision_changed' AND r.state IN ('planned','sending','unknown'))
+        ",
+            params![scope.task, scope.r#gen, scope.attempt_id, runtime.op_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional())
+    .ok_or_else(no_live_turn)?;
+    let interrupt = matches!(action, TaskTurnAction::Interrupt);
+    if finished && interrupt {
+        return Err(no_live_turn());
+    }
+    let command = TaskTurnCommand {
+        scope,
+        runtime_id: runtime.op_id.clone(),
+        turn_id,
+        action,
+    };
+    command.validate()?;
+    let dispatch_digest = core::canonical_json_sha256(&admission_response(&command)?)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task turn command digest failed"))?;
+    Ok(TaskTurnAdmission {
+        runtime,
+        identity: decode(&identity)?,
+        receipt: TaskTurnControlReceipt {
+            scope: command.scope,
+            turn_id: command.turn_id,
+            state: if finished {
+                TaskTurnControlState::Queued
+            } else {
+                TaskTurnControlState::Unknown
+            },
+            terminal_outcome: None,
+        },
+        interrupt,
+        dispatch_digest,
+        admission_seq: None,
+        correction_text: None,
+    })
+}
+
 impl Store {
+    /// Only a committed, addressed mail row can supply the steer text.
+    /// Peer mail never acquires Owner control or queues an Owner correction.
+    pub fn admit_live_task_mail(
+        &mut self,
+        task: &str,
+        delivery: &str,
+        attached: impl FnOnce(&CommandScope) -> bool,
+        now: i64,
+    ) -> Result<Option<(TaskTurnAdmission, TaskTurnAction)>> {
+        self.task_write(|tx| {
+            let scope = coordination::live_mail_scope(tx, task)?;
+            if !attached(&scope) {
+                return Ok(None);
+            }
+            let Some((_, text)) = coordination::claim_task_mail_tx(
+                tx,
+                &scope,
+                &scope.op_id,
+                Some(delivery),
+                1,
+                core::limits::MAX_TEXT_BYTES,
+            )?
+            .pop() else {
+                return Ok(None);
+            };
+            let action = TaskTurnAction::Steer { text };
+            let admission = prepare_turn_control(tx, scope.clone(), action.clone())?;
+            if admission.receipt.state == TaskTurnControlState::Queued {
+                return Err(no_live_turn());
+            }
+            insert_task_admission_tx(
+                tx,
+                &scope.op_id,
+                "swarm",
+                "task.steer",
+                &admission.dispatch_digest,
+                task,
+                &admission,
+                now,
+            )?;
+            Ok(Some((admission, action)))
+        })
+    }
+
+    pub fn release_unsent_task_mail(&mut self, admission: &TaskTurnAdmission) -> Result<()> {
+        let scope = &admission.receipt.scope;
+        self.task_write(|tx| coordination::settle_task_mail_tx(tx, scope, &scope.op_id, None))
+    }
+
     pub fn admit_task_steer(
         &mut self,
         principal: &str,
@@ -122,68 +232,41 @@ impl Store {
         if let Some(value) = admission.replay_on(&self.connection)? {
             return Ok(Change::without_events(value));
         }
-        self.task_write(|tx| admission.commit_with(tx, |tx, payload| {
-            require_current_task_scope_on(tx, &scope)?;
-            let runtime = task_source_runtime_on(tx, &scope)?.ok_or_else(no_live_turn)?;
-            let (turn_id, identity, finished): (String, String, bool) = db!(tx.query_row(
-                "SELECT c.turn_id,c.process_identity_json,
-                   EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?4
-                      AND e.task_id=c.task_id AND e.task_gen=c.gen AND e.attempt_id=c.attempt_id
-                      AND e.source='runtime' AND e.kind='turn.completed'
-                      AND json_extract(e.data,'$.turn_id')=c.turn_id)
-                 FROM task_attempt_custody c JOIN task_attempts a ON a.attempt_id=c.attempt_id
-                 WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
-                   AND a.status='running' AND c.turn_start_state='applied'
-                   AND c.turn_id IS NOT NULL AND c.process_identity_json IS NOT NULL
-                   AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=c.attempt_id
-                      AND s.state IN ('sending','unknown'))
-                   AND NOT EXISTS(SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
-                      AND r.kind='revision_changed' AND r.state IN ('planned','sending','unknown'))
-                ",
-                params![scope.task, scope.r#gen, scope.attempt_id, runtime.op_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).optional()).ok_or_else(no_live_turn)?;
-            let interrupt = matches!(action, TaskTurnAction::Interrupt);
-            if finished && interrupt {
-                return Err(no_live_turn());
-            }
-            let correction_text = match &action {
-                TaskTurnAction::Steer { text } => Some(text.clone()),
-                TaskTurnAction::Interrupt => None,
-            };
-            if finished {
-                let digest = core::canonical_json_sha256(payload)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "Task correction Envelope digest failed"))?;
-                super::corrections::queue_correction_tx(tx, &runtime, &scope, digest)?;
-            }
-            let command = TaskTurnCommand { scope, runtime_id: runtime.op_id.clone(), turn_id, action };
-            command.validate()?;
-            let dispatch_digest = core::canonical_json_sha256(&admission_response(&command)?)
-                .map_err(|_| Error::new(ErrorCode::Internal, "Task turn command digest failed"))?;
-            let response = TaskTurnAdmission {
-                runtime,
-                identity: decode(&identity)?,
-                receipt: TaskTurnControlReceipt {
-                    scope: command.scope,
-                    turn_id: command.turn_id,
-                    state: if finished { TaskTurnControlState::Queued } else { TaskTurnControlState::Unknown },
-                    terminal_outcome: None,
-                },
-                interrupt,
-                dispatch_digest,
-                admission_seq: None,
-                correction_text: None,
-            };
-            let retained = TaskTurnAdmission { correction_text, ..response.clone() };
-            Ok(TaskAdmissionOutcome {
-                task_id: response.receipt.scope.task.clone(),
-                receipt: admission_response(&retained)?,
-                response,
-                event_kind: "task.turn_control_admitted",
-                events: Vec::new(),
-                requeue: false,
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, payload| {
+                let correction_text = match &action {
+                    TaskTurnAction::Steer { text } => Some(text.clone()),
+                    TaskTurnAction::Interrupt => None,
+                };
+                let response = prepare_turn_control(tx, scope, action)?;
+                if response.receipt.state == TaskTurnControlState::Queued {
+                    let digest = core::canonical_json_sha256(payload).map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Task correction Envelope digest failed",
+                        )
+                    })?;
+                    super::corrections::queue_correction_tx(
+                        tx,
+                        &response.runtime,
+                        &response.receipt.scope,
+                        digest,
+                    )?;
+                }
+                let retained = TaskTurnAdmission {
+                    correction_text,
+                    ..response.clone()
+                };
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.receipt.scope.task.clone(),
+                    receipt: admission_response(&retained)?,
+                    response,
+                    event_kind: "task.turn_control_admitted",
+                    events: Vec::new(),
+                    requeue: false,
+                })
             })
-        }))
+        })
     }
 
     pub fn task_turn_admission(
@@ -297,7 +380,8 @@ fn turn_admission_on(
     let encoded: Option<String> = db!(conn
         .query_row(
             "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2
-           AND (principal='owner' OR principal GLOB 'remote_access:*')
+           AND (principal='owner' OR principal GLOB 'remote_access:*'
+                OR (principal='swarm' AND method='task.steer'))
            AND method IN ('task.steer','task.interrupt')",
             params![op_id, task_id],
             |row| row.get(0),
@@ -312,6 +396,7 @@ pub(crate) fn validate_turn_control_fact(
     source: &CommandScope,
     event: &NativeEvent,
     current: bool,
+    accepted_at: Option<i64>,
 ) -> Result<()> {
     let receipt: TaskTurnControlReceipt =
         serde_json::from_value(event.data["receipt"].clone()).map_err(|_| invalid_receipt())?;
@@ -324,10 +409,22 @@ pub(crate) fn validate_turn_control_fact(
         return Err(invalid_receipt());
     }
     admission.decode_source_receipt(&event.data)?;
-    if current
-        && receipt.state == TaskTurnControlState::Unsupported
-        && admission.correction_text.is_some()
-    {
+    let Some(now) = accepted_at else {
+        return Ok(());
+    };
+    if admission.interrupt {
+        return Ok(());
+    }
+    if admission.correction_text.is_none() {
+        // Peer mail falls back through the unread mailbox alone.
+        return coordination::settle_task_mail_tx(
+            tx,
+            &receipt.scope,
+            &receipt.scope.op_id,
+            (receipt.state == TaskTurnControlState::Applied).then_some(now),
+        );
+    }
+    if current && receipt.state == TaskTurnControlState::Unsupported {
         let digest: Vec<u8> = db!(tx.query_row(
             "SELECT digest FROM task_admissions WHERE id=?1",
             [&receipt.scope.op_id],
