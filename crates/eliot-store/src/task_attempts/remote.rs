@@ -225,49 +225,24 @@ impl Store {
             .transpose()
     }
 
-    pub fn due_remote_task_runtimes(
-        &self,
-        now: i64,
-        limit: usize,
-    ) -> Result<Vec<TaskRemoteRuntime>> {
+    /// Rebuild every due poll key. Reconciliation reads the current scoped
+    /// Runtime only when it owns the Task, including after a restart.
+    pub fn due_remote_task_keys(&self, now: i64) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
-        if limit == 0 || limit > MAX_PAGE_ENTRIES {
-            return Err(Error::invalid_field(
-                "limit",
-                "Remote Task Runtime page size",
-            ));
-        }
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT scope_json FROM (
-                SELECT scope_json,next_poll_at_ms,op_id FROM task_remote_runtimes rr
-                WHERE ({REMOTE_PROVIDER_POLL}) AND next_poll_at_ms<=?2
-                UNION ALL SELECT rr.scope_json,rr.next_poll_at_ms,rr.op_id {REMOTE_INPUT_TERMINAL_HOLD}
-                AND NOT ({REMOTE_PROVIDER_POLL}) AND rr.next_poll_at_ms<=?2
-             )
-             ORDER BY next_poll_at_ms,op_id LIMIT ?3",
-        )).map_err(sql_error!())?;
-        let scopes = statement
-            .query_map(params![TASK_REMOTE_INPUT_WAIT, now, limit as i64], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
+        let mut statement = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT rr.swarm_task_id FROM task_remote_runtimes rr
+             WHERE ({REMOTE_PROVIDER_POLL}) AND rr.next_poll_at_ms<=?2
+             UNION SELECT t.id {REMOTE_INPUT_TERMINAL_HOLD}
+             AND rr.next_poll_at_ms<=?2"
+            ))
             .map_err(sql_error!())?;
-        scopes
-            .iter()
-            .map(|scope| {
-                let scope: CommandScope =
-                    serde_json::from_value(decode_json(scope)?).map_err(|_| {
-                        Error::new(ErrorCode::SourceIntegrity, "Remote scope is invalid")
-                    })?;
-                load_remote_runtime_on(&self.connection, &scope)?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Due Remote Runtime binding disappeared",
-                    )
-                })
-            })
-            .collect()
+        statement
+            .query_map(params![TASK_REMOTE_INPUT_WAIT, now], |row| row.get(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sql_error!())
     }
 
     pub fn next_remote_task_runtime(
