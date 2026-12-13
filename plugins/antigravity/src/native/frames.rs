@@ -227,38 +227,27 @@ impl AgyProcess {
     pub async fn close_gracefully(&mut self, deadline: Instant) -> Result<ExitStatus> {
         let close = (Instant::now() + Duration::from_millis(500)).min(deadline);
         let _ = self.transport.writer().shutdown_input(close).await;
-        let result = async {
-            let status = timeout_at(deadline, self.transport.wait_for_process_exit())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Antigravity graceful process exit could not be confirmed",
-                    )
-                })??;
-            self.transport.await_output_drained(deadline).await?;
-            Ok(status)
-        }
-        .await;
-        if result.is_err()
-            && self.transport.process_exit_observed()
-            && matches!(
-                *self.stream.borrow(),
-                eliot_plugin::native_transport::StreamState::Malformed(
-                    NativeStreamFault::FrameOversized(_)
+        timeout_at(deadline, self.transport.wait_for_process_exit())
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity graceful process exit could not be confirmed",
                 )
-            )
-        {
-            // An observed exit is still usable custody proof. Session close
-            // joins the event owner, which must retain the gap and unknown
-            // turn outcome before it can report success.
-            return self.transport.wait_for_process_exit().await;
-        }
-        result
+            })?
     }
 
-    pub async fn terminate(&mut self, force: bool, deadline: Instant) -> Result<ExitStatus> {
-        self.transport.terminate(force, deadline).await
+    pub async fn drain_output(&mut self, deadline: Instant) -> Result<()> {
+        let result = self.transport.await_output_drained(deadline).await;
+        if matches!(
+            *self.stream.borrow(),
+            StreamState::Malformed(NativeStreamFault::FrameOversized(_))
+        ) {
+            // The ordered event owner retains the gap and unknown turn before
+            // the session can end. This fault alone cannot undo observed exit.
+            return Ok(());
+        }
+        result
     }
 }
 

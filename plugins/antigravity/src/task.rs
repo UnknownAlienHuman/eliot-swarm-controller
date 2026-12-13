@@ -141,11 +141,21 @@ impl TaskSource {
             },
             Ok,
         )?;
+        self.retain_scoped(scope, kind, native_id, data).await
+    }
+
+    async fn retain_scoped(
+        &self,
+        scope: CommandScope,
+        kind: &str,
+        native_id: String,
+        data: Value,
+    ) -> Result<()> {
         let batch = TaskSourceBatch {
-            scope: scope.clone(),
             batch_id: eliot_core::task_revision_digest(
                 format!("{}\0{native_id}", scope.op_id).as_bytes(),
             ),
+            scope,
             cursor: Some(native_id.clone()),
             events: vec![NativeEvent {
                 kind: kind.to_owned(),
@@ -240,25 +250,13 @@ impl TaskSource {
                     "Antigravity correction scope was not registered",
                 )
             })?;
-        let native_id = corrections.native_id();
-        let event = NativeEvent {
-            kind: "turn.notice".to_owned(),
-            native_id: native_id.clone(),
-            data: json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id}),
-            ts: None,
-        };
-        let batch = TaskSourceBatch {
-            scope: scope.clone(),
-            batch_id: eliot_core::task_revision_digest(
-                format!("{}\0{native_id}", scope.op_id).as_bytes(),
-            ),
-            cursor: Some(native_id),
-            events: vec![event],
-        };
-        self.sink.retain_task(batch, &self.journal).await?;
-        self.retained
-            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
-        Ok(())
+        self.retain_scoped(
+            scope,
+            "turn.notice",
+            corrections.native_id(),
+            json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id}),
+        )
+        .await
     }
 
     pub(crate) async fn require_settled(&self) -> Result<()> {
@@ -283,7 +281,6 @@ pub(crate) struct TaskRuntime {
     pub(crate) session: crate::session::Session,
 }
 
-#[derive(Clone)]
 pub(crate) struct TaskSendReceipt {
     digest: [u8; 32],
     scope: CommandScope,
@@ -365,34 +362,27 @@ impl TaskRuntime {
             })
             .unwrap_or(&params.scope.op_id)
             .to_owned();
-        if let Some(previous) = self.initial_send.get(&operation_id).cloned() {
+        if let Some(previous) = self.initial_send.get(&operation_id) {
             if previous.digest != digest || previous.scope != params.scope {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "Antigravity Task input ID was reused with different content",
                 ));
             }
-            let turn_id = previous
-                .turn_id
-                .clone()
-                .or(self.session.task_read_turn(&operation_id).await)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Antigravity Task input outcome is unresolved",
-                    )
-                })?;
-            self.initial_send
-                .get_mut(&operation_id)
-                .expect("receipt was checked")
-                .turn_id = Some(turn_id.clone());
-            if let Some(corrections) = &previous.corrections {
-                self.source.retain_correction(corrections, &turn_id).await?;
-            }
-            self.source
-                .confirm_turn(&previous.scope, &operation_id, &turn_id)?;
-            self.current_turn = Some(turn_id.clone());
-            return Ok(json!({"turn_id": turn_id}));
+            let turn_id = match &previous.turn_id {
+                Some(turn) => turn.clone(),
+                None => self
+                    .session
+                    .task_read_turn(&operation_id)
+                    .await
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Antigravity Task input outcome is unresolved",
+                        )
+                    })?,
+            };
+            return self.confirm_input(&operation_id, turn_id).await;
         }
         if params.scope.rev < current_rev {
             return Err(Error::new(
@@ -422,7 +412,7 @@ impl TaskRuntime {
                 digest,
                 scope: params.scope.clone(),
                 turn_id: None,
-                corrections: params.corrections.clone(),
+                corrections: params.corrections,
             },
         );
         self.source.register_input(&operation_id, &params.scope)?;
@@ -449,15 +439,20 @@ impl TaskRuntime {
                 )
             })?
             .to_owned();
-        self.initial_send
-            .get_mut(&operation_id)
-            .expect("send receipt was retained")
-            .turn_id = Some(turn_id.clone());
-        if let Some(corrections) = &params.corrections {
+        self.confirm_input(&operation_id, turn_id).await
+    }
+
+    async fn confirm_input(&mut self, operation_id: &str, turn_id: String) -> Result<Value> {
+        let receipt = self
+            .initial_send
+            .get_mut(operation_id)
+            .expect("send receipt was retained");
+        receipt.turn_id = Some(turn_id.clone());
+        if let Some(corrections) = &receipt.corrections {
             self.source.retain_correction(corrections, &turn_id).await?;
         }
         self.source
-            .confirm_turn(&params.scope, &operation_id, &turn_id)?;
+            .confirm_turn(&receipt.scope, operation_id, &turn_id)?;
         self.current_turn = Some(turn_id.clone());
         Ok(json!({"turn_id": turn_id}))
     }

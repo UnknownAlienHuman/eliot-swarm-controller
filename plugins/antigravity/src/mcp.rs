@@ -10,19 +10,27 @@ pub(super) const MCP_CONFIG_FILE: &str = "mcp_config.json";
 
 use crate::{profile::Plan, session::without_verbatim_prefix};
 
-pub(crate) struct OwnedConfig(PathBuf);
+pub(crate) struct OwnedConfig(Option<PathBuf>);
+
+impl OwnedConfig {
+    /// The native process may still be reading this file after its owner is lost.
+    pub(crate) fn preserve(mut self) {
+        self.0.take();
+    }
+}
 
 #[cfg(test)]
 pub(super) fn owned_config_fixture(root: PathBuf) -> OwnedConfig {
-    OwnedConfig(root)
+    OwnedConfig(Some(root))
 }
 
 impl Drop for OwnedConfig {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("config").join(MCP_CONFIG_FILE));
-        let _ = fs::remove_dir(self.0.join("config"));
+        let Some(root) = &self.0 else { return };
+        let _ = fs::remove_file(root.join("config").join(MCP_CONFIG_FILE));
+        let _ = fs::remove_dir(root.join("config"));
         // Native conversations/logs survive for exact session/load on resume.
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::remove_dir(root);
     }
 }
 
@@ -101,7 +109,7 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
             "Could not install the prepared Antigravity MCP config",
         )
     })?;
-    Ok(Some(OwnedConfig(root.clone())))
+    Ok(Some(OwnedConfig(Some(root.clone()))))
 }
 
 fn check_root(root: &Path) -> Result<()> {

@@ -15,11 +15,11 @@ use eliot_plugin::{
         SessionResumeParams,
     },
     event_actor::wait_for_status,
-    native_transport::{NativeFrameReceiver, process_birth_boundary},
+    native_transport::process_birth_boundary,
     session::{
-        ModelSelection, interrupt_settlement_outcome, native_no_write, register_native_process,
-        unknown_snapshot, with_claimed_context, with_context_points,
-        with_model_catalogue_diagnostic,
+        ModelSelection, begin_stop, interrupt_settlement_outcome, native_no_write,
+        register_native_process, stop_owned_session, unknown_snapshot, with_claimed_context,
+        with_context_points, with_model_catalogue_diagnostic,
     },
     skill,
 };
@@ -35,9 +35,8 @@ use crate::{
     hooks::{self, HookOutput, HookServer},
     host::TIMEOUT,
     native::{
-        AgyClient, AgyFrame, AgyProcess, ConfigOption, FencedKind, InitializeResult,
-        LoadSessionResult, PreparedFencedCall, SessionResult, SetConfigOptionResult, StreamState,
-        prompt_params,
+        AgyClient, AgyProcess, ConfigOption, FencedKind, InitializeResult, LoadSessionResult,
+        PreparedFencedCall, SessionResult, SetConfigOptionResult, StreamState, prompt_params,
     },
     profile::Plan,
 };
@@ -215,6 +214,7 @@ fn current_option_value(options: &[ConfigOption], id: &str) -> Option<String> {
 enum Readiness {
     Unavailable,
     Ready,
+    Stopped,
     /// The original start was acknowledged, but a later Configure is unresolved.
     ConfigureUnknown,
 }
@@ -228,15 +228,14 @@ pub(crate) struct Session {
     native: AgyProcess,
     client: AgyClient,
     state: Shared,
-    frames: Option<NativeFrameReceiver<AgyFrame>>,
     stream: watch::Receiver<StreamState>,
-    task: Option<JoinHandle<()>>,
+    event_task: Result<Option<JoinHandle<()>>>,
     hooks: Option<HookServer>,
     hook_config: Option<OwnedHookConfig>,
     mcp_config: Option<crate::mcp::OwnedConfig>,
     readiness: Readiness,
     steer_inflight: Option<i64>,
-    stop: Option<(String, Result<Value>)>,
+    stop: Option<String>,
     /// Advertised `model` option values from the latest session open
     /// (`session/new` or `session/load` result), refreshed on resume.
     /// Required writes must name one of these; anything else rejects
@@ -250,6 +249,20 @@ pub(crate) struct Session {
     /// configures, so an effort-only configure keeps the current base.
     current_base: String,
     current_level: Option<String>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A cancelled shutdown can drop the session at any await point.
+        release_exited_config(
+            self.native.transport.process_exit_observed(),
+            &mut self.hook_config,
+            &mut self.mcp_config,
+        );
+        if let Some(config) = self.mcp_config.take() {
+            config.preserve();
+        }
+    }
 }
 
 impl Session {
@@ -329,9 +342,8 @@ impl Session {
             cwd: plan.launch.cwd.clone(),
             environment,
         };
-        let mut native = AgyProcess::spawn(launch, plan.policy.clone()).await?;
+        let native = AgyProcess::spawn(launch, plan.policy.clone()).await?;
         let client = native.client();
-        let frames = native.take_frames()?;
         let stream = native.stream_state();
         let mut state = events::State::new(
             peer.clone(),
@@ -357,9 +369,8 @@ impl Session {
             native,
             client,
             state,
-            frames: Some(frames),
             stream,
-            task: None,
+            event_task: Ok(None),
             hooks: Some(hooks),
             hook_config: hook_config.0.take(),
             mcp_config,
@@ -400,20 +411,17 @@ impl Session {
         // preceding history) is consumed here, in wire order. For a
         // fresh session the conversation id binds after creation; for
         // resume it binds before load dispatch below.
-        let frames = self
-            .frames
-            .take()
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "Antigravity reader disappeared"))?;
+        let frames = self.native.take_frames()?;
         let hooks = self.hooks.take().ok_or_else(|| {
             Error::new(ErrorCode::Internal, "Antigravity hook listener disappeared")
         })?;
-        self.task = Some(events::spawn(
+        self.event_task = Ok(Some(events::spawn(
             frames,
             self.stream.clone(),
             self.state.clone(),
             self.client.clone(),
             hooks,
-        ));
+        )));
         let deadline = Instant::now() + TIMEOUT;
         let init_value = self
             .client
@@ -1201,7 +1209,7 @@ impl Session {
             ));
         }
         if op_id == self.start_command && !self.state.lock().await.is_task()
-            || self.stop.as_ref().is_some_and(|s| s.0 == op_id)
+            || self.stop.as_deref() == Some(op_id)
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1339,11 +1347,7 @@ impl Session {
                 "Antigravity steer does not fit one PreInvocation response",
             ));
         }
-        if params.command_id == self.start_command
-            || self
-                .stop
-                .as_ref()
-                .is_some_and(|stop| stop.0 == params.command_id)
+        if params.command_id == self.start_command || self.stop.as_ref() == Some(&params.command_id)
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1458,7 +1462,7 @@ impl Session {
             admit_cancel(&state, turn_id, owner_control)?;
             (turn_id, state.subscribe_settlement())
         };
-        if op_id == self.start_command || self.stop.as_ref().is_some_and(|s| s.0 == op_id) {
+        if op_id == self.start_command || self.stop.as_deref() == Some(op_id) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
@@ -1554,7 +1558,7 @@ impl Session {
     pub async fn snapshot(&self, params: AgentSnapshotParams) -> Result<Value> {
         let state = self.state.lock().await;
         let process_exited = self.native.transport.process_exit_observed();
-        let stop = self.stop.as_ref().is_some_and(|s| s.0 == params.command_id);
+        let stop = self.stop.as_ref() == Some(&params.command_id);
         let session_selector = params.command_id == self.start_command;
         let live_turn = state
             .live_turn_for_command(&params.command_id)
@@ -1609,7 +1613,11 @@ impl Session {
                 turn_id,
                 session_selector,
                 self.ready_for_dispatch() && !state.stopped && !process_exited,
-                process_exited && self.task.as_ref().is_none_or(JoinHandle::is_finished),
+                process_exited
+                    && self
+                        .event_task
+                        .as_ref()
+                        .is_ok_and(|task| task.as_ref().is_none_or(JoinHandle::is_finished)),
             )
         });
         match evidence {
@@ -1674,47 +1682,30 @@ impl Session {
     }
 
     async fn stop_operation(&mut self, command_id: String) -> Result<Value> {
-        if let Some((previous, result)) = &self.stop {
-            if previous != &command_id {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Antigravity stop inputs changed after dispatch",
-                ));
-            }
-            return result.clone();
-        }
         if command_id == self.start_command {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
             ));
         }
-        self.stop = Some((
-            command_id.clone(),
-            Err(Error::new(
-                ErrorCode::Unknown,
-                "Antigravity stop is unresolved",
-            )),
-        ));
-        // The router owns interrupt/wait and daemon force custody. This
-        // adapter only closes the native session gracefully and verifies
-        // source drain; force custody remains in the daemon.
-        let closure = {
-            let mut state = self.state.lock().await;
-            state.stopping = true;
-            state.close_pending_requests(None).await
-        };
-        if let Err(error) = closure {
-            let error = self.client.diagnostic_error(error);
-            self.stop = Some((command_id, Err(error.clone())));
-            return Err(error);
+        if !begin_stop(
+            &mut self.stop,
+            self.readiness == Readiness::Stopped,
+            &command_id,
+            "Antigravity",
+        )? {
+            {
+                let mut state = self.state.lock().await;
+                state.stopping = true;
+                state
+                    .close_pending_requests(None)
+                    .await
+                    .map_err(|error| self.client.diagnostic_error(error))?;
+            }
+            self.terminate(false).await?;
+            self.readiness = Readiness::Stopped;
         }
-        let result = self
-            .close_gracefully()
-            .await
-            .map(|()| json!({"state": "applied"}));
-        self.stop = Some((command_id, result.clone()));
-        result
+        Ok(json!({"state": "applied"}))
     }
 
     pub async fn wait_for_native_exit(&mut self) {
@@ -1730,17 +1721,13 @@ impl Session {
             &mut self.hook_config,
             &mut self.mcp_config,
         );
-        let drained =
-            eliot_plugin::native_lifecycle::drain_native_exit(&mut self.native.transport, async {
-                if let Some(task) = self.task.as_mut() {
-                    task.await.map_err(|_| {
-                        Error::new(ErrorCode::Unknown, "Antigravity native event task failed")
-                    })?;
-                }
-                Ok(())
-            })
-            .await;
-        if let Some(task) = self.task.take()
+        let drained = eliot_plugin::native_lifecycle::drain_native_exit(
+            &mut self.native.transport,
+            drain_events(&mut self.event_task),
+        )
+        .await;
+        if let Ok(task) = &mut self.event_task
+            && let Some(task) = task.take()
             && !task.is_finished()
         {
             task.abort();
@@ -1752,68 +1739,82 @@ impl Session {
     }
 
     pub async fn terminate(&mut self, force: bool) -> Result<()> {
-        self.terminate_inner(force, false).await
-    }
-
-    async fn close_gracefully(&mut self) -> Result<()> {
-        self.terminate_inner(false, true).await
-    }
-
-    async fn terminate_inner(&mut self, force: bool, graceful: bool) -> Result<()> {
+        if self.readiness == Readiness::Stopped {
+            return Ok(());
+        }
         if self.readiness == Readiness::ConfigureUnknown {
             self.readiness = Readiness::Unavailable;
         }
-        {
-            let mut state = self.state.lock().await;
-            state.stopping = true;
-            state.cancel_pending_steer();
-        }
+        let ready = self.ready_for_dispatch();
         let deadline = Instant::now() + TIMEOUT;
-        if self.ready_for_dispatch() && !self.conversation.is_empty() {
-            let _ = self
-                .client
-                .call(
-                    "session/close",
-                    json!({"sessionId": self.conversation}),
-                    Instant::now() + CLOSE_TIMEOUT,
-                )
-                .await;
-        }
-        let process_exit = if graceful {
-            self.native.close_gracefully(deadline).await
-        } else {
-            self.native.terminate(force, deadline).await
-        };
-        // Output drain can fail after the owned child has exited. Release only
-        // the staged files; the event task still owns its callbacks and receipts.
-        release_exited_config(
-            self.native.transport.process_exit_observed(),
-            &mut self.hook_config,
-            &mut self.mcp_config,
-        );
-        process_exit.map_err(|error| {
-            self.client
-                .diagnostic_error(error.with_code(ErrorCode::Unknown))
-        })?;
-        if let Some(task) = self.task.as_mut() {
-            timeout_at(deadline, task)
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Antigravity event drain deadline elapsed",
+        let begin = async {
+            {
+                let mut state = self.state.lock().await;
+                state.stopping = true;
+                state.cancel_pending_steer();
+            }
+            if ready && !self.conversation.is_empty() {
+                let _ = self
+                    .client
+                    .call(
+                        "session/close",
+                        json!({"sessionId": self.conversation}),
+                        Instant::now() + CLOSE_TIMEOUT,
                     )
-                })?
-                .map_err(|_| Error::new(ErrorCode::Unknown, "Antigravity event reader failed"))?;
-            self.task = None;
-        }
-        if self.ready_for_dispatch() {
-            let mut state = self.state.lock().await;
-            state.ended().await?;
+                    .await;
+            }
+            Ok(())
+        };
+        let native = async {
+            // Only forced cleanup may kill. Agent and Task stop wait for ACP EOF.
+            let exit = if force {
+                self.native.transport.terminate(true, deadline).await
+            } else {
+                self.native.close_gracefully(deadline).await
+            };
+            let observed = self.native.transport.process_exit_observed();
+            release_exited_config(observed, &mut self.hook_config, &mut self.mcp_config);
+            let output = if force {
+                // NativeChild::terminate includes output drain in its result.
+                Ok(())
+            } else if observed {
+                self.native.drain_output(deadline).await
+            } else {
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity exit is unconfirmed",
+                ))
+            };
+            (exit, output)
+        };
+        stop_owned_session(
+            "Antigravity",
+            Some((deadline, deadline)),
+            begin,
+            native,
+            drain_events(&mut self.event_task),
+        )
+        .await
+        .map_err(|error| self.client.diagnostic_error(error))?;
+        // Never emit session.ended on an unconfirmed process exit or drain.
+        if ready {
+            self.state.lock().await.ended().await?;
         }
         self.readiness = Readiness::Unavailable;
         Ok(())
     }
+}
+
+async fn drain_events(task: &mut Result<Option<JoinHandle<()>>>) -> Result<()> {
+    // Timeout leaves the same reader available. A failed join must also
+    // survive later cleanup, which cannot poll a consumed handle again.
+    if let Ok(Some(reader)) = task {
+        *task = reader
+            .await
+            .map(|()| None)
+            .map_err(|_| Error::new(ErrorCode::Unknown, "Antigravity native event task failed"));
+    }
+    task.as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 /// What the ACP stream and process waiter proved about the exact turn.
@@ -2392,8 +2393,7 @@ mod retained_start_identity_tests {
             stream: child.stream_state(),
             native: child,
             state: Arc::new(Mutex::new(state)),
-            frames: None,
-            task: None,
+            event_task: Ok(None),
             hooks: None,
             hook_config: None,
             mcp_config: None,
@@ -2415,7 +2415,7 @@ mod retained_start_identity_tests {
         assert_eq!(session.runtime_agent_start_identity("other-start"), None);
         assert_eq!(session.runtime_start_identity("fixture-start"), None);
         assert!(!session.ready_for_dispatch());
-        session.stop = Some(("fixture-stop".into(), Ok(Value::Null)));
+        session.stop = Some("fixture-stop".into());
         assert_eq!(session.runtime_agent_start_identity("fixture-start"), None);
         session.stop = None;
 

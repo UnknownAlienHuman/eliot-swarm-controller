@@ -153,9 +153,8 @@ async fn run_loop(
                 biased;
                 result = &mut outage => Next::DaemonLost(result),
                 () = async {
-                    match plugin.session.as_mut() {
+                    match plugin.runtime_session() {
                         Some(session) => session.wait_for_native_exit().await,
-                        None if let Some(task) = plugin.task.as_mut() => task.session.wait_for_native_exit().await,
                         None => std::future::pending().await,
                     }
                 }, if !shutdown_requested => Next::NativeExit,
@@ -179,11 +178,7 @@ async fn run_loop(
                 } else {
                     Ok(())
                 };
-                let session = plugin
-                    .session
-                    .as_mut()
-                    .or_else(|| plugin.task.as_mut().map(|task| &mut task.session));
-                if let Some(session) = session {
+                if let Some(session) = plugin.runtime_session() {
                     tokio::time::timeout_at(until, session.terminate(true))
                         .await
                         .map_err(|_| {
@@ -201,10 +196,8 @@ async fn run_loop(
                 ));
             }
             Next::NativeExit => {
-                if let Some(session) = plugin.session.as_mut() {
+                if let Some(session) = plugin.runtime_session() {
                     native_retirement = session.retire_native_exit().await;
-                } else if let Some(task) = plugin.task.as_mut() {
-                    native_retirement = task.session.retire_native_exit().await;
                 }
                 native_endpoint_retired = true;
                 shutdown_requested = true;
@@ -338,11 +331,11 @@ async fn run_loop(
             }
         }
     }
-    if !native_endpoint_retired && let Some(session) = &mut plugin.session {
+    if !native_endpoint_retired
+        && !shutdown
+        && let Some(session) = plugin.runtime_session()
+    {
         let _ = session.terminate(true).await;
-    }
-    if !native_endpoint_retired && let Some(task) = &mut plugin.task {
-        let _ = task.session.terminate(true).await;
     }
     if native_endpoint_retired && !transport_closed {
         native_retirement
@@ -417,6 +410,12 @@ async fn watch_daemon_outage(
 }
 
 impl Plugin {
+    fn runtime_session(&mut self) -> Option<&mut Session> {
+        self.session
+            .as_mut()
+            .or_else(|| self.task.as_mut().map(|task| &mut task.session))
+    }
+
     async fn record_daemon_loss(&self) -> Result<()> {
         if let (Some(binding), Some(initialized)) = (&self.binding, &self.initialized)
             && let Some(journal) = Journal::open(
@@ -532,10 +531,7 @@ impl Plugin {
                     .map(DispatchOutcome::Immediate)
             }
             "shutdown" => {
-                if let Some(session) = &mut self.session {
-                    session.terminate(true).await?;
-                }
-                if let Some(task) = &mut self.task {
+                let settlement = if let Some(task) = &mut self.task {
                     let scope: CommandScope =
                         decode(&request.params, "invalid Antigravity Task shutdown")?;
                     if scope.task != task.scope.task
@@ -549,11 +545,14 @@ impl Plugin {
                         ));
                     }
                     let stop_result = task.session.task_stop(&scope.op_id).await;
-                    let settled_result = task.source.require_settled().await;
-                    task.session.terminate(true).await?;
-                    stop_result?;
-                    settled_result?;
+                    stop_result.and(task.source.require_settled().await)
+                } else {
+                    Ok(())
+                };
+                if let Some(session) = self.runtime_session() {
+                    session.terminate(true).await?;
                 }
+                settlement?;
                 Ok(DispatchOutcome::Immediate(json!({"state": "shutdown"})))
             }
             _ => Err(Error::new(
