@@ -333,7 +333,6 @@ pub(super) enum SettingsMsg {
     ProjectPath(String, String),
     ProjectProfile(String, String, bool),
     ProjectActions(String, String),
-    ProjectRemoved(String),
     /// One field of the open project's policy editor.
     PolicyEdited(PolicyEdit),
     /// Validate (true) or save the open project's policy.
@@ -1376,12 +1375,6 @@ impl DesktopApp {
                     model::set_project_actions(&mut s.projects, &id, &text);
                     self.autosave_later(Page::Projects, context);
                 }
-            }
-            SettingsMsg::ProjectRemoved(id) => {
-                model::remove_entry(&mut s.projects, &id);
-                s.project_open = None;
-                s.project_selected.remove(&id);
-                self.autosave(Page::Projects, context);
             }
             SettingsMsg::ProjectSelected(id, on) => {
                 // A check box may report the value it already shows.
