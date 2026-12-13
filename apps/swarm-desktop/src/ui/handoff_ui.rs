@@ -174,6 +174,12 @@ impl DesktopApp {
                 }
                 // The list below shows what waits: no count line above it.
                 self.handoff.status = match &sends {
+                    // The brief opens with a SEND of this exact run; without
+                    // one every destination stays closed, so say why.
+                    Ok(rows) if rows.is_empty() => format!(
+                        "Run {} of {} has no message to open the brief with. Send it one, then hand off.",
+                        self.handoff.from_generation, self.handoff.from
+                    ),
                     Ok(_) => handoff::omitted_note(omitted, client::MAX_LISTED_SENDS)
                         .trim()
                         .to_owned(),
