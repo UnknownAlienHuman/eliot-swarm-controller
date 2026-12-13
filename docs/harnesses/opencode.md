@@ -509,12 +509,16 @@ called `api.identity` through the `swarm` tool and reported principal
 `agent`. `opencode --help` and `opencode serve --help` expose no
 tool-deferral surface, so deferred loading is unsupported.
 
-## Native subagents (`native_subagents` deny)
+## Native subagents
 
-The denial defaults below describe the current executable. [P8g](../swarm/backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация)
-removes injected defaults and the Task-only forced denial, preserving native behavior
-when omitted and honoring an explicitly selected deny. It does not rewrite retained
-frozen profiles.
+New ordinary Agent and Task profiles resolve an omitted `native_subagents`
+to `allow`, independently of `child_profiles`. OpenCode keeps its native settings.
+Existing frozen profiles retain their policy. In a Windows private stand
+(2026-12-12, OpenCode v2.5.1, local provider), both scopes ran an `explore`
+child with the setting omitted or set to `allow`. With explicit `deny`, the
+native request excluded `subagent` and the session stored a wildcard deny.
+The Task adapter uses the [frozen policy](../../plugins/opencode/src/host/task.rs#L625) for
+server configuration, session creation and denial verification.
 
 Per-session mapping, verified on the installed OpenCode v2.2.7 server
 (`opencode --version` reports v2.2.7): the agent docs allow per-agent
@@ -528,8 +532,7 @@ isolated global `permission.task` deny is only a secondary layer (a project
 `subagent` allow beats it). The plugin owns an isolated per-Agent config root
 (`XDG_CONFIG_HOME` / `XDG_DATA_HOME` under the instance directory; see
 `plugins/opencode/src/native/server.rs`). When the frozen profile carries
-`native_subagents = "deny"` (the default when the setting is omitted,
-independent of `child_profiles`), the launch stores that final session deny
+`native_subagents = "deny"`, the launch stores that final session deny
 (preserving existing session rules) and keeps the generated isolated `opencode.jsonc`
 `permission.task: deny` as the second layer. `allow` sends no session ruleset
 and omits the key, preserving today's behavior. Implementation:

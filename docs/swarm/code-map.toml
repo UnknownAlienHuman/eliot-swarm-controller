@@ -1605,7 +1605,7 @@ edits = [
   { stage = 6, what = "Build the accepted ProcessProfile revision from existing profile resolution and the frozen launch snapshot. Validate explicit environment and SecretRef locators before the process port.", refs = ["crates/eliot-daemon/src/config.rs:1846", "crates/eliot-daemon/src/config.rs:1915", "crates/eliot-daemon/src/config.rs:2801", "crates/eliot-daemon/src/config.rs:2832"] },
   { stage = 12, what = "Retire the quiet-Agent retirement policy. Apply retention to durable records and preserve active custody.", refs = ["crates/eliot-daemon/src/config.rs:1335", "crates/eliot-daemon/src/config.rs:1417"], symbols = ["eliot_store::AgentRetirementPolicy", "eliot_store::AgentRetirementPolicy::default"] },
   { stage = 7, what = "Retire growth settings and threshold validation while keeping saved configuration readable.", refs = ["crates/eliot-daemon/src/config.rs:1249", "crates/eliot-daemon/src/config.rs:1293", "crates/eliot-daemon/src/config.rs:1374", "crates/eliot-daemon/src/config.rs:1540", "crates/eliot-daemon/src/config.rs:1629"] },
-  { stage = 12, what = "P8g: omitted native_subagents preserves native behavior for new profile resolution; retain explicit deny and already frozen snapshots.", refs = ["crates/eliot-daemon/src/config.rs:2237-2282"], symbols = ["freeze_native_subagents"] },
+  { stage = 12, what = "P8g: resolve omitted native_subagents from the adapter default and reject unsupported deny before freezing a new profile. Retain existing frozen snapshots.", refs = ["crates/eliot-daemon/src/config.rs:2231-2267"], symbols = ["freeze_native_subagents"] },
 ]
 
 [[entry]]

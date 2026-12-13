@@ -9,7 +9,7 @@
 //! Snapshots retain admitted environment names and declared native-store execution inputs. Private
 //! route selectors are bound by digest and resolved only in the process environment.
 use crate::harness_capabilities::{
-    ProfileCapabilities, native_subagents_default, profile_snapshot, validate_executable_name,
+    ProfileCapabilities, profile_snapshot, validate_executable_name,
 };
 use crate::maintenance::RetentionConfig;
 use crate::platform::{
@@ -2154,8 +2154,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
         source,
         snapshot,
     )?;
-    let snapshot =
-        freeze_native_subagents(name, entry.get_ref(), entry.span().start, source, snapshot)?;
+    let snapshot = freeze_native_subagents(site, entry.get_ref(), snapshot)?;
     let mut snapshot = bind_route_and_capacity(
         name,
         entry.get_ref(),
@@ -2228,57 +2227,42 @@ fn profile_capabilities(profile: &Value) -> ProfileCapabilities {
     ProfileCapabilities::of(profile["harness"].as_str().unwrap_or_default())
 }
 
-/// Freeze the harness-native subagent switch for this profile: `allow` is an
-/// explicit opt-in, while `deny` asks the harness plugin to disable its
-/// native subagent surface for the session. When omitted, use the
-/// harness-specific capability default. The frozen value is reported in the
-/// snapshot so effective settings stay truthful. Adapters without a native
-/// denial mechanism continue to refuse an explicit `deny` before native start.
+/// Resolve only new profiles. An `allow` leaves native delegation unchanged.
 fn freeze_native_subagents(
-    profile_name: &str,
+    site: ProfileSite<'_>,
     entry: &ProfileEntry,
-    table_offset: usize,
-    source: &str,
     mut snapshot: Value,
 ) -> core::Result<Value> {
-    let harness = snapshot
-        .get("harness")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let requested = entry
+    let policy = profile_capabilities(&snapshot)
+        .native_subagents_policy
+        .ok_or_else(|| {
+            site.error(
+                "native_subagents",
+                "has no default mapping for this harness",
+                ErrorCode::Unsupported,
+            )
+        })?;
+    let effective = entry
         .native_subagents
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let effective = match requested {
-        Some(value) => {
-            if !matches!(value, "allow" | "deny") {
-                return Err(profile_field_error(
-                    source,
-                    table_offset,
-                    profile_name,
-                    "native_subagents",
-                    "must be allow or deny",
-                    ErrorCode::ProfileError,
-                ));
-            }
-            value.to_owned()
-        }
-        None => native_subagents_default(&harness)
-            .ok_or_else(|| {
-                profile_field_error(
-                    source,
-                    table_offset,
-                    profile_name,
-                    "native_subagents",
-                    "has no default mapping for this harness",
-                    ErrorCode::Unsupported,
-                )
-            })?
-            .to_owned(),
-    };
-    snapshot["native_subagents"] = Value::String(effective);
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| policy.default_value());
+    if !matches!(effective, "allow" | "deny") {
+        return Err(site.error(
+            "native_subagents",
+            "must be allow or deny",
+            ErrorCode::ProfileError,
+        ));
+    }
+    if effective == "deny" && !policy.can_deny {
+        return Err(site.error(
+            "native_subagents",
+            "this harness cannot disable native subagents",
+            ErrorCode::Unsupported,
+        ));
+    }
+    snapshot["native_subagents"] = Value::from(effective);
     Ok(snapshot)
 }
 fn read_config(data_root: &Path) -> core::Result<Option<(FileConfig, String)>> {

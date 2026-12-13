@@ -574,11 +574,11 @@ setting uses the new default at its next freeze; an explicit saved `deny`
 (including one written by earlier bootstrap) and existing frozen snapshots
 are unchanged. Explicit denial on restricted provider probes is unchanged.
 
-Muse and Antigravity have no verified per-session switch. A launch with
-`deny` on either harness returns `unsupported` before native process start,
-with a reason surfaced by `swarm why`. Their desktop switch shows the effective
-`allow` default and cannot be switched off; an explicit deny from TOML still
-fails. Codex, Claude, and OpenCode enforce `deny` on the session.
+Muse and Antigravity have no verified per-session switch. Settings validation
+and new launches reject `deny` with `unsupported` at `profiles.<name>.native_subagents`
+([profile resolver](../../crates/eliot-daemon/src/config.rs#L2231)).
+Their desktop switch shows the effective `allow` default and cannot be switched
+off. Codex, Claude, and OpenCode enforce `deny` on the session.
 On OpenCode the denial is a per-session `subagent` wildcard deny stored as
 the final entry in the session's entire ruleset and verified by readback of that
 exact session on create and resume: the server merges session rules after
