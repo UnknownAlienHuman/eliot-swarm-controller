@@ -551,19 +551,9 @@ impl Store {
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
-            if !members.is_empty() {
-                let train = Train {
-                    merge_test:id.to_owned(), checked:None,
-                    members:members.into_iter().map(|(ticket,candidate,squash)| Member {ticket,candidate,squash}).collect(),
-                };
-                if !train.current(tx)? {return Ok(Vec::new());}
-                if train.members[0].candidate != step.candidate || train.members[0].squash.base != rebuild.base
-                    || !train.members.last().is_some_and(|m| m.squash.tree==rebuild.tree && m.squash.commit==rebuild.commit) {
-                    return Err(stale("Prepared stack differs from the FIFO head or check range"));
-                }
-                step.candidate.train=Some(train);
-            }
-            verify_admission(tx, &step.candidate, &step.transport)?;
+            let Some(input) = step.prepared_input(tx, &rebuild, members)? else {
+                return Ok(Vec::new());
+            };
             let scope = rebuild_scope(&step);
             let workflow_rev = step.candidate.workflow_rev;
             let subject = rebuild_check_subject(&scope, &rebuild, workflow_rev);
@@ -571,7 +561,7 @@ impl Store {
             let admission = RebuildAdmission { rebuild, check_runs, carried_review: None };
             db!(tx.execute(
                 "UPDATE integration_steps SET admissions=?2,new_oid=?3,observed_oid=?4,updated_at=?5,input=?6 WHERE id=?1",
-                params![id, encode_json(&admission)?, admission.rebuild.commit, admission.rebuild.base, now,encode_json(&step.candidate)?],
+                params![id, encode_json(&admission)?, admission.rebuild.commit, admission.rebuild.base, now, input],
             ));
             Ok(vec![integration_event(tx, &scope.task, id, "task.integration_rebuild_prepared", now)?])
         })

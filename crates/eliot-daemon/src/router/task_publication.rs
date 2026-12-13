@@ -98,7 +98,6 @@ struct PublicationSlot {
     recovering: bool,
     approved_merge_wake: Option<Box<eliot_core::Event>>,
     fifo_wake: bool,
-    allow_unprompted_fifo: bool,
 }
 
 struct SaturatedWake {
@@ -234,14 +233,14 @@ impl Router {
                         && !publication_stopping(&shutdown)
                     {
                         consume_dispatched_merge_wake(&mut saturated_wake, &work);
-                        self.spawn_publication_work(work, None, true, &shutdown, &mut workers, &mut running);
+                        self.spawn_publication_work(work, None, &shutdown, &mut workers, &mut running);
                         continue;
                     }
                     if slot.recovering {
                         continue;
                     }
                     let released = match exit {
-                        PublicationExit::Released(step) if slot.allow_unprompted_fifo || slot.fifo_wake => Some(step),
+                        PublicationExit::Released(step) => Some(step),
                         PublicationExit::Unadmitted if slot.fifo_wake => None,
                         _ => continue,
                     };
@@ -254,13 +253,18 @@ impl Router {
                     };
                     match next {
                         Ok(Some((project_id, candidate, ticket))) if !publication_stopping(&shutdown) => {
+                            // Each proven release can advance the FIFO again. At
+                            // capacity give the free slot to the normal rotation.
+                            if running.len() + 1 == MAX_REPOSITORIES {
+                                next_check = Instant::now();
+                                continue;
+                            }
                             let work = TaskPublicationWork::Candidate {
                                 task_id: candidate.author.task.clone(),
                                 project_id,
                                 common_dir: repository,
                             };
-                            // A second head needs a new committed hint, not just another join.
-                            self.spawn_publication_work(work, Some((candidate, ticket)), false,
+                            self.spawn_publication_work(work, Some((candidate, ticket)),
                                 &shutdown, &mut workers, &mut running);
                         }
                         Err(error) => crate::logging::record(
@@ -321,7 +325,7 @@ impl Router {
                 return;
             }
             if let Some(work) = place_approved_merge_wake(running, saturated_wake, work, fresh) {
-                self.spawn_publication_work(work, None, true, shutdown, workers, running);
+                self.spawn_publication_work(work, None, shutdown, workers, running);
             }
             return;
         }
@@ -348,7 +352,6 @@ impl Router {
             self.spawn_publication_work(
                 work,
                 Some((candidate, ticket)),
-                true,
                 shutdown,
                 workers,
                 running,
@@ -418,7 +421,7 @@ impl Router {
             }
             // This worker now owns the exact Step, even if it makes no progress.
             consume_dispatched_merge_wake(saturated_wake, &work);
-            self.spawn_publication_work(work, None, true, shutdown, workers, running);
+            self.spawn_publication_work(work, None, shutdown, workers, running);
         }
         Ok(())
     }
@@ -427,7 +430,6 @@ impl Router {
         &self,
         work: TaskPublicationWork,
         hint: Option<PublicationHint>,
-        allow_unprompted_fifo: bool,
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
@@ -440,7 +442,6 @@ impl Router {
                 recovering,
                 approved_merge_wake: None,
                 fifo_wake: false,
-                allow_unprompted_fifo,
             },
         );
         let router = self.clone();

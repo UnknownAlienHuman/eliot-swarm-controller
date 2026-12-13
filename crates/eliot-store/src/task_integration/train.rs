@@ -2,6 +2,21 @@
 //! admission, followers retain their tickets and can withdraw independently.
 use super::*;
 use crate::check_runs::required_result_checks;
+use eliot_core::limits::{MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_GROUP_BYTES};
+
+// One source per writer slot. Reserve the member keys, ticket and five
+// possible 64-hex squash IDs before Git has produced the actual range.
+// The head also supplies the outer candidate/admission and the checked
+// range's IDs and receipts (including room for a retry suffix per check).
+fn member_bytes(candidate: &TaskPublicationCandidate, proof: &Value, head: bool) -> Result<usize> {
+    let source = encode_json(candidate)?.len() + encode_json(proof)?.len();
+    Ok(1024
+        + if head {
+            3 * source + 128 * candidate.check_runs.len()
+        } else {
+            source
+        })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Train {
@@ -49,9 +64,67 @@ fn ticket_on(conn: &Connection, task: &str) -> Result<i64> {
     )))
 }
 
+impl TaskIntegrationStep {
+    /// Recheck the snapshot once under the writer and freeze that exact input.
+    /// A withdrawn follower leaves the step available for fresh preparation.
+    pub(super) fn prepared_input(
+        &mut self,
+        conn: &Connection,
+        rebuild: &IntegrationRebuildInput,
+        members: Vec<(i64, TaskPublicationCandidate, IntegrationRebuildInput)>,
+    ) -> Result<Option<String>> {
+        if members.is_empty() {
+            verify_admission(conn, &self.candidate, &self.transport)?;
+            return encode_json(&self.candidate).map(Some);
+        }
+        if members.len() > MAX_TOOL_BATCHES_PER_GROUP {
+            return Err(stale("Publication group exceeds the writer member limit"));
+        }
+        let train = Train {
+            merge_test: self.id.clone(),
+            checked: None,
+            members: members
+                .into_iter()
+                .map(|(ticket, candidate, squash)| Member {
+                    ticket,
+                    candidate,
+                    squash,
+                })
+                .collect(),
+        };
+        let head = &train.members[0];
+        let tip = &train.members.last().expect("nonempty train").squash;
+        if head.candidate != self.candidate
+            || head.squash.base != rebuild.base
+            || tip.tree != rebuild.tree
+            || tip.commit != rebuild.commit
+        {
+            return Err(stale(
+                "Prepared stack differs from the FIFO head or check range",
+            ));
+        }
+        self.candidate.train = Some(train);
+        let input = encode_json(&self.candidate)?;
+        if input.len() > MAX_TOOL_GROUP_BYTES {
+            return Err(stale("Publication group exceeds the writer byte limit"));
+        }
+        let train = self.candidate.train.as_ref().expect("prepared train");
+        if !train.current(conn)? {
+            return Ok(None);
+        }
+        let proof = train.verify_members(conn, &self.candidate, &self.transport)?;
+        if input.len() + encode_json(&proof)?.len() > MAX_TOOL_GROUP_BYTES {
+            return Err(stale("Publication evidence exceeds the writer byte limit"));
+        }
+        Ok(Some(input))
+    }
+}
+
 impl Train {
     pub(super) fn current(&self, conn: &Connection) -> Result<bool> {
-        if workflow_asks_owner(conn)?.1 {
+        // An oversized pre-upgrade plan can withdraw before sending. Pending
+        // senders bypass withdrawal and must settle their original exact set.
+        if self.members.len() > MAX_TOOL_BATCHES_PER_GROUP || workflow_asks_owner(conn)?.1 {
             return Ok(false);
         }
         let Some(head) = self.members.first() else {
@@ -65,13 +138,17 @@ impl Train {
         let mut stmt = db!(conn.prepare_cached(
             "SELECT t.id,t.queue_ticket,t.status FROM tasks t
              JOIN project_registrations p ON p.id=t.project_id
-             WHERE p.repo_common_dir=(SELECT p.repo_common_dir FROM project_registrations p
+             WHERE t.queue_ticket<=?3 AND p.repo_common_dir=(SELECT p.repo_common_dir FROM project_registrations p
                 JOIN tasks h ON h.project_id=p.id WHERE h.id=?1)
                AND t.status IN ('queued','review') AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change'
-             ORDER BY t.queue_ticket"
+             ORDER BY t.queue_ticket LIMIT ?2"
         ));
-        let mut rows = db!(stmt.query([&head.candidate.author.task]));
+        let mut rows = db!(stmt.query(params![
+            head.candidate.author.task,
+            self.members.len() as i64 - 1,
+            self.members.last().expect("nonempty train").ticket
+        ]));
         for member in self.members.iter().skip(1) {
             let Some(row) = db!(rows.next()) else {
                 return Ok(false);
@@ -103,7 +180,18 @@ impl Train {
             return Err(stale("FIFO train changed before admission")
                 .with_where("publication.admission.workflow"));
         }
-        let mut evidence = Vec::new();
+        self.verify_members(conn, stack, transport)
+    }
+
+    // Both callers have checked FIFO membership and the head in this transaction.
+    fn verify_members(
+        &self,
+        conn: &Connection,
+        stack: &TaskPublicationCandidate,
+        transport: &FrozenGitFetch,
+    ) -> Result<Value> {
+        let head = &self.members[0];
+        let mut evidence = Vec::with_capacity(self.members.len());
         let mut parent = &head.squash.base;
         let checks = required_result_checks(conn, &stack.author.task, stack.workflow_rev)?;
         for member in &self.members {
@@ -129,7 +217,7 @@ impl Train {
             parent = &squash.commit;
         }
         let mut admission = evidence[0].clone();
-        admission["members"] = json!(evidence);
+        admission["members"] = Value::Array(evidence);
         if let Some(ids) = &self.checked {
             let last = self.members.last().expect("nonempty train");
             if stack.base != head.squash.base
@@ -174,6 +262,12 @@ impl Store {
              FROM integration_steps WHERE common_dir=?1 AND outcome='train_split'
              AND ?2 BETWEEN json_extract(admissions,'$.first_ticket') AND json_extract(admissions,'$.right_end')",
             params![step.transport.common_dir,ticket], |r| r.get(0)));
+        let proof = verify_admission(conn, head, &step.transport)?;
+        let mut bytes = member_bytes(head, &proof, true)?;
+        if bytes > MAX_TOOL_GROUP_BYTES {
+            // A large singleton still has the ordinary publication path.
+            return Ok(Vec::new());
+        }
         let mut members = vec![(ticket, head.clone())];
         let mut statement = db!(conn.prepare_cached(
             "SELECT t.id,t.queue_ticket,t.project_id,t.status,a.status FROM tasks t
@@ -181,9 +275,14 @@ impl Store {
              LEFT JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE p.repo_common_dir=?1 AND t.queue_ticket>?2 AND (?3 IS NULL OR t.queue_ticket<=?3)
                AND t.status IN ('queued','review') AND json_extract(t.result,'$.kind')='change'
-             ORDER BY t.queue_ticket"
+             ORDER BY t.queue_ticket LIMIT ?4"
         ));
-        let mut rows = db!(statement.query(params![step.transport.common_dir, ticket, end]));
+        let mut rows = db!(statement.query(params![
+            step.transport.common_dir,
+            ticket,
+            end,
+            MAX_TOOL_BATCHES_PER_GROUP as i64 - 1
+        ]));
         let checks = required_result_checks(conn, &head.author.task, head.workflow_rev)?;
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
@@ -201,8 +300,8 @@ impl Store {
                 Err(e) if e.code == ErrorCode::StaleSubject => break,
                 Err(e) => return Err(e),
             };
-            match verify_admission(conn, &candidate, &step.transport) {
-                Ok(_) => {}
+            let proof = match verify_admission(conn, &candidate, &step.transport) {
+                Ok(proof) => proof,
                 Err(e)
                     if matches!(
                         e.code,
@@ -212,8 +311,11 @@ impl Store {
                     break;
                 }
                 Err(e) => return Err(e),
-            }
-            if required_result_checks(conn, &task, candidate.workflow_rev)? != checks {
+            };
+            bytes += member_bytes(&candidate, &proof, false)?;
+            if bytes > MAX_TOOL_GROUP_BYTES
+                || required_result_checks(conn, &task, candidate.workflow_rev)? != checks
+            {
                 break;
             }
             members.push((db!(row.get(1)), candidate));

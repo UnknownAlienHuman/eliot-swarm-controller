@@ -8,7 +8,15 @@ impl Router {
         base: &str,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<Vec<(i64, TaskPublicationCandidate, IntegrationRebuildInput)>> {
-        let prefix = self.inner.store.lock().await.integration_train(step)?;
+        // Selection is speculative. Pin a committed snapshot without taking
+        // the writer while scanning tickets and checking each source receipt.
+        let readers = self.inner.projection_readers.clone();
+        let id = step.id.clone();
+        let prefix = tokio::task::spawn_blocking(move || {
+            readers.read(|store| store.integration_train(&store.integration_step(&id)?))
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Publication FIFO reader failed"))??;
         let mut members = Vec::new();
         let mut parent = base.to_owned();
         for (ticket, candidate) in prefix {
