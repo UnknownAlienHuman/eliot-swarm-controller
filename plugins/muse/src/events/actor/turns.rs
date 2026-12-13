@@ -1,7 +1,5 @@
 use super::*;
 
-const MAX_PENDING_NATIVE_TURN_STARTS: usize = 1;
-
 fn buffered_frame_turn_id(frame: &BufferedNativeFrame) -> Option<&str> {
     let params = match frame {
         BufferedNativeFrame::Notification { params, .. }
@@ -11,31 +9,41 @@ fn buffered_frame_turn_id(frame: &BufferedNativeFrame) -> Option<&str> {
 }
 
 impl EventProcessor {
-    pub(super) fn expect_turn_start(
-        &mut self,
-        command_id: String,
-        native_command_id: String,
-    ) -> Result<()> {
+    pub(super) fn expect_turn_start(&mut self, send: SendAssociation) -> Result<()> {
+        let binding = &send.binding;
         if !self.status.ready
             || self.status.session_id.is_none()
             || self.status.active_command_id.is_some()
-            || command_id.trim().is_empty()
-            || native_command_id.trim().is_empty()
-            || self.pending_native_starts.len() >= MAX_PENDING_NATIVE_TURN_STARTS
-            || self.uncertain_native_starts.contains(&native_command_id)
+            || self.pending_send.is_some()
+            || binding.command_id.trim().is_empty()
+            || binding.native_command_id.trim().is_empty()
+            || self
+                .uncertain_native_starts
+                .contains(&binding.native_command_id)
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Muse could not fence the exact native turn/start before dispatch",
             ));
         }
-        self.pending_native_starts
-            .insert(native_command_id, command_id);
+        self.pending_send = Some(send);
         Ok(())
     }
 
+    pub(super) fn pending_command(&self, id: &str) -> bool {
+        self.pending_send
+            .as_ref()
+            .is_some_and(|send| send.binding.native_command_id == id)
+    }
+
     pub(super) async fn reject_turn_start(&mut self, native_command_id: &str) -> Result<()> {
-        self.pending_native_starts.remove(native_command_id);
+        if !self.pending_command(native_command_id) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Muse rejection names another input",
+            ));
+        }
+        self.pending_send = None;
         self.pending_completion_usage = None;
         let (found, turn_id) = self.discard_buffered_native_start(native_command_id);
         if found {
@@ -53,21 +61,11 @@ impl EventProcessor {
     }
 
     pub(super) async fn unknown_turn_start(&mut self, native_command_id: &str) -> Result<()> {
-        if self.active_native_command_id.as_deref() == Some(native_command_id)
-            && !self.pending_native_starts.contains_key(native_command_id)
-        {
+        if !self.pending_command(native_command_id) {
             return Ok(());
         }
-        let expected = self
-            .pending_native_starts
-            .remove(native_command_id)
-            .is_some();
-        if !expected && !self.uncertain_native_starts.contains(native_command_id) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Muse uncertain turn/start did not match its registered native command",
-            ));
-        }
+        self.pending_send = None;
+        self.status.send_queued = false;
         self.uncertain_native_starts
             .insert(native_command_id.to_owned());
         self.pending_completion_usage = None;
@@ -120,64 +118,106 @@ impl EventProcessor {
 
     pub(super) async fn accept_send_association(
         &mut self,
-        send: SendAssociation,
+        native_command_id: &str,
+        turn_id: Option<String>,
         queued: bool,
-    ) -> Result<bool> {
-        if queued || self.status.active_turn_id.is_some() {
-            if self.queued_send.is_some()
-                || self.pending_native_starts.get(&send.native_command_id) != Some(&send.command_id)
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Muse queue acknowledgement did not match the pending send",
-                ));
-            }
-            self.queued_send = Some(send);
+    ) -> Result<Option<String>> {
+        // A live turn/started may have won the race with a view read.
+        if !self.pending_command(native_command_id) {
+            return self
+                .status
+                .input
+                .as_ref()
+                .filter(|input| {
+                    input.native_command_id == native_command_id
+                        && input.turn_id.is_some()
+                        && input.turn_id == turn_id
+                })
+                .map(|input| input.turn_id.clone())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Muse receipt names another input",
+                    )
+                });
+        }
+        let send = self.pending_send.as_mut().expect("pending command checked");
+        if send.binding.turn_id.is_some() && send.binding.turn_id != turn_id {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Muse readback differs from its queued turn",
+            ));
+        }
+        send.binding.turn_id = turn_id;
+        let mut binding = send.binding.clone();
+        // A queued ACK is not evidence that this turn started.
+        binding.turn_id = None;
+        self.status.input = Some(binding);
+        if queued || self.status.active_turn_id.is_some() || send.binding.turn_id.is_none() {
             self.status.send_queued = true;
-            return self.associate_queued_turn().await;
+            self.associate_queued_turn().await?;
+        } else {
+            self.associate_turn().await?;
         }
-        self.associate_turn(send).await?;
-        Ok(true)
+        Ok(self
+            .status
+            .input
+            .as_ref()
+            .and_then(|input| input.turn_id.clone()))
     }
 
-    pub(super) async fn associate_queued_turn(&mut self) -> Result<bool> {
-        if self.status.active_turn_id.is_some() || self.writes_blocked {
-            return Ok(false);
+    pub(super) async fn associate_queued_turn(&mut self) -> Result<()> {
+        if !self.status.send_queued || self.status.active_turn_id.is_some() || self.writes_blocked {
+            return Ok(());
         }
-        let Some(send) = self.queued_send.as_ref() else {
-            return Ok(false);
+        let Some(send) = self.pending_send.as_mut() else {
+            return Ok(());
         };
-        let started = self.buffer.iter().any(|frame| {
-            matches!(frame, BufferedNativeFrame::Notification { method, params }
-                if method == "turn/started"
-                    && params["commandId"].as_str() == Some(send.native_command_id.as_str())
-                    && params["turnId"].as_str() == Some(send.turn_id.as_str())
-                    && params["sessionId"].as_str() == self.status.session_id.as_deref())
+        let started = self.buffer.iter().find_map(|frame| {
+            let BufferedNativeFrame::Notification { method, params } = frame else {
+                return None;
+            };
+            if method != "turn/started" {
+                return None;
+            }
+            let fact: NativeTurnStartedNotification =
+                serde_json::from_value(params.clone()).ok()?;
+            (fact.command_id == send.binding.native_command_id
+                && self.status.session_id.as_ref() == Some(&fact.session_id)
+                && !fact.turn_id.trim().is_empty()
+                && send
+                    .binding
+                    .turn_id
+                    .as_ref()
+                    .is_none_or(|id| id == &fact.turn_id))
+            .then_some(fact.turn_id)
         });
-        if !started {
-            return Ok(false);
+        if let Some(turn_id) = started {
+            send.binding.turn_id = Some(turn_id);
+            self.associate_turn().await?;
         }
-        let send = self.queued_send.take().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Internal,
-                "Muse queued send association disappeared",
-            )
-        })?;
-        self.status.send_queued = false;
-        self.associate_turn(send).await?;
-        Ok(true)
+        Ok(())
     }
 
-    async fn associate_turn(&mut self, send: SendAssociation) -> Result<()> {
+    async fn associate_turn(&mut self) -> Result<()> {
         let SendAssociation {
-            command_id,
-            native_command_id,
-            turn_id,
+            binding,
             context,
             effort,
             corrections,
+        } = self
+            .pending_send
+            .take()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Muse has no pending input"))?;
+        let InputBinding {
+            command_id,
+            native_command_id,
             input_scope,
-        } = send;
+            turn_id,
+            ..
+        } = binding;
+        let turn_id = turn_id
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Muse input has no turn"))?;
         if !self.status.ready
             || self.status.session_id.is_none()
             || command_id.trim().is_empty()
@@ -199,12 +239,6 @@ impl EventProcessor {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Muse event source acknowledgement is unresolved",
-            ));
-        }
-        if self.pending_native_starts.get(&native_command_id) != Some(&command_id) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Muse turn association did not match its registered native command",
             ));
         }
         self.status.active_command_id = Some(command_id.clone());
@@ -250,8 +284,11 @@ impl EventProcessor {
         } else {
             self.commit_event("turn.started", native_id, data).await?;
         }
+        self.status.send_queued = false;
+        if let Some(input) = &mut self.status.input {
+            input.turn_id = Some(turn_id.clone());
+        }
         self.observed_turn_starts.insert(turn_id);
-        self.pending_native_starts.remove(&native_command_id);
         self.messages = TurnMessages::default();
         self.flush_buffer().await?;
         self.apply_stashed_entries().await?;

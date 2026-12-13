@@ -52,19 +52,16 @@ pub(super) struct AgentSession {
     pub(super) native: NativeProcess,
     pub(super) native_client: NativeClient,
     pub(super) events: EventHandle,
-    pub(super) current_turn: Option<(String, String)>,
     pub(super) stop_command_id: Option<String>,
     /// Kept until the native host accepts a turn with the bundled skill pointer.
     pub(super) skill_pointer: Option<String>,
-    /// Last Eliot configure operation whose native setter ACK and fresh idle
-    /// model readback were both verified. A later snapshot may use only this
-    /// exact operation id to recover a daemon-side lost reply.
+    /// Original Runtime operation, retained even when the MSP reply was lost.
     pub(super) configure_operation_id: Option<String>,
 }
 
 pub(super) struct InitializedNative {
     pub(super) effort: Option<String>,
     pub(super) scope: String,
-    pub(super) fingerprint: String,
+    pub(super) fingerprint: Option<String>,
     pub(super) catalogue_omits_model: bool,
 }

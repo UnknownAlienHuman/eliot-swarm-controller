@@ -22,7 +22,7 @@ impl MusePlugin {
         )?;
         match &params.verb {
             AgentCommandVerb::Send => self.send_command(params, None, deadline).await,
-            AgentCommandVerb::Configure => self.configure_command(params).await,
+            AgentCommandVerb::Configure => self.configure_command(params, deadline).await,
             AgentCommandVerb::Compact => self.compact_command(params, deadline).await,
             AgentCommandVerb::Steer => self.steer_command(params).await,
             AgentCommandVerb::Inject => self.inject_active_turn(params).await,
@@ -163,7 +163,11 @@ impl MusePlugin {
     /// refusal or a provably-undispatched write refuses with its reason,
     /// and a lost or ambiguous outcome keeps the original operation
     /// available for exact readback without replaying the setter.
-    async fn configure_command(&mut self, params: AgentCommandParams) -> Result<Value> {
+    async fn configure_command(
+        &mut self,
+        params: AgentCommandParams,
+        deadline: Instant,
+    ) -> Result<Value> {
         let session = self
             .session
             .as_mut()
@@ -204,7 +208,11 @@ impl MusePlugin {
         // model call is in flight. The native would admit the selection
         // for the next model-call boundary; Eliot refuses instead so the
         // outcome stays exact.
-        let event_status = match session.events.view_readback(session_id.clone(), None).await {
+        let event_status = match session
+            .events
+            .view_readback_at(session_id.clone(), None, deadline)
+            .await
+        {
             Ok(status) => status,
             Err(_) => {
                 return Ok(json!({
@@ -231,7 +239,6 @@ impl MusePlugin {
                 "reason": "Muse has a send queued for its next turn; configure the model between turns",
             }));
         }
-        let deadline = Instant::now() + RPC_TIMEOUT;
         if let Err(error) = check_model_mode(session, &requested_model, deadline).await {
             return Ok(rejected_control(&error.message));
         }
@@ -269,48 +276,19 @@ impl MusePlugin {
                 }));
             }
         };
-        let selection = ModelSelection::new(
-            &requested_model,
-            catalog
-                .models
-                .iter()
-                .find(|model| model.model_id == requested_model),
-        );
-        if let Some(effort) = requested.effort.as_deref()
-            && !is_contributor_model(selection.id)
-            && !selection.allows_effort(|entry| match entry.variants.as_ref() {
-                Some(NativeModelEffortVariants::Known(variants)) => {
-                    variants.iter().any(|variant| variant == effort)
-                }
-                _ => true,
-            })
+        let selection = match select_model(&catalog, &requested_model, requested.effort.as_deref())
         {
-            return Ok(json!({
-                "state": "rejected",
-                "reason": format!("Muse effort {effort} is not a variant of model {requested_model}"),
-            }));
-        }
-        let model_command = new_command_id();
-        let model_params = serde_json::to_value(NativeSessionSetModelParams {
-            command_id: model_command.clone(),
-            session_id: session_id.clone(),
-            model: catalog.selection(selection.id),
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Muse session/setModel params could not be encoded",
-            )
-        })?;
+            Ok(selection) => selection,
+            Err(error) => return Ok(rejected_control(&error.message)),
+        };
         // The retained Runtime must recognize this operation even if
         // the native acknowledgement never reaches this client.
         let previous_operation = session.configure_operation_id.replace(params.command_id);
-        let model_response = match session
-            .native_client
-            .call("session/setModel", model_params, deadline)
+        match session
+            .set_model(&session_id, catalog.selection(selection.id), deadline)
             .await
         {
-            Ok(value) => value,
+            Ok(()) => (),
             Err(error) if error.code == ErrorCode::NativeRejected => {
                 session.configure_operation_id = previous_operation;
                 return Ok(with_model_catalogue_diagnostic(
@@ -339,37 +317,8 @@ impl MusePlugin {
                 ));
             }
         };
-        check_configure_model_ack(model_response, &model_command)?;
-        // Verify the switch against the owned session before reporting it:
-        // the ack admits the selection for subsequent model calls, and the
-        // readback proves which model the session now carries.
-        let reread = read_owned_session(&session.native_client, &session_id)
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "Muse session/read did not prove the model switch ({})",
-                        error.message
-                    ),
-                )
-            })?;
-        if reread.session.model_id.as_deref() != Some(requested_model.as_str()) {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("Muse session/read did not prove the model switch to {requested_model}"),
-            ));
-        }
-        if reread.session.status != "idle" || reread.session.active_turn_id.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Muse session/read did not prove the owned session is idle after configure",
-            ));
-        }
-        session.expected_model = Some(requested_model.clone());
         session
-            .events
-            .remember_expected_model(requested_model.clone())
+            .confirm_idle_model(&session_id, &requested_model, deadline)
             .await?;
         Ok(with_model_catalogue_diagnostic(
             json!({
@@ -513,7 +462,7 @@ impl MusePlugin {
                     return Ok(result);
                 }
                 let result = json!({
-                    "state": "applied",
+                    "state": "acknowledged",
                     "command_id": params.command_id,
                     "turn_id": params.turn_id,
                 });
@@ -572,15 +521,9 @@ impl MusePlugin {
 /// fields against `ConfigureSupport`; this re-checks shape so a malformed
 /// dispatch refuses before any native write.
 fn parse_configure_request(args: &Value) -> Result<eliot_core::ConfigureCommandArgs> {
-    let model = args
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.trim().is_empty())
-        .map(str::to_owned);
-    let effort = args
-        .get("effort")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let eliot_core::ConfigureCommandArgs { model, effort } =
+        decode(args, "Invalid Muse configure selection")?;
+    let model = model.filter(|model| !model.trim().is_empty());
     if let Some(effort) = effort.as_deref()
         && !is_reasoning_effort_tier(effort)
     {
@@ -598,20 +541,92 @@ fn parse_configure_request(args: &Value) -> Result<eliot_core::ConfigureCommandA
     Ok(eliot_core::ConfigureCommandArgs { model, effort })
 }
 
-fn check_configure_model_ack(response: Value, command_id: &str) -> Result<()> {
-    let ack: NativeSessionSetModelResult = serde_json::from_value(response).map_err(|_| {
-        Error::new(
-            ErrorCode::Unknown,
-            "Muse session/setModel ack did not match the installed schema",
-        )
-    })?;
-    if ack.command_id != command_id || ack.status != "accepted" {
+pub(super) fn select_model<'a>(
+    catalog: &'a NativeModelListResult,
+    id: &'a str,
+    effort: Option<&str>,
+) -> Result<ModelSelection<'a, crate::native::types::NativeModelCatalogEntry>> {
+    let selection = ModelSelection::new(id, catalog.models.iter().find(|row| row.model_id == id));
+    if let Some(effort) = effort
+        && !is_contributor_model(id)
+        && !selection.allows_effort(|entry| match entry.variants.as_ref() {
+            Some(NativeModelEffortVariants::Known(variants)) => {
+                variants.iter().any(|variant| variant == effort)
+            }
+            _ => true,
+        })
+    {
         return Err(Error::new(
-            ErrorCode::Unknown,
-            "Muse session/setModel did not acknowledge the exact submitted command",
+            ErrorCode::ProfileError,
+            format!("Muse effort {effort} is not a variant of model {id}"),
         ));
     }
-    Ok(())
+    Ok(selection)
+}
+
+impl AgentSession {
+    pub(super) async fn set_model(
+        &self,
+        session_id: &str,
+        model: crate::native::types::NativeModelSelection,
+        deadline: Instant,
+    ) -> Result<()> {
+        let command_id = new_command_id();
+        let params = serde_json::to_value(NativeSessionSetModelParams {
+            command_id: command_id.clone(),
+            session_id: session_id.to_owned(),
+            model,
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Muse session/setModel params could not be encoded",
+            )
+        })?;
+        let response = self
+            .native_client
+            .call("session/setModel", params, deadline)
+            .await?;
+        let ack: NativeSessionSetModelResult = serde_json::from_value(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Muse session/setModel acknowledgement was invalid",
+            )
+        })?;
+        if ack.command_id != command_id || ack.status != "accepted" {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse session/setModel did not acknowledge the exact submitted command",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn confirm_idle_model(
+        &mut self,
+        session_id: &str,
+        model: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let raw = read_owned_session_value(&self.native_client, session_id, deadline)
+            .await
+            .map_err(|error| {
+                contextual_error(error, ErrorCode::Unknown, "Muse model readback failed")
+            })?;
+        if !crate::events::session_read_proves_idle(&raw, session_id)
+            || raw.pointer("/session/modelId").and_then(Value::as_str) != Some(model)
+        {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse session/read did not prove the exact idle model selection",
+            ));
+        }
+        self.events
+            .remember_expected_model(model.to_owned())
+            .await?;
+        self.expected_model = Some(model.to_owned());
+        Ok(())
+    }
 }
 
 pub(super) async fn check_model_mode(

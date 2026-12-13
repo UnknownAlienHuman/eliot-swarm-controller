@@ -470,6 +470,32 @@ impl Journal {
         .await
     }
 
+    /// The Task input RPC carries the start scope. Its separate dispatch ID
+    /// lives on the synced Sending frame, even for an input without corrections.
+    pub async fn task_input_operation(
+        &self,
+        scope: &CommandScope,
+        params: &serde_json::Value,
+    ) -> Result<String> {
+        let owner = scope.execution_scope();
+        let rev = scope.rev;
+        let digest = digest(params)?;
+        self.access(move |state| {
+            let mut matches = state.commands.values().filter(|command| {
+                command.method == "task.initial_send"
+                    && command.rev == Some(rev)
+                    && command.digest == digest
+            });
+            match (matches.next(), matches.next()) {
+                (Some(command), None) if state.binding.scope == owner => Ok(command.op_id.clone()),
+                _ => Err(integrity(
+                    "Task input has no unique journaled Runtime operation",
+                )),
+            }
+        })
+        .await
+    }
+
     /// An intact journal proves absence only for its own Runtime. The daemon
     /// commits the Sending frame before making the input call.
     pub async fn proves_unsent_task_input(&self, runtime: String, op_id: String) -> Result<bool> {

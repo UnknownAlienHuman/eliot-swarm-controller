@@ -22,7 +22,6 @@ pub(super) enum Control {
         turn_id: String,
         reply: oneshot::Sender<()>,
     },
-    RetainedTurnStart(String),
     ViewReadback {
         session_id: String,
         reason: Option<NativeHistoryNoneReason>,
@@ -40,13 +39,13 @@ pub(super) enum Control {
         reply: oneshot::Sender<Result<()>>,
     },
     AssociateTurn {
-        send: SendAssociation,
+        native_command_id: String,
+        turn_id: Option<String>,
         queued: bool,
-        reply: oneshot::Sender<Result<bool>>,
+        reply: oneshot::Sender<Result<Option<String>>>,
     },
     ExpectTurnStart {
-        command_id: String,
-        native_command_id: String,
+        send: SendAssociation,
         reply: oneshot::Sender<Result<()>>,
     },
     RejectTurnStart {
@@ -95,14 +94,20 @@ pub(super) enum Control {
     },
 }
 
-pub(crate) struct SendAssociation {
+#[derive(Clone, Debug)]
+pub(crate) struct InputBinding {
     pub command_id: String,
     pub native_command_id: String,
-    pub turn_id: String,
+    pub input_scope: Option<CommandScope>,
+    pub previous_turn_id: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+pub(crate) struct SendAssociation {
+    pub binding: InputBinding,
     pub context: Vec<ContextItem>,
     pub effort: Option<String>,
     pub corrections: Option<eliot_core::TaskInputCorrections>,
-    pub input_scope: Option<CommandScope>,
 }
 
 pub(crate) fn spawn(
@@ -151,56 +156,32 @@ impl EventHandle {
             .start_turn_clock()
     }
 
-    pub(crate) async fn retain_task_turn_correction(
+    pub(crate) async fn task_input_operation(
         &self,
         scope: &CommandScope,
-        session_id: &str,
-        command_id: &str,
-        turn_id: &str,
-        input: &eliot_core::TaskInputCorrections,
-    ) -> Result<()> {
-        let source = self.task.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ScopeMismatch,
-                "Muse events do not belong to a Task Attempt",
-            )
-        })?;
-        let native_id = event_id(session_id, turn_id, turn_id, "turn.started")?;
-        source
-            .retain_turn_correction(
-                scope,
-                native_id,
-                json!({"command_id":command_id, "turn_id":turn_id}),
-                input,
-            )
-            .await?;
-        self.actor
-            .deliver(Control::RetainedTurnStart(turn_id.to_owned()))
-            .await;
-        Ok(())
+        raw: &Value,
+    ) -> Result<String> {
+        self.task
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorCode::ScopeMismatch, "Muse input has no Task source"))?
+            .input_operation(scope, raw)
+            .await
     }
 
     pub(crate) async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
-        let mut status = self.actor.watch().clone();
-        tokio::time::timeout_at(
+        eliot_plugin::event_actor::wait_for_status(
+            &mut self.actor.watch().clone(),
             deadline,
-            status.wait_for(|status| {
-                status.native_drained
-                    || status
-                        .last_turn
-                        .as_ref()
-                        .is_some_and(|fact| fact.turn_id == turn && fact.terminal)
-            }),
-        )
-        .await
-        .is_ok_and(|result| {
-            result.is_ok_and(|status| {
-                status
+            |status| {
+                let terminal = status
                     .last_turn
                     .as_ref()
-                    .is_some_and(|fact| fact.turn_id == turn && fact.terminal)
-            })
-        })
+                    .is_some_and(|fact| fact.turn_id == turn && fact.terminal);
+                (terminal || status.native_drained).then_some(terminal)
+            },
+        )
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) async fn retain_task_event(
@@ -288,26 +269,24 @@ impl EventHandle {
             .await
     }
 
-    pub async fn associate_turn(&self, send: SendAssociation, queued: bool) -> Result<bool> {
+    pub async fn associate_turn(
+        &self,
+        native_command_id: String,
+        turn_id: Option<String>,
+        queued: bool,
+    ) -> Result<Option<String>> {
         self.send(|reply| Control::AssociateTurn {
-            send,
+            native_command_id,
+            turn_id,
             queued,
             reply,
         })
         .await
     }
 
-    pub async fn expect_turn_start(
-        &self,
-        command_id: String,
-        native_command_id: String,
-    ) -> Result<()> {
-        self.send(|reply| Control::ExpectTurnStart {
-            command_id,
-            native_command_id,
-            reply,
-        })
-        .await
+    pub async fn expect_turn_start(&self, send: SendAssociation) -> Result<()> {
+        self.send(|reply| Control::ExpectTurnStart { send, reply })
+            .await
     }
 
     pub async fn reject_turn_start(&self, native_command_id: String) -> Result<()> {

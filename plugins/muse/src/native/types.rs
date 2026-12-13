@@ -87,17 +87,22 @@ pub struct NativeInitializeParams {
     pub capabilities: Option<NativeClientCapabilities>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSchemaInfo {
-    pub fingerprint: String,
+    /// A diagnostic identifier for the server schema. Fingerprints can differ
+    /// across additive optional-field releases and never qualify an operation.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeInitializeResult {
+    #[serde(default)]
     pub granted_capabilities: Vec<String>,
     pub muse_home: String,
+    #[serde(default)]
     pub schema: NativeSchemaInfo,
 }
 

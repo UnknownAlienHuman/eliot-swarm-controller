@@ -243,34 +243,35 @@ impl EventProcessor {
                 if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
                     return Ok(());
                 }
-                let parked = self.queued_send.as_ref().is_some_and(|send| {
-                    send.native_command_id == notification.command_id
-                        && send.turn_id == notification.turn_id
-                });
-                if !parked {
-                    // Replay, duplicate, or a reclaim for a submit this
-                    // session never parked: idempotent no-op, never a gap.
+                if !self.status.send_queued
+                    || !self.pending_send.as_ref().is_some_and(|send| {
+                        send.binding.native_command_id == notification.command_id
+                            && send.binding.turn_id.as_ref() == Some(&notification.turn_id)
+                    })
+                {
                     return Ok(());
                 }
-                let send = self.queued_send.take().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Muse queued send association disappeared",
-                    )
-                })?;
+                let send = self
+                    .pending_send
+                    .take()
+                    .expect("exact queued input checked");
                 self.status.send_queued = false;
-                self.pending_native_starts.remove(&send.native_command_id);
+                self.status.input = None;
                 // The pre-minted turn never runs and no turn/started or
                 // turn/completed will follow for it: settle the stranded
                 // send through the daemon instead of leaving it
                 // dispatched forever.
                 let session_id = self.status.session_id.as_deref().unwrap_or_default();
-                let native_id =
-                    event_id(session_id, &send.turn_id, &send.turn_id, "turn.unqueued")?;
+                let native_id = event_id(
+                    session_id,
+                    &notification.turn_id,
+                    &notification.turn_id,
+                    "turn.unqueued",
+                )?;
                 self.commit_event(
                     "turn.unqueued",
                     native_id,
-                    json!({"command_id": send.command_id, "turn_id": send.turn_id}),
+                    json!({"command_id": send.binding.command_id, "turn_id": notification.turn_id}),
                 )
                 .await?;
             }

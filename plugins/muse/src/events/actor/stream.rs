@@ -128,15 +128,7 @@ impl EventProcessor {
                 }
             }
             Some(NativeFrame::Notification { method, params }) => {
-                if method == "log/record" && model::signal(&params).is_none() {
-                    return true;
-                }
-                if self.should_buffer(&method, &params) {
-                    self.buffer.push(
-                        BufferedNativeFrame::Notification { method, params },
-                        &mut self.loss_reason,
-                    );
-                } else if let Err(error) = self.process_notification(method.clone(), params).await {
+                if let Err(error) = self.intake_notification(&method, params).await {
                     self.status.source_unknown = true;
                     if !self.gap_reported
                         && !self.writes_blocked
@@ -182,6 +174,45 @@ impl EventProcessor {
         true
     }
 
+    async fn intake_notification(&mut self, method: &str, params: Value) -> Result<()> {
+        if method == "view/gap"
+            && !self.status.view_unavailable
+            && !self.writes_blocked
+            && let Ok(gap) = serde_json::from_value::<crate::native::types::NativeViewGapNotification>(
+                params.clone(),
+            )
+            && self.status.session_id.as_ref() == Some(&gap.session_id)
+            && let Some(events) = self
+                .inbox
+                .await_reply(crate::host::read_view_gap(
+                    &self.native,
+                    &gap,
+                    Instant::now() + EVENT_DEADLINE,
+                ))
+                .await
+        {
+            for event in events {
+                self.intake_fact(event.method, event.params).await?;
+            }
+            return Ok(());
+        }
+        self.intake_fact(method.to_owned(), params).await
+    }
+
+    async fn intake_fact(&mut self, method: String, params: Value) -> Result<()> {
+        if method == "log/record" && model::signal(&params).is_none() {
+            return Ok(());
+        }
+        if self.should_buffer(&method, &params) {
+            self.buffer.push(
+                BufferedNativeFrame::Notification { method, params },
+                &mut self.loss_reason,
+            );
+            return Ok(());
+        }
+        self.process_notification(method, params).await
+    }
+
     pub(super) fn defer_gap(&mut self, reason: impl Into<String>) {
         if self.loss_reason.is_none() {
             self.loss_reason = Some(reason.into());
@@ -211,7 +242,7 @@ impl EventProcessor {
             }
             return params["commandId"]
                 .as_str()
-                .is_some_and(|id| self.pending_native_starts.contains_key(id))
+                .is_some_and(|id| self.pending_command(id))
                 || native_notification_turn_id(params)
                     .is_some_and(|id| self.pending_native_turn_matches(id));
         }
@@ -238,10 +269,13 @@ impl EventProcessor {
     pub(super) fn pending_native_turn_matches(&self, turn_id: &str) -> bool {
         // Before the acknowledgement a fresh MSP turn derives its id from
         // the caller's UUID. The exact acknowledged id supersedes that.
-        self.queued_send.as_ref().map_or_else(
-            || self.pending_native_starts.contains_key(turn_id),
-            |send| send.turn_id == turn_id,
-        )
+        self.pending_send.as_ref().is_some_and(|send| {
+            send.binding.turn_id.as_ref().unwrap_or(&send.binding.native_command_id) == turn_id
+                || self.buffer.iter().any(|frame| matches!(frame,
+                    BufferedNativeFrame::Notification { method, params }
+                    if method == "turn/started" && params["commandId"] == send.binding.native_command_id
+                        && params["turnId"] == turn_id && params["sessionId"].as_str() == self.status.session_id.as_deref()))
+        })
     }
 
     pub(super) async fn ready(

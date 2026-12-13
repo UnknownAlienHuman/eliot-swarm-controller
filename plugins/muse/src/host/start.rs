@@ -10,17 +10,14 @@ use crate::{
     native::{
         NativeLaunch, NativeProcess,
         types::{
-            NativeModelEffortVariants, NativeModelSelection, NativeSession,
-            NativeSessionSetApprovalModeParams, NativeSessionSetApprovalModeResult,
-            NativeSessionSetModelParams, NativeSessionSetModelResult,
-            NativeSessionSetReasoningEffortParams, NativeSessionSetReasoningEffortResult,
-            is_approval_mode, is_contributor_model, is_reasoning_effort_tier,
+            NativeModelSelection, NativeSession, NativeSessionSetApprovalModeParams,
+            NativeSessionSetApprovalModeResult, NativeSessionSetReasoningEffortParams,
+            NativeSessionSetReasoningEffortResult, is_approval_mode, is_reasoning_effort_tier,
         },
     },
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use eliot_plugin::session::ModelSelection;
 use eliot_plugin::{
     AgentStartParams, CommitSink, PeerClient,
     session::{
@@ -241,7 +238,6 @@ pub(super) fn bind_owned_session(
         native,
         native_client,
         events,
-        current_turn: None,
         stop_command_id: None,
         skill_pointer,
         configure_operation_id: None,
@@ -276,29 +272,9 @@ impl MusePlugin {
                 "Muse model/list reported no usable default; use an explicit model",
             )));
         }
-        let selection = requested_model.map(|id| {
-            ModelSelection::new(
-                id,
-                host.catalogue
-                    .models
-                    .iter()
-                    .find(|model| model.model_id == id),
-            )
-        });
-        if let (Some(effort), Some(selection)) = (requested_effort, &selection)
-            && !is_contributor_model(selection.id)
-            && !selection.allows_effort(|entry| match entry.variants.as_ref() {
-                Some(NativeModelEffortVariants::Known(variants)) => {
-                    variants.iter().any(|variant| variant == effort)
-                }
-                _ => true,
-            })
-        {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Muse profile effort is not supported by the exact selected model",
-            ));
-        }
+        let selection = requested_model
+            .map(|id| super::command::select_model(&host.catalogue, id, requested_effort))
+            .transpose()?;
         Ok(InitializedNative {
             effort: requested_effort.map(str::to_owned),
             scope: muse_scope(&initialized.muse_home),
@@ -381,46 +357,17 @@ impl MusePlugin {
         // its stored route alone. Repair the contributor route for sessions
         // created before #949, which can retain the ID with no profile.
         if let Some(model) = selection {
-            let model_command = new_command_id();
-            let model_params = NativeSessionSetModelParams {
-                command_id: model_command.clone(),
-                session_id: native_session.session_id.clone(),
-                model,
-            };
-            let model_value = serde_json::to_value(model_params).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Muse session/setModel params could not be encoded",
-                )
-            })?;
-            let model_response = session
-                .native_client
-                .call(
-                    "session/setModel",
-                    model_value,
+            session
+                .set_model(
+                    &native_session.session_id,
+                    model,
                     Instant::now() + RPC_TIMEOUT,
                 )
                 .await
-                .map_err(|error| {
-                    if error.code == ErrorCode::NativeRejected {
-                        error.with_where("plugin.muse.start.set_model")
-                    } else {
-                        error
-                    }
+                .map_err(|error| match error.code {
+                    ErrorCode::NativeRejected => error.with_where("plugin.muse.start.set_model"),
+                    _ => error,
                 })?;
-            let model_ack: NativeSessionSetModelResult = serde_json::from_value(model_response)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "Muse session/setModel ack did not match the 1.4 schema",
-                    )
-                })?;
-            if model_ack.command_id != model_command || model_ack.status != "accepted" {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "Muse session/setModel did not acknowledge the exact submitted command",
-                ));
-            }
             return Ok(true);
         }
 

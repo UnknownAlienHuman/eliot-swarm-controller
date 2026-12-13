@@ -117,6 +117,14 @@ impl TaskSource {
         &self.0.scope
     }
 
+    pub(super) async fn input_operation(
+        &self,
+        scope: &CommandScope,
+        raw: &Value,
+    ) -> Result<String> {
+        self.0.journal.task_input_operation(scope, raw).await
+    }
+
     pub(super) fn start_turn_clock(&self) -> Result<()> {
         let mut started_at = self.0.turn_started_at.lock().map_err(|_| {
             Error::new(

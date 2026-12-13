@@ -163,16 +163,6 @@ impl MusePlugin {
         }
         let native =
             json!({"native_scope": result["native_scope"], "native_ref": result["native_ref"]});
-        self.task
-            .as_mut()
-            .expect("Task scope was reserved before native start")
-            .bind_native_session(
-                native["native_scope"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                native["native_ref"].as_str().unwrap_or_default().to_owned(),
-            );
         self.start_response = Some(native.clone());
         Ok(native)
     }
@@ -1042,84 +1032,92 @@ async fn verify_task_workspace_user_shell(
         ));
     }
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let page: NativeViewPageResult = serde_json::from_value(
-            client
-                .call(
-                    "view/page",
-                    serde_json::to_value(NativeViewPageParams {
-                        session_id: session_id.to_owned(),
-                        limit: 64,
-                        direction: Some("backward".to_owned()),
-                        cursor: None,
-                    })
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "Muse workspace proof page params could not be encoded",
-                        )
-                    })?,
-                    deadline,
-                )
-                .await?,
-        )
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Muse workspace proof page was invalid",
+    use eliot_plugin::retry::{RetryOperation, poll_idempotent};
+    use std::ops::ControlFlow;
+    // Poll only the read. The userShell command above is never retried.
+    poll_idempotent(RetryOperation::ReadinessPoll, deadline, async || {
+        let result: Result<Option<()>> = async {
+            let page: NativeViewPageResult = serde_json::from_value(
+                client
+                    .call(
+                        "view/page",
+                        serde_json::to_value(NativeViewPageParams {
+                            session_id: session_id.to_owned(),
+                            limit: 64,
+                            direction: Some("backward".to_owned()),
+                            cursor: None,
+                        })
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorCode::Internal,
+                                "Muse workspace proof page params could not be encoded",
+                            )
+                        })?,
+                        deadline,
+                    )
+                    .await?,
             )
-        })?;
-        for event in page
-            .events
-            .iter()
-            .filter(|event| event.method == "item/completed")
-        {
-            let params = &event.params;
-            if params.get("sessionId").and_then(Value::as_str) != Some(session_id)
-                || params.pointer("/item/commandId").and_then(Value::as_str)
-                    != Some(command_id.as_str())
-            {
-                continue;
-            }
-            let item = params.get("item").ok_or_else(|| {
+            .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeReadback,
-                    "Muse workspace proof completion omitted its item",
+                    "Muse workspace proof page was invalid",
                 )
             })?;
-            let output = item
-                .get("visibleOutput")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
+            for event in page
+                .events
+                .iter()
+                .filter(|event| event.method == "item/completed")
+            {
+                let params = &event.params;
+                if params.get("sessionId").and_then(Value::as_str) != Some(session_id)
+                    || params.pointer("/item/commandId").and_then(Value::as_str)
+                        != Some(command_id.as_str())
+                {
+                    continue;
+                }
+                let item = params.get("item").ok_or_else(|| {
                     Error::new(
                         ErrorCode::NativeReadback,
-                        "Muse workspace proof completion omitted its output",
+                        "Muse workspace proof completion omitted its item",
                     )
                 })?;
-            if item.get("kind").and_then(Value::as_str) != Some("userShell")
-                || item.get("status").and_then(Value::as_str) != Some("completed")
-                || item.get("turnId") != Some(&Value::Null)
-                || item.get("commandText").and_then(Value::as_str) != Some(COMMAND)
-                || item.get("exitCode").and_then(Value::as_i64) != Some(0)
-                || output.len() > OUTPUT_LIMIT
-                || !paths_equal(Path::new(output.trim()), workspace)
-            {
-                return Err(Error::new(
-                    ErrorCode::NativeReadback,
-                    "Muse did not prove the adopted session working directory",
-                ));
+                let output = item
+                    .get("visibleOutput")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse workspace proof completion omitted its output",
+                        )
+                    })?;
+                if item.get("kind").and_then(Value::as_str) != Some("userShell")
+                    || item.get("status").and_then(Value::as_str) != Some("completed")
+                    || item.get("turnId") != Some(&Value::Null)
+                    || item.get("commandText").and_then(Value::as_str) != Some(COMMAND)
+                    || item.get("exitCode").and_then(Value::as_i64) != Some(0)
+                    || output.len() > OUTPUT_LIMIT
+                    || !paths_equal(Path::new(output.trim()), workspace)
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse did not prove the adopted session working directory",
+                    ));
+                }
+                return Ok(Some(()));
             }
-            return Ok(());
+            Ok(None)
         }
-        if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorCode::NativeReadback,
-                "Muse workspace proof command did not complete before its deadline",
-            ));
-        }
-        eliot_plugin::retry::wait_until(Some(
-            Instant::now() + std::time::Duration::from_millis(100),
-        ))
         .await;
-    }
+        match result {
+            Ok(None) => ControlFlow::Continue(()),
+            result => ControlFlow::Break(result.map(|_| ())),
+        }
+    })
+    .await
+    .unwrap_or_else(|| {
+        Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Muse workspace proof command did not complete before its deadline",
+        ))
+    })
 }

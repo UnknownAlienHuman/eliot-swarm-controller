@@ -11,7 +11,7 @@ mod turns;
 
 use super::{model, task};
 use handle::Control;
-pub(crate) use handle::{EventConfig, EventHandle, SendAssociation, spawn};
+pub(crate) use handle::{EventConfig, EventHandle, InputBinding, SendAssociation, spawn};
 pub(crate) use turns::turn_native_error;
 
 use eliot_core::ErrorCode;
@@ -107,9 +107,9 @@ pub(crate) struct EventStatus {
     pub session_id: Option<String>,
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
-    /// A send sits parked in `queued_send`: native owns the input but its
-    /// turn has not started. Idle gates (compact, configure, interrupt)
-    /// must treat this as non-idle even though no turn is active.
+    /// Latest MSP association. Only source intake can fill in a started turn.
+    pub input: Option<InputBinding>,
+    /// A queued or unconfirmed write occupies the single native input slot.
     pub send_queued: bool,
     /// The retained generation's `unknown` turn id, when a resume continues
     /// it. Its late native facts name expected history: they are gapped,
@@ -397,8 +397,7 @@ struct EventProcessor {
     session_expected_model: Option<String>,
     status: EventStatus,
     buffer: EarlyEventBuffer<BufferedNativeFrame>,
-    pending_native_starts: HashMap<String, String>,
-    queued_send: Option<SendAssociation>,
+    pending_send: Option<SendAssociation>,
     uncertain_native_starts: HashSet<String>,
     uncertain_native_turns: HashSet<String>,
     active_native_command_id: Option<String>,
@@ -534,8 +533,7 @@ impl EventProcessor {
             session_expected_model: None,
             status: EventStatus::default(),
             buffer: EarlyEventBuffer::new(),
-            pending_native_starts: HashMap::new(),
-            queued_send: None,
+            pending_send: None,
             uncertain_native_starts: HashSet::new(),
             uncertain_native_turns: HashSet::new(),
             active_native_command_id: None,
@@ -580,10 +578,6 @@ impl EventProcessor {
             Control::RetainUnknownTurn { turn_id, reply } => {
                 self.status.retained_unknown_turn = Some(turn_id);
                 let _ = reply.send(());
-                true
-            }
-            Control::RetainedTurnStart(turn_id) => {
-                self.observed_turn_starts.insert(turn_id);
                 true
             }
             Control::ViewReadback {
@@ -633,21 +627,19 @@ impl EventProcessor {
                 true
             }
             Control::AssociateTurn {
-                send,
+                native_command_id,
+                turn_id,
                 queued,
                 reply,
             } => {
-                let result = self.accept_send_association(send, queued).await;
+                let result = self
+                    .accept_send_association(&native_command_id, turn_id, queued)
+                    .await;
                 let _ = reply.send(result);
                 true
             }
-            Control::ExpectTurnStart {
-                command_id,
-                native_command_id,
-                reply,
-            } => {
-                let result = self.expect_turn_start(command_id, native_command_id);
-                let _ = reply.send(result);
+            Control::ExpectTurnStart { send, reply } => {
+                let _ = reply.send(self.expect_turn_start(send));
                 true
             }
             Control::RejectTurnStart {

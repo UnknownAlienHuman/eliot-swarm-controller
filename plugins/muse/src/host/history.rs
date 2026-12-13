@@ -80,29 +80,81 @@ pub(super) async fn read_start_by_command(
     if Instant::now() >= deadline {
         return None;
     }
-    let page = read_view_page(client, session_id, "backward", None, Some(deadline))
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    for _ in 0..MAX_VIEW_PAGES {
+        let page = read_view_page(client, session_id, "backward", cursor, Some(deadline))
+            .await
+            .ok()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        for event in page
+            .events
+            .into_iter()
+            .filter(|event| event.method == "turn/started")
+        {
+            let Ok(start) = serde_json::from_value::<NativeTurnStartedNotification>(event.params)
+            else {
+                continue;
+            };
+            if start.session_id == session_id
+                && start.command_id == command_id
+                && !start.turn_id.trim().is_empty()
+            {
+                return (Instant::now() < deadline).then_some(start.turn_id);
+            }
+        }
+        cursor = Some(
+            page.next_cursor
+                .filter(|next| !next.is_empty() && seen.insert(next.clone()))?,
+        );
+    }
+    None
+}
+
+/// A delivery gap has exclusive, opaque bounds. Admit a contiguous range
+/// only after seeing the live successor. Never guess a numeric cursor.
+pub(crate) async fn read_view_gap(
+    client: &NativeClient,
+    gap: &crate::native::types::NativeViewGapNotification,
+    deadline: Instant,
+) -> Option<Vec<NativeUnframedViewEvent>> {
+    if gap.after.trim().is_empty() || gap.next.trim().is_empty() || gap.after == gap.next {
+        return None;
+    }
+    let mut cursor = gap.after.clone();
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for _ in 0..MAX_VIEW_PAGES {
+        if !seen.insert(cursor.clone()) || Instant::now() >= deadline {
+            return None;
+        }
+        let page = read_view_page(
+            client,
+            &gap.session_id,
+            "forward",
+            Some(cursor),
+            Some(deadline),
+        )
         .await
         .ok()?;
-    let turn = page
-        .events
-        .into_iter()
-        .filter(|event| event.method == "turn/started")
-        .filter_map(|event| {
-            serde_json::from_value::<NativeTurnStartedNotification>(event.params).ok()
-        })
-        .find(|event| {
-            event.session_id == session_id
-                && event.command_id == command_id
-                && !event.turn_id.trim().is_empty()
-        })
-        .map(|event| event.turn_id);
-    // A matching frame observed after the current readback deadline cannot
-    // settle this attempt.
-    if Instant::now() >= deadline {
-        None
-    } else {
-        turn
+        for event in page.events {
+            if event.params["sessionId"] != gap.session_id || event.method == "view/gap" {
+                return None;
+            }
+            let at = event.params["viewCursor"].as_str()?;
+            if at == gap.next {
+                return (Instant::now() < deadline).then_some(missing);
+            }
+            if at.trim().is_empty() || at == gap.after {
+                return None;
+            }
+            missing.push(event);
+        }
+        cursor = page.next_cursor.filter(|id| !id.is_empty())?;
     }
+    None
 }
 
 async fn read_view_page(

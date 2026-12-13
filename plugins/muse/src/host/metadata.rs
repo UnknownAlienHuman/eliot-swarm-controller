@@ -106,17 +106,16 @@ impl MusePlugin {
                         "Muse initialize response was invalid",
                     )
                 })?;
-            if identity.schema.fingerprint.trim().is_empty()
-                || identity_value
-                    .pointer("/serverInfo/version")
-                    .and_then(Value::as_str)
-                    != Some("1.4.25")
-                || identity_value
-                    .get("sessionDurability")
-                    .and_then(Value::as_str)
-                    != Some("durable")
-                || muse_scope(&identity.muse_home) != request.native_scope
-            {
+            let release_qualified = identity_value
+                .pointer("/serverInfo/version")
+                .and_then(Value::as_str)
+                == Some("1.4.25");
+            let durable_protocol = identity_value
+                .get("sessionDurability")
+                .and_then(Value::as_str)
+                == Some("durable");
+            let native_scope_matches = muse_scope(&identity.muse_home) == request.native_scope;
+            if !release_qualified || !durable_protocol || !native_scope_matches {
                 return Err(Error::new(
                     ErrorCode::NativeScopeUnverified,
                     "Muse history reader did not prove the retained native scope and durable protocol",
@@ -304,23 +303,26 @@ impl MusePlugin {
                             "Muse initialize response was invalid",
                         )
                     })?;
-                if identity.schema.fingerprint.trim().is_empty()
-                    || identity_value
-                        .pointer("/serverInfo/version")
-                        .and_then(Value::as_str)
-                        != Some("1.4.25")
-                    || identity_value
-                        .get("experimentalApi")
-                        .and_then(Value::as_bool)
-                        != Some(true)
-                    || identity_value
-                        .get("sessionDurability")
-                        .and_then(Value::as_str)
-                        != Some("durable")
-                    || !identity
-                        .granted_capabilities
-                        .iter()
-                        .any(|capability| capability == "userShell")
+                let release_qualified = identity_value
+                    .pointer("/serverInfo/version")
+                    .and_then(Value::as_str)
+                    == Some("1.4.25");
+                let experimental_api_enabled = identity_value
+                    .get("experimentalApi")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let durable_protocol = identity_value
+                    .get("sessionDurability")
+                    .and_then(Value::as_str)
+                    == Some("durable");
+                let user_shell_granted = identity
+                    .granted_capabilities
+                    .iter()
+                    .any(|capability| capability == "userShell");
+                if !release_qualified
+                    || !experimental_api_enabled
+                    || !durable_protocol
+                    || !user_shell_granted
                 {
                     return Err(Error::new(
                         ErrorCode::Unsupported,

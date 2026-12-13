@@ -178,12 +178,12 @@ impl EventProcessor {
             && let Some(sample) = notification.usage.as_ref().and_then(turn_usage_from_native)
             && let Some(usage) = if self.status.active_turn_id.as_deref() == Some(turn_id) {
                 Some(&mut self.turn_completion_usage)
-            } else if !self.pending_native_starts.is_empty()
-                && self
-                    .queued_send
-                    .as_ref()
-                    .is_none_or(|send| send.turn_id == turn_id)
-            {
+            } else if self.pending_send.as_ref().is_some_and(|send| {
+                send.binding
+                    .turn_id
+                    .as_deref()
+                    .is_none_or(|id| id == turn_id)
+            }) {
                 // A pre-ack sample carries only turnId. Hold its native
                 // identity until the acknowledgement can prove the join.
                 Some(&mut self.pending_completion_usage)

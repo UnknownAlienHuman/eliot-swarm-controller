@@ -1,5 +1,5 @@
 use super::*;
-use crate::events::{EventStatus, SendAssociation};
+use crate::events::{EventStatus, InputBinding, SendAssociation};
 use crate::native::types::{NativeTurnStartParams, NativeTurnStartResult};
 use eliot_plugin::session::with_claimed_context;
 
@@ -67,7 +67,7 @@ impl MusePlugin {
     pub(super) async fn send_command(
         &mut self,
         params: AgentCommandParams,
-        task_send: Option<task::TaskInputSend<'_>>,
+        task_send: Option<eliot_core::TaskAttemptInitialSendParams>,
         deadline: Instant,
     ) -> Result<Value> {
         let session = self
@@ -120,72 +120,58 @@ impl MusePlugin {
             .session_id
             .clone()
             .ok_or_else(|| Error::new(ErrorCode::Unknown, "Muse session identity is unresolved"))?;
-        let mut event_status = match session
+        let observed = session
             .events
-            .view_readback_at(session_id, None, proof_deadline)
-            .await
-        {
-            Ok(status) => status,
-            Err(_) => match Self::reprove_idle_send_gate(session, proof_deadline).await {
-                Some(status) => status,
-                None => {
+            .view_readback_at(session_id.clone(), None, proof_deadline)
+            .await;
+        if let Ok(status) = &observed {
+            if let Some(reason) = active_model_mismatch(status) {
+                return Ok(rejected_control(reason));
+            }
+            if let Some(reason) = status.failure.as_deref()
+                && !crate::events::is_view_related_failure(reason)
+            {
+                return Ok(rejected_control(&format!(
+                    "{reason}; turn/start was not dispatched"
+                )));
+            }
+        }
+        // At most one bounded idle proof for a stale view or terminal latch.
+        let status = match observed {
+            Ok(status)
+                if !status.needs_idle_proof
+                    && status.failure.is_none()
+                    && status.active_command_id.is_none() =>
+            {
+                status
+            }
+            _ => match Self::reprove_idle_send_gate(session, proof_deadline).await {
+                Some(status)
+                    if status.failure.is_none()
+                        && !status.view_unavailable
+                        && !status.needs_idle_proof
+                        && status.active_command_id.is_none() =>
+                {
+                    status
+                }
+                _ => {
                     return Ok(rejected_control(
-                        "Muse native observation is unresolved; turn/start was not dispatched. Restart the Agent on the same worktree to continue.",
+                        "Muse could not prove the native session idle; turn/start was not dispatched.",
                     ));
                 }
             },
         };
-        if let Some(reason) = active_model_mismatch(&event_status) {
-            return Ok(rejected_control(reason));
-        }
-        // k167b: a readback-settled terminal keeps the send gate until the
-        // owned session proves idle with a fresh `session/read`, even when
-        // the actor readback itself succeeded.
-        if event_status.needs_idle_proof {
-            match Self::reprove_idle_send_gate(session, proof_deadline).await {
-                Some(fresh)
-                    if !fresh.needs_idle_proof
-                        && fresh.failure.is_none()
-                        && !fresh.view_unavailable =>
-                {
-                    event_status = fresh;
-                }
-                _ => {
-                    return Ok(rejected_control(
-                        "Muse native observation is unresolved after a terminal; turn/start was not dispatched. Restart the Agent on the same worktree to continue.",
-                    ));
-                }
-            }
-        }
-        if let Some(reason) = event_status.failure.clone() {
-            if !crate::events::is_view_related_failure(&reason) {
-                return Ok(rejected_control(&format!(
-                    "{reason}; turn/start was not dispatched. Restart the Agent on the same worktree to continue when the source stays unresolved."
-                )));
-            }
-            match Self::reprove_idle_send_gate(session, proof_deadline).await {
-                Some(fresh)
-                    if fresh.failure.is_none()
-                        && !fresh.view_unavailable
-                        && !fresh.needs_idle_proof =>
-                {
-                    event_status = fresh;
-                }
-                _ => {
-                    return Ok(rejected_control(&format!(
-                        "{reason}; turn/start was not dispatched. Restart the Agent on the same worktree to continue when the source stays unresolved."
-                    )));
-                }
-            }
-        }
-        if event_status.active_command_id.is_some()
-            && Self::reprove_idle_send_gate(session, proof_deadline)
-                .await
-                .is_none()
-        {
+        if status.send_queued {
             return Ok(rejected_control(
-                "Muse could not prove the native session idle; turn/start was not dispatched.",
+                "Muse is still awaiting the previous native turn start",
             ));
+        }
+        if status
+            .input
+            .as_ref()
+            .is_some_and(|input| input.turn_id.is_some())
+        {
+            session.skill_pointer = None;
         }
         // Never dispatch once the rejection reserve is spent: without room
         // to return the outcome the caller settles `unknown` past a
@@ -205,14 +191,15 @@ impl MusePlugin {
         // fresh turn this derives the turn id, and the ack authoritatively
         // confirms it. A lost reply leaves the outcome unknown; the input is
         // never written a second time under another id.
-        let (native_command_id, corrections, correction_texts, input_scope) = match task_send {
-            Some(send) => (
-                send.input.native_command_id.clone(),
-                send.input.corrections.clone(),
-                send.correction_texts,
-                Some(send.input.scope.clone()),
+        let native_command_id = new_command_id();
+        let (corrections, correction_texts, input_scope, previous_turn_id) = match task_send {
+            Some(input) => (
+                input.corrections,
+                input.correction_texts,
+                Some(input.scope),
+                input.previous_turn_id,
             ),
-            None => (new_command_id(), None, Vec::new(), None),
+            None => (None, Vec::new(), None, None),
         };
         // A retained `configure` effort overlay rides the per-turn field
         // the installed schema accepts; without one the frozen session
@@ -234,34 +221,12 @@ impl MusePlugin {
             // Store can resolve a configure through readback after the
             // setter's reply was lost. Refresh our session selector from
             // that same native evidence before admitting another input.
-            let selected = read_owned_session_value(
-                &session.native_client,
-                session.session_id.as_deref().unwrap_or_default(),
-                proof_deadline,
-            )
-            .await;
-            if selected
-                .as_ref()
-                .ok()
-                .and_then(|session| session.pointer("/session/modelId"))
-                .and_then(Value::as_str)
-                != Some(model)
-            {
-                return Ok(rejected_control(
-                    "Muse session/read did not confirm the accepted model for this input",
-                ));
-            }
-            if session
-                .events
-                .remember_expected_model(model.to_owned())
+            if let Err(error) = session
+                .confirm_idle_model(&session_id, model, proof_deadline)
                 .await
-                .is_err()
             {
-                return Ok(rejected_control(
-                    "Muse could not record the confirmed model before turn/start",
-                ));
+                return Ok(rejected_control(&error.message));
             }
-            session.expected_model = Some(model.to_owned());
         }
         let effort = params
             .effort_override
@@ -277,9 +242,7 @@ impl MusePlugin {
             .flatten();
         let turn_params = Self::turn_start_params(
             native_command_id.clone(),
-            session.session_id.clone().ok_or_else(|| {
-                Error::new(ErrorCode::Unknown, "Muse session identity is unresolved")
-            })?,
+            session_id.clone(),
             std::iter::once(combined)
                 .chain(correction_texts)
                 .map(|text| NativeTurnInputPart {
@@ -297,7 +260,18 @@ impl MusePlugin {
         })?;
         if session
             .events
-            .expect_turn_start(command_id.clone(), native_command_id.clone())
+            .expect_turn_start(SendAssociation {
+                binding: InputBinding {
+                    command_id,
+                    native_command_id: native_command_id.clone(),
+                    input_scope,
+                    previous_turn_id,
+                    turn_id: None,
+                },
+                context: params.context,
+                effort: sent_effort,
+                corrections,
+            })
             .await
             .is_err()
         {
@@ -315,169 +289,110 @@ impl MusePlugin {
                 deadline - std::time::Duration::from_secs(3),
             )
             .await;
-        let response = match response {
-            Ok(value) => value,
-            Err(error) if native_no_write(error.code.as_str()) => {
-                let _ = session
-                    .events
-                    .reject_turn_start(native_command_id.clone())
-                    .await;
-                return Ok(rejected_control("Muse turn/start was not dispatched"));
+        let (turn_id, queued) = match response {
+            Err(error)
+                if native_no_write(error.code.as_str())
+                    || error.code == ErrorCode::NativeRejected =>
+            {
+                session.events.reject_turn_start(native_command_id).await?;
+                return Ok(rejected_control(&format!(
+                    "Muse turn/start was not dispatched ({})",
+                    error.code
+                )));
             }
-            Err(error) if error.code == ErrorCode::NativeRejected => {
-                let _ = session
-                    .events
-                    .reject_turn_start(native_command_id.clone())
-                    .await;
-                return Ok(rejected_control("Muse rejected turn/start"));
-            }
-            Err(error) if error.code == ErrorCode::FrameTooLarge => {
-                let _ = session
-                    .events
-                    .reject_turn_start(native_command_id.clone())
-                    .await;
-                return Ok(rejected_control(
-                    "Muse turn/start frame exceeded the native transport bound before dispatch",
-                ));
-            }
-            Err(error) => {
-                let observed = match session.session_id.as_deref() {
-                    Some(session_id) => {
-                        read_start_by_command(
-                            &session.native_client,
-                            session_id,
-                            &native_command_id,
-                            deadline,
-                        )
-                        .await
-                    }
-                    None => None,
-                };
-                if let Some(turn) = observed {
-                    return Self::associate_sent_turn(
-                        session,
-                        SendAssociation {
-                            command_id,
-                            native_command_id,
-                            turn_id: turn,
-                            context: params.context,
-                            effort: sent_effort,
-                            corrections,
-                            input_scope,
-                        },
-                        false,
-                        params.config_revision,
-                        effort,
-                    )
-                    .await;
-                }
-                let _ = session
-                    .events
-                    .unknown_turn_start(native_command_id.clone())
-                    .await;
-                session.phase = SessionPhase::Unknown;
-                return Err(contextual_error(
-                    error,
-                    ErrorCode::Unknown,
-                    "Muse turn/start may have applied; exact readback could not prove it and the input will not be repeated",
-                ));
-            }
-        };
-        // The ack is authoritative: take the turn id from it, verify it echoes
-        // the exact submitted command, and accept only a started or queued
-        // disposition.
-        let started: NativeTurnStartResult =
-            match serde_json::from_value::<NativeTurnStartResult>(response) {
+            Ok(value) => match serde_json::from_value::<NativeTurnStartResult>(value) {
                 Ok(started)
                     if started.command_id == native_command_id
                         && !started.turn_id.trim().is_empty()
                         && matches!(started.disposition.as_str(), "started" | "queued")
                         && started.status == "accepted" =>
                 {
-                    started
-                }
-                Ok(steered)
-                    if steered.command_id == native_command_id
-                        && steered.disposition.as_str() == "steered" =>
-                {
-                    // A steered disposition means this input joined a live turn
-                    // it did not create. PR1 holds single-flight and cannot
-                    // associate that input exactly, so the command and the
-                    // session latch unknown; the input is never resubmitted.
-                    let _ = session
-                        .events
-                        .unknown_turn_start(native_command_id.clone())
-                        .await;
-                    session.phase = SessionPhase::Unknown;
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Muse turn/start steered the input into a turn it did not create",
-                    ));
+                    (Some(started.turn_id), started.disposition == "queued")
                 }
                 _ => {
-                    let _ = session
-                        .events
-                        .unknown_turn_start(native_command_id.clone())
-                        .await;
+                    // An ambiguous disposition (including steer) cannot bind a new turn.
+                    let _ = session.events.unknown_turn_start(native_command_id).await;
                     session.phase = SessionPhase::Unknown;
                     return Err(Error::new(
                         ErrorCode::Unknown,
-                        "Muse turn/start returned no exact turn identity",
+                        "Muse turn/start returned no exact new turn identity",
                     ));
                 }
-            };
-        Self::associate_sent_turn(
-            session,
-            SendAssociation {
-                command_id,
-                native_command_id,
-                turn_id: started.turn_id,
-                context: params.context,
-                effort: sent_effort,
-                corrections,
-                input_scope,
             },
-            started.disposition == "queued",
-            params.config_revision,
-            effort,
-        )
-        .await
-    }
-
-    async fn associate_sent_turn(
-        session: &mut AgentSession,
-        send: SendAssociation,
-        native_queued: bool,
-        config_revision: Option<i64>,
-        effort: Option<String>,
-    ) -> Result<Value> {
-        let native_command_id = send.native_command_id.clone();
-        let turn_id = send.turn_id.clone();
-        session.current_turn = Some((send.command_id.clone(), turn_id.clone()));
-        let associated = match session.events.associate_turn(send, native_queued).await {
-            Ok(associated) => associated,
             Err(_) => {
-                let _ = session.events.unknown_turn_start(native_command_id).await;
+                let turn = read_start_by_command(
+                    &session.native_client,
+                    &session_id,
+                    &native_command_id,
+                    deadline,
+                )
+                .await;
+                (turn, false)
+            }
+        };
+        // A lost ACK leaves the original association in the event actor.
+        // A later exact turn/started or bounded view read uses the same intake.
+        let associated = match session
+            .events
+            .associate_turn(native_command_id, turn_id.clone(), queued)
+            .await
+        {
+            Ok(turn) => turn,
+            Err(error) => {
                 session.phase = SessionPhase::Unknown;
-                return Err(Error::new(
+                return Err(contextual_error(
+                    error,
                     ErrorCode::Unknown,
-                    "Muse turn was accepted but its exact turn association was not retained",
+                    "Muse native turn association was not retained",
                 ));
             }
         };
-        // The first turn carrying the skill text is now accepted and
-        // acknowledged: later turns send plain input.
+        let state = if associated.is_some() {
+            "applied"
+        } else {
+            "queued"
+        };
+        let Some(turn_id) = associated.or(turn_id) else {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse turn/start awaits exact native evidence and will not be repeated",
+            ));
+        };
         session.skill_pointer = None;
-        // Echo what the native request carried when a `configure` overlay
-        // applied, so the settled outcome reads back the effective values
-        // alongside the native turn association. Unchanged without one.
-        let state = if associated { "applied" } else { "queued" };
-        let mut result = json!({"state": state, "turn_id": turn_id});
-        if let Some(revision) = config_revision {
+        let mut result = json!({"state":state, "turn_id":turn_id});
+        if let Some(revision) = params.config_revision {
             result["config_revision"] = json!(revision);
             result["effort"] = json!(effort);
         }
         Ok(result)
+    }
+}
+
+impl AgentSession {
+    pub(super) async fn read_input(
+        &self,
+        input: &InputBinding,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
+        if input.turn_id.is_some() {
+            return Ok(input.turn_id.clone());
+        }
+        let Some(session_id) = self.session_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(turn) = read_start_by_command(
+            &self.native_client,
+            session_id,
+            &input.native_command_id,
+            deadline,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        self.events
+            .associate_turn(input.native_command_id.clone(), Some(turn), false)
+            .await
     }
 }
 

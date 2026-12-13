@@ -50,13 +50,19 @@ impl MusePlugin {
         let event_status = session.events.status();
         // Store binds an explicit turn. The one current native binding
         // covers readback if the association acknowledgement was lost.
-        let turn_id = params.turn_id.clone().or_else(|| {
+        let turn_id = if params.turn_id.is_some() {
+            params.turn_id.clone()
+        } else if let Some(input) = event_status
+            .input
+            .as_ref()
+            .filter(|input| input.command_id == params.command_id)
+        {
             session
-                .current_turn
-                .as_ref()
-                .filter(|(command, _)| command == &params.command_id)
-                .map(|(_, turn)| turn.clone())
-        });
+                .read_input(input, Instant::now() + RPC_TIMEOUT)
+                .await?
+        } else {
+            None
+        };
         if turn_id.is_none()
             && session.start_command_id != params.command_id
             && session.stop_command_id.as_deref() != Some(params.command_id.as_str())
@@ -103,6 +109,15 @@ async fn read_live_snapshot(
             );
         }
     };
+    if session.configure_operation_id.as_deref() == Some(&params.command_id)
+        && !crate::events::session_read_proves_idle(&raw, session_id)
+    {
+        return view_unknown_snapshot(
+            session,
+            params,
+            "Muse configure readback requires exact idle session evidence",
+        );
+    }
     let explicit_idle = raw.pointer("/session/activeTurnId") == Some(&Value::Null);
     let readback: NativeSessionReadResult = serde_json::from_value(raw).map_err(|_| {
         Error::new(
@@ -130,11 +145,11 @@ async fn read_live_snapshot(
         {
             Some(last_turn.command_id.clone())
         } else {
-            session
-                .current_turn
+            event_status
+                .input
                 .as_ref()
-                .filter(|(_, retained_turn_id)| retained_turn_id == turn_id)
-                .map(|(command_id, _)| Some(command_id.clone()))
+                .filter(|input| input.turn_id.as_deref() == Some(turn_id))
+                .map(|input| Some(input.command_id.clone()))
         };
         let command_id = match retained_command_id {
             Some(Some(command_id)) if command_id == params.command_id => Some(command_id),
