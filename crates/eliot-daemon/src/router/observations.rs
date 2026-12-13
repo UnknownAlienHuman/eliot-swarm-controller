@@ -492,7 +492,7 @@ impl Router {
                 Some(&error),
             );
         }
-        if let Err(error) = self.reconcile_historical_turn_evidence(None).await {
+        if let Err(error) = self.reconcile_historical_turn_evidence().await {
             crate::logging::record(
                 &policy,
                 "daemon.turn_history_reconciliation_failed",

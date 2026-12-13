@@ -90,40 +90,31 @@ async fn run_cleanup_inventory_discovery(
     Ok(())
 }
 
-/// Give each bounded readback page its own worker rather than making it
-/// delay command or workspace reconciliation.
+/// Run a full pass independently of command and workspace reconciliation.
 async fn run_historical_turn_reconciliation(
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut after = None;
-    loop {
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-        match router
-            .reconcile_historical_turn_evidence(after.as_ref())
-            .await
-        {
-            Ok(next) => after = next,
-            Err(error) => logging::record(
+    while !*shutdown.borrow() {
+        let result = tokio::select! {
+            result = router.reconcile_historical_turn_evidence() => result,
+            _ = shutdown.changed() => return Ok(()),
+        };
+        if let Err(error) = result {
+            logging::record(
                 &policy,
                 "daemon.turn_history_reconciliation_failed",
                 &[],
                 Some(&error),
-            ),
+            );
         }
-        let delay = if after.is_some() {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_secs(300)
-        };
         tokio::select! {
-            _ = tokio::time::sleep_until(tokio::time::Instant::now() + delay) => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(300)) => {}
             _ = shutdown.changed() => return Ok(()),
         }
     }
+    Ok(())
 }
 
 /// Maintain post-update checks and retry cleanup before admitting new work.

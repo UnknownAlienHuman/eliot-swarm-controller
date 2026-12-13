@@ -2,9 +2,8 @@
 //! `lost` or `stopped` keeps its reservation until a later daemon verifies,
 //! outside the Store lock, that its custody closed.
 //!
-//! Neither startup nor rechecks ever hold the whole unresolved fleet: one
-//! pass reads one Store page at a time with a cursor and reconciles each page
-//! in bounded batches, so resident memory stays proportional to one batch.
+//! Store pages bound the read under the writer lock. A generation can finish
+//! as soon as its own probe and any required retirement have settled.
 
 use crate::{
     bus::Bus, config::OnRestart, logging, platform::RestartCustody, restart_capacity,
@@ -18,127 +17,121 @@ const FAST_RECHECK: Duration = Duration::from_secs(2);
 const FAST_RECHECK_WINDOW: Duration = Duration::from_secs(30);
 const RETAINED_RECHECK: Duration = Duration::from_secs(60);
 
-/// Generations reconciled per batch. Below the Store page size so one page
-/// fans out to several batches; the fleet is never materialized.
-const RECONCILE_BATCH_SIZE: usize = 32;
-
-/// Outcome of one bounded pass over the retained fleet.
+/// Outcome of one pass over the retained fleet.
 #[derive(Debug, Default)]
 pub(super) struct PassReport {
-    /// Retained generations observed across every page.
     pub(super) processed: usize,
-    /// Batches reconciled.
+    /// Store read batches, independent of the number of probes in flight.
     pub(super) batches: usize,
-    /// Largest batch held at once; never exceeds [`RECONCILE_BATCH_SIZE`].
     pub(super) max_batch: usize,
-    /// Generations still unresolved at the end of the pass.
     pub(super) retained: usize,
 }
 
-/// First startup pass: page through every retained generation with a cursor
-/// and reconcile each page in bounded batches. Call before IPC bind, so that
-/// no generation started by this daemon can be among them.
+/// The first pass must settle before IPC bind and startup recovery binding.
 pub(super) async fn reconcile_first_pass(context: &Reconcile) -> Result<PassReport> {
     reconcile_pass(context, true).await
 }
 
 async fn reconcile_pass(context: &Reconcile, first_pass: bool) -> Result<PassReport> {
+    let mut probes = tokio::task::JoinSet::new();
     let mut report = PassReport::default();
     let mut after: Option<String> = None;
-    loop {
+    let scan = loop {
         let page = {
             let store = context.store.lock().await;
-            store.restart_retained_generations(after.as_deref())?
+            store.restart_retained_generations(after.as_deref())
         };
-        if page.is_empty() {
-            break;
-        }
+        let page = match page {
+            Ok(page) if page.is_empty() => break Ok(()),
+            Ok(page) => page,
+            Err(error) => break Err(error),
+        };
         after = page.last().map(|generation| generation.agent.clone());
         report.processed += page.len();
-        for batch in page.chunks(RECONCILE_BATCH_SIZE) {
-            report.batches += 1;
-            report.max_batch = report.max_batch.max(batch.len());
-            report.retained += reconcile(context, batch.to_vec(), first_pass).await.len();
+        report.batches += 1;
+        report.max_batch = report.max_batch.max(page.len());
+        for generation in page {
+            let context = context.clone();
+            probes.spawn(async move { reconcile(&context, generation, first_pass).await });
         }
-    }
-    Ok(report)
-}
-
-/// Release each generation in one bounded batch whose custody is verified
-/// closed and return the rest. A failure for one generation keeps it retained
-/// and is logged; it never stops startup or the other generations. The first
-/// pass also records why each remaining reservation stays.
-async fn reconcile(
-    context: &Reconcile,
-    pending: Vec<RetainedGeneration>,
-    first_pass: bool,
-) -> Vec<RetainedGeneration> {
-    let mut remaining = Vec::new();
-    for generation in pending {
-        let custody = restart_capacity::probe_custody(&context.store, &generation)
-            .await
-            .unwrap_or_else(|error| {
-                context.log("daemon.restart_custody_probe_failed", &generation, &error);
-                RestartCustody::Retained {
-                    missing: if error.code == eliot_core::ErrorCode::ProcessCustodyForeign {
-                        "custody_namespace_foreign"
-                    } else {
-                        "custody_probe_failed"
-                    },
-                }
-            });
-        #[cfg(any(windows, target_os = "linux"))]
-        match context
-            .router
-            .reap_refused_runtime(
-                &generation,
-                matches!(
-                    custody,
-                    RestartCustody::Closed {
-                        orphan_possible: false,
-                        ..
-                    }
-                ),
-                !first_pass,
-            )
-            .await
-        {
-            Ok(false) => {}
-            Ok(true) => {
-                remaining.push(generation);
-                continue;
-            }
+    };
+    // A later page error must not cancel a retirement already in progress.
+    while let Some(result) = probes.join_next().await {
+        match result {
+            Ok(released) => report.retained += usize::from(!released),
             Err(error) => {
-                context.log("daemon.runtime_retirement_failed", &generation, &error);
-                remaining.push(generation);
-                continue;
-            }
-        }
-        let released = matches!(custody, RestartCustody::Closed { .. });
-        let committed =
-            restart_capacity::commit(&context.store, &generation, custody, first_pass).await;
-        match committed {
-            Ok(events) => {
-                context.bus.publish(&events);
-                context.router.note_events(&events);
-                if !released {
-                    remaining.push(generation);
-                }
-            }
-            Err(error) => {
-                context.log("daemon.restart_capacity_failed", &generation, &error);
-                remaining.push(generation);
+                report.retained += 1;
+                logging::record(
+                    &context.policy,
+                    "daemon.restart_capacity_failed",
+                    &[],
+                    Some(&crate::maintenance::maintenance_join_error(
+                        "restart reconciliation",
+                        &error,
+                    )),
+                );
             }
         }
     }
-    remaining
+    scan.map(|()| report)
 }
 
-/// Recheck retained generations until a full bounded pass retains none; Unix
-/// plugin groups do not die with the daemon and may exit after it restarts.
-/// Each pass re-pages the Store with a cursor instead of holding the fleet,
-/// so later passes also converge generations lost after startup. A failed
-/// page read is logged and retried on the next tick; it never ends the loop.
+/// A failed probe or retirement keeps this generation reserved.
+async fn reconcile(context: &Reconcile, generation: RetainedGeneration, first_pass: bool) -> bool {
+    let generation = Arc::new(generation);
+    let custody = restart_capacity::probe_custody(&context.store, Arc::clone(&generation))
+        .await
+        .unwrap_or_else(|error| {
+            context.log("daemon.restart_custody_probe_failed", &generation, &error);
+            RestartCustody::Retained {
+                missing: if error.code == eliot_core::ErrorCode::ProcessCustodyForeign {
+                    "custody_namespace_foreign"
+                } else {
+                    "custody_probe_failed"
+                },
+            }
+        });
+    #[cfg(any(windows, target_os = "linux"))]
+    match context
+        .router
+        .reap_refused_runtime(
+            &generation,
+            matches!(
+                custody,
+                RestartCustody::Closed {
+                    orphan_possible: false,
+                    ..
+                }
+            ),
+            !first_pass,
+        )
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => return false,
+        Err(error) => {
+            context.log("daemon.runtime_retirement_failed", &generation, &error);
+            return false;
+        }
+    }
+    let released = matches!(custody, RestartCustody::Closed { .. });
+    // Publish in writer order even when probes finish out of scan order.
+    let mut store = context.store.lock().await;
+    match restart_capacity::commit(&mut store, &generation, custody, first_pass) {
+        Ok(events) => {
+            context.bus.publish(&events);
+            context.router.note_events(&events);
+            released
+        }
+        Err(error) => {
+            drop(store);
+            context.log("daemon.restart_capacity_failed", &generation, &error);
+            false
+        }
+    }
+}
+
+/// Recheck until a full pass retains none. Retry failed page reads on the next tick.
 pub(super) async fn recheck(context: Reconcile, mut retry_resume: bool) {
     let fast_until = tokio::time::Instant::now() + FAST_RECHECK_WINDOW;
     loop {
@@ -187,6 +180,7 @@ pub(super) async fn recheck(context: Reconcile, mut retry_resume: bool) {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Reconcile {
     pub(super) store: StoreHandle,
     pub(super) bus: Bus,

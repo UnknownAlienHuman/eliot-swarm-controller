@@ -1046,8 +1046,8 @@ async fn spawn_workers(
     // Owned by supervision; its abort-on-drop runs before the IPC listener
     // closes because the struct declares this field ahead of the listener.
     let mut capacity_recheck = JoinSet::new();
-    // Serialize the initial resume pass and later custody passes so their
-    // batches cannot add to each other's concurrency limit.
+    // Settle accepted intents before the candidate scan. Finish boot evidence
+    // before retrying retained generations so each pass sees durable outcomes.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
         let accepted = capacity

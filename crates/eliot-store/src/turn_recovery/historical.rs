@@ -2,8 +2,6 @@ use super::*;
 use crate::native_events::settle_acknowledged_interrupts_tx;
 use eliot_core::api::TurnResolveStatus;
 
-const PAGE: usize = 4;
-
 pub type HistoricalTurnCursor = (i64, i64, String);
 
 /// A probe may read only the native subject recorded by this generation.
@@ -29,10 +27,12 @@ impl Store {
         binding(&self.connection, parse_agent_id(agent)?, generation, turn)
     }
 
-    pub fn historical_unknown_turns(
+    /// Page only keys under the writer lock. Resolve the exact binding when
+    /// the reader starts, and recheck it in the settlement transaction.
+    pub fn historical_unknown_turn_keys(
         &self,
         after: Option<&HistoricalTurnCursor>,
-    ) -> Result<(Vec<HistoricalTurn>, Option<HistoricalTurnCursor>)> {
+    ) -> Result<Vec<HistoricalTurnCursor>> {
         let mut statement = self
             .connection
             .prepare_cached(
@@ -42,25 +42,27 @@ impl Store {
             )
             .map_err(sql_error!())?;
         let after = after.cloned().unwrap_or_default();
-        let keys = statement
-            .query_map(params![after.0, after.1, after.2, PAGE as i64 + 1], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
+        statement
+            .query_map(
+                params![after.0, after.1, after.2, MAX_PAGE_ENTRIES as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        let next = (keys.len() > PAGE).then(|| keys[PAGE - 1].clone());
-        let mut turns = Vec::new();
-        for (agent, generation, turn) in keys.into_iter().take(PAGE) {
-            if let Some(candidate) = binding(&self.connection, agent, generation, &turn)? {
-                turns.push(candidate);
-            }
-        }
-        Ok((turns, next))
+            .map_err(sql_error!())
+    }
+
+    pub fn historical_unknown_turn_at(
+        &self,
+        key: &HistoricalTurnCursor,
+    ) -> Result<Option<HistoricalTurn>> {
+        binding(&self.connection, key.0, key.1, &key.2)
     }
 
     /// Settle the captured historical turn and any interrupt acknowledged for

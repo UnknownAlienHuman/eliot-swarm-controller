@@ -1,14 +1,82 @@
 use super::*;
 use eliot_store::RestartResumeCandidate;
+use tokio::task::JoinSet;
 
-/// Keep startup recovery bounded by actual resume-command settlement rather
-/// than admitting the entire retained fleet at once.
-pub(super) const RESTART_RESUME_BATCH_SIZE: usize = 4;
+/// Depth-ordered scans register ancestors first, even across Store pages.
+/// Only descendants wait for settlement. The Store still checks the current
+/// hierarchy and generation in the admission transaction.
+#[derive(Default)]
+pub(super) struct ResumeOrder(HashMap<String, Vec<watch::Receiver<bool>>>);
 
-struct BootResumeWorker {
-    id: String,
-    task: tokio::task::JoinHandle<()>,
-    target: Option<(String, i64)>,
+impl ResumeOrder {
+    pub(super) async fn register(
+        &mut self,
+        router: &Router,
+        agent: &str,
+        depth: i64,
+    ) -> Result<(Vec<watch::Receiver<bool>>, watch::Sender<bool>)> {
+        let mut parents = Vec::new();
+        let mut id = agent.to_owned();
+        for _ in 0..depth {
+            let Some(parent) = router
+                .inner
+                .store
+                .lock()
+                .await
+                .get_agent(&id)?
+                .and_then(|a| a.parent)
+            else {
+                break;
+            };
+            if let Some(pending) = self.0.get(&parent) {
+                parents.clone_from(pending);
+                break;
+            }
+            id = parent;
+        }
+        let (done, pending) = watch::channel(false);
+        self.0.entry(agent.to_owned()).or_default().push(pending);
+        Ok((parents, done))
+    }
+
+    pub(super) async fn ready(parents: Vec<watch::Receiver<bool>>) -> bool {
+        for mut parent in parents {
+            if parent.changed().await.is_err() || !*parent.borrow() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Drain all admitted workers even if a later Store page fails. A settled
+/// Provider Hold requests a retry without invalidating boot coverage.
+async fn finish_resumes(
+    mut workers: JoinSet<Result<Option<Error>>>,
+    scan: Result<()>,
+) -> Result<Option<Error>> {
+    let mut failure = scan.err();
+    let mut retry = None;
+    while let Some(result) = workers.join_next().await {
+        match result {
+            Ok(Ok(Some(error))) => {
+                retry.get_or_insert(error);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                failure.get_or_insert(error);
+            }
+            Err(_) => {
+                failure.get_or_insert_with(|| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "restart Resume command worker ended unexpectedly",
+                    )
+                });
+            }
+        }
+    }
+    failure.map_or(Ok(retry), Err)
 }
 
 fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
@@ -20,7 +88,6 @@ fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
             | ErrorCode::DaemonUpdateInProgress
             | ErrorCode::Internal
             | ErrorCode::PlatformIo
-            | ErrorCode::ProviderHeld
             | ErrorCode::Timeout
             | ErrorCode::Unavailable
             | ErrorCode::Unknown
@@ -100,18 +167,26 @@ impl Router {
                 self.publish_locked(&[event]);
             }
         }
+        let mut workers = JoinSet::new();
+        let scan = self.scan_accepted_commands(&mut workers).await;
+        let retry = finish_resumes(workers, scan).await?;
+        self.spawn_update_stop_recovery(None);
+        Ok(retry)
+    }
+
+    async fn scan_accepted_commands(
+        &self,
+        workers: &mut JoinSet<Result<Option<Error>>>,
+    ) -> Result<()> {
         let mut after = None;
-        let mut retry_error = None;
         loop {
             let keys = {
                 let store = self.inner.store.lock().await;
                 store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
             };
             if keys.is_empty() {
-                self.spawn_update_stop_recovery(None);
-                return Ok(retry_error);
+                return Ok(());
             }
-            let mut resumes = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
             for (id, created_at, rowid) in keys {
                 after = Some((created_at, rowid));
                 let (admission, restart_intent) = {
@@ -145,24 +220,19 @@ impl Router {
                         } else {
                             None
                         };
-                        self.queue_boot_resume(&mut resumes, &mut retry_error, &admission, target)
-                            .await?;
+                        let router = self.clone();
+                        workers
+                            .spawn(async move { router.run_boot_resume(admission, target).await });
                     } else {
                         self.schedule_admission(&admission);
                     }
                 }
             }
-            self.wait_restart_resume_workers(resumes, &mut retry_error)
-                .await?;
             tokio::task::yield_now().await;
         }
     }
 
-    /// Reopen eligible retained sessions in bounded, depth-ordered batches.
-    /// Wait for each shallower batch before attempting deeper Agents. Store
-    /// admission also holds descendants of an unresolved restart Resume.
-    /// A returned Provider Hold means the scan completed but needs a later
-    /// retry; only an error means the scan itself was incomplete.
+    /// Reopen eligible retained sessions as soon as their own ancestors settle.
     pub(crate) async fn recover_restart_agents(
         &self,
         on_restart: OnRestart,
@@ -170,9 +240,19 @@ impl Router {
         if on_restart == OnRestart::Hold {
             return Ok(None);
         }
+        let mut workers = JoinSet::new();
+        let scan = self.scan_restart_agents(&mut workers).await;
+        let result = finish_resumes(workers, scan).await;
+        self.signal_progress();
+        result
+    }
+
+    async fn scan_restart_agents(
+        &self,
+        workers: &mut JoinSet<Result<Option<Error>>>,
+    ) -> Result<()> {
         let mut after = None;
-        let mut retry_error = None;
-        let mut scan_retry_error = None;
+        let mut order = ResumeOrder::default();
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
@@ -185,157 +265,112 @@ impl Router {
                 break;
             };
             after = Some(last.clone());
-            let mut workers = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
-            let mut depth = candidates[0].depth;
             for candidate in candidates {
-                if candidate.depth != depth {
-                    self.wait_restart_resume_workers(
-                        std::mem::take(&mut workers),
-                        &mut retry_error,
-                    )
+                let (parents, done) = order
+                    .register(self, &candidate.agent, candidate.depth)
                     .await?;
-                    depth = candidate.depth;
-                }
-                self.note_update_boot_request(&candidate.agent, candidate.generation)
-                    .await;
-                match self.prepare_restart_resume(&candidate).await {
-                    Ok(admission)
-                        if admission.is_new && command_needs_worker(&admission.command) =>
-                    {
-                        let target = Some((candidate.agent, candidate.generation));
-                        self.queue_boot_resume(&mut workers, &mut retry_error, &admission, target)
-                            .await?;
+                let router = self.clone();
+                workers.spawn(async move {
+                    if !ResumeOrder::ready(parents).await {
+                        return Err(Error::new(
+                            ErrorCode::Busy,
+                            "restart ancestor did not settle",
+                        ));
                     }
-                    Ok(_) => {
-                        self.note_update_boot_not_dispatched(
-                            &candidate.agent,
-                            candidate.generation,
-                        );
-                    }
-                    Err(error) => {
-                        self.note_update_boot_not_dispatched(
-                            &candidate.agent,
-                            candidate.generation,
-                        );
-                        if retry_restart_resume_admission(&error.code) {
-                            if error.code == ErrorCode::ProviderHeld {
-                                retry_error.get_or_insert(error);
-                            } else {
-                                scan_retry_error.get_or_insert(error);
-                            }
-                        } else {
-                            self.report_restart_resume_blocked(
-                                &candidate.agent,
-                                candidate.generation,
-                                error,
-                            )
-                            .await;
-                        }
-                    }
-                }
+                    let result = router.recover_restart_agent(candidate).await;
+                    done.send_replace(result.is_ok());
+                    result
+                });
             }
-            self.wait_restart_resume_workers(workers, &mut retry_error)
-                .await?;
             tokio::task::yield_now().await;
         }
-        self.signal_progress();
-        scan_retry_error.map_or(Ok(retry_error), Err)
+        Ok(())
     }
 
-    async fn queue_boot_resume(
+    async fn recover_restart_agent(
         &self,
-        workers: &mut Vec<BootResumeWorker>,
-        retry_error: &mut Option<Error>,
-        admission: &Admission,
+        candidate: RestartResumeCandidate,
+    ) -> Result<Option<Error>> {
+        self.note_update_boot_request(&candidate.agent, candidate.generation)
+            .await;
+        let admission = self.prepare_restart_resume(&candidate).await;
+        let agent = candidate.agent;
+        let generation = candidate.generation;
+        match admission {
+            Ok(admission) if admission.is_new && command_needs_worker(&admission.command) => {
+                self.run_boot_resume(admission, Some((agent, generation)))
+                    .await
+            }
+            Ok(_) => {
+                self.note_update_boot_not_dispatched(&agent, generation);
+                Ok(None)
+            }
+            Err(error) => {
+                self.note_update_boot_not_dispatched(&agent, generation);
+                if error.code == ErrorCode::ProviderHeld {
+                    Ok(Some(error))
+                } else if retry_restart_resume_admission(&error.code) {
+                    Err(error)
+                } else {
+                    self.report_restart_resume_blocked(&agent, generation, error)
+                        .await;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    async fn run_boot_resume(
+        &self,
+        admission: Admission,
         target: Option<(String, i64)>,
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         let id = admission.command.id.clone();
         let linked = admission
             .linked_command
             .as_ref()
             .map(|command| command.id.clone());
-        let task = tokio::spawn(self.clone().process_command(id.clone(), linked));
-        workers.push(BootResumeWorker { id, task, target });
-        if workers.len() == RESTART_RESUME_BATCH_SIZE {
-            self.wait_restart_resume_workers(std::mem::take(workers), retry_error)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Keep the boot batch tied to the actual command tasks. A task that
-    /// returns without durably settling its command stops further recovery.
-    /// A settled Provider Hold leaves that Agent retryable, but does not stop
-    /// unrelated accepted commands or deeper restart candidates.
-    async fn wait_restart_resume_workers(
-        &self,
-        workers: Vec<BootResumeWorker>,
-        retry_error: &mut Option<Error>,
-    ) -> Result<()> {
-        let mut first_error = None;
-        for BootResumeWorker { id, task, target } in workers {
-            if task.await.is_err() {
-                first_error.get_or_insert_with(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "restart Resume command worker ended unexpectedly",
-                    )
-                });
-                continue;
-            }
-            let result = self.inner.store.lock().await.get_command(&id);
-            if let Some((agent, generation)) = target.as_ref()
-                && let Ok(Some(command)) = &result
+        drop(admission);
+        self.clone().process_command(id.clone(), linked).await;
+        let command = self.inner.store.lock().await.get_command(&id)?;
+        let Some(command) =
+            command.filter(|c| c.state.is_terminal() || c.state == CommandState::Unknown)
+        else {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "restart Resume command worker ended before settlement",
+            ));
+        };
+        let Some((agent, source_generation)) = target else {
+            return Ok(None);
+        };
+        self.note_update_boot_command(&agent, source_generation, &command);
+        if matches!(command.state, CommandState::Rejected | CommandState::Failed)
+            && let Some(outcome) = command.outcome
+        {
+            let code = outcome
+                .get("code")
+                .or_else(|| outcome.get("reason"))
+                .and_then(Value::as_str);
+            let message = outcome
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The native session could not be reopened.");
+            let error = code.map_or_else(
+                || Error::new(ErrorCode::ResumeRejected, message),
+                |code| error_from_wire_code(code, message),
+            );
+            let generation = command.generation.unwrap_or(source_generation);
+            if command.state == CommandState::Rejected
+                && generation == source_generation
+                && error.code == ErrorCode::ProviderHeld
             {
-                self.note_update_boot_command(agent, *generation, command);
+                return Ok(Some(error));
             }
-            match result {
-                Ok(Some(command))
-                    if matches!(command.state, CommandState::Rejected | CommandState::Failed) =>
-                {
-                    if let Some((agent, source_generation)) = target
-                        && let Some(outcome) = command.outcome
-                    {
-                        let code = outcome
-                            .get("code")
-                            .or_else(|| outcome.get("reason"))
-                            .and_then(Value::as_str);
-                        let message = outcome
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("The native session could not be reopened.");
-                        let error = code.map_or_else(
-                            || Error::new(ErrorCode::ResumeRejected, message),
-                            |code| error_from_wire_code(code, message),
-                        );
-                        let generation = command.generation.unwrap_or(source_generation);
-                        if command.state == CommandState::Rejected
-                            && generation == source_generation
-                            && error.code == ErrorCode::ProviderHeld
-                        {
-                            retry_error.get_or_insert(error);
-                        } else {
-                            self.report_restart_resume_blocked(&agent, generation, error)
-                                .await;
-                        }
-                    }
-                }
-                Ok(Some(command))
-                    if command.state.is_terminal() || command.state == CommandState::Unknown => {}
-                Ok(_) => {
-                    first_error.get_or_insert_with(|| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            "restart Resume command worker ended before settlement",
-                        )
-                    });
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
+            self.report_restart_resume_blocked(&agent, generation, error)
+                .await;
         }
-        first_error.map_or(Ok(()), Err)
+        Ok(None)
     }
 
     async fn prepare_restart_resume(

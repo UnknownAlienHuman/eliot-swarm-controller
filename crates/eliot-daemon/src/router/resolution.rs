@@ -18,7 +18,7 @@ use eliot_core::{
         TurnResolveRequest,
     },
 };
-use eliot_store::{HistoricalTurn, HistoricalTurnCursor, TurnInactiveProof};
+use eliot_store::{HistoricalTurn, TurnInactiveProof};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -89,24 +89,54 @@ fn turn_inactive_proof(
 }
 
 impl Router {
-    pub(crate) async fn reconcile_historical_turn_evidence(
-        &self,
-        after: Option<&HistoricalTurnCursor>,
-    ) -> Result<Option<HistoricalTurnCursor>> {
+    pub(crate) async fn reconcile_historical_turn_evidence(&self) -> Result<()> {
         use std::sync::atomic::Ordering;
-        if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
-            return Ok(None);
+        let mut after = None;
+        let mut readers = tokio::task::JoinSet::new();
+        let mut failure = None;
+        while self.inner.mode.load(Ordering::SeqCst) == super::MODE_OPEN {
+            let keys = self
+                .inner
+                .store
+                .lock()
+                .await
+                .historical_unknown_turn_keys(after.as_ref());
+            let keys = match keys {
+                Ok(keys) => keys,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let Some(last) = keys.last() else { break };
+            after = Some(last.clone());
+            for key in keys {
+                let router = self.clone();
+                readers.spawn(async move {
+                    let turn = router
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .historical_unknown_turn_at(&key)?;
+                    if let Some(turn) = turn {
+                        router.reconcile_historical_turn(&turn).await?;
+                    }
+                    Ok(())
+                });
+            }
         }
-        let (turns, next) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .historical_unknown_turns(after)?;
-        for turn in turns {
-            self.reconcile_historical_turn(&turn).await?;
+        while let Some(result) = readers.join_next().await {
+            if let Err(error) = result.unwrap_or_else(|error| {
+                Err(crate::maintenance::maintenance_join_error(
+                    "turn history",
+                    &error,
+                ))
+            }) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(next)
+        failure.map_or(Ok(()), Err)
     }
 
     pub(super) async fn reconcile_historical_turn(&self, turn: &HistoricalTurn) -> Result<()> {

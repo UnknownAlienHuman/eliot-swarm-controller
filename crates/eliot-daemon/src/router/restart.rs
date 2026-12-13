@@ -629,38 +629,56 @@ impl Router {
         if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart == OnRestart::Hold {
             return Ok(());
         }
+        let mut workers = tokio::task::JoinSet::new();
+        let scan = self.scan_update_stops(restart_id, &mut workers).await;
+        let mut failure = scan.err();
+        while let Some(result) = workers.join_next().await {
+            if let Err(error) = result.unwrap_or_else(|error| {
+                Err(crate::maintenance::maintenance_join_error(
+                    "update Stop",
+                    &error,
+                ))
+            }) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn scan_update_stops(
+        &self,
+        restart_id: Option<&str>,
+        workers: &mut tokio::task::JoinSet<Result<()>>,
+    ) -> Result<()> {
         let mut cursor = None;
-        let mut held = HashSet::new();
+        let mut order = recovery::ResumeOrder::default();
         loop {
             let page = self.inner.store.lock().await.settled_update_stops(
                 restart_id,
                 cursor,
-                RESTART_RESUME_BATCH_SIZE,
+                STATUS_BLOCKER_MAX,
             )?;
             let Some((last, _)) = page.last() else {
                 return Ok(());
             };
             cursor = Some(*last);
-            for layer in page.chunk_by(|(left, _), (right, _)| left.0 == right.0) {
-                let mut reads = Vec::with_capacity(layer.len());
-                for (_, stop) in layer {
-                    reads.push(self.continue_update_stop(stop, &held));
-                }
-                let results = futures_util::future::join_all(reads).await;
-                for result in results {
-                    if let Some(agent) = result? {
-                        held.insert(agent);
-                    }
-                }
+            for ((depth, _), stop) in page {
+                let agent = stop.target.as_deref().ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "update Stop target is missing")
+                })?;
+                let (parents, done) = order.register(self, agent, depth).await?;
+                let router = self.clone();
+                workers.spawn(async move {
+                    let ready = recovery::ResumeOrder::ready(parents).await;
+                    let resumed = router.continue_update_stop(&stop, ready).await?;
+                    done.send_replace(resumed);
+                    Ok(())
+                });
             }
         }
     }
 
-    async fn continue_update_stop(
-        &self,
-        stop: &Command,
-        held_parents: &HashSet<String>,
-    ) -> Result<Option<String>> {
+    async fn continue_update_stop(&self, stop: &Command, parent_ready: bool) -> Result<bool> {
         let (Some(agent), Some(generation)) = (stop.target.as_deref(), stop.expected_generation)
         else {
             return Err(Error::new(
@@ -674,15 +692,7 @@ impl Router {
         let mut changed = self.progress_receiver();
         let readback_wait = Duration::from_secs(120);
         let result = async {
-            if self
-                .inner
-                .store
-                .lock()
-                .await
-                .get_agent(agent)?
-                .and_then(|current| current.parent)
-                .is_some_and(|parent| held_parents.contains(&parent))
-            {
+            if !parent_ready {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "the interrupted parent still needs recovery",
@@ -786,7 +796,7 @@ impl Router {
                     .lock()
                     .await
                     .sync_update_stop_wait(&stop.id, None, now_ms())?;
-                return Ok(None);
+                return Ok(true);
             }
             Err(error) => error,
         };
@@ -808,7 +818,7 @@ impl Router {
             .lock()
             .await
             .sync_update_stop_wait(&stop.id, Some(&wait), now_ms())?;
-        Ok(Some(agent.to_owned()))
+        Ok(false)
     }
 
     pub(super) fn mode_name(&self) -> &'static str {
