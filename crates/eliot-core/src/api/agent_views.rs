@@ -2615,6 +2615,9 @@ pub struct DaemonHealthSummary {
 pub struct DaemonSidebarResponse {
     pub owner_inbox: BTreeMap<super::OwnerInboxKind, usize>,
     pub profile_command_issues: Vec<super::ProfileCommandIssue>,
+    /// Same fleet-wide count as daemon.status, absent on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_commands_count: Option<usize>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2659,6 +2662,9 @@ pub struct DaemonStatusResponse {
     pub disk_usage: Option<DiskUsageView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_capacity: Option<super::ArtifactCapacityView>,
+    /// Exact fleet-wide commands awaiting dispatch. Older daemons omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_commands_count: Option<usize>,
     pub unknown_commands_count: usize,
     pub unknown_commands: Vec<String>,
     pub unknown_commands_truncated: bool,

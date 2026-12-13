@@ -357,7 +357,8 @@ fn project_team(
             .then(|| project_dirty(conn, project, access))
             .transpose()?,
         usage,
-        queue: totals.queued,
+        // Pending launches are queued work, but have no command until admission.
+        queue: totals.queued + launch_queue::queue_usage(conn, Some(project))?,
         totals,
         capacity: vec![
             project_usage,
@@ -610,15 +611,6 @@ fn lifecycle(conn: &Connection, project: Option<&str>) -> Result<LifecycleTotals
     let active = count(conn,
         "SELECT COUNT(*) FROM turns t JOIN agents a ON a.id = t.agent AND a.generation = t.generation
          WHERE t.state = 'running' AND a.observe_only = 0 AND (?1 IS NULL OR a.project = ?1)", [project])?;
-    // Include the sparse unsettled index predicate so SQLite can use that
-    // index even when counting only the two waiting states.
-    let queued = count(
-        conn,
-        "SELECT COUNT(*) FROM commands c LEFT JOIN agents a ON a.id = c.target
-         WHERE c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
-           AND c.state IN ('accepted','queued') AND (?1 IS NULL OR a.project = ?1)",
-        [project],
-    )?;
     Ok(LifecycleTotals {
         live,
         idle,
@@ -627,7 +619,7 @@ fn lifecycle(conn: &Connection, project: Option<&str>) -> Result<LifecycleTotals
         starting,
         stopping,
         active,
-        queued: queued + launch_queue::queue_usage(conn, project)?,
+        queued: queued_commands(conn, project)?,
         retained_unknown,
     })
 }

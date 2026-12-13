@@ -36,9 +36,9 @@ impl Router {
         params: RpcParams<'_, DaemonSidebarRequest>,
     ) -> Result<RpcReply<DaemonSidebarResponse>> {
         params.decode()?;
-        let owner_inbox = self.read_owner_inbox_counts().await?;
+        let (owner_inbox, queued) = self.read_sidebar_counts().await?;
         RpcReply::encode_internal(
-            self.sidebar_fields(owner_inbox),
+            self.sidebar_fields(owner_inbox, queued),
             "daemon sidebar could not be encoded",
         )
     }
@@ -46,10 +46,12 @@ impl Router {
     fn sidebar_fields(
         &self,
         owner_inbox: BTreeMap<OwnerInboxKind, usize>,
+        queued: usize,
     ) -> DaemonSidebarResponse {
         let missing_commands = crate::config::missing_profile_commands(&self.inner.data_root);
         DaemonSidebarResponse {
             owner_inbox,
+            queued_commands_count: Some(queued),
             profile_command_issues: self.profile_command_issues(missing_commands, &[]),
         }
     }
@@ -107,6 +109,7 @@ impl Router {
                     store.retention_watermark()?,
                     store.retention_space_status()?,
                     store.agent_count()?,
+                    store.count_queued_commands()?,
                     store.list_unsettled_commands(STATUS_BLOCKER_MAX)?,
                     store.count_unsettled_commands()?,
                     store.provider_probe_attention(STATUS_BLOCKER_MAX)?,
@@ -124,6 +127,7 @@ impl Router {
             pruned_through,
             space,
             agent_count,
+            queued_commands_count,
             unsettled_commands,
             unsettled_total,
             provider_probe_attention,
@@ -145,7 +149,8 @@ impl Router {
         let DaemonSidebarResponse {
             owner_inbox,
             profile_command_issues,
-        } = self.sidebar_fields(owner_inbox);
+            queued_commands_count,
+        } = self.sidebar_fields(owner_inbox, queued_commands_count);
         let retention = Some(self.retention_view(pruned_through, space));
         let (automatic_cleanup, owner_decision_count) = self.automatic_cleanup_view();
         let mut disk_usage = self
@@ -243,6 +248,7 @@ impl Router {
             unknown_commands_count,
             unknown_commands,
             unknown_commands_truncated,
+            queued_commands_count,
             unsettled_commands_count: unsettled_commands.len(),
             unsettled_commands: unsettled_command_details,
             unsettled_commands_truncated,

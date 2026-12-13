@@ -637,8 +637,12 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     } else {
         response.unsettled_commands_count.to_string()
     };
+    let queued = response.queued_commands_count.map_or_else(
+        || "queued count unavailable".to_owned(),
+        |count| format!("{count} queued"),
+    );
     outln!(
-        "Commands: {} unknown (daemon-tracked) · {} unsettled (incl. queued)",
+        "Commands: {queued} · {} unknown (daemon-tracked) · {} unsettled (incl. queued)",
         response.unknown_commands_count,
         unsettled
     );

@@ -43,6 +43,22 @@ The private workspace-write profile returned Codex `windowsSandbox/readiness` = 
 
 Both merged daemons reported `running` and zero unknown commands after chat startup. No unresolved launch was repeated. All stands were removed. Frame sizes above refer to the original pair of builds.
 
+### Queued commands on the project page and in `swarm status`, 2026-12-13
+
+**Measured on private Windows stands, Rust 1.100.1.** On `ddcd165ac98702b726be673267daa68b8db4323a`, an idle Agent with one passive next-input note gave 1 in the desktop's project total and 0 unsettled commands in the CLI. The original production row was not inspected. The earlier single-project Store run (receipt `01M9QX3R3D034G3N5APNV00FX5`) could not distinguish project and fleet scope.
+
+The candidate built before commit `bc4c71f627b4a90bb06b07a47e09788b806cc1dc` had two registered projects. Alpha retained the note. Only Beta received a SEND. A disposable Rust driver called `Store::dispatch` while the Agent was busy and again after it became idle, then supplied the completed turn and command binding before `Store::settle(Applied)`. The desktop's `client::sidebar_status` and `client::chat_organization` and the CLI's text and JSON status calls used real daemon IPC.
+
+| Beta SEND | Alpha project commands | Desktop fleet | CLI queued | CLI unsettled |
+|---|---|---|---|---|
+| Queued | 0 | 1 | 1 | 1 |
+| Dispatched | 0 | 0 | 0 | 1 |
+| Applied | 0 | 0 | 0 | 0 |
+
+One pending launch in Alpha gave project work queue 1 and both fleet command counts 0. With 1 accepted and 129 queued SENDs in Beta, both counts were 130 while status showed 64+ unsettled. The candidate clients received no count from the base daemon. Receipt `01M9R3J967F1MX0JJE1AF25AY0`, sequence 762111. WinUI rendering and native harness execution were not exercised.
+
+**Checked in source.** The [project page Fleet row](../../apps/swarm-desktop/src/ui/assignment_ui.rs#L1868) reads the sidebar value. [Sidebar](../../crates/eliot-daemon/src/router/owner_inbox.rs#L73) and [status](../../crates/eliot-daemon/src/router/status.rs#L112) both call [the fleet Store count](../../crates/eliot-store/src/store/drain.rs#L281). Separate refreshes can observe different commits.
+
 ### P7d — local rebuild and publication, 2026-12-13
 
 **Compilation on Windows.** At `d51a574fcbbe19282e0edf894a82b6787ddabbd4`, Rust 1.100.1 passed `cargo build --locked -p eliot-daemon` and `cargo clippy --locked -p eliot-daemon --all-targets -- -D warnings` in fresh target directories. The worker source is identical to `a00c1d07f`. The change removed the base revision’s call to `start_publication` at line 557. The [rebuild branch](../../crates/eliot-daemon/src/router/task_publication.rs#L633) awaits `prepare_publication` at line 652 and continues the bounded loop at line 666.

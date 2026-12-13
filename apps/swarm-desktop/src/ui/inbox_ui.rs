@@ -205,6 +205,7 @@ const MAX_TRACKED_BATCHES: usize = 16;
 pub(super) struct InboxState {
     /// Visible items by kind (`daemon.sidebar`).
     pub(super) counts: BTreeMap<OwnerInboxKind, usize>,
+    pub(super) queued_commands_count: Option<usize>,
     pub(super) profile_command_issues: Vec<ProfileCommandIssue>,
     items: Vec<OwnerInboxItem>,
     /// The server cursor for the next page in blocker order.
@@ -466,6 +467,7 @@ impl DesktopApp {
             InboxMsg::Status(Ok(status)) => {
                 let before = self.panel_counts();
                 self.inbox.counts = status.owner_inbox;
+                self.inbox.queued_commands_count = status.queued_commands_count;
                 // A decision appeared or left: the open conversation's
                 // panel reads the inbox again, and its goal (a blocked goal
                 // is counted here, after the turn's last event).
@@ -474,8 +476,8 @@ impl DesktopApp {
                 }
                 self.inbox.profile_command_issues = status.profile_command_issues;
             }
-            // The last counts stay; the daemon's own notice speaks for it.
-            InboxMsg::Status(Err(_)) => {}
+            // Keep the inbox badges but don't present a stale queue as current.
+            InboxMsg::Status(Err(_)) => self.inbox.queued_commands_count = None,
             InboxMsg::Loaded(seq, read) => {
                 if seq != self.inbox.seq {
                     return;

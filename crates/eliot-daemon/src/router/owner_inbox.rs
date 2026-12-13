@@ -57,9 +57,9 @@ impl Router {
         Ok(projection)
     }
 
-    pub(super) async fn read_owner_inbox_counts(
+    pub(super) async fn read_sidebar_counts(
         &self,
-    ) -> Result<std::collections::BTreeMap<OwnerInboxKind, usize>> {
+    ) -> Result<(std::collections::BTreeMap<OwnerInboxKind, usize>, usize)> {
         // The desktop polls this constantly: reuse the warm pooled reader
         // (prepared statements and page cache) instead of opening a fresh
         // read-only connection per call. Same snapshot projection,
@@ -67,11 +67,15 @@ impl Router {
         let readers = Arc::clone(&self.inner.projection_readers);
         let confirmed = self.confirmed_stuck();
         tokio::task::spawn_blocking(move || {
-            readers
-                .read(|store| store.owner_inbox_counts_from_snapshot(super::now_ms(), &confirmed))
+            readers.read(|store| {
+                Ok((
+                    store.owner_inbox_counts_from_snapshot(super::now_ms(), &confirmed)?,
+                    store.count_queued_commands()?,
+                ))
+            })
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "owner inbox count reader failed"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "sidebar count reader failed"))?
     }
 
     pub(super) async fn owner_inbox(

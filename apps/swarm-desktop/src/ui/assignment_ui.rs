@@ -5,7 +5,8 @@
 //!
 //! Reads: `chat.organization`'s group header (manager, assignment,
 //! `needs_assignment`, `conflicting_roots`, `transfer`, team `totals`,
-//! `capacity`) and `project.assignment.get` with each project read, whose
+//! `capacity`), `daemon.sidebar` for the fleet command count, and
+//! `project.assignment.get` with each project read, whose
 //! revision and epoch every mutation carries back. Mutations, each with
 //! one mutation id kept until a settled reply (an uncertain outcome
 //! chosen again reuses it and is never a second effect; a settled one
@@ -166,6 +167,7 @@ pub(super) struct ManagerView {
     busy: bool,
     outcome: Option<(String, bool)>,
     team: Option<String>,
+    queued_commands_count: Option<usize>,
     capacity: Option<CapacityView>,
     read_error: Option<String>,
 }
@@ -1042,7 +1044,6 @@ impl DesktopApp {
                     "running turn",
                     "running turns",
                 ),
-                eliot_core::count_words(totals.queued as u64, "queued command", "queued commands"),
                 format!(
                     "{} retained after lost, stopped or failed",
                     totals.retained_unknown
@@ -1094,6 +1095,7 @@ impl DesktopApp {
                 .get(project)
                 .map(|(text, error, _)| (text.clone(), *error)),
             team,
+            queued_commands_count: self.inbox.queued_commands_count,
             capacity,
             read_error: match self.assignment.read.get(project) {
                 Some(Err(error)) => Some(error.clone()),
@@ -1862,6 +1864,16 @@ pub(super) fn summary_panel(
             page_ui::kv_text("Team", team.clone()),
         ));
     }
+    rows.push(KeyedView::new(
+        "fleet-queue",
+        page_ui::kv_text(
+            "Fleet",
+            manager.queued_commands_count.map_or_else(
+                || "Queued command count unavailable".to_owned(),
+                |n| eliot_core::count_words(n as u64, "queued command", "queued commands"),
+            ),
+        ),
+    ));
     match &manager.capacity {
         None => rows.push(KeyedView::new(
             "capacity",

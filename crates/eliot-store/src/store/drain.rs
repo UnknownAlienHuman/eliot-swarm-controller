@@ -46,6 +46,20 @@ const RESTART_COMMANDS_WHERE: &str = "state = 'dispatched'
                       AND h.generation = commands.generation))))
         )))";
 
+/// Only unsettled commands still awaiting dispatch. Keep the sparse index
+/// predicate and all drain exclusions, even for project-scoped overviews.
+pub(crate) fn queued_commands(conn: &Connection, project: Option<&str>) -> Result<usize> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM commands WHERE {UNSETTLED_COMMANDS_WHERE}
+         AND state IN ('accepted','queued')
+         AND (?1 IS NULL OR EXISTS (
+             SELECT 1 FROM agents a WHERE a.id = commands.target AND a.project = ?1))"
+    );
+    conn.query_row(&sql, [project], |row| row.get::<_, i64>(0))
+        .map(|count| count as usize)
+        .map_err(sql_error!())
+}
+
 pub struct RestartCommandBlocker {
     pub id: String,
     pub verb: String,
@@ -261,6 +275,11 @@ impl Store {
             .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())
+    }
+
+    /// Exact fleet count shared by desktop sidebar and daemon status.
+    pub fn count_queued_commands(&self) -> Result<usize> {
+        queued_commands(&self.connection, None)
     }
 
     /// Total unsettled commands ignoring the drain list bound and the page

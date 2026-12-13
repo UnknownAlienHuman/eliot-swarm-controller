@@ -898,6 +898,7 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
                 DaemonSidebarResponse {
                     owner_inbox: status.owner_inbox,
                     profile_command_issues: status.profile_command_issues,
+                    queued_commands_count: status.queued_commands_count,
                 }
             }
             result => result?,
