@@ -8,6 +8,9 @@ use crate::{AcceptedRouteBinding, Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod result;
+pub use result::{TaskBlocker, TaskResultTransition};
+
 pub const TASK_REMOTE_INPUT_WAIT: &str = "blocked:owner";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
@@ -326,6 +329,8 @@ pub struct TaskTurnSnapshot {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetectorCounters {
+    #[serde(default)]
+    pub cant: u32,
     pub no_progress_turns: u32,
     pub no_progress: u32,
     pub stop_blocks: u32,
@@ -366,11 +371,13 @@ impl TaskDetectorCounters {
         accepted_result: bool,
     ) -> Option<TaskDetectorAction> {
         if accepted_result {
+            self.cant = 0;
             self.no_progress_turns = 0;
             self.no_progress = 0;
         }
         let (previous, snapshot) = previous.zip(snapshot)?;
         if previous != snapshot {
+            self.cant = 0;
             self.no_progress_turns = 0;
             self.no_progress = 0;
             return None;
@@ -503,20 +510,29 @@ impl TaskExecutionState {
             })
     }
 
+    pub fn executor_blocked(&self) -> bool {
+        self.status == TaskStatus::Held
+            && self
+                .held_reason
+                .as_deref()
+                .is_some_and(TaskBlocker::is_hold)
+    }
+
     pub fn held_edit_can_resume(&self, legacy_scope_repaired: bool) -> bool {
         self.status == TaskStatus::Held
-            && (matches!(
-                self.held_reason.as_deref(),
-                Some(
-                    "blocked:unclear"
-                        | "analysis"
-                        | "gate"
-                        | "gate:accept_review"
-                        | "gate:merge"
-                        | "gate:replace_executor"
-                        | "gate:analysis_verdict"
+            && (self.executor_blocked()
+                || matches!(
+                    self.held_reason.as_deref(),
+                    Some(
+                        "analysis"
+                            | "gate"
+                            | "gate:accept_review"
+                            | "gate:merge"
+                            | "gate:replace_executor"
+                            | "gate:analysis_verdict"
+                    )
                 )
-            ) || (self.held_reason.as_deref() == Some("infra") && legacy_scope_repaired))
+                || (self.held_reason.as_deref() == Some("infra") && legacy_scope_repaired))
     }
 }
 
@@ -789,18 +805,6 @@ pub enum IntegrationTaskOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TaskResultTransition {
-    Change,
-    NoChange,
-    MissingChange,
-    MissingReport,
-    Report,
-    ReportOwnerGate,
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskCheckTransition {
     GreenQueue,
@@ -1020,6 +1024,8 @@ lifecycle_rules! {
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
+        RESULT_BLOCKED: [Running] "blocked" ["executor_blocked"] => Some(TaskStatus::Held);
+        RESULT_CANT_ANALYSIS: [Running] "blocked" ["repeated_cant"] => Some(TaskStatus::Held), "analysis";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
         REMOTE_INPUT_WAIT: [Running] "cloud_input" ["waiting_for_owner"] => Some(TaskStatus::Held), TASK_REMOTE_INPUT_WAIT;
         REMOTE_INPUT_RELEASED: [Held] "cloud_input" ["exact_readback"] => Some(TaskStatus::Running);
@@ -1322,45 +1328,7 @@ pub fn reduce_task_execution(
             result,
             park_op_id,
         } => {
-            let attempt = validate_current_attempt(&state, scope)?;
-            if attempt.role != AttemptRole::Executor || attempt.status != AttemptStatus::Running {
-                return Err(invalid_transition(
-                    "done requires the running executor Attempt",
-                ));
-            }
-            let rule = match result {
-                TaskResultTransition::Change | TaskResultTransition::NoChange => RESULT_CHANGE,
-                TaskResultTransition::Report => RESULT_REPORT_REVIEW,
-                TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
-                TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
-                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
-                    state.false_done = state.false_done.saturating_add(1);
-                    if state.false_done < 2 {
-                        RESULT_MISSING
-                    } else {
-                        RESULT_MISSING_ANALYSIS
-                    }
-                }
-            };
-            rule.apply_task(&mut state)?;
-            if matches!(
-                result,
-                TaskResultTransition::Report | TaskResultTransition::ReportOwnerGate
-            ) {
-                state.false_done = 0;
-            }
-            let reason = match result {
-                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
-                    "false_done"
-                }
-                _ => "task_result",
-            };
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            ATTEMPT_STOP.apply(&mut attempt.status)?;
-            intents.push(TaskExecutionIntent::Stop {
-                scope: stop_scope(attempt, park_op_id.clone())?,
-                reason: reason.to_owned(),
-            });
+            intents.push(result.apply(&mut state, scope, park_op_id)?);
         }
         TaskExecutionEvent::RemoteInputWait { scope, waiting } => {
             let attempt = validate_current_attempt(&state, scope)?;
@@ -1758,8 +1726,15 @@ pub fn reduce_task_execution(
                         (false, Some("infra"), false) if *legacy_scope_repaired => {
                             EDIT_HELD_SCOPE_READY
                         }
-                        (false, Some("blocked:unclear" | "analysis"), true) => EDIT_HELD_RESUME,
-                        (false, Some("blocked:unclear" | "analysis"), false) => EDIT_HELD_READY,
+                        (false, Some(reason), retain)
+                            if reason == "analysis" || TaskBlocker::is_hold(reason) =>
+                        {
+                            if retain {
+                                EDIT_HELD_RESUME
+                            } else {
+                                EDIT_HELD_READY
+                            }
+                        }
                         (false, Some(TASK_REMOTE_INPUT_WAIT), false) => EDIT_HELD_REMOTE_INPUT,
                         (false, Some("gate:claim"), _) => EDIT_HELD_CLAIM_GATE,
                         (false, _, true) if can_resume => EDIT_HELD_GATE_RESUME,
@@ -2544,13 +2519,11 @@ pub fn reduce_task_execution(
             held_reason,
             resume,
         } => {
-            let auth_hold = state.held_reason.as_deref() == Some("auth_required");
+            let executor_wait =
+                state.executor_blocked() || state.held_reason.as_deref() == Some("auth_required");
             if *expected_rev != state.rev
-                || !matches!(
-                    state.held_reason.as_deref(),
-                    Some("blocked:owner_stop" | "auth_required")
-                )
-                || (auth_hold
+                || (!executor_wait && state.held_reason.as_deref() != Some("blocked:owner_stop"))
+                || (executor_wait
                     && !matches!(
                         (target, held_reason, resume),
                         (TaskStatus::Ready, None, None) | (TaskStatus::Running, None, Some(_))
@@ -2594,6 +2567,7 @@ pub fn reduce_task_execution(
             let retry = retry_start_op_id.is_some();
             let owner_pause = state.status == TaskStatus::Held
                 && state.held_reason.as_deref() == Some("blocked:owner_stop");
+            let executor_blocked = state.executor_blocked();
             let parked_hold = state.status == TaskStatus::Held
                 && matches!(
                     state.held_reason.as_deref(),
@@ -2643,6 +2617,11 @@ pub fn reduce_task_execution(
                 };
                 let rule = if start_scope.is_some() {
                     ATTEMPT_RETRY
+                } else if executor_blocked
+                    && attempt.role == AttemptRole::Executor
+                    && *native_work == NativeWorkEvidence::Observed
+                {
+                    ATTEMPT_RESULT_PARK
                 } else if parked_hold && attempt.role == AttemptRole::Executor {
                     if owner_pause {
                         ATTEMPT_OWNER_PARK

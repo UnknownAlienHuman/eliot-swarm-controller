@@ -873,8 +873,7 @@ struct EventPruneBoundary {
 }
 
 fn prunable_event_kind(db: &Connection) -> Result<String> {
-    // Older read-only Stores lack done_seq. Keep the accepted executor fact
-    // for changes awaiting publication without pinning the entire event log.
+    // Older read-only Stores lack done_seq. Keep unprojected executor facts.
     if !has_retention_table(db, "check_runs")? {
         return Ok(PRUNABLE_EVENT_KIND.to_owned());
     }
@@ -883,6 +882,9 @@ fn prunable_event_kind(db: &Connection) -> Result<String> {
             SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id')
               AND t.done_seq=events.seq AND t.status NOT IN ('done','cancelled')
               AND json_extract(t.result,'$.kind')='change'
+        )) AND NOT (kind='task.blocked_submitted' AND EXISTS (
+            SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id') AND t.status IN ('claimed','running')
+              AND t.current_attempt_id=json_extract(events.data,'$.scope.attempt_id') AND t.rev=json_extract(events.data,'$.scope.rev')
         ))"
     ))
 }
@@ -893,7 +895,7 @@ fn prunable_event_predicate(kind: &str) -> String {
 
 fn released_event_predicate(prunable: &str) -> String {
     format!(
-        "kind IN ('command.interrupt_acknowledged','task.done_submitted')
+        "kind IN ('command.interrupt_acknowledged','task.done_submitted','task.blocked_submitted')
          AND source='daemon' AND native_id IS NULL
          AND seq<=:release_end AND ts<=:release_cutoff
          AND {prunable}"
@@ -918,8 +920,6 @@ fn prune_released_events_tx(
     if pruned_through == 0 {
         return Ok(0);
     }
-    // Prefix pruning can pass an unresolved ACK or a change awaiting publication.
-    // Revisit both kinds below the floor when their owners release them.
     let release_end = released_event_end(tx, pruned_through)?;
     let expired = released_event_predicate(prunable);
     let filter = format!(

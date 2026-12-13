@@ -8547,12 +8547,12 @@ impl Store {
             };
             // Earlier daemons deserialize the nested request with a strict DTO.
             let event_request = TaskFactRequest { rev: None, ..request.clone() };
-            let data = json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev});
+            let mut data = json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev});
+            if kind == TaskFactKind::Blocked {
+                detector::bind_blocker_turn(tx, scope, &mut data)?;
+            }
             let event = insert_task_event(tx, now, kind.event(), &scope.task, data)?;
-            let value = TaskFactReceipt {
-                scope: receipt_scope,
-                seq: event.seq,
-            };
+            let value = TaskFactReceipt { scope: receipt_scope, seq: event.seq };
             super::tasks::insert_task_admission_tx(
                 tx,
                 &request.id,

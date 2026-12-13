@@ -235,7 +235,7 @@ fn resume_tx(
             Vec::new(),
         );
     }
-    if state.held_reason.as_deref() == Some("auth_required") {
+    if state.executor_blocked() || state.held_reason.as_deref() == Some("auth_required") {
         if task_infra_custody_open_on(tx, task)? {
             return Err(Error::new(
                 ErrorCode::Busy,
@@ -243,8 +243,11 @@ fn resume_tx(
             ));
         }
         let operation = format!("owner-resume-{}", request.id);
-        let text =
-            "The Owner resumed this Task after restoring its selected provider authentication.";
+        let text = if state.executor_blocked() {
+            "The Owner resumed this Task. Recheck the reported blocker and continue the Task."
+        } else {
+            "The Owner resumed this Task after restoring its selected provider authentication."
+        };
         let definition = current_definition(tx, task, state.rev)?;
         let resume = task_held_resume_on(tx, &state, &definition, operation, text)?
             .filter(|(attempt, _)| {
@@ -266,11 +269,11 @@ fn resume_tx(
                     continuation,
                 )
             });
-        if state
-            .current_attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.native_work == NativeWorkEvidence::Observed)
-            && resume.is_none()
+        if resume.is_none()
+            && state.current_attempt.as_ref().is_some_and(|attempt| {
+                attempt.native_work == NativeWorkEvidence::Observed
+                    && (!state.executor_blocked() || attempt.status == AttemptStatus::Parked)
+            })
         {
             return Err(Error::new(
                 ErrorCode::Busy,

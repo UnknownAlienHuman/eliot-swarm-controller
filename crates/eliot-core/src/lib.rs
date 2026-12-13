@@ -288,12 +288,12 @@ pub use task_execution::{
     AnalysisSubject, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
     NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TASK_REMOTE_INPUT_WAIT, TaskAttempt,
-    TaskCheckContinuation, TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters,
-    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
-    TaskExecutionState, TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest,
-    TaskResultTransition, TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest,
-    TaskStopCallbackResponse, TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution,
-    task_execution_transition_table,
+    TaskBlocker, TaskCheckContinuation, TaskCheckTransition, TaskDetectorAction,
+    TaskDetectorCounters, TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact,
+    TaskExecutionIntent, TaskExecutionState, TaskExecutionTransition, TaskFactKind,
+    TaskFactReceipt, TaskFactRequest, TaskResultTransition, TaskRouteWait, TaskSourceBatch,
+    TaskStopCallbackRequest, TaskStopCallbackResponse, TaskTurnSnapshot, is_task_stop_secret,
+    reduce_task_execution, task_execution_transition_table,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 

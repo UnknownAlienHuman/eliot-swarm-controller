@@ -24,6 +24,29 @@ pub(crate) fn unresolved_scanner_on(conn: &Connection, task: &str) -> Result<Opt
     Ok(None)
 }
 
+/// The Stop survives submission pruning. An edit can continue the same
+/// executor's cant series, but only current evidence belongs in its wait.
+pub(crate) fn blocker_text_on(
+    conn: &Connection,
+    task: &str,
+    reason: &str,
+) -> Result<Option<String>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT json_extract(e.data,'$.detail') FROM tasks t JOIN events e
+           ON json_extract(e.data,'$.scope.task')=t.id
+         WHERE t.id=?1 AND e.kind='task.stop' AND e.source='daemon'
+           AND json_extract(e.data,'$.scope.gen')=t.gen
+           AND (t.status='running' OR json_extract(e.data,'$.scope.rev')=t.rev)
+           AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id
+           AND json_extract(e.data,'$.reason')=?2
+         ORDER BY e.seq DESC LIMIT 1",
+            params![task, reason],
+            |row| row.get(0),
+        )
+        .optional()))
+}
+
 pub(crate) fn task_owner_wait_on(
     conn: &Connection,
     task: &str,
@@ -47,6 +70,35 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    // The analyst can already be the current Attempt. Use its frozen Stop
+    // instead of showing a finding from an earlier done submission.
+    if reason == "analysis"
+        && let Some(text) = db!(conn
+            .query_row(
+                "SELECT json_extract(s.evidence,'$.stop.detail') FROM task_analysis_subjects s
+             JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
+             WHERE t.id=?1 AND s.closed_at IS NULL
+               AND json_extract(s.evidence,'$.stop.reason')='blocked:cant'",
+                [task],
+                |row| row.get::<_, String>(0),
+            )
+            .optional())
+    {
+        wait.next_step = format!(
+            "The executor reported the same blocker again.\n\n{text}\n\n{}",
+            wait.next_step
+        );
+        return Ok(wait);
+    }
+    if core::TaskBlocker::is_hold(reason)
+        && let Some(text) = blocker_text_on(conn, task, reason)?
+    {
+        wait.next_step = format!("The executor reported a blocker.\n\n{text}");
+        wait.owner_action = Some(
+            "Resolve the blocker and resume the Task, or edit the Task to provide new instructions.".into()
+        );
+        return Ok(wait);
+    }
     if (matches!(
         reason,
         "blocked:secret_scan" | "infra:secret_scan" | "infra:cloud_import" | "gate:merge"

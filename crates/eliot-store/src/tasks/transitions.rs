@@ -808,7 +808,7 @@ pub(crate) fn settle_task_submission_tx(
 ) -> Result<()> {
     let changed = db!(tx.execute(
         "UPDATE tasks SET done_seq=?4,result=?5,counters=CASE WHEN ?5 IS NOT NULL THEN
-             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0) ELSE counters END
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0,'$.cant',0) ELSE counters END
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,
@@ -1255,8 +1255,7 @@ pub(crate) fn set_task_detector_counters_tx(
     counters: eliot_core::TaskDetectorCounters,
 ) -> Result<()> {
     let changed = db!(tx.execute(
-        "UPDATE tasks SET counters=json_set(counters, '$.no_progress_turns',?5,
-             '$.no_progress',?6,'$.stop_blocks',?7)
+        "UPDATE tasks SET counters=json_set(counters,'$.no_progress_turns',?5,'$.no_progress',?6,'$.stop_blocks',?7,'$.cant',?8)
          WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
         params![
             scope.task,
@@ -1265,7 +1264,8 @@ pub(crate) fn set_task_detector_counters_tx(
             scope.attempt_id,
             counters.no_progress_turns,
             counters.no_progress,
-            counters.stop_blocks
+            counters.stop_blocks,
+            counters.cant
         ],
     ));
     if changed != 1 {

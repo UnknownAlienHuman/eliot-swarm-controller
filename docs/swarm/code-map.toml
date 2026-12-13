@@ -135,6 +135,15 @@ why = "The architecture check compares the compiled reducer with the canonical t
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-core/src/task_execution/result.rs"
+fate = "keep"
+stage = 3
+target = "task-controller.md"
+take = "Reduce executor results and typed blockers through one scoped stop and park."
+why = "The Task reducer owns result classification and the permitted continuation states."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/src/task_execution.rs"
 fate = "keep"
 stage = 2
