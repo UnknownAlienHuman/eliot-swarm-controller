@@ -478,8 +478,7 @@ impl Drop for WipCheckIndex {
     }
 }
 
-/// The generated task card capture excludes from WIP and removal deletes
-/// separately. Mirrors the capture exclusion, including Windows case folding.
+/// WIP excludes the generated task card and removal deletes it separately.
 fn is_generated_task_card(path: &[u8]) -> bool {
     path == b".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(b".swarm/task.md")
 }
@@ -1150,6 +1149,41 @@ impl WorkspaceGit {
         }
         .await;
         readback.unwrap_or_else(unknown_workspace_readback)
+    }
+
+    /// Capture only work that belongs in the stopped writer's WIP. Use the
+    /// same tag and index/HEAD checks as cleanup without removing anything.
+    pub(crate) async fn task_wip_paths(
+        &self,
+        preparation: &WorkspacePreparation,
+        deadline: Instant,
+    ) -> Result<(PathBuf, String, BTreeSet<String>)> {
+        let subject = self.subject(preparation, deadline).await?;
+        let mut state = self.git.scope_state(&preparation.worktree_path).await?;
+        if state.root != subject.target.root || state.head.as_ref() != Some(&subject.head) {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task WIP Workspace changed",
+            ));
+        }
+        state
+            .changed
+            .retain(|path| !is_generated_task_card(path.as_bytes()));
+        #[cfg(windows)]
+        if !state.changed.is_empty()
+            && let Some(caches) = self.verified_tagged_caches(&subject, deadline).await?
+        {
+            state.changed.retain(|path| {
+                let path = state.root.join(path);
+                !caches
+                    .directories
+                    .iter()
+                    .any(|(dir, _)| path.starts_with(dir))
+            });
+        }
+        self.confirm_subject(preparation, &subject, deadline)
+            .await?;
+        Ok((state.root, subject.head, state.changed))
     }
 
     /// Resume-only readback. A clean changed checkout must agree with its Git
@@ -1967,10 +2001,10 @@ impl WorkspaceGit {
                 "worktree tip moved since the plan",
             ));
         }
-        self.require_tracked_or_covered(&subject, covered, deadline)
-            .await?;
         let root = &subject.target.root;
         if scratch.is_empty() {
+            self.require_tracked_or_covered(&subject, covered, &[], deadline)
+                .await?;
             if self.has_extra_files(root, deadline, false).await? {
                 return Err(problem(
                     ErrorCode::NotAllowed,
@@ -2015,8 +2049,19 @@ impl WorkspaceGit {
         } else {
             None
         };
+        #[cfg(windows)]
+        let cache_roots: Vec<_> = caches
+            .iter()
+            .flat_map(|c| &c.directories)
+            .map(|(path, _)| path.clone())
+            .collect();
         #[cfg(not(windows))]
-        let _ = tagged_caches;
+        let cache_roots = {
+            let _ = tagged_caches;
+            Vec::new()
+        };
+        self.require_tracked_or_covered(&subject, covered, &cache_roots, deadline)
+            .await?;
         if other.is_empty() && ignored.is_empty() {
             self.confirm_subject(preparation, &subject, deadline)
                 .await?;
@@ -2081,13 +2126,10 @@ impl WorkspaceGit {
             if tracked.contains(&path) {
                 continue;
             }
-            #[cfg(windows)]
-            if caches.as_ref().is_some_and(|caches| {
-                caches
-                    .directories
-                    .iter()
-                    .any(|(directory, _)| path.starts_with(directory))
-            }) {
+            if cache_roots
+                .iter()
+                .any(|directory| path.starts_with(directory))
+            {
                 continue;
             }
             if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
@@ -2113,7 +2155,7 @@ impl WorkspaceGit {
             Some(caches) => Some(Self::snapshot_task_cleanup_caches(caches, deadline).await?),
             None => None,
         };
-        self.require_tracked_or_covered(&subject, covered, deadline)
+        self.require_tracked_or_covered(&subject, covered, &cache_roots, deadline)
             .await?;
         let cached_readback = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
         if cached != cached_readback
@@ -2141,12 +2183,13 @@ impl WorkspaceGit {
         &self,
         subject: &Subject,
         covered: Option<&WipCoverage<'_>>,
+        cache_roots: &[PathBuf],
         deadline: Instant,
     ) -> Result<()> {
         match covered {
             None => self.require_tracked_clean(subject, deadline).await,
             Some(coverage) => {
-                self.require_tracked_covered_by_wip(subject, coverage, deadline)
+                self.require_tracked_covered_by_wip(subject, coverage, cache_roots, deadline)
                     .await
             }
         }
@@ -2381,13 +2424,13 @@ impl WorkspaceGit {
 
     /// Prove the checkout matches a scanned stop-time WIP commit: the real
     /// index still equals the parent (no staged post-capture changes) and
-    /// every worktree file matches the WIP tree except the generated task
-    /// card, which capture excludes and the caller deletes separately. Any
-    /// post-capture work, unknown file, or unproven byte refuses Dirty.
+    /// every worktree file matches the WIP tree except the generated card
+    /// and verified untracked caches. Final removal allows no caches.
     async fn require_tracked_covered_by_wip(
         &self,
         subject: &Subject,
         coverage: &WipCoverage<'_>,
+        cache_roots: &[PathBuf],
         deadline: Instant,
     ) -> Result<()> {
         if !is_git_oid(coverage.commit) || !is_git_oid(coverage.parent) {
@@ -2476,6 +2519,16 @@ impl WorkspaceGit {
                     "WIP coverage status is malformed",
                 ));
             };
+            if record.starts_with(b"?? ")
+                && !cache_roots.is_empty()
+                && let Ok(relative) = std::str::from_utf8(&record[3..])
+                && let Ok(relative) = scratch_relative(relative)
+                && cache_roots
+                    .iter()
+                    .any(|dir| root.join(&relative).starts_with(dir))
+            {
+                continue;
+            }
             if *worktree != b' ' && !is_generated_task_card(&record[3..]) {
                 return Err(problem(
                     ErrorCode::Dirty,
@@ -3241,7 +3294,7 @@ impl WorkspaceGit {
         match covered {
             None => self.require_clean(&subject, deadline).await?,
             Some(coverage) => {
-                self.require_tracked_covered_by_wip(&subject, coverage, deadline)
+                self.require_tracked_covered_by_wip(&subject, coverage, &[], deadline)
                     .await?;
                 self.require_no_ignored_files(&subject.target.root, deadline)
                     .await?;

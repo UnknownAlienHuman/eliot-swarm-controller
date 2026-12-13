@@ -685,7 +685,12 @@ pub(crate) fn apply_task_execution_state_tx(
         TaskStatus::Held => state.held_reason.as_deref(),
         TaskStatus::Queued => Some("queued"),
         TaskStatus::Review => Some(match state.current_attempt.as_ref() {
-            Some(attempt) if attempt.status == eliot_core::AttemptStatus::Stopping => {
+            Some(attempt)
+                if attempt.status == eliot_core::AttemptStatus::Stopping
+                    || (attempt.status == eliot_core::AttemptStatus::Lost
+                        && attempt.native_work
+                            != eliot_core::NativeWorkEvidence::ConfirmedAbsent) =>
+            {
                 "review_custody"
             }
             Some(attempt)

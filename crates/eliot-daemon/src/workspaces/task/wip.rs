@@ -38,36 +38,24 @@ pub(crate) async fn prepare_task_wip(
         WorkspacePhase::Ready,
         0,
     );
-    let WorkspaceCreationOutcome::Verified { head, .. } =
-        WorkspaceGit::new()?.inspect_retained(&preparation).await
-    else {
-        return Err(unavailable(
-            "Task WIP Workspace identity could not be verified",
-        ));
-    };
+    let deadline = Instant::now() + WIP_TIME;
+    let (root, head, changed) = WorkspaceGit::new()?
+        .task_wip_paths(&preparation, deadline)
+        .await?;
     if !is_git_oid(&head) {
         return Err(unavailable("Task WIP parent commit is invalid"));
     }
 
-    let git = GitProbe::new()?;
-    let state = git.scope_state(&input.worktree_path).await?;
-    if state.head.as_deref() != Some(&head) {
-        return Err(unavailable("Task WIP Workspace HEAD changed"));
-    }
-    let root = state.root.as_path();
+    let root = root.as_path();
     let mut paths = Vec::new();
-    for path in state.changed {
-        if path == ".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(".swarm/task.md")
-        {
-            continue;
-        }
+    for path in changed {
         paths.extend_from_slice(path.as_bytes());
         paths.push(0);
     }
     if paths.is_empty() {
         return Ok(None);
     }
-    let deadline = Instant::now() + WIP_TIME;
+    let git = GitProbe::new()?;
     let overrides = git.batch_overrides(root, deadline).await?;
     if overrides
         .iter()

@@ -201,6 +201,9 @@ impl Store {
             if (attempt.role == AttemptRole::Analyst) != (request.kind == TaskVerdictKind::Analysis) {
                 return Err(Error::new(ErrorCode::Invalid,"Verdict kind does not match the assigned role"));
             }
+            if now >= attempt.deadline_ms {
+                return Err(Error::new(ErrorCode::StaleSubject, "Verdict assignment has expired"));
+            }
             let independence = attempt.independence.ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity,"Verdict author has no admission independence")
             })?;
@@ -216,8 +219,6 @@ impl Store {
             ));
             let (transition, verdict, subject) = match request.kind {
                 TaskVerdictKind::Analysis => {
-                    // No wall-clock expiry: a Running Analyst's verdict is
-                    // judged by scope, revision and subject match alone.
                     let subject = active_analyst_subject(tx,scope,&request.subject)?;
                     let workflow = task_verdict_workflow(tx,&scope.task)?;
                     let gate = match request.verdict {
@@ -236,8 +237,6 @@ impl Store {
                     (transition,RecordedVerdict {request:retained,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id,owner_approval:None},Some(subject))
                 }
                 TaskVerdictKind::Review => {
-                    // No wall-clock expiry: a Running Reviewer's verdict is
-                    // judged by scope, revision and subject match alone.
                     let review = require_assigned_review_input(tx, &state, scope)?;
                     if review.subject != request.subject || review.author.attempt_id == attempt.id {
                         return Err(Error::new(ErrorCode::StaleSubject, "Verdict subject differs from the assigned review result"));

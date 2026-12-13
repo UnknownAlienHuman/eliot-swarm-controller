@@ -2714,12 +2714,16 @@ pub fn reduce_task_execution(
             });
         }
         TaskExecutionEvent::StopTimeout { scope } => {
-            let attempt = current_attempt_mut(&mut state, scope)?;
+            let attempt = current_attempt_mut_owner(&mut state, scope)?;
             if attempt.status != AttemptStatus::Stopping {
                 return Err(invalid_transition("stop timeout requires stopping Attempt"));
             }
             ATTEMPT_TIMEOUT.apply(&mut attempt.status)?;
-            attempt.native_work = NativeWorkEvidence::Unknown;
+            // Missing stop proof cannot erase observed work or prevent proof
+            // of an unsent start. Lost + confirmed_absent would release custody.
+            if attempt.native_work == NativeWorkEvidence::ConfirmedAbsent {
+                attempt.native_work = NativeWorkEvidence::NotObserved;
+            }
             facts.push(TaskExecutionFact::StopUnknown {
                 scope: scope.clone(),
             });

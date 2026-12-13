@@ -1785,8 +1785,12 @@ pub(super) mod runtime {
     };
     use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+    // A stopping Attempt keeps the exact pending Stop across restarts. Its
+    // readback retry time controls dispatch independently of this deadline.
+    // A fresh Stop can postdate the claim deadline. Give it its first
+    // dispatch, but include interrupted sends and deferred readbacks on boot.
     const TASK_CLAIM_EXPIRATIONS: &str = "
-        SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN a.role IN ('reviewer','analyst') THEN a.deadline_ms
+        SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN i.kind='start' AND a.role IN ('reviewer','analyst') THEN a.deadline_ms
             ELSE MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
                 THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) END AS deadline
         FROM tasks t
@@ -1794,8 +1798,12 @@ pub(super) mod runtime {
         JOIN task_runtime_intents i ON i.op_id=(
           SELECT latest.op_id FROM task_runtime_intents latest
           WHERE latest.task_id=t.id AND latest.gen=t.gen AND latest.attempt_id=a.attempt_id
-            AND latest.kind='start' ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
-        WHERE (((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
+            AND latest.kind=CASE WHEN a.status='stopping' THEN 'stop' ELSE 'start' END
+            AND (latest.kind='start' OR latest.state IN ('planned','sending','unknown'))
+          ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
+        WHERE ((a.status='stopping' AND (a.deadline_ms>i.created_at OR i.state IN ('sending','unknown')
+                OR CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.retry_at_ms') END IS NOT NULL))
+            OR ((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
                 AND a.status='starting')
             OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
             OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
@@ -3419,7 +3427,9 @@ pub(super) mod runtime {
                     insert_task_intent_tx(tx, &replacement, TaskIntentKind::Start, None, now)?;
                 }
                 Vec::new()
-            } else if current_start_absent && intent.attempt.status == AttemptStatus::Stopping {
+            } else if current_start_absent
+                && matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost)
+            {
                 // A committed Cancel or TTL already owns the stop path. Settle
                 // only this unspawned start so that stop can prove its absence.
                 Vec::new()
@@ -4433,8 +4443,15 @@ pub(super) mod runtime {
             now: i64,
         ) -> Result<Option<CommandScope>> {
             self.ensure_committed_reads()?;
-            let scope: Option<String> = self
-                .connection
+            Self::due_task_claim_expiration_on(&self.connection, task_id, now)
+        }
+
+        fn due_task_claim_expiration_on(
+            conn: &Connection,
+            task_id: &str,
+            now: i64,
+        ) -> Result<Option<CommandScope>> {
+            let scope: Option<String> = conn
                 .prepare_cached(&format!(
                     "SELECT scope_json FROM ({TASK_CLAIM_EXPIRATIONS})
                  WHERE deadline<=?1 AND task_id=?2"
@@ -4455,12 +4472,36 @@ pub(super) mod runtime {
             scope.validate()?;
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             self.task_write(|tx| {
+                // A late receipt or continuation may have replaced the operation
+                // without changing the Attempt id. Recheck the exact due scope.
+                if Self::due_task_claim_expiration_on(tx, &scope.task, now)?.as_ref() != Some(scope)
+                {
+                    return Ok(Change::without_events(false));
+                }
                 let state = load_task_execution_state_on(tx, &scope.task)?;
-                let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-                    scope.validate_for(attempt).is_ok() && now >= attempt.deadline_ms
-                }) else {
+                let Some(attempt) = state.current_attempt.as_ref() else {
                     return Ok(Change::without_events(false));
                 };
+                if attempt.status == AttemptStatus::Stopping
+                    && scope_matches_attempt(scope, attempt)
+                {
+                    // Timeout records uncertainty once. The original Stop still
+                    // owns proof, WIP capture and any subsequent continuation.
+                    let transition = reduce_task_execution(
+                        &state,
+                        &TaskExecutionEvent::StopTimeout {
+                            scope: scope.clone(),
+                        },
+                    )?;
+                    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+                    return Ok(Change {
+                        value: true,
+                        events,
+                    });
+                }
+                if scope.validate_for(attempt).is_err() {
+                    return Ok(Change::without_events(false));
+                }
                 let event = match (state.status, attempt.role, attempt.status) {
                     (TaskStatus::Claimed, AttemptRole::Executor, AttemptStatus::Starting)
                     | (TaskStatus::Held, AttemptRole::Manager, AttemptStatus::Starting)
@@ -4473,23 +4514,23 @@ pub(super) mod runtime {
                             stop_op_id: stop_op_id.to_owned(),
                         }
                     }
-                    // Wall-clock TTL expires only unstarted auxiliary work. A Running
-                    // Reviewer or Analyst is ended by failure detection, process
-                    // observation, or Owner Stop — never by its claim deadline.
-                    (TaskStatus::Review, AttemptRole::Reviewer, AttemptStatus::Starting) => {
-                        TaskExecutionEvent::ReviewExpired {
-                            scope: scope.clone(),
-                            stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
-                            exhausted: super::super::tasks::record_review_restart_tx(
-                                tx,
-                                &scope.task,
-                            )?,
-                            runtime_exited: false,
-                        }
-                    }
-                    (TaskStatus::Held, AttemptRole::Analyst, AttemptStatus::Starting)
-                        if state.held_reason.as_deref() == Some("analysis") =>
-                    {
+                    // Auxiliary deadlines cover the assignment through its verdict,
+                    // including a running Attempt adopted after a restart.
+                    (
+                        TaskStatus::Review,
+                        AttemptRole::Reviewer,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) => TaskExecutionEvent::ReviewExpired {
+                        scope: scope.clone(),
+                        stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
+                        exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
+                        runtime_exited: false,
+                    },
+                    (
+                        TaskStatus::Held,
+                        AttemptRole::Analyst,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) if state.held_reason.as_deref() == Some("analysis") => {
                         TaskExecutionEvent::AnalystExpired {
                             scope: scope.clone(),
                             stop_op_id: stop_op_id.to_owned(),
@@ -5358,7 +5399,10 @@ mod workspaces {
                             | TaskDispatchState::Sending
                             | TaskDispatchState::Unknown
                     )
-                    || intent.attempt.status != AttemptStatus::Stopping
+                    || !matches!(
+                        intent.attempt.status,
+                        AttemptStatus::Stopping | AttemptStatus::Lost
+                    )
                     || intent
                         .workspace
                         .as_ref()
@@ -6557,6 +6601,19 @@ pub(crate) fn persist_task_execution_transition_tx(
                 Error::new(ErrorCode::SourceIntegrity, "Task intent has no Attempt")
             })?;
         scope.validate_for(attempt)?;
+        // Cancel, owner pause or a late launch receipt can request a stop
+        // from Lost. Keep the original pending proof and operation.
+        if kind == TaskIntentKind::Stop
+            && db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='stop'
+               AND state IN ('planned','sending','unknown') AND op_id<>?4)",
+                params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
+                |row| row.get::<_, bool>(0),
+            ))
+        {
+            continue;
+        }
         if matches!(intent, TaskExecutionIntent::Continue { .. })
             && attempt.status == AttemptStatus::Starting
         {
