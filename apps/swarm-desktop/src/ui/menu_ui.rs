@@ -1447,17 +1447,25 @@ impl DesktopApp {
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top);
         let Some(chooser) = &self.menu.attach else {
-            return button.is_enabled(false).into();
+            // Out of the tab order but still in the automation tree (Reactor
+            // has no AccessibilityView): named like the row-menu anchor.
+            return button
+                .is_enabled(false)
+                .automation_name("Attach to project")
+                .into();
         };
         // A component: its rows render again only when the projects, the
         // chat's placement change, not on every window render.
+        let title = self.agent_label(&chooser.agent);
+        let name = format!("Attach {title} to project");
         let content = View::component::<AttachRows>(AttachRowsInput {
-            title: self.agent_label(&chooser.agent),
+            title,
             current: chooser.agent.organization.clone(),
             choices: chooser.choices.clone(),
             send: context.forward(),
         });
         button
+            .automation_name(name)
             .margin(Thickness::new(chooser.x, chooser.y, 0.0, 0.0))
             .flyout_with(
                 Flyout::rich(Border::new().content(content))
