@@ -19,7 +19,7 @@
 
 **Зависит от.** [daemon.md](daemon.md), [store.md](store.md), [config.md](config.md).
 
-**Статус.** Не проверено; критерий этапа 12: каждый пункт работает на одном проекте, откат версии без потери задач.
+**Статус.** Критерий этапа 12 пока не проверен целиком. Все пункты должны работать на одном проекте, а откат версии должен сохранять задачи. Частичные проверки — в [STATUS.md](../STATUS.md).
 
 ---
 
@@ -60,10 +60,6 @@ IntegrationStep по ID и сверяют Task, rev и gen с сохранённ
 возвращает `history_gap`. При отсутствии доказательства у события известного
 источника останавливается зависимая реакция. Текущий родитель, содержимое
 сообщения и порядок событий не восстанавливают утраченную историю.
-
-На копии SQLite 207→208 проверены три места записи `task.step_unknown`
-(ожидание origin, сверка push и сверка ветки forge), повтор ID и A→B→A
-после повторного открытия Store.
 
 The legacy cutover checks configured owner and project automation and retained
 Rule, timer and Run outcomes before starting trigger dispatch. Resolve a
@@ -171,9 +167,7 @@ On Windows, Task whole-worktree cleanup uses the same tagged-cache and
 index/HEAD proof inside its journaled removal step. It verifies the generated
 task card and tracked or archived-WIP content, clears only admitted caches,
 then prepares normal Git removal; other untracked or ignored files still
-block. A private stand on 2026-12-07 observed removal with only a tagged
-`target/` and a `dirty_workspace` wait preserving a tracked edit made after
-Stop.
+block.
 
 Commits reachable only from worktree-private Git refs such as
 `refs/worktree/*` remain outside retention.
@@ -206,12 +200,9 @@ remains eligible once writer custody is closed.
 
 The reserve-triggered pass uses the same terminal Agent and writer custody
 checks as maintenance. Live Agents keep their caches, including when idle.
-In Windows stand qualification with Codex 0.174.0, Windows activated Microsoft
-Store PowerShell outside the Agent Job even though the Job denied breakaway.
-The shell's build worker was outside Swarm's process custody, so Job membership
-alone could not establish that a live Agent's cache was free of writers.
-The worker also survived Stop. Terminal eligibility relies on the custody Swarm
-records and cannot establish the exit of a worker outside that custody.
+Job membership alone cannot rule out writers outside Swarm's custody.
+Terminal eligibility relies on recorded custody and cannot establish that
+an external worker has exited.
 
 Linux skips tagged worktree cache cleanup.
 
@@ -286,8 +277,6 @@ Require exactly one changed row and successful integrity and foreign-key checks 
 #### Interrupted v172 initialization (#1579)
 
 Current releases refuse in-place repair. Use this offline route **only** when the original build and startup failure confirm that migration 173 failed during first initialization (#1579, wrong `task_id` column). Neither a generic SQL error nor missing receipts alone establishes that history.
-
-In the [Windows recovery check](../STATUS.md#interrupted-v172-store-recovery-2299-2026-12-13), main `78160d4eb` refused the interrupted Store in both open modes (`InvalidStore`, missing 121 before 147). It opened the repaired copy and migrated it to v209.
 
 1. Keep the original and its journals untouched. Make a consistent SQLite backup in a new private directory outside the data directory. Use a regular, owner-only file named `.eliot.db.update-01ARZ3NDEKTSV4RRFFQ69G5FAV.tmp` (the probe requires a canonical ULID).
 2. Inspect the copy read-only. Require exactly receipts 1–120 (except unused 90 and 93) and 147–172 in `schema_migrations`. Confirm `switch_child_id_reservations` exists and `turns.native_followup_pending`, table `checkpoint_restore_intents` and index `usage_daemon_tool_pairs` are absent. If provenance or any check is uncertain, restore a complete backup. Never edit receipts.

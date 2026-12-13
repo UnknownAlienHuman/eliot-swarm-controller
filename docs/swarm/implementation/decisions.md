@@ -100,7 +100,7 @@ Swarm — оркестратор харнессов. Это конвейер п�
 - OTP по умолчанию MaxR=1, MaxT=5 (для падений процессов в одной ноде); предел Swarm другой: попытки и время на Task.
 
 Изменено:
-- Предел Stop-блокировок Claude Code — 8 подряд; это указано в CHANGELOG 2.1.143, а `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` переопределяет значение. Запись 2.1.333 относится к asyncRewake, не к cap. Локальный прогон 2.1.332 измерил выбранный CAP=3 и сохраняется как observation конкретного запуска; общий Swarm limit остаётся 3 и независим от native cap. Текущие ссылки и дата сверки — [plugins/claude-code.md](plugins/claude-code.md).
+- Предел Stop-блокировок Claude Code — 8 подряд; это указано в CHANGELOG 2.1.143, а `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` переопределяет значение. Запись 2.1.333 относится к asyncRewake, не к cap. Общий предел Swarm равен 3 и не зависит от native cap. Результаты локальной проверки — в [STATUS.md](../STATUS.md). Текущие ссылки и дата сверки — [plugins/claude-code.md](plugins/claude-code.md).
 - Официальные Claude hooks docs подтверждают native `PostToolBatch` callback после tool batch; minimum version и запуск на 2.1.332 ещё не установлены. `onFailure` поддержан для command/HTTP hooks с 2.1.295 и `mcp_tool` с 2.1.328; документация содержит PreToolUse example, исключает Stop/background hooks и описывает Windows shell-form failure. Нельзя обобщать эти capabilities на другие harnesses; сверено в [plugins/claude-code.md](plugins/claude-code.md) 01.12.2026.
 - Таймауты: умолчание 600 с у command; hook получает явный timeout.
 - Новые события Claude Code (PreCompact/PostCompact, TaskCreated/TaskCompleted, PreModelSwitch/PostModelSwitch, MessageDisplay) записаны в plugins/claude-code.md; Swarm их пока не использует.
@@ -114,7 +114,6 @@ Swarm — оркестратор харнессов. Это конвейер п�
 - Допустимые значения поля priority в SDK; matcher SessionStart fork; onFailure Antigravity; метка Preview у ACP v2 и replayFrom.
 - Состояния сессии Claude Code on the web и поиск по маркеру; требование входа через claude.ai без API-ключа и политика allow_remote_sessions.
 - Таймаут Codex 600 с и Gemini CLI 60 с в этом раунде не перепроверены.
-- Сброс Stop-блокировок вызовом инструмента по документации и CHANGELOG (локальный прогон 2.1.332 его показал).
 - Влияние MAX_TURNS = 100 на повторы AfterAgent.
 
 ## 13г. Уточнения автоматики, 2026-12-01

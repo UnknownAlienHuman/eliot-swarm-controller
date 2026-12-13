@@ -158,7 +158,7 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 
 ### Источники решений
 
-Сверка документации и указанных срезов исходников — 02.12.2026. Прочитаны точки разбора, диспетчеризации, вывода и расширения, названные ниже; полного аудита всех доноров или сравнительного benchmark не было. Это образцы поведения без импорта чужого кода. В исследованной базе закреплён Rust 1.99.1, lockfile разрешает clap 4.6.7 и Tokio 1.54.1 (manifest допускает Tokio с 1.53.2). Зависимости этим документом не обновляются; новую библиотеку добавляет PR реализации после проверки лицензии и совместимости.
+Источники ниже служат образцами поведения. Код из них не импортируется. Новая зависимость требует проверки лицензии и совместимости.
 
 | Первоисточник | Применение и предел |
 | --- | --- |
@@ -380,7 +380,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 **task**
 - `swarm task done [text]` — record successful completion for the authenticated Task Attempt.
 - `swarm task note [text]` — record a note for the authenticated Task Attempt.
-- `swarm task blocked [text]` — report a blocker, for example `swarm task blocked "access: Project read was denied"`.
+- `swarm task blocked [text]` — report a blocker for the authenticated Task Attempt.
 - `swarm task create --project <PROJECT>` — create a Task under a registered Project from a complete JSON definition.
 - `swarm task adopt <FILE>` — admit a released Muse session using a JSON request with a retained adoption ID.
 - `swarm task edit --task-id <TASK_ID>` — edit fields or replace the complete definition of a ready, claimed, running, or held Task.
@@ -491,8 +491,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 An active Attempt proposes with `swarm msg send --to task:<id> --thread contract:<name> "proposal"`. The recipient sees quoted peer mail with the sender, thread and delivery ID. Reply with `swarm msg send --to task:<sender-id> --thread contract:<name> --reply-to <delivery> "answer"`. Both can read `swarm msg inbox --thread contract:<name>` after acknowledgement. The Owner or authorized Project manager supplies either Task address to inspect that thread.
 
 The Store freezes both Attempts, revisions and generations within one Project. A running recipient gets a live steer where supported. A parked or starting recipient, including a queued Task's retained parked executor, gets mail in its next eligible input. `--no-wake` skips the live offer. Mail alone never starts a turn. The Store marks the delivery presented and read on a confirmed steer or matching input receipt. A refused or unsupported steer leaves it eligible for the next input. An unknown outcome stays bound for readback. Only the current recipient can explicitly acknowledge its mail. A retained thread stays bound to the original pair even without `--reply-to`. After replacement or revision change, choose a new thread.
-
-On 2026-12-13, before deployment, `swarm msg inbox --json` showed two contract messages with `presented_at: null` during the recipient's active turn. To verify delivery after deployment, send a proposal between two live Tasks and check the presentation timestamp and same-thread reply. Check deferred delivery separately on resume.
 
 **inbox**
 - `swarm inbox [AGENT]` — read Owner inbox items, or Agent mail for one Agent.
