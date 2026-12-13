@@ -30,6 +30,7 @@ pub(crate) use retention::{
 const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
+const DIRECT_CONVERSION: &str = "store-conversion";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control compatibility version. Version 1 adds adoption frames, version 2
 /// adds bound launch frames, version 3 supports transferred Workspaces, and
@@ -252,6 +253,7 @@ fn no_update_backup_pending(root: &Path) -> Result<bool> {
             continue;
         };
         if name == STORE_REPLACEMENT
+            || name == DIRECT_CONVERSION
             || name == RUNTIME_RESTORE
             || update_backup_id(&name).is_some()
             || update_backup_manifest_id(&name).is_some()
@@ -823,19 +825,126 @@ impl UpdatePlan {
 
     // The updater owns its sealed pair through health settlement. A direct
     // conversion owns a temporary pair through endpoint publication.
-    pub(crate) fn before_migration(&self, root: &Path, store: &Store) -> Result<Option<String>> {
-        if !matches!(self, Self::Convert) {
+    pub(crate) fn before_migration(
+        &self,
+        root: &Path,
+        store: &Store,
+    ) -> Result<Option<DirectConversion>> {
+        let pending = DirectConversion::read(root)?;
+        if pending.is_none() && !matches!(self, Self::Convert) {
             return Ok(None);
+        }
+        if matches!(self, Self::Replace { .. }) {
+            return Err(restore_gap(
+                "finish the pending direct Store conversion before updating",
+            ));
         }
         if existing_store_file(&root.join(RUNTIME_RESTORE))? {
             return Err(restore_gap(
                 "finish Runtime restore with the original release before migrating the Store",
             ));
         }
+        let live = live_store_identity(root)?;
+        if let Some(binding) = pending {
+            // The last migration may have committed even though startup failed.
+            // Never snapshot that intermediate (or already current) Store again.
+            if binding.live != live || binding.target > Store::SCHEMA_VERSION {
+                return Err(restore_gap(
+                    "pending conversion belongs to a different Store or newer release",
+                ));
+            }
+            let point = RuntimeRestorePoint::open(root, binding.id.clone())?;
+            if point.manifest.backup_hash != binding.backup_hash
+                || binding.config_backup_hash
+                    != config_snapshot_hash(root, &binding.id, &binding.backup_hash)?
+            {
+                return Err(restore_gap(
+                    "pending conversion backup differs from its original snapshot",
+                ));
+            }
+            // A prior rename may have succeeded but failed its directory sync.
+            sync_directory(root)?;
+            return Ok(Some(binding));
+        }
         let id = ulid::Ulid::generate().to_string();
         create(root, &id, store)?;
-        Ok(Some(id))
+        let backup_hash =
+            BackupControlManifest::read(&root.join(backup_manifest_name(&id)))?.backup_hash;
+        let binding = DirectConversion {
+            live,
+            target: Store::SCHEMA_VERSION,
+            config_backup_hash: config_snapshot_hash(root, &id, &backup_hash)?,
+            backup_hash,
+            id,
+        };
+        let bytes = serde_json::to_vec(&binding)
+            .map_err(|_| restore_gap("could not encode direct Store conversion"))?;
+        replace_file_atomically(root, DIRECT_CONVERSION, &bytes, true)?;
+        Ok(Some(binding))
     }
+}
+
+// The daemon lock serializes sealing, migration and publication. This marker
+// pins evidence across processes, but never authorizes restoring over writes.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectConversion {
+    pub(crate) id: String,
+    live: eliot_plugin::FileIdentity,
+    target: i64,
+    backup_hash: String,
+    config_backup_hash: String,
+}
+
+impl DirectConversion {
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let path = root.join(DIRECT_CONVERSION);
+        if !existing_store_file(&path)? {
+            return Ok(None);
+        }
+        let binding: Self = serde_json::from_slice(&read_private_bytes(&path, 4096)?)
+            .map_err(|_| restore_gap("invalid direct Store conversion marker"))?;
+        update_backup_path(root, &binding.id)?;
+        Ok(Some(binding))
+    }
+
+    pub(crate) fn published(&self, root: &Path) -> Result<()> {
+        if Self::read(root)?.as_ref() != Some(self) || live_store_identity(root)? != self.live {
+            return Err(restore_gap(
+                "published Store does not match the pending conversion",
+            ));
+        }
+        // A crash after unpinning can leave an ordinary orphan for the sweep,
+        // never a pending conversion pointing at a partially discarded pair.
+        fs::remove_file(root.join(DIRECT_CONVERSION))
+            .map_err(|error| io_error("finish direct Store conversion", error))?;
+        sync_directory(root)?;
+        discard_update_backup(root, &self.id)
+    }
+}
+
+fn live_store_identity(root: &Path) -> Result<eliot_plugin::FileIdentity> {
+    let path = root.join("eliot.db");
+    #[cfg(unix)]
+    {
+        // Closing another descriptor for SQLite's file can release its POSIX locks.
+        use std::os::unix::fs::MetadataExt;
+        let metadata =
+            fs::metadata(path).map_err(|error| io_error("identify live Store", error))?;
+        Ok(eliot_plugin::FileIdentity::Unix {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    File::open(path)
+        .and_then(|file| file_identity(&file))
+        .map_err(|error| io_error("identify live Store", error))
+}
+
+fn config_snapshot_hash(root: &Path, id: &str, backup_hash: &str) -> Result<String> {
+    ConfigBackup::read_for_store(&root.join(config_backup_name(id)), backup_hash)
+        .map(|(_, hash)| hash)
 }
 
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
@@ -2445,12 +2554,13 @@ fn existing_store_file(path: &Path) -> Result<bool> {
 pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
     let path = update_backup_path(root, id)?;
     let runtime_marker = root.join(RUNTIME_RESTORE);
-    if read_store_replacement(root)?.is_some_and(|intent| intent.id == id)
+    if DirectConversion::read(root)?.is_some_and(|binding| binding.id == id)
+        || read_store_replacement(root)?.is_some_and(|intent| intent.id == id)
         || (existing_store_file(&runtime_marker)?
             && read_runtime_restore_id(&runtime_marker)? == id)
     {
         return Err(restore_gap(
-            "backup cleanup cannot overtake a pending Store restore",
+            "backup cleanup cannot overtake a pending Store conversion or restore",
         ));
     }
     let mut removed = false;
@@ -2497,7 +2607,7 @@ pub(crate) struct StaleBackupSweep {
 /// Remove sealed update Store backups no pending restore can consume.
 ///
 /// Only candidates older than a day are removed. Ids named by the pending
-/// store-replacement intent, the runtime-restore marker, or any retained
+/// direct conversion, store-replacement intent, runtime-restore marker, or any retained
 /// update-health decision (a held or retained rollback replays from those
 /// records) are always kept (`discard_update_backup` refuses pending ones as
 /// well). Orphaned manifests and config snapshots without a surviving `.tmp`
@@ -2506,25 +2616,14 @@ pub(crate) struct StaleBackupSweep {
 pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSweep> {
     const STALE_UPDATE_BACKUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
     let replacement = read_store_replacement(root)?.map(|intent| intent.id);
+    let conversion = DirectConversion::read(root)?.map(|binding| binding.id);
     let runtime_marker = root.join(RUNTIME_RESTORE);
     let restoring = if existing_store_file(&runtime_marker)? {
         Some(read_runtime_restore_id(&runtime_marker)?)
     } else {
         None
     };
-    let candidate_marker = root.join(UPDATE_CANDIDATE_ATTEMPT);
-    let candidate_attempt = if existing_store_file(&candidate_marker)? {
-        validate_private_file(&candidate_marker)?;
-        let bytes = read_private_bytes(&candidate_marker, 4096)?;
-        let marker: UpdateCandidateAttempt = serde_json::from_slice(&bytes)
-            .map_err(|_| restore_gap("invalid update candidate attempt marker"))?;
-        if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
-            return Err(restore_gap("invalid update candidate attempt marker"));
-        }
-        Some(marker.attempt_id)
-    } else {
-        None
-    };
+    let candidate_attempt = read_update_candidate_attempt(root)?.map(|marker| marker.attempt_id);
     let health_retained = health_retained_backup_ids(root)?;
     let mut candidates = BTreeSet::new();
     let entries = fs::read_dir(root)
@@ -2549,6 +2648,7 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
             continue;
         }
         if Some(id) == replacement.as_deref()
+            || Some(id) == conversion.as_deref()
             || Some(id) == restoring.as_deref()
             || Some(id) == candidate_attempt.as_deref()
             || health_retained.contains(id)

@@ -454,7 +454,7 @@ async fn run_owned(
 
 /// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
-    conversion_backup: Option<String>,
+    conversion_backup: Option<crate::update_backup::DirectConversion>,
     store: crate::rpc_latency::StoreHandle,
     router: Router,
     workspaces: crate::workspaces::WorkspaceManager,
@@ -855,13 +855,13 @@ async fn spawn_workers(
         )?
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
-    if let Some(id) = conversion_backup
-        && let Err(error) = crate::update_backup::discard_update_backup(data_dir.path(), &id)
+    if let Some(binding) = conversion_backup
+        && let Err(error) = binding.published(data_dir.path())
     {
         logging::record(
             &policy,
             "daemon.conversion_backup_retained",
-            &[("id", &id)],
+            &[("id", &binding.id)],
             Some(&error),
         );
     }

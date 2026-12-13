@@ -280,6 +280,19 @@ Measured on Windows using throwaway Rust probes and private SQLite copies. A fre
 | Private copy repaired by `9aca9ace9` | `swarm --operator-check-store` exited 0 at v208 with all 26 skipped receipts restored (205 total). Main `78160d4eb` opened it read-only, migrated it to v209 on writable open and reopened it read-only. The candidate CLI also exited 0 on a separate repaired copy. Both had 206 receipts and `PRAGMA integrity_check` returned `ok`. |
 | Complete v208 Store with only receipt 121 deleted | Started with 205 receipts and the migration 121 column present. Main and candidate both returned `InvalidStore` on read-only and writable open (missing 121 before 122). Both kept v208 and 204 receipts, with no repair hint or replay. |
 
+### Direct Store conversion interrupted before publication (#2405), 2026-12-13
+
+Measured on Windows with `swarm.exe --data-dir <private-root> daemon --foreground` and a disposable Store. The debug binary (SHA-256 `5a01a48ab49e3b68d1baa30e1d3a4cd4d5543fd693a8ebbc19443178a3270783`) reported base `0a5800238` and included the changes committed as `da7948836`. The run used synthetic schema fixtures and startup errors. Swarm recorded the results in operation `01M9RPZNTXKXDE7MBH3FEN36Y0` (sequence 820031).
+
+| Step | Observed result |
+| --- | --- |
+| Start at v210 with an invalid `automation.auto_cleanup_after` duration. | The log showed `daemon.store_migrated`, then `profile_error` before IPC. No `daemon.json` appeared. The live Store reached v211. The backup named by `store-conversion` (`01M9RPSPJ78VK4JJT8WT6AWRTY`) still read v210. |
+| Set the original database, control manifest and config snapshot timestamps back 72 hours. Add an equally old orphan and a fresh copy under separate IDs. Write `2405` to the live Store. Retry at v211 with the duration fixed and a legacy folder assignment enabled. | The 24-hour sweep removed the orphan. Startup failed on the assignment before publication. The original database, manifest, config snapshot and marker retained their respective SHA-256 prefixes `25e33548cc9f`, `0c8c5699fb47`, `26b28d767b41` and `713d438be4d5`. |
+| Remove the assignment and restart. | The log showed `daemon.ipc_bound` then `daemon.ready`, and `daemon.json` appeared. The marker and all three original files were gone. The three files for `01M9RQ00000000000000000001` retained their hashes. The live Store still read v211 and contained `2405`. Drain shutdown returned `applied`. |
+| Separately, start at v209 with an index conflict in migration 211. Remove the conflict and retry from v210 with an invalid duration. | The retry reached v211 before the config failure. The marker hash stayed the same and still named v209 backup `01M9RPXST66Z3KCHAVXXD6GGSC`. No v210 snapshot appeared. |
+
+The disposable directory was removed. This run did not exercise a power failure or production restore.
+
 ### Статус механизмов (правило 11)
 
 | Механизм | Статус | Зачем в первой волне или как мерим |
