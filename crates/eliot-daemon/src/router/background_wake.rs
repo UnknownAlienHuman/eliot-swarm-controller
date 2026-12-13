@@ -125,32 +125,29 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn process_background_wakes_tick(
+    pub(super) async fn background_wake_page(
         &self,
-        after: &mut Option<(i64, String)>,
-    ) -> Result<()> {
-        let page = self
-            .inner
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<BackgroundWakeRecord>> {
+        self.inner
             .store
             .lock()
             .await
-            .background_wake_page(after.clone(), BACKGROUND_WAKE_PAGE_SIZE)?;
-        if page.len() == BACKGROUND_WAKE_PAGE_SIZE {
-            *after = page.last().map(|row| (row.created_at, row.id.clone()));
-        } else {
-            *after = None;
-        }
-        for wake in &page {
-            if let Err(error) = self.process_one_background_wake(wake).await {
+            .background_wake_page(after, BACKGROUND_WAKE_PAGE_SIZE)
+    }
+
+    pub(super) async fn process_background_wakes_tick(&self, wakes: Vec<BackgroundWakeRecord>) {
+        for wake in wakes {
+            if let Err(error) = self.process_one_background_wake(&wake).await {
                 crate::logging::record(
                     &SecretPolicy::default(),
                     "daemon.background_wake_process_failed",
                     &[("wake_id", &wake.id), ("agent", &wake.agent)],
                     Some(&error),
                 );
+                return;
             }
         }
-        Ok(())
     }
 
     pub(super) async fn prune_background_wakes(&self, now: i64) -> Result<()> {

@@ -15,7 +15,6 @@ use eliot_core::api::{HarnessCapabilities, agent_state_name, is_read_only_or_aud
 use eliot_core::{Agent, AgentState, Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -23,49 +22,27 @@ use std::{
 pub(super) async fn retire_superseded_incidents(
     router: &Router,
     state: &Arc<Mutex<AttentionState>>,
+    agent: &AgentKey,
 ) -> Result<()> {
-    let agents = {
+    let current = router.inner.store.lock().await.get_agent(&agent.agent)?;
+    let superseded = current
+        .as_ref()
+        .is_none_or(|row| row.generation != agent.generation);
+    let stopped = !superseded && current.is_some_and(|row| row.state == AgentState::Stopped);
+    if !superseded && !stopped {
+        return Ok(());
+    }
+    let obsolete = {
         let state = state.lock().unwrap_or_else(|error| error.into_inner());
-        let mut agents = state
+        state
             .active
-            .keys()
-            .map(|key| key.agent.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        agents.sort();
-        agents
+            .iter()
+            .filter(|(key, _)| superseded || key.kind == IncidentKind::SourceUnhealthy)
+            .map(|(key, incident)| (key.clone(), incident.clone()))
+            .collect::<Vec<_>>()
     };
-    for agent_id in agents {
-        let (current_generation, current_state) = {
-            let store = router.inner.store.lock().await;
-            store
-                .get_agent(&agent_id)?
-                .map(|agent| (Some(agent.generation), Some(agent.state)))
-                .unwrap_or((None, None))
-        };
-        let obsolete = {
-            let state = state.lock().unwrap_or_else(|error| error.into_inner());
-            state
-                .active
-                .iter()
-                .filter(|(key, _)| {
-                    key.agent == agent_id
-                        && (Some(key.generation) != current_generation
-                            || (key.kind == IncidentKind::SourceUnhealthy
-                                && current_state == Some(AgentState::Stopped)))
-                })
-                .map(|(key, incident)| {
-                    let stopped_source = Some(key.generation) == current_generation
-                        && key.kind == IncidentKind::SourceUnhealthy
-                        && current_state == Some(AgentState::Stopped);
-                    (key.clone(), incident.clone(), stopped_source)
-                })
-                .collect::<Vec<_>>()
-        };
-        for (key, incident, stopped_source) in obsolete {
-            retire_obsolete_incident(router, state, key, incident, stopped_source).await;
-        }
+    for (key, incident) in obsolete {
+        retire_obsolete_incident(router, state, key, incident, stopped).await;
     }
     Ok(())
 }
@@ -132,10 +109,6 @@ async fn retire_obsolete_incident(
     {
         state.active.remove(&key);
     }
-    state.pending_checks.remove(&AgentKey {
-        agent: key.agent.clone(),
-        generation: key.generation,
-    });
 }
 
 fn record_obsolete_delivery(key: &IncidentKey, phase: &str, error: &Error) {
@@ -217,17 +190,11 @@ pub(super) async fn persist_loss_report(
                 {
                     state.active.remove(key);
                 }
-                state.pending_checks.remove(&AgentKey {
-                    agent: key.agent.clone(),
-                    generation: key.generation,
-                });
                 return Ok(());
             }
             return Err(error);
         }
-        // Delivery is terminal for a loss (no recovery follows a lost
-        // Agent): drop the entry so the delivered report releases its
-        // reservation slot and retained losses behind it can still reserve.
+        // A delivered loss has no recovery phase.
         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
         if state.active.get(key).is_some_and(|incident| {
             incident.incident_id == incident_id
@@ -584,10 +551,6 @@ pub(super) async fn deliver_active_incident(
                 {
                     state.active.remove(key);
                 }
-                state.pending_checks.remove(&AgentKey {
-                    agent: key.agent.clone(),
-                    generation: key.generation,
-                });
                 return Ok(true);
             }
             Err(error) => return Err(error),

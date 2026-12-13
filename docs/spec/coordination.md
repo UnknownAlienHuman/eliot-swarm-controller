@@ -972,7 +972,9 @@ The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
 Agent. Store binds it to that Agent's current generation and exact running turn,
 retains the acknowledgement before returning, and reserves a separate stable
 `delivery_command_id`. The response lets the Agent end its turn immediately.
-There is one active wake per Agent generation and 1,024 active wakes daemon-wide.
+Each Agent generation can have one active wake. The daemon processes independent
+Agents concurrently. For each Agent it checks explicit wakes before automatic
+background wakes and preserves creation time and ID order within each group.
 The default timeout is one hour; the maximum is 24 hours. Terminal wake records
 are retained for 25 hours.
 

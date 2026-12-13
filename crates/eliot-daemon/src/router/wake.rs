@@ -10,14 +10,18 @@ use eliot_core::{
     Command, CommandState, Error, ProcessState, Result,
     api::{AgentWakeCondition, AgentWakeRequest, SwarmWaitRequest, WaitTurnRef},
 };
-use eliot_store::{AgentWakeRecord, AgentWakeTurnReadiness, agent_wake_delivery_args};
+use eliot_store::{
+    AgentWakeRecord, AgentWakeTurnReadiness, BackgroundWakeRecord, agent_wake_delivery_args,
+};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     path::{Component, Path},
 };
 use tokio::{
     sync::watch,
+    task::{AbortHandle, JoinSet},
     time::{Duration, MissedTickBehavior, interval},
 };
 
@@ -168,7 +172,13 @@ impl Router {
                     }
                     workspace
                 };
-                match file_exists_in_workspace(&workspace.worktree_path, path) {
+                let relative = path.clone();
+                let exists = tokio::task::spawn_blocking(move || {
+                    file_exists_in_workspace(&workspace.worktree_path, &relative)
+                })
+                .await
+                .map_err(|_| Error::new(ErrorCode::Internal, "wake file check failed"))?;
+                match exists {
                     Ok(true) => Ok(WakeFact::Satisfied(format!("file appeared: {path}"))),
                     Ok(false) => Ok(WakeFact::Pending),
                     Err(error) if error.code == ErrorCode::StaleGeneration => Ok(WakeFact::Stale),
@@ -450,30 +460,41 @@ enum WakeFact {
     Stale,
 }
 
-/// The ordinary daemon worker uses bounded keyset pages. A new wake is
-/// checked within one full page sweep; file/process/run/child facts are all
-/// read from the exact retained subject recorded at admission.
-pub(crate) async fn run_agent_wakes(
-    router: Router,
-    mut shutdown: watch::Receiver<bool>,
-    reporter: super::WorkerReporter,
-) -> Result<()> {
-    let mut ticks = interval(WAKE_POLL_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut after: Option<(i64, String)> = None;
-    let mut bg_after: Option<(i64, String)> = None;
-    let mut last_prune = now_ms();
-    reporter.running("agent_wake");
-    loop {
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
+#[derive(Default)]
+struct AgentWakes {
+    explicit: Vec<AgentWakeRecord>,
+    background: Vec<BackgroundWakeRecord>,
+}
+
+impl AgentWakes {
+    // On a row error, leave this Agent's remaining wakes for a fresh Store
+    // read next poll. This includes background wakes after an explicit error.
+    async fn process(self, router: Router) {
+        for wake in self.explicit {
+            if let Err(error) = router.process_agent_wake(&wake).await {
+                crate::logging::record(
+                    &eliot_core::SecretPolicy::default(),
+                    "daemon.agent_wake_process_failed",
+                    &[],
+                    Some(&error),
+                );
+                return;
             }
-            _ = ticks.tick() => {}
         }
-        let page = match router.agent_wake_page(after.clone()).await {
+        router.process_background_wakes_tick(self.background).await;
+    }
+}
+
+// Keep Store pages short, but carry each Agent's order across page boundaries.
+// An Agent busy at the start of the scan must get a fresh snapshot next time.
+async fn collect_wakes(
+    router: &Router,
+    busy: &HashMap<String, AbortHandle>,
+) -> HashMap<String, AgentWakes> {
+    let mut agents = HashMap::<String, AgentWakes>::new();
+    let mut after = None;
+    loop {
+        let page = match router.agent_wake_page(after).await {
             Ok(page) => page,
             Err(error) => {
                 crate::logging::record(
@@ -482,33 +503,86 @@ pub(crate) async fn run_agent_wakes(
                     &[],
                     Some(&error),
                 );
-                after = None;
-                continue;
+                return agents;
             }
         };
-        if page.len() == WAKE_PAGE_SIZE {
-            after = page.last().map(|row| (row.created_at, row.id.clone()));
-        } else {
-            after = None;
+        let Some(last) = page.last() else { break };
+        after = Some((last.created_at, last.id.clone()));
+        for wake in page {
+            if !busy.contains_key(&wake.agent) {
+                agents
+                    .entry(wake.agent.clone())
+                    .or_default()
+                    .explicit
+                    .push(wake);
+            }
         }
-        for wake in &page {
-            if let Err(error) = router.process_agent_wake(wake).await {
+    }
+    let mut after = None;
+    loop {
+        let page = match router.background_wake_page(after).await {
+            Ok(page) => page,
+            Err(error) => {
+                crate::logging::record(
+                    &eliot_core::SecretPolicy::default(),
+                    "daemon.background_wake_tick_failed",
+                    &[],
+                    Some(&error),
+                );
+                break;
+            }
+        };
+        let Some(last) = page.last() else { break };
+        after = Some((last.created_at, last.id.clone()));
+        for wake in page {
+            if !busy.contains_key(&wake.agent) {
+                agents
+                    .entry(wake.agent.clone())
+                    .or_default()
+                    .background
+                    .push(wake);
+            }
+        }
+    }
+    agents
+}
+
+pub(crate) async fn run_agent_wakes(
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+    reporter: super::WorkerReporter,
+) -> Result<()> {
+    let mut ticks = interval(WAKE_POLL_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut tasks = JoinSet::new();
+    let mut busy = HashMap::<String, AbortHandle>::new();
+    let mut last_prune = now_ms();
+    reporter.running("agent_wake");
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    tasks.shutdown().await;
+                    return Ok(());
+                }
+            }
+            _ = ticks.tick() => {}
+        }
+        // A scan can outlast a tick. Reap all completed work even when the
+        // next tick is already ready.
+        while let Some(result) = tasks.try_join_next() {
+            if result.is_err() {
                 crate::logging::record(
                     &eliot_core::SecretPolicy::default(),
                     "daemon.agent_wake_process_failed",
                     &[],
-                    Some(&error),
+                    None,
                 );
             }
         }
-        if let Err(error) = router.process_background_wakes_tick(&mut bg_after).await {
-            crate::logging::record(
-                &eliot_core::SecretPolicy::default(),
-                "daemon.background_wake_tick_failed",
-                &[],
-                Some(&error),
-            );
-            bg_after = None;
+        busy.retain(|_, task| !task.is_finished());
+        for (agent, wakes) in collect_wakes(&router, &busy).await {
+            busy.insert(agent, tasks.spawn(wakes.process(router.clone())));
         }
         let now = now_ms();
         if now.saturating_sub(last_prune) >= WAKE_PRUNE_INTERVAL_MS {

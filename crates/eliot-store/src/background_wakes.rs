@@ -15,7 +15,6 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use ulid::Ulid;
 
-const MAX_ACTIVE_BACKGROUND_WAKES: i64 = 1_024;
 const MAX_BACKGROUND_WAKE_PAGE: usize = 128;
 const BACKGROUND_WAKE_RETENTION_MS: i64 = 31 * 24 * 60 * 60 * 1_000;
 const MAX_PRE_ADMISSION_ATTEMPTS: u32 = 5;
@@ -437,20 +436,6 @@ impl Store {
         let already_woken = already_woken.map_err(sql_error!())?;
         if already_woken {
             return Ok(None);
-        }
-        let active: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM background_process_wakes
-                 WHERE state IN ('waiting', 'delivering', 'delivery_pending')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if active >= MAX_ACTIVE_BACKGROUND_WAKES {
-            return Err(Error::new(
-                ErrorCode::Capacity,
-                "active automatic background wake limit has been reached",
-            ));
         }
         let id = unique_wake_command_id(&tx, "")?;
         let delivery_command_id = unique_wake_command_id(&tx, &id)?;

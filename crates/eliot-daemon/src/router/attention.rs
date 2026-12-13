@@ -26,14 +26,11 @@ use observe::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use sweep::{
-    launch_check, launch_sweep, queue_check, queue_startup_losses, request_full_reconcile,
-    reserve_incident,
-};
+use sweep::{Checks, Scan, discover};
 use tokio::{
     sync::{broadcast, oneshot, watch},
     task::JoinSet,
@@ -87,26 +84,10 @@ struct AgentKey {
 #[derive(Default)]
 struct AttentionState {
     active: HashMap<IncidentKey, ActiveIncident>,
-    in_flight: HashSet<AgentKey>,
-    pending_checks: HashMap<AgentKey, Trigger>,
-    /// Overflowed `AgentLost` triggers the bounded check map could not hold.
-    /// Drained through `AgentLost` handling on the next reconcile (never as
-    /// a generic sweep), so the deterministic loss identity survives a full
-    /// pending map. Keys stay unique; a repeat loss refreshes the sequence.
-    pending_losses: std::collections::VecDeque<(AgentKey, i64)>,
-    /// A loss was dropped because both the check map and the loss queue were
-    /// saturated. The next reconcile re-pages retained loss evidence from
-    /// the Store instead of synthesizing an identity.
-    losses_overflow: bool,
-    /// Resume cursor for retained loss re-paging: the last fully-queued
-    /// `(updated_at, agent_num)` of `startup_lost_agents` order, or `None`
-    /// to start at the newest. An interrupted pass resumes at the first
-    /// unqueued row instead of restarting at the newest, so the oldest loss
-    /// cannot starve behind saturation while newer rows refill freed slots.
-    loss_page_cursor: Option<(i64, i64)>,
-    reconcile_all: bool,
-    active_reconcile_cursor: usize,
-    reserved_incidents: usize,
+    in_flight: bool,
+    pending: Option<Trigger>,
+    // A blocked resume needs a new signal or sweep, not a self-triggered retry.
+    retry_loss_seq: Option<i64>,
     config: crate::config::AttentionConfig,
 }
 
@@ -153,9 +134,7 @@ struct ActiveIncident {
     baseline_model_progress_at: Option<i64>,
     incident_delivery: Option<FrozenReport>,
     recovery_delivery: Option<FrozenReport>,
-    /// Deterministic loss-evidence report. Delivery is terminal (no recovery
-    /// follows a lost Agent), so a successful delivery drops the entry and
-    /// frees its reservation slot instead of retaining it.
+    /// A loss delivery is terminal. No recovery follows a lost Agent.
     is_loss: bool,
 }
 
@@ -477,32 +456,13 @@ pub(crate) async fn run_attention(
     let mut previous_stuck = eliot_store::StuckStates::new();
     let mut liveness_result: Option<oneshot::Receiver<Result<eliot_store::StuckStates>>> = None;
     let suspicion_window = attention_duration(attention_config.no_progress.threshold_secs);
-    let state = Arc::new(Mutex::new(AttentionState {
-        config: attention_config,
-        ..AttentionState::default()
-    }));
-    let sweep_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut checks = Checks::new(attention_config, suspicion_window);
+    let mut tasks = JoinSet::new();
+    let mut scans = JoinSet::new();
+    let mut lagged = false;
 
-    // Sweep immediately at startup so a source already unhealthy after restart
-    // is handled without waiting for its next transition event.
     ticks.tick().await;
-    launch_sweep(
-        &router,
-        Arc::clone(&state),
-        Arc::clone(&sweep_running),
-        suspicion_window,
-        &mut tasks,
-    );
-    // Reconcile bounded retained loss evidence through the existing
-    // `AgentLost` handling. Recovery publishes losses before attention
-    // subscribes, and a crash between the recovery commit and this consumer
-    // leaves no live event at all; the retained `lost` rows plus their
-    // latest `agent.lost` sequence are the bounded evidence. Drained in
-    // bounded pages and deduplicated per incident by the existing reservation
-    // map plus the durable incident record: not every historical lost row
-    // becomes a new incident engine.
-    queue_startup_losses(&router, &state).await;
+    scans.spawn(discover(router.clone(), Scan::Startup));
     reporter.running("attention");
 
     loop {
@@ -518,13 +478,10 @@ pub(crate) async fn run_attention(
                     event.agent.as_deref(),
                     event.generation,
                 ) {
-                    ("agent.lost", Some(agent), Some(generation)) => launch_check(
+                    ("agent.lost", Some(agent), Some(generation)) => checks.launch(
                         &router,
-                        Arc::clone(&state),
                         &mut tasks,
-                        agent,
-                        generation,
-                        suspicion_window,
+                        AgentKey { agent: agent.to_owned(), generation },
                         Trigger::AgentLost {
                             event_seq: event.seq,
                         },
@@ -532,13 +489,10 @@ pub(crate) async fn run_attention(
                     (kind, Some(agent), Some(generation))
                         if attention_transition_event(kind) =>
                     {
-                        launch_check(
+                        checks.launch(
                             &router,
-                            Arc::clone(&state),
                             &mut tasks,
-                            agent,
-                            generation,
-                            suspicion_window,
+                            AgentKey { agent: agent.to_owned(), generation },
                             Trigger::SourceEvent {
                                 event_seq: event.seq,
                                 recovery_due: matches!(kind, "source.gap" | "source.health" | "source.closed" | "turn.started"),
@@ -548,24 +502,23 @@ pub(crate) async fn run_attention(
                     _ => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    request_full_reconcile(&state);
-                    launch_sweep(
-                        &router,
-                        Arc::clone(&state),
-                        Arc::clone(&sweep_running),
-                        suspicion_window,
-                        &mut tasks,
-                    );
+                    // Only a bus gap calls for a full scan. Coalesce further
+                    // gaps during discovery without resetting its cursor.
+                    lagged = true;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = ticks.tick() => launch_sweep(
-                &router,
-                Arc::clone(&state),
-                Arc::clone(&sweep_running),
-                suspicion_window,
-                &mut tasks,
-            ),
+            _ = ticks.tick(), if scans.is_empty() => {
+                scans.spawn(discover(router.clone(), Scan::Periodic));
+            }
+            Some(result) = scans.join_next(), if !scans.is_empty() => {
+                match result {
+                    Ok(due) => checks.dispatch(&router, &mut tasks, due),
+                    Err(_) => crate::logging::record(
+                        &eliot_core::SecretPolicy::default(), "daemon.attention_scan_failed", &[], None,
+                    ),
+                }
+            }
             _ = liveness_ticks.tick(), if liveness_result.is_none() => {
                 let (sender, receiver) = oneshot::channel();
                 let router = router.clone();
@@ -611,8 +564,13 @@ pub(crate) async fn run_attention(
                 }
             }
         }
+        if lagged && scans.is_empty() {
+            lagged = false;
+            scans.spawn(discover(router.clone(), Scan::Lagged));
+        }
     }
 
+    scans.shutdown().await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     Ok(())
@@ -759,9 +717,6 @@ async fn inspect_agent(
         }
         return Ok(());
     }
-    let Some(mut reservation) = reserve_incident(&state, &key) else {
-        return Ok(());
-    };
     let process_observation = process_observation(router, &captured.agent).await;
     let native_status = if key.kind == IncidentKind::ChildrenUnattended {
         NativeStatus::not_requested()
@@ -828,17 +783,21 @@ async fn inspect_agent(
     {
         return Ok(());
     }
-    reservation.commit(
-        key.clone(),
-        ActiveIncident {
-            incident_id,
-            baseline_progress_at,
-            baseline_model_progress_at,
-            incident_delivery: Some(frozen),
-            recovery_delivery: None,
-            is_loss: false,
-        },
-    );
+    state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .active
+        .insert(
+            key.clone(),
+            ActiveIncident {
+                incident_id,
+                baseline_progress_at,
+                baseline_model_progress_at,
+                incident_delivery: Some(frozen),
+                recovery_delivery: None,
+                is_loss: false,
+            },
+        );
     drop(child_guard);
     let _ = deliver_active_incident(router, &state, &key).await?;
     if matches!(
@@ -917,15 +876,10 @@ async fn inspect_lost_agent(
                 ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld
             )
         }) {
-            // A retained notice can outlive the in-memory delivery retry.
-            queue_check(
-                &state,
-                AgentKey {
-                    agent: agent_id.to_owned(),
-                    generation,
-                },
-                Trigger::AgentLost { event_seq },
-            );
+            state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retry_loss_seq = Some(event_seq);
         }
         return resumed;
     }
@@ -968,9 +922,6 @@ async fn inspect_lost_agent(
             }
         }
     }
-    let Some(mut reservation) = reserve_incident(&state, &key) else {
-        return Ok(());
-    };
     let process_observation = process_observation(router, &captured.agent).await;
     let native_status = probe_native_status(router, &captured).await;
     let Some(after_probe) = revalidate_probe(
@@ -1010,16 +961,20 @@ async fn inspect_lost_agent(
     let incident_id = frozen.report.incident_id.clone();
     let baseline_progress_at = frozen.report.progress_basis_at;
     let baseline_model_progress_at = frozen.report.last_model_progress_at;
-    reservation.commit(
-        key.clone(),
-        ActiveIncident {
-            incident_id,
-            baseline_progress_at,
-            baseline_model_progress_at,
-            incident_delivery: Some(frozen),
-            recovery_delivery: None,
-            is_loss: true,
-        },
-    );
+    state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .active
+        .insert(
+            key.clone(),
+            ActiveIncident {
+                incident_id,
+                baseline_progress_at,
+                baseline_model_progress_at,
+                incident_delivery: Some(frozen),
+                recovery_delivery: None,
+                is_loss: true,
+            },
+        );
     persist_loss_report(router, &state, &key).await
 }

@@ -17,7 +17,6 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 const AGENT_WAKE_METHOD: &str = "agent.wake";
-const MAX_ACTIVE_AGENT_WAKES: i64 = 1_024;
 const MAX_AGENT_WAKE_PAGE: usize = 128;
 const AGENT_WAKE_RETENTION_MS: i64 = 25 * 60 * 60 * 1_000;
 const MAX_AGENT_WAKE_PRE_ADMISSION_ATTEMPTS: u32 = 5;
@@ -173,20 +172,6 @@ impl Store {
             ));
         }
         validate_condition_scope(&tx, &agent, generation, &request.condition)?;
-        let active: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM agent_wakes
-                 WHERE state IN ('waiting','satisfied','delivery_pending')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if active >= MAX_ACTIVE_AGENT_WAKES {
-            return Err(Error::new(
-                ErrorCode::Capacity,
-                "active Agent wake limit has been reached",
-            ));
-        }
         let open_for_agent: bool = tx
             .query_row(
                 "SELECT EXISTS(
