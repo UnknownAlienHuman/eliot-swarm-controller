@@ -198,32 +198,99 @@ impl Drafts {
 /// admitting a second effect. Completed actions release their key.
 #[derive(Clone, Debug, Default)]
 pub struct MutationLedger {
-    ids: HashMap<String, String>,
+    entries: HashMap<String, Mutation>,
+}
+
+#[derive(Clone, Debug)]
+enum Mutation {
+    Id(String),
+    /// A settings delta cannot be reconstructed from a later projection.
+    Configure {
+        request: Box<eliot_core::SubmitCommand>,
+        /// Only the original choice can retry a possibly unsent request.
+        /// Once admission is known, all further checks are read-only.
+        retry: Option<(Option<String>, Option<String>)>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigureAction {
+    Submit,
+    Read,
+    RetryIfMissing,
+}
+
+impl Mutation {
+    fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Configure { request, .. } => &request.id,
+        }
+    }
 }
 
 impl MutationLedger {
     /// ULID for this action key, minting once and reusing afterwards.
     pub fn id_for(&mut self, key: &str) -> String {
-        if let Some(id) = self.ids.get(key) {
-            return id.clone();
+        self.entries
+            .entry(key.to_owned())
+            .or_insert_with(|| Mutation::Id(crate::client::new_mutation_id()))
+            .id()
+            .to_owned()
+    }
+
+    /// Resolve the previous action for this generation before considering
+    /// another choice. Opening another pane does not reset the ledger.
+    pub fn configure_for(
+        &mut self,
+        key: &str,
+        choice: (Option<&str>, Option<&str>),
+        fresh: impl FnOnce() -> Option<eliot_core::SubmitCommand>,
+    ) -> Option<(eliot_core::SubmitCommand, ConfigureAction)> {
+        use std::collections::hash_map::Entry;
+        match self.entries.entry(key.to_owned()) {
+            Entry::Occupied(entry) => match entry.get() {
+                Mutation::Configure { request, retry } => {
+                    let action = if retry.as_ref().is_some_and(|(model, effort)| {
+                        (model.as_deref(), effort.as_deref()) == choice
+                    }) {
+                        ConfigureAction::RetryIfMissing
+                    } else {
+                        ConfigureAction::Read
+                    };
+                    Some((request.as_ref().clone(), action))
+                }
+                Mutation::Id(_) => None,
+            },
+            Entry::Vacant(entry) => {
+                let request = fresh()?;
+                entry.insert(Mutation::Configure {
+                    request: Box::new(request.clone()),
+                    retry: Some((choice.0.map(str::to_owned), choice.1.map(str::to_owned))),
+                });
+                Some((request, ConfigureAction::Submit))
+            }
         }
-        let id = crate::client::new_mutation_id();
-        self.ids.insert(key.to_owned(), id.clone());
-        id
+    }
+
+    pub fn configure_admitted(&mut self, key: &str) {
+        if let Some(Mutation::Configure { retry, .. }) = self.entries.get_mut(key) {
+            *retry = None;
+        }
     }
 
     /// Release the key after the command settles. A later action mints fresh.
     pub fn complete(&mut self, key: &str) {
-        self.ids.remove(key);
+        self.entries.remove(key);
     }
 
     /// A completion may settle only the id that actually owns the key.
     pub fn owns(&self, key: &str, id: &str) -> bool {
-        self.ids.get(key).is_some_and(|known| known == id)
+        self.entries.get(key).is_some_and(|known| known.id() == id)
     }
 
     pub fn contains(&self, key: &str) -> bool {
-        self.ids.contains_key(key)
+        self.entries.contains_key(key)
     }
 
     /// Keep the id when retrying must reconcile an uncertain submission.
@@ -255,7 +322,9 @@ pub fn command_mutation_settled(
 ) -> bool {
     match readback {
         Ok(state) => state.is_some_and(|state| state.is_terminal()),
-        Err(error) => !uncertain(error),
+        Err(error) => {
+            error.failure_where.as_deref() == Some("client.rpc.before_send") || !uncertain(error)
+        }
     }
 }
 

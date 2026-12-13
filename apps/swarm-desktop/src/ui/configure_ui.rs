@@ -4,7 +4,7 @@
 //! panel.
 
 use super::*;
-use crate::state::ConversationTarget;
+use crate::state::{ConfigureAction, ConversationTarget};
 
 /// Reads after which a failed catalogue stops re-reading on every
 /// open: further tries need an explicit retry or a refresh (#681).
@@ -44,14 +44,53 @@ pub(super) enum ConfigureMsg {
         model: Option<String>,
         effort: Option<String>,
     },
-    /// The configured Agent; outer error: the submission itself; inner: the
-    /// settled command read.
+    /// The original command and the evidence available for it.
     ConfigureSettled {
         target: ConversationTarget,
         key: String,
         mutation_id: String,
-        result: Box<Result<Fallible<Command>, eliot_core::Error>>,
+        action: ConfigureAction,
+        result: ConfigureResult,
     },
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ConfigureResult {
+    SubmitFailed(Box<eliot_core::Error>),
+    ReadFailed(String),
+    Admitted(Fallible<Box<Command>>),
+}
+
+fn run_configure(
+    data_dir: &Path,
+    request: &eliot_core::SubmitCommand,
+    action: ConfigureAction,
+    cancelled: &dyn Fn() -> bool,
+) -> ConfigureResult {
+    if action != ConfigureAction::Submit {
+        match client::block_on(client::read_command(data_dir, &request.id)) {
+            Ok(command) => {
+                return ConfigureResult::Admitted(
+                    configure::check_receipt(request, command).map(Box::new),
+                );
+            }
+            // Absence is not a refusal. Only an explicit retry of the
+            // original choice may submit the same frozen request again.
+            Err(error)
+                if action == ConfigureAction::RetryIfMissing
+                    && error.code == eliot_core::ErrorCode::NotFound
+                    && !cancelled() => {}
+            Err(error) => return ConfigureResult::ReadFailed(error.to_string()),
+        }
+    }
+    match client::block_on(client::call(data_dir, request)) {
+        Ok(reply) => ConfigureResult::Admitted(
+            settle_command(data_dir, &reply.command_id, 90, cancelled)
+                .and_then(|command| configure::check_receipt(request, command))
+                .map(Box::new),
+        ),
+        Err(error) => ConfigureResult::SubmitFailed(Box::new(error)),
+    }
 }
 
 /// The catalogue of the exact Agent generation and the last `configure`
@@ -149,37 +188,36 @@ impl DesktopApp {
             }
             ConfigureMsg::CatalogRetry => self.retry_catalog(context),
             ConfigureMsg::Chosen { model, effort } => {
-                let (Some(agent), Some(detail)) =
-                    (self.selected_agent_id(), self.chat.detail.as_ref())
-                else {
-                    return;
-                };
-                let generation = detail.generation;
-                // Only the catalogue read for this exact generation applies.
-                let Some(Ok(reply)) = self
-                    .configure
-                    .catalog
-                    .as_ref()
-                    .filter(|catalog| catalog.is_for(&agent, generation))
-                    .map(|catalog| &catalog.reply)
-                else {
-                    return;
-                };
-                let Some((model, effort)) =
-                    configure::change(reply, &detail.settings, model.as_deref(), effort.as_deref())
-                else {
-                    return;
-                };
                 if self.submitting() {
                     return;
                 }
-                let Ok(data_dir) = self.data_dir.clone() else {
+                let (Some(agent), Some(detail), Ok(data_dir)) = (
+                    self.selected_agent_id(),
+                    self.chat.detail.as_ref(),
+                    self.data_dir.clone(),
+                ) else {
                     return;
                 };
-                // Bound at click time: exact Agent generation and values, one
-                // ULID per action, reused only when the reply was uncertain.
-                let key = format!("configure:{agent}:{generation}:{model:?}:{effort:?}");
-                let mutation_id = self.ledger.id_for(&key);
+                let generation = detail.generation;
+                // An unresolved change owns this generation even if the
+                // refreshed settings would now give a different or empty delta.
+                let key = format!("configure:{agent}:{generation}");
+                let choice = (model.as_deref(), effort.as_deref());
+                let Some((request, action)) = self.ledger.configure_for(&key, choice, || {
+                    let catalog = self.configure.catalog.as_ref()?;
+                    if !catalog.is_for(&agent, generation) {
+                        return None;
+                    }
+                    let (model, effort) = configure::change(
+                        catalog.reply.as_ref().ok()?,
+                        &detail.settings,
+                        choice.0,
+                        choice.1,
+                    )?;
+                    client::configure_request(&agent, generation, model, effort).ok()
+                }) else {
+                    return;
+                };
                 let target = ConversationTarget {
                     agent,
                     generation,
@@ -187,25 +225,20 @@ impl DesktopApp {
                 };
                 self.in_flight_key = Some(key.clone());
                 self.alert = None;
-                self.configure.status =
-                    Some((target.clone(), "Changing the model or effort…".to_owned()));
+                let status = match action {
+                    ConfigureAction::Submit => "Changing the model or effort…",
+                    _ => "Checking the previous model or effort change…",
+                };
+                self.configure.status = Some((target.clone(), status.to_owned()));
                 let _task = context.spawn_background(move |cancel| {
-                    let cancelled = || cancel.is_cancelled();
-                    let submitted = client::block_on(client::submit_configure(
-                        &data_dir,
-                        mutation_id.clone(),
-                        &target.agent,
-                        target.generation,
-                        model,
-                        effort,
-                    ));
+                    let result =
+                        run_configure(&data_dir, &request, action, &|| cancel.is_cancelled());
                     Message::Configure(ConfigureMsg::ConfigureSettled {
                         target,
                         key,
-                        mutation_id,
-                        result: Box::new(submitted.map(|reply| {
-                            settle_command(&data_dir, &reply.command_id, 90, &cancelled)
-                        })),
+                        mutation_id: request.id,
+                        action,
+                        result,
                     })
                 });
             }
@@ -213,21 +246,27 @@ impl DesktopApp {
                 target,
                 key,
                 mutation_id,
+                action,
                 result,
             } => {
-                let result = *result;
-                let uncertain = result.as_ref().err().is_some_and(crate::state::uncertain);
                 if !self.ledger.owns(&key, &mutation_id)
                     || self.in_flight_key.as_deref() != Some(key.as_str())
                 {
                     return;
                 }
-                let readback = result
-                    .as_ref()
-                    .map(|observed| observed.as_ref().ok().map(|command| command.state));
-                // Release only the completed mutation; a readback failure
-                // preserves its old id for an identical retry.
-                self.settle_mutation(crate::state::command_mutation_settled(readback));
+                // A refusal of a later retry says nothing about the first send.
+                let readback = match &result {
+                    ConfigureResult::Admitted(observed) => {
+                        self.ledger.configure_admitted(&key);
+                        Ok(observed.as_ref().ok().map(|command| command.state))
+                    }
+                    ConfigureResult::SubmitFailed(error) if action == ConfigureAction::Submit => {
+                        Err(error.as_ref())
+                    }
+                    _ => Ok(None),
+                };
+                let settled = crate::state::command_mutation_settled(readback);
+                self.settle_mutation(settled);
                 if !target.is_current(
                     self.nav.selection.agent.as_deref(),
                     self.chat.detail.as_ref().map(|detail| detail.generation),
@@ -235,37 +274,40 @@ impl DesktopApp {
                 ) {
                     return;
                 }
+                let mut alert = true;
                 let message = match result {
-                    Ok(Ok(command)) => {
-                        let message = configure::outcome_words(&command);
+                    ConfigureResult::Admitted(Ok(command)) if !settled => format!(
+                        "The previous change is still {}. Choose again to check it.",
+                        command.state.as_str()
+                    ),
+                    ConfigureResult::Admitted(Ok(command)) => {
                         if command.state != eliot_core::CommandState::Applied {
-                            self.alert(configure::failure_alert(&command, &message));
+                            configure::failure_alert(&command, &configure::outcome_words(&command))
+                        } else if action != ConfigureAction::Submit {
+                            "The previous change was applied. Choose again to make another change."
+                                .to_owned()
+                        } else {
+                            alert = false;
+                            configure::outcome_words(&command)
                         }
-                        message
                     }
-                    Ok(Err(error)) => {
-                        let message = format!(
-                            "The change was accepted, but its outcome could not be read. Choosing the same change checks the original request: {}",
+                    ConfigureResult::Admitted(Err(error)) | ConfigureResult::ReadFailed(error) => {
+                        format!(
+                            "Could not confirm the previous change. Choose again to check it. {}",
                             crate::state::plain_error(&error)
-                        );
-                        self.alert(message.clone());
-                        message
+                        )
                     }
-                    Err(error) if uncertain => {
-                        let message = format!(
-                            "The change may not have reached Swarm; choosing it again repeats the same request. {}",
-                            error.user_message()
-                        );
-                        self.alert(message.clone());
-                        message
-                    }
-                    Err(error) => {
-                        let message =
-                            format!("Model or effort not changed: {}", error.user_message());
-                        self.alert(message.clone());
-                        message
+                    ConfigureResult::SubmitFailed(error) if !settled => format!(
+                        "The change may not have reached Swarm. Choose it again to check and retry if missing. {}",
+                        error.user_message()
+                    ),
+                    ConfigureResult::SubmitFailed(error) => {
+                        format!("Model or effort not changed: {}", error.user_message())
                     }
                 };
+                if alert {
+                    self.alert(message.clone());
+                }
                 self.configure.status = Some((target, message));
                 self.refresh_chat(context);
             }

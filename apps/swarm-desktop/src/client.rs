@@ -1448,14 +1448,12 @@ fn launch_args(
 /// Mid-run model/effort overlay for the next turn of exactly the generation
 /// shown at click time; the daemon refuses harnesses without a verified
 /// per-turn mechanism.
-pub async fn submit_configure(
-    data_dir: &Path,
-    mutation_id: String,
+pub fn configure_request(
     agent: &str,
     generation: i64,
     model: Option<String>,
     effort: Option<String>,
-) -> Result<CommandSubmitResponse> {
+) -> Result<CommandSubmitRequest> {
     let mut args = serde_json::Map::new();
     if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
         args.insert("model".to_owned(), Value::String(model));
@@ -1470,13 +1468,13 @@ pub async fn submit_configure(
         ));
     }
     let mut request = submit_request(
-        mutation_id,
+        new_mutation_id(),
         Some(agent.to_owned()),
         "configure",
         Value::Object(args),
     )?;
     request.expected_generation = Some(generation);
-    submit(data_dir, &request).await
+    Ok(request)
 }
 
 /// The first page of a command's retained children.
