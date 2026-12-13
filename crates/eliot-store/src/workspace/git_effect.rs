@@ -57,13 +57,22 @@ pub(crate) fn preserve_workspace_stop_id(previous: Option<&Value>, outcome: &mut
 }
 
 impl Store {
-    /// Retain original filesystem permissions before changing them, using the
-    /// same removal row and command identity. Clear after exact ACL restoration.
-    pub fn set_workspace_removal_write_guard(
+    /// The terminal row alone cannot prove that the old process family and
+    /// its publishers have finished. Git observers drain separately.
+    pub fn workspace_removal_owner(&self, agent: &str) -> Result<Agent> {
+        let owner = self
+            .get_agent(agent)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner disappeared"))?;
+        require_no_unsettled_workspace_writer(&self.connection, &owner)?;
+        Ok(owner)
+    }
+
+    /// Only legacy removals can have a journal. Clear exactly the snapshot
+    /// whose permissions the recovery worker just restored.
+    pub fn clear_workspace_removal_write_guard(
         &mut self,
         expected: &WorkspacePreparation,
         command_id: &str,
-        guard: Option<Value>,
     ) -> Result<WorkspacePreparation> {
         self.ensure_writer_healthy()?;
         let tx = self
@@ -79,12 +88,9 @@ impl Store {
             .as_mut()
             .and_then(Value::as_object_mut)
             .ok_or_else(|| Error::new(ErrorCode::BadState, "workspace removal marker is absent"))?;
-        if old.target_generation != expected.target_generation
-            || old.worktree_path != expected.worktree_path
-            || !matches!(
-                old.phase,
-                WorkspacePhase::Removing | WorkspacePhase::Unknown
-            )
+        if old != *expected
+            || old.phase != WorkspacePhase::Unknown
+            || !outcome.contains_key("removal_write_guard")
             || outcome.get("stage").and_then(Value::as_str) != Some("removal")
             || outcome.get("command_id").and_then(Value::as_str) != Some(command_id)
         {
@@ -93,20 +99,7 @@ impl Store {
                 "workspace removal marker changed",
             ));
         }
-        if let Some(guard) = guard {
-            if old.phase != WorkspacePhase::Removing
-                || outcome.contains_key("removal_write_guard")
-                || encode_json(&guard)?.len() > MAX_WORKTREE_ACL_JOURNAL_BYTES
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "workspace write guard cannot be retained",
-                ));
-            }
-            outcome.insert("removal_write_guard".to_owned(), guard);
-        } else {
-            outcome.remove("removal_write_guard");
-        }
+        outcome.remove("removal_write_guard");
         persist_workspace(&tx, &old, &next)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(next)

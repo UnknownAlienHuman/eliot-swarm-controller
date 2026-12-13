@@ -1387,26 +1387,6 @@ impl CleanupTree {
         )
     }
 
-    /// The caller holds a worktree write guard through removal. Its readers
-    /// deny writes but share DELETE so verified names can be unlinked.
-    pub(crate) fn open_guarded_cache(
-        parent: std::sync::Arc<Directory>,
-        path: &Path,
-        deadline: std::time::Instant,
-    ) -> Result<Self> {
-        Self::open_tree(
-            parent,
-            path,
-            deadline,
-            false,
-            None,
-            true,
-            CleanupTreeAccess::Guarded,
-            None,
-            false,
-        )
-    }
-
     /// Pin only the entries screened for Task cleanup. A second scan must
     /// match this snapshot before any of those pinned entries are deleted.
     pub(crate) fn open_task_cache(

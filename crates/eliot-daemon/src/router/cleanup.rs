@@ -2876,12 +2876,7 @@ impl Router {
         deadline: Instant,
     ) -> Result<Option<String>> {
         self.require_cleanup_ownership(artifact).await?;
-        if !cfg!(windows) {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "worktree write guard is unavailable",
-            ));
-        }
+        crate::workspaces::require_worktree_removal_support()?;
         let preparation = {
             let store = self.inner.store.lock().await;
             let preparation = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
