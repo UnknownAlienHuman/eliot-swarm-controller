@@ -88,24 +88,15 @@ impl Router {
     pub(in crate::router) fn automatic_cleanup_view(
         &self,
     ) -> (eliot_core::api::AutomaticCleanupView, usize) {
-        let (policy, enabled, after, config_error) =
+        let (policy, after, config_error) =
             match crate::config::load_automation_config(&self.inner.data_root) {
-                Ok(config) => {
-                    let policy = match config.auto_cleanup {
-                        Some(true) => AutomaticCleanupPolicy::Enabled,
-                        Some(false) => AutomaticCleanupPolicy::Disabled,
-                        None => AutomaticCleanupPolicy::PlanOnly,
-                    };
-                    (
-                        policy,
-                        config.auto_cleanup == Some(true),
-                        Some(config.auto_cleanup_after),
-                        None,
-                    )
-                }
+                Ok(config) => (
+                    config.auto_cleanup_policy(),
+                    Some(config.auto_cleanup_after),
+                    None,
+                ),
                 Err(error) => (
                     AutomaticCleanupPolicy::Disabled,
-                    false,
                     None,
                     Some(error.code.as_str().to_owned()),
                 ),
@@ -113,7 +104,7 @@ impl Router {
         let state = self.inner.automatic_cleanup.lock_recover();
         let view = eliot_core::api::AutomaticCleanupView {
             policy,
-            enabled,
+            enabled: policy == AutomaticCleanupPolicy::Enabled,
             startup_plan_only_pending: !state.first_sweep_complete,
             after,
             config_error,
@@ -742,7 +733,7 @@ impl Router {
 
     async fn sweep_runtime_retention(&self) -> Result<()> {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
-        if config.auto_cleanup != Some(true) {
+        if config.auto_cleanup_policy() != AutomaticCleanupPolicy::Enabled {
             return Ok(());
         }
         let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
@@ -777,13 +768,15 @@ impl Router {
 
     async fn sweep_automatic_cleanup(&self, after: &mut Option<String>) -> Result<bool> {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
-        if config.auto_cleanup == Some(false) {
+        let policy = config.auto_cleanup_policy();
+        if policy == AutomaticCleanupPolicy::Disabled {
             *after = None;
             self.inner.automatic_cleanup.lock_recover().active_sweep = None;
             return Ok(false);
         }
         let first_page = after.is_none();
-        let plan_only = config.auto_cleanup != Some(true)
+        let enabled = policy == AutomaticCleanupPolicy::Enabled;
+        let plan_only = !enabled
             || !self
                 .inner
                 .automatic_cleanup
@@ -800,12 +793,7 @@ impl Router {
             self.apply_automatic_cleanup_plan(&plan).await?
         };
         let page = self
-            .record_automatic_cleanup(
-                &plan,
-                applied.as_ref(),
-                config.auto_cleanup == Some(true),
-                plan_only,
-            )
+            .record_automatic_cleanup(&plan, applied.as_ref(), enabled, plan_only)
             .await?;
         let owner_decisions = Self::owner_decision_worktree_page(&plan, applied.as_ref());
         *after = plan.continuation.clone();
@@ -888,7 +876,7 @@ impl Router {
         let artifact = &item.artifact;
         let early_reclaim = artifact.kind == ArtifactKind::Worktree && item.reason == EARLY_RECLAIM;
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
-        if config.auto_cleanup != Some(true) {
+        if config.auto_cleanup_policy() != AutomaticCleanupPolicy::Enabled {
             return Err(Error::new(
                 ErrorCode::CleanupDisabled,
                 "automatic cleanup apply requires explicit enablement",

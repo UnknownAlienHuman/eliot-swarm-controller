@@ -4,6 +4,7 @@ use super::read_config;
 use crate::monitor::GitBaseNoticeConfig;
 use eliot_core as core;
 use eliot_core::ErrorCode;
+use eliot_core::api::AutomaticCleanupPolicy;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
@@ -19,10 +20,8 @@ pub(crate) struct RunGrantConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AutomationConfig {
-    /// Omission enables guarded child completion cleanup and previews age-based cleanup.
-    /// Explicit `true` also permits age-based removal. Explicit `false` pauses both.
     #[serde(default)]
-    pub(crate) auto_cleanup: Option<bool>,
+    auto_cleanup: Option<bool>,
     /// Minimum age before automatic cleanup, measured from the later of the
     /// artifact creation and the exact terminal generation end.
     #[serde(default = "default_auto_cleanup_after")]
@@ -57,6 +56,15 @@ impl Default for AutomationConfig {
 }
 
 impl AutomationConfig {
+    /// Omission permits previews only. All automatic removals require explicit consent.
+    pub(crate) fn auto_cleanup_policy(&self) -> AutomaticCleanupPolicy {
+        match self.auto_cleanup {
+            None => AutomaticCleanupPolicy::PlanOnly,
+            Some(true) => AutomaticCleanupPolicy::Enabled,
+            Some(false) => AutomaticCleanupPolicy::Disabled,
+        }
+    }
+
     pub(super) fn validate(self) -> core::Result<Self> {
         if self.auto_cleanup_after.trim() != self.auto_cleanup_after
             || self.auto_cleanup_after.is_empty()

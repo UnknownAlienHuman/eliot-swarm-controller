@@ -12,7 +12,7 @@ use crate::{
     workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
 };
 use eliot_core::ErrorCode;
-use eliot_core::api::{CommandResolveRequest, CommandResolveResponse};
+use eliot_core::api::{AutomaticCleanupPolicy, CommandResolveRequest, CommandResolveResponse};
 use eliot_core::is_start_verb;
 use eliot_core::{
     Agent, Command as CoreCommand, CommandState, Error, Result, SecretPolicy, SubmitCommand,
@@ -1732,9 +1732,7 @@ impl WorkspaceManager {
         }
         if automatic {
             match crate::config::load_automation_config(&self.inner.data_root) {
-                Ok(config)
-                    if config.auto_cleanup == Some(true)
-                        || (!early_reclaim && config.auto_cleanup.is_none()) => {}
+                Ok(config) if config.auto_cleanup_policy() == AutomaticCleanupPolicy::Enabled => {}
                 Ok(_) => {
                     return removal_refused(
                         "owner_hold",

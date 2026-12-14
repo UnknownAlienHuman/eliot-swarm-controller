@@ -318,16 +318,8 @@ fn settle_runtime_temp(
             return Ok(());
         }
     }
-    if crate::platform::script_file::cleanup::runtime_temp_protected(
-        parent.clone(),
-        &record.directory,
-    )? {
-        // Keep the marker so the tree can become eligible after a repository moves.
-        return Err(Error::new(
-            ErrorCode::ProtectedContent,
-            "Runtime scratch contains a protected repository or configuration entry",
-        ));
-    }
+    // Propagate preflight refusals so the sweep can report them and retry
+    // with the creation record intact.
     let remove = crate::platform::script_file::cleanup::prepare_runtime_temp_removal(
         parent.clone(),
         &record.directory,

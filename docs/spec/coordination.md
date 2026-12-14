@@ -459,8 +459,8 @@ settlement when the Stop was dispatched against the live child. Reading a result
 a completion digest leaves an idle child available for follow-up. Owner stops,
 forced stops, and unsolicited exits leave child worktrees for explicit cleanup.
 
-Child completion cleanup is on by default and uses the existing minute sweep
-and 60-second K69 quiet period. Each pass reads at most four due rows from an
+Child completion cleanup requires `automation.auto_cleanup = true`. It uses
+the minute sweep and 60-second K69 quiet period. Each pass reads at most four due rows from an
 index and runs Git preflights only for eligible stopped worktrees. The worker
 retains a single-worktree plan and apply receipt. The removal lane verifies
 current checkout cleanliness, exact tip and local ancestry under the workspace

@@ -8,34 +8,6 @@ use std::time::Duration;
 
 pub(crate) const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 
-/// Runtime scratch can contain independent Git worktrees. Screen it with
-/// read-only handles before preparing any removal. The exclusive scan still
-/// rejects a protected entry introduced between the two observations.
-#[cfg(windows)]
-pub(crate) fn runtime_temp_protected(
-    parent: std::sync::Arc<Directory>,
-    name: &str,
-) -> eliot_core::Result<bool> {
-    let path = parent.path.join(name);
-    if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(false);
-    }
-    match super::CleanupTree::open_tree(
-        parent,
-        &path,
-        std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-        true,
-        None,
-        false,
-        super::CleanupTreeAccess::Measure,
-        None,
-    ) {
-        Ok(_) => Ok(false),
-        Err(error) if error.code == eliot_core::ErrorCode::ProtectedContent => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
 /// Pin the whole tree before entering the operator transition. The removal
 /// uses only those handles and the remainder of the original scan budget.
 #[cfg(windows)]
@@ -60,11 +32,28 @@ pub(crate) fn prepare_runtime_temp_removal(
     let tree = if absent(&path)? {
         None
     } else {
-        let tree = super::CleanupTree::open(parent, &path, deadline, true)?;
-        if tree.creation_identity()? != identity || tree.contains_daemon_lock {
+        // The Runtime creation record covers the entire scratch tree, including
+        // review checkouts. Only return a remover for that exact directory.
+        let tree = super::CleanupTree::open_tree(
+            parent,
+            &path,
+            deadline,
+            false,
+            None,
+            false,
+            super::CleanupTreeAccess::RuntimeScratch,
+            None,
+        )?;
+        if tree.creation_identity()? != identity {
             return Err(Error::new(
                 ErrorCode::IdentityChanged,
                 "Runtime temporary directory custody changed",
+            ));
+        }
+        if tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::ProtectedContent,
+                "Runtime scratch contains a protected daemon lock or stand marker",
             ));
         }
         Some(tree)

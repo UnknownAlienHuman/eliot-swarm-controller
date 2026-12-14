@@ -1270,7 +1270,15 @@ pub(crate) struct CacheTreeSnapshot {
 enum CleanupTreeAccess {
     Exclusive,
     TaskCache,
+    RuntimeScratch,
     Measure,
+}
+
+#[cfg(windows)]
+impl CleanupTreeAccess {
+    fn unlinks_pinned_names(self) -> bool {
+        matches!(self, Self::TaskCache | Self::RuntimeScratch)
+    }
 }
 
 #[cfg(windows)]
@@ -1625,9 +1633,9 @@ impl CleanupTree {
                 "stand contains another daemon data directory",
             ));
         }
-        // A registry-bound stand owns its private configuration and scratch Git
-        // data. Ordinary artifacts cannot remove repository or configuration entries.
-        if stand.is_none() && ["HEAD", "objects", "refs"].into_iter().all(has) {
+        // Stands and recorded Runtime scratch own their private Git and config data.
+        let protect_content = stand.is_none() && self.access != CleanupTreeAccess::RuntimeScratch;
+        if protect_content && ["HEAD", "objects", "refs"].into_iter().all(has) {
             return Err(Error::new(
                 ErrorCode::ProtectedContent,
                 "repository root is protected",
@@ -1646,7 +1654,7 @@ impl CleanupTree {
                 continue;
             }
             plain(text)?;
-            if stand.is_none() {
+            if protect_content {
                 cleanup_name(text)?;
             }
             if text.eq_ignore_ascii_case("daemon.lock") || text.eq_ignore_ascii_case(STAND_MARKER) {
@@ -1676,10 +1684,10 @@ impl CleanupTree {
             } else {
                 None
             };
-            // Pin each screened Task cache name independently. A data-read
+            // Pin each cache or scratch name independently. A data-read
             // handle can conflict with DELETE on another Cargo link. The
             // delete-only open denies rename and needs no access to its data.
-            let child = if self.access == CleanupTreeAccess::TaskCache && !is_dir {
+            let child = if self.access.unlinks_pinned_names() && !is_dir {
                 native::open_cleanup_alias(directory, &name)
             } else {
                 open_tree_entry(directory, &name, is_dir, self.access)
@@ -1738,7 +1746,7 @@ impl CleanupTree {
             } else {
                 let len = cleanup_file_size(&child)?;
                 let count = native::links(&child).map_err(cleanup_open_error)?;
-                let entry = if count == 1 || self.access == CleanupTreeAccess::TaskCache {
+                let entry = if count == 1 || self.access.unlinks_pinned_names() {
                     CleanupEntry::Plain(child, len)
                 } else if let Some((links, relative)) =
                     links.as_deref_mut().zip(child_relative.as_deref())
@@ -1782,7 +1790,7 @@ impl CleanupTree {
         success_bytes: Option<u64>,
     ) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0u64;
-        let delete = if self.access == CleanupTreeAccess::TaskCache {
+        let delete = if self.access.unlinks_pinned_names() {
             native::delete_guarded_entry
         } else {
             native::delete_cleanup_entry
@@ -1870,9 +1878,9 @@ impl CleanupTree {
                             ));
                         }
                     };
-                    // Guarded Task caches use POSIX disposition on the pinned
+                    // Caches and Runtime scratch use POSIX disposition on the pinned
                     // name only. Neither data nor shared attributes are changed.
-                    if metadata.is_file() && self.access != CleanupTreeAccess::TaskCache {
+                    if metadata.is_file() && !self.access.unlinks_pinned_names() {
                         let links = match native::links(&file) {
                             Ok(links) => links,
                             Err(_) => {
@@ -1938,7 +1946,9 @@ fn open_tree_entry(
     match access {
         CleanupTreeAccess::Measure => native::open_measure(parent, name, directory),
         CleanupTreeAccess::Exclusive => native::open_cleanup(parent, name, directory),
-        CleanupTreeAccess::TaskCache => native::open_guarded_tree_entry(parent, name, directory),
+        CleanupTreeAccess::TaskCache | CleanupTreeAccess::RuntimeScratch => {
+            native::open_guarded_tree_entry(parent, name, directory)
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::{bus::Bus, logging, project_registration::resolve_registrations, router::Router};
+use eliot_core::api::AutomaticCleanupPolicy;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
     path::{Path, PathBuf},
@@ -263,7 +264,7 @@ fn load_cleanup_enabled(
     match crate::config::load_automation_config(data_root) {
         Ok(config) => {
             *last_error = None;
-            config.auto_cleanup != Some(false)
+            config.auto_cleanup_policy() != AutomaticCleanupPolicy::Disabled
         }
         Err(error) => {
             let current_error = error.message.to_string();

@@ -832,7 +832,7 @@ cannot silently fall back to owner authority. Stdin is closed and stdout/stderr 
 
 Profiles also accept `scratch`; when omitted it defaults to
 `["target/", "node_modules/"]` for every native profile. There is no builtin
-fake profile supplying defaults. `scratch = []` disables all scratch deletion. Up to 64 bounded
+fake profile supplying defaults. `scratch = []` disables workspace scratch deletion. Up to 64 bounded
 relative directory entries are normalized to `/` separators and a trailing `/`; absolute
 paths, dot traversal and alternate streams are rejected lexically. Execution must
 recheck containment and symlink/reparse safety. Removal may delete only untracked or
@@ -859,13 +859,20 @@ enabled = true
 wake = true
 ```
 
-- Omitted `automation.auto_cleanup` enables guarded cleanup after the direct
-  manager's graceful Stop of a completed child. The age-based sweep previews
-  eligible artifacts.
-- `automation.auto_cleanup = true` also applies age-based cleanup after the
-  first complete preview of each daemon startup. New configuration files
-  contain this value.
-- `automation.auto_cleanup = false` disables both automatic cleanup paths.
+- Omitted `automation.auto_cleanup` permits age-based previews only. Child
+  worktrees and retained runtime files stay in place.
+- `automation.auto_cleanup = true` enables guarded child completion cleanup
+  and runtime retention. Age-based cleanup applies after the first complete
+  preview of each daemon startup. New configuration files contain this value.
+- `automation.auto_cleanup = false` disables these sweeps, including previews.
+
+On Windows, Runtime retention removes the entire temporary directory Swarm
+created for a retired Runtime, including review checkouts and Cargo targets.
+The cleanup worker verifies the recorded directory identity and rechecks the
+Runtime and its creation record before removal. A `plugins/temp-` name alone
+does not establish ownership. A daemon lock or stand marker blocks removal.
+The first failure is logged and repeated failures appear in the Owner wait
+list. Ordinary artifact cleanup still protects repositories and configuration.
 
 Child completion cleanup uses the worktree removal quiet period. The age-based
 sweep leaves direct-child worktree retirement to the guarded completion path.

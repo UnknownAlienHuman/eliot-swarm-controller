@@ -8,7 +8,9 @@ const CHILD_CLEANUP_RECHECK_MS: i64 = 60_000;
 
 impl Router {
     pub(super) async fn sweep_child_worktree_cleanup(&self) -> Result<()> {
-        self.check_child_cleanup_enabled()?;
+        if !self.child_cleanup_enabled()? {
+            return Ok(());
+        }
         let now = now_ms();
         let mut after = None;
         let mut pending = futures_util::stream::FuturesUnordered::new();
@@ -96,10 +98,14 @@ impl Router {
         Ok(())
     }
 
-    fn check_child_cleanup_enabled(&self) -> Result<()> {
+    fn child_cleanup_enabled(&self) -> Result<bool> {
         self.check_cleanup_worker_shutdown()?;
-        if crate::config::load_automation_config(&self.inner.data_root)?.auto_cleanup == Some(false)
-        {
+        let config = crate::config::load_automation_config(&self.inner.data_root)?;
+        Ok(config.auto_cleanup_policy() == AutomaticCleanupPolicy::Enabled)
+    }
+
+    fn check_child_cleanup_enabled(&self) -> Result<()> {
+        if !self.child_cleanup_enabled()? {
             return Err(Error::new(
                 ErrorCode::Interrupted,
                 "Owner paused automatic cleanup",
