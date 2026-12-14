@@ -7,14 +7,13 @@ use serde::Serialize;
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::{
     task::JoinSet,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 
 use super::{Failure, StoppedAgent};
 
 const RPC: &str = "daemon.update.health";
 const PROBE_RPC: &str = "daemon.update.probe";
-const OBSERVE_FOR: Duration = Duration::from_secs(30);
 const PROBE_FOR: Duration = Duration::from_secs(12);
 
 pub(super) async fn readiness(path: &Path) -> Result<(String, bool), Failure> {
@@ -64,16 +63,20 @@ impl HealthReport {
         })
     }
 
+    fn refusals_accounted_for(&self) -> bool {
+        self.summary.refused
+            == self
+                .evidence
+                .iter()
+                .filter(|row| row.state == UpdateStartState::Refused)
+                .count()
+    }
+
     pub(super) fn rollback_evidence_complete(&self) -> bool {
         self.coverage_complete
             && self.summary.total() == self.requested
             && self.summary.unknown == 0
-            && self.summary.refused
-                == self
-                    .evidence
-                    .iter()
-                    .filter(|row| row.state == UpdateStartState::Refused)
-                    .count()
+            && self.refusals_accounted_for()
     }
 
     pub(super) fn is_ready(&self) -> bool {
@@ -225,20 +228,50 @@ pub(super) async fn capture_previous(
     }
 }
 
-// Only a fresh boot reply can distinguish an in-flight Agent from a settled
-// unknown or missing evidence. Never infer this from a failed observation.
-fn only_agent_recovery_pending(boot: &UpdateBootHealth) -> bool {
-    let pending = boot
-        .attempts
-        .iter()
-        .filter(|row| row.pending && row.state == UpdateStartState::Unknown)
-        .count();
-    !boot.finished
-        && (boot.custody.pending > 0 || pending > 0)
-        && boot.custody.retained == 0
-        && boot.summary.total() == boot.requested
-        && boot.summary.refused == 0
-        && boot.summary.unknown == pending
+async fn probe_samples(
+    path: &Path,
+    samples: Vec<UpdateStartSubject>,
+    fallback: Option<BTreeMap<String, i64>>,
+    stopped: &[StoppedAgent],
+) -> Option<(usize, Vec<UpdateStartEvidence>)> {
+    let deadline = Instant::now() + PROBE_FOR;
+    // Use the same subjects the previous daemon selected. When it
+    // lacked the API, collect candidate evidence without a baseline.
+    let samples = if let Some(at_drain) = fallback {
+        let Some(UpdateHealthResponse::Inventory { mut samples, .. }) =
+            read(path, &UpdateHealthRequest::Inventory, deadline).await
+        else {
+            return None;
+        };
+        samples.retain(|sample| at_drain.get(&sample.agent) == Some(&sample.generation));
+        samples
+    } else {
+        samples
+    };
+    let count = samples.len();
+    // The exact generations this update stopped are covered by the
+    // separate continuation readback. A probe would race their Resume.
+    let (retired, samples): (Vec<_>, Vec<_>) = samples.into_iter().partition(|sample| {
+        stopped.iter().any(|agent| {
+            agent.stop_confirmed
+                && agent.agent.id == sample.agent
+                && agent.agent.generation == sample.generation
+        })
+    });
+    let mut evidence = probes(path, samples, deadline).await;
+    evidence.extend(retired.into_iter().map(|subject| UpdateStartEvidence {
+        subject,
+        state: UpdateStartState::NotDispatched,
+        pending: false,
+        code: None,
+        origin: None,
+        command_id: None,
+        message: Some(
+            "Generation stopped by this update. Continuation is read back separately.".to_owned(),
+        ),
+    }));
+    evidence.sort_by(|a, b| a.subject.agent.cmp(&b.subject.agent));
+    Some((count, evidence))
 }
 
 pub(super) async fn assess_update(
@@ -247,115 +280,40 @@ pub(super) async fn assess_update(
     previous: PreviousHealth,
     stopped: &[StoppedAgent],
 ) -> HealthReport {
-    let deadline = Instant::now() + OBSERVE_FOR;
-    let (mut last_requested, mut last_attempts, mut last_summary) =
-        (0, Vec::new(), UpdateStartSummary::default());
-    let mut custody = BootCustody::default();
-    let mut recovering = false;
-    let (source, complete, requested, evidence, summary) = loop {
-        let Some(UpdateHealthResponse::Boot(boot)) =
-            read(path, &UpdateHealthRequest::Boot, deadline).await
-        else {
-            break (
-                "boot_continuations",
-                false,
-                last_requested,
-                last_attempts,
-                last_summary,
-            );
-        };
-        recovering = only_agent_recovery_pending(&boot);
-        let UpdateBootHealth {
-            finished,
-            complete,
-            requested,
-            attempts,
-            summary,
-            custody: observed,
-        } = boot;
-        custody = observed;
-        if recovering {
-            // The daemon passed check_health. Keep the pending rows and
-            // incomplete rollback coverage without waiting on native starts.
-            break ("boot_continuations", false, requested, attempts, summary);
-        }
-        if finished {
-            if !complete || requested > 0 {
-                let summary = if summary.total() == 0 && requested > 0 {
-                    summary_from_evidence(&attempts)
-                } else {
-                    summary
-                };
-                break ("boot_continuations", complete, requested, attempts, summary);
-            }
-            let probe_deadline = Instant::now() + PROBE_FOR;
-            // Use the same subjects the previous daemon selected. When it
-            // lacked the API, collect candidate evidence without a baseline.
-            let samples = if let Some(at_drain) = previous.fallback {
-                let Some(UpdateHealthResponse::Inventory { mut samples, .. }) =
-                    read(path, &UpdateHealthRequest::Inventory, probe_deadline).await
-                else {
-                    break (
-                        "readiness_probes",
-                        false,
-                        0,
-                        Vec::new(),
-                        UpdateStartSummary::default(),
-                    );
-                };
-                samples.retain(|sample| at_drain.get(&sample.agent) == Some(&sample.generation));
-                samples
-            } else {
-                previous.samples
-            };
-            let count = samples.len();
-            // The exact generations this update stopped are covered by the
-            // separate continuation readback. A probe would race their Resume.
-            let (retired, samples): (Vec<_>, Vec<_>) = samples.into_iter().partition(|sample| {
-                stopped.iter().any(|agent| {
-                    agent.stop_confirmed
-                        && agent.agent.id == sample.agent
-                        && agent.agent.generation == sample.generation
-                })
-            });
-            let mut evidence = probes(path, samples, probe_deadline).await;
-            evidence.extend(retired.into_iter().map(|subject| {
-                UpdateStartEvidence {
-                    subject,
-                    state: UpdateStartState::NotDispatched,
-                    pending: false,
-                    code: None,
-                    origin: None,
-                    command_id: None,
-                    message: Some(
-                        "Generation stopped by this update. Continuation is read back separately."
-                            .to_owned(),
-                    ),
-                }
-            }));
-            evidence.sort_by(|a, b| a.subject.agent.cmp(&b.subject.agent));
-            let summary = summary_from_evidence(&evidence);
-            break (
-                "readiness_probes",
-                evidence.len() == count,
-                count,
-                evidence,
-                summary,
-            );
-        }
-        last_requested = requested;
-        last_attempts = attempts;
-        last_summary = summary;
-        sleep_until((Instant::now() + Duration::from_millis(200)).min(deadline)).await;
+    // check_health established daemon readiness. Sample recovery once for
+    // diagnostics and rollback, without waiting for individual generations.
+    let deadline = Instant::now() + PROBE_FOR;
+    let (mut state, boot) = match read(path, &UpdateHealthRequest::Boot, deadline).await {
+        Some(UpdateHealthResponse::Boot(boot)) => ("ready", boot),
+        _ => ("unknown", UpdateBootHealth::default()),
     };
+    let mut source = "boot_continuations";
+    let mut complete = boot.finished && boot.complete;
+    let mut requested = boot.requested;
+    let mut evidence = boot.attempts;
+    let mut summary = boot.summary;
+    if complete && requested == 0 {
+        source = "readiness_probes";
+        let probes = probe_samples(path, previous.samples, previous.fallback, stopped).await;
+        complete = probes
+            .as_ref()
+            .is_some_and(|(count, rows)| *count == rows.len());
+        (requested, evidence) = probes.unwrap_or_default();
+        summary = summary_from_evidence(&evidence);
+        if !complete || summary.unknown > 0 || summary.refused > 0 {
+            state = "unknown";
+        }
+    } else if summary.total() == 0 && requested > 0 {
+        summary = summary_from_evidence(&evidence);
+    }
     // Keep drain diagnostics out of the attempt totals used for rollback.
     let exclusions = eliot_daemon::operator::update_readiness_exclusions(path, backup_id)
         .unwrap_or_else(|error| serde_json::json!({"unavailable": error.code.as_str()}));
     let mut result = HealthReport {
-        state: "unknown",
+        state,
         source,
         coverage_complete: complete,
-        custody,
+        custody: boot.custody,
         requested,
         omitted: requested.saturating_sub(evidence.len()),
         exclusions,
@@ -363,19 +321,15 @@ pub(super) async fn assess_update(
         previously_accepted: previous.accepted,
         summary,
     };
-    if result.matching_refusal().is_some() {
+    if !result.refusals_accounted_for() {
+        // A refusal outside the detail cap cannot be checked against the baseline.
+        result.state = "incomplete_refusal_evidence";
+    } else if result.matching_refusal().is_some() {
         result.state = if result.rollback_evidence_complete() {
             "deterministic_refusal"
         } else {
             "incomplete_refusal_evidence"
         };
-    } else if recovering
-        || (complete
-            && result.summary.total() == result.requested
-            && result.summary.unknown == 0
-            && result.summary.refused == 0)
-    {
-        result.state = "ready";
     }
     result
 }

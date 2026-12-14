@@ -3544,7 +3544,7 @@ the retained binding and workspace before opening the adapter. An older
 CLI sending `action: "adapter_probe"` to `daemon.update.health` receives
 [`unsupported`](../../crates/eliot-daemon/src/router/update_health.rs#L130)
 with the new method name. No adapter runs for that request. A newer CLI
-[treats a missing probe method as unknown](../../crates/eliot/src/cli/update/health.rs#L123).
+[treats a missing probe method as unknown](../../crates/eliot/src/cli/update/health.rs#L126).
 It cannot count that subject as previously accepted for rollback and never
 retries the probe through the read method.
 
@@ -3565,14 +3565,16 @@ three-second reply restarts the healthy interval within the original 30-second
 startup budget. The [readiness check](../../crates/eliot/src/cli/update.rs#L808)
 requires three seconds of healthy replies and verifies the image again.
 
-The CLI observes initial `on_restart` outcomes for up to 30 seconds. A fresh
-[boot reply](../../crates/eliot/src/cli/update/health.rs#L257) can confirm the
-daemon as `ready` while individual custody checks or starts are pending.
-The decision keeps `coverage_complete: false` and each outstanding start
-remains `unknown` with `pending: true`. Retained custody, refusals, settled
-unknowns and missing evidence preclude this early confirmation. Check
-`daemon.status.boot_recovery` for later outcomes. When the completed pass requested no
-continuations, it checks one retained managed subject per harness against
+After that check the CLI takes [one boot snapshot](../../crates/eliot/src/cli/update/health.rs#L286)
+for diagnostics and rollback. It never waits for `on_restart` to finish.
+Pending or retained custody and unknown Agent starts do not change daemon
+readiness. An unfinished pass keeps `coverage_complete: false` and in-flight
+starts remain `unknown` with `pending: true`. An unreadable reply leaves
+startup health `unknown` and retains the backup. Compare the saved decision
+with `daemon.status.boot_recovery` for later outcomes.
+
+When the snapshot shows a complete pass with no requested continuations,
+the CLI checks one retained managed subject per harness against
 the same adapter start-plan validator used by Resume or Launch, through a
 bounded adapter reader. These probes create no Agent, dispatch no native
 session, and submit no model input. Adapters without an equivalent planner
@@ -3581,9 +3583,9 @@ generation, retained subject, workspace, profile name and startup kind bind the
 comparison to the previous daemon's accepted validation. A boot attempt skipped
 before dispatch, including a cancelled command, is reported as `not_dispatched`.
 The report counts every startup outcome and names how many exceed the evidence
-detail limit. When boot resumes exceed the 128-subject detail cap, refusals
-beyond the cap cannot be matched in evidence, so the health decision stays
-incomplete and holds the rollback; that conservative hold is intended.
+detail limit. A refusal outside the 128-subject detail cap cannot be
+compared with the baseline. The updater reports incomplete refusal evidence
+and keeps the backup.
 
 A deterministic Swarm validation refusal for a previously accepted matching
 subject requests rollback only when boot evidence is complete and all attempts
