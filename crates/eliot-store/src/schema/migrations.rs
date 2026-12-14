@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = WRITE_EFFECT_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = OWNER_DECISION_BATCHES_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -111,6 +111,7 @@ const PUBLICATION_REGISTRATION_VERSION: i64 = 213;
 const ACCOUNT_ADMISSION_VERSION: i64 = 214;
 const PUBLICATION_VERDICT_VERSION: i64 = 215;
 const WRITE_EFFECT_VERSION: i64 = 216;
+const OWNER_DECISION_BATCHES_VERSION: i64 = 217;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -671,6 +672,22 @@ impl Store {
              CREATE INDEX writes_pending_effect ON writes(effect_id) WHERE settled_at IS NULL;
              CREATE INDEX messages_unread_effect ON messages(substr(delivery_id,1,instr(delivery_id,'/')-1))
                  WHERE read_at IS NULL;",
+        );
+        // An existing queue is authoritative even when empty. Retiring a
+        // batch leaves its original pending marker in the receipt.
+        migrate!(OWNER_DECISION_BATCHES_VERSION =>
+            "CREATE TEMP TABLE legacy_owner_batches AS
+                 SELECT id FROM writes
+                 WHERE NOT EXISTS (SELECT 1 FROM sqlite_schema
+                                   WHERE type='table' AND name='owner_decision_batches')
+                   AND principal='owner' AND method='owner.decide.bulk'
+                   AND json_extract(result,'$.pending')=1 AND json_type(result,'$.decisions')='array';
+             CREATE TABLE IF NOT EXISTS owner_decision_batches (
+                 id TEXT PRIMARY KEY REFERENCES writes(id) ON DELETE CASCADE
+             ) WITHOUT ROWID;
+             INSERT INTO owner_decision_batches(id) SELECT id FROM legacy_owner_batches;
+             DROP TABLE legacy_owner_batches;
+             DROP INDEX IF EXISTS pending_owner_batches;",
         );
         Ok(())
     }

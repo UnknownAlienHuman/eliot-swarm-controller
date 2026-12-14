@@ -459,7 +459,6 @@ impl Store {
             delegated_task_fence: None,
         };
         store.migrate(before_migration)?;
-        store.initialize_owner_batches()?;
         store
             .connection
             .execute_batch(cleanup::PENDING_CLEANUP_INDEX)

@@ -1267,6 +1267,7 @@ pub(super) fn prune_write_select(plans: &str) -> String {
                SELECT 1 FROM commands c WHERE c.id=writes.effect_id
                  AND c.state IN ('accepted','queued','dispatched','unknown')
                UNION ALL SELECT 1 FROM launch_intents WHERE id=writes.effect_id
+               UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
                UNION ALL SELECT 1 FROM checkpoint_restore_intents WHERE id=writes.effect_id
                UNION ALL SELECT 1 FROM messages WHERE read_at IS NULL

@@ -687,30 +687,6 @@ impl Store {
         super::tasks::owner_task_receipt(&self.connection, id, action)
     }
 
-    /// Import old markers exactly once. The table and its initial contents
-    /// commit together, so a later open cannot resurrect retired work.
-    pub(crate) fn initialize_owner_batches(&mut self) -> Result<()> {
-        let tx = db!(self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate));
-        if !db!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner_decision_batches')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )) {
-            db!(tx.execute_batch(
-                "CREATE TABLE owner_decision_batches (
-                     id TEXT PRIMARY KEY REFERENCES writes(id) ON DELETE CASCADE
-                 ) WITHOUT ROWID;
-                 INSERT INTO owner_decision_batches(id)
-                     SELECT id FROM writes WHERE principal='owner' AND method='owner.decide.bulk'
-                     AND json_extract(result,'$.pending')=1 AND json_type(result,'$.decisions')='array';
-                 DROP INDEX IF EXISTS pending_owner_batches;"
-            ));
-        }
-        commit_transaction(tx, &self.write_faulted)
-    }
-
     /// Bind before dispatch, including on a full retry that never reached us.
     /// The original wire payload remains the digest input for recommended refs.
     pub fn bind_owner_decision_batch(

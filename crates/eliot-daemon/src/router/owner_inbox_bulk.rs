@@ -85,11 +85,7 @@ impl Router {
                 .await;
             let retained = matches!(receipt, Ok(Some(_)));
             let response = match receipt {
-                Err(error) => {
-                    // A busy snapshot has said nothing about this decision.
-                    retry |= error.code == ErrorCode::Busy;
-                    Err(error)
-                }
+                Err(error) => Err(error),
                 Ok(Some(value)) => Ok(value),
                 Ok(None) if expired => Err(Error::new(ErrorCode::IdExpired, "Batch ID expired.")),
                 Ok(None) => {
@@ -102,19 +98,6 @@ impl Router {
                         .map(RpcReply::into_value)
                 }
             };
-            // A transient failure before admission still needs a pass. Once
-            // admitted, even an unknown outcome belongs to the inner operation.
-            retry |= response.as_ref().is_err_and(|error| {
-                matches!(
-                    error.code,
-                    ErrorCode::Unavailable
-                        | ErrorCode::Internal
-                        | ErrorCode::PlatformIo
-                        | ErrorCode::Timeout
-                        | ErrorCode::Unknown
-                        | ErrorCode::DaemonUpdateInProgress
-                )
-            });
             match response {
                 Ok(value) => match serde_json::from_value::<OwnerDecideResponse>(value) {
                     Ok(response) => {
@@ -235,7 +218,15 @@ impl Router {
                         reason: "no_recommendation".to_owned(),
                     });
                 }
-                Err(error) => result.failed.push(failed_error(item, mutation_id, error)),
+                Err(error) => {
+                    // Recovery reuses the same decision ID, so it cannot
+                    // resolve a conflicting binding or renew an expired ID.
+                    retry |= !matches!(error.code, ErrorCode::IdConflict | ErrorCode::IdExpired)
+                        && !eliot_core::is_deterministic_pre_admission_rejection(
+                            error.code.as_str(),
+                        );
+                    result.failed.push(failed_error(item, mutation_id, error));
+                }
             }
         }
         if !expired && !retry {
