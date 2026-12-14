@@ -3531,6 +3531,23 @@ be restored only before a replacement can admit writes; after admission, rollbac
 uses the current Store and retains its writes rather than restoring the older
 backup over them.
 
+The Owner-only [update methods](../../crates/eliot-core/src/api/discovery.rs#L857)
+separate snapshots from adapter work. `daemon.update.health` is read-only.
+Its `readiness_v1` and `boot` actions sample memory. The `inventory` action
+reads the live roster and per-harness samples from one committed
+[projection snapshot](../../crates/eliot-daemon/src/router/update_health.rs#L143).
+None of these actions queues an Owner submission or takes the Store writer.
+
+`daemon.update.probe` is an Owner-only mutation. Pass one `subject` from
+inventory and receive `UpdateStartEvidence` directly. The daemon rechecks
+the retained binding and workspace before opening the adapter. An older
+CLI sending `action: "adapter_probe"` to `daemon.update.health` receives
+[`unsupported`](../../crates/eliot-daemon/src/router/update_health.rs#L130)
+with the new method name. No adapter runs for that request. A newer CLI
+[treats a missing probe method as unknown](../../crates/eliot/src/cli/update/health.rs#L123).
+It cannot count that subject as previously accepted for rollback and never
+retries the probe through the read method.
+
 After endpoint publication, `daemon.status.boot_recovery` and the `boot`
 action of `daemon.update.health` show the same first-pass snapshot. Older
 daemons omit the new status field and the `custody` section. Open admission
@@ -3549,7 +3566,7 @@ startup budget. The [readiness check](../../crates/eliot/src/cli/update.rs#L808)
 requires three seconds of healthy replies and verifies the image again.
 
 The CLI observes initial `on_restart` outcomes for up to 30 seconds. A fresh
-[boot reply](../../crates/eliot/src/cli/update/health.rs#L230) can confirm the
+[boot reply](../../crates/eliot/src/cli/update/health.rs#L257) can confirm the
 daemon as `ready` while individual custody checks or starts are pending.
 The decision keeps `coverage_complete: false` and each outstanding start
 remains `unknown` with `pending: true`. Retained custody, refusals, settled

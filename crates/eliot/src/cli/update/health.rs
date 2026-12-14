@@ -1,7 +1,7 @@
 use eliot_core::api::{
     AgentSummary, BootCustody, UPDATE_HEALTH_MAX_SUBJECTS, UpdateBootHealth, UpdateHealthRequest,
-    UpdateHealthResponse, UpdateStartEvidence, UpdateStartState, UpdateStartSubject,
-    UpdateStartSummary,
+    UpdateHealthResponse, UpdateProbeRequest, UpdateStartEvidence, UpdateStartState,
+    UpdateStartSubject, UpdateStartSummary,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -13,6 +13,7 @@ use tokio::{
 use super::{Failure, StoppedAgent};
 
 const RPC: &str = "daemon.update.health";
+const PROBE_RPC: &str = "daemon.update.probe";
 const OBSERVE_FOR: Duration = Duration::from_secs(30);
 const PROBE_FOR: Duration = Duration::from_secs(12);
 
@@ -119,20 +120,19 @@ async fn probes(
     let launch = |tasks: &mut JoinSet<_>, subject: UpdateStartSubject| {
         let path = path.to_owned();
         tasks.spawn(async move {
-            match read(
-                &path,
-                &UpdateHealthRequest::AdapterProbe {
-                    subject: subject.clone(),
-                },
+            match timeout_at(
                 deadline,
+                crate::cli::support::call_typed::<_, UpdateStartEvidence>(
+                    &path,
+                    PROBE_RPC,
+                    &UpdateProbeRequest {
+                        subject: subject.clone(),
+                    },
+                ),
             )
             .await
             {
-                Some(UpdateHealthResponse::AdapterProbe { evidence })
-                    if evidence.subject == subject =>
-                {
-                    evidence
-                }
+                Ok(Ok(evidence)) if evidence.subject == subject => evidence,
                 _ => UpdateStartEvidence {
                     subject,
                     state: UpdateStartState::Unknown,

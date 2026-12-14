@@ -155,8 +155,8 @@ pub use git_integrate::{
 mod update_health;
 pub use update_health::{
     BootCustody, BootCustodyState, BootGeneration, UPDATE_HEALTH_MAX_SUBJECTS, UpdateBootHealth,
-    UpdateHealthRequest, UpdateHealthResponse, UpdateProbeKind, UpdateStartEvidence,
-    UpdateStartState, UpdateStartSubject, UpdateStartSummary,
+    UpdateHealthRequest, UpdateHealthResponse, UpdateProbeKind, UpdateProbeRequest,
+    UpdateStartEvidence, UpdateStartState, UpdateStartSubject, UpdateStartSummary,
 };
 
 pub use goals::{

@@ -29,26 +29,30 @@ pub enum UpdateHealthRequest {
     ReadinessV1,
     Inventory,
     Boot,
-    AdapterProbe { subject: UpdateStartSubject },
 }
 
-impl UpdateHealthRequest {
+#[derive(JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProbeRequest {
+    pub subject: UpdateStartSubject,
+}
+
+impl UpdateProbeRequest {
     pub fn validate(&self) -> Result<()> {
-        if let Self::AdapterProbe { subject } = self {
-            crate::parse_agent_id(&subject.agent)?;
-            if subject.generation < 1
-                || !super::is_supported_harness(&subject.harness)
-                || subject.binding.len() != 64
-                || !subject
-                    .binding
-                    .bytes()
-                    .all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "invalid update readiness subject",
-                ));
-            }
+        let subject = &self.subject;
+        crate::parse_agent_id(&subject.agent)?;
+        if subject.generation < 1
+            || !super::is_supported_harness(&subject.harness)
+            || subject.binding.len() != 64
+            || !subject
+                .binding
+                .bytes()
+                .all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid update readiness subject",
+            ));
         }
         Ok(())
     }
@@ -161,7 +165,4 @@ pub enum UpdateHealthResponse {
         truncated: bool,
     },
     Boot(UpdateBootHealth),
-    AdapterProbe {
-        evidence: UpdateStartEvidence,
-    },
 }

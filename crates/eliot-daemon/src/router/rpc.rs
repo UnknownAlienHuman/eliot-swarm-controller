@@ -1,7 +1,5 @@
 use super::*;
-use eliot_core::api::UpdateHealthRequest;
-use eliot_core::api::discovery::MethodHandler;
-use serde::Deserialize;
+use eliot_core::api::discovery::{Method, MethodHandler};
 
 /// Build an error from a code read back from retained or peer supplied data.
 /// Unknown bounded codes remain forward compatible; an overlong value is a
@@ -222,19 +220,11 @@ impl Router {
         let (principal, params, owner_peer) = self.authenticate(method, wire_params, peer).await?;
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
-        validate_rpc_intent(method, intent)?;
-        // The mixed update method also runs adapter probes. Its in-memory
-        // snapshots submit nothing and must not queue an audit write behind
-        // the recovery work they observe. Keep the method's admission fence.
-        let update_snapshot = method == "daemon.update.health"
-            && matches!(
-                UpdateHealthRequest::deserialize(&params),
-                Ok(UpdateHealthRequest::ReadinessV1 | UpdateHealthRequest::Boot)
-            );
+        let operation = registered_method(method);
+        validate_rpc_intent(method, operation, intent)?;
         let owner_process = (matches!(principal, Principal::Owner)
-            && registered_method(method).is_some_and(|method| method.mutates)
-            && !update_snapshot)
-            .then(|| self.owner_process(owner_peer.as_ref()));
+            && operation.is_some_and(|method| method.mutates))
+        .then(|| self.owner_process(owner_peer.as_ref()));
         let remote: Option<eliot_core::RemoteCallContext> = remote
             .map(serde_json::from_value)
             .transpose()
@@ -253,11 +243,12 @@ impl Router {
             remote: remote.as_ref(),
             owner_process: owner_process.as_ref(),
             owner_automation: false,
-            direct_command_rpc: method == "command.submit",
+            direct_command_rpc: operation
+                .is_some_and(|op| op.handler == MethodHandler::CommandSubmit),
             ..SubmissionContext::default()
         };
         let result = self
-            .handle_authorized(method, params, principal, context)
+            .handle_authorized(method, operation, params, principal, context)
             .await;
         if let Some(trace) = mcp_trace {
             self.finish_swarm_mcp_tool_call(&trace, result.is_err())
@@ -322,7 +313,7 @@ impl Router {
     }
 
     // Select the handler before polling. An async match keeps a large debug
-    // poll frame live twice when owner.decide dispatches its bound action.
+    // poll frame live twice when the Inbox dispatches its bound action.
     pub(super) fn dispatch<'a>(
         &'a self,
         target: DispatchTarget<'a>,
@@ -348,24 +339,21 @@ impl Router {
     async fn handle_authorized(
         &self,
         method: &str,
+        operation: Option<&Method>,
         params: Value,
         principal: Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        let operation = registered_method(method);
         authorize_rpc_method(&principal, method, operation)?;
         if let Principal::RemoteAccess(grant, _) = &principal {
             self.authorize_remote_scope(grant, method, &params).await?;
         }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
-        let _write = if method != "daemon.shutdown" && operation.mutates {
+        let _write = if operation.mutates && operation.handler != MethodHandler::DaemonShutdown {
             let guard = self.inner.restart_writes.read().await;
             if self.is_restart_requested() {
-                if matches!(method, "launch.enqueue" | "project.assignment.launch")
-                    || (method == "child.run" && params.get("text").is_some())
-                    || (method == "command.submit" && params["verb"] == "launch")
-                {
+                if operation.is_launch(&params) {
                     return Err(update_launch_refusal());
                 }
                 return Err(Error::new(
@@ -375,7 +363,7 @@ impl Router {
             }
             // Command submission performs its verb-level check under the
             // Store writer. Other mutations must not enter behind the fence.
-            if self.lossless_quiescing() && method != "command.submit" {
+            if self.lossless_quiescing() && !context.direct_command_rpc {
                 return Err(Error::new(
                     ErrorCode::DaemonUpdateInProgress,
                     "daemon is waiting for admitted work to finish before update",
@@ -385,23 +373,22 @@ impl Router {
         } else {
             None
         };
-        // var.set carries its audit in the var worker's group commit, so it
-        // crosses one queue instead of two. Attempts refused before the
-        // worker audit through the FIFO from the var.set handler.
-        if method != "var.set"
+        // The variable worker includes the audit in its group commit.
+        // Its handler audits refusals before the worker through the FIFO.
+        if operation.handler != MethodHandler::VarSet
             && let Some(process) = context.owner_process
         {
             let mutation_id = params
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let batched = method == "command.submit"
+            let batched = context.direct_command_rpc
                 && params["verb"].as_str().is_some_and(is_user_event_verb);
             let result = if batched {
                 self.record_ready_owner_submission(method, mutation_id, process)
                     .await
             } else {
-                self.record_owner_submission(method, mutation_id, process)
+                self.record_owner_submission(operation, mutation_id, process)
                     .await
             };
             if let Err(error) = result {
@@ -426,12 +413,12 @@ impl Router {
         let target = DispatchTarget::Registered(operation.handler);
         let result = self.dispatch(target, &params, &principal, context).await;
         let result = result.map_err(|mut error| {
-            if error.code == ErrorCode::Invalid && method == "agent.get" {
+            if error.code == ErrorCode::Invalid && operation.handler == MethodHandler::AgentGet {
                 let id = match &principal {
                     Principal::Agent { id, .. } => id.as_str(),
                     _ => "a1",
                 };
-                let example = json!({"method":"agent.get","params":{"id":id}});
+                let example = json!({"method":operation.name,"params":{"id":id}});
                 error.message = format!("{}. Try {example}.", error.message).into();
             }
             error
@@ -446,7 +433,6 @@ impl Router {
                 fields[1].1 = 1;
             }
             let policy = SecretPolicy::new(self.daemon_secrets());
-            let method = registered_method(method).map_or("unsupported", |method| method.name);
             let log_principal = diagnostic_principal(&principal);
             let ids = [("principal", log_principal.as_str()), ("method", method)];
             match &result {
@@ -461,16 +447,16 @@ impl Router {
 
     async fn record_owner_submission(
         &self,
-        method: &str,
+        operation: &Method,
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
-        let mut store = if method == "task.gate.decide" {
+        let mut store = if operation.handler == MethodHandler::TaskGateDecide {
             self.inner.store.lock_owner_gate().await?
         } else {
             self.inner.store.lock().await
         };
-        self.commit_owner_submission_locked(&mut store, method, mutation_id, process)
+        self.commit_owner_submission_locked(&mut store, operation.name, mutation_id, process)
     }
 
     fn commit_owner_submission_locked(
@@ -590,26 +576,8 @@ impl Router {
     }
 
     pub(crate) fn rpc_latency_method(request: &eliot_plugin::RpcRequest) -> Option<&'static str> {
-        let method = registered_method(&request.method)?.name;
-        match method {
-            "swarm.wait" | "events.subscribe" | "inject.wait" | "turn.preview.watch" => None,
-            "child.run"
-                if <eliot_core::api::ChildRunRequest as serde::Deserialize>::deserialize(
-                    &request.params["_payload"],
-                )
-                .is_ok_and(|request| request.effective_wait_ms() > 0) =>
-            {
-                None
-            }
-            "mail.inbox"
-                if request.params["_payload"]["wait_ms"]
-                    .as_u64()
-                    .is_some_and(|wait| wait > 0) =>
-            {
-                None
-            }
-            _ => Some(method),
-        }
+        let operation = registered_method(&request.method)?;
+        (!operation.is_long_poll(&request.params["_payload"])).then_some(operation.name)
     }
 
     pub(crate) fn record_rpc_latency(
@@ -646,14 +614,17 @@ pub(super) fn require_owner(principal: &Principal) -> Result<()> {
     }
 }
 
-fn validate_rpc_intent(method: &str, intent: Option<Value>) -> Result<()> {
+fn validate_rpc_intent(
+    method: &str,
+    operation: Option<&Method>,
+    intent: Option<Value>,
+) -> Result<()> {
     use eliot_core::rpc::{RpcIntent, requires_explicit_write_intent};
 
     let intent = intent
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| Error::new(ErrorCode::Invalid, "invalid daemon RPC intent"))?;
-    let operation = registered_method(method);
     if intent == Some(RpcIntent::Read) && operation.is_none_or(|method| method.mutates) {
         return Err(Error::new(
             ErrorCode::NotAllowed,

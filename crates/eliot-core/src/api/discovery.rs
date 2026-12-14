@@ -555,6 +555,30 @@ impl Method {
     pub fn response_schema(&self) -> &Value {
         self.response_schema.get_or_init(self.output)
     }
+
+    /// Launch attempts get a specific refusal while the Store is sealed.
+    pub fn is_launch(&self, params: &Value) -> bool {
+        match self.handler {
+            MethodHandler::LaunchEnqueue | MethodHandler::ProjectAssignmentLaunch => true,
+            MethodHandler::ChildRun => params.get("text").is_some(),
+            MethodHandler::CommandSubmit => params["verb"] == "launch",
+            _ => false,
+        }
+    }
+
+    /// Intentional waits are excluded from RPC service latency.
+    pub fn is_long_poll(&self, params: &Value) -> bool {
+        match self.handler {
+            MethodHandler::SwarmWait
+            | MethodHandler::EventsSubscribe
+            | MethodHandler::InjectWait
+            | MethodHandler::TurnPreviewWatch => true,
+            MethodHandler::ChildRun => super::ChildRunRequest::deserialize(params)
+                .is_ok_and(|request| request.effective_wait_ms() > 0),
+            MethodHandler::MailInbox => params["wait_ms"].as_u64().is_some_and(|wait| wait > 0),
+            _ => false,
+        }
+    }
 }
 
 /// A shared RPC request with pure request and request-relative reply checks.
@@ -834,8 +858,11 @@ macro_rules! swarm_methods {
                 false, [Owner], false, 30, direct rpc_restart_status(request),
                 "Read blockers and renew the in-memory lease for an exact restart preparation.", {"restart_id":$crate::api::discovery::EXAMPLE_ID};
             DaemonUpdateHealth: "daemon.update.health", $crate::api::UpdateHealthRequest => $crate::api::UpdateHealthResponse,
-                true, [Owner], false, 30, direct update_health(request, principal),
-                "Read boot continuation evidence or validate a retained managed start without dispatch.", {"action":"boot"};
+                false, [Owner], false, 30, direct update_health(request, principal),
+                "Read update readiness, live inventory or boot continuation evidence.", {"action":"boot"};
+            DaemonUpdateProbe: "daemon.update.probe", $crate::api::UpdateProbeRequest => $crate::api::UpdateStartEvidence,
+                true, [Owner], false, 30, direct update_probe(request, principal),
+                "Validate a retained managed start through its adapter without dispatch.", {"subject":{"agent":"a1","generation":1,"harness":$crate::api::discovery::EXAMPLE_HARNESS,"kind":"resume","binding":"0000000000000000000000000000000000000000000000000000000000000000"}};
             DaemonSidebar: "daemon.sidebar", $crate::api::DaemonSidebarRequest => $crate::api::DaemonSidebarResponse,
                 false, [Owner], false, 30, direct rpc_sidebar(request),
                 "Read Owner inbox counts and missing profile commands.", {};

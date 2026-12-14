@@ -5,8 +5,8 @@ use eliot_core::{
     Agent, Command, CommandState, Error, FailureOrigin, Result,
     api::{
         BootCustodyState, BootGeneration, UPDATE_HEALTH_MAX_SUBJECTS, UpdateBootHealth,
-        UpdateHealthRequest, UpdateHealthResponse, UpdateProbeKind, UpdateStartEvidence,
-        UpdateStartState, UpdateStartSubject, UpdateStartSummary,
+        UpdateHealthRequest, UpdateHealthResponse, UpdateProbeKind, UpdateProbeRequest,
+        UpdateStartEvidence, UpdateStartState, UpdateStartSubject, UpdateStartSummary,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -123,13 +123,17 @@ impl Router {
 
     pub(super) async fn update_health(
         &self,
-        params: RpcParams<'_, eliot_core::api::UpdateHealthRequest>,
+        params: RpcParams<'_, UpdateHealthRequest>,
         principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::UpdateHealthResponse>> {
+    ) -> Result<RpcReply<UpdateHealthResponse>> {
         require_owner(principal)?;
-        let request: UpdateHealthRequest = params.decode()?;
-        request.validate()?;
-        let response = match request {
+        if params.as_value()["action"] == "adapter_probe" {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "adapter_probe moved to daemon.update.probe. Use the CLI from the running daemon's release.",
+            ));
+        }
+        let response = match params.decode()? {
             // Same last-released writer sample as daemon.status. Actual
             // admission still checks the Store under its writer lock.
             UpdateHealthRequest::ReadinessV1 => UpdateHealthResponse::ReadinessV1 {
@@ -137,7 +141,9 @@ impl Router {
                 store_write_faulted: self.inner.store.last_write_faulted(),
             },
             UpdateHealthRequest::Inventory => {
-                let (live, samples) = self.inner.store.lock().await.update_readiness_agents()?;
+                let (live, samples) = self
+                    .read_snapshot(eliot_store::Store::update_readiness_agents)
+                    .await?;
                 UpdateHealthResponse::Inventory {
                     truncated: live.len() > UPDATE_HEALTH_MAX_SUBJECTS,
                     live: live
@@ -152,102 +158,103 @@ impl Router {
                 }
             }
             UpdateHealthRequest::Boot => UpdateHealthResponse::Boot(self.boot_health()),
-            UpdateHealthRequest::AdapterProbe { subject: expected } => {
-                let store = self.inner.store.lock().await;
-                let Some(agent) = store.get_agent(&expected.agent)? else {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "update readiness Agent disappeared",
-                    ));
-                };
-                if agent.observe_only
-                    || agent.archived
-                    || subject(&agent, expected.kind)? != expected
-                {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "update readiness subject changed",
-                    ));
+        };
+        RpcReply::encode_internal(response, "update health cannot be encoded")
+    }
+
+    pub(super) async fn update_probe(
+        &self,
+        params: RpcParams<'_, UpdateProbeRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<UpdateStartEvidence>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let expected = request.subject;
+        let store = self.inner.store.lock().await;
+        let Some(agent) = store.get_agent(&expected.agent)? else {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "update readiness Agent disappeared",
+            ));
+        };
+        if agent.observe_only || agent.archived || subject(&agent, expected.kind)? != expected {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "update readiness subject changed",
+            ));
+        }
+        // The workspace may have changed since the inventory snapshot.
+        // Recheck under the same lock as the binding before opening an adapter.
+        let removed = store.get_workspace(&agent.id)?.is_some_and(|workspace| {
+            workspace.target_generation == agent.generation
+                && workspace.phase == eliot_core::WorkspacePhase::Removed
+        });
+        drop(store);
+        let skipped = if removed {
+            Some(match expected.kind {
+                UpdateProbeKind::Resume => {
+                    "workspace removed; the retained generation has nothing to resume"
                 }
-                // Older updaters can send historical samples. Recheck under
-                // the same lock as the binding, before opening an adapter.
-                let removed = store.get_workspace(&agent.id)?.is_some_and(|workspace| {
-                    workspace.target_generation == agent.generation
-                        && workspace.phase == eliot_core::WorkspacePhase::Removed
-                });
-                drop(store);
-                let skipped = if removed {
-                    Some(match expected.kind {
-                        UpdateProbeKind::Resume => {
-                            "workspace removed; the retained generation has nothing to resume"
-                        }
-                        UpdateProbeKind::Launch => {
-                            "workspace removed; no start plan can be validated until a workspace is prepared"
-                        }
-                    })
-                } else if agent.is_terminal() {
-                    Some("Agent generation is terminal. No readiness probe was dispatched.")
-                } else {
-                    None
-                };
-                if let Some(message) = skipped {
-                    UpdateHealthResponse::AdapterProbe {
-                        evidence: UpdateStartEvidence {
-                            subject: expected,
-                            state: UpdateStartState::NotDispatched,
-                            pending: false,
-                            code: None,
-                            origin: None,
-                            command_id: None,
-                            message: Some(message.to_owned()),
-                        },
-                    }
-                } else {
-                    let (state, code, origin, message) =
-                        match self.probe_retained_start(agent, expected.kind).await {
-                            Ok(()) => (UpdateStartState::Ready, None, None, None),
-                            Err(error) => {
-                                let state = if matches!(
-                                    error.code.as_str(),
-                                    "unknown" | "unavailable" | "timeout" | "unsupported"
-                                ) {
-                                    UpdateStartState::Unknown
-                                } else {
-                                    UpdateStartState::Refused
-                                };
-                                let policy = self.secret_policy_snapshot();
-                                crate::logging::record(
-                                    &policy,
-                                    "daemon.update.probe_refused",
-                                    &[
-                                        ("agent", expected.agent.as_str()),
-                                        ("harness", expected.harness.as_str()),
-                                    ],
-                                    Some(&error),
-                                );
-                                (
-                                    state,
-                                    Some(error.code.as_str().to_owned()),
-                                    error.origin,
-                                    Some(eliot_core::bound_chars(&error.message, 360)),
-                                )
-                            }
-                        };
-                    UpdateHealthResponse::AdapterProbe {
-                        evidence: UpdateStartEvidence {
-                            subject: expected,
-                            state,
-                            pending: false,
-                            code,
-                            origin,
-                            command_id: None,
-                            message,
-                        },
-                    }
+                UpdateProbeKind::Launch => {
+                    "workspace removed; no start plan can be validated until a workspace is prepared"
+                }
+            })
+        } else if agent.is_terminal() {
+            Some("Agent generation is terminal. No readiness probe was dispatched.")
+        } else {
+            None
+        };
+        let (state, code, origin, message) = if let Some(message) = skipped {
+            (
+                UpdateStartState::NotDispatched,
+                None,
+                None,
+                Some(message.to_owned()),
+            )
+        } else {
+            match self.probe_retained_start(agent, expected.kind).await {
+                Ok(()) => (UpdateStartState::Ready, None, None, None),
+                Err(error) => {
+                    let state = if matches!(
+                        error.code.as_str(),
+                        "unknown" | "unavailable" | "timeout" | "unsupported"
+                    ) {
+                        UpdateStartState::Unknown
+                    } else {
+                        UpdateStartState::Refused
+                    };
+                    let policy = self.secret_policy_snapshot();
+                    crate::logging::record(
+                        &policy,
+                        "daemon.update.probe_refused",
+                        &[
+                            ("agent", expected.agent.as_str()),
+                            ("harness", expected.harness.as_str()),
+                        ],
+                        Some(&error),
+                    );
+                    (
+                        state,
+                        Some(error.code.as_str().to_owned()),
+                        error.origin,
+                        Some(eliot_core::bound_chars(&error.message, 360)),
+                    )
                 }
             }
         };
-        RpcReply::encode_internal(response, "update health cannot be encoded")
+        RpcReply::encode_internal(
+            UpdateStartEvidence {
+                subject: expected,
+                state,
+                pending: false,
+                code,
+                origin,
+                command_id: None,
+                message,
+            },
+            "update probe evidence cannot be encoded",
+        )
     }
 
     pub(super) async fn note_update_boot_request(&self, id: &str, generation: i64) {
