@@ -500,17 +500,20 @@ impl Router {
         let Some(decision) = event.data["id"].as_str() else {
             return Ok(None);
         };
-        let (step, scan) = {
-            let store = self.inner.store.lock().await;
-            let Some((current, scan)) = store.approved_merge_gate_wake_step(event)? else {
-                return Ok(None);
-            };
-            if current != id {
-                return Ok(None);
-            }
-            (store.integration_step(id)?, scan)
+        let wake = event.clone();
+        let Some((step, scan)) = self
+            .read_snapshot(move |store| {
+                let Some((current, scan)) = store.approved_merge_gate_wake_step(&wake)? else {
+                    return Ok(None);
+                };
+                Ok(Some((store.integration_step(&current)?, scan)))
+            })
+            .await?
+        else {
+            return Ok(None);
         };
-        if step.transport.common_dir != repository
+        if step.id != id
+            || step.transport.common_dir != repository
             || step.origin_wait_expired
             || step.phase != IntegrationPhase::PushPlanned
             || publication_stopping(&shutdown)
@@ -756,12 +759,11 @@ impl Router {
             }
         }
         if step.origin_wait_expired {
+            let task = step.candidate.author.task.clone();
+            let transport = step.transport.clone();
             let target = self
-                .inner
-                .store
-                .lock()
-                .await
-                .verify_integration_target(step);
+                .read_snapshot(move |store| store.verify_integration_target(&task, &transport))
+                .await;
             if let Err(error) = target {
                 return self
                     .defer_unsent_publication(step, error, &shutdown)
@@ -868,20 +870,22 @@ impl Router {
         shutdown: &watch::Receiver<bool>,
         existing_view_only: bool,
     ) -> Result<(PublicationGit, String)> {
-        let (registration, definition, frozen_check_inputs) = {
-            let store = self.inner.store.lock().await;
-            store.verify_integration_target(step)?;
-            let (_, definition) = store.task_definition(&step.candidate.author.task)?;
-            let frozen_check_inputs =
-                store.task_launch_check_inputs(&step.candidate.author.task)?;
-            let registration = store
-                .get_project_registration("owner", &definition.project_id)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
-                        .with_where("publication.target.registration")
-                })?;
-            (registration, definition, frozen_check_inputs)
-        };
+        let task = step.candidate.author.task.clone();
+        let transport = step.transport.clone();
+        let (registration, definition, frozen_check_inputs) = self
+            .read_snapshot(move |store| {
+                store.verify_integration_target(&task, &transport)?;
+                let (_, definition) = store.task_definition(&task)?;
+                let frozen_check_inputs = store.task_launch_check_inputs(&task)?;
+                let registration = store
+                    .get_project_registration("owner", &definition.project_id)?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
+                            .with_where("publication.target.registration")
+                    })?;
+                Ok((registration, definition, frozen_check_inputs))
+            })
+            .await?;
         crate::project_registration::verify_publication_registration(
             &self.inner.data_root,
             &registration,
@@ -982,12 +986,10 @@ impl Router {
         else {
             return Ok(None);
         };
+        let id = step.id.clone();
         let scope = self
-            .inner
-            .store
-            .lock()
-            .await
-            .integration_scan_scope(&step.id)?;
+            .read_snapshot(move |store| store.integration_scan_scope(&id))
+            .await?;
         // Reuse only the preparation. Store still verifies scope, unresolved
         // custody and the exact clean receipt for every Step.
         if self.run_task_scan(&scope, &scan, policy, shutdown).await?

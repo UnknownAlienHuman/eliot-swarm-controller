@@ -591,13 +591,21 @@ impl Store {
         })
     }
 
-    pub fn integration_check_work(&self, id: &str) -> Result<TaskCheckStep> {
-        self.ensure_committed_reads()?;
-        let step = read_step(&self.connection, id)?;
+    /// The Step already owns the repository. A scan does not change its phase.
+    /// Check admission and completion still validate under the writer.
+    pub fn verify_integration_rebuild(&self, id: &str) -> Result<()> {
+        let step = self.integration_step(id)?;
         require_rebuild(&step)?;
+        verify_admission(&self.connection, &step.candidate, &step.transport)?;
+        Ok(())
+    }
+
+    pub fn integration_check_work(&self, step: &TaskIntegrationStep) -> Result<TaskCheckStep> {
+        self.ensure_committed_reads()?;
+        require_rebuild(step)?;
         integration_check_work_on(
             &self.connection,
-            &rebuild_scope(&step),
+            &rebuild_scope(step),
             &step.rebuild_checks,
             step.candidate.workflow_rev,
         )

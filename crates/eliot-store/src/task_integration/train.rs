@@ -44,7 +44,7 @@ fn ticket_on(conn: &Connection, task: &str) -> Result<i64> {
 
 impl Store {
     /// Freeze the Git range and encode it on a committed reader. Only this
-    /// module can construct a prepared input. It never authorizes a send.
+    /// Store can construct a prepared input. It never authorizes a send.
     pub fn prepare_integration_rebuild(
         &self,
         id: &str,
@@ -52,7 +52,7 @@ impl Store {
         members: Vec<(i64, TaskPublicationCandidate, IntegrationRebuildInput)>,
     ) -> Result<Option<PreparedIntegrationRebuild>> {
         let _snapshot = self.begin_projection()?;
-        let mut step = self.integration_step(id)?;
+        let mut step = read_step(&self.connection, id)?;
         if step.phase != IntegrationPhase::MergeTestSending
             || step.rebuild.is_some()
             || (members.is_empty() && rebuild.base == step.candidate.base)
@@ -119,10 +119,14 @@ impl Train {
             return Ok(false);
         }
         // Check the actual ordered prefix again inside the admission transaction.
-        // Review tickets retain priority only after acceptance.
+        // Review tickets retain priority only after acceptance. Keep blocked
+        // rows in the prefix so a changed follower cannot be skipped.
         let mut stmt = db!(conn.prepare_cached(
-            "SELECT t.id,t.queue_ticket,t.status FROM tasks t
-             JOIN project_registrations p ON p.id=t.project_id
+            "SELECT t.id,t.queue_ticket,t.rev,t.gen,t.result,
+                    t.pending_edit_id IS NULL AND json_array_length(t.pending)=0,
+                    a.status
+             FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             LEFT JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE t.queue_ticket<=?3 AND p.repo_common_dir=(SELECT p.repo_common_dir FROM project_registrations p
                 JOIN tasks h ON h.project_id=p.id WHERE h.id=?1)
                AND t.status='queued' AND t.queue_ticket>0
@@ -141,9 +145,19 @@ impl Train {
             let task = &member.candidate.author.task;
             if db!(row.get::<_, String>(0)) != *task
                 || db!(row.get::<_, i64>(1)) != member.ticket
-                || db!(row.get::<_, String>(2)) != "queued"
-                || integration_control_pending(conn, task)?
-                || current_candidate(conn, task)? != member.candidate
+                || db!(row.get::<_, i64>(2)) != member.candidate.author.rev
+                || db!(row.get::<_, i64>(3)) != member.candidate.author.r#gen
+                || !db!(row.get::<_, bool>(5))
+                || !matches!(
+                    db!(row.get::<_, Option<String>>(6)).as_deref(),
+                    Some("parked" | "stopped")
+                )
+                || result_candidate(
+                    task,
+                    member.candidate.author.rev,
+                    member.candidate.author.r#gen,
+                    Some(decode_step(&db!(row.get::<_, String>(4)))?),
+                )? != member.candidate
             {
                 return Ok(false);
             }

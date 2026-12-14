@@ -208,10 +208,10 @@ impl Store {
         read_step(&self.connection, id)
     }
 
-    pub fn verify_integration_target(&self, step: &TaskIntegrationStep) -> Result<()> {
+    pub fn verify_integration_target(&self, task: &str, transport: &FrozenGitFetch) -> Result<()> {
         self.ensure_committed_reads()?;
-        let summary = task_summary(&self.connection, &step.candidate.author.task)?;
-        verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
+        let summary = task_summary(&self.connection, task)?;
+        verify_publication_target(&self.connection, &summary.project_id, transport)?;
         Ok(())
     }
 }
@@ -806,6 +806,15 @@ fn drained_result_on(
     }) {
         return Err(stale("Task has no drained queued Candidate"));
     }
+    result_candidate(task, state.rev, state.r#gen, task_result_on(conn, task)?)
+}
+
+pub(super) fn result_candidate(
+    task: &str,
+    rev: i64,
+    generation: i64,
+    result: Option<TaskResult>,
+) -> Result<TaskPublicationCandidate> {
     let Some(TaskResult::Change {
         scope,
         base,
@@ -814,11 +823,11 @@ fn drained_result_on(
         workflow_rev,
         check_run_ids: Some(check_runs),
         ..
-    }) = task_result_on(conn, task)?
+    }) = result
     else {
         return Err(stale("Task has no frozen Candidate and required checks"));
     };
-    if scope.task != task || scope.rev != state.rev || scope.r#gen != state.r#gen {
+    if scope.task != task || scope.rev != rev || scope.r#gen != generation {
         return Err(stale("Task result has a stale revision or generation"));
     }
     Ok(TaskPublicationCandidate {

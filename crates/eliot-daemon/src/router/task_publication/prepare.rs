@@ -239,7 +239,7 @@ impl Router {
                 let current = store.integration_step(&id)?;
                 Ok((
                     store.integration_rebuild_ticket(&current)?,
-                    store.integration_check_work(&id)?,
+                    store.integration_check_work(&current)?,
                 ))
             })
             .await?;
@@ -257,11 +257,9 @@ impl Router {
                 };
                 (run, outcome)
             } else {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .begin_integration_preparation(&step.id, now_ms())?;
+                let id = step.id.clone();
+                self.read_snapshot(move |store| store.verify_integration_rebuild(&id))
+                    .await?;
                 let Some(scan) = self
                     .scan_integration_range(
                         step,
@@ -359,10 +357,9 @@ impl Router {
             let id = step.id.clone();
             let (current, next_work) = match self
                 .read_snapshot(move |store| {
-                    Ok((
-                        store.integration_step(&id)?,
-                        store.integration_check_work(&id)?,
-                    ))
+                    let current = store.integration_step(&id)?;
+                    let work = store.integration_check_work(&current)?;
+                    Ok((current, work))
                 })
                 .await
             {
