@@ -859,11 +859,9 @@ enabled = true
 wake = true
 ```
 
-- Omitted `automation.auto_cleanup` permits age-based previews only. Child
-  worktrees and retained runtime files stay in place.
-- `automation.auto_cleanup = true` enables guarded child completion cleanup
-  and runtime retention. Age-based cleanup applies after the first complete
-  preview of each daemon startup. New configuration files contain this value.
+- `automation.auto_cleanup` defaults to `true`. Guarded child completion cleanup
+  and runtime retention are enabled. Age-based cleanup applies after the first
+  complete preview of each daemon startup.
 - `automation.auto_cleanup = false` disables these sweeps, including previews.
 
 On Windows, Runtime retention removes the entire temporary directory Swarm

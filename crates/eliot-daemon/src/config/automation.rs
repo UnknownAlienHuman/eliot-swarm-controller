@@ -56,11 +56,9 @@ impl Default for AutomationConfig {
 }
 
 impl AutomationConfig {
-    /// Omission permits previews only. All automatic removals require explicit consent.
     pub(crate) fn auto_cleanup_policy(&self) -> AutomaticCleanupPolicy {
         match self.auto_cleanup {
-            None => AutomaticCleanupPolicy::PlanOnly,
-            Some(true) => AutomaticCleanupPolicy::Enabled,
+            None | Some(true) => AutomaticCleanupPolicy::Enabled,
             Some(false) => AutomaticCleanupPolicy::Disabled,
         }
     }

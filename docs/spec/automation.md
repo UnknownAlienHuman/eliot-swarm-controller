@@ -593,9 +593,10 @@ applied stop also cleans that Agent's build, temp and managed-worktree
 artifacts inline in the stop worker: same authority check, same quiescence
 gate and guarded deletion, with retained receipts, and no second executor.
 The daemon's periodic automatic cleanup uses the same guarded paged planner.
-Omitting [`automation.auto_cleanup`](configuration.md#daemon-and-automation-settings)
-allows previews only. Each complete age-based sweep sends one Owner `notify`
-with the would-remove and kept totals and the configured policy.
+[`automation.auto_cleanup`](configuration.md#daemon-and-automation-settings)
+defaults to `true`. The first complete age-based sweep after each daemon start
+is a preview. Subsequent sweeps apply eligible removals. Each complete sweep
+sends one Owner `notify` with the totals and the configured policy.
 `enabled = false` (default true) pauses the assignment at timer admission before
 `settings.save` acknowledges it. An unrelated rules-file parse error can retain the
 previous rule snapshot, and the saved pause still fences fresh scheduled and manual
