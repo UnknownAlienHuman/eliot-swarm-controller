@@ -654,11 +654,16 @@ fn cleanup_tip_matches(conn: &Connection, step: &TaskCleanupStep, oid: &str) -> 
     Ok(db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM integration_steps c
          JOIN integration_steps b ON b.id=json_extract(c.admissions,'$.branch_step')
-         WHERE c.id=?1 AND b.task_id=c.task_id AND b.gen=c.gen AND b.common_dir=c.common_dir
-           AND b.transport=c.transport AND json_extract(b.input,'$.author.attempt_id')=?2
+         WHERE c.id=?1 AND b.common_dir=c.common_dir AND b.transport=c.transport
+           AND ((b.task_id=c.task_id AND b.gen=c.gen AND json_extract(b.input,'$.author.attempt_id')=?2)
+             OR (b.kind='push_branch' AND ?3=?5 AND b.new_oid=json_extract(b.input,'$.train.members[#-1].squash.commit')
+               AND json_extract(b.input,'$.train.members[#-1].candidate.author.task')=c.task_id
+               AND json_extract(b.input,'$.train.members[#-1].candidate.author.gen')=c.gen
+               AND json_extract(b.input,'$.train.members[#-1].candidate.author.attempt_id')=?2))
            AND ((b.kind='push_branch' AND b.state='done' AND b.outcome='published'
              AND json_extract(b.admissions,'$.forge.head_ref')=?3 AND b.new_oid=?4
-             AND b.sender_started=1 AND b.sender_armed=0 AND b.sender_process IS NULL
+             AND (b.sender_started=1 OR json_extract(b.admissions,'$.forge.old_oid')=b.new_oid)
+             AND b.sender_armed=0 AND b.sender_process IS NULL
              AND b.observed_oid=b.new_oid)
            OR (b.kind IN ('merge_test','push_main') AND ?3=?5 AND EXISTS (
              SELECT 1 FROM integration_steps s WHERE s.task_id=b.task_id AND s.gen=b.gen

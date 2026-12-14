@@ -102,11 +102,6 @@ impl Store {
         })
     }
 
-    pub fn integration_branch_plan(&self, id: &str) -> Result<(String, Option<String>)> {
-        self.ensure_committed_reads()?;
-        branch_plan(&self.connection, &read_step(&self.connection, id)?)
-    }
-
     pub fn integration_pr_config(&self, id: &str) -> Result<ProjectGitHubCliView> {
         self.ensure_committed_reads()?;
         pr_config(&self.connection, &read_step(&self.connection, id)?)
@@ -165,9 +160,7 @@ impl Store {
             }
             match intent {
                 TaskForgeIntent::Branch { head_ref, old_oid } => {
-                    if branch_plan(tx, &step)? != (head_ref.clone(), old_oid.clone()) {
-                        return Err(stale("The recorded owned branch tip changed before sending"));
-                    }
+                    verify_branch_lease(tx, &step, head_ref, old_oid.as_deref())?;
                 }
                 TaskForgeIntent::PullRequest { github, intent } => {
                     let Some(text) = intent.text.clone() else {
@@ -225,8 +218,22 @@ pub(super) fn publication_policy(
     verify_publication_target(conn, &task.project_id, &step.transport)
 }
 
-fn owned_head(step: &TaskIntegrationStep) -> Result<String> {
-    let scope = &step.candidate.author;
+impl TaskIntegrationStep {
+    // The FIFO leader owns the journal. Only the last squash owns the checked tip.
+    pub fn branch_source(&self) -> Result<&TaskPublicationCandidate> {
+        let Some(train) = &self.candidate.train else {
+            return Ok(&self.candidate);
+        };
+        train
+            .members
+            .last()
+            .filter(|member| self.new_oid.as_ref() == Some(&member.squash.commit))
+            .map(|member| &member.candidate)
+            .ok_or_else(|| stale("Branch publication does not match the train tip"))
+    }
+}
+
+fn owned_head(scope: &CommandScope) -> Result<String> {
     ulid::Ulid::from_string(&scope.task)
         .map_err(|_| stale("The Task does not identify an owned publication branch"))?;
     Ok(scope.workspace_branch(core::AttemptRole::Executor))
@@ -250,32 +257,59 @@ pub(super) fn outgoing_on(step: &TaskIntegrationStep) -> Result<&str> {
         .ok_or_else(|| stale("Forge step has no frozen outgoing object"))
 }
 
-fn last_branch_oid(
+fn verify_branch_lease(
     conn: &Connection,
     step: &TaskIntegrationStep,
     head: &str,
-) -> Result<Option<String>> {
-    Ok(db!(conn
-        .query_row(
-            "SELECT new_oid FROM integration_steps WHERE task_id=?1 AND kind='push_branch'
-         AND state='done' AND outcome='published' AND json_extract(admissions,'$.forge.head_ref')=?2
-         AND json_extract(transport,'$.endpoint')=?3
-         ORDER BY updated_at DESC,id DESC LIMIT 1",
-            params![step.candidate.author.task, head, step.transport.endpoint],
-            |row| row.get(0),
-        )
-        .optional()))
-}
-
-fn branch_plan(conn: &Connection, step: &TaskIntegrationStep) -> Result<(String, Option<String>)> {
+    observed: Option<&str>,
+) -> Result<()> {
+    let source = step.branch_source()?;
+    let owner = &source.author;
     if step.phase != IntegrationPhase::BranchPlanned
         || publication_policy(conn, step)?.task_publication == TaskPublicationMode::Main
+        || head != format!("refs/heads/{}", owned_head(owner)?)
     {
         return Err(stale("Task has no approved owned branch step"));
     }
-    let head = format!("refs/heads/{}", owned_head(step)?);
-    let old = last_branch_oid(conn, step, &head)?;
-    Ok((head, old))
+    // Absence authorizes only creation. Never adopt a foreign tip merely
+    // because ls-remote returned it. A rebuild can leave the executor's
+    // original Candidate on origin, without any prior forge receipt.
+    let Some(old) = observed else { return Ok(()) };
+    if old == outgoing_on(step)? || old == source.commit {
+        return Ok(());
+    }
+    let last: Option<String> = db!(conn
+        .query_row(
+            "SELECT new_oid FROM integration_steps WHERE common_dir=?1 AND kind='push_branch'
+         AND state='done' AND outcome='published' AND json_extract(admissions,'$.forge.head_ref')=?2
+         AND json_extract(transport,'$.endpoint')=?3
+         ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![step.transport.common_dir, head, step.transport.endpoint],
+            |row| row.get(0),
+        )
+        .optional());
+    if last.as_deref() == Some(old)
+        || db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
+           AND kind='merge_test' AND common_dir=?3 AND json_extract(transport,'$.endpoint')=?4
+           AND json_extract(input,'$.author.attempt_id')=?5 AND json_extract(input,'$.commit')=?6)",
+            params![
+                owner.task,
+                owner.r#gen,
+                step.transport.common_dir,
+                step.transport.endpoint,
+                owner.attempt_id,
+                old
+            ],
+            |row| row.get::<_, bool>(0),
+        ))
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Conflict,
+        "Origin branch has an unrecognized tip",
+    ))
 }
 
 fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGitHubCliView> {
@@ -285,9 +319,15 @@ fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGit
     {
         return Err(stale("Task has no approved GitHub pull request step"));
     }
-    // Rechecked at send admission. A pending close must be read back before
-    // another generation can create its own PR. Deletion can finish later.
-    let scope = &step.candidate.author;
+    policy.github_cli.ok_or_else(|| {
+        stale("GitHub pull request publication is unconfigured")
+            .with_where("publication.target.registration")
+    })
+}
+
+// A pending close must be read back before another generation can create
+// its own PR. Deletion can finish later.
+fn verify_prior_pr_closed(conn: &Connection, scope: &CommandScope) -> Result<()> {
     if db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen<?2
            AND kind='cleanup' AND state IN ('planned','sending','unknown')
@@ -302,10 +342,7 @@ fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGit
             "Waiting for the prior generation's PR readback",
         ));
     }
-    policy.github_cli.ok_or_else(|| {
-        stale("GitHub pull request publication is unconfigured")
-            .with_where("publication.target.registration")
-    })
+    Ok(())
 }
 
 fn pr_plan(
@@ -315,9 +352,9 @@ fn pr_plan(
     repository_id: u64,
     text: TaskPublicationText,
 ) -> Result<TaskPrIntent> {
-    let head = owned_head(step)?;
     let outgoing = outgoing_on(step)?;
-    // An upgrade may find a PR already planned for a pre-generation push.
+    // A retained push may have used the FIFO leader or a pre-generation ref.
+    // Follow that exact receipt, including its owner's cleanup fence.
     let published: Option<String> = db!(conn
         .query_row(
             "SELECT json_extract(admissions,'$.forge.head_ref') FROM integration_steps
@@ -335,9 +372,16 @@ fn pr_plan(
     let head = published
         .as_deref()
         .and_then(|s| s.strip_prefix("refs/heads/"))
-        .filter(|s| *s == head || *s == format!("swarm/{}", step.candidate.author.task))
-        .ok_or_else(|| stale("The PR has no matching owned branch publication"))?
-        .to_owned();
+        .ok_or_else(|| stale("The PR has no matching owned branch publication"))?;
+    let owner = &step.branch_source()?.author;
+    let leader = &step.candidate.author;
+    if head == owned_head(owner)? {
+        verify_prior_pr_closed(conn, owner)?;
+    } else if head == owned_head(leader)? || head == format!("swarm/{}", leader.task) {
+        verify_prior_pr_closed(conn, leader)?;
+    } else {
+        return Err(stale("The PR branch does not belong to this publication"));
+    }
     if repository_id == 0
         || step
             .transport
@@ -354,14 +398,14 @@ fn pr_plan(
     let previous: Option<String> = db!(conn
         .query_row(
             "SELECT json_extract(admissions,'$.pr_receipt') FROM integration_steps
-         WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published'
+         WHERE common_dir=?1 AND kind='pr' AND state='done' AND outcome='published'
            AND json_extract(admissions,'$.pr_receipt.repository_id')=?2
            AND json_extract(admissions,'$.pr_receipt.head_ref')=?3
            AND json_extract(admissions,'$.pr_receipt.base_ref')=?4
            AND json_extract(transport,'$.endpoint')=?5
          ORDER BY updated_at DESC,id DESC LIMIT 1",
             params![
-                step.candidate.author.task,
+                step.transport.common_dir,
                 sql_repository_id,
                 head,
                 github.base_ref,
@@ -372,7 +416,7 @@ fn pr_plan(
         .optional());
     Ok(TaskPrIntent {
         repository_id,
-        head_ref: head,
+        head_ref: head.to_owned(),
         head_oid: outgoing.to_owned(),
         base_ref: github.base_ref.clone(),
         operation_marker: step.id.clone(),
@@ -751,16 +795,17 @@ fn settle_forge(
             ));
         }
     };
-    let retry = if name == "not_sent" {
+    let retry = if matches!(name, "not_sent" | "lease_lost") {
         !db!(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE id<>?1 AND task_id=?2 AND kind=?3
-             AND input=?4 AND new_oid=?5 AND state='failed' AND outcome='not_sent')",
+             AND input=?4 AND new_oid=?5 AND state='failed' AND outcome=?6)",
             params![
                 step.id,
                 task,
                 kind,
                 encode_json(&step.candidate)?,
-                outgoing_on(step)?
+                outgoing_on(step)?,
+                name
             ],
             |r| r.get::<_, bool>(0),
         ))

@@ -1507,13 +1507,28 @@ fn plan_remote_cleanup_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
         return Ok(());
     };
     let auto = workflow.gate.cleanup == "auto";
+    // Older trains published the leader's branch. Resolve the actual owner
+    // from the frozen ref before ranking receipts for a generation.
     let mut sources = db!(tx.prepare_cached(
-        "WITH heads AS (
+        "WITH sources AS (
+           SELECT id,task_id,gen,common_dir,kind,input,admissions,updated_at
+           FROM integration_steps WHERE task_id=?1 AND (kind IN ('merge_test','push_main')
+             OR (kind='push_branch' AND state='done' AND outcome='published'
+               AND json_extract(admissions,'$.forge.head_ref') IN
+                 ('refs/heads/swarm/'||task_id,'refs/heads/swarm/'||task_id||'-g'||gen)))
+           UNION ALL
+           SELECT id,?1,json_extract(input,'$.train.members[#-1].candidate.author.gen'),
+             common_dir,kind,json_extract(input,'$.train.members[#-1].candidate'),admissions,updated_at
+           FROM integration_steps WHERE kind='push_branch' AND state='done' AND outcome='published'
+             AND task_id<>?1 AND json_extract(input,'$.train.members[#-1].candidate.author.task')=?1
+             AND json_extract(admissions,'$.forge.head_ref')='refs/heads/swarm/'||?1||'-g'||
+                 json_extract(input,'$.train.members[#-1].candidate.author.gen')
+         ), heads AS (
            SELECT b.id,b.gen,b.updated_at,b.kind,i.scope_json,
              CASE WHEN b.kind='push_branch' THEN json_extract(b.admissions,'$.forge.head_ref')
                   ELSE 'refs/heads/swarm/'||b.task_id||'-g'||b.gen END AS head
            FROM tasks t JOIN project_registrations r ON r.id=t.project_id
-           JOIN integration_steps b ON b.task_id=t.id
+           JOIN sources b ON b.task_id=t.id
            JOIN task_runtime_intents i ON i.op_id=(
              SELECT s.op_id FROM task_runtime_intents s
              WHERE s.task_id=b.task_id AND s.gen=b.gen AND s.kind='start'
@@ -1522,8 +1537,6 @@ fn plan_remote_cleanup_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
            JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
            JOIN workspaces w ON w.id=c.workspace_id AND w.repo_common_dir=b.common_dir
            WHERE t.id=?1 AND (b.gen<t.gen OR (t.status='done' AND t.merged_oid IS NOT NULL))
-             AND (b.kind IN ('merge_test','push_main') OR
-                  (b.kind='push_branch' AND b.state='done' AND b.outcome='published'))
              AND json_extract(r.git,'$.publication.task_publication')='pull_request'
              AND (?2 OR (w.phase='removed' AND EXISTS (
                SELECT 1 FROM integration_steps l WHERE l.task_id=t.id AND l.kind='cleanup'
@@ -1549,13 +1562,13 @@ fn plan_remote_cleanup_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
         db!(tx.execute(
             "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
                  transport,new_oid,admissions,updated_at)
-             SELECT ?1,b.task_id,b.rev,b.gen,b.common_dir,'cleanup','planned',
+             SELECT ?1,t.id,json_extract(?2,'$.rev'),json_extract(?2,'$.gen'),b.common_dir,'cleanup','planned',
                 json_object('scope',json(?2)),b.transport,
                 CASE WHEN b.kind='push_branch' THEN b.new_oid ELSE json_extract(b.input,'$.commit') END,
                 json_object('effect','remove_remote_branch','workflow_rev',?3,
                   'branch_step',b.id,'head_ref',?4),t.updated_at
-             FROM integration_steps b JOIN tasks t ON t.id=b.task_id WHERE b.id=?5",
-            params![ulid::Ulid::generate().to_string(),scope,rev,head,source]
+             FROM integration_steps b JOIN tasks t ON t.id=?6 WHERE b.id=?5",
+            params![ulid::Ulid::generate().to_string(),scope,rev,head,source,task]
         ));
     }
     Ok(())

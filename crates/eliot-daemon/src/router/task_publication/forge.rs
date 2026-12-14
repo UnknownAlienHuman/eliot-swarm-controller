@@ -386,28 +386,15 @@ impl Router {
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
-        let plan = self
-            .inner
-            .store
-            .lock()
-            .await
-            .integration_branch_plan(&step.id);
-        let (head_ref, expected_old) = match plan {
-            Ok(plan) => plan,
-            Err(error) => {
-                return self
-                    .defer_unsent_publication(step, error, &shutdown)
-                    .await
-                    .map(|()| PublicationProgress::Idle);
-            }
-        };
-        let observed_branch = match git.branch_tip(&head_ref).await {
+        let owner = &step.branch_source()?.author;
+        let head_ref = format!(
+            "refs/heads/{}",
+            owner.workspace_branch(eliot_core::AttemptRole::Executor)
+        );
+        let expected_old = match git.branch_tip(&head_ref).await {
             Ok(tip) => tip,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         };
-        if observed_branch != expected_old {
-            return self.settle_forge(step, TaskForgeOutcome::LeaseLost).await;
-        }
         let intent = TaskForgeIntent::Branch {
             head_ref: head_ref.clone(),
             old_oid: expected_old.clone(),
@@ -422,15 +409,23 @@ impl Router {
             now_ms(),
         );
         if let Err(error) = committed {
+            if error.code == ErrorCode::Conflict {
+                return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
+            }
             return self
                 .defer_unsent_publication(step, error, &shutdown)
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
+        if expected_old.as_deref() == Some(&new_oid) {
+            return self
+                .reconcile_branch_forge(step, &git, &head_ref, &new_oid, false)
+                .await;
+        }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let result = git
             .push_branch(
-                &step.candidate.author,
+                owner,
                 &head_ref,
                 expected_old.as_deref(),
                 &new_oid,
