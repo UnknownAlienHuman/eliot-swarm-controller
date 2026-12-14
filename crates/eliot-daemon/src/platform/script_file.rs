@@ -1270,19 +1270,28 @@ pub(crate) struct CacheTreeSnapshot {
 enum CleanupTreeAccess {
     Exclusive,
     TaskCache,
-    RuntimeScratch,
     Measure,
 }
 
 #[cfg(windows)]
-impl CleanupTreeAccess {
-    fn unlinks_pinned_names(self) -> bool {
-        matches!(self, Self::TaskCache | Self::RuntimeScratch)
-    }
+const MAX_CLEANUP_TREE_ENTRIES: usize = 262_144;
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum TreeWalk {
+    Preflight {
+        deadline: std::time::Instant,
+        scanned: usize,
+    },
+    Scratch,
 }
 
 #[cfg(windows)]
-const MAX_CLEANUP_TREE_ENTRIES: usize = 262_144;
+impl TreeWalk {
+    fn expired(self) -> bool {
+        matches!(self, Self::Preflight { deadline, .. } if std::time::Instant::now() >= deadline)
+    }
+}
 
 #[cfg(windows)]
 enum CleanupEntry {
@@ -1326,17 +1335,6 @@ impl CleanupTree {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn creation_identity(&self) -> Result<String> {
-        let root = match self.entries.last() {
-            Some(CleanupEntry::Plain(root, _))
-            | Some(CleanupEntry::CacheRoot {
-                directory: root, ..
-            }) => root,
-            _ => return Err(refused()),
-        };
-        creation_identity(root, &self.identity)
     }
 
     pub(crate) fn open(
@@ -1618,7 +1616,8 @@ impl CleanupTree {
         if depth >= 64 {
             return Err(Error::new(ErrorCode::Unavailable, "cleanup depth bound"));
         }
-        let children = native::children(directory, deadline).map_err(io)?;
+        let preflight = |scanned| TreeWalk::Preflight { deadline, scanned };
+        let children = native::children(directory, preflight(self.scanned)).map_err(io)?;
         let has = |expected: &str| {
             children
                 .iter()
@@ -1633,9 +1632,9 @@ impl CleanupTree {
                 "stand contains another daemon data directory",
             ));
         }
-        // Stands and recorded Runtime scratch own their private Git and config data.
-        let protect_content = stand.is_none() && self.access != CleanupTreeAccess::RuntimeScratch;
-        if protect_content && ["HEAD", "objects", "refs"].into_iter().all(has) {
+        // A registry-bound stand owns its private configuration and scratch Git
+        // data. Ordinary artifacts cannot remove repository or configuration entries.
+        if stand.is_none() && ["HEAD", "objects", "refs"].into_iter().all(has) {
             return Err(Error::new(
                 ErrorCode::ProtectedContent,
                 "repository root is protected",
@@ -1654,7 +1653,7 @@ impl CleanupTree {
                 continue;
             }
             plain(text)?;
-            if protect_content {
+            if stand.is_none() {
                 cleanup_name(text)?;
             }
             if text.eq_ignore_ascii_case("daemon.lock") || text.eq_ignore_ascii_case(STAND_MARKER) {
@@ -1684,10 +1683,10 @@ impl CleanupTree {
             } else {
                 None
             };
-            // Pin each cache or scratch name independently. A data-read
+            // Pin each screened Task cache name independently. A data-read
             // handle can conflict with DELETE on another Cargo link. The
             // delete-only open denies rename and needs no access to its data.
-            let child = if self.access.unlinks_pinned_names() && !is_dir {
+            let child = if self.access == CleanupTreeAccess::TaskCache && !is_dir {
                 native::open_cleanup_alias(directory, &name)
             } else {
                 open_tree_entry(directory, &name, is_dir, self.access)
@@ -1746,13 +1745,13 @@ impl CleanupTree {
             } else {
                 let len = cleanup_file_size(&child)?;
                 let count = native::links(&child).map_err(cleanup_open_error)?;
-                let entry = if count == 1 || self.access.unlinks_pinned_names() {
+                let entry = if count == 1 || self.access == CleanupTreeAccess::TaskCache {
                     CleanupEntry::Plain(child, len)
                 } else if let Some((links, relative)) =
                     links.as_deref_mut().zip(child_relative.as_deref())
                 {
                     CleanupEntry::CargoLinks(
-                        links.pin(child, relative, count, self.scanned, deadline)?,
+                        links.pin(child, relative, count, preflight(self.scanned))?,
                         len,
                     )
                 } else {
@@ -1790,7 +1789,7 @@ impl CleanupTree {
         success_bytes: Option<u64>,
     ) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0u64;
-        let delete = if self.access.unlinks_pinned_names() {
+        let delete = if self.access == CleanupTreeAccess::TaskCache {
             native::delete_guarded_entry
         } else {
             native::delete_cleanup_entry
@@ -1878,9 +1877,9 @@ impl CleanupTree {
                             ));
                         }
                     };
-                    // Caches and Runtime scratch use POSIX disposition on the pinned
+                    // Guarded Task caches use POSIX disposition on the pinned
                     // name only. Neither data nor shared attributes are changed.
-                    if metadata.is_file() && !self.access.unlinks_pinned_names() {
+                    if metadata.is_file() && self.access != CleanupTreeAccess::TaskCache {
                         let links = match native::links(&file) {
                             Ok(links) => links,
                             Err(_) => {
@@ -1946,9 +1945,7 @@ fn open_tree_entry(
     match access {
         CleanupTreeAccess::Measure => native::open_measure(parent, name, directory),
         CleanupTreeAccess::Exclusive => native::open_cleanup(parent, name, directory),
-        CleanupTreeAccess::TaskCache | CleanupTreeAccess::RuntimeScratch => {
-            native::open_guarded_tree_entry(parent, name, directory)
-        }
+        CleanupTreeAccess::TaskCache => native::open_guarded_tree_entry(parent, name, directory),
     }
 }
 
@@ -2610,12 +2607,12 @@ mod native {
     }
     pub(super) fn children(
         file: &File,
-        deadline: std::time::Instant,
+        walk: super::TreeWalk,
     ) -> io::Result<Vec<(std::ffi::OsString, bool)>> {
         let mut result = Vec::new();
         let mut restart = true;
         loop {
-            if std::time::Instant::now() >= deadline {
+            if walk.expired() {
                 return Err(io::Error::other(
                     "cleanup directory enumeration exceeded its deadline",
                 ));
@@ -2666,7 +2663,8 @@ mod native {
                 });
                 if name != "." && name != ".." {
                     if entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                        || result.len() >= super::MAX_CLEANUP_TREE_ENTRIES
+                        || (matches!(walk, super::TreeWalk::Preflight { .. })
+                            && result.len() >= super::MAX_CLEANUP_TREE_ENTRIES)
                     {
                         return Err(io::Error::other("linked or oversized cleanup tree"));
                     }
@@ -2679,6 +2677,10 @@ mod native {
                     return Err(io::Error::other("invalid directory entry"));
                 }
                 offset += entry.NextEntryOffset as usize;
+            }
+            // Scratch drains this page before restarting from the remaining names.
+            if matches!(walk, super::TreeWalk::Scratch) && !result.is_empty() {
+                break;
             }
         }
         Ok(result)

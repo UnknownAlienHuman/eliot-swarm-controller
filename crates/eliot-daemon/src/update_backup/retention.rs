@@ -303,35 +303,17 @@ fn settle_runtime_temp(
 ) -> Result<()> {
     // Yield to a draining update before opening the temp record.
     drop(lock_retention(root)?);
-    let parent = std::sync::Arc::new(crate::platform::script_file::Directory::open(plugins)?);
+    let parent = crate::platform::script_file::Directory::open(plugins)?;
     let Some((record, bytes)) = read_runtime_temp(&parent, name)? else {
         return Ok(());
     };
     let record = observed.insert(record);
-    {
-        let writer = match retention_writer(store) {
-            Ok(writer) => writer,
-            Err(error) if error.code == ErrorCode::Busy => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        if !runtime_temp_is_closed(&writer, &record.binding, name)? {
-            return Ok(());
-        }
-    }
-    // Propagate preflight refusals so the sweep can report them and retry
-    // with the creation record intact.
-    let remove = crate::platform::script_file::cleanup::prepare_runtime_temp_removal(
-        parent.clone(),
-        &record.directory,
-        &record.identity,
-    )?;
-    // The scan can outlive the original custody observation. Never wait for
-    // the writer under the transition lock or delete from a stale marker.
     let writer = match retention_writer(store) {
         Ok(writer) => writer,
         Err(error) if error.code == ErrorCode::Busy => return Ok(()),
         Err(error) => return Err(error),
     };
+    // Verify custody and the marker together before any disposition.
     let _operator = lock_retention(root)?;
     if !runtime_temp_is_closed(&writer, &record.binding, name)?
         || !read_runtime_temp(&parent, name)?.is_some_and(|(_, current)| current == bytes)
@@ -339,8 +321,15 @@ fn settle_runtime_temp(
         return Ok(());
     }
     drop(writer);
-    // A crash after removal leaves a retryable, byte-checked marker.
-    remove()?;
+    // Yield to a waiting update without dropping the operator lock mid-walk.
+    // A partial removal leaves the byte-checked marker for the next sweep.
+    let data = crate::platform::data_dir::DataDir::open_existing(root)?;
+    crate::platform::script_file::cleanup::remove_runtime_temp(
+        &parent,
+        &record.directory,
+        &record.identity,
+        || crate::platform::data_dir::transition_entry(&data).map(drop),
+    )?;
     // Do not wait under the operator lock. Leave the marker discoverable
     // until any scratch notice (distinct from the journal wait) is closed.
     let marker = format!("{name}{TEMP_RECORD_SUFFIX}");

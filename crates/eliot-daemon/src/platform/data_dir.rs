@@ -29,7 +29,7 @@ pub fn lock_transition(path: &Path) -> Result<OperatorLock> {
 // Serialize entry only. An updater keeps its place while the current removal
 // finishes. Retention never queues and drops this guard before doing any work.
 // The original operator lock still excludes startup, stands and older releases.
-fn transition_entry(root: &DataDir) -> Result<OperatorLock> {
+pub(crate) fn transition_entry(root: &DataDir) -> Result<OperatorLock> {
     #[cfg(windows)]
     {
         let path = fs::canonicalize(root.path())

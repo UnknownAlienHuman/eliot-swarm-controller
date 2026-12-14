@@ -1,7 +1,8 @@
 //! NTFS name enumeration and handle pins for regenerable Cargo caches.
 
 use super::{
-    MAX_CLEANUP_TREE_ENTRIES, cleanup_file_size, cleanup_name, cleanup_open_error, native, plain,
+    MAX_CLEANUP_TREE_ENTRIES, TreeWalk, cleanup_file_size, cleanup_name, cleanup_open_error,
+    native, plain,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
@@ -13,7 +14,6 @@ use std::os::windows::{
     io::AsRawHandle,
 };
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK,
@@ -84,24 +84,29 @@ impl<'a> Scan<'a> {
         primary: File,
         relative: &Path,
         count: u64,
-        scanned: usize,
-        deadline: Instant,
+        walk: TreeWalk,
     ) -> Result<Group> {
         let count = usize::try_from(count).map_err(|_| unverified())?;
         if count < 2
-            || count - 1 > MAX_CLEANUP_TREE_ENTRIES.saturating_sub(scanned + self.pending.len())
+            || matches!(walk, TreeWalk::Preflight { scanned, .. }
+                if count - 1 > MAX_CLEANUP_TREE_ENTRIES.saturating_sub(scanned + self.pending.len()))
         {
             return Err(unverified());
         }
         let path = self.disk_path.join(relative);
-        let mut names = names(&path, &mut self.buffer, &self.volume_path, count, deadline)?;
+        let mut names = names(&path, &mut self.buffer, &self.volume_path, count, walk)?;
         if !names.remove(relative) {
             return Err(unverified());
         }
         let identity = eliot_plugin::file_identity(&primary).map_err(|_| unverified())?;
         let mut aliases = Vec::with_capacity(names.len());
         for name in names {
-            if Instant::now() >= deadline || !self.pending.insert(name.clone()) {
+            // Scratch disposes all verified names immediately. Only a deferred
+            // plan must see each pinned alias again before the first delete.
+            if walk.expired()
+                || (matches!(walk, TreeWalk::Preflight { .. })
+                    && !self.pending.insert(name.clone()))
+            {
                 return Err(unverified());
             }
             let alias = if self.measure {
@@ -127,7 +132,7 @@ fn names(
     buffer: &mut [u16],
     volume_root: &Path,
     expected: usize,
-    deadline: Instant,
+    walk: TreeWalk,
 ) -> Result<HashSet<PathBuf>> {
     let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut len = buffer.len() as u32;
@@ -139,7 +144,7 @@ fn names(
     let search = Search(raw);
     let mut found = HashSet::new();
     loop {
-        if Instant::now() >= deadline || found.len() == expected {
+        if walk.expired() || found.len() == expected {
             return Err(unverified());
         }
         let end = buffer
@@ -164,7 +169,9 @@ fn names(
             };
             let name = name.to_str().ok_or_else(unverified)?;
             plain(name)?;
-            cleanup_name(name)?;
+            if matches!(walk, TreeWalk::Preflight { .. }) {
+                cleanup_name(name)?;
+            }
         }
         if !found.insert(relative.to_owned()) {
             return Err(unverified());

@@ -8,67 +8,83 @@ use std::time::Duration;
 
 pub(crate) const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 
-/// Pin the whole tree before entering the operator transition. The removal
-/// uses only those handles and the remainder of the original scan budget.
+/// Called only for a closed scope under the retention lock. Pin each ancestor
+/// until its children are gone, without holding a handle for every build output.
 #[cfg(windows)]
-pub(crate) fn prepare_runtime_temp_removal(
-    parent: std::sync::Arc<Directory>,
+pub(crate) fn remove_runtime_temp(
+    parent: &Directory,
     name: &str,
     identity: &str,
-) -> eliot_core::Result<impl FnOnce() -> eliot_core::Result<()>> {
+    check_transition: impl Fn() -> eliot_core::Result<()>,
+) -> eliot_core::Result<()> {
+    use super::{
+        TreeWalk::Scratch, check, cleanup_file_size, cleanup_open_error, hard_links, io, native,
+        plain, refused,
+    };
     use eliot_core::{Error, ErrorCode};
-    use std::time::Instant;
+    use std::io::ErrorKind;
 
-    let path = parent.path.join(name);
-    let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-    let absent = |path: &Path| match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(_) => Err(Error::new(
-            ErrorCode::Unavailable,
-            "Runtime temporary directory could not be inspected",
-        )),
+    plain(name)?;
+    let root = match native::open_guarded_tree_entry(parent.handle(), name.as_ref(), true) {
+        Ok(root) => root,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(cleanup_open_error(error)),
     };
-    let tree = if absent(&path)? {
-        None
-    } else {
-        // The Runtime creation record covers the entire scratch tree, including
-        // review checkouts. Only return a remover for that exact directory.
-        let tree = super::CleanupTree::open_tree(
-            parent,
-            &path,
-            deadline,
-            false,
-            None,
-            false,
-            super::CleanupTreeAccess::RuntimeScratch,
-            None,
-        )?;
-        if tree.creation_identity()? != identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Runtime temporary directory custody changed",
-            ));
+    check(&root, true)?;
+    let root = parent.with_child_directory(name, root)?;
+    if root.creation_identity()? != identity {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Runtime temporary directory custody changed",
+        ));
+    }
+
+    let mut links = hard_links::Scan::new(root.handle(), &root.path, false)?;
+    let mut stack = vec![(root.handle().try_clone().map_err(io)?, Vec::new())];
+    let mut relative = std::path::PathBuf::new();
+    let mut progress = 0usize;
+    while let Some((directory, entries)) = stack.last_mut() {
+        if progress == 1024 {
+            check_transition()?;
+            progress = 0;
         }
-        if tree.contains_daemon_lock {
-            return Err(Error::new(
-                ErrorCode::ProtectedContent,
-                "Runtime scratch contains a protected daemon lock or stand marker",
-            ));
+        progress += 1;
+        if entries.is_empty() {
+            *entries = native::children(directory, Scratch).map_err(io)?;
         }
-        Some(tree)
-    };
-    Ok(move || {
-        if let Some(tree) = tree {
-            tree.remove(|| Instant::now() >= deadline)?;
-        } else if !absent(&path)? {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Runtime temporary directory reappeared",
-            ));
+        let Some((name, is_dir)) = entries.pop() else {
+            native::delete_guarded_entry(directory).map_err(io)?;
+            stack.pop();
+            relative.pop();
+            continue;
+        };
+        plain(name.to_str().ok_or_else(refused)?)?;
+        if is_dir {
+            let child = native::open_guarded_tree_entry(directory, &name, true)
+                .map_err(cleanup_open_error)?;
+            check(&child, true)?;
+            relative.push(name);
+            stack.push((child, Vec::new()));
+        } else {
+            // Pin names without data access so another Cargo link can be opened.
+            let child = match native::open_cleanup_alias(directory, &name) {
+                Ok(child) => child,
+                // An earlier group may have removed this name from the page.
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(cleanup_open_error(error)),
+            };
+            cleanup_file_size(&child)?;
+            let count = native::links(&child).map_err(cleanup_open_error)?;
+            if count == 1 {
+                native::delete_guarded_entry(&child).map_err(io)?;
+            } else {
+                links
+                    .pin(child, &relative.join(name), count, Scratch)?
+                    .remove(&|| false)?;
+            }
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 #[expect(
