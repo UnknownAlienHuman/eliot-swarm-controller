@@ -24,8 +24,6 @@ use tokio::{
 };
 use ulid::Ulid;
 
-const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-
 // Only carried across immediate branch -> PR -> push handoffs, which require
 // an identical Candidate (including all train members) and frozen transport.
 #[derive(Default)]
@@ -144,7 +142,16 @@ type PublicationHint = (TaskPublicationCandidate, i64);
 // permission to publish or obligation to resume work is cached here.
 #[derive(Default)]
 pub(super) struct Previews {
-    entries: HashMap<String, (TaskPublicationCandidate, IntegrationRebuildInput)>,
+    entries: HashMap<String, Preview>,
+    workers: JoinSet<()>,
+}
+
+#[derive(Default)]
+struct Preview {
+    step: String,
+    ready: Option<(TaskPublicationCandidate, IntegrationRebuildInput)>,
+    running: bool,
+    pending: bool,
 }
 
 impl Router {
@@ -156,7 +163,8 @@ impl Router {
     ) -> Result<()> {
         let mut workers = JoinSet::new();
         let mut running: HashMap<String, PublicationSlot> = HashMap::new();
-        let mut next_check = Instant::now();
+        // Reconcile retained Steps, remote retries and expiring review tickets.
+        let mut recovery = tokio::time::interval(Duration::from_secs(5));
         let mut events = self.inner.bus.subscribe();
         let mut events_open = true;
         self.note_worker_task_running(Self::TASK_PUBLICATION);
@@ -208,6 +216,7 @@ impl Router {
                     Ok(event) if matches!(
                         event.kind.as_str(),
                         "task.review_accepted" | "task.checks_green" | "task.owner_resumed" | "task.gate_approved"
+                        | "task.queued" | "task.publication_requeued"
                     ) && event.source == "daemon" && !publication_stopping(&shutdown) => {
                         self.admit_publication_wake(
                             event, &shutdown, &mut workers, &mut running,
@@ -216,11 +225,11 @@ impl Router {
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
                     _ => {}
                 },
-                () = tokio::time::sleep_until(next_check) => {
+                _ = recovery.tick() => {
                     self.schedule_publication(
                         &shutdown, &mut workers, &mut running,
                     ).await?;
-                    next_check = Instant::now() + RECHECK_INTERVAL;
+                    recovery.reset();
                 }
             }
         }
@@ -229,6 +238,8 @@ impl Router {
                 Error::new(ErrorCode::WorkerPanicked, "Task publication worker exited")
             })?;
         }
+        let mut previews = std::mem::take(&mut self.previews().workers);
+        while previews.join_next().await.is_some() {}
         Ok(())
     }
 
@@ -258,12 +269,31 @@ impl Router {
             }
             return;
         }
+        if matches!(
+            event.kind.as_str(),
+            "task.queued" | "task.publication_requeued"
+        ) {
+            if let Some(task) = event.data["task_id"].as_str().map(str::to_owned)
+                && let Ok(Some(project)) = self
+                    .read_snapshot(move |store| {
+                        let (summary, _) = store.task_definition(&task)?;
+                        store.get_project_registration("owner", &summary.project_id)
+                    })
+                    .await
+            {
+                self.wake_preview(&project.repo_common_dir, None, shutdown);
+            }
+            return;
+        }
         let work = self
             .inner
             .store
             .lock()
             .await
-            .publication_wake_work(&event, |repository| !running.contains_key(repository));
+            .publication_wake_work(&event, |repository| {
+                self.wake_preview(repository, None, shutdown);
+                !running.contains_key(repository)
+            });
         if let Ok(Some((work, candidate, ticket))) = work
             && !publication_stopping(shutdown)
         {
@@ -782,7 +812,10 @@ impl Router {
                     }
                 }
             }
-            PushPlanned => self.send_publication(step, shutdown, None, scan).await?,
+            PushPlanned => {
+                self.preview_parent(step, &shutdown);
+                self.send_publication(step, shutdown, None, scan).await?;
+            }
             PushSending | PushUnknown => self.reconcile_publication(step, shutdown).await?,
             BranchPlanned | BranchSending | BranchUnknown => {
                 return self.drive_branch_publication(step, shutdown, scan).await;

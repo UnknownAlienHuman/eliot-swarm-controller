@@ -1,49 +1,128 @@
 use super::*;
 
 impl Router {
-    pub(super) async fn preview_next(
+    pub(super) fn previews(&self) -> std::sync::MutexGuard<'_, Previews> {
+        self.inner
+            .publication_previews
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // A prepared train or a planned main push has a durable outgoing OID.
+    // Observe it once, including when the daemon resumes an existing Step.
+    pub(super) fn preview_parent(
         &self,
         step: &TaskIntegrationStep,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<bool> {
-        let Some(parent) = step.new_oid.as_deref() else {
-            return Ok(false);
+        shutdown: &watch::Receiver<bool>,
+    ) {
+        if step.new_oid.is_some() {
+            self.wake_preview(&step.transport.common_dir, Some(&step.id), shutdown);
+        }
+    }
+
+    // A new parent and a later queue arrival can race the same snapshot.
+    // Coalesce wakes while Git runs, then read the latest Step once more.
+    pub(super) fn wake_preview(
+        &self,
+        repository: &str,
+        head: Option<&str>,
+        shutdown: &watch::Receiver<bool>,
+    ) {
+        if publication_stopping(shutdown) {
+            return;
+        }
+        let mut previews = self.previews();
+        let entry = if let Some(id) = head {
+            let entry = previews.entries.entry(repository.to_owned()).or_default();
+            if entry.step == id {
+                return;
+            }
+            entry.step = id.to_owned();
+            entry
+        } else if let Some(entry) = previews.entries.get_mut(repository) {
+            entry
+        } else {
+            return;
         };
-        let id = step.id.clone();
-        let Some(candidate) = self
-            .read_snapshot(move |store| store.integration_lookahead(&id))
+        if entry.running {
+            entry.pending = true;
+            return;
+        }
+        entry.running = true;
+        let mut id = entry.step.clone();
+        let router = self.clone();
+        let repo = repository.to_owned();
+        let shutdown = shutdown.clone();
+        while previews.workers.try_join_next().is_some() {}
+        previews.workers.spawn(async move {
+            loop {
+                let _ = router.preview_next(&repo, &id, shutdown.clone()).await;
+                let mut previews = router.previews();
+                let Some(entry) = previews.entries.get_mut(&repo) else {
+                    break;
+                };
+                if !std::mem::take(&mut entry.pending) || publication_stopping(&shutdown) {
+                    entry.running = false;
+                    break;
+                }
+                id.clone_from(&entry.step);
+            }
+        });
+    }
+
+    async fn preview_next(
+        &self,
+        repo: &str,
+        id: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let step_id = id.to_owned();
+        let Some((step, candidate)) = self
+            .read_snapshot(move |store| {
+                let Some(candidate) = store.integration_lookahead(&step_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some((store.integration_step(&step_id)?, candidate)))
+            })
             .await?
         else {
-            return Ok(false);
+            return Ok(());
         };
-        let repo = &step.transport.common_dir;
-        if candidate.base == parent
+        let Some(parent) = step.new_oid.as_deref() else {
+            return Ok(());
+        };
+        if step.transport.common_dir != repo
+            || candidate.base == parent
             || self
-                .inner
-                .publication_previews
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .previews()
                 .entries
                 .get(repo)
+                .and_then(|entry| entry.ready.as_ref())
                 .is_some_and(|(source, input)| source == &candidate && input.base == parent)
         {
-            return Ok(true);
+            return Ok(());
         }
-        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown).await?;
-        if let Some(input) = git.rebuild_member(step, &candidate, parent).await? {
-            let mut previews = self
-                .inner
-                .publication_previews
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if previews.entries.len() >= 32
-                && let Some(key) = previews.entries.keys().next().cloned()
-            {
-                previews.entries.remove(&key);
-            }
-            previews.entries.insert(repo.clone(), (candidate, input));
+        // The publisher may settle and clean its own view during speculation.
+        let view = Ulid::generate().to_string();
+        let result = async {
+            let mut git = PublicationGit::open_cleanup(
+                &self.inner.data_root,
+                &view,
+                &step.transport,
+                shutdown,
+            )
+            .await?;
+            git.rebuild_member(&step, &candidate, parent).await
         }
-        Ok(true)
+        .await;
+        self.cleanup_publication_view(&view);
+        if let Some(input) = result?
+            && let Some(entry) = self.previews().entries.get_mut(repo)
+            && entry.step == id
+        {
+            entry.ready = Some((candidate, input));
+        }
+        Ok(())
     }
 
     async fn rebuild_head(
@@ -53,12 +132,10 @@ impl Router {
         base: &str,
     ) -> Result<Option<IntegrationRebuildInput>> {
         let preview = self
-            .inner
-            .publication_previews
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .previews()
             .entries
-            .remove(&step.transport.common_dir);
+            .get_mut(&step.transport.common_dir)
+            .and_then(|entry| entry.ready.take());
         if let Some((candidate, rebuilt)) = preview
             && candidate == step.candidate
             && rebuilt.base == base
@@ -323,6 +400,9 @@ impl Router {
         let Some(rebuild) = &step.rebuild else {
             return Ok(PublicationProgress::Idle);
         };
+        if step.candidate.train_len().is_some() {
+            self.preview_parent(step, &shutdown);
+        }
         let (ticket, mut work) = {
             let store = self.inner.store.lock().await;
             (
@@ -369,45 +449,21 @@ impl Router {
                 };
                 match &mut work {
                     TaskCheckStep::Run(run) => {
-                        let check = self.execute_frozen_check(
-                            CheckPhase::Rebuild(&step.id),
-                            run,
-                            FrozenCheckInput {
-                                checkout: &step.transport.canonical_checkout,
-                                common_dir: &step.transport.common_dir,
-                                base: &rebuild.base,
-                                tree: &rebuild.tree,
-                                commit: &rebuild.commit,
-                            },
-                            shutdown.clone(),
-                        );
-                        // Later arrivals can overlap a slow check. Never drop
-                        // an in-flight Git operation or its process custody.
-                        let (done, mut finished) = watch::channel(false);
-                        let (result, ()) = tokio::join!(
-                            async {
-                                let result = check.await;
-                                done.send_replace(true);
-                                result
-                            },
-                            async {
-                                while step.candidate.train_len().is_some()
-                                    && !publication_stopping(&shutdown)
-                                {
-                                    tokio::select! {
-                                        _ = finished.changed() => break,
-                                        () = tokio::time::sleep_until(Instant::now() + RECHECK_INTERVAL) => {}
-                                    }
-                                    if !matches!(
-                                        self.preview_next(step, finished.clone()).await,
-                                        Ok(false)
-                                    ) {
-                                        break;
-                                    }
-                                }
-                            }
-                        );
-                        let Some(outcome) = result? else {
+                        let Some(outcome) = self
+                            .execute_frozen_check(
+                                CheckPhase::Rebuild(&step.id),
+                                run,
+                                FrozenCheckInput {
+                                    checkout: &step.transport.canonical_checkout,
+                                    common_dir: &step.transport.common_dir,
+                                    base: &rebuild.base,
+                                    tree: &rebuild.tree,
+                                    commit: &rebuild.commit,
+                                },
+                                shutdown.clone(),
+                            )
+                            .await?
+                        else {
                             return Ok(PublicationProgress::Idle);
                         };
                         (&*run, outcome)
