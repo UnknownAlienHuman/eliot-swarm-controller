@@ -3924,7 +3924,7 @@ take = "путь-безопасность для Git и плагинов (canoni
 target = "security.md"
 fate = "keep"
 stage = 0
-why = "вызывается git_monitor.rs:233, 2417, 2440 (CanonicalEditRoot, normalize, canonical_root, reject_links), router/patch_digest/diff_text.rs:12, plugins/claude/src/events.rs:2061, plugins/claude/src/events/hooks.rs:229, plugins/opencode/src/events.rs:2603; все пять вызывающих живут дальше, поэтому файл keep (проверено 01.12.2026)"
+why = "вызывается git_monitor.rs:233, 2417, 2440 (CanonicalEditRoot, normalize, canonical_root, reject_links), router/patch_digest/diff_text.rs:12, plugins/claude/src/events/actor/tools.rs:145, plugins/claude/src/events/hooks.rs:226, plugins/opencode/src/events.rs:2603; все пять вызывающих живут дальше, поэтому файл keep (проверено 01.12.2026)"
 src = "checked"
 
 [[entry]]
@@ -4005,7 +4005,7 @@ target = "runtime.md"
 take = "Preserve the terminal and uncertain-input evidence helpers under shared Runtime settlement."
 why = "Adapter terminal facts participate in stop confirmation alongside family exit and stream drain."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse terminal_outcome and settle_unproven_input for adapter evidence. Combine them with owned family and stream-drain facts in Runtime stop confirmation.", refs = ["crates/eliot-plugin/src/settle.rs:37", "crates/eliot-plugin/src/settle.rs:77", "plugins/claude/src/events.rs:3690", "plugins/opencode/src/host/commands.rs:775"] }]
+edits = [{ stage = 6, what = "Reuse terminal_outcome and settle_unproven_input for adapter evidence. Combine them with owned family and stream-drain facts in Runtime stop confirmation.", refs = ["crates/eliot-plugin/src/settle.rs:37", "crates/eliot-plugin/src/settle.rs:77", "plugins/claude/src/events/actor/terminal.rs:129", "plugins/opencode/src/host/commands.rs:775"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/stop_readback.rs"
@@ -5818,12 +5818,30 @@ path = "plugins/claude/src/events.rs"
 fate = "keep"
 stage = 3
 target = "plugins/claude-code.md"
+take = "Keep the Claude event module wiring and crate-visible re-exports."
+why = "The host consumes the actor API and hook timeout through events."
+src = "checked"
+
+[[entry]]
+path = "plugins/claude/src/events/actor.rs"
+fate = "keep"
+stage = 3
+target = "plugins/claude-code.md"
+take = "Keep the event actor, shared state, control dispatch and host handle."
+why = "The actor serializes native frames and controls for the session."
+src = "checked"
+
+[[entry]]
+path = "plugins/claude/src/events/actor/"
+fate = "keep"
+stage = 3
+target = "plugins/claude-code.md"
 take = "Preserve structured quota, exact native terminal evidence, bounded event delivery and stop drain; expose the existing init's owned-plugin load result without gating Claude chat; settle exact compact input separately from source failure."
 why = "The first Task controller consumes the qualified Codex path. Preserve Claude chat and structured quota behavior for its existing callers."
 src = "checked"
 edits = [
-  { stage = 8, what = "Preserve the ordinary Agent callback's exact native request/turn binding and pass on timeout or unknown delivery.", refs = ["plugins/claude/src/events.rs:2481","plugins/claude/src/events.rs:2604","plugins/claude/src/events.rs:2679"], symbols = ["observe_hook_callback","finish_hook_callback"] },
-  { stage = 3, what = "Use the adapter's quota/terminal mapping as evidence guidance and retain its callbacks and Stop settlement. Do not derive a Hold from text.", refs = ["plugins/claude/src/events.rs:1412", "plugins/claude/src/events.rs:2679", "plugins/claude/src/events.rs:3560", "plugins/claude/src/events.rs:3710-3780", "plugins/claude/src/events.rs:3992", "plugins/claude/src/events.rs:4210"], symbols = ["observe_rate_limit_event", "complete_turn", "claude_api_failure"] },
+  { stage = 8, what = "Preserve the ordinary Agent callback's exact native request/turn binding and pass on timeout or unknown delivery.", refs = ["plugins/claude/src/events/actor/callbacks.rs:20", "plugins/claude/src/events/actor/callbacks.rs:218"], symbols = ["observe_hook_callback","finish_hook_callback"] },
+  { stage = 3, what = "Use the adapter's quota/terminal mapping as evidence guidance and retain its callbacks and Stop settlement. Do not derive a Hold from text.", refs = ["plugins/claude/src/events/actor/lifecycle.rs:171", "plugins/claude/src/events/actor/terminal.rs:13", "plugins/claude/src/events/actor/tools.rs:474", "plugins/claude/src/events/actor/stream.rs:272"], symbols = ["observe_rate_limit_event", "complete_turn", "claude_api_failure"] },
 ]
 
 [[entry]]
@@ -5854,7 +5872,7 @@ take = "Preserve the callback initialization, native resume and compaction. Reco
 why = "read_effective_profile installs three ordinary tool callbacks at host.rs:931-950. Native compaction is dispatched at :1406."
 src = "checked"
 edits = [
-  { stage = 12, what = "P8d4: ordinary Claude acknowledges the exact command and turn; only matching terminal evidence settles the existing Store command. Retain duplicate control suppression and bounded queue readback. Owner and idle handling stay unchanged.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events.rs:924-936", "plugins/claude/src/events.rs:3677-3700", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host/agent_commands.rs:1018-1027"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
+  { stage = 12, what = "P8d4: ordinary Claude acknowledges the exact command and turn; only matching terminal evidence settles the existing Store command. Retain duplicate control suppression and bounded queue readback. Owner and idle handling stay unchanged.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events/actor.rs:743-760", "plugins/claude/src/events/actor/terminal.rs:276-302", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host/agent_commands.rs:1018-1027"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
   { stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] },
   { stage = 10, what = "Qualify the effective, explicitly selected native sandbox settings through the existing launch and readback. Check the shell protection separately from file tools, hooks and MCP.", refs = ["plugins/claude/src/host.rs:2105", "plugins/claude/src/host.rs:2197-2217"], symbols = ["launch_session"] },
 ]
