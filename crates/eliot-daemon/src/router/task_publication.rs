@@ -95,18 +95,21 @@ impl PublicationExit {
         step.map_or(Self::RecheckHead, Self::Released)
     }
 
-    fn next_work(
+    async fn next_work(
         self,
-        store: &mut eliot_store::Store,
+        router: &Router,
         repository: &str,
     ) -> Result<Option<(TaskPublicationWork, Option<PublicationHint>)>> {
         // A committed check leaves the same Step in the repository slot.
         // The new worker reads its current phase and custody before acting.
         if !matches!(self, Self::CheckReady(_))
-            && let Some(work) = store.activate_approved_merge_gates(Some(repository))?.pop()
+            && let Some(work) = router.inner.store.lock().await.activate_approved_merge_gate(repository)?
         {
             return Ok(Some((work, None)));
         }
+        let repository = repository.to_owned();
+        router.read_snapshot(move |store| {
+        let repository = repository.as_str();
         let next = match self {
             Self::CheckReady(id) => Some(TaskPublicationWork::Step {
                 id,
@@ -131,6 +134,7 @@ impl PublicationExit {
             Self::Waiting => None,
         };
         Ok(next.map(|work| (work, None)))
+        }).await
     }
 }
 
@@ -180,10 +184,7 @@ impl Router {
                     }
                     // A stale hint or a worker error can race a committed
                     // release. Only the Store can tell whether a head is ready.
-                    let next = {
-                        let mut store = self.inner.store.lock().await;
-                        exit.next_work(&mut store, &repository)
-                    };
+                    let next = exit.next_work(self, &repository).await;
                     match next {
                         Ok(Some((work, hint))) if !publication_stopping(&shutdown) => {
                             self.spawn_publication_work(work, hint, &shutdown, &mut workers, &mut running);
@@ -251,13 +252,9 @@ impl Router {
             }
             return;
         }
-        let work = self
-            .inner
-            .store
-            .lock()
-            .await
-            .publication_wake_work(&event, |repository| !running.contains_key(repository));
+        let work = self.read_snapshot(move |store| store.publication_wake_work(&event)).await;
         if let Ok(Some((work, candidate, ticket))) = work
+            && !running.contains_key(work.repository())
             && !publication_stopping(shutdown)
         {
             self.spawn_publication_work(
@@ -274,8 +271,13 @@ impl Router {
         &self,
         event: Box<eliot_core::Event>,
     ) -> Result<Option<TaskPublicationWork>> {
-        let mut store = self.inner.store.lock().await;
-        store.activate_approved_merge_gates(None)?;
+        let Some(task) = event.data["task_id"].as_str().map(str::to_owned) else {
+            return Ok(None);
+        };
+        for repository in self.read_snapshot(move |store| store.approved_merge_repositories(Some(&task))).await? {
+            self.inner.store.lock().await.activate_approved_merge_gate(&repository)?;
+        }
+        self.read_snapshot(move |store| {
         let Some((id, _)) = store.approved_merge_gate_wake_step(&event)? else {
             return Ok(None);
         };
@@ -285,6 +287,7 @@ impl Router {
             common_dir: step.transport.common_dir,
             event,
         }))
+        }).await
     }
 
     async fn schedule_publication(
@@ -293,7 +296,12 @@ impl Router {
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
     ) -> Result<()> {
-        let invalidated = self.inner.store.lock().await.invalidated_merge_gates()?;
+        let now = now_ms();
+        let (invalidated, changed, expired, approved, held) = self.read_snapshot(move |store| {
+            Ok((store.invalidated_merge_gates()?, store.changed_publication_inputs()?,
+                store.expired_integration_review_reservations(now)?,
+                store.approved_merge_repositories(None)?, store.held_rebuilds()?))
+        }).await?;
         for step in invalidated {
             if publication_stopping(shutdown) {
                 return Ok(());
@@ -301,7 +309,6 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             self.publish_locked(&store.requalify_invalidated_merge_gate(&step, now_ms())?);
         }
-        let changed = self.inner.store.lock().await.changed_publication_inputs()?;
         for (task, seq) in changed {
             if publication_stopping(shutdown) {
                 return Ok(());
@@ -311,14 +318,26 @@ impl Router {
                 self.publish_locked(&[event]);
             }
         }
-        let work = {
+        for task in expired {
+            if publication_stopping(shutdown) { return Ok(()); }
             let mut store = self.inner.store.lock().await;
-            let now = now_ms();
-            self.publish_locked(&store.release_expired_integration_review_reservations(now)?);
-            store.activate_approved_merge_gates(None)?;
-            self.publish_locked(&store.recover_held_rebuilds(now)?);
-            store.task_publication_work(now)?
-        };
+            if let Some(event) = store.release_expired_integration_review_reservation(&task, now_ms())? {
+                self.publish_locked(&[event]);
+            }
+        }
+        for repository in approved {
+            if publication_stopping(shutdown) { return Ok(()); }
+            self.inner.store.lock().await.activate_approved_merge_gate(&repository)?;
+        }
+        for (id, task, interrupted) in held {
+            if publication_stopping(shutdown) { return Ok(()); }
+            let mut store = self.inner.store.lock().await;
+            if let Some(event) = store.recover_held_rebuild(&id, &task, &interrupted, now_ms())? {
+                self.publish_locked(&[event]);
+            }
+        }
+        // Include work made ready by the commits above in this same pass.
+        let work = self.read_snapshot(|store| store.task_publication_work(now_ms())).await?;
         for item in work {
             if publication_stopping(shutdown) {
                 break;
@@ -328,6 +347,10 @@ impl Router {
             }
         }
         Ok(())
+    }
+
+    async fn publication_step(&self, id: String) -> Result<TaskIntegrationStep> {
+        self.read_snapshot(move |store| store.integration_step(&id)).await
     }
 
     fn spawn_publication_work(
@@ -357,7 +380,7 @@ impl Router {
                     (id, result.map(PublicationExit::after_step))
                 }
                 TaskPublicationWork::Step { id, .. } => {
-                    let step = router.inner.store.lock().await.integration_step(&id);
+                    let step = router.publication_step(id.clone()).await;
                     let result = match step {
                         Ok(step) if step.transport.common_dir == repository => {
                             router
@@ -473,7 +496,8 @@ impl Router {
         wake_ticket: Option<i64>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationExit> {
-        let candidate = self.inner.store.lock().await.integration_candidate(task);
+        let key = task.to_owned();
+        let candidate = self.read_snapshot(move |store| store.integration_candidate(&key)).await;
         let candidate = match candidate {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -485,12 +509,8 @@ impl Router {
         if hinted.is_some_and(|hinted| hinted != candidate) {
             return Ok(PublicationExit::RecheckHead);
         }
-        let Some(registration) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_project_registration("owner", project)?
+        let project = project.to_owned();
+        let Some(registration) = self.read_snapshot(move |store| store.get_project_registration("owner", &project)).await?
         else {
             return Ok(PublicationExit::RecheckHead);
         };
@@ -570,7 +590,8 @@ impl Router {
             return Ok(None);
         };
         self.publish_locked(&[event]);
-        store.integration_step(&id).map(Some)
+        drop(store);
+        self.publication_step(id).await.map(Some)
     }
 
     async fn advance_scheduled_publication(
@@ -609,7 +630,7 @@ impl Router {
             if publication_stopping(&shutdown) {
                 break;
             }
-            let next = match self.inner.store.lock().await.integration_step(&id) {
+            let next = match self.publication_step(id).await {
                 Ok(next) => next,
                 Err(error)
                     if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) =>

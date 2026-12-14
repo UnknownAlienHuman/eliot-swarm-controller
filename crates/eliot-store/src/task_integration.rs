@@ -660,36 +660,41 @@ impl Store {
         })
     }
 
-    /// Only approved sends need the exclusive repository slot. Invalidations
-    /// and pending controls settle separately, even while that slot is busy.
-    pub fn activate_approved_merge_gates(
+    const APPROVED_MERGE: &str = "SELECT s.id,s.common_dir
+        FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+        WHERE s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait'
+          AND t.status='integrating' AND t.held_reason IS NULL
+          AND json_extract(t.gate_wait,'$.state')='approved'
+          AND NOT EXISTS (SELECT 1 FROM integration_steps a
+            WHERE a.common_dir=s.common_dir AND a.kind<>'cleanup'
+              AND a.state IN ('planned','sending','unknown')
+              AND NOT (a.kind='push_main' AND a.state='planned' AND a.outcome IS 'gate_wait'))";
+
+    pub fn approved_merge_repositories(&self, task: Option<&str>) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let filter = if task.is_some() { "AND s.task_id=?1" } else { "" };
+        let mut statement = db!(self.connection.prepare_cached(&format!(
+            "{} {filter} GROUP BY s.common_dir", Self::APPROVED_MERGE
+        )));
+        let rows = db!(statement.query_map(rusqlite::params_from_iter(task), |row| row.get(1)));
+        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+    }
+
+    /// Only the oldest still-approved send may claim this free repository slot.
+    pub fn activate_approved_merge_gate(
         &mut self,
-        repository: Option<&str>,
-    ) -> Result<Vec<TaskPublicationWork>> {
+        repository: &str,
+    ) -> Result<Option<TaskPublicationWork>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
-            let filter = if repository.is_some() { "AND s.common_dir=?1" } else { "" };
             let mut statement = db!(tx.prepare_cached(&format!(
-                "WITH ready AS (
-                    SELECT s.id, row_number() OVER (
-                        PARTITION BY s.common_dir ORDER BY s.updated_at,s.id
-                    ) AS position
-                    FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-                    WHERE s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait'
-                      AND t.status='integrating' AND t.held_reason IS NULL {filter}
-                      AND json_extract(t.gate_wait,'$.state')='approved'
-                      AND NOT EXISTS (SELECT 1 FROM integration_steps a
-                        WHERE a.common_dir=s.common_dir AND a.kind<>'cleanup'
-                          AND a.state IN ('planned','sending','unknown')
-                          AND NOT (a.kind='push_main' AND a.state='planned' AND a.outcome IS 'gate_wait'))
-                )
-                UPDATE integration_steps SET outcome=NULL WHERE id IN
-                    (SELECT id FROM ready WHERE position=1) RETURNING id,common_dir"
+                "UPDATE integration_steps SET outcome=NULL WHERE id=(
+                    SELECT id FROM ({} AND s.common_dir=?1 ORDER BY s.updated_at,s.id LIMIT 1)
+                 ) RETURNING id,common_dir", Self::APPROVED_MERGE
             )));
-            let rows = db!(statement.query_map(rusqlite::params_from_iter(repository), |row| {
+            Ok(db!(statement.query_row([repository], |row| {
                 Ok(TaskPublicationWork::Step { id: row.get(0)?, common_dir: row.get(1)? })
-            }));
-            Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+            }).optional()))
         })
     }
 

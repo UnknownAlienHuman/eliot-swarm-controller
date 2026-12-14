@@ -65,11 +65,10 @@ impl Store {
     }
 
     /// A committed hint can wake only its exact ready FIFO head. Report its
-    /// verified repository before checking the head so a busy slot can coalesce it.
+    /// verified repository with the head so a busy slot can coalesce it.
     pub fn publication_wake_work(
         &self,
         event: &Event,
-        repository_idle: impl FnOnce(&str) -> bool,
     ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate, i64)>> {
         if !matches!(
             event.kind.as_str(),
@@ -79,10 +78,8 @@ impl Store {
             return Ok(None);
         }
         self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
+        let _snapshot = self.begin_projection()?;
+        let tx = &self.connection;
         let row: Option<String> = db!(tx
             .query_row(
                 "SELECT data FROM events
@@ -113,14 +110,14 @@ impl Store {
         let Some((repository, ticket)) = repository else {
             return Ok(None);
         };
-        let candidate = match current_candidate(&tx, task) {
+        let candidate = match current_candidate(tx, task) {
             Ok(candidate) => candidate,
             Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        if !wake.matches_candidate(&tx, &candidate)? || !repository_idle(&repository) {
+        if !wake.matches_candidate(tx, &candidate)? {
             return Ok(None);
         }
 
@@ -176,6 +173,7 @@ impl Store {
         ticket: i64,
     ) -> Result<Option<(String, TaskPublicationCandidate)>> {
         self.ensure_committed_reads()?;
+        let _snapshot = self.begin_projection()?;
         publication_after_rebuild_on(&self.connection, step_id, repository, ticket)
     }
 
@@ -662,8 +660,7 @@ fn publication_after_rebuild_on(
     repository: &str,
     ticket: i64,
 ) -> Result<Option<(String, TaskPublicationCandidate)>> {
-    let tx = conn.unchecked_transaction().map_err(sql_error!())?;
-    let mut statement = db!(tx.prepare_cached(&format!(
+    let mut statement = db!(conn.prepare_cached(&format!(
         "{} SELECT q.task_id,q.project_id,s.input,s.admissions,s.new_oid
              FROM queued_publications q JOIN integration_steps s ON s.task_id=q.task_id
              JOIN tasks t ON t.id=q.task_id AND t.rev=s.rev AND t.gen=s.gen
@@ -690,7 +687,7 @@ fn publication_after_rebuild_on(
     };
     let original: TaskPublicationCandidate = decode_step(&original)?;
     let receipt: RebuildAdmission = decode_step(&proof)?;
-    let candidate = match current_candidate(&tx, &task) {
+    let candidate = match current_candidate(conn, &task) {
         Ok(candidate) => candidate,
         Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
             return Ok(None);

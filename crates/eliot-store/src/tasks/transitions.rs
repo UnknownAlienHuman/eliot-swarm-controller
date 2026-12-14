@@ -118,31 +118,26 @@ impl Store {
         })
     }
 
-    pub fn release_expired_integration_review_reservations(
-        &mut self,
-        now: i64,
-    ) -> Result<Vec<Event>> {
+    pub fn expired_integration_review_reservations(&self, now: i64) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut statement = db!(self.connection.prepare_cached(&format!(
+            "SELECT id FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE reserved_at<=?1-ttl"
+        )));
+        let rows = db!(statement.query_map([now], |row| row.get(0)));
+        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+    }
+
+    pub fn release_expired_integration_review_reservation(
+        &mut self, task: &str, now: i64,
+    ) -> Result<Option<Event>> {
         self.task_write(|tx| {
-            let mut statement = db!(tx.prepare_cached(&format!(
-                "UPDATE tasks SET queue_ticket=0,updated_at=?1
-                 WHERE id IN (SELECT id FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE reserved_at<=?1-ttl)
-                 RETURNING id"
-            )));
-            let tasks = db!(statement.query_map([now], |row| row.get::<_, String>(0)))
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?;
-            tasks
-                .into_iter()
-                .map(|task| {
-                    insert_task_event(
-                        tx,
-                        now,
-                        "task.review_reservation_expired",
-                        &task,
-                        json!({"task_id":task}),
-                    )
-                })
-                .collect()
+            if !rebased_review_deadline(tx, task)?.is_some_and(|deadline| deadline <= now) {
+                return Ok(None);
+            }
+            db!(tx.execute("UPDATE tasks SET queue_ticket=0,updated_at=?2 WHERE id=?1", params![task, now]));
+            insert_task_event(
+                tx, now, "task.review_reservation_expired", task, json!({"task_id":task}),
+            ).map(Some)
         })
     }
 

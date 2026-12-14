@@ -69,10 +69,8 @@ impl Store {
             return Ok(None);
         }
         self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
+        let _snapshot = self.begin_projection()?;
+        let tx = &self.connection;
         let data: Option<String> = db!(tx
             .query_row(
                 "SELECT data FROM events WHERE seq=?1 AND ts=?2
@@ -107,7 +105,7 @@ impl Store {
         if !acknowledged {
             return Ok(None);
         }
-        approved_merge_decision_step_on(&tx, task, gate_id, decision_id, rev)
+        approved_merge_decision_step_on(tx, task, gate_id, decision_id, rev)
     }
 
     pub fn publication_owner_tree_required(&self) -> Result<bool> {

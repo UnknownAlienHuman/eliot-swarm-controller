@@ -16,14 +16,7 @@ const CHANGED_INPUTS: &str = "SELECT t.id,e.seq FROM tasks t
                  OR json_extract(e.data,'$.workflow_rev') IS NOT
                     (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'))";
 
-impl Store {
-    /// Reopen a rebuild that an older release held after resolving the
-    /// interrupted local check. An edited, superseded or occupied subject stays held.
-    pub fn recover_held_rebuilds(&mut self, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
-        let candidates = {
-            let mut statement = db!(self.connection.prepare_cached(
-                "SELECT s.id,t.id,c.id FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+const HELD_REBUILDS: &str = "SELECT s.id,t.id,c.id FROM integration_steps s JOIN tasks t ON t.id=s.task_id
                  JOIN json_each(s.admissions,'$.check_runs') r
                  JOIN check_runs c ON c.id=r.value AND c.task_id=t.id AND c.rev=t.rev AND c.gen=t.gen
                  WHERE s.kind='merge_test' AND s.state='failed' AND s.outcome='unexpected'
@@ -36,68 +29,71 @@ impl Store {
                        WHERE newer.task_id=s.task_id AND newer.rev=s.rev AND newer.gen=s.gen AND newer.id>s.id)
                    AND NOT EXISTS (SELECT 1 FROM integration_steps active WHERE active.common_dir=s.common_dir
                        AND active.kind<>'cleanup' AND active.state IN ('planned','sending','unknown')
-                       AND NOT (active.kind='push_main' AND active.state='planned' AND active.outcome IS 'gate_wait'))
-                 ORDER BY s.updated_at,s.id",
+                       AND NOT (active.kind='push_main' AND active.state='planned' AND active.outcome IS 'gate_wait'))";
+
+impl Store {
+    /// Read rebuilds held by an older release after resolving an interrupted
+    /// local check. Candidates must be revalidated before writing.
+    pub fn held_rebuilds(&self) -> Result<Vec<(String, String, String)>> {
+        self.ensure_committed_reads()?;
+        let mut statement = db!(self.connection.prepare_cached(&format!("{HELD_REBUILDS} ORDER BY s.updated_at,s.id")));
+        let rows = db!(statement.query_map([crate::check_runs::CHECK_INTERRUPTED], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        }));
+        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+    }
+
+    /// Reopen one held rebuild after atomically rechecking eligibility.
+    pub fn recover_held_rebuild(
+        &mut self,
+        id: &str,
+        task: &str,
+        interrupted: &str,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.ensure_task_control_durable()?;
+        let recovered = self.task_write(|tx| {
+            let eligible = db!(tx.query_row(
+                &format!("SELECT EXISTS({HELD_REBUILDS} AND s.id=?2 AND t.id=?3 AND c.id=?4)"),
+                params![crate::check_runs::CHECK_INTERRUPTED, id, task, interrupted],
+                |row| row.get::<_, bool>(0),
             ));
-            let rows = db!(
-                statement.query_map([crate::check_runs::CHECK_INTERRUPTED], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-            );
-            db!(rows.collect::<rusqlite::Result<Vec<_>>>())
-        };
-        let mut events = Vec::new();
-        for (id, task, interrupted) in candidates {
-            let recovered = self.task_write(|tx| {
-                let state = load_task_execution_state_on(tx, &task)?;
-                let active = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM integration_steps active, integration_steps original
-                     WHERE original.id=?1 AND active.common_dir=original.common_dir AND active.kind<>'cleanup'
-                       AND active.state IN ('planned','sending','unknown')
-                       AND NOT (active.kind='push_main' AND active.state='planned' AND active.outcome IS 'gate_wait'))",
-                    [&id], |row| row.get::<_, bool>(0),
-                ));
-                if active || integration_control_pending(tx, &task)? {
-                    return Ok(None);
-                }
-                let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
-                apply_task_execution_state_tx(tx, &transition.state, now)?;
-                reopen_rebuild_tx(tx, &id)?;
-                let mut step = read_step(tx, &id)?;
-                // Entering Held cleared the ticket. Restore a train's frozen
-                // head before verifying its prefix, or give a solo retry the
-                // recovery event's ticket below.
-                if let Some(head) = step.candidate.train.as_ref().and_then(|t| t.members.first()) {
-                    set_publication_result_tx(tx, &task, head.ticket, None)?;
-                }
-                verify_admission(tx, &step.candidate, &step.transport)?;
-                restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, &interrupted)?;
-                let event = retry_rebuild_check(tx, &mut step, &interrupted, now)?
-                    .ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))?;
-                if step.candidate.train.is_none() {
-                    set_publication_result_tx(tx, &task, event.seq, None)?;
-                }
-                Ok(Some(event))
-            });
-            match recovered {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) => {}
-                Err(error)
-                    if matches!(
-                        error.code,
-                        ErrorCode::StaleSubject
-                            | ErrorCode::NotAllowed
-                            | ErrorCode::NotFound
-                            | ErrorCode::Unsupported
-                    ) => {}
-                Err(error) => return Err(error),
+            if !eligible
+                || integration_control_pending(tx, task)?
+                || crate::tasks::task_has_open_integration_tx(tx, task)?
+                || crate::tasks::task_infra_custody_open_on(tx, task)?
+            {
+                return Ok(None);
             }
+            let state = load_task_execution_state_on(tx, task)?;
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
+            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            reopen_rebuild_tx(tx, id)?;
+            let mut step = read_step(tx, id)?;
+            if let Some(head) = step.candidate.train.as_ref().and_then(|t| t.members.first()) {
+                set_publication_result_tx(tx, task, head.ticket, None)?;
+            }
+            verify_admission(tx, &step.candidate, &step.transport)?;
+            restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, interrupted)?;
+            let event = retry_rebuild_check(tx, &mut step, interrupted, now)?
+                .ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))?;
+            if step.candidate.train.is_none() {
+                set_publication_result_tx(tx, task, event.seq, None)?;
+            }
+            Ok(Some(event))
+        });
+        match recovered {
+            Ok(event) => Ok(event),
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::StaleSubject
+                        | ErrorCode::NotAllowed
+                        | ErrorCode::NotFound
+                        | ErrorCode::Unsupported
+                ) => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(events)
     }
 
     /// Legacy preflight verdicts recorded the registration at failure, which
