@@ -6,11 +6,15 @@ use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
 type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
+const RESULT_RETRY_MS: i64 = 2_000;
 
 #[derive(Default)]
 struct TaskQueue {
     ready: HashSet<String>,
     deferred: HashSet<String>,
+    // Git availability has no reliable wake source. Journal progress for
+    // unrelated Tasks must not release these retries.
+    result_retries: HashMap<String, i64>,
     // A wake during reconciliation needs one more pass after it finishes.
     reconciling: HashMap<String, bool>,
     // Only a dispatch for this same Task can unblock its pending work.
@@ -256,6 +260,9 @@ impl Router {
                                 TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(_) => wakes.check_results.push(task),
                                 TaskDispatch::InfraProbe => {}
                                 TaskDispatch::Cleanup(_) if !progress => { queue.deferred.insert(task); }
+                                TaskDispatch::Result if !progress => {
+                                    queue.result_retries.insert(task, now_ms().saturating_add(RESULT_RETRY_MS));
+                                }
                                 _ => { queue.ready.insert(task); }
                             },
                             Err(error) => {
@@ -353,7 +360,7 @@ impl Router {
         let mut excluded = queue.deferred.clone();
         excluded.extend(queue.reconciling.keys().cloned());
         excluded.extend(queue.ready.iter().cloned());
-        let (keys, parents, next, in_flight) = tokio::task::spawn_blocking(move || {
+        let (keys, parents, mut next, in_flight) = tokio::task::spawn_blocking(move || {
             readers.read(|store| {
                 let now = now_ms();
                 let mut keys = Vec::new();
@@ -394,6 +401,19 @@ impl Router {
         for parent in parents {
             queue.wake(&parent);
         }
+        // A fresh wake (including one during dispatch) takes precedence.
+        let now = now_ms();
+        queue.result_retries.retain(|task, &mut at| {
+            if queue.ready.contains(task) {
+                return false;
+            }
+            if at <= now {
+                queue.ready.insert(task.clone());
+                return false;
+            }
+            next = Some(next.map_or(at, |deadline| deadline.min(at)));
+            true
+        });
         Ok((next, in_flight))
     }
 
@@ -413,7 +433,7 @@ impl Router {
                 .poll_cloud_runtime(&scope, shutdown)
                 .await
                 .map(|_| true),
-            TaskDispatch::Result => self.drive_task_result(task, shutdown).await.map(|_| true),
+            TaskDispatch::Result => self.drive_task_result(task, shutdown).await,
             TaskDispatch::Analysis => self.claim_task_analyst(task, shutdown).await.map(|_| true),
             TaskDispatch::Cleanup(scope) => {
                 workspaces.cleanup_task_workspace(&scope, shutdown).await

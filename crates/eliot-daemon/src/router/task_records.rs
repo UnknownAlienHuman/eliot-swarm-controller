@@ -1315,7 +1315,7 @@ impl Router {
         &self,
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (scan_writer, remote, superseded, submission, work, retry) = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
@@ -1338,7 +1338,7 @@ impl Router {
                 .await
                 .retained_local_scan_writer(task_id)?
             else {
-                return Ok(());
+                return Ok(true);
             };
             // A restored image can predate the arming write. In that
             // case the old unarmed bit is not absence proof.
@@ -1370,7 +1370,7 @@ impl Router {
                 Ok(Some(SecretScanOutcome::Finding)) => None,
                 Ok(Some(SecretScanOutcome::Unavailable)) => Some(ErrorCode::Unavailable),
                 Err(error) => Some(error.code),
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
             };
             let mut store = self.inner.store.lock().await;
             let events = store.defer_remote_task_import(&binding, error, now_ms())?;
@@ -1385,10 +1385,9 @@ impl Router {
         } else if let Some(submission) = submission {
             let observation = match self.observe_task_done(&submission).await {
                 Ok(observation) => observation,
-                // Returning from a successful Result dispatch requeues the Task.
-                // Leave done_seq untouched and reload the scoped submission on
-                // that pass, even if no further progress event arrives.
-                Err(error) if error.code.is_transient() => return Ok(()),
+                // Leave done_seq untouched. The controller will wake this Task
+                // to read the same submission again if it is still current.
+                Err(error) if error.code.is_transient() => return Ok(false),
                 Err(error) => TaskDoneObservation::Rejected {
                     detail: self.safe_task_check_error(&error),
                     code: error.code,
@@ -1402,7 +1401,7 @@ impl Router {
         } else if let Some(retry) = retry {
             self.drive_local_secret_scan_retry(retry, shutdown).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn drive_local_secret_scan_retry(
