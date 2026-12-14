@@ -75,13 +75,6 @@ pub(crate) struct TaskTurnOutcome {
     pub(super) native_error: Option<TaskNativeError>,
 }
 
-impl TaskTurnOutcome {
-    pub(crate) fn successful_current_turn(&self) -> Option<(&str, &str)> {
-        (self.current && self.outcome == core::TurnOutcome::Success)
-            .then_some((&self.runtime_id, &self.turn_id))
-    }
-}
-
 /// The bounded diagnostic the adapter attached to a failed native turn.
 #[derive(serde::Deserialize)]
 pub(crate) struct TaskNativeError {

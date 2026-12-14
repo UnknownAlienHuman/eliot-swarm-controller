@@ -575,7 +575,7 @@ impl PluginHost {
                 let text = self.prepare_task_input_context(
                     &store,
                     &steer.scope,
-                    "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
+                    steer.instruction(),
                     None,
                 );
                 // Store can still supersede a stale steer if no context was renderable.
