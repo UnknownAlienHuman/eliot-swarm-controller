@@ -80,8 +80,8 @@ pub(crate) use command_admission::PreparedSubmission;
 pub(crate) use context_notes::run_context_notes;
 pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use digests::run_completion_digest;
-pub(crate) use disk_usage::LaunchDiskWaits;
 pub(crate) use harness_check::HarnessCheckCleanupScan;
+pub(crate) use launch_queue::LaunchDrains;
 pub(crate) use settlement::SettlementPayload;
 pub(crate) use state::{Router, RpcLogContext};
 pub(crate) use triggers::run_trigger_scheduler;
@@ -89,6 +89,9 @@ pub(crate) use wait::LongPoll;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 pub(crate) use worker_status::WorkerReporter;
+
+// Account wait scope (or a singleton intent ID) and interactive reserve class.
+type LaunchGroup = (String, bool);
 
 use agent_reads::FleetObservationCache;
 use auth::{authorize_command, authorize_rpc_method};

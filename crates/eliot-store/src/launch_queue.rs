@@ -10,6 +10,24 @@ use eliot_core::api::{
 };
 
 const METHOD: &str = "launch.enqueue";
+
+// enqueue_launch is the only launch_intents writer that inserts rows. It
+// records either METHOD or DIRECT. Both Task launch methods instead write
+// JSON null in writes and a receipt in task_admissions. launch_intent builds
+// their Admitted view on read, so neither can have an Account wait here.
+macro_rules! queued_launch_filter {
+    () => {
+        "method IN ('launch.enqueue','command.submit.launch')
+         AND json_extract(result,'$.state')='queued'"
+    };
+}
+
+pub(crate) const QUEUED_LAUNCH_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS queued_launch_scope
+     ON writes(json_extract(result,'$.reason.scope'), id) WHERE ",
+    queued_launch_filter!()
+);
+
 pub struct PendingLaunch {
     pub direct: bool,
     pub view: LaunchIntentView,
@@ -376,7 +394,9 @@ impl Store {
     /// Snapshot IDs only. Interactive Owners can use reserve, so they can
     /// progress even when automatic work on the same Account is waiting.
     /// Pre-upgrade intents with no Account yet are resolved independently.
-    pub fn launch_accounts(&self) -> Result<Vec<Vec<String>>> {
+    pub fn launch_accounts(
+        &self,
+    ) -> Result<std::collections::HashMap<(String, bool), Vec<String>>> {
         self.ensure_committed_reads()?;
         let mut statement = self
             .connection
@@ -397,7 +417,29 @@ impl Store {
                 .unwrap_or_else(|| id.clone());
             groups.entry((key, interactive)).or_default().push(id);
         }
-        Ok(groups.into_values().collect())
+        Ok(groups)
+    }
+
+    /// Start with the indexed wait receipts. A queue-first scan would inspect
+    /// every unrelated intent even when this Account has no waiters.
+    pub fn launch_account_ids(&self, scope: &str, interactive: bool) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut statement = self
+            .connection
+            .prepare_cached(concat!(
+                "SELECT q.id FROM writes w INDEXED BY queued_launch_scope
+                 CROSS JOIN launch_intents q ON q.id=w.id WHERE ",
+                queued_launch_filter!(),
+                " AND json_extract(w.result,'$.reason.scope')=?1
+                  AND (w.principal='owner' AND NOT q.owner_automation)=?2
+                 ORDER BY q.rowid",
+            ))
+            .map_err(sql_error!())?;
+        statement
+            .query_map(params![scope, interactive], |row| row.get(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sql_error!())
     }
 
     pub fn pending_launch(&self, id: &str) -> Result<Option<(PendingLaunch, SubmitCommand)>> {

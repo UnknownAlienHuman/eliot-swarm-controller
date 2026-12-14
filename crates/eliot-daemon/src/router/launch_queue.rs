@@ -10,6 +10,103 @@ enum LaunchRetry {
     Continue,
     Stop,
     Disk(disk_usage::ReserveSample),
+    Moved(String),
+}
+
+struct LaunchPass {
+    group: LaunchGroup,
+    moved: HashSet<String>,
+    blocked: Vec<(String, disk_usage::ReserveSample)>,
+}
+
+/// One active FIFO per Account and reserve class. A racing wake requests
+/// one fresh read after the current pass, never a concurrent second head.
+#[derive(Default)]
+pub(crate) struct LaunchDrains {
+    active: HashMap<LaunchGroup, bool>,
+    tasks: tokio::task::JoinSet<Result<LaunchPass>>,
+    disks: disk_usage::LaunchDiskWaits,
+}
+
+impl LaunchDrains {
+    pub(crate) fn wake_account(&mut self, router: &Router, account: &str) {
+        for interactive in [false, true] {
+            self.wake(
+                router,
+                (format!("account:{account}"), interactive),
+                None,
+                None,
+            );
+        }
+    }
+
+    pub(crate) async fn reconcile(&mut self, router: &Router) -> Result<()> {
+        let groups = router
+            .read_snapshot(eliot_store::Store::launch_accounts)
+            .await?;
+        let mut previous = self.disks.take_all();
+        for (group, ids) in groups {
+            let sample = previous.remove(&group);
+            self.wake(router, group, Some(ids), sample);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_disks(&mut self, router: &Router) -> Result<()> {
+        for (group, sample) in router.ready_launch_disks(&mut self.disks).await? {
+            self.wake(router, group, None, Some(sample));
+        }
+        Ok(())
+    }
+
+    fn wake(
+        &mut self,
+        router: &Router,
+        group: LaunchGroup,
+        snapshot: Option<Vec<String>>,
+        previous: Option<disk_usage::ReserveSample>,
+    ) {
+        if let Some(again) = self.active.get_mut(&group) {
+            *again = true;
+            return;
+        }
+        self.active.insert(group.clone(), false);
+        let router = router.clone();
+        self.tasks
+            .spawn(async move { router.drain_launch_group(group, snapshot, previous).await });
+    }
+
+    pub(crate) async fn join_next(&mut self, router: &Router) -> Option<Result<()>> {
+        let pass = match self.tasks.join_next().await? {
+            Ok(Ok(pass)) => pass,
+            Ok(Err(error)) => return Some(Err(error)),
+            Err(_) => {
+                return Some(Err(Error::new(
+                    ErrorCode::WorkerTaskFailed,
+                    "launch drain failed",
+                )));
+            }
+        };
+        let interactive = pass.group.1;
+        let again = self.active.remove(&pass.group) == Some(true);
+        let mut previous = None;
+        for (id, sample) in pass.blocked {
+            // Disk waits become singleton groups, even if the refusal
+            // originated in an Account FIFO. Keep their reserve class.
+            if again && id == pass.group.0 {
+                previous = Some(sample);
+            } else {
+                self.disks.track((id, interactive), sample);
+            }
+        }
+        if again {
+            self.wake(router, pass.group, None, previous);
+        }
+        for scope in pass.moved {
+            self.wake(router, (scope, interactive), None, None);
+        }
+        Some(Ok(()))
+    }
 }
 
 pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
@@ -371,64 +468,64 @@ impl Router {
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned()))
     }
 
-    pub(crate) async fn drain_launch_accounts(&self, waits: &mut LaunchDiskWaits) -> Result<()> {
-        let accounts = self
-            .read_snapshot(eliot_store::Store::launch_accounts)
-            .await?;
-        let previous = waits.take_all();
-        self.retry_launch_groups(accounts, waits, previous).await;
-        Ok(())
-    }
-
-    pub(crate) async fn recheck_launch_disks(&self, waits: &mut LaunchDiskWaits) -> Result<()> {
-        let ready = self.ready_launch_disks(waits).await?;
-        if !ready.is_empty() {
-            // As in Store::launch_accounts, only account:* reasons share a group.
-            let groups = ready.keys().map(|id| vec![id.clone()]).collect();
-            self.retry_launch_groups(groups, waits, ready).await;
-        }
-        Ok(())
-    }
-
-    async fn retry_launch_groups(
+    async fn drain_launch_group(
         &self,
-        accounts: Vec<Vec<String>>,
-        waits: &mut LaunchDiskWaits,
-        mut previous: HashMap<String, disk_usage::ReserveSample>,
-    ) {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        // A blocked Account never gates another Account, even within a project.
-        // Fetch only one request at a time per group outside the writer.
-        let mut retries = accounts
-            .into_iter()
-            .map(|ids| async move {
-                let mut blocked = Vec::new();
-                for id in ids {
-                    match self.retry_launch(&id).await {
-                        Ok(LaunchRetry::Continue) => {}
-                        Ok(LaunchRetry::Stop) => break,
-                        Ok(LaunchRetry::Disk(sample)) => blocked.push((id, Some(sample))),
-                        Err(error) => {
-                            crate::logging::record(
-                                &self.secret_policy_snapshot(),
-                                "launch.retry_failed",
-                                &[("intent", &id)],
-                                Some(&error),
-                            );
-                            blocked.push((id, None));
-                        }
-                    }
+        group: LaunchGroup,
+        snapshot: Option<Vec<String>>,
+        mut previous: Option<disk_usage::ReserveSample>,
+    ) -> Result<LaunchPass> {
+        let (scope, interactive) = &group;
+        let ids = match snapshot {
+            Some(ids) => ids,
+            None if scope.starts_with("account:") => {
+                let (scope, interactive) = group.clone();
+                self.read_snapshot(move |store| store.launch_account_ids(&scope, interactive))
+                    .await?
+            }
+            None => vec![scope.clone()],
+        };
+        let rows = ids.len() as u64;
+        let mut preparations = 0;
+        let mut moved = HashSet::new();
+        let mut blocked = Vec::new();
+        for id in ids {
+            match self.retry_launch(&id, scope, &mut preparations).await {
+                Ok(LaunchRetry::Stop) => break,
+                Ok(LaunchRetry::Continue) => {}
+                Ok(LaunchRetry::Moved(next)) => {
+                    moved.insert(next);
                 }
-                blocked
-            })
-            .collect::<FuturesUnordered<_>>();
-        while let Some(blocked) = retries.next().await {
-            for (id, sample) in blocked {
-                if let Some(sample) = sample.or_else(|| previous.remove(&id)) {
-                    waits.track(id, sample);
+                Ok(LaunchRetry::Disk(sample)) => blocked.push((id, sample)),
+                Err(error) => {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "launch.retry_failed",
+                        &[("intent", &id)],
+                        Some(&error),
+                    );
+                    if let Some(sample) = previous.take() {
+                        blocked.push((id, sample));
+                    }
                 }
             }
         }
+        if crate::logging::is_debug() {
+            crate::logging::record_debug(
+                &self.secret_policy_snapshot(),
+                "launch.drain",
+                &[("source", scope)],
+                &[
+                    ("interactive", u64::from(*interactive)),
+                    ("queue_rows", rows),
+                    ("preparations", preparations),
+                ],
+            );
+        }
+        Ok(LaunchPass {
+            group,
+            moved,
+            blocked,
+        })
     }
 
     async fn prepare_queued_launch(
@@ -549,7 +646,12 @@ impl Router {
     }
 
     /// Stop this group only while its own Account is still full.
-    async fn retry_launch(&self, id: &str) -> Result<LaunchRetry> {
+    async fn retry_launch(
+        &self,
+        id: &str,
+        scope: &str,
+        preparations: &mut u64,
+    ) -> Result<LaunchRetry> {
         let id = id.to_owned();
         let Some((intent, request)) = self
             .read_snapshot(move |store| store.pending_launch(&id))
@@ -557,10 +659,21 @@ impl Router {
         else {
             return Ok(LaunchRetry::Continue);
         };
+        let current = intent
+            .view
+            .reason
+            .as_ref()
+            .map(|r| r.scope.as_str())
+            .filter(|s| s.starts_with("account:"))
+            .unwrap_or(&intent.view.id);
+        if current != scope {
+            return Ok(LaunchRetry::Continue);
+        }
         let mut route = intent.route.clone();
         let automatic = intent.owner_automation || intent.principal.starts_with("agent:");
         let mut limiting = None;
         let outcome = async {
+            *preparations += 1;
             let prepared = self
                 .prepare_launch_intent(&intent, request, &mut limiting)
                 .await?;
@@ -593,13 +706,13 @@ impl Router {
             Err(error) => error,
         };
         let wait = account_wait(&error);
-        let full = wait.as_ref().is_some_and(|next| {
-            intent
-                .view
-                .reason
-                .as_ref()
-                .is_some_and(|old| next.scope == old.scope)
-        });
+        let retry = match &wait {
+            Some(next) if next.scope == scope => LaunchRetry::Stop,
+            // A release can race persisting the new Account. Read it once
+            // after the move so that an earlier empty wake cannot strand it.
+            Some(next) => LaunchRetry::Moved(next.scope.clone()),
+            None => LaunchRetry::Continue,
+        };
         let rejected = wait.is_none()
             && eliot_core::is_deterministic_pre_admission_rejection(error.code.as_str());
         let reason = wait.unwrap_or_else(|| {
@@ -633,8 +746,7 @@ impl Router {
             Some(sample) if error.code == ErrorCode::InsufficientDiskSpace => {
                 LaunchRetry::Disk(sample)
             }
-            _ if full => LaunchRetry::Stop,
-            _ => LaunchRetry::Continue,
+            _ => retry,
         })
     }
 }

@@ -21,7 +21,7 @@ pub(super) async fn run_project_operations(
     let policy = router.secret_policy_snapshot();
     let mut events = bus.subscribe();
     let mut launches = router.launch_wake_receiver();
-    let mut disk_waits = crate::router::LaunchDiskWaits::default();
+    let mut drains = crate::router::LaunchDrains::default();
     // A persisted intent may have missed its release while this worker was down.
     launches.mark_changed();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
@@ -51,7 +51,6 @@ pub(super) async fn run_project_operations(
             break Ok(());
         }
 
-        let mut drain_requested = false;
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -59,7 +58,7 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
-                if let Err(error) = router.recheck_launch_disks(&mut disk_waits).await {
+                if let Err(error) = drains.recheck_disks(&router).await {
                     logging::record(&policy, "daemon.launch_disk_recheck_failed", &[], Some(&error));
                 }
                 reconcile_project_configuration(
@@ -85,11 +84,30 @@ pub(super) async fn run_project_operations(
                 if changed.is_err() {
                     break Err(Error::new(ErrorCode::Unavailable, "launch wake signal is closed"));
                 }
-                drain_requested = true;
+                if let Err(error) = drains.reconcile(&router).await {
+                    break Err(error);
+                }
+            }
+            Some(completed) = drains.join_next(&router) => {
+                if let Err(error) = completed {
+                    break Err(error);
+                }
             }
             received = events.recv() => match received {
                 Ok(event) => {
-                    drain_requested = releases_launch(&event);
+                    match event.kind.as_str() {
+                        "capacity.released" => {
+                            if let Some(account) = event.data["account_id"].as_str()
+                                .filter(|id| eliot_core::api::valid_id(id))
+                            {
+                                drains.wake_account(&router, account);
+                            } else {
+                                launches.mark_changed();
+                            }
+                        }
+                        "provider.hold_cleared" | "project.transferred" => launches.mark_changed(),
+                        _ => {}
+                    }
                     bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
                         logging::record(
@@ -140,10 +158,6 @@ pub(super) async fn run_project_operations(
             }
         }
 
-        if drain_requested && let Err(error) = router.drain_launch_accounts(&mut disk_waits).await {
-            logging::record(&policy, "daemon.launch_drain_failed", &[], Some(&error));
-        }
-
         if cleanup_enabled && cleanup_requested && cleanup_task.is_none() {
             cleanup_requested = false;
             last_cleanup_at = Some(Instant::now());
@@ -169,13 +183,6 @@ pub(super) async fn run_project_operations(
     join_project_cleanup(cleanup_task).await;
     join_project_cleanup(scratch_task).await;
     result
-}
-
-fn releases_launch(event: &eliot_core::Event) -> bool {
-    matches!(
-        event.kind.as_str(),
-        "capacity.released" | "provider.hold_cleared" | "project.transferred"
-    )
 }
 
 async fn reconcile_project_configuration(

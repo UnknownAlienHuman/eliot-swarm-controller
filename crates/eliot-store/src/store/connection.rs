@@ -468,6 +468,10 @@ impl Store {
             .map_err(sql_error!())?;
         store
             .connection
+            .execute_batch(crate::launch_queue::QUEUED_LAUNCH_INDEX)
+            .map_err(sql_error!())?;
+        store
+            .connection
             .execute_batch(
                 "CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
                  WHERE method='var.set.pending';

@@ -1,6 +1,6 @@
 //! Logical disk usage measured in resumable, paced filesystem walks.
 
-use super::Router;
+use super::{LaunchGroup, Router};
 use crate::common::now_ms;
 use crate::platform::script_file::measurement::DirectoryWalk;
 use eliot_core::api::{AutomaticCleanupView, DiskUsageDirectory, DiskUsageView, OwnerWait};
@@ -43,19 +43,19 @@ pub(super) struct ReserveSample {
 
 /// Worker-local wake hints only. Startup and missed events revisit durable intents.
 #[derive(Default)]
-pub(crate) struct LaunchDiskWaits {
-    by_volume: HashMap<u64, std::collections::VecDeque<(String, ReserveSample)>>,
+pub(super) struct LaunchDiskWaits {
+    by_volume: HashMap<u64, std::collections::VecDeque<(LaunchGroup, ReserveSample)>>,
 }
 
 impl LaunchDiskWaits {
-    pub(super) fn track(&mut self, id: String, sample: ReserveSample) {
+    pub(super) fn track(&mut self, group: LaunchGroup, sample: ReserveSample) {
         self.by_volume
             .entry(sample.volume)
             .or_default()
-            .push_back((id, sample));
+            .push_back((group, sample));
     }
 
-    pub(super) fn take_all(&mut self) -> HashMap<String, ReserveSample> {
+    pub(super) fn take_all(&mut self) -> HashMap<LaunchGroup, ReserveSample> {
         self.by_volume
             .drain()
             .flat_map(|(_, waits)| waits)
@@ -195,7 +195,7 @@ impl Router {
     pub(super) async fn ready_launch_disks(
         &self,
         waits: &mut LaunchDiskWaits,
-    ) -> EliotResult<HashMap<String, ReserveSample>> {
+    ) -> EliotResult<HashMap<LaunchGroup, ReserveSample>> {
         if waits.by_volume.is_empty() {
             return Ok(HashMap::new());
         }
