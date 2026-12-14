@@ -1279,7 +1279,7 @@ impl PluginHost {
                     Error::new(ErrorCode::NotFound, "Task stop intent was not found")
                 })?;
                 let idle_pause = intent.attempt.role == AttemptRole::Executor
-                    && intent.turn_id.is_some()
+                    && intent.process_identity.is_some()
                     && store.retained_owner_pause_for_stop(&scope, scope.rev)?
                     && store.prove_task_stop_turn(&scope).is_ok();
                 (intent, prior, idle_pause)

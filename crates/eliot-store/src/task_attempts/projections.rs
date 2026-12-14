@@ -314,7 +314,8 @@ impl Store {
         let choice: Option<(String, core::api::TaskStopStatus, Option<String>, Option<i64>)> =
             self.connection.query_row(
                 "SELECT i.scope_json,i.state,i.reason,
-                        CASE WHEN i.state='applied' THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
+                        CASE WHEN i.state IN ('confirmed_absent','applied')
+                             THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
                  FROM tasks t JOIN task_runtime_intents i ON i.task_id=t.id AND i.kind='stop'
                  LEFT JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
                  WHERE t.id=?1 AND (

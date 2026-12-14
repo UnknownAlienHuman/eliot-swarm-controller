@@ -9,8 +9,9 @@ use eliot_core::api::{
     TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
     TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
     TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
-    TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
+    TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest, TaskStopStatus,
+    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    task_plan_section,
 };
 use eliot_store::{
     LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork,
@@ -819,20 +820,60 @@ impl Router {
             .store
             .commit_task_stop(params.decode()?, self.task_control_context(principal))
             .await?;
-        // The controller owns shutdown. Give an idle executor's exact Stop
-        // time to commit its proof before a sequential resume can race it.
-        let op = format!("owner-stop-{}", response.id);
-        let idle = {
+        if response.held_reason.as_deref() != Some("blocked:owner_stop") {
+            return task_reply(response);
+        }
+        // A repeated pause can retain an earlier Stop. Follow its actual
+        // identity even while it is in flight or deferred for readback.
+        let stop = {
             let store = self.inner.store.lock().await;
-            matches!(store.next_task_runtime_intent(&response.task_id, now_ms()),
-                Ok(Some((scope, true))) if scope.op_id == op && store.prove_task_stop_turn(&scope).is_ok())
+            let Some(stop) = store.task_current_stop(&response.task_id)? else {
+                return task_reply(response);
+            };
+            if stop.proof_at_ms.is_some()
+                || !store.retained_owner_pause_for_stop(&stop.scope, response.rev)?
+                || !store
+                    .task_runtime_intent(&stop.scope)?
+                    .is_some_and(|intent| {
+                        intent.attempt.role == eliot_core::AttemptRole::Executor
+                            && intent.process_identity.is_some()
+                    })
+            {
+                return task_reply(response);
+            }
+            match store.prove_task_stop_turn(&stop.scope) {
+                Ok(()) => stop,
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                    return task_reply(response);
+                }
+                Err(error) => return Err(error),
+            }
         };
-        if idle {
+        let op = stop.scope.op_id.as_str();
+        if matches!(
+            stop.status,
+            TaskStopStatus::Planned | TaskStopStatus::Sending
+        ) {
             await_task_control(events, |event| {
                 (event.kind == "task.stop_confirmed" && event.data["scope"]["op_id"] == op)
                     || (event.kind == "task.stop_unknown" && event.data["operation_id"] == op)
             })
             .await;
+        }
+        // Notifications only wake this read. On lag, timeout or an Unknown
+        // receipt, never report an idle pause as closed without Store proof.
+        let store = self.inner.store.lock().await;
+        if !store
+            .task_current_stop(&response.task_id)?
+            .is_some_and(|current| current.scope == stop.scope && current.proof_at_ms.is_some())
+        {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                format!(
+                    "Task pause {} is committed. Swarm is still verifying custody for {op}. Retry stop with the same ID before resuming.",
+                    response.id
+                ),
+            ));
         }
         task_reply(response)
     }
