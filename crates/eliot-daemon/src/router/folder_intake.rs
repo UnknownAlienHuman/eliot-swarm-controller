@@ -8,9 +8,8 @@ use eliot_core::api::{
     TriggerFolderIntakeRequest, TriggerFolderSource,
 };
 use eliot_core::{Error, ErrorCode, Result};
-use eliot_plugin::sync::LockExt;
 use eliot_store::TriggerAdmission;
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 
 impl Router {
     pub(crate) async fn folder_task_workflow_revision(&self, checks: &[String]) -> Result<i64> {
@@ -144,35 +143,6 @@ impl Router {
                 "folder intake response could not be encoded",
             )
         })
-    }
-
-    pub(crate) async fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
-        self.inner.store.lock().await.folder_task_id(key, brief)
-    }
-
-    pub(crate) async fn unadmitted_briefs(
-        &self,
-        key: &str,
-        briefs: Vec<String>,
-        include: Option<&str>,
-    ) -> Result<(Vec<String>, bool)> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .unadmitted_briefs(key, briefs, include)
-    }
-
-    pub(crate) fn stable_assignment_briefs(
-        &self,
-        key: &str,
-        folder: &Path,
-        versions: &[(String, assignment::BriefVersion)],
-    ) -> HashSet<String> {
-        self.inner
-            .assignment_observations
-            .lock_recover()
-            .stable_names(key, folder, versions)
     }
 
     pub(crate) async fn verify_folder_task_project(

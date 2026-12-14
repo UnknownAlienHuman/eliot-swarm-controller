@@ -1,4 +1,4 @@
-//! Filesystem observations and wake hints; Git readback remains authoritative.
+//! Filesystem observations and wake hints. Git and folder reads remain authoritative.
 //!
 //! Keep one instance per admitted workspace. The monitor owns debounce,
 //! bounded reconciliation, and fallback polling.
@@ -49,6 +49,32 @@ pub(crate) struct WorkspaceInvalidation {
     _watcher: RecommendedWatcher,
 }
 
+/// Deliver one batch per native event. A missing batch means the consumer
+/// must reconcile from disk before trusting any further hints.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn watch_events(
+    observe: impl Fn(Option<notify::Event>) + Send + 'static,
+    paths: Vec<(PathBuf, RecursiveMode)>,
+) -> core::Result<RecommendedWatcher> {
+    let mut watcher = RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| match result {
+            Ok(event) if event.need_rescan() => observe(None),
+            Ok(event) if !matches!(event.kind, EventKind::Access(_)) => observe(Some(event)),
+            Ok(_) => {}
+            Err(_) => observe(None),
+        },
+        Config::default().with_follow_symlinks(false),
+    )
+    .map_err(|_| watch_unavailable())?;
+    for (path, mode) in paths {
+        eliot_plugin::edit_path::reject_links(&path)?;
+        watcher
+            .watch(&path, mode)
+            .map_err(|_| watch_unavailable())?;
+    }
+    Ok(watcher)
+}
+
 impl WorkspaceInvalidation {
     /// Used by the repository readback and the managed workspace monitor.
     /// A binding change invalidates the proof until the paths are registered again.
@@ -58,25 +84,22 @@ impl WorkspaceInvalidation {
         wake: impl Fn() + Send + 'static,
         classify: impl Fn(&Path, &EventKind) -> WatchChange + Send + 'static,
     ) -> core::Result<Self> {
-        use eliot_plugin::edit_path::reject_links;
         let dirty = Arc::new(AtomicBool::new(true));
         let coverage = Arc::new(AtomicU8::new(0));
         let revision = Arc::new(AtomicU64::new(0));
         let callback_dirty = Arc::clone(&dirty);
         let callback_coverage = Arc::clone(&coverage);
         let callback_revision = Arc::clone(&revision);
-        let mut watcher = RecommendedWatcher::new(
-            move |result: notify::Result<notify::Event>| {
-                let change = match result {
-                    Ok(event) if event.need_rescan() => WatchChange::Lost,
-                    Ok(event) if !matches!(event.kind, EventKind::Access(_)) => event
+        let watcher = watch_events(
+            move |event| {
+                let change = match event {
+                    Some(event) => event
                         .paths
                         .iter()
                         .map(|path| classify(path, &event.kind))
                         .max()
                         .unwrap_or(WatchChange::Content),
-                    Ok(_) => WatchChange::Ignore,
-                    Err(_) => WatchChange::Lost,
+                    None => WatchChange::Lost,
                 };
                 if change >= WatchChange::Rebind {
                     callback_coverage.fetch_max(change as u8, Ordering::Release);
@@ -87,15 +110,8 @@ impl WorkspaceInvalidation {
                     wake();
                 }
             },
-            Config::default().with_follow_symlinks(false),
-        )
-        .map_err(|_| watch_unavailable())?;
-        for (path, mode) in paths {
-            reject_links(&path)?;
-            watcher
-                .watch(&path, mode)
-                .map_err(|_| watch_unavailable())?;
-        }
+            paths,
+        )?;
         Ok(Self {
             dirty,
             coverage,
