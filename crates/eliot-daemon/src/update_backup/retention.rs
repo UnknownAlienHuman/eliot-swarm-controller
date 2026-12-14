@@ -269,8 +269,9 @@ fn report_temp_failure(
     let log = |error| {
         crate::logging::record(policy, "daemon.runtime_retention_failed", &ids, Some(error))
     };
-    log(error);
-    if repeated {
+    if !repeated {
+        log(error);
+    } else {
         let marker = format!("{name}{TEMP_RECORD_SUFFIX}");
         let path = path.as_deref().unwrap_or(&marker);
         let wait = OwnerWait {
@@ -322,7 +323,10 @@ fn settle_runtime_temp(
         &record.directory,
     )? {
         // Keep the marker so the tree can become eligible after a repository moves.
-        return Ok(());
+        return Err(Error::new(
+            ErrorCode::ProtectedContent,
+            "Runtime scratch contains a protected repository or configuration entry",
+        ));
     }
     let remove = crate::platform::script_file::cleanup::prepare_runtime_temp_removal(
         parent.clone(),
