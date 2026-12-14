@@ -621,12 +621,6 @@ legacy_writers = []
 callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
 
 [[table]]
-name = "project_check_obligations"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = ["src/router/owner_inbox.rs"]
-
-[[table]]
 name = "project_registrations"
 owner = "src/projects.rs"
 legacy_writers = []

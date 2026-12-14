@@ -413,34 +413,6 @@ fn insert_task_plan_child_tx(
     insert_child_created_event(tx, now, &parent.task_id, child_id, operation, slot, status)
 }
 
-/// Replace only the obsolete wait, preserving any explicit Owner pause.
-pub(crate) fn replace_legacy_wait_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    reason: &str,
-    scope: Option<&str>,
-    now: i64,
-) -> Result<()> {
-    let active: String = db!(tx.query_row(
-        "UPDATE tasks SET
-            held_reason=CASE WHEN held_reason='blocked:owner_stop' THEN held_reason ELSE ?2 END,
-            held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN ?2 ELSE held_reason_before END,
-            provider_wait_scope=?3,updated_at=?4
-         WHERE id=?1 AND status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
-           THEN held_reason_before ELSE held_reason END)='auth_required'
-         RETURNING held_reason",
-        params![task, reason, scope, now],
-        |row| row.get(0)
-    ));
-    // Provider waits belong to the route and are projected after fallback.
-    sync_task_wait_tx(
-        tx,
-        task,
-        (active != "provider").then_some(active.as_str()),
-        now,
-    )
-}
-
 pub(crate) fn set_provider_wait_tx(
     tx: &Transaction<'_>,
     task: &str,

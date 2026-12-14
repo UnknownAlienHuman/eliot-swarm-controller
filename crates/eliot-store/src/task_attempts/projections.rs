@@ -261,53 +261,6 @@ pub(crate) fn owner_inbox_task_waits(
         .collect()
 }
 
-/// Upgrade the active wait or the one covered by an Owner pause before dispatch.
-/// A later pause rewrites both Task and Attempt timestamps, but not Start receipts.
-pub(crate) fn recover_legacy_waits_tx(
-    tx: &Transaction<'_>,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    let waits = {
-        let mut statement = db!(tx.prepare(
-            "SELECT t.id,a.route_binding_json,COALESCE((
-                     SELECT MAX(i.updated_at) FROM task_runtime_intents i
-                     WHERE i.attempt_id=a.attempt_id AND i.task_id=t.id AND i.gen=t.gen
-                       AND i.rev=t.rev AND i.kind='start' AND i.state='refused'
-                 ),a.updated_at)
-             FROM tasks t LEFT JOIN task_attempts a
-               ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
-               AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
-               AND ((a.status='lost' AND a.native_work='confirmed_absent')
-                 OR (a.status='parked' AND a.native_work='observed'))
-             WHERE t.status='held' AND (CASE WHEN t.held_reason='blocked:owner_stop'
-               THEN t.held_reason_before ELSE t.held_reason END)='auth_required'"
-        ));
-        let rows = db!(statement.query_map([], |row| Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-        ))));
-        db!(rows.collect::<rusqlite::Result<Vec<_>>>())
-    };
-    for (task, raw, refused_at) in waits {
-        let (reason, scope) = if let Some((route, refused_at)) = raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<AcceptedRouteBinding>(s).ok())
-            .zip(refused_at)
-        {
-            let scope =
-                crate::auth_login::recover_task_auth_scope_tx(tx, &route, refused_at, now, events)?;
-            ("provider", scope)
-        } else {
-            // No exact route to probe. Keep recovery visible and custody-fenced.
-            (core::TaskBlocker::Access.reason(), None)
-        };
-        tasks::replace_legacy_wait_tx(tx, &task, reason, scope.as_deref(), now)?;
-    }
-    Ok(())
-}
-
 impl Store {
     pub fn task_current_stop(&self, task: &str) -> Result<Option<core::api::TaskStopView>> {
         self.ensure_committed_reads()?;

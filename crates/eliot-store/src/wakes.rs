@@ -27,41 +27,6 @@ const MAX_AGENT_WAKE_PRE_ADMISSION_ATTEMPTS: u32 = 5;
 const MAX_AGENT_WAKE_FAILURE_REASON_BYTES: usize = 384;
 const MAX_AGENT_WAKE_FACT_BYTES: usize = 1_024;
 
-// Only the daemon's inert regression test enables this fixture. All writes
-// are confined to its newly created Store, without a harness or Git process.
-#[cfg(feature = "inert-wake-test")]
-impl Store {
-    pub fn file_wake_test_state(&self, id: &str) -> (String, Option<String>) {
-        self.connection
-            .query_row(
-                "SELECT state,fact FROM agent_wakes WHERE id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-    }
-
-    pub fn acknowledge_file_wake_test_send(&mut self, id: &str, now: i64) {
-        use eliot_core::CommandState;
-        let command = self.dispatch(id, now).unwrap().value;
-        assert_eq!(command.state, CommandState::Dispatched);
-        assert_eq!(command.verb, "send");
-        let tx = self.connection.transaction().unwrap();
-        assert!(
-            super::NativeOperation::agent(&command)
-                .advance(
-                    &tx,
-                    CommandState::Applied,
-                    Some("wake-turn"),
-                    Some(&json!({"turn_id":"wake-turn"})),
-                    now,
-                )
-                .unwrap()
-        );
-        tx.commit().unwrap();
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentWakeRecord {
     pub id: String,

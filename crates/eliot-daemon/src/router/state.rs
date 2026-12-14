@@ -13,8 +13,6 @@ pub(crate) struct RpcLogContext {
 #[derive(Clone)]
 pub(crate) struct Router {
     pub(super) inner: Arc<RouterInner>,
-    #[cfg(test)]
-    pub(super) wake_test: Option<tokio::sync::mpsc::UnboundedSender<wake::WakeTestEvent>>,
 }
 
 pub(super) struct RouterInner {
@@ -170,8 +168,6 @@ impl Router {
         );
         let catalog_cache = Mutex::new(catalog::CatalogCache::new(&data_root));
         let router = Self {
-            #[cfg(test)]
-            wake_test: None,
             inner: Arc::new(RouterInner {
                 projection_readers,
                 publication_previews: Mutex::default(),

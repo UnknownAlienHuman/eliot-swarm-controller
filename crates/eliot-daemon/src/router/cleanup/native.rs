@@ -334,28 +334,4 @@ mod frozen_delete_scope_tests {
         )
         .unwrap();
     }
-
-    #[test]
-    fn native_delete_batch_preserves_partial_effect_and_stops_after_refusal() {
-        let sessions = ["first", "second", "third"];
-        let refused = Error::new(ErrorCode::NativeDeleteRefused, "fixture refusal");
-        assert_eq!(
-            frozen_native_cascade_dispatch_error(refused).code,
-            ErrorCode::NativeDeleteRefused
-        );
-        let first = vec!["first".to_owned()];
-        // Acknowledgements belong to the exact affected sessions. A later
-        // refusal cannot turn a partial batch into a skip or success.
-        for deleted in [false, true] {
-            assert!(matches!(
-                cascade_removal(deleted, sessions.into_iter(), first.clone()),
-                CleanupRemoval::NativeCascade { complete: false, confirmed } if confirmed == first
-            ));
-        }
-        let all = sessions.map(str::to_owned).to_vec();
-        assert!(matches!(
-            cascade_removal(true, sessions.into_iter(), all.clone()),
-            CleanupRemoval::NativeCascade {complete:true,confirmed} if confirmed == all
-        ));
-    }
 }

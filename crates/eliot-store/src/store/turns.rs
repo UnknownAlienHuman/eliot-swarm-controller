@@ -1,30 +1,5 @@
 use super::*;
 
-#[cfg(feature = "inert-wake-test")]
-pub(crate) fn seed_wake_turn(tx: &Transaction<'_>) {
-    tx.execute(
-        "INSERT INTO turns(agent,generation,turn_id,state,started_at,insertion_seq)
-         VALUES(1,1,'turn','running',1,1)",
-        [],
-    )
-    .unwrap();
-}
-
-#[cfg(feature = "inert-wake-test")]
-impl Store {
-    pub fn complete_file_wake_test_turn(&mut self) {
-        let tx = self.connection.transaction().unwrap();
-        idle_wake_agent(&tx);
-        tx.execute(
-            "UPDATE turns SET state='completed',status='success',outcome='success',completed_at=2
-             WHERE agent=1 AND generation=1 AND turn_id='turn'",
-            [],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    }
-}
-
 pub(crate) struct TurnRecord {
     agent: i64,
     generation: i64,

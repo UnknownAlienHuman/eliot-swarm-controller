@@ -209,7 +209,6 @@ pub(super) fn project_into(
     if let Some(item) = cleanup_worktrees_item(connection, now)? {
         items.push(item);
     }
-    project_unknown_project_checks(connection, now, items, &mut liveness, &[])?;
 
     Ok(liveness)
 }
@@ -240,7 +239,6 @@ pub(crate) fn project_item(
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
-            || subject.starts_with("project-check:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
@@ -297,7 +295,6 @@ pub(crate) fn project_item(
                 Ok(None)
             };
         }
-        OwnerInboxKind::ProjectCheck => (project_unknown_project_checks, subject),
         OwnerInboxKind::HarnessRequest => (project_requests, subject),
         OwnerInboxKind::UnknownCommand => (project_unknown_commands, subject),
         OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
@@ -392,15 +389,6 @@ pub(crate) fn project_item(
                 return Ok(None);
             };
             projector(db, now, &mut items, &mut stats, &[&agent, &generation])?;
-        }
-        "project_check" => {
-            let Some(seq) = key
-                .strip_prefix('c')
-                .and_then(|value| value.parse::<i64>().ok())
-            else {
-                return Ok(None);
-            };
-            projector(db, now, &mut items, &mut stats, &[&seq])?;
         }
         "agent" => {
             let Ok(agent) = eliot_core::parse_agent_id(key) else {
@@ -652,7 +640,6 @@ fn project_supervisor_waits(
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'handoff:agent:*'
-                OR thread GLOB 'project-check:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*')
@@ -796,68 +783,6 @@ fn apply_owner_wait(
         item.wait = Some(wait);
     }
     item.blocks_work = true;
-    Ok(())
-}
-
-pub(super) const PROJECT_CHECK_MARK_REVIEWED: &str = "mark_reviewed";
-
-fn project_unknown_project_checks(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    _stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut statement = projection_query(
-        db,
-        "SELECT completion_seq, agent, generation, turn_id, fingerprint,
-                COALESCE(settled_at, created_at),
-                EXISTS(SELECT 1 FROM events WHERE seq=o.completion_seq)
-         FROM project_check_obligations o
-         WHERE (state='checker_started' OR (state='settled' AND outcome='unknown'))",
-        "completion_seq=?1",
-        bindings,
-    )?;
-    let rows = statement
-        .query_map(bindings, |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, bool>(6)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (seq, agent, generation, turn, fingerprint, settled_at, event_available) =
-            row.map_err(sql_error!())?;
-        let mut projected = item(
-            OwnerInboxKind::ProjectCheck,
-            format!("c{seq}"),
-            format!("unknown:{settled_at}"),
-            now,
-            settled_at,
-            "project_check_outcome_unknown",
-            None,
-            vec![
-                action("inspect", "agent.get", json!({"id":format!("a{agent}")})),
-                action(PROJECT_CHECK_MARK_REVIEWED, "owner.decide", json!({})),
-            ],
-        );
-        projected.outcome_unknown = true;
-        let event_status = if event_available {
-            "is available for review"
-        } else {
-            "was pruned"
-        };
-        projected.detail = Some(format!(
-            "Legacy project check for Agent a{agent} generation {generation}, turn {turn}, worktree fingerprint {fingerprint}. The outcome is unknown. Original event {seq} {event_status}. Mark reviewed dismisses this item without confirming success or retrying the check."
-        ));
-        items.push(projected);
-    }
     Ok(())
 }
 

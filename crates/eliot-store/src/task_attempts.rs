@@ -82,9 +82,7 @@ use intents::{
     task_intent_reason_on, write_task_intent_reason_tx,
 };
 pub(crate) use intents::{record_task_source_cursor_tx, write_runtime_receipt};
-pub(crate) use projections::{
-    TaskOwnerWaitRow, owner_inbox_task_waits, recover_legacy_waits_tx, task_workspace_owner_wait,
-};
+pub(crate) use projections::{TaskOwnerWaitRow, owner_inbox_task_waits, task_workspace_owner_wait};
 use providers::hold_running_task_provider_auth_tx;
 pub(crate) use providers::task_account_blocker_on;
 pub(crate) use remote::load_remote_runtime_on;

@@ -170,9 +170,7 @@ fn count_inbox_item(
 }
 
 fn is_snoozed(item: &OwnerInboxItem, snoozed: &HashSet<(OwnerInboxKind, &str, &str)>) -> bool {
-    // A Project check can be marked reviewed without changing its outcome.
-    // Its explicit review choice is the only writer of this exact revision.
-    (!item.has_unknown_outcome() || item.kind == OwnerInboxKind::ProjectCheck)
+    !item.has_unknown_outcome()
         && snoozed.contains(&(item.kind, item.subject.as_str(), item.revision.as_str()))
 }
 
@@ -249,7 +247,6 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
         // Committed incidents, handoff waits and disk holds establish the wait.
         || ((super::coordination::is_daemon_incident_subject(&item.subject)
             || item.subject.starts_with("handoff:agent:")
-            || item.subject.starts_with("project-check:agent:")
             || item.subject.starts_with("disk-reserve:"))
             && item.envelope.is_some())
         || confirmed.get(&item.subject).is_some_and(|state| {
@@ -575,8 +572,6 @@ impl Store {
         if !is_reportable(&item, now, confirmed) {
             return Err(stale_item());
         }
-        let mark_project_check_reviewed = item.kind == OwnerInboxKind::ProjectCheck
-            && request.choice == super::owner_inbox::PROJECT_CHECK_MARK_REVIEWED;
         let admission = if request.choice == "acknowledge" {
             if request.args.is_some() {
                 return Err(Error::new(
@@ -591,18 +586,14 @@ impl Store {
             OwnerDecisionAdmission::Acknowledged {
                 delivery_id: envelope.id,
             }
-        } else if request.choice == "snooze" || mark_project_check_reviewed {
+        } else if request.choice == "snooze" {
             if request.args.is_some() {
                 return Err(Error::new(
                     ErrorCode::Invalid,
-                    if mark_project_check_reviewed {
-                        "mark_reviewed accepts no arguments"
-                    } else {
-                        "snooze accepts no arguments"
-                    },
+                    "snooze accepts no arguments",
                 ));
             }
-            if item.has_unknown_outcome() && !mark_project_check_reviewed {
+            if item.has_unknown_outcome() {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "an unknown outcome remains visible until resolved",

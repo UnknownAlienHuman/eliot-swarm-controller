@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = UNSENT_PUBLICATION_RETRY_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = DROP_PROJECT_CHECKS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -113,6 +113,8 @@ const PUBLICATION_VERDICT_VERSION: i64 = 215;
 const WRITE_EFFECT_VERSION: i64 = 216;
 const OWNER_DECISION_BATCHES_VERSION: i64 = 217;
 const UNSENT_PUBLICATION_RETRY_VERSION: i64 = 218;
+const TASK_AUTH_WAIT_VERSION: i64 = 219;
+const DROP_PROJECT_CHECKS_VERSION: i64 = 220;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -676,6 +678,113 @@ impl Store {
                 [UNSENT_PUBLICATION_RETRY_VERSION]
             ));
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
+        // An offline open can precede restart recovery by any number of opens.
+        // Defer route selection until custody and dispatched commands settle.
+        if current < TASK_AUTH_WAIT_VERSION {
+            self.migrate_sql(
+                &format!(
+                    "ALTER TABLE schema_migrations ADD COLUMN recovery_pending INTEGER NOT NULL DEFAULT 0;
+                     INSERT INTO schema_migrations(version,recovery_pending)
+                     SELECT {TASK_AUTH_WAIT_VERSION}, EXISTS(
+                         SELECT 1 FROM tasks WHERE status='held' AND
+                           (CASE WHEN held_reason='blocked:owner_stop'
+                             THEN held_reason_before ELSE held_reason END)='auth_required');"
+                ),
+                None,
+            )?;
+        }
+        // The subquery loses SQLite's JSON subtype. Restore it at json_set
+        // so both empty and mixed batches decode as arrays.
+        migrate!(DROP_PROJECT_CHECKS_VERSION =>
+            "DELETE FROM owner_inbox_snoozes WHERE kind='project_check';
+             UPDATE messages SET owner_wait_closed_at=unixepoch()*1000
+               WHERE recipient=0 AND owner_wait_closed_at IS NULL
+                 AND thread GLOB 'project-check:agent:*';
+             DELETE FROM owner_decision_batches WHERE id IN (
+                 SELECT id FROM writes WHERE principal='owner' AND method='owner.decide.bulk'
+                   AND json_array_length(result,'$.decisions')>0
+                   AND NOT EXISTS (SELECT 1 FROM json_each(writes.result,'$.decisions')
+                                   WHERE json_extract(value,'$.item.kind') IS NOT 'project_check'));
+             UPDATE writes SET result=json_set(result,'$.decisions',json(COALESCE((
+                 SELECT json_group_array(json(value) ORDER BY key)
+                 FROM json_each(writes.result,'$.decisions')
+                 WHERE json_extract(value,'$.item.kind') IS NOT 'project_check'), '[]')))
+               WHERE principal='owner' AND method='owner.decide.bulk'
+                 AND EXISTS (SELECT 1 FROM json_each(writes.result,'$.decisions')
+                             WHERE json_extract(value,'$.item.kind')='project_check');
+             DROP TABLE project_check_obligations;",
+        );
+        Ok(())
+    }
+
+    /// Consume the migration receipt in the same transaction as the waits and
+    /// Hold events. A failed restart rolls back the whole conversion.
+    pub(crate) fn finish_recovery_migrations_tx(
+        tx: &Transaction<'_>,
+        now: i64,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        if db!(tx.execute(
+            "UPDATE schema_migrations SET recovery_pending=0
+             WHERE version=?1 AND recovery_pending=1",
+            [TASK_AUTH_WAIT_VERSION],
+        )) == 0
+        {
+            return Ok(());
+        }
+        // A later Owner pause changes Attempt timestamps but not Start receipts.
+        let waits = {
+            let mut statement = db!(tx.prepare(
+                "SELECT t.id,a.route_binding_json,COALESCE((
+                         SELECT MAX(i.updated_at) FROM task_runtime_intents i
+                         WHERE i.attempt_id=a.attempt_id AND i.task_id=t.id AND i.gen=t.gen
+                           AND i.rev=t.rev AND i.kind='start' AND i.state='refused'
+                     ),a.updated_at)
+                 FROM tasks t LEFT JOIN task_attempts a
+                   ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+                   AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
+                   AND ((a.status='lost' AND a.native_work='confirmed_absent')
+                     OR (a.status='parked' AND a.native_work='observed'))
+                 WHERE t.status='held' AND (CASE WHEN t.held_reason='blocked:owner_stop'
+                   THEN t.held_reason_before ELSE t.held_reason END)='auth_required'"
+            ));
+            let rows = db!(statement.query_map([], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))));
+            db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+        };
+        for (task, raw, refused_at) in waits {
+            let (reason, scope) = if let Some((route, refused_at)) = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<core::AcceptedRouteBinding>(s).ok())
+                .zip(refused_at)
+            {
+                let scope =
+                    auth_login::recover_task_auth_scope_tx(tx, &route, refused_at, now, events)?;
+                ("provider", scope)
+            } else {
+                (core::TaskBlocker::Access.reason(), None)
+            };
+            let active: String = db!(tx.query_row(
+                "UPDATE tasks SET
+                    held_reason=CASE WHEN held_reason='blocked:owner_stop' THEN held_reason ELSE ?2 END,
+                    held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN ?2 ELSE held_reason_before END,
+                    provider_wait_scope=?3,updated_at=?4
+                 WHERE id=?1 AND status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
+                   THEN held_reason_before ELSE held_reason END)='auth_required'
+                 RETURNING held_reason",
+                params![task, reason, scope, now],
+                |row| row.get(0)
+            ));
+            tasks::sync_task_wait_tx(
+                tx,
+                &task,
+                (active != "provider").then_some(active.as_str()),
+                now,
+            )?;
         }
         Ok(())
     }

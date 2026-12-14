@@ -26,13 +26,12 @@ pub enum OwnerInboxKind {
     WorkNotInGit,
     ArtifactCapacity,
     CleanupWorktrees,
-    ProjectCheck,
     TaskWait,
     TriggerWait,
 }
 
 impl OwnerInboxKind {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::HarnessRequest,
         Self::UnknownCommand,
         Self::UnknownTurn,
@@ -47,7 +46,6 @@ impl OwnerInboxKind {
         Self::WorkNotInGit,
         Self::ArtifactCapacity,
         Self::CleanupWorktrees,
-        Self::ProjectCheck,
         Self::TaskWait,
         Self::TriggerWait,
     ];
@@ -68,7 +66,6 @@ impl OwnerInboxKind {
             Self::WorkNotInGit => "work_not_in_git",
             Self::ArtifactCapacity => "artifact_capacity",
             Self::CleanupWorktrees => "cleanup_worktrees",
-            Self::ProjectCheck => "project_check",
             Self::TaskWait => "task_wait",
             Self::TriggerWait => "trigger_wait",
         }

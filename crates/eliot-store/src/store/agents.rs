@@ -1,23 +1,5 @@
 use super::*;
 
-#[cfg(feature = "inert-wake-test")]
-pub(crate) fn seed_wake_agent(tx: &Transaction<'_>, path: &str) {
-    tx.execute(
-        "INSERT INTO agents(id,generation,project,harness,profile,workspace,state,active_turn,created_at,updated_at)
-         VALUES(1,1,'inert',?2,'inert',?1,'busy','turn',1,1)",
-        [path, core::api::SUPPORTED_HARNESSES[0]],
-    ).unwrap();
-}
-
-#[cfg(feature = "inert-wake-test")]
-pub(crate) fn idle_wake_agent(tx: &Transaction<'_>) {
-    tx.execute(
-        "UPDATE agents SET state='idle',active_turn=NULL WHERE id=1",
-        [],
-    )
-    .unwrap();
-}
-
 pub(crate) struct InsertObservedChildArgs<'a> {
     pub(crate) project: &'a str,
     pub(crate) harness: &'a str,
@@ -1028,7 +1010,7 @@ impl Store {
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
         workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
-        crate::task_attempts::recover_legacy_waits_tx(&tx, now, &mut events)?;
+        Self::finish_recovery_migrations_tx(&tx, now, &mut events)?;
         events.extend(provider_holds::recover_removed_route_holds_tx(&tx, now)?);
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
