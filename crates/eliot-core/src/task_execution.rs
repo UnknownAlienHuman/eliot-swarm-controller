@@ -2079,21 +2079,20 @@ pub fn reduce_task_execution(
         }
         TaskExecutionEvent::EnterAnalysis { scope, stop_op_id } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Executor {
-                return Err(invalid_transition("analysis requires the current executor"));
-            }
-            match attempt.status {
-                AttemptStatus::Running | AttemptStatus::Starting => {
+            match (attempt.role, attempt.status) {
+                (AttemptRole::Executor, AttemptStatus::Running | AttemptStatus::Starting) => {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
                     intents.push(TaskExecutionIntent::Stop {
                         scope: stop_scope(attempt, stop_op_id.clone())?,
                         reason: "analysis".into(),
                     });
                 }
-                AttemptStatus::Parked | AttemptStatus::Stopping => {}
+                (AttemptRole::Executor, AttemptStatus::Parked | AttemptStatus::Stopping) => {}
+                (AttemptRole::Reviewer, AttemptStatus::Stopped)
+                    if current.status == TaskStatus::Review => {}
                 _ => {
                     return Err(invalid_transition(
-                        "analysis lacks executor custody evidence",
+                        "analysis lacks Attempt custody evidence",
                     ));
                 }
             }

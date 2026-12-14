@@ -1142,16 +1142,65 @@ pub(super) fn settle_observed_report_tx(
     Ok(events)
 }
 
-/// Look up the exact Stop by its source turn, including after daemon recovery.
-pub(super) fn stopped_for_missing_report(conn: &Connection, attempt: &TaskAttempt) -> Result<bool> {
-    Ok(db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_counter_observations o
-         JOIN task_runtime_intents i ON i.op_id=?1 || o.source_seq
-         WHERE o.attempt_id=?2 AND o.rev=?3 AND i.attempt_id=o.attempt_id
-           AND i.kind='stop' AND i.state='applied')",
-        params![MISSING_REPORT_STOP, attempt.id, attempt.authorized_rev],
-        |row| row.get(0),
-    )))
+pub(super) struct ReviewReportFailure {
+    pub qualification: RouteQualificationBinding,
+    pub outcome: TaskDispatchState,
+    pub stop: CommandScope,
+}
+
+/// A refused request stops on its original turn. A delivered request stops
+/// on the follow-up turn in the same Runtime. Neither receipt alone is a miss.
+/// A resolved diagnosis consumes only the exact Attempts in its packet.
+pub(super) fn review_report_failures_on(
+    conn: &Connection,
+    subject: &core::api::TaskVerdictSubject,
+) -> Result<Vec<ReviewReportFailure>> {
+    let (task, rev, generation) = subject.coordinates();
+    let mut statement = db!(conn.prepare_cached(
+        "SELECT c.qualification_binding_json,s.state,i.scope_json
+         FROM task_attempts a
+         JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
+         JOIN task_counter_observations o USING(task_id,gen,attempt_id)
+         JOIN task_admissions r ON r.id=o.runtime_id AND r.task_id=a.task_id
+           AND r.principal='attempt:' || a.attempt_id || ':' || o.rev
+         JOIN task_detector_steers s ON s.source_seq=o.source_seq AND s.attempt_id=a.attempt_id
+           AND s.op_id=?5 || o.source_seq
+         JOIN task_counter_observations terminal ON terminal.attempt_id=a.attempt_id
+           AND terminal.runtime_id=o.runtime_id AND terminal.rev=o.rev
+         JOIN task_runtime_intents i ON i.op_id=?6 || terminal.source_seq
+           AND i.attempt_id=a.attempt_id AND i.rev=o.rev AND i.kind='stop' AND i.state='applied'
+         WHERE a.task_id=?1 AND a.authorized_rev=?2 AND o.rev=?2 AND a.gen=?3
+           AND a.role='reviewer' AND a.status='stopped' AND r.digest=?4 AND r.method=?7
+           AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+           AND ((s.state='refused' AND terminal.source_seq=o.source_seq)
+             OR (s.state='applied' AND terminal.source_seq>o.source_seq))
+           AND a.attempt_id NOT IN (
+             SELECT attempt.value FROM task_analysis_subjects d,
+               json_each(d.evidence,'$.stop.failures') failure,
+               json_each(failure.value,'$.attempts') attempt
+             WHERE d.task_id=?1 AND d.rev=?2 AND d.gen=?3 AND d.closed_at IS NOT NULL
+               AND d.verdict IS NOT NULL AND json_extract(d.evidence,'$.stop.reason')='missing_report'
+               AND attempt.type='text')
+         ORDER BY a.n DESC"
+    ));
+    let mut rows = db!(statement.query(params![
+        task,
+        rev,
+        generation,
+        canonical::digest_serializable(subject)?,
+        REVIEW_REQUEST,
+        MISSING_REPORT_STOP,
+        analysis::REVIEW_ASSIGNMENT,
+    ]));
+    let mut failures = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        failures.push(ReviewReportFailure {
+            qualification: decode_runtime_json(&db!(row.get::<_, String>(0)))?,
+            outcome: db!(read_task_enum(row, 1)),
+            stop: decode_runtime_json(&db!(row.get::<_, String>(2)))?,
+        });
+    }
+    Ok(failures)
 }
 
 fn decode_snapshot(encoded: &str) -> Result<TaskTurnSnapshot> {
