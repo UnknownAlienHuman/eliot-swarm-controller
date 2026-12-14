@@ -1621,12 +1621,13 @@ impl GitProbe {
         root: &Path,
         args: &[&str],
         binding: GitBinding<'_>,
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Captured> {
+        let deadline = deadline.into();
         let overrides = self
             .safe_overrides_for(root, deadline, Some(binding))
             .await?;
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(unavailable(
                 "bound workspace command preparation deadline elapsed",
             ));

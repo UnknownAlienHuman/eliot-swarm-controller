@@ -61,7 +61,6 @@ use tokio::{
 };
 use ulid::Ulid;
 
-const GIT_READ_TIME: Duration = Duration::from_secs(15);
 const GIT_CLEANUP_TIME: Duration = Duration::from_secs(2);
 const PRIVATE_REMOTE: &str = "eliot-approved";
 
@@ -990,9 +989,7 @@ fn native_endpoint_argument(endpoint: &str) -> Result<String> {
 }
 
 async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Repository> {
-    let repo = WorkspaceGit::new()?
-        .repository(checkout, Instant::now() + GIT_READ_TIME)
-        .await?;
+    let repo = WorkspaceGit::new()?.repository(checkout, None).await?;
     let (canonical_checkout, canonical_common) = repo.checkout_and_common()?;
     if canonical_checkout != checkout || canonical_common != common_dir {
         return Err(Error::new(
@@ -1003,13 +1000,8 @@ async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Reposito
     Ok(repo)
 }
 
-async fn read_git_line(
-    git: &GitProbe,
-    root: &Path,
-    args: &[&str],
-    deadline: Instant,
-) -> Result<String> {
-    let output = git.workspace_command(root, args, deadline).await?;
+async fn read_git_line(git: &GitProbe, root: &Path, args: &[&str]) -> Result<String> {
+    let output = git.workspace_command(root, args, None).await?;
     if output.code != 0 {
         return Err(Error::new(
             ErrorCode::Unavailable,
@@ -1037,19 +1029,14 @@ fn one_line(bytes: &[u8]) -> Result<String> {
     Ok(value.to_owned())
 }
 
-async fn read_config_values(
-    git: &GitProbe,
-    repo: &Repository,
-    key: &str,
-    deadline: Instant,
-) -> Result<Vec<String>> {
+async fn read_config_values(git: &GitProbe, repo: &Repository, key: &str) -> Result<Vec<String>> {
     let args = ["config", "--local", "--null", "--get-all", key];
     let binding = GitBinding {
         git_dir: &repo.git_dir,
         common_dir: &repo.common_dir,
     };
     let output = git
-        .workspace_command_bound(&repo.root, &args, binding, deadline)
+        .workspace_command_bound(&repo.root, &args, binding, None)
         .await?;
     if output.code == 1 && output.stdout.is_empty() {
         return Ok(Vec::new());
@@ -1098,10 +1085,9 @@ async fn verify_remote_configuration(
 ) -> Result<()> {
     let fetch_key = format!("remote.{remote}.url");
     let push_key = format!("remote.{remote}.pushurl");
-    let deadline = Instant::now() + GIT_READ_TIME;
-    let fetch_urls = read_config_values(git, repo, &fetch_key, deadline).await?;
+    let fetch_urls = read_config_values(git, repo, &fetch_key).await?;
     // Read pushurls independently; a push endpoint is never a fetch fallback.
-    let _push_urls = read_config_values(git, repo, &push_key, deadline).await?;
+    let _push_urls = read_config_values(git, repo, &push_key).await?;
     if fetch_urls.len() != 1 || fetch_urls[0] != approved_endpoint {
         return Err(Error::new(
             ErrorCode::NotAllowed,
@@ -1117,7 +1103,7 @@ async fn verify_remote_configuration(
             &repo.root,
             &["remote", "get-url", "--all", remote],
             binding,
-            deadline,
+            None,
         )
         .await?;
     if effective.code != 0 {
@@ -1164,7 +1150,6 @@ async fn read_tracking_ref(
     repo: &Repository,
     tracking_ref: &str,
 ) -> Result<Option<String>> {
-    let deadline = Instant::now() + GIT_READ_TIME;
     let binding = GitBinding {
         git_dir: &repo.git_dir,
         common_dir: &repo.common_dir,
@@ -1174,7 +1159,7 @@ async fn read_tracking_ref(
             &repo.root,
             &["symbolic-ref", "--quiet", tracking_ref],
             binding,
-            deadline,
+            None,
         )
         .await?;
     if symbolic.code == 0 {
@@ -1194,7 +1179,7 @@ async fn read_tracking_ref(
             &repo.root,
             &["rev-parse", "--verify", "--quiet", tracking_ref],
             binding,
-            deadline,
+            None,
         )
         .await?;
     match output.code {
@@ -1774,7 +1759,7 @@ async fn git_toolchain(git: &GitProbe, repo: &Repository) -> Result<GitToolchain
         common_dir: &repo.common_dir,
     };
     let prepared = git
-        .prepare_workspace_command(&repo.root, &[], binding, Instant::now() + GIT_READ_TIME)
+        .prepare_workspace_command(&repo.root, &[], binding, None)
         .await?;
     let program = PathBuf::from(prepared.as_std().get_program());
     if !program.is_absolute() {
@@ -1783,12 +1768,7 @@ async fn git_toolchain(git: &GitProbe, repo: &Repository) -> Result<GitToolchain
     let program = fs::canonicalize(program)
         .map_err(|_| unavailable("selected Git executable cannot be resolved"))?;
     let exec_path = git
-        .workspace_command_bound(
-            &repo.root,
-            &["--exec-path"],
-            binding,
-            Instant::now() + GIT_READ_TIME,
-        )
+        .workspace_command_bound(&repo.root, &["--exec-path"], binding, None)
         .await?;
     if exec_path.code != 0 {
         return Err(unavailable("selected Git exec path cannot be read"));
@@ -2375,22 +2355,14 @@ pub(crate) async fn run_cleanup_transport(
     let native = native_endpoint_argument(endpoint)?;
     let git = GitProbe::new()?;
     let checkout = canonical_root(checkout)?;
-    let read_deadline = deadline.min(Instant::now() + GIT_READ_TIME);
     let git_dir = canonical_root(
-        &read_git_line(
-            &git,
-            &checkout,
-            &["rev-parse", "--absolute-git-dir"],
-            read_deadline,
-        )
-        .await?,
+        &read_git_line(&git, &checkout, &["rev-parse", "--absolute-git-dir"]).await?,
     )?;
     let common_dir = canonical_root(
         &read_git_line(
             &git,
             &checkout,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            read_deadline,
         )
         .await?,
     )?;

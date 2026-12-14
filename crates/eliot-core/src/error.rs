@@ -681,6 +681,41 @@ error_codes! {
     WriteFailed => "write_failed",
 }
 
+impl ErrorCode {
+    /// Can a controller try again with the same inputs? Only explicit refusals
+    /// stop recovery. Unknown codes, including those from a newer peer, retry.
+    /// This never authorizes repeating an effect whose outcome is unknown.
+    pub fn is_transient(&self) -> bool {
+        !matches!(
+            self,
+            Self::BadState
+                | Self::BriefRequiresInclude
+                | Self::Conflict
+                | Self::FrameTooLarge
+                | Self::HandedOff
+                | Self::IdConflict
+                | Self::IdExpired
+                | Self::IdentityChanged
+                | Self::Invalid
+                | Self::ModelOutsideLaunchBounds
+                | Self::NotAllowed
+                | Self::NotFound
+                | Self::OutputTooLarge
+                | Self::ProfileError
+                | Self::SecretInPayload
+                | Self::SourceIntegrity
+                | Self::StaleAssignment
+                | Self::StaleGeneration
+                | Self::StaleItem
+                | Self::StaleRevision
+                | Self::StaleSubject
+                | Self::TransitionNotAllowed
+                | Self::Unsupported
+                | Self::VersionConflict
+        )
+    }
+}
+
 impl Display for ErrorCode {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())

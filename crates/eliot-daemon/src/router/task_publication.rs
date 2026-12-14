@@ -628,13 +628,8 @@ impl Router {
         error: Error,
     ) -> Result<PublicationExit> {
         let error = self.publication_error(task, error);
-        let reason = match publication_wait_reason(&error) {
-            Some(reason) => reason,
-            // The Store rechecks that this FIFO head still lacks a valid Candidate.
-            None if attempted.is_none() && error.code == ErrorCode::StaleSubject => {
-                "integration_preflight"
-            }
-            None => return Ok(PublicationExit::Waiting),
+        let Some(reason) = publication_wait_reason(&error) else {
+            return Ok(PublicationExit::Waiting);
         };
         let Some(events) = self
             .inner
@@ -1204,25 +1199,13 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
 
 // None leaves the current head or Step eligible for periodic recovery.
 fn publication_wait_reason(error: &Error) -> Option<&'static str> {
-    let refusal = matches!(
-        error.code,
-        ErrorCode::Invalid
-            | ErrorCode::NotAllowed
-            | ErrorCode::SourceIntegrity
-            | ErrorCode::Unsupported
-            | ErrorCode::OutputTooLarge
-    );
     Some(match error.failure_where.as_deref() {
+        // Remote waits retain their automatic probe without blocking the Task.
         _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
         Some("publication.origin.read" | "publication.hardened.unreadable") => {
             "integration_origin_unreadable"
         }
-        // Registration and helper resolution also perform fallible local IO.
-        Some("publication.target.registration" | "publication.target.helper")
-            if !refusal && !matches!(error.code, ErrorCode::StaleSubject | ErrorCode::NotFound) =>
-        {
-            return None;
-        }
+        _ if error.code.is_transient() => return None,
         Some("publication.admission.workflow") => "integration_workflow_changed",
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
@@ -1247,8 +1230,7 @@ fn publication_wait_reason(error: &Error) -> Option<&'static str> {
             | "publication.target.configuration"
             | "publication.target.helper",
         ) => "integration_target_configuration",
-        _ if refusal => "integration_preflight",
-        _ => return None,
+        _ => "integration_preflight",
     })
 }
 

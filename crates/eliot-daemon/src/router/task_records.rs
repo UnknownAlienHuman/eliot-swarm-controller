@@ -1229,7 +1229,7 @@ impl Router {
     pub(super) async fn drive_task_result(
         &self,
         task_id: &str,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let (scan_writer, remote, superseded, submission, work, retry) = {
             let mut store = self.inner.store.lock().await;
@@ -1303,28 +1303,7 @@ impl Router {
                 // Returning from a successful Result dispatch requeues the Task.
                 // Leave done_seq untouched and reload the scoped submission on
                 // that pass, even if no further progress event arrives.
-                Err(error)
-                    if matches!(
-                        error.code,
-                        ErrorCode::Unavailable
-                            | ErrorCode::Busy
-                            | ErrorCode::Timeout
-                            | ErrorCode::PlatformIo
-                            | ErrorCode::ReadbackUnavailable
-                            | ErrorCode::CustodyUnproven
-                            | ErrorCode::ProcessCustodyUnknown
-                            | ErrorCode::ProcessCustodyUnproven
-                            | ErrorCode::ProcessObservation
-                            | ErrorCode::GitCleanupUnconfirmed
-                            | ErrorCode::GitLeafFenceUnavailable
-                    ) =>
-                {
-                    tokio::select! {
-                        _ = shutdown.wait_for(|stopping| *stopping) => {},
-                        _ = tokio::time::sleep_until(tokio::time::Instant::now() + std::time::Duration::from_secs(2)) => {},
-                    }
-                    return Ok(());
-                }
+                Err(error) if error.code.is_transient() => return Ok(()),
                 Err(error) => TaskDoneObservation::Rejected {
                     detail: self.safe_task_check_error(&error),
                     code: error.code,

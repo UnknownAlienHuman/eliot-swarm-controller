@@ -219,15 +219,9 @@ impl Router {
                     });
                 }
                 Err(error) => {
-                    retry |= match &error.code {
-                        // Quiesce refused this RPC, but the same bound action
-                        // can still be admitted after the daemon reopens.
-                        ErrorCode::DaemonUpdateInProgress => true,
-                        ErrorCode::IdConflict | ErrorCode::IdExpired => false,
-                        code => {
-                            !eliot_core::is_deterministic_pre_admission_rejection(code.as_str())
-                        }
-                    };
+                    // Update quiesce is transient. Recovery reads the same
+                    // decision ID before retrying admission after reopen.
+                    retry |= error.code.is_transient();
                     result.failed.push(failed_error(item, mutation_id, error));
                 }
             }

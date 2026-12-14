@@ -713,14 +713,14 @@ impl Router {
             Some(next) => LaunchRetry::Moved(next.scope.clone()),
             None => LaunchRetry::Continue,
         };
+        let transient = error.code.is_transient();
         let rejected = wait.is_none()
+            && !transient
             && eliot_core::is_deterministic_pre_admission_rejection(error.code.as_str());
         let reason = wait.unwrap_or_else(|| {
             let (changed_by, scope) = match error.code {
                 _ if rejected => ("caller", "launch"),
-                ErrorCode::WorkspaceUnavailable
-                | ErrorCode::SourceIntegrity
-                | ErrorCode::ProfileError => ("owner", "launch"),
+                _ if !transient => ("owner", "launch"),
                 ErrorCode::AuthRequired | ErrorCode::ProviderRouteWithheld => {
                     ("automatic", "provider.hold_cleared")
                 }
