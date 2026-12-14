@@ -90,7 +90,7 @@ Context-note cursor подтверждает обработку факта по�
 - `swarm maintenance run` applies the bounded retention pass now and reports pruned counts (owner only).
 - Store retention cadence does not require a full private Git collection. P7b3 keeps work-truth GC under its existing owner and exclusive lane, with threshold-based explicit Git maintenance and a bounded cadence; no-detach keeps that lane tied to the actual process. Its maintenance invocation must override the normal gc.auto=0 suppression deliberately, while ordinary Git calls keep it. Object expiry respects retained refs and recovery obligations; an empty SQLite retention pass does not itself justify gc --prune=now.
 - `swarm store retention-preview` estimates retention effects from a read-only snapshot; `swarm store compact` rebuilds the Store offline with the daemon stopped (owner only).
-- Диск: доля свободного места ниже 5 % даёт предупреждение, а не универсальный запрет запуска на большом томе. Новые claim закрываются при свободном месте ниже настроенного `disk_reserve_mb` (стартово 256 МиБ) или невозможности принять обязательную запись/подготовить worktree. Настройка задаётся владельцем; ошибки фактической записи всегда обрабатываются по Store-контракту. WIP-коммит делается только по протоколу остановки поколения ([daemon.md](daemon.md), раздел 3), а не на каждом turn\_end; отката хода в целевой модели нет ([task-controller.md](task-controller.md), «Ход работы»).
+- Диск: доля свободного места ниже 5 % даёт предупреждение, а не универсальный запрет запуска на большом томе. Новые claim закрываются при свободном месте ниже настроенного `disk_reserve_mb` (стартово 256 МиБ) или невозможности принять обязательную запись/подготовить worktree. Настройка задаётся владельцем; ошибки фактической записи всегда обрабатываются по Store-контракту. Workspace сохраняет WIP после подтверждённой остановки поколения ([daemon.md](daemon.md), раздел 3) и при обнаружении несохранённых изменений перед уборкой terminal Task. Отката хода в целевой модели нет ([task-controller.md](task-controller.md), «Ход работы»).
 - Если запись Store не проходит из-за полного диска/IO error, dispatch закрывается; принятая Task не продолжает запуск новых side effects. Известные local Runtime можно best-effort физически остановить; если `task.stop` не получил durable Store commit, клиент получает `degraded/unavailable`, а не подтверждение принятого stop. После освобождения места Swarm сверяет SQLite, control.log/runtime journal и Git, прежде чем открывать dispatch. Секреты, команды или состояние задач не удаляются автоматически ради продолжения работы.
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
@@ -163,11 +163,23 @@ rechecks the checkout's content and pinned history under the repository write
 reservation, then uses Git's normal non-force removal. On restart, a removal
 that reached no native removal dispatch releases its reservation for retry.
 
-On Windows, Task whole-worktree cleanup uses the same tagged-cache and
-index/HEAD proof inside its journaled removal step. It verifies the generated
-task card and tracked or archived-WIP content, clears only admitted caches,
-then prepares normal Git removal; other untracked or ignored files still
-block.
+On Windows, Task whole-worktree cleanup checks the cache tag, index and HEAD,
+then compares two snapshots of names and file identities. It unlinks only
+the pinned names inside the approved cache. Cargo hard links can have other
+names outside the cache. Those names and their file attributes survive.
+
+For a done or cancelled Task with confirmed writer exit, cleanup checks the
+generated card and the archived checkout. If tracked or untracked edits lack
+coverage before the cleanup Gate, the same private-index capture and secret
+scan used at Stop can preserve them. The planned Step records the additional
+`removal_wip` before creating `refs/swarm/wip/<commit>`. A retry carries that
+proof forward. The original archive and Stop receipt stay unchanged.
+
+Clean checkouts use normal Git removal. For covered edits, cleanup moves the
+checkout aside and verifies the staged copy again before forced removal.
+Each index entry must match the parent or WIP, and the files must match the
+WIP. A third staged version, edited card, ignored files outside admitted
+caches, failed scan or uncertain custody keeps the checkout for inspection.
 
 Commits reachable only from worktree-private Git refs such as
 `refs/worktree/*` remain outside retention.
@@ -234,7 +246,7 @@ Worktree-private refs, unverified work, and transferred custody keep the
 checkout. Removal uses the existing worktree receipt and leaves branch refs
 and Agent history available.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview; P7b1 removes only its periodic discovery, keeping explicit preview and disk-pressure reclamation. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview; P7b1 removes only its periodic discovery, keeping explicit preview and disk-pressure reclamation. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled. Terminal Task cleanup pins cache names in `crates/eliot-daemon/src/platform/script_file.rs:1389,1679,1873`, journals late WIP in `crates/eliot-store/src/task_integration/cleanup.rs:237` and verifies coverage in `crates/eliot-daemon/src/workspace_git.rs:2438` before removal.
 Use [scenario 34](scenarios.md) to check startup and upgrade against `crates/eliot-store/src/schema.rs:215`, `crates/eliot-daemon/src/update_backup.rs:779`, `crates/eliot-daemon/src/work_truth.rs:906` and `crates/eliot-daemon/src/router/restart.rs:432`.
 
 #### Legacy checkpoint recovery

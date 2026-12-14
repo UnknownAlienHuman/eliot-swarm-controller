@@ -4,23 +4,29 @@ use eliot_core::api::is_git_oid;
 const WIP_TIME: Duration = Duration::from_secs(60);
 
 /// Snapshot changed Task files into an attributed commit without changing the
-/// checkout's index, worktree or branch. The caller must hold stop custody and
-/// attach the returned OID to the exact TaskAttempt before handoff or cleanup.
+/// checkout's index, worktree or branch. The caller must prove writer exit and
+/// journal the returned OID on this Attempt's Stop or cleanup Step.
 pub(crate) async fn prepare_task_wip(
-    scope: &CommandScope,
-    input: &WorkspacePreparationInput,
+    workspace: &TaskWorkspaceCustody,
     (expected_branch, bound): (String, bool),
-    scan_base: &str,
     data_root: &Path,
     policy: Arc<SecretPolicy>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Option<eliot_store::TaskWip>> {
+    let scope = &workspace.scope;
+    let input = workspace
+        .preparation
+        .as_ref()
+        .ok_or_else(wip_identity_changed)?;
+    let scan_base = workspace
+        .comparison_base()
+        .ok_or_else(wip_identity_changed)?;
     scope.validate()?;
     if input.requested_branch != expected_branch
         || !task_workspace_path_matches(
             data_root,
             scope,
-            eliot_core::AttemptRole::Executor,
+            workspace.attempt.role,
             &input.worktree_path,
             bound,
         )

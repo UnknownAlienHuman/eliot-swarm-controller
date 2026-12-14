@@ -240,7 +240,7 @@ impl WorkspaceManager {
                 }
             }
         };
-        let branch_tip = cleanup_branch_tip(step, &tip);
+        let branch_tip = step.branch_tip(&tip);
         let refs = git.refs(deadline).await?;
         let mutation = match step.effect {
             Effect::RemoveRemoteBranch => return Err(identity_changed()),
@@ -290,10 +290,32 @@ impl WorkspaceManager {
                 &self.inner.data_root,
                 Path::new(&git.preparation.worktree_path),
             )?;
-            Some(
-                git.preflight_removal(self, step, branch_tip, deadline)
-                    .await?,
-            )
+            if let Some(wip) = step.removal_wip() {
+                retain_task_wip(&git.preparation, wip).await?;
+            }
+            match git
+                .preflight_removal(self, step, branch_tip, deadline)
+                .await
+            {
+                Ok(preflight) => Some(preflight),
+                Err(error) if error.code == ErrorCode::Dirty && step.can_capture_removal_wip() => {
+                    let Some(wip) = self.prepare_workspace_wip(workspace, shutdown).await? else {
+                        return Err(error);
+                    };
+                    if wip.parent != branch_tip {
+                        return Err(identity_changed());
+                    }
+                    self.inner
+                        .store
+                        .lock()
+                        .await
+                        .plan_task_cleanup_wip(&step.id, wip)?;
+                    // Re-enter from the durable plan, including after a crash.
+                    // No card, cache or checkout has been removed yet.
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -340,11 +362,7 @@ impl WorkspaceManager {
                     .require_task_cleanup_effect(&step.id)?;
                 Self::remove_task_tagged_caches(caches, deadline).await?;
             }
-            let covered = step
-                .workspace
-                .wip
-                .as_ref()
-                .filter(|wip| branch_tip == wip.parent);
+            let covered = removal_coverage(step, branch_tip);
             if let Some(wip) = covered {
                 // Covered dirt: move aside first so racing writers lose the
                 // path, then verify and delete only the staged copy. Anything
@@ -407,13 +425,7 @@ impl WorkspaceManager {
                 staged_preparation.phase = WorkspacePhase::Removing;
                 let staged_git = TaskCleanupGit::new(staged_preparation, &step.archive_ref)?;
                 let command = staged_git
-                    .prepare_staged_covered_removal(
-                        &step.id,
-                        &tip,
-                        branch_tip,
-                        wip.commit.as_str(),
-                        deadline,
-                    )
+                    .prepare_staged_covered_removal(&step.id, &tip, branch_tip, wip, deadline)
                     .await?;
                 self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
                     .await;
@@ -440,11 +452,7 @@ impl WorkspaceManager {
             self.run_cleanup_git(&step.id, command, transaction.into_bytes(), shutdown)
                 .await;
         } else if step.effect == Effect::RemoveWorktree
-            && let Some(wip) = step
-                .workspace
-                .wip
-                .as_ref()
-                .filter(|wip| branch_tip == wip.parent)
+            && let Some(wip) = removal_coverage(step, branch_tip)
         {
             // Resume: an earlier drive, possibly under a crashed step id,
             // moved the checkout aside; discover the staged copy from Git
@@ -462,13 +470,7 @@ impl WorkspaceManager {
                 staged_preparation.phase = WorkspacePhase::Removing;
                 let staged_git = TaskCleanupGit::new(staged_preparation, &step.archive_ref)?;
                 let command = staged_git
-                    .prepare_staged_covered_removal(
-                        &step.id,
-                        &tip,
-                        branch_tip,
-                        wip.commit.as_str(),
-                        deadline,
-                    )
+                    .prepare_staged_covered_removal(&step.id, &tip, branch_tip, wip, deadline)
                     .await?;
                 self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
                     .await;
@@ -719,7 +721,7 @@ impl TaskCleanupGit {
         step_id: &str,
         tip: &str,
         branch_tip: &str,
-        wip_commit: &str,
+        wip: &TaskWip,
         deadline: Instant,
     ) -> Result<Command> {
         let command = match self
@@ -728,7 +730,7 @@ impl TaskCleanupGit {
                 &self.preparation,
                 branch_tip,
                 &crate::workspace_git::WipCoverage {
-                    commit: wip_commit,
+                    commit: &wip.commit,
                     parent: branch_tip,
                 },
                 deadline,
@@ -749,6 +751,9 @@ impl TaskCleanupGit {
                 return Err(error);
             }
         };
+        if wip.commit != tip {
+            require_task_wip(&self.preparation, wip, branch_tip).await?;
+        }
         self.require_archive(&self.refs(deadline).await?, tip, deadline)
             .await?;
         Ok(command)
@@ -757,6 +762,11 @@ impl TaskCleanupGit {
     async fn retained_tip(&self) -> Result<String> {
         match self.workspace.inspect_retained(&self.preparation).await {
             WorkspaceCreationOutcome::Verified { head, .. } => Ok(head),
+            WorkspaceCreationOutcome::Unknown { code, message, .. }
+                if code == ErrorCode::Unavailable.as_str() =>
+            {
+                Err(problem(ErrorCode::Unavailable, &message))
+            }
             _ => Err(identity_changed()),
         }
     }
@@ -824,17 +834,10 @@ impl TaskCleanupGit {
         tip: &str,
         deadline: Instant,
     ) -> Result<TaskRemovalPreflight> {
-        // The branch tip is the WIP parent exactly when the frozen archive tip
-        // is the WIP commit: the checkout keeps archived dirt by design.
-        let covered = step
-            .workspace
-            .wip
-            .as_ref()
-            .filter(|wip| tip == wip.parent)
-            .map(|wip| crate::workspace_git::WipCoverage {
-                commit: wip.commit.as_str(),
-                parent: tip,
-            });
+        let covered = removal_coverage(step, tip).map(|wip| crate::workspace_git::WipCoverage {
+            commit: wip.commit.as_str(),
+            parent: tip,
+        });
         let preflight = self
             .workspace
             .task_removal_candidates(
@@ -876,24 +879,24 @@ impl TaskCleanupGit {
                 "Task Workspace contains unexpected scratch files",
             ));
         }
-        let definition = step
+        let scope = &step.workspace.scope;
+        let authorized_card = step
             .workspace
             .task_definition
             .as_ref()
-            .ok_or_else(identity_changed)?;
-        let scope = &step.workspace.scope;
-        let authorized_card = crate::work_truth::render_task_definition(
-            &scope.task,
-            step.workspace.attempt.authorized_rev,
-            definition,
-        )?;
+            .map(|definition| {
+                crate::work_truth::render_task_definition(
+                    &scope.task,
+                    step.workspace.attempt.authorized_rev,
+                    definition,
+                )
+            })
+            .transpose()?;
         let parent = Directory::open(&parent)?;
         let bytes = crate::platform::script_file::read(&mut parent.file("task.md")?)?;
-        if !crate::work_truth::matches_workspace_card(
-            &step.workspace,
-            authorized_card.as_bytes(),
-            &bytes,
-        ) && !manager
+        if !authorized_card.is_some_and(|card| {
+            crate::work_truth::matches_workspace_card(&step.workspace, card.as_bytes(), &bytes)
+        }) && !manager
             .matches_retained_task_card(&step.workspace, &bytes)
             .await?
         {
@@ -918,7 +921,7 @@ impl TaskCleanupGit {
         require_closed_sender(step)?;
         let deadline = Instant::now() + CLEANUP_TIME;
         let refs = self.refs(deadline).await?;
-        let branch_tip = cleanup_branch_tip(step, tip);
+        let branch_tip = step.branch_tip(tip);
         match step.effect {
             Effect::RemoveRemoteBranch => Err(identity_changed()),
             Effect::Archive
@@ -974,12 +977,10 @@ fn require_closed_sender(step: &TaskCleanupStep) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_branch_tip<'a>(step: &'a TaskCleanupStep, archive_tip: &'a str) -> &'a str {
-    step.workspace
-        .wip
-        .as_ref()
-        .filter(|wip| wip.commit == archive_tip)
-        .map_or(archive_tip, |wip| wip.parent.as_str())
+fn removal_coverage<'a>(step: &'a TaskCleanupStep, branch_tip: &str) -> Option<&'a TaskWip> {
+    step.removal_wip()
+        .or(step.workspace.wip.as_ref())
+        .filter(|wip| wip.parent == branch_tip)
 }
 
 /// Staged sibling for covered worktree removal, named from the step id so

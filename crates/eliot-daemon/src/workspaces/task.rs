@@ -205,10 +205,6 @@ impl WorkspaceManager {
         if !workspace.ready || workspace.attempt.role != eliot_core::AttemptRole::Executor {
             return Ok(None);
         }
-        let input = workspace
-            .preparation
-            .as_ref()
-            .ok_or_else(wip_identity_changed)?;
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
             .await?;
         let (start, retained) = self
@@ -220,20 +216,9 @@ impl WorkspaceManager {
         let wip = if let Some(wip) = retained {
             wip
         } else {
-            let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
-            let Some(wip) = wip::prepare_task_wip(
-                &workspace.scope,
-                input,
-                self.task_workspace_branch(&workspace.scope, workspace.attempt.role)
-                    .await?,
-                workspace
-                    .comparison_base()
-                    .ok_or_else(wip_identity_changed)?,
-                &self.inner.data_root,
-                Arc::new(SecretPolicy::new(secrets)),
-                shutdown.clone(),
-            )
-            .await?
+            let Some(wip) = self
+                .prepare_workspace_wip(workspace, shutdown.clone())
+                .await?
             else {
                 return Ok(None);
             };
@@ -258,6 +243,23 @@ impl WorkspaceManager {
         let preparation = workspace.git_preparation()?;
         retain_task_wip(&preparation, &wip).await?;
         Ok(Some(wip))
+    }
+
+    async fn prepare_workspace_wip(
+        &self,
+        workspace: &TaskWorkspaceCustody,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Option<TaskWip>> {
+        let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
+        wip::prepare_task_wip(
+            workspace,
+            self.task_workspace_branch(&workspace.scope, workspace.attempt.role)
+                .await?,
+            &self.inner.data_root,
+            Arc::new(SecretPolicy::new(secrets)),
+            shutdown,
+        )
+        .await
     }
 
     pub(crate) async fn inspect_task_workspace_result(

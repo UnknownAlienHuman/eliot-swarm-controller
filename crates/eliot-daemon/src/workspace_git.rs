@@ -2084,12 +2084,19 @@ impl WorkspaceGit {
                 ));
             }
             let path = root.join(relative);
-            let metadata = fs::symlink_metadata(&path).map_err(|_| {
-                problem(
-                    ErrorCode::Unavailable,
-                    "tracked scratch preflight metadata is unavailable",
-                )
-            })?;
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                // A deletion recorded in the WIP has no live file to alias.
+                Err(error) if covered.is_some() && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(_) => {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        "tracked scratch preflight metadata is unavailable",
+                    ));
+                }
+            };
             if metadata.file_type().is_file() {
                 // Canonical file names also prevent case aliases of clean tracked
                 // files on Windows from becoming scratch deletion candidates.
@@ -2104,7 +2111,14 @@ impl WorkspaceGit {
                     "scratch preflight deadline elapsed",
                 ));
             }
-            let path = destination_path(&path_text(&root.join(relative))?)?;
+            // The handle-relative cache scan checks every component and pins
+            // every entry twice. Avoid canonicalizing each Cargo output and
+            // all its ancestors individually within the Git deadline.
+            let candidate = root.join(relative);
+            if cache_roots.iter().any(|dir| candidate.starts_with(dir)) {
+                continue;
+            }
+            let path = destination_path(&path_text(&candidate)?)?;
             if path == *root || !path.starts_with(root) {
                 return Err(problem(
                     ErrorCode::NotAllowed,
@@ -2124,12 +2138,6 @@ impl WorkspaceGit {
                 ));
             }
             if tracked.contains(&path) {
-                continue;
-            }
-            if cache_roots
-                .iter()
-                .any(|directory| path.starts_with(directory))
-            {
                 continue;
             }
             if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
@@ -2189,7 +2197,7 @@ impl WorkspaceGit {
         match covered {
             None => self.require_tracked_clean(subject, deadline).await,
             Some(coverage) => {
-                self.require_tracked_covered_by_wip(subject, coverage, cache_roots, deadline)
+                self.require_tracked_covered_by_wip(subject, coverage, Some(cache_roots), deadline)
                     .await
             }
         }
@@ -2422,15 +2430,16 @@ impl WorkspaceGit {
         Ok(caches)
     }
 
-    /// Prove the checkout matches a scanned stop-time WIP commit: the real
-    /// index still equals the parent (no staged post-capture changes) and
+    /// Each index entry must be preserved by the parent or the scanned WIP.
+    /// A partially staged file can contain a third version. Keep it unless
+    /// its index entry matches one of those commits. Separately prove that
     /// every worktree file matches the WIP tree except the generated card
-    /// and verified untracked caches. Final removal allows no caches.
+    /// and verified untracked caches. Final removal allows neither exception.
     async fn require_tracked_covered_by_wip(
         &self,
         subject: &Subject,
         coverage: &WipCoverage<'_>,
-        cache_roots: &[PathBuf],
+        preflight_caches: Option<&[PathBuf]>,
         deadline: Instant,
     ) -> Result<()> {
         if !is_git_oid(coverage.commit) || !is_git_oid(coverage.parent) {
@@ -2440,27 +2449,37 @@ impl WorkspaceGit {
             ));
         }
         let root = &subject.target.root;
-        let staged = self
-            .git
-            .workspace_command(
-                root,
-                &["diff", "--cached", "--quiet", coverage.parent, "--"],
-                deadline,
-            )
-            .await?;
-        match staged.code {
-            0 => {}
-            1 => {
-                return Err(problem(
-                    ErrorCode::Dirty,
-                    "Task Workspace has staged changes outside the archived WIP",
-                ));
+        let mut staged = BTreeSet::new();
+        for tree in [coverage.parent, coverage.commit] {
+            let paths = self
+                .read(
+                    root,
+                    &[
+                        "diff",
+                        "--cached",
+                        "--name-only",
+                        "--no-renames",
+                        "--ignore-submodules=none",
+                        "-z",
+                        tree,
+                        "--",
+                    ],
+                    deadline,
+                )
+                .await?;
+            if paths.is_empty() {
+                break;
             }
-            _ => {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "staged WIP coverage could not be verified",
-                ));
+            for path in paths
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+            {
+                if !staged.insert(path.to_vec()) {
+                    return Err(problem(
+                        ErrorCode::Dirty,
+                        "Task Workspace has staged changes outside the archived WIP",
+                    ));
+                }
             }
         }
         let index = WipCheckIndex::create(&subject.source.git_dir)?;
@@ -2519,17 +2538,18 @@ impl WorkspaceGit {
                     "WIP coverage status is malformed",
                 ));
             };
-            if record.starts_with(b"?? ")
-                && !cache_roots.is_empty()
+            if let Some(cache_roots) = preflight_caches
+                && record.starts_with(b"?? ")
                 && let Ok(relative) = std::str::from_utf8(&record[3..])
                 && let Ok(relative) = scratch_relative(relative)
-                && cache_roots
-                    .iter()
-                    .any(|dir| root.join(&relative).starts_with(dir))
+                && (is_generated_task_card(&record[3..])
+                    || cache_roots
+                        .iter()
+                        .any(|dir| root.join(&relative).starts_with(dir)))
             {
                 continue;
             }
-            if *worktree != b' ' && !is_generated_task_card(&record[3..]) {
+            if *worktree != b' ' {
                 return Err(problem(
                     ErrorCode::Dirty,
                     "Task Workspace differs from its archived WIP",
@@ -3294,7 +3314,7 @@ impl WorkspaceGit {
         match covered {
             None => self.require_clean(&subject, deadline).await?,
             Some(coverage) => {
-                self.require_tracked_covered_by_wip(&subject, coverage, &[], deadline)
+                self.require_tracked_covered_by_wip(&subject, coverage, None, deadline)
                     .await?;
                 self.require_no_ignored_files(&subject.target.root, deadline)
                     .await?;

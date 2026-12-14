@@ -23,6 +23,10 @@ pub enum TaskCleanupEffect {
 struct CleanupAdmission {
     effect: TaskCleanupEffect,
     workflow_rev: Option<i64>,
+    // A late snapshot supplements the frozen archive. Never rewrite a Stop
+    // receipt or move the archive ref to cover changes found at removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removal_wip: Option<TaskWip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate: Option<CleanupGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +60,30 @@ pub struct TaskCleanupStep {
     pub sender_process: Option<ProcessIdentity>,
     task_rev: i64,
     admission: CleanupAdmission,
+}
+
+impl TaskCleanupStep {
+    /// The Stop WIP is a child of the checked-out tip. A later removal
+    /// snapshot never changes either side of this original archive binding.
+    pub fn branch_tip<'a>(&'a self, archive_tip: &'a str) -> &'a str {
+        self.workspace
+            .wip
+            .as_ref()
+            .filter(|wip| wip.commit == archive_tip)
+            .map_or(archive_tip, |wip| wip.parent.as_str())
+    }
+
+    pub fn can_capture_removal_wip(&self) -> bool {
+        self.effect == TaskCleanupEffect::RemoveWorktree
+            && !self.reconciling
+            && self.admission.gate.is_none()
+            && self.admission.restart_clean_release.is_none()
+            && self.removal_wip().is_none()
+    }
+
+    pub fn removal_wip(&self) -> Option<&TaskWip> {
+        self.admission.removal_wip.as_ref()
+    }
 }
 
 impl Store {
@@ -120,6 +148,7 @@ impl Store {
                 return Ok(None);
             }
             sync_cleanup_update_wait_tx(tx, &scope, now, false)?;
+            let mut removal_wip = None;
             let inherited_authorization = if let Some(id) = id {
                 let (input, raw): (String, String) = db!(tx.query_row(
                     "SELECT input,admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
@@ -129,7 +158,8 @@ impl Store {
                 if decode_step::<CleanupInput>(&input)?.scope != scope {
                     return Err(cleanup_integrity());
                 }
-                let authorization = decode_step::<CleanupAdmission>(&raw)?.restart_clean_release;
+                let previous = decode_step::<CleanupAdmission>(&raw)?;
+                let authorization = previous.restart_clean_release;
                 // An already sent effect must still be reconciled after revocation.
                 if matches!(state.as_deref(), Some("planned" | "failed"))
                     && let Some(proof) = &authorization
@@ -141,6 +171,8 @@ impl Store {
                 if state.as_deref() != Some("failed") {
                     return Ok(Some(id));
                 }
+                // A prior move can leave the only checkout at a staged path.
+                removal_wip = previous.removal_wip;
                 authorization
             } else {
                 None
@@ -172,6 +204,7 @@ impl Store {
             let admission = CleanupAdmission {
                 effect: TaskCleanupEffect::Archive,
                 workflow_rev: None,
+                removal_wip,
                 gate: None,
                 restart_clean_release,
             };
@@ -197,6 +230,31 @@ impl Store {
     pub fn task_cleanup_step(&self, id: &str) -> Result<TaskCleanupStep> {
         self.ensure_committed_reads()?;
         read_cleanup(&self.connection, id)
+    }
+
+    /// Freeze the scanned WIP before creating its write-once ref. This is
+    /// still a planned removal and grants no permission to delete anything.
+    pub fn plan_task_cleanup_wip(&mut self, id: &str, wip: TaskWip) -> Result<()> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let mut step = read_cleanup(tx, id)?;
+            let workspace = &step.workspace;
+            if !step.can_capture_removal_wip()
+                || step.tip != step.archive_tip
+                || step.tip.as_deref().map(|tip| step.branch_tip(tip)) != Some(&wip.parent)
+                || workspace.comparison_base() != Some(&wip.scan.base)
+                || !is_git_oid(&wip.commit)
+                || !is_git_oid(&wip.scan.tree)
+                || wip.scan.tip != wip.commit
+                || wip.parent == wip.commit
+            {
+                return Err(cleanup_integrity());
+            }
+            require_cleanup_workspace_tx(tx, &step, false)?;
+            require_cleanup_writers_closed(tx, &step)?;
+            step.admission.removal_wip = Some(wip);
+            retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])
+        })
     }
 
     pub fn begin_task_cleanup_effect(

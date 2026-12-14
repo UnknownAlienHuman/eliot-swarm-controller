@@ -1269,7 +1269,7 @@ pub(crate) struct CacheTreeSnapshot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CleanupTreeAccess {
     Exclusive,
-    Guarded,
+    TaskCache,
     Measure,
 }
 
@@ -1346,7 +1346,6 @@ impl CleanupTree {
             false,
             CleanupTreeAccess::Exclusive,
             None,
-            false,
         )
     }
 
@@ -1365,7 +1364,6 @@ impl CleanupTree {
             false,
             CleanupTreeAccess::Exclusive,
             Some(identity),
-            false,
         )
     }
 
@@ -1383,7 +1381,6 @@ impl CleanupTree {
             true,
             CleanupTreeAccess::Exclusive,
             None,
-            false,
         )
     }
 
@@ -1401,9 +1398,8 @@ impl CleanupTree {
             false,
             None,
             true,
-            CleanupTreeAccess::Guarded,
+            CleanupTreeAccess::TaskCache,
             None,
-            true,
         )
     }
 
@@ -1433,7 +1429,6 @@ impl CleanupTree {
             false,
             CleanupTreeAccess::Exclusive,
             None,
-            false,
         )
     }
 
@@ -1452,7 +1447,6 @@ impl CleanupTree {
             true,
             CleanupTreeAccess::Measure,
             None,
-            false,
         )?;
         if tree.identity != expected_identity {
             return Err(Error::new(
@@ -1482,7 +1476,6 @@ impl CleanupTree {
         cache: bool,
         access: CleanupTreeAccess,
         chat_identity: Option<&str>,
-        capture_cache_snapshot: bool,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -1536,7 +1529,7 @@ impl CleanupTree {
         } else {
             None
         };
-        let cache_snapshot = if capture_cache_snapshot {
+        let cache_snapshot = if access == CleanupTreeAccess::TaskCache {
             let (_, tag) = cache_tag.as_ref().ok_or_else(refused)?;
             let tag_identity =
                 serde_json::to_string(&eliot_plugin::file_identity(tag).map_err(io)?)
@@ -1683,8 +1676,15 @@ impl CleanupTree {
             } else {
                 None
             };
-            let child = open_tree_entry(directory, &name, is_dir, self.access)
-                .map_err(cleanup_open_error)?;
+            // Pin each screened Task cache name independently. A data-read
+            // handle can conflict with DELETE on another Cargo link. The
+            // delete-only open denies rename and needs no access to its data.
+            let child = if self.access == CleanupTreeAccess::TaskCache && !is_dir {
+                native::open_cleanup_alias(directory, &name)
+            } else {
+                open_tree_entry(directory, &name, is_dir, self.access)
+            }
+            .map_err(cleanup_open_error)?;
             if let Some(snapshot) = self.cache_snapshot.as_mut() {
                 let identity =
                     serde_json::to_string(&eliot_plugin::file_identity(&child).map_err(io)?)
@@ -1738,7 +1738,7 @@ impl CleanupTree {
             } else {
                 let len = cleanup_file_size(&child)?;
                 let count = native::links(&child).map_err(cleanup_open_error)?;
-                let entry = if count == 1 {
+                let entry = if count == 1 || self.access == CleanupTreeAccess::TaskCache {
                     CleanupEntry::Plain(child, len)
                 } else if let Some((links, relative)) =
                     links.as_deref_mut().zip(child_relative.as_deref())
@@ -1782,7 +1782,7 @@ impl CleanupTree {
         success_bytes: Option<u64>,
     ) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0u64;
-        let delete = if self.access == CleanupTreeAccess::Guarded {
+        let delete = if self.access == CleanupTreeAccess::TaskCache {
             native::delete_guarded_entry
         } else {
             native::delete_cleanup_entry
@@ -1870,7 +1870,9 @@ impl CleanupTree {
                             ));
                         }
                     };
-                    if metadata.is_file() {
+                    // Guarded Task caches use POSIX disposition on the pinned
+                    // name only. Neither data nor shared attributes are changed.
+                    if metadata.is_file() && self.access != CleanupTreeAccess::TaskCache {
                         let links = match native::links(&file) {
                             Ok(links) => links,
                             Err(_) => {
@@ -1936,7 +1938,7 @@ fn open_tree_entry(
     match access {
         CleanupTreeAccess::Measure => native::open_measure(parent, name, directory),
         CleanupTreeAccess::Exclusive => native::open_cleanup(parent, name, directory),
-        CleanupTreeAccess::Guarded => native::open_guarded_tree_entry(parent, name, directory),
+        CleanupTreeAccess::TaskCache => native::open_guarded_tree_entry(parent, name, directory),
     }
 }
 
