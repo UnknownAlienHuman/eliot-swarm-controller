@@ -89,34 +89,77 @@ impl Router {
         self.signal_progress();
     }
 
-    pub(crate) async fn reconcile_git_integrations(&self, common_dir: Option<&str>) -> Result<()> {
-        let _guard = self.inner.integration_cleanup.lock().await;
+    pub(crate) async fn reconcile_git_integrations(&self, common_dir: Option<&str>) {
         let commands = self
             .inner
             .store
             .lock()
             .await
-            .recoverable_integration_commands(common_dir)?;
+            .recoverable_integration_commands(common_dir);
         let policy = self.secret_policy_snapshot();
-        for id in commands {
-            if crate::git_integration::reconcile(
-                &self.inner.store,
-                &self.inner.data_root,
-                &id,
-                &policy,
-            )
-            .await?
-            {
-                self.signal_progress();
+        let commands = match commands {
+            Ok(commands) => commands,
+            Err(error) => {
                 crate::logging::record(
                     &policy,
-                    "git.integrate.cleanup_recovered",
-                    &[("command", &id)],
-                    None,
+                    "git.integrate.cleanup_store_failed",
+                    &[],
+                    Some(&error),
+                );
+                return;
+            }
+        };
+        let mut cleanups = tokio::task::JoinSet::new();
+        for id in commands {
+            let router = self.clone();
+            let policy = policy.clone();
+            cleanups.spawn(async move {
+                // Boot and a new integration may observe the same retained
+                // scratch. Serialize only that record and reread under the lock.
+                let lane = router
+                    .inner
+                    .workspaces
+                    .check_lock(&format!(".git-integrate/{id}"));
+                let _guard = lane.lock().await;
+                match crate::git_integration::reconcile(
+                    &router.inner.store,
+                    &router.inner.data_root,
+                    &id,
+                    &policy,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        router.inner.integration_cleaned.notify_waiters();
+                        router.signal_progress();
+                        crate::logging::record(
+                            &policy,
+                            "git.integrate.cleanup_recovered",
+                            &[("command", &id)],
+                            None,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) => crate::logging::record(
+                        &policy,
+                        "git.integrate.cleanup_store_failed",
+                        &[("command", &id)],
+                        Some(&error),
+                    ),
+                }
+            });
+        }
+        while let Some(result) = cleanups.join_next().await {
+            if let Err(error) = result {
+                let error = Error::new(ErrorCode::Internal, error.to_string());
+                crate::logging::record(
+                    &policy,
+                    "git.integrate.cleanup_task_failed",
+                    &[],
+                    Some(&error),
                 );
             }
         }
-        Ok(())
     }
 
     /// Execute a dispatched `git.fetch` against its registration and settle

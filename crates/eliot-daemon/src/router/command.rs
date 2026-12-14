@@ -450,6 +450,11 @@ impl Router {
                     return Err(());
                 }
             }
+            // Retry retained cleanup once in the admitted command's worker.
+            // Only Store can release the repository fence, including after
+            // an unknown ref update.
+            self.reconcile_git_integrations(Some(&frozen.common_dir))
+                .await;
             return Ok(Some(registration));
         }
         if command.verb != "git.fetch" {
@@ -1152,6 +1157,9 @@ impl Router {
             if !self.wait_for_disk_reserve(id, command).await {
                 return None;
             }
+            // Scratch settlement does not change the original command or
+            // emit a terminal event. Subscribe before checking the fence.
+            let cleaned = self.inner.integration_cleaned.notified();
             let change = {
                 let mut store = self.inner.store.lock().await;
                 // Rule actions commit directly, outside the RPC FIFO. Keep
@@ -1329,11 +1337,17 @@ impl Router {
                 Ok((dispatched, _)) if dispatched.command.state == CommandState::Queued => {
                     let target = dispatched.command.target;
                     let generation = dispatched.command.generation;
-                    if !self
-                        .wait_for_queue_release(id, receiver, target, generation)
-                        .await
-                    {
-                        return None;
+                    let repository_write =
+                        dispatched.command.outcome.as_ref().is_some_and(|outcome| {
+                            outcome["cause"] == "same_repository_write_pending"
+                        });
+                    tokio::select! {
+                        _ = cleaned, if repository_write => {}
+                        released = self.wait_for_queue_release(id, receiver, target, generation) => {
+                            if !released {
+                                return None;
+                            }
+                        }
                     }
                 }
                 Ok((dispatched, true)) => return Some(dispatched),

@@ -716,7 +716,6 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_recovery::Reconcile {
         store: Arc::clone(&store),
@@ -1009,6 +1008,12 @@ async fn spawn_workers(
     // Owned by supervision; its abort-on-drop runs before the IPC listener
     // closes because the struct declares this field ahead of the listener.
     let mut capacity_recheck = JoinSet::new();
+    // Retained scratch is fenced by Store at dispatch. It is not boot
+    // evidence and must not delay IPC, restart coverage or other recovery.
+    let scratch_router = router.clone();
+    capacity_recheck.spawn(async move {
+        scratch_router.reconcile_git_integrations(None).await;
+    });
     let owner_router = router.clone();
     let mut owner_coverage = restart_ready.subscribe();
     let (owner_inventory, owner_ready) = tokio::sync::oneshot::channel();

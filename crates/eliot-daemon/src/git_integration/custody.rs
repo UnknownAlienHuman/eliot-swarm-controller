@@ -199,7 +199,12 @@ pub(crate) async fn reconcile(
 ) -> Result<bool> {
     let retained = store.lock().await.integration_custody(command_id);
     let cleanup = match retained {
-        Ok(Some(record)) => cleanup_scratch(data_root, &record).await,
+        // Git probes interleave async commands with synchronous filesystem
+        // checks and recursive deletion. Yield the daemon worker even on a
+        // slow disk, without detaching removal from its custody guard.
+        Ok(Some(record)) => tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(cleanup_scratch(data_root, &record))
+        }),
         Ok(None) => return Ok(true),
         Err(error) => Err(error),
     };

@@ -926,8 +926,6 @@ impl Router {
             &registration,
         )
         .await?;
-        self.reconcile_git_integrations(Some(&registration.repo_common_dir))
-            .await?;
         let frozen =
             crate::git_integration::freeze(&registration, &definition, caller, timeout_ms).await?;
         request.args = serde_json::to_value(frozen).map_err(|_| {
