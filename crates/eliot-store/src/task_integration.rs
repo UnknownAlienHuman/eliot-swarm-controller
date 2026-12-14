@@ -433,6 +433,58 @@ impl Store {
         })
     }
 
+    /// A follower conflicting even without the speculative stack needs the
+    /// ordinary conflict handoff. Record a terminal local observation, never
+    /// another open repository lease or a speculative OID as the rework base.
+    pub fn reject_conflicting_follower(
+        &mut self,
+        head_id: &str,
+        ticket: i64,
+        candidate: &TaskPublicationCandidate,
+        main: &str,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let head = read_step(tx, head_id)?;
+            let source = &candidate.author;
+            let task = &source.task;
+            let state = load_task_execution_state_on(tx, task)?;
+            if head.phase != IntegrationPhase::MergeTestSending
+                || head.rebuild.is_some()
+                || head.origin_wait_expired
+                || head.candidate.train.is_some()
+                || workflow_asks_owner(tx)?.1
+                || !core::api::is_git_oid(main)
+                || main.len() != candidate.base.len()
+                || main == candidate.base
+                || state.status != TaskStatus::Queued
+                || ticket <= ticket_on(tx, &head.candidate.author.task)?
+                || ticket_on(tx, task)? != ticket
+                || integration_control_pending(tx, &head.candidate.author.task)?
+                || integration_control_pending(tx, task)?
+            {
+                return Ok(None);
+            }
+            let mut transport = head.transport;
+            transport.advertised_oid.clone_from(&candidate.base);
+            transport.validate()?;
+            verify_admission(tx, candidate, &transport)?;
+            let started = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationStarted)?;
+            let id = ulid::Ulid::generate().to_string();
+            db!(tx.execute(
+                "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,outcome,observed_oid,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,'merge_test','failed',?6,?7,'conflict',?8,?9)",
+                params![id,task,source.rev,source.r#gen,transport.common_dir,
+                    encode_json(candidate)?,encode_json(&transport)?,main,now],
+            ));
+            settlement::apply_publication_outcome_tx(tx, &started.state, IntegrationTaskOutcome::Rejected, now)?;
+            set_integration_task_result_tx(tx, task, None)?;
+            insert_task_event(tx, now, "task.step_rejected", task,
+                json!({"task_id":task,"step_id":id,"detail":"merge_test conflict"})).map(Some)
+        })
+    }
+
     pub fn plan_task_integration(
         &mut self,
         id: &str,

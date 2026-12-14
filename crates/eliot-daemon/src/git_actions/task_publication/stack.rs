@@ -11,11 +11,46 @@ impl PublicationGit {
         base: &str,
     ) -> Result<Option<IntegrationRebuildInput>> {
         self.verify_candidate_input(candidate).await?;
+        if candidate.base == base {
+            // The reviewed range may contain multiple commits. Its final
+            // tree is already exact; only the outgoing squash needs one parent.
+            return Ok(Some(IntegrationRebuildInput {
+                base: candidate.base.clone(),
+                tree: candidate.tree.clone(),
+                commit: candidate.commit.clone(),
+                original_patch: None,
+                rebuilt_patch: None,
+            }));
+        }
         if !self.ancestor(&candidate.base, base).await? {
             return Err(not_allowed(
                 "Origin main no longer descends from the checked base",
             ));
         }
+        let Some(tree) = self.merge_tree(candidate, base).await? else {
+            return Ok(None);
+        };
+        let commit = self
+            .commit_tree(&step.id, &tree, base, b"Prepare rebuilt Task candidate\n")
+            .await?;
+        let (original_patch, rebuilt_patch) = tokio::try_join!(
+            self.patch_id(&candidate.base, &candidate.commit),
+            self.patch_id(base, &commit),
+        )?;
+        Ok(Some(IntegrationRebuildInput {
+            base: base.to_owned(),
+            tree,
+            commit,
+            original_patch,
+            rebuilt_patch,
+        }))
+    }
+
+    pub(crate) async fn merge_tree(
+        &self,
+        candidate: &TaskPublicationCandidate,
+        base: &str,
+    ) -> Result<Option<String>> {
         let merge_base = format!("--merge-base={}", candidate.base);
         let result = self
             .run(&[
@@ -34,20 +69,7 @@ impl PublicationGit {
         if !is_git_oid(&tree) {
             return Err(unavailable("Git rebuild returned an invalid tree"));
         }
-        let commit = self
-            .commit_tree(&step.id, &tree, base, b"Prepare rebuilt Task candidate\n")
-            .await?;
-        let (original_patch, rebuilt_patch) = tokio::try_join!(
-            self.patch_id(&candidate.base, &candidate.commit),
-            self.patch_id(base, &commit),
-        )?;
-        Ok(Some(IntegrationRebuildInput {
-            base: base.to_owned(),
-            tree,
-            commit,
-            original_patch,
-            rebuilt_patch,
-        }))
+        Ok(Some(tree))
     }
 
     pub(crate) async fn squash_member(
@@ -58,17 +80,12 @@ impl PublicationGit {
         prose: (TaskDefinition, Option<String>, Vec<String>),
         policy: &SecretPolicy,
     ) -> Result<(String, usize)> {
-        if !is_git_oid(&rebuilt.base)
-            || !is_git_oid(&rebuilt.tree)
-            || !is_git_oid(&rebuilt.commit)
-            || rebuilt.base == rebuilt.commit
-            || self.commit_tree_oid(&rebuilt.commit).await? != rebuilt.tree
-            || self.commit_parent_oid(&rebuilt.commit).await?.as_deref()
-                != Some(rebuilt.base.as_str())
-        {
-            return Err(not_allowed(
-                "Rebuilt Task member differs from its frozen input",
-            ));
+        if candidate.base == rebuilt.base {
+            if candidate.commit != rebuilt.commit || candidate.tree != rebuilt.tree {
+                return Err(not_allowed("Task member differs from its checked range"));
+            }
+        } else {
+            self.verify_rebuild(rebuilt).await?;
         }
         let paths = self.changed_paths(&rebuilt.base, &rebuilt.commit).await?;
         let (definition, done, checks) = prose;
@@ -168,11 +185,19 @@ impl PublicationGit {
         })
     }
 
-    pub(crate) async fn rebuild(
-        &mut self,
-        step: &TaskIntegrationStep,
-        base: &str,
-    ) -> Result<Option<IntegrationRebuildInput>> {
-        self.rebuild_member(step, &step.candidate, base).await
+    pub(crate) async fn verify_rebuild(&self, rebuilt: &IntegrationRebuildInput) -> Result<()> {
+        if !is_git_oid(&rebuilt.base)
+            || !is_git_oid(&rebuilt.tree)
+            || !is_git_oid(&rebuilt.commit)
+            || rebuilt.base == rebuilt.commit
+            || self.commit_tree_oid(&rebuilt.commit).await? != rebuilt.tree
+            || self.commit_parent_oid(&rebuilt.commit).await?.as_deref()
+                != Some(rebuilt.base.as_str())
+        {
+            return Err(not_allowed(
+                "Rebuilt Task member differs from its frozen input",
+            ));
+        }
+        Ok(())
     }
 }

@@ -1,6 +1,74 @@
 use super::*;
 
 impl Router {
+    pub(super) async fn preview_next(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<bool> {
+        let Some(parent) = step.new_oid.as_deref() else {
+            return Ok(false);
+        };
+        let id = step.id.clone();
+        let Some(candidate) = self
+            .read_snapshot(move |store| store.integration_lookahead(&id))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let repo = &step.transport.common_dir;
+        if candidate.base == parent
+            || self
+                .inner
+                .publication_previews
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .get(repo)
+                .is_some_and(|(source, input)| source == &candidate && input.base == parent)
+        {
+            return Ok(true);
+        }
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown).await?;
+        if let Some(input) = git.rebuild_member(step, &candidate, parent).await? {
+            let mut previews = self
+                .inner
+                .publication_previews
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if previews.entries.len() >= 32
+                && let Some(key) = previews.entries.keys().next().cloned()
+            {
+                previews.entries.remove(&key);
+            }
+            previews.entries.insert(repo.clone(), (candidate, input));
+        }
+        Ok(true)
+    }
+
+    async fn rebuild_head(
+        &self,
+        step: &TaskIntegrationStep,
+        git: &mut PublicationGit,
+        base: &str,
+    ) -> Result<Option<IntegrationRebuildInput>> {
+        let preview = self
+            .inner
+            .publication_previews
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .remove(&step.transport.common_dir);
+        if let Some((candidate, rebuilt)) = preview
+            && candidate == step.candidate
+            && rebuilt.base == base
+            && git.verify_rebuild(&rebuilt).await.is_ok()
+        {
+            return Ok(Some(rebuilt));
+        }
+        git.rebuild_member(step, &step.candidate, base).await
+    }
+
     async fn stack_ready_prefix(
         &self,
         step: &TaskIntegrationStep,
@@ -10,13 +78,10 @@ impl Router {
     ) -> Result<Vec<(i64, TaskPublicationCandidate, IntegrationRebuildInput)>> {
         // Selection is speculative. Pin a committed snapshot without taking
         // the writer while scanning tickets and checking each source receipt.
-        let readers = self.inner.projection_readers.clone();
         let id = step.id.clone();
-        let (mode, prefix) = tokio::task::spawn_blocking(move || {
-            readers.read(|store| store.integration_train(&store.integration_step(&id)?))
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Publication FIFO reader failed"))??;
+        let (mode, prefix) = self
+            .read_snapshot(move |store| store.integration_train(&store.integration_step(&id)?))
+            .await?;
         // Leave room for the operation marker under GitHub's 65,536 character
         // limit. Keep whole Tasks in FIFO order instead of cutting a PR body.
         let mut pr_bytes_left = 65_536usize - 128;
@@ -26,8 +91,36 @@ impl Router {
             if publication_stopping(shutdown) {
                 return Ok(Vec::new());
             }
-            let mut rebuilt = match git.rebuild_member(step, &candidate, &parent).await {
+            let input = if members.is_empty() {
+                self.rebuild_head(step, git, &parent).await
+            } else {
+                git.rebuild_member(step, &candidate, &parent).await
+            };
+            let mut rebuilt = match input {
                 Ok(Some(rebuilt)) => rebuilt,
+                Ok(None) if !members.is_empty() && candidate.base != base => {
+                    // A conflict only with unpublished changes may disappear
+                    // if this prefix fails. Never send that Task for rework.
+                    if !matches!(git.ancestor(&candidate.base, base).await, Ok(true))
+                        || !matches!(git.merge_tree(&candidate, base).await, Ok(None))
+                    {
+                        break;
+                    }
+                    let rejected = self.inner.store.lock().await.reject_conflicting_follower(
+                        &step.id,
+                        ticket,
+                        &candidate,
+                        base,
+                        now_ms(),
+                    );
+                    match rejected {
+                        Ok(Some(event)) => self.publish_locked(&[event]),
+                        Ok(None) => break,
+                        Err(error) if error.code == ErrorCode::StaleSubject => break,
+                        Err(error) => return Err(error),
+                    }
+                    continue;
+                }
                 Ok(None) => break,
                 // A later candidate with an incompatible base must not
                 // reject or hold a valid earlier prefix.
@@ -68,6 +161,10 @@ impl Router {
             rebuilt.commit = commit;
             parent.clone_from(&rebuilt.commit);
             members.push((ticket, candidate, rebuilt));
+        }
+        // The Git-compatible prefix can be shorter than the Store snapshot.
+        if members.len() == 1 && step.candidate.base == base {
+            members.clear();
         }
         Ok(members)
     }
@@ -172,7 +269,7 @@ impl Router {
                 rebuilt_patch: None,
             }
         } else {
-            let Some(rebuild) = git.rebuild(step, &base).await? else {
+            let Some(rebuild) = self.rebuild_head(step, &mut git, &base).await? else {
                 self.finish_publication(step, IntegrationOutcome::Conflict, Some(&base), true)
                     .await?;
                 return Ok(PublicationProgress::Idle);
@@ -272,21 +369,45 @@ impl Router {
                 };
                 match &mut work {
                     TaskCheckStep::Run(run) => {
-                        let Some(outcome) = self
-                            .execute_frozen_check(
-                                CheckPhase::Rebuild(&step.id),
-                                run,
-                                FrozenCheckInput {
-                                    checkout: &step.transport.canonical_checkout,
-                                    common_dir: &step.transport.common_dir,
-                                    base: &rebuild.base,
-                                    tree: &rebuild.tree,
-                                    commit: &rebuild.commit,
-                                },
-                                shutdown.clone(),
-                            )
-                            .await?
-                        else {
+                        let check = self.execute_frozen_check(
+                            CheckPhase::Rebuild(&step.id),
+                            run,
+                            FrozenCheckInput {
+                                checkout: &step.transport.canonical_checkout,
+                                common_dir: &step.transport.common_dir,
+                                base: &rebuild.base,
+                                tree: &rebuild.tree,
+                                commit: &rebuild.commit,
+                            },
+                            shutdown.clone(),
+                        );
+                        // Later arrivals can overlap a slow check. Never drop
+                        // an in-flight Git operation or its process custody.
+                        let (done, mut finished) = watch::channel(false);
+                        let (result, ()) = tokio::join!(
+                            async {
+                                let result = check.await;
+                                done.send_replace(true);
+                                result
+                            },
+                            async {
+                                while step.candidate.train_len().is_some()
+                                    && !publication_stopping(&shutdown)
+                                {
+                                    tokio::select! {
+                                        _ = finished.changed() => break,
+                                        () = tokio::time::sleep_until(Instant::now() + RECHECK_INTERVAL) => {}
+                                    }
+                                    if !matches!(
+                                        self.preview_next(step, finished.clone()).await,
+                                        Ok(false)
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            }
+                        );
+                        let Some(outcome) = result? else {
                             return Ok(PublicationProgress::Idle);
                         };
                         (&*run, outcome)

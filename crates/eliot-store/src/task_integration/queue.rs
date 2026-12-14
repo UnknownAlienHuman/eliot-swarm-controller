@@ -7,17 +7,18 @@ macro_rules! publication_queue_heads {
             "WITH heads AS (
              SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
              FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE t.status='queued' AND t.queue_ticket>0
+               AND a.status IN ('parked','stopped')
                AND json_extract(t.result,'$.kind')='change' ",
             $repository_filter,
             "
              GROUP BY p.repo_common_dir
          ), queued_publications AS (
          SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir,t.queue_ticket FROM tasks t
-         JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
          JOIN project_registrations p ON p.id=t.project_id
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
-         WHERE t.status='queued' AND a.status IN ('parked','stopped')
+         WHERE t.status='queued'
            AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
                           AND s.state IN ('planned','sending','unknown')
                           AND NOT (s.kind='push_main' AND s.state='planned' AND s.outcome IS 'gate_wait'))
@@ -281,12 +282,15 @@ pub(crate) fn queued_publication_blocker_on(
     }
     let step = db!(conn
         .query_row(
-            "SELECT s.id,s.task_id,s.kind,s.state,s.outcome,t.status,t.held_reason
+            "SELECT s.id,s.task_id,s.kind,s.state,s.outcome,t.status,t.held_reason,
+                    json_array_length(s.input,'$.train.members'),
+                    EXISTS(SELECT 1 FROM json_each(s.input,'$.train.members') m
+                           WHERE json_extract(m.value,'$.candidate.author.task')=?2)
              FROM integration_steps s JOIN tasks t ON t.id=s.task_id
              WHERE s.common_dir=?1 AND s.kind<>'cleanup' AND s.state IN ('planned','sending','unknown')
                AND NOT (s.kind='push_main' AND s.state='planned' AND s.outcome IS 'gate_wait')
              ORDER BY s.updated_at,s.id LIMIT 1",
-            [&repository],
+            params![repository,task],
             |row| {
                 let (step, owner, kind, state) = (
                     row.get::<_, String>(0)?,
@@ -294,6 +298,10 @@ pub(crate) fn queued_publication_blocker_on(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                 );
+                if row.get::<_, bool>(8)? {
+                    let count = row.get::<_, i64>(7)?;
+                    return Ok(format!("This Task is in the {count}-Task train on {kind} step {step} ({state})."));
+                }
                 let outcome = row
                     .get::<_, Option<String>>(4)?
                     .map(|outcome| format!(", {outcome}"))
@@ -321,7 +329,9 @@ pub(crate) fn queued_publication_blocker_on(
         .query_row(
             "SELECT t.id,t.status
              FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE p.repo_common_dir=?1 AND t.status='queued' AND t.queue_ticket>0
+               AND a.status IN ('parked','stopped')
                AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket,t.id LIMIT 1",
             [&repository],

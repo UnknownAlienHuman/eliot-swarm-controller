@@ -140,6 +140,13 @@ struct PublicationSlot {
 
 type PublicationHint = (TaskPublicationCandidate, i64);
 
+// At most one disposable Git result per hot repository. No ticket, check,
+// permission to publish or obligation to resume work is cached here.
+#[derive(Default)]
+pub(super) struct Previews {
+    entries: HashMap<String, (TaskPublicationCandidate, IntegrationRebuildInput)>,
+}
+
 impl Router {
     pub(crate) const TASK_PUBLICATION: &str = "task_publication";
 

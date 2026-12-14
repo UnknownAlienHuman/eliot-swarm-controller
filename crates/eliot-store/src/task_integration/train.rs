@@ -49,7 +49,7 @@ impl TaskPublicationCandidate {
     }
 }
 
-fn ticket_on(conn: &Connection, task: &str) -> Result<i64> {
+pub(super) fn ticket_on(conn: &Connection, task: &str) -> Result<i64> {
     Ok(db!(conn.query_row(
         "SELECT queue_ticket FROM tasks WHERE id=?1",
         [task],
@@ -126,9 +126,11 @@ impl Train {
         let mut stmt = db!(conn.prepare_cached(
             "SELECT t.id,t.queue_ticket,t.status FROM tasks t
              JOIN project_registrations p ON p.id=t.project_id
+             JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE t.queue_ticket<=?3 AND p.repo_common_dir=(SELECT p.repo_common_dir FROM project_registrations p
                 JOIN tasks h ON h.project_id=p.id WHERE h.id=?1)
                AND t.status='queued' AND t.queue_ticket>0
+               AND a.status IN ('parked','stopped')
                AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket LIMIT ?2"
         ));
@@ -268,10 +270,11 @@ impl Store {
         }
         let mut members = vec![(ticket, head.clone())];
         let mut statement = db!(conn.prepare_cached(
-            "SELECT t.id,t.queue_ticket,t.project_id,t.status,a.status FROM tasks t
+            "SELECT t.id,t.queue_ticket,t.project_id FROM tasks t
              JOIN project_registrations p ON p.id=t.project_id
-             LEFT JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+             JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
              WHERE p.repo_common_dir=?1 AND t.queue_ticket>?2 AND (?3 IS NULL OR t.queue_ticket<=?3)
+               AND a.status IN ('parked','stopped')
                AND t.status='queued' AND json_extract(t.result,'$.kind')='change'
              ORDER BY t.queue_ticket"
         ));
@@ -279,13 +282,7 @@ impl Store {
         let checks = required_result_checks(conn, &head.author.task, head.workflow_rev)?;
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
-            if db!(row.get::<_, String>(2)) != step.transport.repository
-                || db!(row.get::<_, String>(3)) != "queued"
-                || !matches!(
-                    db!(row.get::<_, Option<String>>(4)).as_deref(),
-                    Some("parked" | "stopped")
-                )
-            {
+            if db!(row.get::<_, String>(2)) != step.transport.repository {
                 break;
             }
             let candidate = match current_candidate(conn, &task) {
@@ -313,10 +310,57 @@ impl Store {
             }
             members.push((db!(row.get(1)), candidate));
         }
-        if end.is_none() && members.len() == 1 {
+        if members.len() == 1 {
             members.clear();
         }
         Ok((mode, members))
+    }
+
+    /// Read-only lookahead past the frozen stack. The repository's open
+    /// Step still excludes every new publication, including this candidate.
+    pub fn integration_lookahead(&self, id: &str) -> Result<Option<TaskPublicationCandidate>> {
+        let step = self.integration_step(id)?;
+        if !matches!(
+            step.phase,
+            IntegrationPhase::MergeTestSending | IntegrationPhase::PushPlanned
+        ) || step.new_oid.is_none()
+            || step.origin_wait_expired
+            || workflow_asks_owner(&self.connection)?.1
+        {
+            return Ok(None);
+        }
+        let conn = &self.connection;
+        let last = match &step.candidate.train {
+            Some(train) => {
+                train
+                    .members
+                    .last()
+                    .ok_or_else(|| stale("Empty train"))?
+                    .ticket
+            }
+            None if step.phase == IntegrationPhase::PushPlanned => {
+                ticket_on(conn, &step.candidate.author.task)?
+            }
+            // An ordinary rebuild still has to be squashed. Its temporary
+            // commit cannot be the next Task's expected parent.
+            None => return Ok(None),
+        };
+        let task: Option<String> = db!(conn
+            .query_row(
+                "SELECT t.id FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+             WHERE p.repo_common_dir=?1 AND t.queue_ticket>?2 AND t.status='queued'
+               AND a.status IN ('parked','stopped')
+               AND json_extract(t.result,'$.kind')='change'
+             ORDER BY t.queue_ticket LIMIT 1",
+                params![step.transport.common_dir, last],
+                |row| row.get(0)
+            )
+            .optional());
+        let Some(task) = task else { return Ok(None) };
+        let candidate = current_candidate(conn, &task)?;
+        verify_admission(conn, &candidate, &step.transport)?;
+        Ok(Some(candidate))
     }
 
     pub fn train_squash_inputs(

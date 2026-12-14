@@ -30,7 +30,11 @@ impl Router {
             {
                 Ok(ExternalCiPreflight::NotRequired) => None,
                 Ok(ExternalCiPreflight::Ready(observed_at)) => Some(observed_at),
-                Ok(ExternalCiPreflight::Waiting) => return Ok(()),
+                Ok(ExternalCiPreflight::Waiting) => {
+                    // Speculation never settles a Step or delays a due send.
+                    let _ = self.preview_next(step, shutdown).await;
+                    return Ok(());
+                }
                 Err(error) => {
                     return self
                         .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)

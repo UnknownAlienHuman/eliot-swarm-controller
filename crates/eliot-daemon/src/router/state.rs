@@ -29,6 +29,7 @@ pub(super) struct RouterInner {
     pub(super) fleet_observations: Mutex<Option<FleetObservationCache>>,
     pub(super) confirmed_stuck: Mutex<Arc<eliot_store::StuckStates>>,
     pub(super) integration_cleanup: AsyncMutex<()>,
+    pub(super) publication_previews: Mutex<task_publication::Previews>,
     pub(super) bus: Bus,
     pub(super) mail: crate::config::MailConfig,
     pub(super) attention: crate::config::AttentionConfig,
@@ -173,6 +174,7 @@ impl Router {
             wake_test: None,
             inner: Arc::new(RouterInner {
                 projection_readers,
+                publication_previews: Mutex::default(),
                 fleet_observations: Mutex::default(),
                 rpc_latencies: Default::default(),
                 update_boot: Default::default(),
