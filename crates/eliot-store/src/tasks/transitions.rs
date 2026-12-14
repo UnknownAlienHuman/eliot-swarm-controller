@@ -118,13 +118,21 @@ impl Store {
         })
     }
 
-    pub fn expired_integration_review_reservations(&self, now: i64) -> Result<Vec<String>> {
+    pub fn integration_review_reservations(&self, now: i64) -> Result<(Vec<String>, Option<i64>)> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
-            "SELECT id FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE reserved_at<=?1-ttl"
+            "SELECT id,reserved_at+ttl AS due FROM ({REBASED_REVIEW_RESERVATIONS}) ORDER BY due"
         )));
-        let rows = db!(statement.query_map([now], |row| row.get(0)));
-        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
+        let mut rows = db!(statement.query([]));
+        let mut expired = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            let due: i64 = db!(row.get(1));
+            if due > now {
+                return Ok((expired, Some(due)));
+            }
+            expired.push(db!(row.get(0)));
+        }
+        Ok((expired, None))
     }
 
     pub fn release_expired_integration_review_reservation(

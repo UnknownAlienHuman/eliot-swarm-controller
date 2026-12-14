@@ -22,6 +22,7 @@ struct TaskQueue {
 struct Wakes {
     shared: bool,
     rebuild: bool,
+    publication: bool,
     children: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
@@ -44,6 +45,11 @@ impl TaskQueue {
         loop {
             match next {
                 Ok(event) => {
+                    wakes.publication |= event.kind.starts_with("task.")
+                        || event.kind.starts_with("custody.")
+                        || event.kind.starts_with("attempt.")
+                        || event.kind.starts_with("project.")
+                        || event.kind.starts_with("workflow.");
                     if let Some(key) = task_event_key(&event) {
                         self.wake(key);
                         if terminal_task_event(&event) || event.kind == "task.stop_confirmed" {
@@ -63,7 +69,7 @@ impl TaskQueue {
                     ));
                 }
             }
-            if !wakes.shared && self.ready.is_empty() {
+            if !wakes.shared && !wakes.publication && self.ready.is_empty() {
                 next = events.recv().await;
                 remaining = events.len();
                 continue;
@@ -108,6 +114,8 @@ impl Router {
     ) -> Result<()> {
         let mut events = bus.subscribe();
         let mut configuration = self.launch_wake_receiver();
+        let mut publication = self.inner.publication_due.subscribe();
+        let mut publication_at = None;
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
         let mut recoveries = JoinSet::new();
@@ -130,6 +138,7 @@ impl Router {
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
             }
+            let wake_publication = wakes.rebuild || wakes.publication;
             let (next, in_flight) = self
                 .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight)
                 .await?;
@@ -140,6 +149,13 @@ impl Router {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            // A publication pass reports its next retained Step or ticket deadline.
+            // Consume it once, even if another Task wakes before dispatch finishes.
+            if wake_publication || publication_at.is_some_and(|at| at <= now_ms()) {
+                self.inner.publication_wake.notify_one();
+                publication_at = None;
+            }
+            let next = next.into_iter().chain(publication_at).min();
             for key in queue.ready.drain() {
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
@@ -180,7 +196,11 @@ impl Router {
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
                 () = deadline, if next.is_some() => {}
+                Ok(()) = publication.changed() => {
+                    publication_at = *publication.borrow_and_update();
+                }
                 (scope, identity) = self.inner.plugin_host.next_task_exit() => {
+                    wakes.publication = true;
                     queue.wake(&scope.task);
                     queue.exits.entry(scope.task.clone()).or_default().push((scope, Some(identity)));
                 }

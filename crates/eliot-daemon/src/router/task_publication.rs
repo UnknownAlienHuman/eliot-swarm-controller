@@ -82,7 +82,7 @@ enum PublicationProgress {
 
 enum PublicationExit {
     RecheckHead,
-    Waiting,
+    Waiting(String),
     CheckReady(String),
     Rebuilt(String, i64),
     Released(String),
@@ -137,7 +137,7 @@ impl PublicationExit {
                         // An older review ticket may have become eligible meanwhile.
                         store.publication_after_released_step(repository, &step)?
                     }
-                    Self::Waiting => None,
+                    Self::Waiting(_) => None,
                 };
                 Ok(next.map(|work| (work, None)))
             })
@@ -176,10 +176,11 @@ impl Router {
     ) -> Result<()> {
         let mut workers = JoinSet::new();
         let mut running: HashMap<String, PublicationSlot> = HashMap::new();
-        // Reconcile retained Steps, remote retries and expiring review tickets.
-        let mut recovery = tokio::time::interval(Duration::from_secs(5));
+        let mut completed = HashMap::new();
         let mut events = self.inner.bus.subscribe();
         let mut events_open = true;
+        // A restarted dispatcher also needs the controller's rebuild pass.
+        self.inner.publication_due.send_replace(Some(now_ms()));
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         while !*shutdown.borrow() {
             tokio::select! {
@@ -198,6 +199,11 @@ impl Router {
                     if publication_stopping(&shutdown) {
                         continue;
                     }
+                    if let PublicationExit::Waiting(id) | PublicationExit::Released(id) = &exit {
+                        completed.insert(id.clone(), now_ms());
+                    }
+                    // A remote observation or custody change can commit without an Event.
+                    self.inner.publication_due.send_replace(Some(now_ms()));
                     if let Some(event) = slot.approved_merge_wake
                         && let Ok(Some(work)) = self.approved_merge_work(event).await
                         && work.repository() == repository
@@ -235,11 +241,10 @@ impl Router {
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
                     _ => {}
                 },
-                _ = recovery.tick() => {
+                () = self.inner.publication_wake.notified() => {
                     self.schedule_publication(
-                        &shutdown, &mut workers, &mut running,
+                        &shutdown, &mut workers, &mut running, &mut completed,
                     ).await?;
-                    recovery.reset();
                 }
             }
         }
@@ -354,14 +359,15 @@ impl Router {
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
+        completed: &mut HashMap<String, i64>,
     ) -> Result<()> {
         let now = now_ms();
-        let (invalidated, changed, expired, approved) = self
+        let (invalidated, changed, (expired, review_due), approved) = self
             .read_snapshot(move |store| {
                 Ok((
                     store.invalidated_merge_gates()?,
                     store.changed_publication_inputs()?,
-                    store.expired_integration_review_reservations(now)?,
+                    store.integration_review_reservations(now)?,
                     store.approved_merge_repositories(None)?,
                 ))
             })
@@ -402,9 +408,19 @@ impl Router {
                 .activate_approved_merge_gate(&repository)?;
         }
         // Include work made ready by the commits above in this same pass.
-        let work = self
-            .read_snapshot(|store| store.task_publication_work(now_ms()))
+        let mut observed = std::mem::take(completed);
+        let ((work, next), observed) = self
+            .read_snapshot(move |store| {
+                Ok((
+                    store.task_publication_work(now_ms(), &mut observed)?,
+                    observed,
+                ))
+            })
             .await?;
+        *completed = observed;
+        self.inner
+            .publication_due
+            .send_replace(next.into_iter().chain(review_due).min());
         for item in work {
             if publication_stopping(shutdown) {
                 break;
@@ -507,7 +523,7 @@ impl Router {
                             ),
                         }
                     }
-                    PublicationExit::Waiting
+                    PublicationExit::Waiting(id)
                 }
             };
             (repository, exit)
@@ -629,7 +645,7 @@ impl Router {
     ) -> Result<PublicationExit> {
         let error = self.publication_error(task, error);
         let Some(reason) = publication_wait_reason(&error) else {
-            return Ok(PublicationExit::Waiting);
+            return Ok(PublicationExit::Waiting(task.to_owned()));
         };
         let Some(events) = self
             .inner
@@ -639,7 +655,7 @@ impl Router {
             .wait_for_publication_preflight(task, attempted, ticket, reason, &error, now_ms())?
         else {
             // This exact queued head is waiting for a remote probe.
-            return Ok(PublicationExit::Waiting);
+            return Ok(PublicationExit::Waiting(task.to_owned()));
         };
         self.publish_locked(&events);
         Ok(PublicationExit::RecheckHead)
@@ -1080,8 +1096,8 @@ impl Router {
         }
         let error = self.publication_error(&step.id, error);
         let Some(reason) = publication_wait_reason(&error) else {
-            // Keep the exact journal phase. Recovery will re-read custody and
-            // admission on its next tick, including a send that raced us.
+            // Keep the exact journal phase for controller readback, including
+            // a send that raced us.
             return Ok(());
         };
         let remote = matches!(
@@ -1197,7 +1213,7 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
     })
 }
 
-// None leaves the current head or Step eligible for periodic recovery.
+// None leaves the current head or Step eligible for controller readback.
 fn publication_wait_reason(error: &Error) -> Option<&'static str> {
     Some(match error.failure_where.as_deref() {
         // Remote waits retain their automatic probe without blocking the Task.

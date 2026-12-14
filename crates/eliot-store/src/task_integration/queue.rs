@@ -79,41 +79,71 @@ impl Store {
         })
     }
 
-    pub fn task_publication_work(&self, now: i64) -> Result<Vec<TaskPublicationWork>> {
+    pub fn task_publication_work(
+        &self,
+        now: i64,
+        completed: &mut std::collections::HashMap<String, i64>,
+    ) -> Result<(Vec<TaskPublicationWork>, Option<i64>)> {
         self.ensure_committed_reads()?;
+        // Rebuild lost replies immediately on boot. After a worker returns,
+        // back off only its own unchanged operation, never its successor.
+        completed.retain(|_, at| at.saturating_add(ORIGIN_RECOVERY_BACKOFF_MS) > now);
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{}, work AS (
-                 SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
+                 SELECT common_dir,id AS operation_id,NULL AS project_id,task_id,
+                   CASE WHEN outcome='remote_unreadable' AND state<>'unknown' THEN updated_at+?1
+                        WHEN kind='push_main' AND state='planned' THEN (
+                          SELECT MIN(MAX(json_extract(c.ci_receipt,'$.next_probe_at')),
+                                     MIN(json_extract(c.ci_receipt,'$.deadline_at')))
+                          FROM check_runs c WHERE c.task_id=s.task_id AND c.rev=s.rev AND c.gen=s.gen
+                            AND c.status='queued' AND c.ci_receipt IS NOT NULL
+                            AND json_extract(c.ci_receipt,'$.subject.step_id')=s.id)
+                   END AS due
+                 FROM integration_steps s
                  WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
                    AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
-                   AND (outcome IS NOT 'remote_unreadable' OR state='unknown' OR updated_at<=?1)
                  UNION ALL
-                 SELECT common_dir,task_id,project_id FROM queued_publications
+                 SELECT common_dir,task_id,project_id,task_id,NULL FROM queued_publications
              )
-             SELECT common_dir,operation_id,project_id FROM work
+             SELECT common_dir,operation_id,w.project_id,due,t.updated_at FROM work w
+             LEFT JOIN tasks t ON t.id=w.task_id
              ORDER BY common_dir,operation_id",
             publication_queue_heads!("")
         )));
-        let rows = db!(statement.query_map(
-            [now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS)],
-            |row| Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        ));
-        rows.map(|row| {
-            let (common_dir, id, project_id) = row.map_err(sql_error!())?;
-            match project_id {
-                Some(project_id) => Ok(TaskPublicationWork::Candidate {
+        let mut rows = db!(statement.query([ORIGIN_RECOVERY_BACKOFF_MS]));
+        let mut ready = Vec::new();
+        let mut next = None;
+        while let Some(row) = db!(rows.next()) {
+            let id: String = db!(row.get(1));
+            let due: Option<i64> = db!(row.get(3));
+            let changed: Option<i64> = db!(row.get(4));
+            let last = completed.get(&id).copied();
+            // An old probe deadline must not spin if readback failed before
+            // updating its receipt. A newer Task decision invalidates the wait.
+            let at = match last {
+                Some(at) if changed.is_some_and(|updated| updated > at) => None,
+                Some(at) if due.is_none_or(|due| due <= at) => {
+                    Some(at.saturating_add(ORIGIN_RECOVERY_BACKOFF_MS))
+                }
+                _ => due,
+            };
+            if let Some(at) = at
+                && at > now
+            {
+                next = Some(next.map_or(at, |prior: i64| prior.min(at)));
+                continue;
+            }
+            let common_dir = db!(row.get(0));
+            ready.push(match db!(row.get(2)) {
+                Some(project_id) => TaskPublicationWork::Candidate {
                     task_id: id,
                     project_id,
                     common_dir,
-                }),
-                None => Ok(TaskPublicationWork::Step { id, common_dir }),
-            }
-        })
-        .collect()
+                },
+                None => TaskPublicationWork::Step { id, common_dir },
+            });
+        }
+        Ok((ready, next))
     }
 
     /// A committed hint can wake only its exact ready FIFO head. Report its
@@ -775,7 +805,7 @@ fn publication_ready_head_on(
     settled_step: Option<&str>,
 ) -> Result<Option<TaskPublicationWork>> {
     // Decode in start_publication, so a malformed current candidate takes
-    // the same durable verdict path as a head found by the periodic scan.
+    // the same durable verdict path as a head found on a controller wake.
     let mut statement = db!(conn.prepare_cached(&format!(
             "{} SELECT q.task_id,q.project_id FROM queued_publications q
                JOIN tasks t ON t.id=q.task_id
