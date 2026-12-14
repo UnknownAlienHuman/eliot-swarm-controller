@@ -10,6 +10,23 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### Merge-train publication under concurrent Owner controls, 2026-12-14
+
+Measured for #2358 on Windows 11 build 26300, Git 2.56.1.windows.2, Rust 1.100.1, debug `swarm 0.2.0-dev+g78dea8ab` (`78dea8aba`). Fresh private stands used seeded queued candidates, stopped attempts and check receipts. The daemon rebuilt distinct file changes, ran `git --version` as the required check, pushed to local bare origins and read back main. A temporary Rust driver launched Owner CLI processes against separate Tasks starting at the first integration plan. A used four clients with ready control targets and a 40 ms minimum start interval per client. B used two clients with held targets and a 120 ms minimum. Each pair split clients evenly between Stop and Cancel.
+
+| Load | Repos × Tasks | Landed | Seconds | Tasks/min | Writer hold max, bind / admit / settle (ms) | Stop p99 wait / commit (ms) | Cancel p99 wait / commit (ms) |
+|---|---|---|---:|---:|---|---|---|
+| A | 1 × 12 | 9/12 | 152.647 | 3.54 | 6.855 / 16.314 / 12.055 | 310 / 1,015 | 340 / 1,165 |
+| A | 6 × 2 | 12/12 | 48.654 | 14.80 | 8.867 / 78.334 / 7.443 | 450 / 1,015 | 190 / 1,185 |
+| B | 1 × 16 | 16/16 | 64.770 | 14.82 | 5.796 / 30.575 / 11.692 | 7.7 / 98.7 | 7.4 / 96.5 |
+| B | 4 × 4 | 14/16 | 83.770 | 10.03 | 10.166 / 11.348 / 13.140 | 7.3 / 59.5 | 7.3 / 62.2 |
+
+Rates run from the first plan to the last merge event for complete batches or to the driver cutoff for incomplete batches. The driver stopped at completion or at its deadline after daemon launch (160 s in A, 90 s in B). Hold is the maximum per call site for range binding, main send admission and settlement (`router/task_publication/prepare.rs:196`, `forge.rs:133`, `router/task_publication.rs:1132`). Control columns are `admission_writer_wait_us` and `ingress_to_commit_us` p99 from Owner `status --json`, converted to ms. B met the Stage 9 writer-wait target of 10 ms. A missed it. Both missed the 50 ms RPC-to-COMMIT target. These short runs do not qualify production latency.
+
+All four legs committed 400 Stop and 400 Cancel requests each. In A the claim path (`router/command/task_execution.rs:2300`) held the writer for 10.38 s and 11.59 s cumulatively, versus 0.119 s and 0.419 s for the reported `router/task_publication` sites. The hot run left three preflight holds. In B, one train landed all 16 members. The four-repository run left two heads in `integration_unexpected` after control records 77 and 684 blocked check dispatch. The logs also show publication waiting for the control journal (`tasks/admission.rs:528`). These results do not justify a train cap.
+
+Two additional stands exercised recovery. Cancelling the fourth follower after preparation (events 15, 17) retired the four-member range as `requalification_required`. Only files 0–2 landed at `a4673fe6`. With main temporarily hidden from upload-pack after push admission, all three members entered `integration_unknown` (events 18–20). Restoring advertisement settled the same sender Step at `2721103658d59994b37c52db4048df190471a3f4`. Events 21–23 recorded three distinct member OIDs, with one sender and three new commits on main.
+
 ### Windows stack overflows in Codex chat and Owner Inbox, 2026-12-13
 
 **Measured on private Windows x64 stands.** Rust 1.100.1 MSVC, Codex CLI 0.174.0, base `5f8373a7d7a778f13492edd230cddc8e3557afc6`, fix `3e462ab99a7468b03c51da0c10ced3080ada9920`. The patched binaries were built from the working tree before commit. Debug preceded formatting and release reported `0.2.0-dev+g5f8373a7-dirty`.
