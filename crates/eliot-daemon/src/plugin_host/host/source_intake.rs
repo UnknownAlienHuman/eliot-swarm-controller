@@ -11,6 +11,7 @@ use super::{
     redact_native_error, redact_source_gap, safe_cause_code, signal_progress, source_state_binding,
 };
 use super::{native_children, source_handoff};
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 
 use crate::command_guard::{CommandGuardPolicy, CommandGuardRequest, REQUEST_FIELD};
@@ -33,7 +34,8 @@ use eliot_plugin::protocol::{
 use eliot_plugin::sync::LockExt;
 use eliot_plugin::turn_preview::{PUT as PUT_PREVIEW, TurnPreviewChunk};
 use eliot_store::{
-    BatchCommit, PreparedSourceBatch, ReadyToolBatch, TaskTurnCapture, family_for_kind,
+    BatchCommit, PreparedSourceBatch, PreparedTaskSourceBatch, ReadyToolBatch, TaskTurnCapture,
+    family_for_kind,
 };
 use serde_json::{Value, json};
 
@@ -135,72 +137,82 @@ impl ReadyToolBatches {
             });
         }
         match timeout_at(until, async {
-            tokio::select! {
+            let ready = tokio::select! {
                 biased;
-                result = &mut received => result,
-                mut writer = store.lock() => {
-                    let queued = std::mem::take(&mut *self.queue.lock_recover());
-                    let acquired = Instant::now();
-                    let mut batches = Vec::with_capacity(queued.len());
-                    let mut replies = Vec::with_capacity(queued.len());
-                    let cutoff = host.planned_restart_cutoff.lock_recover().clone();
-                    for job in queued {
-                        if let Some(cutoff) = &cutoff {
-                            let _ = job.reply.send(ToolBatchOutcome::RestartCutoff(cutoff.clone()));
-                        } else if job.deadline <= acquired {
-                            let _ = job.reply.send(ToolBatchOutcome::Unsettled(Error::new(
-                                ErrorCode::Busy,
-                                "Store lock deadline elapsed for events.put",
-                            )));
-                        } else if !job.reply.is_closed() {
-                            batches.push(job.batch);
-                            replies.push((job.queued, job.reply));
+                result = &mut received => Some(result),
+                writer = store.admission() => {
+                    (|| {
+                        let mut writer = writer;
+                        let queued = std::mem::take(&mut *self.queue.lock_recover());
+                        let acquired = Instant::now();
+                        let mut batches = Vec::with_capacity(queued.len());
+                        let mut replies = Vec::with_capacity(queued.len());
+                        let cutoff = host.planned_restart_cutoff.lock_recover().clone();
+                        for job in queued {
+                            if let Some(cutoff) = &cutoff {
+                                let _ = job
+                                    .reply
+                                    .send(ToolBatchOutcome::RestartCutoff(cutoff.clone()));
+                            } else if job.deadline <= acquired {
+                                let _ = job.reply.send(ToolBatchOutcome::Unsettled(Error::new(
+                                    ErrorCode::Busy,
+                                    "Store lock deadline elapsed for events.put",
+                                )));
+                            } else if !job.reply.is_closed() {
+                                batches.push(job.batch);
+                                replies.push((job.queued, job.reply));
+                            }
                         }
-                    }
-                    if batches.is_empty() {
+                        if batches.is_empty() {
+                            drop(writer);
+                            return;
+                        }
+                        let count = batches.len();
+                        let group_bytes = batches.iter().map(ReadyToolBatch::encoded_bytes).sum();
+                        let now = now_ms();
+                        let started = Instant::now();
+                        let results = if count == 1 {
+                            vec![writer
+                                .put_batch(batches.pop().expect("one ready batch").into_batch(), now)]
+                        } else {
+                            writer.put_tool_batch_group(batches, now)
+                        };
+                        let elapsed = started.elapsed();
+                        for commit in results.iter().filter_map(|result| result.as_ref().ok()) {
+                            bus.publish(&commit.events);
+                        }
+                        let timing = SourceWriteTiming {
+                            elapsed,
+                            held: acquired.elapsed(),
+                        };
                         drop(writer);
-                        return received.await;
-                    }
-                    let count = batches.len();
-                    let group_bytes = batches.iter().map(ReadyToolBatch::encoded_bytes).sum();
-                    let now = now_ms();
-                    let started = Instant::now();
-                    let results = if count == 1 {
-                        vec![writer.put_batch(batches.pop().expect("one ready batch").into_batch(), now)]
-                    } else {
-                        writer.put_tool_batch_group(batches, now)
-                    };
-                    let elapsed = started.elapsed();
-                    for commit in results.iter().filter_map(|result| result.as_ref().ok()) {
-                        bus.publish(&commit.events);
-                    }
-                    let timing = SourceWriteTiming { elapsed, held: acquired.elapsed() };
-                    drop(writer);
-                    for ((queued_at, reply), result) in replies.into_iter().zip(results) {
-                        let _ = reply.send(ToolBatchOutcome::Committed {
-                            result,
-                            wait: acquired - queued_at,
-                            write_timing: (count == 1).then_some(timing),
-                            batches: count,
-                            group_bytes,
-                        });
-                    }
-                    if count > 1 && crate::logging::is_debug() {
-                        crate::logging::record_debug(
-                            &SecretPolicy::default(),
-                            "store.source_batch_group",
-                            &[],
-                            &[
-                                ("store_elapsed_us", timing.elapsed.as_micros() as u64),
-                                ("lock_hold_us", timing.held.as_micros() as u64),
-                                ("commit_batches", count as u64),
-                                ("commit_batch_bytes", group_bytes as u64),
-                            ],
-                        );
-                    }
-                    received.await
+                        for ((queued_at, reply), result) in replies.into_iter().zip(results) {
+                            let _ = reply.send(ToolBatchOutcome::Committed {
+                                result,
+                                wait: acquired - queued_at,
+                                write_timing: (count == 1).then_some(timing),
+                                batches: count,
+                                group_bytes,
+                            });
+                        }
+                        if count > 1 && crate::logging::is_debug() {
+                            crate::logging::record_debug(
+                                &SecretPolicy::default(),
+                                "store.source_batch_group",
+                                &[],
+                                &[
+                                    ("store_elapsed_us", timing.elapsed.as_micros() as u64),
+                                    ("lock_hold_us", timing.held.as_micros() as u64),
+                                    ("commit_batches", count as u64),
+                                    ("commit_batch_bytes", group_bytes as u64),
+                                ],
+                            );
+                        }
+                    })();
+                    None
                 }
-            }
+            };
+            match ready { Some(result) => result, None => received.await }
         })
         .await
         {
@@ -590,7 +602,9 @@ async fn dispatch_agent_request(
                     && params.get("generation").and_then(Value::as_i64) == Some(generation);
                 if is_producer {
                     match source_state_binding(&params, agent_id, generation) {
-                        Ok(source_name) => match timeout_at(request_deadline, store.lock()).await {
+                        Ok(source_name) => match timeout_at(request_deadline, store.admission())
+                            .await
+                        {
                             Ok(store) => {
                                 match store.read_source_state(agent_id, generation, &source_name) {
                                     Ok(mut source_state) => {
@@ -655,7 +669,7 @@ async fn dispatch_agent_request(
                         "hook.event requires before_tool or before_model with an exact turn and consumer",
                     ))
                 }
-                Ok(event) => match timeout_at(request_deadline, store.lock()).await {
+                Ok(event) => match timeout_at(request_deadline, store.admission()).await {
                     Ok(mut store) => match store.claim_turn_safe_point_context(
                         agent_id,
                         generation,
@@ -833,7 +847,7 @@ async fn record_journal_full(
     scope: &eliot_core::ExecutionScope,
     until: Instant,
 ) -> Result<()> {
-    let mut store = timeout_at(until, store.lock()).await.map_err(|_| Error::new(
+    let mut store = timeout_at(until, store.admission()).await.map_err(|_| Error::new(
         ErrorCode::Unknown,
         "Runtime journal is full and the Owner Envelope could not be recorded before the Store deadline",
     ))?;
@@ -893,21 +907,18 @@ async fn put_task_events(
         ));
     }
 
-    // Freeze F at the authenticated live boundary.  The Store lookup is
-    // intentionally completed before Git I/O so the writer lock is never held
-    // across the bounded probe.  Any unavailable or unrecoverable capture is
-    // incomplete evidence; the native batch still commits through the normal
-    // journal path.
+    // Freeze F at the live boundary. The transaction rechecks the turn
+    // before using the capture, including after a concurrent scope change.
     let turn_capture = if let Some(turn_id) = batch
         .events
         .iter()
         .find(|event| event.kind == "turn.completed")
         .and_then(|event| event.data.get("turn_id").and_then(Value::as_str))
+        && let Some(state) = source.state.upgrade()
     {
-        let data_root = source.state.upgrade().map(|state| state.data_root.clone());
         task_turn_capture(
-            &source.store,
-            data_root.as_deref(),
+            &state.projection_readers,
+            &state.data_root,
             runtime,
             &batch.scope,
             turn_id,
@@ -917,14 +928,9 @@ async fn put_task_events(
     } else {
         None
     };
-    let change = match timeout_at(until, source.store.lock()).await {
-        Ok(mut store) => store.put_task_batch_with_turn_capture(
-            runtime,
-            batch,
-            exact_secrets,
-            now_ms(),
-            turn_capture,
-        ),
+    let prepared = PreparedTaskSourceBatch::new(runtime, batch, exact_secrets)?;
+    let change = match timeout_at(until, source.store.apply((prepared, turn_capture))).await {
+        Ok(change) => change,
         Err(_) => Err(Error::new(
             ErrorCode::Busy,
             "Store lock deadline elapsed for Task events.put",
@@ -941,24 +947,28 @@ async fn put_task_events(
     batch_ack(change.value, digest)
 }
 
-/// F for one exact admitted turn of the current executor. The Store boundary
-/// is read before Git I/O, so the writer lock is never held across the bounded
-/// probe. Any unavailable or late capture is incomplete evidence.
+/// Capture only for the exact admitted turn. Missing or late evidence remains incomplete.
 pub(crate) async fn task_turn_capture(
-    store: &StoreHandle,
-    data_root: Option<&std::path::Path>,
-    runtime: &eliot_core::CommandScope,
-    scope: &eliot_core::CommandScope,
+    readers: &Arc<eliot_store::ProjectionReaders>,
+    data_root: &std::path::Path,
+    runtime: &CommandScope,
+    scope: &CommandScope,
     turn_id: &str,
     until: Instant,
 ) -> Option<TaskTurnCapture> {
-    let (turn_op_id, path, project) = timeout_at(until, store.lock())
-        .await
-        .ok()?
-        .task_turn_capture_boundary(runtime, scope, turn_id)
-        .ok()
-        .flatten()?;
-    let projects = crate::config::load_project_registration_config(data_root?).ok()?;
+    let runtime = runtime.clone();
+    let scope = scope.clone();
+    let turn = turn_id.to_owned();
+    let (turn_op_id, path, project) = timeout_at(
+        until,
+        crate::common::read_snapshot(readers, move |store| {
+            store.task_turn_capture_boundary(&runtime, &scope, &turn)
+        }),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    let projects = crate::config::load_project_registration_config(data_root).ok()?;
     let project_check_required = projects
         .iter()
         .find(|configured| configured.id == project)?
@@ -1016,7 +1026,7 @@ async fn put_usage_sample(
     )?;
     request.validate()?;
 
-    let latest = match timeout_at(until, store.lock()).await {
+    let latest = match timeout_at(until, store.admission()).await {
         Ok(mut store) => store.put_session_usage_sample(
             bound_agent,
             bound_generation,
@@ -1240,7 +1250,7 @@ async fn put_events(
         ToolBatchOutcome::Unsettled(error) => Err(error),
         ToolBatchOutcome::Direct(batch) => {
             let queued = Instant::now();
-            match timeout_at(until, store.lock()).await {
+            match timeout_at(until, store.admission()).await {
                 Ok(mut store) => {
                     let acquired = Instant::now();
                     if let Some(cutoff) = planned_restart_cutoff(intake.host) {
@@ -1621,7 +1631,7 @@ async fn persist_rejected_batch_gap(
     // The gap is a host write. Retry it once after a proven no-write so
     // contention that outlasts the batch and first gap attempt can still settle.
     for attempt in 0..2 {
-        let Ok(mut store) = timeout_at(until, store.lock()).await else {
+        let Ok(mut store) = timeout_at(until, store.admission()).await else {
             return false;
         };
         match store.record_rejected_batch_gap(

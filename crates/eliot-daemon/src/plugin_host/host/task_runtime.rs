@@ -8,6 +8,7 @@ use super::{
 };
 use crate::common::{OrJsonError, now_ms};
 use crate::platform;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::{
     AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
     RuntimeDeadlines, SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams,
@@ -18,7 +19,7 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
+use eliot_store::{TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
 use serde_json::Value;
 use std::{collections::hash_map::Entry, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
@@ -119,7 +120,7 @@ impl PluginEndpoint {
 }
 
 fn current_task_input_context(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     scope: &CommandScope,
     runtime: &ProcessIdentity,
     preparing: bool,
@@ -191,9 +192,7 @@ impl PluginHost {
         let intent = self
             .state
             .store
-            .lock()
-            .await
-            .task_runtime_intent(scope)?
+            .read(|snapshot| snapshot.task_runtime_intent(scope))?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotFound,
@@ -277,9 +276,7 @@ impl PluginHost {
         let correction = self
             .state
             .store
-            .lock()
-            .await
-            .task_correction_readback(admission)?;
+            .read(|snapshot| snapshot.task_correction_readback(admission))?;
         let runtime = correction
             .as_ref()
             .map_or(&admission.runtime, |receipt| receipt.runtime());
@@ -363,13 +360,16 @@ impl PluginHost {
         native_session: &TaskNativeSession,
         ready: bool,
     ) -> Result<bool> {
-        let change = self.state.store.lock().await.record_task_native_session(
-            scope,
-            &native_session.native_scope,
-            &native_session.native_ref,
-            ready,
-            now_ms(),
-        )?;
+        let change = self
+            .state
+            .store
+            .record_task_native_session(
+                scope,
+                &native_session.native_scope,
+                &native_session.native_ref,
+                ready,
+            )
+            .await?;
         self.state.bus.publish(&change.events);
         Ok(change.value)
     }
@@ -379,9 +379,8 @@ impl PluginHost {
         let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
         self.state
             .store
-            .lock()
-            .await
-            .bind_task_credential(scope, &digest)?;
+            .bind_task_credential(scope, &digest)
+            .await?;
         self.state.secrets.lock_recover().insert(credential.clone());
         Ok(credential)
     }
@@ -428,7 +427,7 @@ impl PluginHost {
         let turn = match self.send_task_input(op_id, input).await {
             Ok(turn) => turn,
             Err(error) => {
-                let mut store = self.state.store.lock().await;
+                let mut store = self.state.store.admission().await;
                 if !store.note_task_turn_send_failure(
                     input,
                     op_id,
@@ -452,13 +451,11 @@ impl PluginHost {
         let Some(stop_id) = stop_id else {
             return Ok((turn, false));
         };
-        let change = self.state.store.lock().await.record_task_turn(
-            &input.scope,
-            op_id,
-            &turn,
-            stop_id,
-            now_ms(),
-        )?;
+        let change = self
+            .state
+            .store
+            .record_task_turn(&input.scope, op_id, &turn, stop_id)
+            .await?;
         self.state.bus.publish(&change.events);
         Ok((turn, change.value))
     }
@@ -493,7 +490,7 @@ impl PluginHost {
                     .await?;
             // An edit or revoke can win while the effect journal is being synced.
             {
-                let store = self.state.store.lock().await;
+                let store = self.state.store.admission().await;
                 current_task_input_context(&store, scope, &runtime, false)?;
             }
             client.dispatch(effect).await
@@ -503,7 +500,7 @@ impl PluginHost {
             .as_ref()
             .is_err_and(eliot_core::api::harness::is_codex_account_fence)
         {
-            let mut store = self.state.store.lock().await;
+            let mut store = self.state.store.admission().await;
             current_task_input_context(&store, scope, &runtime, false)?;
             let events = store.hold_task_provider_auth(scope, now_ms())?;
             self.state.bus.publish(&events);
@@ -514,7 +511,7 @@ impl PluginHost {
     /// Compose context under the same Store lock used to freeze the input.
     pub(crate) fn prepare_task_input_context(
         &self,
-        store: &Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         scope: &CommandScope,
         text: &str,
         revised_card: Option<&str>,
@@ -571,7 +568,7 @@ impl PluginHost {
     ) -> Result<()> {
         let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
             let input = {
-                let mut store = self.state.store.lock().await;
+                let mut store = self.state.store.admission().await;
                 let text = self.prepare_task_input_context(
                     &store,
                     &steer.scope,
@@ -607,9 +604,12 @@ impl PluginHost {
                 _ => (TaskDispatchState::Unknown, None),
             }
         };
-        let mut store = self.state.store.lock().await;
-        let events =
-            store.settle_task_detector_steer(steer, outcome, turn_id.as_deref(), now_ms())?;
+
+        let events = self
+            .state
+            .store
+            .settle_task_detector_steer(steer, outcome, turn_id.as_deref())
+            .await?;
         self.state.bus.publish(&events);
         Ok(())
     }
@@ -651,9 +651,7 @@ impl PluginHost {
         let pending = self
             .state
             .store
-            .lock()
-            .await
-            .pending_task_revision_input(runtime)?;
+            .read(|snapshot| snapshot.pending_task_revision_input(runtime))?;
         let Some((scope, operation)) = pending else {
             return Ok(false);
         };
@@ -662,9 +660,8 @@ impl PluginHost {
         }
         self.state
             .store
-            .lock()
+            .settle_unsent_task_revision_input(runtime, &scope, &operation, exited)
             .await
-            .settle_unsent_task_revision_input(runtime, &scope, &operation, exited, now_ms())
     }
 
     /// Read back a detector steer without reissuing its native effect.
@@ -688,9 +685,7 @@ impl PluginHost {
         if let Some(turn) = self
             .state
             .store
-            .lock()
-            .await
-            .applied_task_correction_turn(scope, op_id)?
+            .read(|snapshot| snapshot.applied_task_correction_turn(scope, op_id))?
         {
             return Ok(Some(turn));
         }
@@ -738,7 +733,7 @@ impl PluginHost {
         executable: &RouteExecutableIdentity,
     ) -> Result<bool> {
         scope.validate()?;
-        let store = self.state.store.lock().await;
+        let store = self.state.store.admission().await;
         store.authorize_task_runtime_dispatch(scope, qualification, executable, now_ms())
     }
 
@@ -847,7 +842,7 @@ impl PluginHost {
                 {
                     let auth_exit = async {
                         let intent = {
-                            let store = self.state.store.lock().await;
+                            let store = self.state.store.readers().snapshot()?;
                             store.task_runtime_intent(&request.scope)?
                         }
                         .ok_or_else(|| {
@@ -901,7 +896,7 @@ impl PluginHost {
         runtime_temp: Option<&str>,
     ) -> Result<()> {
         let intent = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.readers().snapshot()?;
             store.task_runtime_intent(&request.scope)?
         }
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
@@ -1003,17 +998,12 @@ impl PluginHost {
             })?;
         let identity = starting.identity()?;
         receipt.process = Some(identity.clone());
-        self.state.store.lock().await.record_task_runtime_process(
-            &request.scope,
-            &identity,
-            now_ms(),
-        )?;
-        drop(startup);
         self.state
             .store
-            .lock()
-            .await
-            .open_task_source(&request.scope)?;
+            .record_task_runtime_process(&request.scope, &identity)
+            .await?;
+        drop(startup);
+        self.state.store.open_task_source(&request.scope).await?;
 
         let credential = starting.source_credential(credential);
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
@@ -1177,17 +1167,20 @@ impl PluginHost {
         }
 
         let result = if let Some(turn) = intent.retained_initial_turn()? {
-            let resumed = self.state.store.lock().await.record_task_resume(
-                scope,
-                &native_session.native_scope,
-                &native_session.native_ref,
-                now_ms(),
-            )?;
+            let resumed = self
+                .state
+                .store
+                .record_task_resume(
+                    scope,
+                    &native_session.native_scope,
+                    &native_session.native_ref,
+                )
+                .await?;
             self.state.bus.publish(&resumed.events);
             Ok((turn.to_owned(), resumed.value))
         } else {
             let send = {
-                let mut store = self.state.store.lock().await;
+                let mut store = self.state.store.admission().await;
                 let mut text = request.initial_input.clone();
                 if request.resume_session.is_some() {
                     text = self.prepare_task_input_context(&store, scope, &text, None)?;
@@ -1268,7 +1261,7 @@ impl PluginHost {
         let result: Result<eliot_store::TaskStopProof> = async {
             scope.validate()?;
             let (intent, prior, idle_pause) = {
-                let mut store = self.state.store.lock().await;
+                let mut store = self.state.store.admission().await;
                 let prior = store.begin_task_stop(&scope, now_ms())?.ok_or_else(|| {
                     Error::new(
                         ErrorCode::NativeNotDispatched,
@@ -1305,7 +1298,10 @@ impl PluginHost {
                 {
                     self.request_task_shutdown(&scope, identity).await?;
                 }
-                let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
+                let runtime = self
+                    .state
+                    .store
+                    .read(|snapshot| snapshot.task_source_runtime(&scope))?;
                 let exit_code = self
                     .recover_task_exit(&intent, runtime.as_ref(), identity)
                     .await?;
@@ -1573,13 +1569,11 @@ impl PluginHost {
             }
             let value = super::read_runtime_start(&client, &binding).await?;
             let session = task_session_readback(&value, harness)?;
-            let change = self.state.store.lock().await.settle_task_start_adoption(
-                scope,
-                readback,
-                &identity,
-                &session,
-                now_ms(),
-            )?;
+            let change = self
+                .state
+                .store
+                .settle_task_start_adoption(scope, readback, &identity, &session)
+                .await?;
             return Ok(change.value.then_some(change.events));
         }
         let bootstrap = self.runtime_bootstrap(
@@ -1628,13 +1622,11 @@ impl PluginHost {
             .agent_custodies
             .register(&key, command)
             .map_err(crate::platform::custody::AgentSpawnError::into_error)?;
-        let adopted = self.state.store.lock().await.settle_task_start_adoption(
-            scope,
-            readback,
-            &identity,
-            &session,
-            now_ms(),
-        )?;
+        let adopted = self
+            .state
+            .store
+            .settle_task_start_adoption(scope, readback, &identity, &session)
+            .await?;
         if !adopted.value {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
@@ -1752,21 +1744,16 @@ impl PluginHost {
                         "Task journal contains an unrelated source",
                     ));
                 };
-                let change = self.state.store.lock().await.put_task_batch(
-                    runtime,
-                    batch,
-                    &secrets,
-                    now_ms(),
-                )?;
+                let prepared = eliot_store::PreparedTaskSourceBatch::new(runtime, batch, &secrets)?;
+                let change = self.state.store.apply((prepared, None)).await?;
                 self.state.bus.publish(&change.events);
                 journal.ack(frame, digest, &change.value).await?;
             }
         }
-        self.state.store.lock().await.sync_runtime_journal_wait(
-            &runtime.execution_scope(),
-            false,
-            now_ms(),
-        )?;
+        self.state
+            .store
+            .sync_runtime_journal_wait(&runtime.execution_scope(), false)
+            .await?;
         self.settle_unsent_task_revision(runtime, true).await?;
         self.recover_task_detector_after_exit(scope, runtime, exited)
             .await?;
@@ -1782,7 +1769,7 @@ impl PluginHost {
         exited: &ProcessIdentity,
     ) -> Result<()> {
         let (steer, target, committed_turn) = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.readers().snapshot()?;
             let Some((steer, target)) =
                 store.task_detector_readback_after_exit(scope, runtime, exited)?
             else {
@@ -1803,9 +1790,8 @@ impl PluginHost {
             let events = self
                 .state
                 .store
-                .lock()
-                .await
-                .record_task_detector_after_exit(scope, runtime, exited, &steer, &turn, now_ms())?;
+                .record_task_detector_after_exit(scope, runtime, exited, &steer, &turn)
+                .await?;
             self.state.bus.publish(&events);
         }
         Ok(())
@@ -1859,9 +1845,8 @@ impl PluginHost {
         let event = self
             .state
             .store
-            .lock()
-            .await
-            .record_task_terminal_after_exit(scope, exited, &target, outcome, now_ms())?;
+            .record_task_terminal_after_exit(scope, exited, &target, outcome)
+            .await?;
         if let Some(event) = event {
             self.state.bus.publish(&[event]);
         }
@@ -1985,7 +1970,7 @@ impl PluginHost {
 
     #[cfg(windows)]
     async fn require_local_task_custody(&self, namespace: &str) -> Result<()> {
-        let store = self.state.store.lock().await;
+        let store = self.state.store.readers().snapshot()?;
         platform::custody::require_local_namespace(&store, Some(namespace))
     }
 

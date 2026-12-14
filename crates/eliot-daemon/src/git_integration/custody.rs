@@ -197,7 +197,7 @@ pub(crate) async fn reconcile(
     command_id: &str,
     policy: &eliot_core::SecretPolicy,
 ) -> Result<bool> {
-    let retained = store.lock().await.integration_custody(command_id);
+    let retained = store.read(|snapshot| snapshot.integration_custody(command_id));
     let cleanup = match retained {
         // Git probes interleave async commands with synchronous filesystem
         // checks and recursive deletion. Yield the daemon worker even on a
@@ -209,11 +209,9 @@ pub(crate) async fn reconcile(
         Err(error) => Err(error),
     };
     let cause = cleanup.err().map(|error| error.sanitized(policy));
-    store.lock().await.settle_integration_cleanup(
-        command_id,
-        cause.as_ref(),
-        crate::common::now_ms(),
-    )?;
+    store
+        .settle_integration_cleanup(command_id, cause.as_ref())
+        .await?;
     Ok(cause.is_none())
 }
 

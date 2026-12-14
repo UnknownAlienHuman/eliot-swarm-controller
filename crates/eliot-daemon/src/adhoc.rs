@@ -895,7 +895,7 @@ pub(crate) async fn resolve_qualified_executable(
     cmd: Option<&str>,
     deadline: Instant,
 ) -> core::Result<core::api::HarnessCandidate> {
-    let bindings = store.lock().await.qualified_executables(harness, profile)?;
+    let bindings = store.read(|snapshot| snapshot.qualified_executables(harness, profile))?;
     let harness = harness.to_owned();
     let pin = cmd.map(str::to_owned);
     blocking_discovery(deadline, move || {

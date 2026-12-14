@@ -2,7 +2,6 @@
 use super::*;
 use crate::config::settings;
 use eliot_core::ErrorCode;
-use eliot_store::Store;
 use std::io::ErrorKind;
 
 impl Router {
@@ -23,7 +22,7 @@ impl Router {
             Some(&[SettingsSection::Projects]),
             &policy,
         )?;
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let read = snapshot.into_response(&store)?;
         let Some(revision) = &read.revision else {
             return Ok((Vec::new(), None));
@@ -71,11 +70,10 @@ impl Router {
         Ok((items, Some(revision.clone())))
     }
 
-    /// The Store lock spans live-use rechecks, settings publication and the
-    /// receipt update, so Agent admission cannot race the checked removal.
-    pub(super) fn apply_project_registrations(
+    /// Serialize project use with publication, keeping filesystem checks
+    /// outside both the settings-history and cleanup receipt transactions.
+    pub(super) async fn apply_project_registrations(
         &self,
-        store: &mut Store,
         request: &CleanupApplyRequest,
         plan: &CleanupPlan,
         response: &mut CleanupApplyResponse,
@@ -93,10 +91,12 @@ impl Router {
             return Ok(());
         };
 
+        let _publication = self.inner.store.settings.write().await;
+        self.check_cleanup_worker_shutdown()?;
         let mut updated = response.clone();
         let policy = self.secret_policy_snapshot();
         let revision = &first.artifact.identity;
-        let result = (|| {
+        let selection = self.inner.store.read(|store| {
             let mut selected = Vec::new();
             let read = settings::read_internal(
                 &self.inner.data_root,
@@ -128,18 +128,23 @@ impl Router {
                 selected.push(artifact.project.clone());
                 entries.remove(&artifact.project);
             }
-            if selected.is_empty() {
-                return Ok(());
+            Ok((entries, selected))
+        });
+        let result = match selection {
+            Ok((entries, selected)) if !selected.is_empty() => {
+                settings::remove_stale_projects(
+                    &self.inner.data_root,
+                    &self.inner.store,
+                    revision,
+                    entries,
+                    &selected,
+                    &policy,
+                )
+                .await
             }
-            settings::remove_stale_projects(
-                &self.inner.data_root,
-                store,
-                revision,
-                entries,
-                &selected,
-                &policy,
-            )
-        })();
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
 
         for (index, _) in attempted {
             let outcome = &mut updated.items[index];
@@ -153,7 +158,10 @@ impl Router {
                 );
             }
         }
-        store.settle_project_cleanup(request, &updated)?;
+        self.inner
+            .store
+            .settle_project_cleanup(request, &updated)
+            .await?;
         *response = updated;
         Ok(())
     }
@@ -184,7 +192,7 @@ fn project_path(entry: &Value) -> Result<&str> {
         })
 }
 
-fn check_stale_project(store: &Store, id: &str, path: &str) -> Result<()> {
+fn check_stale_project(store: &eliot_store::Store, id: &str, path: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
             return Err(Error::new(

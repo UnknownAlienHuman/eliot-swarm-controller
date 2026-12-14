@@ -13,6 +13,7 @@ use super::{
 };
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
@@ -86,7 +87,7 @@ fn wait_request_for_row(row: &DigestRow) -> SwarmWaitRequest {
 /// Delivery-time results inside the caller's Store guard: the persisted
 /// registration mask plus the recipient's live scope over each entry.
 fn digest_results_locked(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     row: &DigestRow,
     marks: &UnknownMarks,
 ) -> Result<Vec<WaitEntryResult>> {
@@ -227,7 +228,7 @@ impl Router {
         let requester = principal_name(principal);
         let marks = self.wait_unknown_marks().await;
         let (row, snapshot) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let scope = WaitScope {
                 hidden: None,
                 excerpt_recipient: Some(&request.to),
@@ -328,7 +329,7 @@ impl Router {
     ) -> Result<Option<SwarmDigestResponse>> {
         let marks = self.wait_unknown_marks().await;
         let (row, results, mail, change) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let row = store.get_completion_digest(digest_id)?.ok_or_else(|| {
                 Error::new(ErrorCode::Internal, "digest registration disappeared")
             })?;
@@ -393,19 +394,21 @@ impl Router {
         let mut pending: Vec<DigestRow>;
         let mut skipped;
         if after.is_none() {
-            let snapshot = {
-                let mut store = self.inner.store.lock().await;
-                store.pending_completion_digests_page(None, DIGEST_POLL_PAGE)?
-            };
+            let snapshot = self
+                .inner
+                .store
+                .read(|reader| reader.pending_completion_digests_page(None, DIGEST_POLL_PAGE))?;
             *self.inner.digest_sweep_end.lock_recover() = snapshot.high_water;
             pending = snapshot.rows;
             skipped = snapshot.skipped;
         } else {
-            let store = self.inner.store.lock().await;
             let after = after
                 .as_ref()
                 .map(|(created_at, id)| (*created_at, id.as_str()));
-            let page = store.pending_completion_digests_after(after, DIGEST_POLL_PAGE)?;
+            let page = self
+                .inner
+                .store
+                .read(|reader| reader.pending_completion_digests_after(after, DIGEST_POLL_PAGE))?;
             pending = page.rows;
             skipped = page.skipped;
         }
@@ -413,10 +416,10 @@ impl Router {
             // Swept past the newest row: wrap to the oldest so registrations
             // behind the old cursor are examined on this same tick, starting
             // a new sweep with a fresh high-water below.
-            let snapshot = {
-                let mut store = self.inner.store.lock().await;
-                store.pending_completion_digests_page(None, DIGEST_POLL_PAGE)?
-            };
+            let snapshot = self
+                .inner
+                .store
+                .read(|reader| reader.pending_completion_digests_page(None, DIGEST_POLL_PAGE))?;
             *self.inner.digest_sweep_end.lock_recover() = snapshot.high_water;
             pending = snapshot.rows;
             skipped = snapshot.skipped;

@@ -1,5 +1,4 @@
 use eliot_core::{Result, SecretPolicy, api::GoalDefinition};
-use eliot_store::Store;
 
 const TASK_CARD_MAX_BYTES: usize = 700;
 const TASK_BYTES: usize = 160;
@@ -14,7 +13,7 @@ const SOURCE_BLOCK_MARKERS: [&str; 2] = [
 ];
 
 pub(super) fn read_task_card(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     agent: &str,
     generation: i64,
     handoff: Option<&str>,
@@ -70,7 +69,7 @@ pub(super) fn read_task_card(
 /// first retained launch's linked input is the objective for every admitted
 /// launch, except the internal A10 audit turn. A real Goal always wins.
 pub(super) fn goal_projection(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     agent: &eliot_core::Agent,
 ) -> Result<(Option<eliot_core::api::GoalView>, Option<String>)> {
     let goal = store

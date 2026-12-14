@@ -1,6 +1,7 @@
 //! One durable switch worker composes normal launch and H2 transfer.
 use super::routing::HandoffRoute;
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchRequest,
@@ -103,8 +104,13 @@ fn reuse_retained_checkout(
 impl Router {
     async fn reject_switch_input(&self, id: &str, error: &Error) {
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        match store.fail_switch_preparation(id, error, &policy, now_ms()) {
+
+        match self
+            .inner
+            .store
+            .fail_switch_preparation(id, error, &policy)
+            .await
+        {
             Ok(change) => {
                 self.publish_locked(&change.events);
                 if change.value.state == CommandState::Rejected && !change.events.is_empty() {
@@ -126,15 +132,13 @@ impl Router {
         self.clone().process_command(stop.to_owned(), None).await;
         self.inner
             .store
-            .lock()
-            .await
-            .check_switch_source_for_launch(brief)?;
+            .read(|snapshot| snapshot.check_switch_source_for_launch(brief))?;
         self.check_command_admission_mode("launch")
     }
 
     async fn switch_live_checkout_snapshot(&self) -> Result<Vec<SwitchLiveCheckout>> {
         let inputs = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.switch_live_workspace_inputs()?
         };
         let mut snapshot = Vec::with_capacity(inputs.len());
@@ -153,7 +157,7 @@ impl Router {
             .and_then(|rest| rest.split(':').next())
             .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "switch caller is not a manager"))?;
         let row = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.get_agent(id)?
         }
         .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "switch caller is gone"))?;
@@ -190,7 +194,7 @@ impl Router {
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let mut after = String::new();
                             loop {
-                                let switches = self.inner.store.lock().await.accepted_provider_switches(&after)?;
+                                let switches = self.inner.store.read(|store| store.accepted_provider_switches(&after))?;
                                 let Some(last) = switches.last() else {
                                     break;
                                 };
@@ -240,14 +244,14 @@ impl Router {
         }
         request.validate()?;
         let replay = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.replay_switch(&principal_name(principal), request)?
         };
         if let Some(value) = replay {
             return RpcReply::encode_internal(value, "cannot encode switch replay");
         }
         let source = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             // Reject callers outside the manager's controlled scope before
             // resolving a source Agent or touching its workspace checkout.
             // reserve_switch repeats this authorization in its write
@@ -270,7 +274,7 @@ impl Router {
         let live_checkout_snapshot = self.switch_live_checkout_snapshot().await?;
         let policy = self.secret_policy_snapshot();
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Some(value) = store.replay_switch(&principal_name(principal), request)? {
                 return RpcReply::encode_internal(value, "cannot encode switch replay");
             }
@@ -311,8 +315,7 @@ impl Router {
 
     pub(super) async fn process_switch(&self, id: &str) {
         let work = {
-            let mut store = self.inner.store.lock().await;
-            match store.start_switch(id, now_ms()) {
+            match self.inner.store.start_switch(id).await {
                 Ok(change) => {
                     self.publish_locked(&change.events);
                     change.value
@@ -337,10 +340,12 @@ impl Router {
         else {
             return;
         };
-        let source = {
-            let store = self.inner.store.lock().await;
-            store.get_agent(&request.from).ok().flatten()
-        };
+        let source = self
+            .inner
+            .store
+            .read(|store| store.get_agent(&request.from))
+            .ok()
+            .flatten();
         let Some(source) = source.filter(|source| {
             source.generation == request.from_generation
                 && source.workspace == source_checkout
@@ -358,7 +363,7 @@ impl Router {
                 "source generation or canonical checkout changed after reservation",
             );
             let policy = self.secret_policy_snapshot();
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
                 self.publish_locked(&change.events);
             }
@@ -372,7 +377,7 @@ impl Router {
                 "switch has no reserved source stop command",
             );
             let policy = self.secret_policy_snapshot();
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
                 self.publish_locked(&change.events);
             }
@@ -458,12 +463,9 @@ impl Router {
             let facts = self
                 .prepare_handoff_facts(&source, Some(&request.task_command))
                 .await?;
-            let brief = self.inner.store.lock().await.prepare_switch_brief(
-                id,
-                &self.secret_policy_snapshot(),
-                &facts,
-                now_ms(),
-            )?;
+            let brief = self.inner.store.readers().with_reader(|snapshot| {
+                snapshot.prepare_switch_brief(id, &self.secret_policy_snapshot(), &facts, now_ms())
+            })?;
             Ok::<_, Error>((facts, brief))
         }
         .await;
@@ -489,7 +491,7 @@ impl Router {
             // admission refuses instead of dispatching under stale authority.
             let target = match request.launch.project.as_deref() {
                 Some(project) => Some({
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     store
                         .get_project_registration("owner", project)?
                         .ok_or_else(|| {
@@ -668,7 +670,7 @@ impl Router {
                     ));
                 }
                 let current = {
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     store
                         .get_project_registration("owner", &target.id)?
                         .ok_or_else(|| {
@@ -742,7 +744,8 @@ impl Router {
                 ));
             }
             let live_checkout_snapshot = self.switch_live_checkout_snapshot().await?;
-            let mut store = self.inner.store.lock().await;
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
             self.check_command_admission_mode("launch")?;
             let admission = store.admit_switch_launch(
                 &brief,
@@ -786,7 +789,7 @@ impl Router {
         let _ = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 {
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     let value = store.switch_result(id)?;
                     if value.launch_state != Some(CommandState::Applied)
                         || store.switch_launch_ready(id)?
@@ -802,7 +805,7 @@ impl Router {
         .await;
         let policy = self.secret_policy_snapshot();
         let result = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let result = store.finish_switch(id, &policy, &brief, now_ms());
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);

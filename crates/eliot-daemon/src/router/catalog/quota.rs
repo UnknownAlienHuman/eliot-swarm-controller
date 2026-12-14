@@ -57,12 +57,14 @@ impl Router {
                     } else {
                         label
                     };
-                    response.observed_usage = self.inner.store.lock().await.summarize_quota_usage(
-                        &response.harness,
-                        &profile,
-                        &snapshot,
-                        &windows,
-                    )?;
+                    response.observed_usage = self.inner.store.read(|reader| {
+                        reader.summarize_quota_usage(
+                            &response.harness,
+                            &profile,
+                            &snapshot,
+                            &windows,
+                        )
+                    })?;
                 }
             }
         }

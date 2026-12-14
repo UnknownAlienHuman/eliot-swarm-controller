@@ -2,6 +2,7 @@
 //! moves work to a successor when its session can no longer continue it.
 use super::routing::HandoffRoute;
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use crate::work_truth::{self, TaskRecord, TaskSource};
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
@@ -66,8 +67,12 @@ pub(crate) async fn run_work_truth(
                         None
                     }
                 };
-                let mut store = router.inner.store.lock().await;
-                let recorded = store.advance_work_truth_cursor(&event, skip, now_ms())?;
+
+                let recorded = router
+                    .inner
+                    .store
+                    .advance_work_truth_cursor(&event, skip)
+                    .await?;
                 router.publish_locked(&recorded);
             }
             continue;
@@ -131,7 +136,7 @@ impl Router {
             let selection = self
                 .inner
                 .store
-                .lock()
+                .admission()
                 .await
                 .next_task_export(after, retry_blocked)?;
             let pending = match selection {
@@ -155,20 +160,17 @@ impl Router {
             .await;
             match result {
                 Ok(work_truth::TaskExportOutcome::Published(oid)) => {
-                    self.inner.store.lock().await.record_task_export(
-                        &pending.task_id,
-                        pending.rev,
-                        &oid,
-                    )?;
+                    self.inner
+                        .store
+                        .record_task_export(&pending.task_id, pending.rev, &oid)
+                        .await?;
                 }
                 Ok(work_truth::TaskExportOutcome::Conflict(reason)) => {
                     let id = ulid::Ulid::generate().to_string();
-                    self.inner.store.lock().await.block_task_export(
-                        &pending.task_id,
-                        pending.rev,
-                        reason,
-                        &id,
-                    )?;
+                    self.inner
+                        .store
+                        .block_task_export(&pending.task_id, pending.rev, reason, &id)
+                        .await?;
                 }
                 Err(error) => {
                     crate::logging::record(
@@ -194,9 +196,7 @@ impl Router {
             let notice = self
                 .inner
                 .store
-                .lock()
-                .await
-                .next_task_export_notice(&after)?;
+                .read(|snapshot| snapshot.next_task_export_notice(&after))?;
             let Some(notice) = notice else { return Ok(()) };
             let message = format!(
                 "Git export paused for Task {} revision {}. {} The committed definition is still available from the Store. Restore the expected Task ref and restart the daemon to recheck it.",
@@ -206,12 +206,12 @@ impl Router {
                 .report_daemon_attention_with_id(&notice.id, message)
                 .await
             {
-                Ok(()) => self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .acknowledge_task_export_notice(&notice)?,
+                Ok(()) => {
+                    self.inner
+                        .store
+                        .acknowledge_task_export_notice(&notice)
+                        .await?
+                }
                 Err(error) => crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "daemon.task_export_notice_failed",
@@ -372,9 +372,7 @@ impl Router {
                     Some(turn) => self
                         .inner
                         .store
-                        .lock()
-                        .await
-                        .turn_command_id(agent, generation, turn)?,
+                        .read(|snapshot| snapshot.turn_command_id(agent, generation, turn))?,
                     None => None,
                 };
                 self.ensure_work_task(agent, generation, task_command.as_deref(), true)
@@ -399,7 +397,7 @@ impl Router {
         };
         let superseded = Some("superseded_generation_without_journal_binding");
         let (row, turn, command, task_ref) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(row) = store.get_agent(agent)? else {
                 return Ok(Some("agent_removed_before_journaling"));
             };
@@ -461,9 +459,7 @@ impl Router {
                 .await?;
             self.inner
                 .store
-                .lock()
-                .await
-                .task_record_binding(agent, generation, command)?
+                .read(|snapshot| snapshot.task_record_binding(agent, generation, command))?
                 .map(|(reference, _)| reference)
                 .ok_or_else(journal_binding_unavailable)?
         } else {
@@ -478,13 +474,17 @@ impl Router {
             return Ok(Some("superseded_generation_journal_unconfirmed"));
         }
         publication?;
-        let advanced = self.inner.store.lock().await.settle_journal_turn(
-            agent,
-            generation,
-            command.as_deref(),
-            &task_ref,
-            turn.completed_at,
-        )?;
+        let advanced = self
+            .inner
+            .store
+            .settle_journal_turn(
+                agent,
+                generation,
+                command.as_deref(),
+                &task_ref,
+                turn.completed_at,
+            )
+            .await?;
         if !advanced {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -503,7 +503,7 @@ impl Router {
         select: bool,
     ) -> Result<()> {
         let (row, command, goal) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let Some(row) = store
                 .get_agent(agent)?
                 .filter(|row| row.generation == generation && records_work(row))
@@ -539,9 +539,7 @@ impl Router {
         let managed = self
             .inner
             .store
-            .lock()
-            .await
-            .worktree_branch_base(&workspace)?;
+            .read(|snapshot| snapshot.worktree_branch_base(&workspace))?;
         let base = managed
             .as_ref()
             .map(|(_, base)| base.clone())
@@ -563,9 +561,7 @@ impl Router {
             && self
                 .inner
                 .store
-                .lock()
-                .await
-                .command_is_owner_authored(&command.id)?;
+                .read(|snapshot| snapshot.command_is_owner_authored(&command.id))?;
         let (referenced, sources) = if owner_authored {
             let (owned, reader) = (raw.to_owned(), Arc::clone(&policy));
             tokio::task::spawn_blocking(move || read_task_files(&owned, &reader))
@@ -602,14 +598,10 @@ impl Router {
             },
         )
         .await?;
-        self.inner.store.lock().await.record_work_task(
-            agent,
-            generation,
-            &task_ref,
-            &command,
-            select,
-            now_ms(),
-        )
+        self.inner
+            .store
+            .record_work_task(agent, generation, &task_ref, &command, select)
+            .await
     }
 
     /// Freeze the mandatory task material before a switch dispatches STOP.
@@ -621,11 +613,9 @@ impl Router {
         if !records_work(source) {
             return Ok(BriefFacts::default());
         }
-        let binding = self.inner.store.lock().await.handoff_task_command(
-            &source.id,
-            source.generation,
-            task_command,
-        )?;
+        let binding = self.inner.store.read(|snapshot| {
+            snapshot.handoff_task_command(&source.id, source.generation, task_command)
+        })?;
         let task_command = match &binding {
             eliot_store::HandoffTaskBinding::Keep => None,
             eliot_store::HandoffTaskBinding::Select(id) => Some(id.as_str()),
@@ -639,7 +629,7 @@ impl Router {
         self.ensure_work_task(&source.id, source.generation, task_command, true)
             .await?;
         let (reference, command) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             (
                 store.work_task_ref(&source.id, source.generation)?,
                 store.work_task_command(&source.id, source.generation)?,
@@ -675,7 +665,7 @@ impl Router {
             (facts.task_ref.as_deref(), facts.task_command.as_deref())
         {
             let (original, mut corrections, omitted, history_unresolved) = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 let original_id = facts
                     .task_inputs
                     .original
@@ -740,9 +730,7 @@ impl Router {
         let base = self
             .inner
             .store
-            .lock()
-            .await
-            .worktree_branch_base(workspace)
+            .read(|snapshot| snapshot.worktree_branch_base(workspace))
             .ok()
             .flatten()
             .map(|(_, base)| base)
@@ -776,9 +764,7 @@ impl Router {
         let source = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(agent)?
+            .read(|snapshot| snapshot.get_agent(agent))?
             .filter(|source| source.generation == generation)
             .ok_or_else(|| {
                 Error::new(
@@ -787,14 +773,16 @@ impl Router {
                 )
             })?;
         let facts = self.prepare_handoff_facts(&source, None).await?;
-        self.inner.store.lock().await.prepare_restart_brief(
-            &source,
-            turn,
-            resume_id,
-            &facts,
-            &self.secret_policy_snapshot(),
-            now_ms(),
-        )
+        self.inner.store.readers().with_reader(|snapshot| {
+            snapshot.prepare_restart_brief(
+                &source,
+                turn,
+                resume_id,
+                &facts,
+                &self.secret_policy_snapshot(),
+                now_ms(),
+            )
+        })
     }
 
     fn log_work_truth_error(&self, name: &str, error: &Error) {
@@ -810,11 +798,13 @@ impl Router {
             return Ok(Vec::new());
         }
         let routing = crate::config::load_routing_config(&self.inner.data_root)?;
-        let mut sources = self.inner.store.lock().await.automatic_handoff_sources(
-            self.inner.started_at_ms,
-            now_ms(),
-            routing.auto_handoff(),
-        )?;
+        let mut sources = self.inner.store.read(|snapshot| {
+            snapshot.automatic_handoff_sources(
+                self.inner.started_at_ms,
+                now_ms(),
+                routing.auto_handoff(),
+            )
+        })?;
         sources.retain(|source| match source.reason {
             HandoffReason::ProviderHold => self.inner.attention.provider_refusal.enabled,
             // Check the route even when automation is disabled so the
@@ -832,9 +822,7 @@ impl Router {
         let Some(candidate) = self
             .inner
             .store
-            .lock()
-            .await
-            .automatic_handoff_candidate(source, now_ms())?
+            .read(|snapshot| snapshot.automatic_handoff_candidate(source, now_ms()))?
         else {
             return Ok(());
         };
@@ -843,12 +831,9 @@ impl Router {
             reason: candidate.reason,
             kind: candidate.kind,
             withheld_fresh_session: candidate.reason == HandoffReason::ProviderResponseWithheld
-                && self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .withheld_fresh_session_available(&candidate.agent, now_ms())?,
+                && self.inner.store.read(|snapshot| {
+                    snapshot.withheld_fresh_session_available(&candidate.agent, now_ms())
+                })?,
             role: None,
             allowed: None,
         };
@@ -873,20 +858,23 @@ impl Router {
             else {
                 return Err(error);
             };
-            let mut store = self.inner.store.lock().await;
-            let events = store.record_handoff_waiting(
-                candidate,
-                &message,
-                blocked,
-                super::routing::handoff_fallback_empty(&error),
-                now_ms(),
-            )?;
+
+            let events = self
+                .inner
+                .store
+                .record_handoff_waiting(
+                    candidate,
+                    &message,
+                    blocked,
+                    super::routing::handoff_fallback_empty(&error),
+                )
+                .await?;
             self.publish_locked(&events);
             return Ok(());
         }
         let policy = self.secret_policy_snapshot();
         let reserved = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
@@ -924,9 +912,7 @@ impl Router {
         let Some((refused_at, refusal)) = self
             .inner
             .store
-            .lock()
-            .await
-            .cyber_policy_refusal_event(seq)?
+            .read(|snapshot| snapshot.cyber_policy_refusal_event(seq))?
         else {
             return Ok(());
         };

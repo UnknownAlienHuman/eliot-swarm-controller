@@ -25,8 +25,12 @@ impl Router {
             }
             Err(error) => return Err(error),
         };
-        let mut store = self.inner.store.lock().await;
-        let events = store.hold_task_secret_scan(scope, outcome, detail.as_deref(), now_ms())?;
+
+        let events = self
+            .inner
+            .store
+            .hold_task_secret_scan(scope, outcome, detail.as_deref())
+            .await?;
         self.publish_locked(&events);
         Ok(None)
     }

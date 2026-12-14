@@ -56,7 +56,7 @@ impl AclNotices {
             .iter()
             .map(|ace| removal_notice(policy, ace))
             .collect();
-        let mut store = store.lock().await;
+        let mut store = store.admission().await;
         for notice in notices {
             match store.commit_acl_repair_notice(&notice, crate::common::now_ms()) {
                 Ok(event) => bus.publish(&[event]),

@@ -1,5 +1,6 @@
 use super::{Bus, StoreHandle};
 use crate::common::OrJsonError;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHandoffAck,
@@ -46,7 +47,7 @@ pub(super) async fn record_source_handoff(
     // Store rechecks source, family, generation, predecessor ownership, and the
     // successor fence transactionally. Never hold its lock across an await.
     let (result, write_faulted) = {
-        let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
+        let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
             CoreError::new(
                 ErrorCode::Busy,
                 "Store lock deadline elapsed for source.handoff",
@@ -99,7 +100,7 @@ pub(super) async fn record_source_health(
     // Store rechecks source, generation, Agent authority, and the open-row
     // fence transactionally. Never hold its lock across an await.
     let (result, faulted) = {
-        let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
+        let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
             CoreError::new(
                 ErrorCode::Busy,
                 "Store lock deadline elapsed for source.health",

@@ -164,7 +164,7 @@ impl Router {
                 )
             })?;
         let (project, route, qualified) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let project = store
                 .get_project_registration("owner", &selection.project_id)?
                 .ok_or_else(|| {

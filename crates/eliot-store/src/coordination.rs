@@ -33,7 +33,7 @@ use eliot_core::{
     },
     fence_untrusted_text, parse_agent_id,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub(super) fn delete_agent_tree_attention_wakes_tx(
     tx: &Transaction<'_>,
@@ -70,21 +70,20 @@ pub(super) fn spend_inline_attention_wakes_tx(
     )
 }
 
-pub(super) fn prune_orphan_attention_wakes_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+pub(super) fn prune_orphan_attention_wakes_tx(
+    tx: &Connection,
+    candidates: &str,
+) -> rusqlite::Result<usize> {
     tx.execute(
-        &format!(
-            "DELETE FROM attention_wakes WHERE rowid IN (
-                 {} LIMIT 512
-             )",
-            orphan_attention_wake_select("messages")
-        ),
-        [],
+        "DELETE FROM attention_wakes WHERE rowid IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread=attention_wakes.thread)",
+        [candidates],
     )
 }
 
 pub(super) fn orphan_attention_wake_select(messages: &str) -> String {
     format!(
-        "SELECT w.rowid FROM attention_wakes w
+        "SELECT w.rowid AS rowid FROM attention_wakes w
         WHERE NOT EXISTS (SELECT 1 FROM {messages} m WHERE m.thread = w.thread)"
     )
 }
@@ -259,14 +258,16 @@ pub(super) fn prune_acknowledged_mail_select() -> String {
 pub(super) fn delete_acknowledged_messages(
     connection: &rusqlite::Connection,
     delivery_cutoff: i64,
-    page_limit: i64,
+    candidates: &str,
 ) -> rusqlite::Result<usize> {
-    connection.execute(
+    delete_mail_and_wakes(
+        connection,
         &format!(
-            "DELETE FROM messages WHERE delivery_id IN ({})",
-            prune_acknowledged_mail_select()
+            "DELETE FROM messages WHERE delivery_id IN (SELECT value FROM json_each(?2))
+             AND {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED} AND {OWNER_WAIT_CLOSED}
+             RETURNING thread"
         ),
-        params![delivery_cutoff, page_limit],
+        params![delivery_cutoff, candidates],
     )
 }
 
@@ -274,12 +275,38 @@ pub(super) fn delete_legacy_advisory_messages(
     connection: &rusqlite::Connection,
     candidate_ids: &[i64],
 ) -> Result<usize> {
-    connection
-        .execute(
-            "DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?1))",
-            [encode_json(&candidate_ids)?],
-        )
-        .map_err(sql_error!())
+    delete_mail_and_wakes(
+        connection,
+        "DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?1)) RETURNING thread",
+        [encode_json(&candidate_ids)?],
+    )
+    .map_err(sql_error!())
+}
+
+/// Retire a thread's spent wake in the same transaction as its last message.
+/// Bound fan-out too. The next reader pass discovers any remaining orphans.
+fn delete_mail_and_wakes(
+    connection: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    let threads = connection
+        .prepare_cached(sql)?
+        .query_map(args, |row| row.get::<_, Option<String>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut prune = connection.prepare_cached(
+        "DELETE FROM attention_wakes WHERE rowid IN (
+            SELECT rowid FROM attention_wakes WHERE thread=?1 LIMIT ?2
+         ) AND NOT EXISTS (SELECT 1 FROM messages WHERE thread=?1)",
+    )?;
+    let mut remaining = threads.len();
+    for thread in threads.iter().flatten() {
+        if remaining == 0 {
+            break;
+        }
+        remaining -= prune.execute(params![thread, remaining as i64])?;
+    }
+    Ok(threads.len())
 }
 
 pub(super) struct MessageCommandPresentationCleanup<'connection> {
@@ -889,7 +916,7 @@ fn task_mail_recipient(tx: &Transaction<'_>, task: &str) -> Result<(Mailbox, Str
 }
 
 pub(super) fn live_mail_scope(
-    tx: &Transaction<'_>,
+    tx: &rusqlite::Connection,
     task: &str,
 ) -> Result<eliot_core::CommandScope> {
     let (peer, _) = current_task_mailbox(tx, task)?;
@@ -1253,6 +1280,25 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)
     }
 
+    /// The single Runtime sweep can skip an unchanged notice on its snapshot.
+    /// A change still compares the current reason in the write transaction.
+    pub fn runtime_retention_wait_matches(
+        &self,
+        journal: &str,
+        wait: Option<&eliot_core::api::OwnerWait>,
+    ) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let subject = format!("runtime-journal:retention:{journal}");
+        let current = owner_wait_delivery_on(&self.connection, &subject)?;
+        Ok(match (current, wait) {
+            (None, None) => true,
+            (Some(id), Some(wait)) => {
+                owner_wait_envelope_on(&self.connection, id)?.wait.reason == wait.reason
+            }
+            _ => false,
+        })
+    }
+
     pub fn sync_runtime_retention_wait(
         &mut self,
         journal: &str,
@@ -1260,9 +1306,6 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         let subject = format!("runtime-journal:retention:{journal}");
-        if wait.is_none() && owner_wait_delivery_on(&self.connection, &subject)?.is_none() {
-            return Ok(());
-        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)

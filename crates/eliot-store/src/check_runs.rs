@@ -588,35 +588,7 @@ impl Store {
     ) -> Result<()> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
-            let current = match launch {
-                ScanLaunch::Retry(retry) => {
-                    publication.is_none() && local_scan_retry_is_current_on(tx, retry, key)?
-                }
-                ScanLaunch::First { id, scope } => {
-                    let state = load_task_execution_state_on(tx, &scope.task)?;
-                    scan_scope_is_ready_on(tx, &state, scope, key)?
-                        && db!(tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND task_id=?2
-                            AND rev=?3 AND gen=?4 AND attempt_id=?5 AND status='running'
-                            AND check_id='secret_scan' AND command=?6 AND reason IS NULL)",
-                            params![
-                                id,
-                                scope.task,
-                                scope.rev,
-                                scope.r#gen,
-                                scope.attempt_id,
-                                encode_json(key)?
-                            ],
-                            |row| row.get::<_, bool>(0),
-                        ))
-                }
-            };
-            if !current {
-                return Err(Error::new(
-                    ErrorCode::StaleSubject,
-                    "Scanner authority changed before spawn",
-                ));
-            }
+            require_scan_authority(tx, launch, key, publication.is_some())?;
             write_check_receipt_tx(tx, launch.id(), &secret_scan_subject_key(key)?, |receipt| {
                 if let Some(next) = publication {
                     // Only the live runner can advance after the range process drained.
@@ -642,7 +614,11 @@ impl Store {
         key: &SecretScanKey,
         process: &ProcessIdentity,
     ) -> Result<()> {
+        #[cfg(windows)]
+        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
+            #[cfg(windows)]
+            require_scan_authority(tx, launch, key, false)?;
             write_check_receipt_tx(tx, launch.id(), &secret_scan_subject_key(key)?, |receipt| {
                 record_check_process(receipt, process)
             })
@@ -1131,6 +1107,18 @@ impl Store {
         run: &TaskCheckRun,
         process: &ProcessIdentity,
     ) -> Result<()> {
+        // On Windows the Job is still suspended. A Stop or revision that
+        // won the race with process creation must prevent its first instruction.
+        #[cfg(windows)]
+        {
+            self.ensure_task_control_durable()?;
+            if !self.task_check_is_current(run)? {
+                return Err(Error::new(
+                    ErrorCode::StaleSubject,
+                    "CheckRun authority changed before resume",
+                ));
+            }
+        }
         self.write_local_check_receipt(run, |receipt| record_check_process(receipt, process))
     }
 
@@ -2641,6 +2629,43 @@ fn read_local_secret_scan_retry_on(
             reason,
         }),
     )
+}
+
+fn require_scan_authority(
+    tx: &Transaction<'_>,
+    launch: &ScanLaunch,
+    key: &SecretScanKey,
+    publication: bool,
+) -> Result<()> {
+    let current = match launch {
+        ScanLaunch::Retry(retry) => !publication && local_scan_retry_is_current_on(tx, retry, key)?,
+        ScanLaunch::First { id, scope } => {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            scan_scope_is_ready_on(tx, &state, scope, key)?
+                && db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND task_id=?2
+                            AND rev=?3 AND gen=?4 AND attempt_id=?5 AND status='running'
+                            AND check_id='secret_scan' AND command=?6 AND reason IS NULL)",
+                    params![
+                        id,
+                        scope.task,
+                        scope.rev,
+                        scope.r#gen,
+                        scope.attempt_id,
+                        encode_json(key)?
+                    ],
+                    |row| row.get::<_, bool>(0),
+                ))
+        }
+    };
+    if !current {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Scanner authority changed before spawn",
+        ));
+    }
+
+    Ok(())
 }
 
 fn local_scan_retry_is_current_on(

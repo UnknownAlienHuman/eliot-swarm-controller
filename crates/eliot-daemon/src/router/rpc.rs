@@ -305,9 +305,12 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentTreeResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let mut store = self.inner.store.lock().await;
-        let change =
-            store.archive_agent_tree(&request.id, &request.agent, request.archived, now_ms())?;
+
+        let change = self
+            .inner
+            .store
+            .archive_agent_tree(&request.id, &request.agent, request.archived)
+            .await?;
         self.publish_locked(&change.events);
         RpcReply::encode_internal(change.value, "Agent tree result encoding failed")
     }
@@ -411,7 +414,24 @@ impl Router {
         // results ever enter the record.
         let started = std::time::Instant::now();
         let target = DispatchTarget::Registered(operation.handler);
-        let result = self.dispatch(target, &params, &principal, context).await;
+        let dispatch = self.dispatch(target, &params, &principal, context);
+        let result = if operation.mutates
+            && let Principal::RemoteAccess(_, call) = &principal
+        {
+            let identity = call.identity.clone();
+            let root = self.inner.data_root.clone();
+            crate::rpc_latency::REMOTE_GRANT
+                .scope(
+                    Box::new(move || {
+                        let grant = crate::config::active_cloud_access_grant(&root, &identity)?;
+                        Ok((identity.clone(), grant))
+                    }),
+                    dispatch,
+                )
+                .await
+        } else {
+            dispatch.await
+        };
         let result = result.map_err(|mut error| {
             if error.code == ErrorCode::Invalid && operation.handler == MethodHandler::AgentGet {
                 let id = match &principal {
@@ -452,16 +472,16 @@ impl Router {
         process: &OwnerProcess,
     ) -> Result<()> {
         let mut store = if operation.handler == MethodHandler::TaskGateDecide {
-            self.inner.store.lock_owner_gate().await?
+            self.inner.store.owner_admission().await?
         } else {
-            self.inner.store.lock().await
+            self.inner.store.admission().await
         };
         self.commit_owner_submission_locked(&mut store, operation.name, mutation_id, process)
     }
 
     fn commit_owner_submission_locked(
         &self,
-        store: &mut eliot_store::Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         method: &str,
         mutation_id: Option<&str>,
         process: &OwnerProcess,
@@ -469,6 +489,25 @@ impl Router {
         let event = store.record_owner_submission(method, mutation_id, process, now_ms())?;
         self.publish_locked(&[event]);
         Ok(())
+    }
+
+    fn try_record_ready_owner_submission(
+        &self,
+        queued_at: std::time::Instant,
+        prior_wait: Duration,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Option<Result<()>> {
+        let _flush = self.inner.owner_submissions.flush.try_lock().ok()?;
+        let pending = self.inner.owner_submissions.pending.lock_recover();
+        if !pending.is_empty() {
+            return None;
+        }
+        let mut store = self.inner.store.try_admission().ok()?;
+        drop(pending);
+        crate::rpc_latency::set_store_wait(prior_wait + queued_at.elapsed());
+        Some(self.commit_owner_submission_locked(&mut store, method, mutation_id, process))
     }
 
     pub(super) async fn record_ready_owner_submission(
@@ -482,19 +521,17 @@ impl Router {
         let queue = &self.inner.owner_submissions;
         let queued_at = std::time::Instant::now();
         let prior_wait = crate::rpc_latency::store_wait();
-        let immediate = {
-            let pending = queue.pending.lock_recover();
-            // Reserve the writer before unlocking the queue. A ready record
-            // already in the FIFO always precedes this submission.
-            if pending.is_empty() {
-                self.inner.store.try_lock().ok()
-            } else {
-                None
-            }
-        };
-        if let Some(mut store) = immediate {
-            crate::rpc_latency::set_store_wait(prior_wait + queued_at.elapsed());
-            return self.commit_owner_submission_locked(&mut store, method, mutation_id, process);
+        // The flush gate orders the immediate path with queued submissions.
+        // Release the pending list before SQLite commits so arrivals can register.
+        let immediate = self.try_record_ready_owner_submission(
+            queued_at,
+            prior_wait,
+            method,
+            mutation_id,
+            process,
+        );
+        if let Some(result) = immediate {
+            return result;
         }
         let _slot = queue.slots.acquire().await.expect("audit slots stay open");
         let (reply, mut received) = oneshot::channel();
@@ -526,7 +563,7 @@ impl Router {
                 }
                 guard = queue.flush.lock() => guard,
             };
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let acquired_at = std::time::Instant::now();
             let (inputs, replies): (Vec<_>, Vec<_>) = {
                 let mut pending = queue.pending.lock_recover();

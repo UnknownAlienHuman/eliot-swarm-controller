@@ -2,6 +2,7 @@
 
 use super::{Principal, Router, RpcParams, RpcReply, hierarchy, principal_name};
 use crate::common::OrJsonError;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Command, CommandState, Error, Result, SubmitCommand,
@@ -290,9 +291,7 @@ impl Router {
         let exists = self
             .inner
             .store
-            .lock()
-            .await
-            .get_completion_digest(&digest_id)?
+            .read(|snapshot| snapshot.get_completion_digest(&digest_id))?
             .is_some();
         if !register && !exists {
             return Ok(ChildRunWake::NotNeeded);
@@ -373,7 +372,9 @@ impl Router {
         let mut facts = ChildRunFacts::unobserved();
         let caller = principal_name(principal);
         let captured = {
-            let store = self.inner.store.lock().await;
+            let Ok(store) = self.inner.store.readers().snapshot() else {
+                return facts;
+            };
             if hierarchy::authorize_agent_read(&store, principal, agent, Some(generation)).is_err()
             {
                 return facts;

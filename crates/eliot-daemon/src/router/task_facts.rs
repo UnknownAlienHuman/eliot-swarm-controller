@@ -40,7 +40,7 @@ impl Router {
                 "Task submission contains a credential",
             ));
         }
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let change = crate::rpc_latency::measure_admission(|| {
             store.submit_task_fact(scope, credential_digest, kind, &request, now_ms())
         })?;
@@ -76,7 +76,7 @@ impl Router {
         // native Stop hook holds the secret its start issued, so an executor
         // cannot decide, or use up, its own Stop gate.
         let (runtime, native_scope) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(runtime) = store.task_source_runtime(scope)? else {
                 return encode(Reply::Continue);
             };
@@ -116,9 +116,11 @@ impl Router {
             deadline_ms: request.deadline_ms,
         };
         let without_capture = {
-            let mut store = self.inner.store.lock().await;
-            let change =
-                store.decide_task_stop_without_capture(&callback, live_until.into_std())?;
+            let change = self
+                .inner
+                .store
+                .decide_task_stop_without_capture(&callback, live_until.into_std())
+                .await?;
             if let Some(change) = change.as_ref().filter(|change| !change.events.is_empty()) {
                 self.publish_locked(&change.events);
             }
@@ -128,20 +130,20 @@ impl Router {
             decision
         } else {
             let capture = plugin_host::task_turn_capture(
-                &self.inner.store,
-                Some(&self.inner.data_root),
+                &self.inner.projection_readers,
+                &self.inner.data_root,
                 &callback.runtime,
                 scope,
                 &callback.turn_id,
                 live_until,
             )
             .await;
-            let mut store = self.inner.store.lock().await;
-            let change = store.decide_task_stop_callback(
-                &callback,
-                live_until.into_std(),
-                capture.as_ref(),
-            )?;
+
+            let change = self
+                .inner
+                .store
+                .decide_task_stop_callback(&callback, live_until.into_std(), capture.as_ref())
+                .await?;
             self.publish_locked(&change.events);
             change.value
         };

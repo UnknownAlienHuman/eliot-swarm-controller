@@ -1,5 +1,6 @@
 use super::*;
 use crate::platform::script_file::{self, Directory};
+use crate::rpc_latency::StoreChecks as _;
 
 impl PluginHost {
     pub(super) fn create_instance_dir(&self, key: &AgentKey) -> Result<(PathBuf, String)> {
@@ -31,15 +32,17 @@ impl PluginHost {
             git: None,
         };
         // record_known_artifact checks the current generation under the same lock.
-        let mut store = self.state.store.lock().await;
-        store.record_known_artifact(artifact.clone())?;
-        if !store.cleanup_artifact_matches_registration(&artifact)? {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "plugin instance ownership changed",
-            ));
+        let registration = artifact.clone();
+        {
+            let mut store = self.state.store.admission().await;
+            store.record_known_artifact(registration)?;
+            if !store.cleanup_artifact_matches_registration(&artifact)? {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "plugin instance ownership changed",
+                ));
+            }
         }
-        drop(store);
         self.pinned_instance(&path, &agent.id, agent.generation, &artifact.identity)?;
         let foreign_aces = crate::platform::repair_managed_dir_acl(&path)?;
         if !foreign_aces.is_empty() {
@@ -225,9 +228,7 @@ impl PluginHost {
         let root = self
             .state
             .store
-            .lock()
-            .await
-            .agent_artifact_root(agent_id, generation)?
+            .read(|snapshot| snapshot.agent_artifact_root(agent_id, generation))?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotAllowed,
@@ -281,85 +282,94 @@ pub(super) async fn remove_empty_instance_dir_after_generation_end(
         return;
     };
     let settle_deadline = Instant::now() + STOP_GRACE;
-    loop {
-        let host_state = &host.state;
-        let mut store = host_state.store.lock().await;
-        let Ok(Some(agent)) = store.get_agent(&key.id) else {
-            return;
-        };
-        if agent.generation != key.generation {
-            return;
-        }
-        let start_pending = store
-            .get_command(start_command_id)
-            .ok()
-            .flatten()
-            .is_some_and(|command| !command.state.is_terminal());
-        let stop_pending = store
-            .generation_has_open_stop(&key.id, key.generation)
-            .unwrap_or(false);
-        let cleanup_terminal = agent.state == eliot_core::AgentState::Stopped
-            || agent.state == eliot_core::AgentState::Failed
-            || (agent.is_automatic_provider_probe() && agent.state == eliot_core::AgentState::Lost);
-        if !cleanup_terminal {
-            if !start_pending && !stop_pending {
-                return;
+    let artifact = loop {
+        let agent_id = key.id.clone();
+        let generation = key.generation;
+        let start = start_command_id.to_owned();
+        let path_text = path_text.clone();
+        let observed = crate::common::read_snapshot(&host.state.projection_readers, move |store| {
+            let Some(agent) = store.get_agent(&agent_id)? else {
+                return Ok(None);
+            };
+            if agent.generation != generation {
+                return Ok(None);
             }
-            drop(store);
-            if !matches!(
-                timeout_at(settle_deadline, progress.changed()).await,
-                Ok(Ok(()))
-            ) {
-                return;
+            let terminal = matches!(
+                agent.state,
+                eliot_core::AgentState::Stopped | eliot_core::AgentState::Failed
+            ) || (agent.is_automatic_provider_probe()
+                && agent.state == eliot_core::AgentState::Lost);
+            if !terminal {
+                let pending = store
+                    .get_command(&start)?
+                    .is_some_and(|command| !command.state.is_terminal())
+                    || store.generation_has_open_stop(&agent_id, generation)?;
+                return Ok(pending.then_some(None));
             }
-            continue;
-        }
-        let Ok(Some(artifact)) = store.known_artifact_path(&path_text) else {
-            return;
-        };
-        if artifact.agent != key.id
-            || artifact.generation != key.generation
-            || artifact.kind != ArtifactKind::Other
-            || artifact.purpose != "Swarm plugin instance directory"
-            || artifact.path != path_text
-            || artifact.identity != identity
-            || artifact.state != "registered"
-        {
-            return;
-        }
-        if !store.cleanup_agent_quiescent(&artifact).unwrap_or(false) {
-            drop(store);
-            if !matches!(
-                timeout_at(settle_deadline, progress.changed()).await,
-                Ok(Ok(()))
-            ) {
-                return;
+            let Some(artifact) = store.known_artifact_path(&path_text)? else {
+                return Ok(None);
+            };
+            if artifact.agent != agent_id
+                || artifact.generation != generation
+                || artifact.kind != ArtifactKind::Other
+                || artifact.purpose != "Swarm plugin instance directory"
+                || artifact.path != path_text
+                || artifact.state != "registered"
+            {
+                return Ok(None);
             }
-            continue;
+            Ok(Some(
+                store
+                    .cleanup_agent_quiescent(&artifact)?
+                    .then_some(artifact),
+            ))
+        })
+        .await;
+        match observed {
+            Ok(Some(Some(artifact))) => break artifact,
+            Ok(Some(None)) => {
+                if !matches!(
+                    timeout_at(settle_deadline, progress.changed()).await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+            }
+            _ => return,
         }
-        if host
+    };
+    // A generated path is unique to a single terminal generation. Recheck
+    // the pinned identity before empty-only removal, then let the Store
+    // compare registration and quiescence before recording the tombstone.
+    if artifact.identity != identity
+        || host
             .pinned_instance(&path, &key.id, key.generation, &identity)
             .is_err()
-        {
-            return;
-        }
-        if let Err(error) = std::fs::remove_dir(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            if !std::fs::read_dir(&path)
-                .ok()
-                .is_some_and(|mut entries| entries.next().is_some())
-            {
-                let error = Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("remove empty plugin instance directory: {error}"),
-                );
-                record_plugin_instance_cleanup_error(host_state, key, &error);
-            }
-        } else if let Err(error) = store.settle_empty_plugin_instance_removal(&artifact) {
-            record_plugin_instance_cleanup_error(host_state, key, &error);
-        }
+    {
         return;
+    }
+    if let Err(error) = std::fs::remove_dir(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        if !std::fs::read_dir(&path)
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_some())
+        {
+            let error = Error::new(
+                ErrorCode::PlatformIo,
+                format!("remove empty plugin instance directory: {error}"),
+            );
+            record_plugin_instance_cleanup_error(&host.state, key, &error);
+        }
+    } else {
+        let result = host
+            .state
+            .store
+            .apply(crate::rpc_latency::RemovedInstance(&artifact))
+            .await;
+        if let Err(error) = result {
+            record_plugin_instance_cleanup_error(&host.state, key, &error);
+        }
     }
 }
 

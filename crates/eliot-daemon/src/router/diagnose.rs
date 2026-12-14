@@ -56,7 +56,11 @@ impl Router {
                 .diagnose_turn(agent, turn_id, target, previous_crash)
                 .await;
         }
-        let is_command = match self.inner.store.lock().await.get_command(target) {
+        let is_command = match self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_command(target))
+        {
             Ok(command) => command.is_some(),
             Err(error) if error.code == ErrorCode::Invalid => false,
             Err(error) => return Err(error),
@@ -64,7 +68,7 @@ impl Router {
         if is_command {
             return self.diagnose_command(target, target, previous_crash).await;
         }
-        let is_agent = match self.inner.store.lock().await.get_agent(target) {
+        let is_agent = match self.inner.store.read(|snapshot| snapshot.get_agent(target)) {
             Ok(agent) => agent.is_some(),
             Err(error) if error.code == ErrorCode::Invalid => false,
             Err(error) => return Err(error),
@@ -95,7 +99,7 @@ impl Router {
         target: &str,
         previous_crash: Option<CrashMarker>,
     ) -> Result<DiagnoseResponse> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let command = store.get_command(command_id)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
@@ -211,7 +215,7 @@ impl Router {
         target: &str,
         previous_crash: Option<CrashMarker>,
     ) -> Result<DiagnoseResponse> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let generation = store
             .get_agent(agent)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found")))?
@@ -252,7 +256,7 @@ impl Router {
         target: &str,
         previous_crash: Option<CrashMarker>,
     ) -> Result<DiagnoseResponse> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let row = store.get_agent(agent)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
         })?;

@@ -3,6 +3,7 @@
 use super::super::Principal;
 use super::{AttentionReport, FrozenReport, ReportPhase, Router};
 use crate::common::OrJsonError;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs, MailMode, MailSendRequest,
@@ -49,16 +50,14 @@ pub(super) async fn persist_report_event(router: &Router, delivery: &FrozenRepor
     if router
         .inner
         .store
-        .lock()
-        .await
-        .attention_report_event(&report.incident_id, phase)?
+        .read(|snapshot| snapshot.attention_report_event(&report.incident_id, phase))?
         .is_some()
     {
         return Ok(());
     }
     let args = report_args(report)?;
     let already_admitted = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         store.get_command(&delivery.emit_command_id)?.is_some()
     };
     if !already_admitted {
@@ -74,9 +73,7 @@ pub(super) async fn persist_report_event(router: &Router, delivery: &FrozenRepor
             if router
                 .inner
                 .store
-                .lock()
-                .await
-                .attention_report_event(&report.incident_id, phase)?
+                .read(|snapshot| snapshot.attention_report_event(&report.incident_id, phase))?
                 .is_some() =>
         {
             Ok(())
@@ -132,7 +129,7 @@ pub(super) async fn persist_loss_delivery(
     let report = &delivery.report;
     let args = report_args(report)?;
     let already_admitted = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         store.get_command(&delivery.emit_command_id)?.is_some()
     };
     if !already_admitted
@@ -165,7 +162,7 @@ pub(super) async fn persist_loss_delivery(
             )
             .await?;
         let command_id = {
-            let store = router.inner.store.lock().await;
+            let store = router.inner.store.readers().snapshot()?;
             store
                 .attention_step_event(&report.incident_id, "resume_after_process_loss")?
                 .and_then(|event| event.data["command_id"].as_str().map(str::to_owned))
@@ -180,7 +177,7 @@ pub(super) async fn persist_loss_delivery(
 /// Whether the retained command under this loss delivery's deterministic emit
 /// id is this incident's own attention emit.
 async fn is_own_loss_emit(router: &Router, delivery: &FrozenReport) -> Result<bool> {
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.readers().snapshot()?;
     let retained = store.get_command(&delivery.emit_command_id)?;
     let Some(command) = retained else {
         return Ok(false);
@@ -215,7 +212,7 @@ async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
     timeout(REPORT_SETTLEMENT_TIMEOUT, async {
         loop {
             let command = {
-                let store = router.inner.store.lock().await;
+                let store = router.inner.store.readers().snapshot()?;
                 store.get_command(command_id)?
             };
             match command.as_ref().map(|command| command.state) {
@@ -277,7 +274,7 @@ async fn notice_recipient(router: &Router, candidate: Option<&str>) -> Result<Op
     let Some(candidate) = candidate else {
         return Ok(None);
     };
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.readers().snapshot()?;
     Ok(store
         .get_agent(candidate)?
         .filter(|agent| {
@@ -322,93 +319,101 @@ async fn send_child_notice(
     else {
         return Ok(NoticeDelivery::Skipped);
     };
-    let mut store = router.inner.store.lock().await;
-    let thread = attention_thread(&report.incident_id);
-    if store.swarm_mail_receipt_matches_thread(mail_id, &thread)?
-        || store.attention_owner_notice_exists(&report.incident_id)?
-    {
-        return Ok(NoticeDelivery::Settled);
-    }
-    let Some(parent) = store.get_agent(&report.agent_id)? else {
-        return Ok(NoticeDelivery::Skipped);
-    };
-    if parent.generation != report.generation {
-        return Ok(NoticeDelivery::Skipped);
-    }
-    let now = super::now_ms();
-    let mut checks = Vec::new();
-    for (id, _) in &report.children.children {
-        let Some(generation) = store.native_child_generation(&parent.id, parent.generation, id)?
-        else {
-            continue;
-        };
-        let Some(child) = store.get_agent(id)? else {
-            continue;
-        };
-        if let Some(activity) = child.activity
-            && activity.needs_attention(now, suspicion_ms)
+    let delivery = 'admission: {
+        let mut store = router.inner.store.admission().await;
+        let thread = attention_thread(&report.incident_id);
+        if store.swarm_mail_receipt_matches_thread(mail_id, &thread)?
+            || store.attention_owner_notice_exists(&report.incident_id)?
         {
-            let state = if activity.state == eliot_core::NativeChildActivityState::Lost {
-                "observation lost"
-            } else {
-                "stalled"
+            return Ok(NoticeDelivery::Settled);
+        }
+        let Some(parent) = store.get_agent(&report.agent_id)? else {
+            return Ok(NoticeDelivery::Skipped);
+        };
+        if parent.generation != report.generation {
+            return Ok(NoticeDelivery::Skipped);
+        }
+        let now = super::now_ms();
+        let mut checks = Vec::new();
+        for (id, _) in &report.children.children {
+            let Some(generation) =
+                store.native_child_generation(&parent.id, parent.generation, id)?
+            else {
+                continue;
             };
-            let turn = child.active_turn.as_deref().filter(|id| {
-                id.bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-            });
-            let turn_option = turn.map_or_else(String::new, |id| format!(" --turn-id {id}"));
-            checks.push(format!(
+            let Some(child) = store.get_agent(id)? else {
+                continue;
+            };
+            if let Some(activity) = child.activity
+                && activity.needs_attention(now, suspicion_ms)
+            {
+                let state = if activity.state == eliot_core::NativeChildActivityState::Lost {
+                    "observation lost"
+                } else {
+                    "stalled"
+                };
+                let turn = child.active_turn.as_deref().filter(|id| {
+                    id.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                });
+                let turn_option = turn.map_or_else(String::new, |id| format!(" --turn-id {id}"));
+                checks.push(format!(
                 "{id} ({state}). Read `swarm result {id} --generation {generation}{turn_option} --limit 1 --json`."
             ));
+            }
+        }
+        if checks.is_empty() {
+            return Ok(NoticeDelivery::Skipped);
+        }
+        let text = format!(
+            "Check {}'s native child turns.\n{}",
+            parent.id,
+            checks.join("\n")
+        );
+        if parent.observe_only
+            || !matches!(
+                parent.state,
+                AgentState::Idle | AgentState::Busy | AgentState::Waiting
+            )
+        {
+            break 'admission Err(text);
+        }
+        let request = MailSendRequest {
+            wake: true,
+            id: mail_id.to_owned(),
+            to: vec![parent.id],
+            mode: MailMode::Queue,
+            text,
+            thread: Some(thread),
+            reply_to_delivery: None,
+        };
+        request.validate()?;
+        // Admit under the same guard that proved the recipient and its child turns.
+        let change = router.mail_send_locked(
+            &mut store,
+            eliot_core::api::SWARM_MAIL_SENDER,
+            &request,
+            false,
+        )?;
+        Ok((request, change))
+    };
+    match delivery {
+        Ok((request, change)) => {
+            router.mail_send_finish(&request, change).await?;
+        }
+        Err(text) => {
+            route_notice(
+                router,
+                None,
+                mail_id,
+                owner_id,
+                &report.incident_id,
+                "Agent attention",
+                text,
+            )
+            .await?;
         }
     }
-    if checks.is_empty() {
-        return Ok(NoticeDelivery::Skipped);
-    }
-    let text = format!(
-        "Check {}'s native child turns.\n{}",
-        parent.id,
-        checks.join("\n")
-    );
-    if parent.observe_only
-        || !matches!(
-            parent.state,
-            AgentState::Idle | AgentState::Busy | AgentState::Waiting
-        )
-    {
-        drop(store);
-        route_notice(
-            router,
-            None,
-            mail_id,
-            owner_id,
-            &report.incident_id,
-            "Agent attention",
-            text,
-        )
-        .await?;
-        return Ok(NoticeDelivery::Settled);
-    }
-    let request = MailSendRequest {
-        wake: true,
-        id: mail_id.to_owned(),
-        to: vec![parent.id],
-        mode: MailMode::Queue,
-        text,
-        thread: Some(thread),
-        reply_to_delivery: None,
-    };
-    request.validate()?;
-    // Admit under the same guard that proved the recipient and its child turns.
-    let change = router.mail_send_locked(
-        &mut store,
-        eliot_core::api::SWARM_MAIL_SENDER,
-        &request,
-        false,
-    )?;
-    drop(store);
-    router.mail_send_finish(&request, change).await?;
     Ok(NoticeDelivery::Settled)
 }
 
@@ -453,14 +458,15 @@ pub(super) async fn resume_owner_notify(
     args: Value,
 ) -> Result<()> {
     let id = owner_notice_operation_id(router, original_id).await?;
-    let existing = router.inner.store.lock().await.get_command(&id)?;
+    let existing = router
+        .inner
+        .store
+        .read(|snapshot| snapshot.get_command(&id))?;
     if let Some(command) = existing {
         if router
             .inner
             .store
-            .lock()
-            .await
-            .owner_notify_committed(&id)?
+            .read(|snapshot| snapshot.owner_notify_committed(&id))?
         {
             return Ok(());
         }
@@ -502,7 +508,7 @@ pub(super) async fn resume_owner_notify(
 /// command semantics.
 async fn owner_notice_operation_id(router: &Router, original_id: &str) -> Result<String> {
     const MAX_RETRIES: u8 = 3;
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.readers().snapshot()?;
     let mut id = original_id.to_owned();
     for retry in 0..=MAX_RETRIES {
         if store.owner_notify_committed(&id)? {
@@ -563,7 +569,7 @@ async fn owner_notice_operation_id(router: &Router, original_id: &str) -> Result
 /// A retained loss has a single manager or Owner notice, even on retries.
 async fn loss_notice_exists(router: &Router, delivery: &FrozenReport) -> Result<bool> {
     let report = &delivery.report;
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.readers().snapshot()?;
     let thread = attention_thread(&report.incident_id);
     Ok(store.attention_owner_notice_exists(&report.incident_id)?
         || store.swarm_mail_receipt_matches_thread(&delivery.supervisor_mail_id, &thread)?

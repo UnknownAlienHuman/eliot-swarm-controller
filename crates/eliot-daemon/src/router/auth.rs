@@ -475,31 +475,25 @@ impl Router {
     }
 }
 
-/// Run one synchronous Store mutation as the caller. A remote manager's runs
-/// with delegated Owner authority inside its Access Grant fence.
-pub(super) fn store_as<T>(
-    store: &mut eliot_store::Store,
-    principal: &Principal,
-    mutate: impl FnOnce(&mut eliot_store::Store, &str) -> Result<T>,
-) -> Result<T> {
-    match principal {
-        Principal::RemoteAccess(grant, call) => {
-            store.as_remote_manager(call, grant.revision, mutate)
+impl Principal {
+    pub(super) fn admission_caller(&self) -> crate::rpc_latency::AdmissionCaller {
+        use crate::rpc_latency::AdmissionCaller;
+        match self {
+            Principal::RemoteAccess(grant, call) => AdmissionCaller::Remote {
+                call: call.clone(),
+                grant_revision: grant.revision,
+            },
+            _ => AdmissionCaller::Local(super::principal_name(self)),
         }
-        _ => mutate(store, &super::principal_name(principal)),
     }
-}
 
-pub(super) fn store_as_task_manager<T>(
-    store: &mut eliot_store::Store,
-    principal: &Principal,
-    mutate: impl FnOnce(&mut eliot_store::Store, &str) -> Result<T>,
-) -> Result<T> {
-    match principal {
-        Principal::Agent { .. } => {
-            store.as_project_task_manager(&super::principal_name(principal), mutate)
+    pub(super) fn task_caller(&self) -> crate::rpc_latency::AdmissionCaller {
+        match self {
+            Principal::Agent { .. } => {
+                crate::rpc_latency::AdmissionCaller::ProjectManager(super::principal_name(self))
+            }
+            _ => self.admission_caller(),
         }
-        _ => store_as(store, principal, mutate),
     }
 }
 

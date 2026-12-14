@@ -3,6 +3,7 @@
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit};
 use crate::git_integration::{boot_id, sender_closed};
+use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
     CheckProcessLease, CheckProcessOwner, ProcessCapture, ProcessFailure, ProcessLease,
     ProcessOutcome, TASK_BASE_ENV, run_check_process,
@@ -87,7 +88,7 @@ impl Router {
                 eliot_core::workspace_path_key(input.common_dir).as_bytes(),
             );
             let target = self.lock_check_cargo_target(key).await?;
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if store.cargo_check_target_has_writer(&target.key)? {
                 store.set_check_custody_wait(&run.id, true, now_ms())?;
                 return match phase {
@@ -336,13 +337,17 @@ impl Router {
             let Ok(permit) = lock.try_lock_owned() else {
                 continue;
             };
-            let Ok(store) = tokio::time::timeout_at(deadline, self.inner.store.lock()).await else {
+            let Ok(has_writer) = tokio::time::timeout_at(
+                deadline,
+                self.read_snapshot(move |store| store.cargo_check_target_has_writer(&key)),
+            )
+            .await
+            else {
                 break;
             };
-            if store.cargo_check_target_has_writer(&key)? {
+            if has_writer? {
                 continue;
             }
-            drop(store);
             // Keep custody until the blocking operation settles even if the
             // caller cancels its wait for maintenance.run.
             let result = tokio::task::spawn_blocking(move || {
@@ -390,7 +395,7 @@ impl Router {
                 }
                 _ = probes.tick() => {}
             }
-            if !matches!(current(&*self.inner.store.lock().await), Ok(true)) {
+            if !matches!(self.inner.store.read(&current), Ok(true)) {
                 return;
             }
         }
@@ -400,7 +405,10 @@ impl Router {
         &self,
         run: &TaskCheckRun,
     ) -> Result<Option<TaskCheckOutcome>> {
-        let saved = self.inner.store.lock().await.local_check_receipt(run)?;
+        let saved = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.local_check_receipt(run))?;
         let cargo = match saved.and_then(|receipt| receipt.cargo_cache_key) {
             Some(key) => Some(self.lock_check_cargo_target(key).await?),
             None => None,
@@ -413,7 +421,10 @@ impl Router {
         run: &TaskCheckRun,
         cargo: Option<&CargoCheckTarget>,
     ) -> Result<Option<TaskCheckOutcome>> {
-        let saved = self.inner.store.lock().await.local_check_receipt(run)?;
+        let saved = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.local_check_receipt(run))?;
         if let Some(receipt) = saved {
             if let Some(outcome) = receipt.completed.clone() {
                 return self
@@ -422,18 +433,24 @@ impl Router {
             }
             let permit = cargo.map(|target| target.permit.clone());
             if matches!(self.check_writer_stopped(&receipt, permit).await, Ok(true)) {
-                let mut store = self.inner.store.lock().await;
-                if let Some(current) = store.local_check_receipt(run)?
-                    && same_check_writer(&receipt, &current)
-                {
-                    let outcome = if let Some(outcome) = current.completed.clone() {
-                        outcome
+                let settled = {
+                    let mut store = self.inner.store.admission().await;
+                    if let Some(current) = store.local_check_receipt(run)?
+                        && same_check_writer(&receipt, &current)
+                    {
+                        let outcome = if let Some(outcome) = current.completed.clone() {
+                            outcome
+                        } else {
+                            let outcome = TaskCheckOutcome::interrupted_without_receipt();
+                            store.record_local_check_outcome(run, outcome.clone(), now_ms())?;
+                            outcome
+                        };
+                        Some((current, outcome))
                     } else {
-                        let outcome = TaskCheckOutcome::interrupted_without_receipt();
-                        store.record_local_check_outcome(run, outcome.clone(), now_ms())?;
-                        outcome
-                    };
-                    drop(store);
+                        None
+                    }
+                };
+                if let Some((current, outcome)) = settled {
                     return self
                         .release_check_resources(run, &current, outcome, cargo)
                         .await;
@@ -442,9 +459,8 @@ impl Router {
         }
         self.inner
             .store
-            .lock()
-            .await
-            .set_check_custody_wait(&run.id, true, now_ms())?;
+            .set_check_custody_wait(&run.id, true)
+            .await?;
         Ok(None)
     }
 
@@ -457,9 +473,8 @@ impl Router {
     ) -> Result<Option<TaskCheckOutcome>> {
         self.inner
             .store
-            .lock()
-            .await
-            .record_local_check_outcome(run, outcome.clone(), now_ms())?;
+            .record_local_check_outcome(run, outcome.clone())
+            .await?;
         self.release_check_resources(run, receipt, outcome, cargo)
             .await
     }
@@ -488,9 +503,7 @@ impl Router {
                 && self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .cargo_check_target_has_writer(&cargo.key)?
+                    .read(|snapshot| snapshot.cargo_check_target_has_writer(&cargo.key))?
             {
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,
@@ -500,7 +513,7 @@ impl Router {
             Ok(())
         }
         .await;
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         if let Err(error) = released {
             let detail = self
                 .secret_policy_snapshot()

@@ -207,16 +207,12 @@ impl PluginHost {
             ),
             _ => ("custody could not be confirmed", None),
         };
-        self.state.store.lock().await.sync_runtime_custody_wait(
-            scope,
-            Some(&eliot_core::api::OwnerWait {
+        self.state.store.sync_runtime_custody_wait(scope, Some(&eliot_core::api::OwnerWait {
                 reason: format!("{owner}: {cause} for Runtime PID {} (birth {}).", identity.pid, identity.start_time),
                 next_step: "Swarm rechecks on process exit or a custody change and blocks replacement until it confirms family exit and drains the retained source.".to_owned(),
                 next_at_ms: None,
                 owner_action: owner_action.map(str::to_owned),
-            }),
-            now_ms(),
-        )
+            })).await
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -231,7 +227,7 @@ impl PluginHost {
     ) -> Result<()> {
         let result = async {
             {
-                let store = self.state.store.lock().await;
+                let store = self.state.store.readers().snapshot()?;
                 crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
             }
             #[cfg(windows)]
@@ -248,9 +244,9 @@ impl PluginHost {
                         } => self
                             .state
                             .store
-                            .lock()
-                            .await
-                            .generation_start_command(agent_id, *generation)?
+                            .read(|snapshot| {
+                                snapshot.generation_start_command(agent_id, *generation)
+                            })?
                             .map(|start| Binding {
                                 scope: scope.clone(),
                                 start_op_id: start.id,
@@ -289,12 +285,9 @@ impl PluginHost {
                 )
                 .await?;
                 if let ExecutionScope::AgentGeneration { agent_id, .. } = scope {
-                    let (processes, processes_truncated) = self
-                        .state
-                        .store
-                        .lock()
-                        .await
-                        .recorded_custody_processes(agent_id, generation)?;
+                    let (processes, processes_truncated) = self.state.store.read(|snapshot| {
+                        snapshot.recorded_custody_processes(agent_id, generation)
+                    })?;
                     let retained = eliot_store::RetainedGeneration {
                         agent: agent_id.clone(),
                         generation,
@@ -426,9 +419,7 @@ impl PluginHost {
         let namespace = self
             .state
             .store
-            .lock()
-            .await
-            .process_custody_namespace(&agent.id, agent.generation)
+            .read(|snapshot| snapshot.process_custody_namespace(&agent.id, agent.generation))
             .map_err(AgentSpawnError::NotSpawned)?
             .ok_or_else(|| {
                 AgentSpawnError::NotSpawned(Error::new(

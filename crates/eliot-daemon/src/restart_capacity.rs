@@ -18,7 +18,7 @@ pub(crate) async fn probe_custody(
     let _ = store;
     #[cfg(any(windows, target_os = "linux"))]
     if let Some(namespace) = generation.custody_namespace.as_deref() {
-        let store = store.lock().await;
+        let store = store.readers().snapshot()?;
         crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
     }
     tokio::task::spawn_blocking(move || restart_custody(&generation))
@@ -28,7 +28,7 @@ pub(crate) async fn probe_custody(
 
 /// Release proven-closed capacity or record a change in the missing proof.
 pub(crate) fn commit(
-    store: &mut eliot_store::Store,
+    store: &mut crate::rpc_latency::StoreAdmission<'_>,
     generation: &RetainedGeneration,
     custody: RestartCustody,
 ) -> Result<Vec<Event>> {

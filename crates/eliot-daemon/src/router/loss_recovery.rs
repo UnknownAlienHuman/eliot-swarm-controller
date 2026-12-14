@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::AttentionStep;
 
 impl Router {
@@ -25,7 +26,7 @@ impl Router {
             request, workspace, ..
         } = self.prepare_submission(request, &Principal::Owner).await?;
         let admission = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if !store.process_loss_resume_evidence(agent, generation, event_seq)? {
                 return Ok(());
             }

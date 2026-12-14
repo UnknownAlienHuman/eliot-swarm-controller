@@ -129,13 +129,16 @@ impl Monitoring {
                 updated_at: now_ms(),
             };
             {
-                let mut store = self.inner.store.lock().await;
-                let events = store.observe_processes(
-                    &agent.id,
-                    agent.generation,
-                    std::slice::from_ref(&record),
-                    record.updated_at,
-                )?;
+                let events = self
+                    .inner
+                    .store
+                    .observe_processes(
+                        &agent.id,
+                        agent.generation,
+                        std::slice::from_ref(&record),
+                        record.updated_at,
+                    )
+                    .await?;
                 self.inner.bus.publish(&events);
             }
             if let Some(target) = target {
@@ -186,11 +189,9 @@ impl Monitoring {
                 )))
             }
             Ok(false) => {
-                let recorded = self.inner.store.lock().await.agent_wake_process(
-                    &agent.id,
-                    agent.generation,
-                    identity,
-                )?;
+                let recorded = self.inner.store.read(|snapshot| {
+                    snapshot.agent_wake_process(&agent.id, agent.generation, identity)
+                })?;
                 let exit_code = recorded
                     .filter(|record| record.state == ProcessState::Exited)
                     .and_then(|record| record.exit_code);
@@ -205,7 +206,7 @@ impl Monitoring {
                 if force_sample && let Some(target) = target {
                     let _ = self.sample_target(&target).await;
                 }
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 store.agent_wake_process(&agent.id, agent.generation, identity)
             }
         }

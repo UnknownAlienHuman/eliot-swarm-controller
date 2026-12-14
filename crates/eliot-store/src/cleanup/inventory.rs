@@ -346,7 +346,7 @@ impl Store {
 
     /// Limit SQLite work as well as the number of returned rows. One deadline
     /// covers every slice the router needs for the same manual page.
-    pub fn cleanup_manual_inventory(
+    pub(crate) fn cleanup_manual_inventory(
         &mut self,
         principal: &str,
         request: &CleanupPlanRequest,

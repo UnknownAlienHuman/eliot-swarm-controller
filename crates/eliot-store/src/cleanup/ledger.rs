@@ -21,7 +21,6 @@ const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
 /// Bound daemon-owned custody metadata within one Agent generation. This is
 /// deliberately per generation: user artifact capacity must not stop launches.
 const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
-const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 
 pub(super) const STARTUP_NATIVE_SESSION_PURPOSE: &str = "failed native start";
 
@@ -130,13 +129,17 @@ pub(crate) const REMOVED_ARTIFACT: &str = "json_extract(a.body, '$.state') = 're
 pub(crate) const CLEANUP_PLAN_AGE: &str = "json_extract(p.body, '$.created_at') <= :plan_cutoff";
 
 pub(crate) fn artifact_tombstone_select(plans: &str) -> String {
+    tombstones(plans, "")
+}
+
+fn tombstones(plans: &str, keys: &str) -> String {
     format!(
         "WITH refs AS MATERIALIZED (
                  SELECT DISTINCT json_extract(i.value, '$.artifact.id') AS id
                  FROM {plans} p, json_each(p.body, '$.items') i
              )
              SELECT a.id FROM artifacts a
-                 WHERE a.seq < (SELECT MAX(seq) FROM artifacts)
+                 WHERE {keys} a.seq < (SELECT MAX(seq) FROM artifacts)
                    AND {REMOVED_ARTIFACT}
                    AND json_extract(a.body, '$.kind') <> 'native_session'
                    AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.id = a.id)
@@ -153,9 +156,13 @@ const UNBOUND_DELETE_PLAN: &str = "p.id NOT IN (
 )";
 
 pub(crate) fn settled_cleanup_plan_select() -> String {
+    settled_plans("")
+}
+
+fn settled_plans(keys: &str) -> String {
     format!(
         "SELECT p.id FROM cleanup_plans p JOIN writes w ON w.id = p.apply_id
-             WHERE w.method = 'cleanup.apply'
+             WHERE {keys} w.method = 'cleanup.apply'
                AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
                AND json_extract(w.result, '$.state') IS NOT 'running'
                AND json_type(w.result, '$.items') = 'array'
@@ -183,9 +190,13 @@ pub(crate) fn settled_cleanup_plan_select() -> String {
 }
 
 pub(crate) fn stale_cleanup_plan_select() -> String {
+    stale_plans("")
+}
+
+fn stale_plans(keys: &str) -> String {
     format!(
         "SELECT p.id FROM cleanup_plans p
-        WHERE p.apply_id IS NULL AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
+        WHERE {keys} p.apply_id IS NULL AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
         ORDER BY p.id LIMIT :plan_limit"
     )
 }
@@ -194,31 +205,107 @@ pub(crate) fn cleanup_metadata_cutoff(now: i64) -> i64 {
     now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1)
 }
 
+/// Prepared on a reader. A newly unpinned artifact is picked up next pass,
+/// so no scan for additional work is needed after a plan is deleted.
+pub(crate) enum CleanupPrune {
+    Plans {
+        cutoff: i64,
+        settled: String,
+        stale: String,
+    },
+    Tombstones(String),
+}
+
+impl CleanupPrune {
+    pub(crate) fn prepare(db: &Connection, now: i64, limit: i64) -> Result<Vec<Self>> {
+        let cutoff = cleanup_metadata_cutoff(now);
+        let select = |sql: String| {
+            db.query_row(
+                &format!("SELECT json_group_array(id) FROM ({sql})"),
+                named_params! { ":plan_cutoff": cutoff, ":plan_limit": (limit / 4).max(1) },
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sql_error!())
+        };
+        let settled = select(settled_cleanup_plan_select())?;
+        let stale = select(stale_cleanup_plan_select())?;
+        let mut batches = Vec::new();
+        if settled != "[]" || stale != "[]" {
+            batches.push(Self::Plans {
+                cutoff,
+                settled,
+                stale,
+            });
+        }
+        let ids = db
+            .query_row(
+                &format!(
+                    "SELECT json_group_array(id) FROM ({})",
+                    artifact_tombstone_select("cleanup_plans")
+                ),
+                named_params! { ":tombstone_limit": limit },
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sql_error!())?;
+        if ids != "[]" {
+            batches.push(Self::Tombstones(ids));
+        }
+        Ok(batches)
+    }
+}
+
 impl Store {
     pub fn artifact_capacity(&self) -> Result<ArtifactCapacityView> {
         self.ensure_committed_reads()?;
         artifact_capacity(&self.connection)
     }
 
-    pub(crate) fn prune_cleanup_metadata(&mut self, now: i64) -> Result<(i64, i64)> {
+    pub(crate) fn prune_cleanup_metadata(
+        &mut self,
+        batch: CleanupPrune,
+        limit: i64,
+    ) -> Result<(i64, i64)> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let cutoff = cleanup_metadata_cutoff(now);
-        let plans = prune_settled_cleanup_plans_tx(&tx, cutoff)?
-            + prune_stale_cleanup_plans_tx(&tx, cutoff)?;
-        // The maximum sequence anchors later insertion and inventory cursors,
-        // and native-session tombstones fence resuming the archived subject.
-        let artifacts = tx
-            .execute(
-                &format!(
-                    "DELETE FROM artifacts WHERE id IN ({})",
-                    artifact_tombstone_select("cleanup_plans")
-                ),
-                named_params! { ":tombstone_limit": ARTIFACT_TOMBSTONE_BATCH },
-            )
-            .map_err(sql_error!())? as i64;
+        let (plans, artifacts) = match batch {
+            CleanupPrune::Plans {
+                cutoff,
+                settled,
+                stale,
+            } => {
+                let delete = |ids: &str, select: fn(&str) -> String| -> Result<i64> {
+                    if ids == "[]" {
+                        return Ok(0);
+                    }
+                    let sql = select("p.id IN (SELECT value FROM json_each(:ids)) AND");
+                    tx.execute(
+                        &format!("DELETE FROM cleanup_plans WHERE id IN ({sql})"),
+                        named_params! { ":ids": ids, ":plan_cutoff": cutoff, ":plan_limit": (limit / 4).max(1) },
+                    ).map(|n| n as i64).map_err(sql_error!())
+                };
+                (
+                    delete(&settled, settled_plans)? + delete(&stale, stale_plans)?,
+                    0,
+                )
+            }
+            CleanupPrune::Tombstones(ids) => {
+                // Recheck the max sequence, native-session fence and references
+                // in the current bounded plan ledger before deleting any key.
+                let sql = tombstones(
+                    "cleanup_plans",
+                    "a.id IN (SELECT value FROM json_each(:ids)) AND",
+                );
+                let deleted = tx
+                    .execute(
+                        &format!("DELETE FROM artifacts WHERE id IN ({sql})"),
+                        named_params! { ":ids": ids, ":tombstone_limit": limit },
+                    )
+                    .map_err(sql_error!())?;
+                (0, deleted as i64)
+            }
+        };
         commit_transaction(tx, &self.write_faulted)?;
         Ok((plans, artifacts))
     }
@@ -1315,7 +1402,7 @@ pub(crate) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapac
 /// `unknown` attempt, a receipt-less consumed plan with an uncertain outcome,
 /// or a fresh preview. Returns the reclaimed count.
 fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<i64> {
-    let settled = prune_settled_cleanup_plans_tx(tx, i64::MAX)?;
+    let settled = prune_settled_cleanup_plans_tx(tx, i64::MAX, CLEANUP_PLAN_RECLAIM_BATCH)?;
     // A consumed plan whose receipt was pruned before retention pinned
     // consumed receipts can never replay (exact replay needs the receipt) and
     // can never settle further through this row. Reclaim it when its own
@@ -1345,29 +1432,29 @@ fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<
     // within the retry window is abandoned, and its delayed apply reads
     // `not_found` so the manager re-previews through this same path.
     let stale_cutoff = now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS);
-    let stale = prune_stale_cleanup_plans_tx(tx, stale_cutoff)?;
+    let stale = prune_stale_cleanup_plans_tx(tx, stale_cutoff, CLEANUP_PLAN_RECLAIM_BATCH)?;
     Ok(settled + stranded + stale)
 }
 
-fn prune_settled_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
+fn prune_settled_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64, limit: i64) -> Result<i64> {
     tx.execute(
         &format!(
             "DELETE FROM cleanup_plans WHERE id IN ({})",
             settled_cleanup_plan_select()
         ),
-        named_params! { ":plan_cutoff": cutoff, ":plan_limit": CLEANUP_PLAN_RECLAIM_BATCH },
+        named_params! { ":plan_cutoff": cutoff, ":plan_limit": limit },
     )
     .map(|rows| rows as i64)
     .map_err(sql_error!())
 }
 
-fn prune_stale_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
+fn prune_stale_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64, limit: i64) -> Result<i64> {
     tx.execute(
         &format!(
             "DELETE FROM cleanup_plans WHERE id IN ({})",
             stale_cleanup_plan_select()
         ),
-        named_params! { ":plan_cutoff": cutoff, ":plan_limit": CLEANUP_PLAN_RECLAIM_BATCH },
+        named_params! { ":plan_cutoff": cutoff, ":plan_limit": limit },
     )
     .map(|rows| rows as i64)
     .map_err(sql_error!())

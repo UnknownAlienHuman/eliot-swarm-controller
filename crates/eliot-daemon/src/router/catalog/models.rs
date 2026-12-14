@@ -71,9 +71,7 @@ impl Router {
         let agent = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(agent)?
+            .read(|snapshot| snapshot.get_agent(agent))?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent was not found"))?;
         if agent.observe_only || !agent.profile_snapshot.is_object() {
             return Err(Error::new(
@@ -179,9 +177,7 @@ impl Router {
             && !self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_agent(&agent)?
+                .read(|snapshot| snapshot.get_agent(&agent))?
                 .is_some_and(|agent| agent.generation == generation)
         {
             return Err(Error::new(

@@ -20,16 +20,15 @@ impl TurnPreviews {
             other => principal_name(other),
         };
         let (mut watch, mut snapshot) = {
-            let store = store.lock().await;
-            if !authorized_active(&store, principal, &request)? {
+            if !store.read(|reader| authorized_active(reader, principal, &request))? {
                 return Ok(ended());
             }
-            // Reserve before releasing the Store read so a committed terminal
-            // cannot slip between the active-turn check and subscription.
-            (
-                self.subscribe(&request, principal_key)?,
-                self.snapshot(&request),
-            )
+            // Close the check/subscribe race with a fresh committed read.
+            let watch = self.subscribe(&request, principal_key)?;
+            if !store.read(|reader| authorized_active(reader, principal, &request))? {
+                return Ok(ended());
+            }
+            (watch, self.snapshot(&request))
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut waited = false;
@@ -58,8 +57,7 @@ impl TurnPreviews {
         // The caller's generation or scope can change during a long poll.
         // Recheck once at disclosure, independently of wake frequency.
         if waited && !matches!(principal, Principal::Owner) {
-            let store = store.lock().await;
-            if !authorized_active(&store, principal, &request)? {
+            if !store.read(|reader| authorized_active(reader, principal, &request))? {
                 response = ended();
             }
         } else if *watch.updates.borrow() {

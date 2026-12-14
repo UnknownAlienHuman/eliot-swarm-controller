@@ -70,13 +70,13 @@ impl Router {
                     .collect::<Result<Vec<_>>>()?;
                 (payload, decisions)
             };
-            let mut store = self.inner.store.lock().await;
-            match store.bind_owner_decision_batch(
-                &request.id,
-                &payload,
-                &submitted,
-                super::now_ms(),
-            ) {
+
+            match self
+                .inner
+                .store
+                .bind_owner_decision_batch(&request.id, &payload, &submitted)
+                .await
+            {
                 Ok(bound) => (bound, false),
                 // A retained command can outlive its batch. Follow its receipt
                 // without admitting any new work under an expired reservation.
@@ -256,11 +256,7 @@ impl Router {
             }
         }
         if !expired && !retry {
-            self.inner
-                .store
-                .lock()
-                .await
-                .retire_owner_batch(&request.id)?;
+            self.inner.store.retire_owner_batch(&request.id).await?;
         }
         RpcReply::encode_internal(result, "owner decision batch could not be encoded")
     }

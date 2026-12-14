@@ -272,7 +272,7 @@ impl Store {
     pub fn recover_harness_logins(
         &mut self,
         now: i64,
-        mut console_gone: impl FnMut(AuthConsoleIdentity) -> bool,
+        gone: &[AuthConsoleIdentity],
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
@@ -302,7 +302,11 @@ impl Store {
             };
             let mut events = Vec::new();
             for (harness, phase, resolved, console) in expired {
-                if console.is_some_and(|identity| !console_gone(identity)) {
+                if console.is_some_and(|identity| {
+                    !gone
+                        .iter()
+                        .any(|old| old.pid == identity.pid && old.start_time == identity.start_time)
+                }) {
                     continue;
                 }
                 if !resolved && phase == "claimed" {

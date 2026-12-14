@@ -37,7 +37,8 @@ mod projects;
 pub use git_integration_custody::IntegrationCustody;
 mod projection_readers;
 mod provider_holds;
-pub use projection_readers::ProjectionReaders;
+pub use projection_readers::{Projection, ProjectionReaders};
+pub use provider_holds::ProviderHoldRecovery;
 mod restart_queue;
 mod result_page;
 mod settings;
@@ -57,8 +58,8 @@ pub use coordination::{
     VarSetGroupOutcome,
 };
 pub use digests::{
-    DigestRegisterOutcome, DigestRow, DigestTurn, PendingDigestRows, SkippedDigestRow,
-    child_run_digest_id,
+    DigestRegisterOutcome, DigestRegistered, DigestRow, DigestTurn, PendingDigestRows,
+    SkippedDigestRow, child_run_digest_id,
 };
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
@@ -72,7 +73,7 @@ pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };
 pub use retention::{
-    CommandRetention, RetentionReport, RetentionSpaceStatus, StoreCompactionReport,
+    CommandRetention, RetentionBatch, RetentionReport, RetentionSpaceStatus, StoreCompactionReport,
 };
 pub use turn_recovery::{
     ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
@@ -172,7 +173,9 @@ mod retention;
 mod schema;
 mod source_batches;
 mod source_state;
-pub use source_batches::{CLOSED_SOURCE_BATCH_LOCATION, PreparedSourceBatch, ReadyToolBatch};
+pub use source_batches::{
+    CLOSED_SOURCE_BATCH_LOCATION, PreparedSourceBatch, PreparedTaskSourceBatch, ReadyToolBatch,
+};
 mod source_handoff;
 mod source_install;
 mod switch;
@@ -193,14 +196,14 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
+    PreparedTaskStop, RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
     TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
     TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
     TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
     TaskRemoteImportBinding, TaskRemoteRuntime, TaskRevisionOutcome, TaskRuntimeIntent,
     TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
-    TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
-    verdict_assignment_unavailable,
+    TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
+    TaskWorkspaceHandoff, verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,

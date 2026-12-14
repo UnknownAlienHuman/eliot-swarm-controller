@@ -1,5 +1,6 @@
 //! Store-owned FIFO dispatch for commands whose effect is a local event.
 use super::StoreLock;
+use crate::rpc_latency::StoreChecks as _;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::{Error, ErrorCode};
 use eliot_plugin::sync::LockExt;
@@ -43,7 +44,9 @@ impl StoreLock {
     /// still take either valid path.
     pub(crate) fn user_event_dispatch_idle(&self) -> bool {
         let pending = self.user_events.pending.lock_recover();
-        pending.is_empty() && self.user_events.flush.try_lock().is_ok() && self.try_lock().is_ok()
+        pending.is_empty()
+            && self.user_events.flush.try_lock().is_ok()
+            && self.try_admission().is_ok()
     }
 
     pub(crate) async fn dispatch_queued_user_event(
@@ -70,7 +73,7 @@ impl StoreLock {
     }
 
     async fn flush_user_event_dispatch(&self, context: &UserEventDispatchContext) {
-        let mut store = self.lock_for_group().await;
+        let mut store = self.group_admission().await;
         let batch: Vec<_> = {
             let mut pending = self.user_events.pending.lock_recover();
             let count = pending.len().min(MAX_DISPATCH_GROUP);
@@ -92,14 +95,10 @@ impl StoreLock {
                 .collect()
         } else {
             let ids: Vec<_> = batch.iter().map(|item| item.id.clone()).collect();
-            store.dispatch_user_event_group(
-                &ids,
-                |data| crate::redaction::redact_registered_outcome(data, &context.secrets),
-                now_ms(),
-            )
+            store.dispatch_user_event_group(&ids, &context.secrets, now_ms())
         };
-        // Publish after COMMIT, in dispatch/effect order, before another
-        // writer can publish a later sequence.
+        // Publish after COMMIT in dispatch/effect order before releasing
+        // the flush gate to the next queued batch.
         for outcome in &outcomes {
             if let Ok(change) = &outcome.dispatch {
                 context.bus.publish_commands(&change.events);

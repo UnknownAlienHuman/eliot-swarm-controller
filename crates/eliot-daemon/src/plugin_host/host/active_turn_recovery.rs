@@ -108,7 +108,7 @@ impl PluginHost {
                 tokio::time::sleep(delay).await;
             }
             let current = {
-                let store = self.state.store.lock().await;
+                let store = self.state.store.readers().snapshot()?;
                 let Some(current) = store.get_agent(&agent.id)? else {
                     return Ok(None);
                 };

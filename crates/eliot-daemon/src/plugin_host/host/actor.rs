@@ -21,6 +21,7 @@ use super::{
 use crate::common::OrJsonError;
 use crate::monitor::Monitoring;
 use crate::platform::OwnedChild;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{Agent, AgentStartParams, AgentState, CommandState, Error, FailureOrigin, Result};
 use eliot_plugin::protocol::{AgentStartBlocker, ArchivedResumeBinding};
@@ -93,7 +94,7 @@ async fn wait_for_late_family_exit(
     loop {
         {
             let host = state.upgrade()?;
-            let store = host.store.lock().await;
+            let store = host.store.admission().await;
             if !matches!(store.get_agent(&key.id), Ok(Some(agent))
                 if agent.generation == key.generation && !agent.is_terminal())
             {
@@ -862,9 +863,8 @@ async fn record_start_failure_custody(
     );
     let result = state
         .store
-        .lock()
-        .await
-        .record_startup_native_session(&actor.start_command.id, artifact);
+        .record_startup_native_session(&actor.start_command.id, artifact)
+        .await;
     if let Err(error) = &result {
         // The command outcome remains the primary readback. Keep the exact
         // binding in the existing daemon log if the Store writer also fails.
@@ -1003,23 +1003,24 @@ async fn archive_resume_is_current(actor: &AgentActorConfig) -> Result<bool> {
             "plugin host stopped during archived Resume",
         )
     })?;
-    let mut store = state.store.lock().await;
-    let agent = &actor.agent;
-    let current = store.get_agent(&agent.id)?.is_some_and(|current| {
-        current.generation == agent.generation
-            && current.state == AgentState::Starting
-            && !current.archived
-            && current.native_ref == agent.native_ref
-            && current.native_scope == agent.native_scope
-    });
-    Ok(current
-        && store
-            .get_command(&actor.start_command.id)?
-            .is_some_and(|command| {
+    let agent = actor.agent.clone();
+    let start = actor.start_command.id.clone();
+    crate::common::read_snapshot(&state.projection_readers, move |store| {
+        let current = store.get_agent(&agent.id)?.is_some_and(|current| {
+            current.generation == agent.generation
+                && current.state == AgentState::Starting
+                && !current.archived
+                && current.native_ref == agent.native_ref
+                && current.native_scope == agent.native_scope
+        });
+        Ok(current
+            && store.get_command(&start)?.is_some_and(|command| {
                 command.state == CommandState::Dispatched
                     && command.generation == Some(agent.generation)
             })
-        && !store.generation_has_open_stop(&agent.id, agent.generation)?)
+            && !store.generation_has_open_stop(&agent.id, agent.generation)?)
+    })
+    .await
 }
 
 fn startup_loss_origin(error: &Error) -> Option<FailureOrigin> {

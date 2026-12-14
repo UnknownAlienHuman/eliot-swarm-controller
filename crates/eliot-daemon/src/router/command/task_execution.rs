@@ -4,6 +4,7 @@ use crate::router::plugin_host::{
     TaskAttemptRuntime, TaskRuntimeError, TaskRuntimeReceipt, TaskRuntimeState,
 };
 use crate::router::{Principal, Router, patch_digest::task_review_input};
+use crate::rpc_latency::StoreChecks as _;
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
@@ -178,7 +179,7 @@ impl Router {
         bus: &Bus,
     ) -> Result<Option<TaskDispatch>> {
         {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Err(error) = store.ensure_task_control_durable() {
                 if self
                     .inner
@@ -227,9 +228,7 @@ impl Router {
         let candidate = self
             .inner
             .store
-            .lock()
-            .await
-            .task_aggregate_review_candidate(task)?;
+            .read(|snapshot| snapshot.task_aggregate_review_candidate(task))?;
         let Some(candidate) = candidate else {
             return Ok(());
         };
@@ -249,14 +248,13 @@ impl Router {
                 independence: route.independence,
             })
             .collect::<Vec<_>>();
-        let mut store = self.inner.store.lock().await;
-        match store.admit_task_aggregate_reviewer(
-            &candidate,
-            &choices,
-            &operation_id(),
-            &operation_id(),
-            now_ms(),
-        ) {
+
+        match self
+            .inner
+            .store
+            .admit_task_aggregate_reviewer(&candidate, &choices, &operation_id(), &operation_id())
+            .await
+        {
             Ok(events) => self.publish_locked(&events),
             Err(error) if transient_admission_change(&error) => {}
             Err(error) => return Err(error),
@@ -266,7 +264,7 @@ impl Router {
 
     async fn claim_task_analyst(&self, task: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
         let admission = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(subject) = store.task_analysis_subject(task)? else {
                 return Ok(());
             };
@@ -312,15 +310,18 @@ impl Router {
                 admission.route.executor_family.as_deref(),
             )
             .await?;
-        let mut store = self.inner.store.lock().await;
-        let result = store.admit_task_analyst(
-            &admission.route.subject,
-            &scan,
-            &choices,
-            &operation_id(),
-            &operation_id(),
-            now_ms(),
-        );
+
+        let result = self
+            .inner
+            .store
+            .admit_task_analyst(
+                &admission.route.subject,
+                &scan,
+                &choices,
+                &operation_id(),
+                &operation_id(),
+            )
+            .await;
         match result {
             Ok(change) => self.publish_locked(&change.events),
             Err(error) if transient_admission_change(&error) => {}
@@ -330,7 +331,10 @@ impl Router {
     }
 
     async fn claim_task_reviewer(&self, task: &str) -> Result<()> {
-        let admission = self.inner.store.lock().await.task_review_admission(task)?;
+        let admission = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.task_review_admission(task))?;
         let Some(admission) = admission else {
             return Ok(());
         };
@@ -351,8 +355,13 @@ impl Router {
             attempt_id: operation_id(),
             op_id: operation_id(),
         };
-        let mut store = self.inner.store.lock().await;
-        match store.admit_task_reviewer(&scope, &admission.subject, &choices, now_ms()) {
+
+        match self
+            .inner
+            .store
+            .admit_task_reviewer(&scope, &admission.subject, &choices)
+            .await
+        {
             Ok(events) => self.publish_locked(&events),
             Err(error) if transient_admission_change(&error) => {}
             Err(error) => return Err(error),
@@ -385,9 +394,7 @@ impl Router {
         let (_, definition) = self
             .inner
             .store
-            .lock()
-            .await
-            .task_definition(&steer.scope.task)?;
+            .read(|snapshot| snapshot.task_definition(&steer.scope.task))?;
         self.project_disk_reserve_blocker(&definition.project_id)
             .await
     }
@@ -398,7 +405,7 @@ impl Router {
         error: &Error,
         deferred: &mut HashSet<String>,
     ) -> Result<()> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.admission().await;
         if store.is_write_faulted() {
             return Err(error.clone());
         }
@@ -425,7 +432,7 @@ impl Router {
         exited: Option<&eliot_core::ProcessIdentity>,
     ) -> Result<()> {
         let intent = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             let intent = store.task_runtime_intent(scope)?;
             // A continuation can reuse the Attempt with a new start and process.
@@ -467,7 +474,10 @@ impl Router {
             after = page.last().map(|scope| scope.op_id.clone());
             for scope in page {
                 let outcome = async {
-                    let intent = self.inner.store.lock().await.task_runtime_intent(&scope)?;
+                    let intent = self
+                        .inner
+                        .store
+                        .read(|snapshot| snapshot.task_runtime_intent(&scope))?;
                     if let Some(intent) = intent
                         && self
                             .inner
@@ -506,15 +516,18 @@ impl Router {
                     "Restored adoption has Runtime journal evidence without its original custody. Restore the matching Store backup or WAL.",
                 ));
             }
-            let mut store = self.inner.store.lock().await;
-            let change = store.settle_task_launch_refused(
-                &intent.scope,
-                TaskLaunchRefusal::RestoredAdoption,
-                None,
-                NativeWorkEvidence::ConfirmedAbsent,
-                &operation_id(),
-                now_ms(),
-            )?;
+
+            let change = self
+                .inner
+                .store
+                .settle_task_launch_refused(
+                    &intent.scope,
+                    TaskLaunchRefusal::RestoredAdoption,
+                    None,
+                    NativeWorkEvidence::ConfirmedAbsent,
+                    &operation_id(),
+                )
+                .await?;
             self.publish_locked(&change.events);
             return Ok(());
         }
@@ -524,7 +537,7 @@ impl Router {
         let mut readback_error = None;
         let proof = if intent.process_identity.is_some() {
             let readback = {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 store.ensure_task_control_durable()?;
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
@@ -571,13 +584,8 @@ impl Router {
                         };
                         self.inner
                             .store
-                            .lock()
-                            .await
-                            .record_task_start_recovery_exit(
-                                &intent.scope,
-                                &readback.scope,
-                                &proof,
-                            )?;
+                            .record_task_start_recovery_exit(&intent.scope, &readback.scope, &proof)
+                            .await?;
                         Some(proof)
                     }
                     Ok(_) => None,
@@ -601,8 +609,21 @@ impl Router {
         };
         let proven = proof.is_some();
         let unproven = !proven && readback_scope.is_some();
-        let mut store = self.inner.store.lock().await;
-        if proof.is_none()
+        let prepared = if let Some(proof) = proof {
+            let start = intent.scope.clone();
+            Some(
+                self.read_snapshot(move |reader| {
+                    reader.prepare_task_stop_proof(&start, &proof, wip.as_ref())
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        let resume_id = operation_id();
+        let stop_id = operation_id();
+        let mut store = self.inner.store.admission().await;
+        if prepared.is_none()
             && let Some(scope) = readback_scope
         {
             let events =
@@ -611,10 +632,9 @@ impl Router {
         }
         let change = store.settle_task_start_recovery(
             &intent.scope,
-            proof,
-            wip.as_ref(),
-            &operation_id(),
-            &operation_id(),
+            prepared,
+            &resume_id,
+            &stop_id,
             now_ms(),
         )?;
         self.publish_locked(&change.events);
@@ -636,15 +656,19 @@ impl Router {
     }
 
     async fn expire_task_claim(&self, task_id: &str) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
-        store.ensure_task_control_durable()?;
-        let Some(scope) = store.due_task_claim_expiration(task_id, now_ms())? else {
-            return Ok(());
+        let operation = operation_id();
+        let (scope, change) = {
+            let mut store = self.inner.store.admission().await;
+            store.ensure_task_control_durable()?;
+            let Some(scope) = store.due_task_claim_expiration(task_id, now_ms())? else {
+                return Ok(());
+            };
+            let change = store.expire_task_claim(&scope, &operation, now_ms());
+            (scope, change)
         };
-        match store.expire_task_claim(&scope, &operation_id(), now_ms()) {
+        match change {
             Ok(change) => self.publish_locked(&change.events),
             Err(error) => {
-                drop(store);
                 self.defer_task_intent(
                     &scope,
                     TaskIntentWork::ExpireClaim,
@@ -663,7 +687,7 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let (intent, journal_pending) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.admission().await;
             match store.ensure_task_control_durable() {
                 Ok(()) => {
                     let Some(intent) = store.task_runtime_intent(scope)? else {
@@ -720,9 +744,8 @@ impl Router {
                 if self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .begin_task_stop(&intent.scope, now_ms())?
+                    .begin_task_stop(&intent.scope)
+                    .await?
                     .is_none()
                 {
                     return Ok(());
@@ -732,7 +755,7 @@ impl Router {
                 let error = match self.recover_task_start(&start, false, None).await {
                     Err(error) => error,
                     Ok(()) => {
-                        let store = self.inner.store.lock().await;
+                        let store = self.inner.store.readers().snapshot()?;
                         if store
                             .task_runtime_intent(&intent.scope)?
                             .is_some_and(|stop| {
@@ -786,9 +809,8 @@ impl Router {
                         if matches!(proof, TaskStopProof::ProcessExited { .. }) {
                             self.inner
                                 .store
-                                .lock()
-                                .await
-                                .retain_task_stop_exit(scope, &proof)?;
+                                .retain_task_stop_exit(scope, &proof)
+                                .await?;
                         }
                         self.finish_local_task_stop(&intent, &proof, shutdown).await
                     }
@@ -804,12 +826,11 @@ impl Router {
                             ));
                         }
                         if failure.receipt.state == TaskRuntimeState::CustodyRetained {
-                            let mut store = self.inner.store.lock().await;
-                            let events = store.mark_task_custody_unknown(
-                                scope,
-                                TaskIntentKind::Stop,
-                                now_ms(),
-                            )?;
+                            let events = self
+                                .inner
+                                .store
+                                .mark_task_custody_unknown(scope, TaskIntentKind::Stop)
+                                .await?;
                             self.publish_locked(&events);
                         }
                         self.defer_task_intent(
@@ -852,10 +873,16 @@ impl Router {
                     .await;
             }
         };
-        let mut store = self.inner.store.lock().await;
-        let change = store.record_task_stop_proof(scope, proof, wip.as_ref(), now_ms())?;
+        let stop = {
+            let scope = scope.clone();
+            let proof = proof.clone();
+            self.read_snapshot(move |store| {
+                store.prepare_task_stop_proof(&scope, &proof, wip.as_ref())
+            })
+            .await?
+        };
+        let change = self.inner.store.apply(stop).await?;
         self.publish_locked(&change.events);
-        drop(store);
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
             self.inner.plugin_host.retire_task_plugin(scope, identity);
         }
@@ -879,7 +906,8 @@ impl Router {
         let planned = intent.dispatch_state == TaskDispatchState::Planned;
         let executor = intent.attempt.role == AttemptRole::Executor;
         if executor && planned {
-            let gate_current = store.lock().await.executor_start_gate_current(&intent)?;
+            let gate_current =
+                store.read(|snapshot| snapshot.executor_start_gate_current(&intent))?;
             if !gate_current {
                 let error = Error::new(
                     ErrorCode::ProfileError,
@@ -908,7 +936,7 @@ impl Router {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
         let rework = if executor {
-            let result = store.lock().await.task_integration_rework(&scope);
+            let result = store.read(|snapshot| snapshot.task_integration_rework(&scope));
             match result {
                 Ok(rework) => rework,
                 Err(error) => return self.defer_conflict_port(&scope, &error).await,
@@ -996,7 +1024,7 @@ impl Router {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
         let sending = {
-            let mut store = store.lock().await;
+            let mut store = store.admission().await;
             store.ensure_task_control_durable()?;
             store.begin_task_start(
                 &scope,
@@ -1059,7 +1087,7 @@ impl Router {
             }
             Err(failure) => {
                 let work = {
-                    let mut store = self.inner.store.lock().await;
+                    let mut store = self.inner.store.admission().await;
                     let change = store.mark_task_start_unknown(
                         &scope,
                         NativeWorkEvidence::Unknown,
@@ -1084,7 +1112,7 @@ impl Router {
     }
 
     async fn task_start_preparation_active(&self, scope: &CommandScope) -> Result<bool> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let Some(intent) = store.task_runtime_intent(scope)? else {
             return Ok(false);
         };
@@ -1122,7 +1150,7 @@ impl Router {
     }
 
     async fn task_send_active(&self, scope: &CommandScope) -> Result<bool> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let Some(intent) = store.task_runtime_intent(scope)? else {
             return Ok(false);
         };
@@ -1185,7 +1213,7 @@ impl Router {
         };
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if intent.adopted_attempt {
                 store.require_task_adoption_project(&intent.scope)?;
             }
@@ -1244,9 +1272,7 @@ impl Router {
         let (task, _) = self
             .inner
             .store
-            .lock()
-            .await
-            .task_definition(&intent.scope.task)?;
+            .read(|snapshot| snapshot.task_definition(&intent.scope.task))?;
         Ok(task.rev > intent.scope.rev)
     }
 
@@ -1255,7 +1281,7 @@ impl Router {
     /// updates additionally refuse a stale/current-definition mismatch.
     async fn task_card_for_intent(&self, intent: &TaskRuntimeIntent) -> Result<String> {
         let (task, definition) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.task_definition(&intent.scope.task)?
         };
         if task.rev != intent.scope.rev || task.r#gen != intent.scope.r#gen {
@@ -1297,13 +1323,16 @@ impl Router {
         let scope = &intent.scope;
         let error = match self.inner.plugin_host.read_live_task_start(scope).await {
             Ok(Some(session)) => {
-                let change = self.inner.store.lock().await.record_task_native_session(
-                    scope,
-                    &session.native_scope,
-                    &session.native_ref,
-                    true,
-                    now_ms(),
-                )?;
+                let change = self
+                    .inner
+                    .store
+                    .record_task_native_session(
+                        scope,
+                        &session.native_scope,
+                        &session.native_ref,
+                        true,
+                    )
+                    .await?;
                 self.publish_locked(&change.events);
                 return Ok(());
             }
@@ -1343,9 +1372,7 @@ impl Router {
             let ready = self
                 .inner
                 .store
-                .lock()
-                .await
-                .task_revision_input_ready(scope)?;
+                .read(|snapshot| snapshot.task_revision_input_ready(scope))?;
             if !ready {
                 return self
                     .defer_task_intent(
@@ -1373,7 +1400,10 @@ impl Router {
                 intent.dispatch_state,
                 TaskDispatchState::Sending | TaskDispatchState::Unknown
             ) {
-                let runtime = self.inner.store.lock().await.task_source_runtime(scope)?;
+                let runtime = self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.task_source_runtime(scope))?;
                 if let Some(runtime) = runtime
                     && self
                         .inner
@@ -1437,12 +1467,11 @@ impl Router {
                     .await;
             }
         };
-        let change =
-            self.inner
-                .store
-                .lock()
-                .await
-                .settle_task_revision(&params, outcome, now_ms())?;
+        let change = self
+            .inner
+            .store
+            .settle_task_revision(&params, outcome)
+            .await?;
         self.publish_locked(&change.events);
         if change.value {
             self.send_task_revision_initial_turn(scope, None).await?;
@@ -1456,7 +1485,7 @@ impl Router {
         card: Option<&str>,
     ) -> Result<()> {
         let workspace = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store
                 .task_runtime_intent(scope)?
                 .and_then(|intent| intent.workspace)
@@ -1499,7 +1528,7 @@ impl Router {
         }
         let turn_op_id = format!("task-turn-{}", scope.op_id);
         let input = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             let prompt = if card.is_some() {
                 format!(
@@ -1543,7 +1572,7 @@ impl Router {
                     ErrorCode::Cancelled,
                     "Task Stop committed during turn send; send outcome unconfirmed",
                 );
-                self.inner.store.lock().await.note_task_turn_send_failure(
+                self.inner.store.admission().await.note_task_turn_send_failure(
                     &input,
                     &turn_op_id,
                     false,
@@ -1611,12 +1640,11 @@ impl Router {
         let error = error.clone().sanitized(&policy);
         let detail = format!("{}: {}", error.code, error.message);
         let detail = eliot_core::api::truncate_bytes(&detail, 512).0;
-        let events = self.inner.store.lock().await.defer_task_runtime_intent(
-            scope,
-            work,
-            &detail,
-            now_ms(),
-        )?;
+        let events = self
+            .inner
+            .store
+            .defer_task_runtime_intent(scope, work, &detail)
+            .await?;
         self.publish_locked(&events);
         // Start recovery can publish only an Owner wait, with no event.
         // Record the original launch error even when no plugin attached.
@@ -1719,9 +1747,7 @@ impl Router {
         let workflow = self
             .inner
             .store
-            .lock()
-            .await
-            .workflow_definition()?
+            .read(|snapshot| snapshot.workflow_definition())?
             .definition
             .ok_or_else(|| {
                 Error::new(
@@ -1801,9 +1827,7 @@ impl Router {
             let context = self
                 .inner
                 .store
-                .lock()
-                .await
-                .task_manager_plan_context(scope)?;
+                .read(|snapshot| snapshot.task_manager_plan_context(scope))?;
             if self.secret_policy_snapshot().contains_value(&context) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
@@ -1827,9 +1851,7 @@ impl Router {
             let (subject, evidence) = self
                 .inner
                 .store
-                .lock()
-                .await
-                .task_analysis_packet(&intent.scope)?;
+                .read(|snapshot| snapshot.task_analysis_packet(&intent.scope))?;
             let mut subject = json!(subject);
             subject["kind"] = json!("analysis");
             let packet = json!({"subject":subject,"evidence":evidence});
@@ -1848,9 +1870,7 @@ impl Router {
             let findings = self
                 .inner
                 .store
-                .lock()
-                .await
-                .previous_review_findings(&intent.scope)?;
+                .read(|snapshot| snapshot.previous_review_findings(&intent.scope))?;
             if let Some(findings) = findings {
                 let safe = self.secret_policy_snapshot().redact_text(&findings);
                 format!(
@@ -1866,9 +1886,7 @@ impl Router {
             && let Some(evidence) = self
                 .inner
                 .store
-                .lock()
-                .await
-                .previous_executor_failure(&intent.scope)?
+                .read(|snapshot| snapshot.previous_executor_failure(&intent.scope))?
         {
             let safe = self
                 .secret_policy_snapshot()
@@ -1956,7 +1974,7 @@ impl Router {
         } else {
             refusal
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let change = store.settle_task_launch_refused(
             scope,
             refusal,
@@ -1983,7 +2001,11 @@ impl Router {
     }
 
     async fn claim_ready_task(&self, task_id: &str) -> Result<()> {
-        let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
+        let Some(task) = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.ready_direct_task(task_id))?
+        else {
             return Ok(());
         };
         let (input, mut store) = self
@@ -2004,7 +2026,7 @@ impl Router {
     ) -> Result<(ProjectRegistrationView, TaskClaimInput)> {
         let project_id = &request.definition.project_id;
         let (project, routes_rev, route) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let project = store
                 .get_project_registration("owner", project_id)?
                 .ok_or_else(|| {
@@ -2088,7 +2110,7 @@ impl Router {
 
     async fn reconcile_retained_route(&self, task_id: &str) -> Result<()> {
         let (intent, route) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(intent) = store.task_retained_route_wait(task_id)? else {
                 return Ok(());
             };
@@ -2104,8 +2126,12 @@ impl Router {
             Err(error) if error.code == ErrorCode::ProfileError => return Ok(()),
             Err(error) => return Err(error),
         };
-        let mut store = self.inner.store.lock().await;
-        let events = store.continue_task_retained_route(&intent.scope, &qualification, now_ms())?;
+
+        let events = self
+            .inner
+            .store
+            .continue_task_retained_route(&intent.scope, &qualification)
+            .await?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -2114,23 +2140,21 @@ impl Router {
         let Some(task) = self
             .inner
             .store
-            .lock()
-            .await
-            .task_replacement_candidate(task_id)?
+            .read(|snapshot| snapshot.task_replacement_candidate(task_id))?
         else {
             return Ok(());
         };
         let refusal = self
             .inner
             .store
-            .lock()
-            .await
-            .task_cyber_policy_refusal(task_id)?;
-        let (input, mut store) = self
-            .task_claim_input(&task, Some(AttemptRole::Executor))
-            .await?;
-        let events = store.reconcile_task_replacement(&input, now_ms())?;
-        drop(store);
+            .read(|snapshot| snapshot.task_cyber_policy_refusal(task_id))?;
+        let (input, events) = {
+            let (input, mut store) = self
+                .task_claim_input(&task, Some(AttemptRole::Executor))
+                .await?;
+            let events = store.reconcile_task_replacement(&input, now_ms())?;
+            (input, events)
+        };
         self.publish_locked(&events);
         if let (Some(refusal), Some(route)) = (refusal, &input.route_binding)
             && events
@@ -2166,9 +2190,7 @@ impl Router {
         let Some(refusal) = self
             .inner
             .store
-            .lock()
-            .await
-            .task_cyber_policy_refusal(task)?
+            .read(|snapshot| snapshot.task_cyber_policy_refusal(task))?
         else {
             return Ok(routes);
         };
@@ -2182,7 +2204,7 @@ impl Router {
 
     async fn claim_task_manager(&self, task_id: &str) -> Result<()> {
         let ready = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.ready_task_manager(task_id, None)?
         };
         let Some((task, needs_owner)) = ready else {
@@ -2209,18 +2231,14 @@ impl Router {
         request: &TaskManagerStartRequest,
     ) -> Result<TaskManagerStartResponse> {
         request.validate()?;
+        let caller = principal.admission_caller();
         let (task, needs_owner) = {
-            let mut store = self.inner.store.lock().await;
+            use crate::rpc_latency::ManagerStart;
+            let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
-            let ready = crate::router::auth::store_as(&mut store, principal, |store, name| {
-                match store.task_manager_start_receipt(name, request)? {
-                    Some(receipt) => Ok(Err(receipt)),
-                    None => Ok(Ok(store.ready_task_manager(&request.task_id, Some(name))?)),
-                }
-            })?;
-            match ready {
-                Ok(ready) => ready,
-                Err(receipt) => return Ok(receipt),
+            match store.manager_start(&caller, request)? {
+                ManagerStart::Ready(ready) => ready,
+                ManagerStart::Replay(receipt) => return Ok(*receipt),
             }
         }
         .ok_or_else(|| {
@@ -2246,18 +2264,12 @@ impl Router {
         task: &TaskClaimCandidate,
         needs_owner: bool,
     ) -> Result<TaskManagerStartResponse> {
+        let caller = principal.map(Principal::admission_caller);
         let (input, mut store) = self
             .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager))
             .await?;
         store.ensure_task_control_durable()?;
-        let change = match principal {
-            Some(principal) => {
-                crate::router::auth::store_as(&mut store, principal, |store, name| {
-                    store.admit_task_manager(Some(name), request, &input, now_ms())
-                })?
-            }
-            None => store.admit_task_manager(None, request, &input, now_ms())?,
-        };
+        let change = store.admit_task_manager(caller.as_ref(), request, &input, now_ms())?;
         self.publish_locked(&change.events);
         Ok(change.value)
     }
@@ -2268,7 +2280,7 @@ impl Router {
         &self,
         task: &TaskClaimCandidate,
         role: Option<AttemptRole>,
-    ) -> Result<(TaskClaimInput, crate::rpc_latency::StoreGuard<'_>)> {
+    ) -> Result<(TaskClaimInput, crate::rpc_latency::StoreAdmission<'_>)> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -2279,7 +2291,7 @@ impl Router {
             external_blockers: Vec::new(),
         };
         let Some(role) = role else {
-            return Ok((input, self.inner.store.lock().await));
+            return Ok((input, self.inner.store.admission().await));
         };
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
@@ -2288,10 +2300,10 @@ impl Router {
                 retry_at_ms: Some(now_ms().saturating_add(30_000)),
                 detail: Some(detail),
             });
-            return Ok((input, self.inner.store.lock().await));
+            return Ok((input, self.inner.store.admission().await));
         }
         let routes = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if role == AttemptRole::Manager {
                 store.select_task_manager_routes(&task.task_id, &task.project_id)
             } else {
@@ -2306,7 +2318,7 @@ impl Router {
         };
         match routes {
             Ok(routes) if routes.is_empty() => {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
                 self.publish_locked(&events);
                 if !store.activate_task_manager_provider_wait(&task.task_id, now_ms())? {
@@ -2339,7 +2351,7 @@ impl Router {
                                 });
                                 continue;
                             };
-                            let store = self.inner.store.lock().await;
+                            let store = self.inner.store.admission().await;
                             if !store.task_route_is_qualified(&binding, &qualification)? {
                                 route_errors.push(self.task_claim_route_error(
                                     route.id,
@@ -2374,7 +2386,7 @@ impl Router {
                     }
                 }
                 input.external_blockers = route_errors;
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
                 self.publish_locked(&events);
                 return Ok((input, store));
@@ -2383,7 +2395,7 @@ impl Router {
                 .external_blockers
                 .push(self.task_claim_route_error(task.project_id.clone(), &error)),
         }
-        Ok((input, self.inner.store.lock().await))
+        Ok((input, self.inner.store.admission().await))
     }
 
     async fn ensure_disk_reserve_for_new_claim(&self, project_id: &str) -> Result<()> {
@@ -2399,9 +2411,7 @@ impl Router {
         let project = self
             .inner
             .store
-            .lock()
-            .await
-            .get_project_registration("owner", project_id)?;
+            .read(|snapshot| snapshot.get_project_registration("owner", project_id))?;
         self.disk_reserve_blocker(project.as_ref().map(|project| Path::new(&project.checkout)))
             .await
     }
@@ -2465,7 +2475,10 @@ impl Router {
             .retained_resume
             .then_some(&intent.attempt.route_binding);
         let profile = match retained {
-            Some(binding) => self.inner.store.lock().await.task_resume_profile(binding)?,
+            Some(binding) => self
+                .inner
+                .store
+                .read(|snapshot| snapshot.task_resume_profile(binding))?,
             None => None,
         };
         let (binding, status) = self
@@ -2523,7 +2536,7 @@ impl Router {
             }
         }
         let saved = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             match retained {
                 Some(binding) => store.task_resume_qualification(binding)?,
                 None => store.route_qualification(&route.id)?,
@@ -2555,9 +2568,7 @@ impl Router {
         } else {
             self.inner
                 .store
-                .lock()
-                .await
-                .check_route_qualification(&binding)?
+                .read(|snapshot| snapshot.check_route_qualification(&binding))?
         };
         if needs_owner
             && (status != RouteQualificationStatus::Qualified
@@ -2592,7 +2603,7 @@ fn task_event_key(event: &Event) -> Option<&str> {
 }
 
 fn emergency_task_stop(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     scope: &CommandScope,
 ) -> Result<Option<TaskRuntimeIntent>> {
     if store.is_write_faulted() {

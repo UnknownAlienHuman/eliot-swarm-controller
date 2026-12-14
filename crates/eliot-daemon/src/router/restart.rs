@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::{DaemonShutdownRequest, DaemonShutdownResponse, ShutdownMode};
 
 const RESTART_LEASE: Duration = Duration::from_secs(120);
@@ -52,13 +53,13 @@ impl Router {
 
     pub(crate) async fn request_force(&self) {
         self.inner.plugin_host.close_discovery_admission();
-        let _store = self.inner.store.lock().await;
+        let _mode = self.inner.store.mode_change().await;
         self.inner.mode.store(MODE_FORCE, Ordering::SeqCst);
         self.inner.workspaces.close_startup_admission();
         self.inner.plugin_host.close_startup_admission();
         self.inner.operation_cancellation.send_replace(true);
         self.inner.shutdown_ready.store(true, Ordering::SeqCst);
-        drop(_store);
+        drop(_mode);
         self.signal_progress();
     }
 
@@ -199,7 +200,7 @@ impl Router {
         let result = serde_json::to_value(result)
             .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))?;
         let write = {
-            let mut store = self.inner.store.lock().await;
+            let (mut store, _mode) = self.inner.store.mode_change().await;
             if matches!(
                 self.inner.mode.load(Ordering::SeqCst),
                 MODE_QUIESCE | MODE_RESTART
@@ -222,8 +223,8 @@ impl Router {
                 Err(_error) if mode == ShutdownMode::Force && store.is_write_faulted() => None,
                 Err(error) => return Err(error),
             };
-            // Command and trigger admissions serialize their final mode check
-            // under this same writer guard.
+            // Command and trigger admissions share the mode fence until
+            // their final check and mutation have completed.
             self.inner.mode.fetch_max(
                 if mode == ShutdownMode::Force {
                     MODE_FORCE
@@ -233,19 +234,6 @@ impl Router {
                 Ordering::SeqCst,
             );
             self.inner.shutdown_ready.store(false, Ordering::SeqCst);
-            // The Owner asked: a desktop must not start this daemon again
-            // on its own (a crash leaves no marker and is restarted).
-            if let Err(error) = crate::platform::data_dir::mark_owner_stop(&self.inner.data_root) {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.owner_stop_mark_failed",
-                    &[
-                        ("principal", diagnostic_principal(principal).as_str()),
-                        ("method", "daemon.shutdown"),
-                    ],
-                    Some(&error),
-                );
-            }
             if mode == ShutdownMode::Force {
                 self.inner.workspaces.close_startup_admission();
                 self.inner.plugin_host.close_startup_admission();
@@ -253,6 +241,19 @@ impl Router {
             }
             write
         };
+        // The Owner asked: a desktop must not start this daemon again
+        // on its own (a crash leaves no marker and is restarted).
+        if let Err(error) = crate::platform::data_dir::mark_owner_stop(&self.inner.data_root) {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.owner_stop_mark_failed",
+                &[
+                    ("principal", diagnostic_principal(principal).as_str()),
+                    ("method", "daemon.shutdown"),
+                ],
+                Some(&error),
+            );
+        }
         // Decode the retained receipt, never replace it with the newly computed
         // candidate. A bad receipt must not undo an already admitted shutdown.
         let response = match write {
@@ -299,7 +300,7 @@ impl Router {
         // across the Store check. The seal reacquires both and rechecks.
         let blocker = if self.inner.restart_writes.try_write().is_err() {
             Some(RESTART_WRITES_BUSY.to_owned())
-        } else if let Ok(store) = self.inner.store.try_lock() {
+        } else if let Ok(store) = self.inner.store.try_admission() {
             let exited = if lossless {
                 store.restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())?
             } else {
@@ -318,7 +319,7 @@ impl Router {
 
     fn restart_blocker(
         &self,
-        store: &eliot_store::Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         lossless: bool,
         exited: &[(String, i64)],
     ) -> Result<Option<String>> {
@@ -410,64 +411,107 @@ impl Router {
         };
         // Freeze startup ownership through journal readback and seal. The
         // Store writer is acquired only after the readback has finished.
-        let (_startup, exited) =
-            if lossless_commit {
-                let startup = self.inner.plugin_host.try_restart_startup_gate()?;
-                let exited =
-                    self.inner.store.lock().await.restart_exited_agents(
-                        &self.inner.plugin_host.restart_owned_generations(),
-                    )?;
-                self.inner
-                    .plugin_host
-                    .replay_exited_restart_sources(&exited)
-                    .await?;
-                (Some(startup), exited)
-            } else {
-                (None, Vec::new())
-            };
-        let mut store = self.inner.store.lock().await;
-        let mut lease = self.inner.restart_lease.lock_recover();
-        let mode = self.inner.mode.load(Ordering::SeqCst);
-        let action = request.mode;
-        let holds_preparation = || {
-            mode == MODE_QUIESCE
-                && lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.holds(&request.id, tokio::time::Instant::now()))
+        let (_startup, exited) = if lossless_commit {
+            let startup = self.inner.plugin_host.try_restart_startup_gate()?;
+            let exited = self.inner.store.read(|snapshot| {
+                snapshot.restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())
+            })?;
+            self.inner
+                .plugin_host
+                .replay_exited_restart_sources(&exited)
+                .await?;
+            (Some(startup), exited)
+        } else {
+            (None, Vec::new())
         };
-        if action == ShutdownMode::PrepareRestart {
-            if mode != MODE_OPEN && !holds_preparation() {
+        let action = request.mode;
+        let validate = |store: &crate::rpc_latency::StoreAdmission<'_>,
+                        lease: &Option<RestartLease>|
+         -> Result<bool> {
+            let mode = self.inner.mode.load(Ordering::SeqCst);
+            let action = request.mode;
+            let holds_preparation = || {
+                mode == MODE_QUIESCE
+                    && lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.holds(&request.id, tokio::time::Instant::now()))
+            };
+            if action == ShutdownMode::PrepareRestart {
+                if mode != MODE_OPEN && !holds_preparation() {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "daemon admission is already closed",
+                    ));
+                }
+            } else if mode != MODE_QUIESCE
+                || lease.as_ref().is_none_or(|lease| {
+                    request.restart_id.as_deref() != Some(lease.id.as_str())
+                        || (action == ShutdownMode::Restart
+                            && !lease.active(tokio::time::Instant::now()))
+                })
+            {
                 return Err(Error::new(
                     ErrorCode::BadState,
-                    "daemon admission is already closed",
+                    "the update admission fence is no longer held",
                 ));
             }
-        } else if mode != MODE_QUIESCE
-            || lease.as_ref().is_none_or(|lease| {
-                request.restart_id.as_deref() != Some(lease.id.as_str())
-                    || (action == ShutdownMode::Restart
-                        && !lease.active(tokio::time::Instant::now()))
-            })
-        {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "the update admission fence is no longer held",
-            ));
-        }
-        let lossless = lease.as_ref().is_some_and(|lease| lease.lossless);
-        if action == ShutdownMode::Restart
-            && let Some(blocker) = self.restart_blocker(&store, lossless, &exited)?
-        {
-            return Err(Error::new(ErrorCode::RestartBusy, blocker));
-        }
+            let lossless = lease.as_ref().is_some_and(|lease| lease.lossless);
+            if action == ShutdownMode::Restart
+                && let Some(blocker) = self.restart_blocker(store, lossless, &exited)?
+            {
+                return Err(Error::new(ErrorCode::RestartBusy, blocker));
+            }
+
+            Ok(lossless)
+        };
         let watchdog = if action == ShutdownMode::Restart {
             Some(self.prepare_restart_exit_watchdog()?)
         } else {
             None
         };
         let result = json!({"state": "applied", "mode": action});
+        let (mut store, mut mode_change) = self.inner.store.mode_change().await;
+        let mut lease = self.inner.restart_lease.lock_recover();
+        let lossless = validate(&store, &lease)?;
         if request.backup {
-            crate::update_backup::create(&self.inner.data_root, &request.id, &store)?;
+            // Keep the RPC write barrier and startup gate, not the SQLite
+            // writer, across copy, verification, hashing and publication.
+            let revision = store.projection_revision()?;
+            drop(lease);
+            drop(store);
+            drop(mode_change);
+            self.inner.store.read(|snapshot| {
+                crate::update_backup::create(&self.inner.data_root, &request.id, snapshot)
+            })?;
+            // No suspension after publishing the backup. A changed Store or
+            // lease invalidates the copy before the restart can be sealed.
+            let recheck = || {
+                let (writer, mode) = self
+                    .inner
+                    .store
+                    .try_mode_change()
+                    .map_err(|_| Error::new(ErrorCode::RestartBusy, RESTART_WRITES_BUSY))?;
+                let lease = self.inner.restart_lease.lock_recover();
+                if writer.projection_revision()? != revision
+                    || validate(&writer, &lease)? != lossless
+                {
+                    return Err(Error::new(
+                        ErrorCode::RestartBusy,
+                        "Store changed while preparing the restart backup",
+                    ));
+                }
+                Ok((writer, lease, mode))
+            };
+            (store, lease, mode_change) = match recheck() {
+                Ok(ready) => ready,
+                Err(error) => {
+                    crate::update_backup::discard_update_backup(
+                        &self.inner.data_root,
+                        &request.id,
+                    )?;
+                    return Err(error);
+                }
+            };
         }
         let owner = principal_name(principal);
         let mut payload =
@@ -505,8 +549,11 @@ impl Router {
         let (admission, restart_events) = match outcome {
             Ok(admission) => admission,
             Err(error) => {
-                if request.backup
-                    && !store.is_write_faulted()
+                let discard = request.backup && !store.is_write_faulted();
+                drop(lease);
+                drop(store);
+                drop(mode_change);
+                if discard
                     && let Err(cleanup) = crate::update_backup::discard_update_backup(
                         &self.inner.data_root,
                         &request.id,
@@ -522,7 +569,13 @@ impl Router {
         };
         // A retained preparation receipt proves only the original mutation.
         // Do not report a live fence after expiry, cancellation, or restart.
-        if action == ShutdownMode::PrepareRestart && !admission.is_new && !holds_preparation() {
+        if action == ShutdownMode::PrepareRestart
+            && !admission.is_new
+            && !(self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
+                && lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.holds(&request.id, tokio::time::Instant::now())))
+        {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "the retained restart preparation no longer holds the admission fence; use a new preparation ID",
@@ -570,7 +623,7 @@ impl Router {
     async fn expire_restart_lease(&self, id: &str, mut expires: tokio::time::Instant) {
         loop {
             tokio::time::sleep_until(expires).await;
-            let mut store = self.inner.store.lock().await;
+            let (mut store, mode_change) = self.inner.store.mode_change().await;
             let mut current = self.inner.restart_lease.lock_recover();
             if self.inner.mode.load(Ordering::SeqCst) != MODE_QUIESCE {
                 return;
@@ -597,6 +650,7 @@ impl Router {
             self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
             drop(current);
             drop(store);
+            drop(mode_change);
             self.signal_launch_wake();
             self.signal_progress();
             if let Some(error) = unpark_error {
@@ -660,11 +714,9 @@ impl Router {
         let mut cursor = None;
         let mut order = recovery::ResumeOrder::default();
         loop {
-            let page = self.inner.store.lock().await.settled_update_stops(
-                restart_id,
-                cursor,
-                STATUS_BLOCKER_MAX,
-            )?;
+            let page = self.inner.store.read(|snapshot| {
+                snapshot.settled_update_stops(restart_id, cursor, STATUS_BLOCKER_MAX)
+            })?;
             let Some((last, _)) = page.last() else {
                 return Ok(());
             };
@@ -717,7 +769,7 @@ impl Router {
             let should_resume = tokio::time::timeout(readback_wait, async {
                 loop {
                     let (current, receipt) = {
-                        let store = self.inner.store.lock().await;
+                        let store = self.inner.store.readers().snapshot()?;
                         (store.get_agent(agent)?, store.get_command(&stop.id)?)
                     };
                     if current
@@ -754,7 +806,10 @@ impl Router {
                 return Ok(());
             }
             tokio::time::timeout(readback_wait, async {
-                let mut receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                let mut receipt = self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.get_command(resume_id))?;
                 // An older daemon may have admitted this ID with a text continuation.
                 if receipt.is_none() {
                     let mut resume = SubmitCommand::new(resume_id, "resume");
@@ -767,7 +822,10 @@ impl Router {
                     let submitted =
                         Box::pin(self.submit(&params, &Principal::Owner, "daemon.update_recovery"))
                             .await;
-                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                    receipt = self
+                        .inner
+                        .store
+                        .read(|snapshot| snapshot.get_command(resume_id))?;
                     if receipt.is_none() {
                         submitted?;
                     }
@@ -798,7 +856,10 @@ impl Router {
                             Error::new(ErrorCode::Unavailable, "update Resume readback closed")
                         })?,
                     }
-                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                    receipt = self
+                        .inner
+                        .store
+                        .read(|snapshot| snapshot.get_command(resume_id))?;
                 }
             })
             .await
@@ -809,9 +870,8 @@ impl Router {
             Ok(()) => {
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .sync_update_stop_wait(&stop.id, None, now_ms())?;
+                    .sync_update_stop_wait(&stop.id, None)
+                    .await?;
                 return Ok(true);
             }
             Err(error) => error,
@@ -831,9 +891,8 @@ impl Router {
         };
         self.inner
             .store
-            .lock()
-            .await
-            .sync_update_stop_wait(&stop.id, Some(&wait), now_ms())?;
+            .sync_update_stop_wait(&stop.id, Some(&wait))
+            .await?;
         Ok(false)
     }
 

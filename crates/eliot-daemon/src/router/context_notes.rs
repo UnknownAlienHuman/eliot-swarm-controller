@@ -1,12 +1,12 @@
 use super::{MODE_OPEN, Principal, Router};
 use super::{RpcParams, RpcReply};
 use crate::common::{OrJsonError, now_ms};
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, ContextWaitRequest, Error, Event, GitUpstreamMoved, Result,
     api::{HandoffResponse, MailMode, MailSendRequest, SWARM_MAIL_SENDER},
 };
-use eliot_store::Store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -55,7 +55,7 @@ fn git_notice_probe_failed(_: Error) -> Error {
 }
 
 fn matches_git_notice_binding(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     agent: &str,
     generation: i64,
     moved: &GitUpstreamMoved,
@@ -166,7 +166,10 @@ pub(crate) async fn run_context_notes(
 ) -> Result<()> {
     let mut events = router.inner.bus.subscribe();
     let mut progress = router.progress_receiver();
-    let mut cursor = router.inner.store.lock().await.context_notes_cursor()?;
+    let mut cursor = router
+        .inner
+        .store
+        .read(|snapshot| snapshot.context_notes_cursor())?;
     router.note_worker_task_running("context_notes");
     'consume: loop {
         tokio::select! {
@@ -179,8 +182,20 @@ pub(crate) async fn run_context_notes(
                 mode.map_err(|_| Error::new(ErrorCode::Unavailable, "context note progress channel closed"))?;
             }
         }
-        let page = {
-            let mut store = router.inner.store.lock().await;
+        let (bounds, page) = router
+            .read_snapshot(move |store| {
+                let bounds = store.event_bounds()?;
+                let page =
+                    store.read_events(cursor.max(bounds.pruned_through), 128, Some(bounds.hi))?;
+                Ok((bounds, page))
+            })
+            .await?;
+        let gap = (cursor < bounds.pruned_through).then(|| format!(
+            "Context events {} through {} were pruned before processing; any Git notices in that range cannot be reconstructed.",
+            cursor + 1, bounds.pruned_through
+        ));
+        {
+            let mut store = router.inner.store.admission().await;
             // Restart seals the Store and publishes its mode under this lock.
             if router.is_restart_requested() || router.is_force_requested() {
                 break;
@@ -191,25 +206,23 @@ pub(crate) async fn run_context_notes(
             if router.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 continue;
             }
-            let bounds = store.event_bounds()?;
-            if cursor < bounds.pruned_through {
-                let skipped = store.skip_context_notes(
-                    cursor,
-                    bounds.pruned_through,
-                    &format!("Context events {} through {} were pruned before processing; any Git notices in that range cannot be reconstructed.", cursor + 1, bounds.pruned_through),
-                    now_ms(),
-                )?;
+            // Retention can advance while the page is being decoded. Retry
+            // a stale page before recording any skip or advancing the cursor.
+            if store.event_bounds()?.pruned_through != bounds.pruned_through {
+                continue;
+            }
+            if let Some(reason) = gap {
+                let skipped =
+                    store.skip_context_notes(cursor, bounds.pruned_through, &reason, now_ms())?;
                 router.publish_locked(&[skipped]);
                 router.signal_progress();
                 cursor = bounds.pruned_through;
             }
-            let page = store.read_events(cursor, 128, Some(bounds.hi))?;
             if page.is_empty() && cursor < bounds.hi {
                 cursor = bounds.hi;
                 store.advance_context_notes_cursor(cursor)?;
             }
-            page
-        };
+        }
         if !page.is_empty() {
             let mut page = page.into_iter().peekable();
             while let Some(event) = page.next() {
@@ -243,7 +256,10 @@ pub(crate) async fn run_context_notes(
                     }
                     None
                 };
-                let mut store = router.inner.store.lock().await;
+                let failed = failed.map(|reason| {
+                    format!("Git upstream notice at event {seq} was not delivered: {reason}.")
+                });
+                let mut store = router.inner.store.admission().await;
                 if router.is_restart_requested() || router.is_force_requested() {
                     break 'consume;
                 }
@@ -256,12 +272,7 @@ pub(crate) async fn run_context_notes(
                     continue 'consume;
                 }
                 if let Some(reason) = failed {
-                    let skipped = store.skip_context_notes(
-                        cursor,
-                        seq,
-                        &format!("Git upstream notice at event {seq} was not delivered: {reason}."),
-                        now_ms(),
-                    )?;
+                    let skipped = store.skip_context_notes(cursor, seq, &reason, now_ms())?;
                     router.publish_locked(&[skipped]);
                     router.signal_progress();
                 } else {
@@ -295,8 +306,7 @@ fn has_context_note_subject(event: &Event) -> bool {
 
 impl Router {
     pub(crate) async fn expire_next_input_contexts(&self) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
-        let events = store.expire_next_input_contexts(now_ms())?;
+        let events = self.inner.store.expire_next_input_contexts().await?;
         if !events.is_empty() {
             self.publish_locked(&events);
             self.signal_progress();
@@ -332,7 +342,7 @@ impl Router {
             && let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation)
         {
             let queue_task_card = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 event.kind == "session.context.compacted"
                     || store
                         .generation_start_command(agent, generation)?
@@ -340,7 +350,7 @@ impl Router {
             };
             if queue_task_card {
                 let selected_task = self.selected_task_text_for_card(agent, generation).await?;
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 self.queue_task_card_locked(&mut store, event, None, selected_task.as_deref())?;
             }
         }
@@ -348,8 +358,12 @@ impl Router {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut store = self.inner.store.lock().await;
-        let change = store.queue_worktree_edit_note(event, &paths, now_ms());
+
+        let change = self
+            .inner
+            .store
+            .queue_worktree_edit_note(event, &paths)
+            .await;
         self.publish_fact_note(change)
     }
 
@@ -400,12 +414,9 @@ impl Router {
                     "context notes are stopping",
                 ));
             }
-            let admitted = self
-                .inner
-                .store
-                .lock()
-                .await
-                .git_base_notice_admitted(cursor, event.seq, &id, agent, generation);
+            let admitted = self.inner.store.read(|snapshot| {
+                snapshot.git_base_notice_admitted(cursor, event.seq, &id, agent, generation)
+            });
             let expired = Instant::now() >= deadline
                 || now_ms() >= event.ts.saturating_add(GIT_NOTICE_WINDOW_MS);
             let error = match admitted {
@@ -492,7 +503,7 @@ impl Router {
             ));
         }
         let workspace = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if !self.inner.monitoring.git_base_notice_config().enabled
                 || !matches_git_notice_binding(&store, agent, generation, &moved)?
             {
@@ -513,9 +524,7 @@ impl Router {
         let probe_deadline = deadline.min(Instant::now() + GIT_NOTICE_PROBE_TIME);
         self.inner
             .store
-            .lock()
-            .await
-            .require_git_base_notice_id(id, now_ms())?;
+            .read(|snapshot| snapshot.require_git_base_notice_id(id, now_ms()))?;
         let checkout = crate::workspace_git::DiffCheckout::open(
             &moved.workspace,
             workspace
@@ -540,9 +549,7 @@ impl Router {
         if self
             .inner
             .store
-            .lock()
-            .await
-            .git_base_notice_sent(&thread)?
+            .read(|snapshot| snapshot.git_base_notice_sent(&thread))?
         {
             return Ok(());
         }
@@ -588,63 +595,67 @@ impl Router {
         if !git_notice_refs_current(&rechecked, &moved).map_err(git_notice_probe_failed)? {
             return Ok(());
         }
-        let mut store = self.inner.store.lock().await;
-        if self.is_restart_requested() || self.is_force_requested() || *shutdown.borrow() {
-            return Err(Error::new(
-                ErrorCode::Cancelled,
-                "context notes are stopping",
-            ));
-        }
-        let config = self.inner.monitoring.git_base_notice_config();
-        if !config.enabled
-            || !matches_git_notice_binding(&store, agent, generation, &moved)?
-            || store.git_base_notice_admitted(cursor, event.seq, id, agent, generation)?
-            || store.git_base_notice_sent(&thread)?
-        {
-            return Ok(());
-        }
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "Git notice admission is paused",
-            ));
-        }
-        if Instant::now() >= deadline || now_ms() >= event.ts.saturating_add(GIT_NOTICE_WINDOW_MS) {
-            return Err(Error::new(
-                ErrorCode::IdExpired,
-                "Git notice retry window elapsed",
-            ));
-        }
-        let mut text = format!(
-            "Branch {} against origin/{} at {}.",
-            moved.branch, upstream_branch, moved.upstream.oid
-        );
-        if let Some(base) = base {
-            text.push_str(&format!("\n{base} Verify the dependency before rebasing. The recorded base may be the --onto cutoff."));
-        }
-        append_git_conflicts(&mut text, &conflicts);
-        let request = MailSendRequest {
-            id: id.to_owned(),
-            to: vec![agent.to_owned()],
-            mode: MailMode::Queue,
-            wake: config.wake
-                && (!conflicts.is_empty()
-                    || store.git_base_has_queued_input(
-                        agent,
-                        generation,
-                        &moved.workspace,
-                        &moved.branch,
-                    )?),
-            text: eliot_core::swarm_note(
-                &self.secret_policy_snapshot().redact_text(&text),
-                SWARM_MAIL_SENDER,
-            ),
-            thread: Some(thread),
-            reply_to_delivery: None,
+        let (request, change) = {
+            let mut store = self.inner.store.admission().await;
+            if self.is_restart_requested() || self.is_force_requested() || *shutdown.borrow() {
+                return Err(Error::new(
+                    ErrorCode::Cancelled,
+                    "context notes are stopping",
+                ));
+            }
+            let config = self.inner.monitoring.git_base_notice_config();
+            if !config.enabled
+                || !matches_git_notice_binding(&store, agent, generation, &moved)?
+                || store.git_base_notice_admitted(cursor, event.seq, id, agent, generation)?
+                || store.git_base_notice_sent(&thread)?
+            {
+                return Ok(());
+            }
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Git notice admission is paused",
+                ));
+            }
+            if Instant::now() >= deadline
+                || now_ms() >= event.ts.saturating_add(GIT_NOTICE_WINDOW_MS)
+            {
+                return Err(Error::new(
+                    ErrorCode::IdExpired,
+                    "Git notice retry window elapsed",
+                ));
+            }
+            let mut text = format!(
+                "Branch {} against origin/{} at {}.",
+                moved.branch, upstream_branch, moved.upstream.oid
+            );
+            if let Some(base) = base {
+                text.push_str(&format!("\n{base} Verify the dependency before rebasing. The recorded base may be the --onto cutoff."));
+            }
+            append_git_conflicts(&mut text, &conflicts);
+            let request = MailSendRequest {
+                id: id.to_owned(),
+                to: vec![agent.to_owned()],
+                mode: MailMode::Queue,
+                wake: config.wake
+                    && (!conflicts.is_empty()
+                        || store.git_base_has_queued_input(
+                            agent,
+                            generation,
+                            &moved.workspace,
+                            &moved.branch,
+                        )?),
+                text: eliot_core::swarm_note(
+                    &self.secret_policy_snapshot().redact_text(&text),
+                    SWARM_MAIL_SENDER,
+                ),
+                thread: Some(thread),
+                reply_to_delivery: None,
+            };
+            request.validate()?;
+            let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request, false)?;
+            (request, change)
         };
-        request.validate()?;
-        let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request, false)?;
-        drop(store);
         self.mail_send_finish(&request, change).await?;
         Ok(())
     }
@@ -656,13 +667,13 @@ impl Router {
         text: &str,
         id: Option<&str>,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         self.queue_fact_note_locked(&mut store, event, kind, text, id)
     }
 
     fn queue_fact_note_locked(
         &self,
-        store: &mut Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         event: &Event,
         kind: &str,
         text: &str,
@@ -698,7 +709,7 @@ impl Router {
 
     fn queue_task_card_locked(
         &self,
-        store: &mut Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         event: &Event,
         brief: Option<&str>,
         selected_task: Option<&str>,
@@ -724,7 +735,7 @@ impl Router {
         generation: i64,
     ) -> Result<Option<String>> {
         let (workspace, task_ref) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(row) = store
                 .get_agent(agent)?
                 .filter(|row| row.generation == generation && !row.is_terminal())
@@ -744,7 +755,7 @@ impl Router {
 
     pub(super) fn queue_handoff_task_card(
         &self,
-        store: &mut Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         handoff: &HandoffResponse,
         events: &[Event],
         task_text: Option<&str>,
@@ -773,7 +784,7 @@ impl Router {
                 return;
             }
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let result = store
             .session_ready_event(agent, generation)
             .and_then(|ready| {

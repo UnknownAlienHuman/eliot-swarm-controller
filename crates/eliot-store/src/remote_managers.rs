@@ -10,23 +10,24 @@ use eliot_core::{
     },
 };
 
-pub(super) type PolicyLoader = dyn Fn() -> Result<Vec<RemoteManagerGrant>> + Send + Sync;
+pub(super) type Policy = Result<Vec<RemoteManagerGrant>>;
 
 pub(super) fn is_remote(principal: &str) -> bool {
     principal.starts_with("remote:")
 }
 
 pub(super) fn configured_grant(
-    load: Option<&PolicyLoader>,
+    policy: Option<&Policy>,
     instance: &str,
     revision: i64,
     project: &str,
 ) -> Result<RemoteManagerGrant> {
-    grants(load)?
-        .into_iter()
+    grants(policy)?
+        .iter()
         .find(|grant| {
             grant.instance == instance && grant.revision == revision && grant.project == project
         })
+        .cloned()
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::NotAllowed,
@@ -35,24 +36,28 @@ pub(super) fn configured_grant(
         })
 }
 
-fn grants(load: Option<&PolicyLoader>) -> Result<Vec<RemoteManagerGrant>> {
-    load.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "remote manager grants are unavailable",
-        )
-    })?()
+fn grants(policy: Option<&Policy>) -> Result<&Vec<RemoteManagerGrant>> {
+    policy
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "remote manager grants are unavailable",
+            )
+        })?
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
-fn principal_grant(load: Option<&PolicyLoader>, principal: &str) -> Result<RemoteManagerGrant> {
+fn principal_grant(policy: Option<&Policy>, principal: &str) -> Result<RemoteManagerGrant> {
     let (instance, revision) = principal
         .strip_prefix("remote:")
         .and_then(|value| value.split_once(':'))
         .and_then(|(instance, revision)| Some((instance, revision.parse::<i64>().ok()?)))
         .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "invalid remote manager principal"))?;
-    grants(load)?
-        .into_iter()
+    grants(policy)?
+        .iter()
         .find(|grant| grant.instance == instance && grant.revision == revision)
+        .cloned()
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::NotAllowed,
@@ -64,7 +69,7 @@ fn principal_grant(load: Option<&PolicyLoader>, principal: &str) -> Result<Remot
 // Recheck assignment custody for commands admitted by the former HTTP path.
 pub(super) fn check_command(
     tx: &Transaction<'_>,
-    load: Option<&PolicyLoader>,
+    policy: Option<&Policy>,
     principal: &str,
     verb: &str,
     target: Option<&str>,
@@ -80,7 +85,7 @@ pub(super) fn check_command(
             "remote managers may send, interrupt, or stop",
         ));
     }
-    let grant = principal_grant(load, principal)?;
+    let grant = principal_grant(policy, principal)?;
     let remote = remote.filter(|remote| {
         remote.identity.audience == grant.audience && remote.identity.subject == grant.subject
     });
@@ -184,9 +189,9 @@ pub(super) fn write_remote_assignment(
 impl Store {
     pub fn set_remote_manager_policy(
         &mut self,
-        load: impl Fn() -> Result<Vec<RemoteManagerGrant>> + Send + Sync + 'static,
+        policy: Option<std::sync::Arc<Result<Vec<RemoteManagerGrant>>>>,
     ) {
-        self.remote_manager_policy = Some(std::sync::Arc::new(load));
+        self.remote_manager_policy = policy;
     }
 
     pub fn claim_remote_project_manager(

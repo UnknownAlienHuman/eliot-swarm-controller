@@ -286,7 +286,7 @@ pub(super) fn check_agent_launch_authority(
     Ok(())
 }
 
-fn caller_row(store: &Store, id: &str) -> Result<Agent> {
+fn caller_row(store: &impl crate::rpc_latency::StoreChecks, id: &str) -> Result<Agent> {
     store.get_agent(id)?.ok_or_else(|| {
         Error::new(
             ErrorCode::NotAllowed,
@@ -407,7 +407,7 @@ fn selector_child_ids(parent: &Command) -> Vec<String> {
 /// control for Agent principals. A targetless command (launch, selector
 /// parent) is readable only by its own principal.
 fn authorize_agent_command_read_scope(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     caller_id: &str,
     caller_generation: i64,
     command: &Command,
@@ -446,7 +446,11 @@ fn authorize_agent_command_read_scope(
 
 /// Read scope for one Agent row: the self-only rule first, then frozen
 /// control for Agent principals.
-fn authorize_agent_read_scope(store: &Store, caller_id: &str, id: &str) -> Result<()> {
+fn authorize_agent_read_scope(
+    store: &impl crate::rpc_latency::StoreChecks,
+    caller_id: &str,
+    id: &str,
+) -> Result<()> {
     let caller = caller_row(store, caller_id)?;
     if store.agent_in_scope(&caller, id)? {
         Ok(())
@@ -459,7 +463,7 @@ fn authorize_agent_read_scope(store: &Store, caller_id: &str, id: &str) -> Resul
 /// Targeted commands belong to the predecessor's generation; targetless
 /// commands must carry that predecessor's exact Agent principal.
 fn handoff_command_read_scope(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     caller_id: &str,
     caller_generation: i64,
     command: &Command,
@@ -501,7 +505,7 @@ fn handoff_command_read_scope(
 /// first, then scope for an Agent reading past itself; self reads keep their
 /// generation errors.
 pub(super) fn authorize_command_read(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     principal: &Principal,
     command: &Command,
 ) -> Result<()> {
@@ -533,7 +537,7 @@ pub(super) fn authorize_command_read(
 /// first, then scope for an Agent reading past itself; self reads keep their
 /// generation errors.
 pub(super) fn authorize_agent_read(
-    store: &Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     principal: &Principal,
     id: &str,
     generation: Option<i64>,
@@ -628,12 +632,12 @@ impl Router {
         require_owner(principal)?;
         let request: eliot_core::api::ReparentRequest = params.decode()?;
         request.validate()?;
-        let mut store = self.inner.store.lock().await;
-        let change = store.reparent(
-            &principal_name(principal),
-            &request,
-            crate::common::now_ms(),
-        )?;
+
+        let change = self
+            .inner
+            .store
+            .reparent(&principal_name(principal), &request)
+            .await?;
         self.publish_locked(&change.events);
         RpcReply::encode_internal(change.value, "cannot encode reparent response")
     }

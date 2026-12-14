@@ -5,7 +5,7 @@ use eliot_core::{
     Error, Result, SecretPolicy,
     api::{ProjectDiscoverResponse, ProjectRegistrationView},
 };
-use eliot_store::{ProjectRegistrationInput, Store};
+use eliot_store::ProjectRegistrationInput;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -35,7 +35,7 @@ pub(super) async fn discover_project(
     } else {
         None
     };
-    let mut store = store.lock().await;
+    let _publication = store.settings.write().await;
     if settings::current_revision(data_root)? != revision {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -43,14 +43,10 @@ pub(super) async fn discover_project(
         ));
     }
     let project = match matching {
-        Some((definition, registered_checkout, registered_common)) => {
-            Some(upsert_discovered_project(
-                &mut store,
-                definition,
-                &registered_checkout,
-                &registered_common,
-            )?)
-        }
+        Some((definition, registered_checkout, registered_common)) => Some(
+            upsert_discovered_project(store, definition, &registered_checkout, &registered_common)
+                .await?,
+        ),
         None => {
             let snapshot = registration_snapshot.ok_or_else(|| {
                 Error::new(
@@ -60,13 +56,14 @@ pub(super) async fn discover_project(
             })?;
             register_project(
                 data_root,
-                &mut store,
+                store,
                 &checkout,
                 &common_dir,
                 revision.as_deref(),
                 policy,
                 snapshot,
-            )?
+            )
+            .await?
         }
     };
     Ok(ProjectDiscoverResponse { project })
@@ -183,9 +180,9 @@ async fn workspace_identity(workspace: &Path) -> Result<Option<(String, String, 
     }
 }
 
-fn register_project(
+async fn register_project(
     data_root: &Path,
-    store: &mut Store,
+    store: &crate::rpc_latency::StoreLock,
     checkout: &str,
     common_dir: &str,
     expected_revision: Option<&str>,
@@ -195,7 +192,7 @@ fn register_project(
     use crate::config::settings::{self, SettingsAuthor};
     use eliot_core::api::SettingsSection::{Profiles, Projects};
 
-    let read = snapshot.into_response(&*store)?;
+    let read = store.read(|reader| snapshot.into_response(reader))?;
     if read.revision.as_deref() != expected_revision {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -250,7 +247,8 @@ fn register_project(
         SettingsAuthor::ProjectDiscovery,
         false,
         policy,
-    )?;
+    )
+    .await?;
 
     let definition = crate::config::load_project_registration_config(data_root)?
         .into_iter()
@@ -261,11 +259,13 @@ fn register_project(
                 "saved project registration disappeared",
             )
         })?;
-    upsert_discovered_project(store, definition, checkout, common_dir).map(Some)
+    upsert_discovered_project(store, definition, checkout, common_dir)
+        .await
+        .map(Some)
 }
 
-fn upsert_discovered_project(
-    store: &mut Store,
+async fn upsert_discovered_project(
+    store: &crate::rpc_latency::StoreLock,
     definition: crate::config::ProjectRegistrationConfig,
     checkout: &str,
     common_dir: &str,
@@ -294,7 +294,8 @@ fn upsert_discovered_project(
         actions: definition.actions,
     };
     store
-        .upsert_project_registration("owner", &input, crate::common::now_ms())
+        .upsert_project_registration("owner", &input)
+        .await
         .map(|change| change.value)
 }
 

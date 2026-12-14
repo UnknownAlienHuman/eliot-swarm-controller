@@ -21,8 +21,11 @@ impl PluginHost {
         // Only the inventory cursor is serial. A pending stop or source drain
         // must not hold up later pages, or take over a snapshot reader's drain.
         stream::unfold(None::<String>, |after| async move {
-            let page = match timeout_at(until, self.state.store.lock()).await {
-                Ok(store) if Instant::now() < until => store.list_agents(after.as_deref(), 64),
+            let read = crate::common::read_snapshot(self.state.store.readers(), move |store| {
+                store.list_agents(after.as_deref(), 64)
+            });
+            let page = match timeout_at(until, read).await {
+                Ok(page) if Instant::now() < until => page,
                 _ => Err(Error::new(
                     ErrorCode::Busy,
                     "daemon force inventory timed out",
@@ -68,7 +71,10 @@ impl PluginHost {
             }
             // The attached actor waits for the recorded root to exit and
             // owns its source drain. Stop only this exact generation first.
-            let agent = self.state.store.lock().await.get_agent(&key.id)?;
+            let agent = self
+                .state
+                .store
+                .read(|snapshot| snapshot.get_agent(&key.id))?;
             if let Some(agent) = agent
                 && !agent.observe_only
                 && agent.generation == key.generation
@@ -104,7 +110,7 @@ impl PluginHost {
         {
             return Ok(());
         }
-        let mut store = self.state.store.lock().await;
+        let mut store = self.state.store.admission().await;
         let events = store.mark_lost_with_exit(
             &key.id,
             key.generation,

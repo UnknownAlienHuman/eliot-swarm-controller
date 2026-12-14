@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 #[derive(Debug)]
 pub(crate) enum StartError {
@@ -112,9 +113,7 @@ impl PluginHost {
             let limits = self
                 .state
                 .store
-                .lock()
-                .await
-                .workflow_definition()?
+                .read(|snapshot| snapshot.workflow_definition())?
                 .definition
                 .map(|workflow| workflow.limits)
                 .unwrap_or_default();
@@ -209,7 +208,7 @@ impl PluginHost {
         // Validate the committed credential and frozen environment before
         // creating anything on disk; both are pure reads of admitted state.
         let (agent_token, owner_rules_receipt) = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.admission().await;
             let token = store
                 .get_agent_token(&agent.id, agent.generation)?
                 .ok_or_else(|| {
@@ -247,9 +246,7 @@ impl PluginHost {
         if self
             .state
             .store
-            .lock()
-            .await
-            .get_workspace(&agent.id)?
+            .read(|snapshot| snapshot.get_workspace(&agent.id))?
             .is_some_and(|workspace| {
                 workspace.start_command_id == command.id
                     && workspace.target_generation == agent.generation
@@ -270,9 +267,7 @@ impl PluginHost {
         let artifact_root = self
             .state
             .store
-            .lock()
-            .await
-            .agent_artifact_root(&agent.id, agent.generation)?;
+            .read(|snapshot| snapshot.agent_artifact_root(&agent.id, agent.generation))?;
         if let Some(root) = &artifact_root {
             target_environment
                 .as_object_mut()
@@ -408,19 +403,23 @@ impl PluginHost {
         let spawned_at = Instant::now();
         if starting.is_detached() {
             let now = now_ms();
-            let events = self.state.store.lock().await.observe_processes(
-                &agent.id,
-                agent.generation,
-                &[eliot_core::ProcessRecord {
-                    identity: starting.identity()?,
-                    owner: format!("agent:{}#{}", agent.id, agent.generation),
-                    role: "plugin".to_owned(),
-                    state: eliot_core::ProcessState::Running,
-                    exit_code: None,
-                    updated_at: now,
-                }],
-                now,
-            )?;
+            let events = self
+                .state
+                .store
+                .observe_processes(
+                    &agent.id,
+                    agent.generation,
+                    &[eliot_core::ProcessRecord {
+                        identity: starting.identity()?,
+                        owner: format!("agent:{}#{}", agent.id, agent.generation),
+                        role: "plugin".to_owned(),
+                        state: eliot_core::ProcessState::Running,
+                        exit_code: None,
+                        updated_at: now,
+                    }],
+                    now,
+                )
+                .await?;
             self.state.bus.publish(&events);
         }
         let credential = starting.source_credential(credential);
@@ -606,9 +605,7 @@ impl PluginHost {
             let roots = self
                 .state
                 .store
-                .lock()
-                .await
-                .retired_plugin_instances(&agent);
+                .read(|snapshot| snapshot.retired_plugin_instances(&agent));
             match roots {
                 Ok(roots) => {
                     let mut key = key;
@@ -790,14 +787,15 @@ pub(super) async fn initialize_agent(
         )
     })?;
     {
-        let mut store = state.store.lock().await;
-        store.install_plugin_sources(
-            &actor.agent.id,
-            actor.agent.generation,
-            &actor.start_command.id,
-            &plan,
-            now_ms(),
-        )?;
+        state
+            .store
+            .install_plugin_sources(
+                &actor.agent.id,
+                actor.agent.generation,
+                &actor.start_command.id,
+                &plan,
+            )
+            .await?;
     }
     Ok(json!(plan))
 }

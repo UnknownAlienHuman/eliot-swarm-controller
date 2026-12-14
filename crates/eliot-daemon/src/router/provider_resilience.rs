@@ -43,9 +43,7 @@ impl Router {
         let Some(hold) = self
             .inner
             .store
-            .lock()
-            .await
-            .model_mismatch_hold(profile, harness, snapshot)?
+            .read(|reader| reader.model_mismatch_hold(profile, harness, snapshot))?
         else {
             return Ok(());
         };
@@ -70,8 +68,11 @@ impl Router {
             })?;
         // Compare the exact row so a concurrent newer mismatch stays held.
         let events = {
-            let mut store = self.inner.store.lock().await;
-            let events = store.clear_changed_model_hold(&hold, &current, now_ms())?;
+            let events = self
+                .inner
+                .store
+                .clear_changed_model_hold(&hold, &current)
+                .await?;
             self.publish_locked(&events);
             events
         };
@@ -99,8 +100,7 @@ impl Router {
         if !matches!(request.verb.as_str(), "send" | "steer" | "resume") {
             return;
         }
-        let agents = async {
-            let store = self.inner.store.lock().await;
+        let agents = self.inner.store.read(|store| {
             let agents = if let Some(selector) = request
                 .selector
                 .as_deref()
@@ -122,8 +122,7 @@ impl Router {
                 return Ok(Vec::new());
             }
             Ok(agents)
-        }
-        .await;
+        });
         match agents {
             Ok(agents) => {
                 for agent in agents {
@@ -148,9 +147,7 @@ impl Router {
         let agent = self
             .inner
             .store
-            .lock()
-            .await
-            .model_hold_target(target, command.generation);
+            .read(|snapshot| snapshot.model_hold_target(target, command.generation));
         match agent {
             Ok(Some(agent)) => {
                 self.refresh_model_hold(&agent.profile, &agent.profile_snapshot)
@@ -162,13 +159,13 @@ impl Router {
     }
 
     pub(crate) async fn notify_provider_attention(&self) -> Result<()> {
+        let policy = self.secret_policy_snapshot();
         let notices = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
-            let notices =
-                store.admit_provider_attention_notices(now_ms(), &self.secret_policy_snapshot())?;
+            let notices = store.admit_provider_attention_notices(now_ms(), &policy)?;
             for notice in &notices {
                 self.publish_locked(&notice.events);
             }
@@ -193,7 +190,7 @@ impl Router {
         // Keep COMMIT and ordered bus publication together, but yield the
         // writer between independent transactions, including each sweep page.
         {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let events = store.release_expired_provider_holds(now, 64)?;
             self.publish_locked(&events);
             drop(store);
@@ -203,7 +200,7 @@ impl Router {
             }
         }
         {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let paused = store.pause_unresolved_launch_probes(now)?;
             self.publish_locked(&paused);
             drop(store);
@@ -213,7 +210,7 @@ impl Router {
         }
         for (harness, capabilities) in HarnessCapabilities::declarations() {
             if capabilities.retired_text_quota_holds {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 let cleared = store.clear_retired_text_quota_holds(harness, now)?;
                 self.publish_locked(&cleared);
                 drop(store);
@@ -225,7 +222,7 @@ impl Router {
         }
         let mut after = None;
         loop {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(HashMap::new());
             }
@@ -245,7 +242,7 @@ impl Router {
             .read_snapshot(move |store| store.provider_hold_recovery(now))
             .await?;
         if let Some(plan) = recovery {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(HashMap::new());
             }
@@ -306,7 +303,7 @@ impl Router {
             RecoveryKey::Task(_) => None,
         };
         for task in work.parked {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if *shutdown.borrow() || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
@@ -365,8 +362,8 @@ impl Router {
                 }
             }
         };
-        let mut store = self.inner.store.lock().await;
-        let deferred = store.defer_provider_probe(&hold, now_ms(), reason)?;
+
+        let deferred = self.inner.store.defer_provider_probe(&hold, reason).await?;
         self.publish_locked(&deferred);
         if !deferred.is_empty() {
             self.signal_progress();
@@ -379,9 +376,7 @@ impl Router {
         let Some(agent) = self
             .inner
             .store
-            .lock()
-            .await
-            .quota_hold_target(hold, now_ms())?
+            .read(|snapshot| snapshot.quota_hold_target(hold, now_ms()))?
         else {
             return Ok(None);
         };
@@ -403,8 +398,12 @@ impl Router {
         else {
             return Ok(Some(false));
         };
-        let mut store = self.inner.store.lock().await;
-        let released = store.clear_observed_quota_hold(hold, projection.observed_at_ms, now)?;
+
+        let released = self
+            .inner
+            .store
+            .clear_observed_quota_hold(hold, projection.observed_at_ms, now)
+            .await?;
         self.publish_locked(&released);
         if released.is_empty() {
             return Ok(Some(false));
@@ -427,9 +426,13 @@ impl Router {
             Some(
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .retained_route_probe_profile(&candidate.scope, profile_id, &source.harness)?
+                    .read(|snapshot| {
+                        snapshot.retained_route_probe_profile(
+                            &candidate.scope,
+                            profile_id,
+                            &source.harness,
+                        )
+                    })?
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::Unavailable,
@@ -450,9 +453,7 @@ impl Router {
             let route = self
                 .inner
                 .store
-                .lock()
-                .await
-                .selected_route(&binding.route_id)?;
+                .read(|snapshot| snapshot.selected_route(&binding.route_id))?;
             if route.harness != binding.harness {
                 return Err(Error::new(
                     ErrorCode::ProfileError,
@@ -465,9 +466,7 @@ impl Router {
                 || self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .check_route_qualification(&qualification)?
+                    .read(|snapshot| snapshot.check_route_qualification(&qualification))?
                     != eliot_core::api::RouteQualificationStatus::Qualified
             {
                 return Err(Error::new(
@@ -673,7 +672,10 @@ impl Router {
         .await;
         let send = match waited {
             Ok(Ok(Some(send))) => Some(send),
-            _ => self.inner.store.lock().await.get_command(command_id)?,
+            _ => self
+                .inner
+                .store
+                .read(|snapshot| snapshot.get_command(command_id))?,
         };
         let Some(send) = send else {
             return Ok(());
@@ -692,7 +694,7 @@ impl Router {
         }
 
         let current = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.get_agent(&work.agent_id)?
         };
         let Some(agent) = current else {
@@ -731,10 +733,11 @@ impl Router {
     }
 
     async fn cleanup_ended_provider_probe(&self, agent_id: &str) -> Result<()> {
-        let current = {
-            let store = self.inner.store.lock().await;
-            store.get_agent(agent_id)?
-        };
+        use crate::rpc_latency::ProbeWrite;
+        let key = agent_id.to_owned();
+        let current = self
+            .read_snapshot(move |store| store.get_agent(&key))
+            .await?;
         if !current.is_some_and(|agent| {
             agent.is_automatic_provider_probe()
                 && matches!(
@@ -750,48 +753,41 @@ impl Router {
             id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
-        let params = serde_json::to_value(request).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "provider probe cleanup request is invalid",
-            )
-        })?;
-        let id = required_text(&params, "id")?;
-        let agent = required_text(&params, "agent")?;
+        request.validate()?;
+        let agent = agent_id;
         let deadline = tokio::time::Instant::now() + PROBE_CLEANUP_WAIT;
-        loop {
-            // Wait for source/process custody to drain before reserving deletion.
-            let inspected = {
-                let mut store = self.inner.store.lock().await;
-                store
-                    .reconcile_ended_provider_probe(agent, now_ms())
-                    .and_then(|events| {
-                        self.publish_locked(&events);
-                        // A restarted lost Agent can keep its resumable Git observer
-                        // open after the native Job has been fenced. A maintenance
-                        // probe has no resumable task or Git work to carry forward.
-                        if let Some(current) = store.get_agent(agent)?
-                            && store
-                                .list_source_states(agent, current.generation)?
-                                .iter()
-                                .any(|source| {
-                                    source["source"] == "git" && source["state"] == "open"
-                                })
-                        {
-                            let closed = store.set_git_source_status(
-                                agent,
-                                current.generation,
-                                "stale",
-                                true,
-                                now_ms(),
-                            )?;
-                            self.publish_locked(&closed);
-                        }
-                        self.inspect_agent_delete_locked(&mut store, id, agent, None)
-                    })
-            };
+        let tree = loop {
+            // Inspection commits no effects. Wait for source/process custody
+            // to drain before reserving the one real deletion.
+            let inspected = async {
+                let key = agent.to_owned();
+                let (reconcile, git_generation) = self
+                    .read_snapshot(move |store| store.ended_provider_probe_work(&key))
+                    .await?;
+                if reconcile {
+                    let events = self.inner.store.apply(ProbeWrite::Reconcile(agent)).await?;
+                    self.publish_locked(&events);
+                }
+                if let Some(generation) = git_generation {
+                    let events = self
+                        .inner
+                        .store
+                        .apply(ProbeWrite::CloseGit(agent, generation))
+                        .await?;
+                    self.publish_locked(&events);
+                }
+                let path = self.inner.data_root.join("eliot.db");
+                let id = request.id.clone();
+                let agent = agent.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    eliot_store::Store::inspect_provider_probe_delete(&path, &id, &agent, now_ms())
+                })
+                .await
+                .map_err(|_| Error::new(ErrorCode::Internal, "probe delete inspection failed"))?
+            }
+            .await;
             match inspected {
-                Ok(_) => break,
+                Ok(tree) => break tree,
                 // The shared native custody scan owns readback for probes too.
                 // Do not start a second reader from the deletion retry loop.
                 Err(error) if error.code == ErrorCode::ProviderProbeArtifactUnknown => {
@@ -808,9 +804,19 @@ impl Router {
                 }
                 Err(error) => return Err(error),
             }
-        }
-        self.agent_delete(super::RpcParams::new(&params), &Principal::Owner)
-            .await?;
+        };
+        let agents = match tree {
+            Some(agents) => agents,
+            None => {
+                // Only the writer can finish a pending receipt.
+                let (replay, agents) = self.inspect_agent_delete(&request.id, agent, None).await?;
+                if replay.is_some() {
+                    return Ok(());
+                }
+                agents
+            }
+        };
+        self.delete_inspected_agents(request, agents).await?;
         Ok(())
     }
 
@@ -827,7 +833,7 @@ impl Router {
             let _ = *progress.borrow_and_update();
             let marks = self.wait_unknown_marks().await;
             let readback = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 let Some(command) = store.get_command(command_id)? else {
                     return Ok(None);
                 };

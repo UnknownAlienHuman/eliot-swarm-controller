@@ -15,7 +15,7 @@ pub(crate) fn settle_task_budget_receipt_tx(
     {
         return Ok(None);
     }
-    settle_task_budget_values_tx(tx, scope, event.seq, &event.data, now)
+    settle_task_budget_values_tx(tx, scope, event.seq, &event.data, event.seq, now)
 }
 
 fn settle_task_budget_values_tx(
@@ -23,6 +23,7 @@ fn settle_task_budget_values_tx(
     scope: &CommandScope,
     receipt_seq: i64,
     data: &Value,
+    checked_through: i64,
     now: i64,
 ) -> Result<Option<Event>> {
     let route: Option<String> = db!(tx
@@ -32,8 +33,8 @@ fn settle_task_budget_values_tx(
            AND a.gen=i.gen AND a.attempt_id=i.attempt_id
          WHERE i.op_id=?1 AND i.scope_json=?2
            AND NOT EXISTS(SELECT 1 FROM events prior
-                  WHERE prior.kind='task.budget_charged' AND json_extract(prior.data,'$.receipt_seq')=?3)",
-            params![scope.op_id, encode_json(scope)?, receipt_seq],
+                  WHERE prior.kind='task.budget_charged' AND prior.seq>?4 AND json_extract(prior.data,'$.receipt_seq')=?3)",
+            params![scope.op_id, encode_json(scope)?, receipt_seq, checked_through],
             |row| row.get(0),
         )
         .optional());
@@ -69,26 +70,42 @@ fn measured_task_elapsed(data: &Value) -> Option<i64> {
         .filter(|elapsed| *elapsed >= 0)
 }
 
-struct ParkedExecutorBudgetReceipt {
+pub(super) struct ParkedExecutorBudgetReceipt {
     scope: CommandScope,
     seq: i64,
     data: Value,
 }
 
-fn parked_executor_budget_receipt_on(
+/// Only the stopping Attempt can join the already parked executors. Keep
+/// the best uncharged terminal in each group, in settlement priority order.
+pub(super) fn prepare_parked_budget(
     conn: &Connection,
-    task_id: &str,
-) -> Result<Option<ParkedExecutorBudgetReceipt>> {
-    let row: Option<(String, i64, String)> = db!(conn.query_row(
-        "SELECT i.scope_json,e.seq,e.data
+    scope: &CommandScope,
+) -> Result<Vec<ParkedExecutorBudgetReceipt>> {
+    let mut statement = db!(conn.prepare_cached(
+        "WITH charged AS MATERIALIZED (
+             SELECT json_extract(data,'$.receipt_seq') AS receipt FROM events
+             WHERE kind='task.budget_charged' AND seq>(
+                 SELECT MIN(seq) FROM events INDEXED BY events_task_turn_progress
+                 WHERE task_id=?1 AND family IN ('turn','message','tool','request')
+                   AND kind='turn.completed')
+               AND json_extract(data,'$.scope.task')=?1
+         ), ranked AS (
+         SELECT i.scope_json,e.seq,e.data,
+             row_number() OVER (PARTITION BY a.attempt_id=?2
+                ORDER BY COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='integer' DESC,e.seq DESC) AS priority
          FROM task_attempts a
          JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-         JOIN task_runtime_intents i ON i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
-         JOIN events e ON e.task_id=i.task_id AND e.task_gen=i.gen AND e.attempt_id=i.attempt_id
-         WHERE a.task_id=?1 AND a.role='executor' AND a.status='parked'
-           AND c.stop_proof_json IS NOT NULL AND c.turn_start_state='applied'
+         JOIN events e INDEXED BY events_task_turn_progress
+           ON e.task_id=a.task_id AND e.task_gen=a.gen AND e.attempt_id=a.attempt_id
+         JOIN task_runtime_intents i ON i.op_id=json_extract(e.data,'$.scope.op_id')
+           AND i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+         WHERE e.task_id=?1 AND a.task_id=?1 AND a.role='executor'
+           AND (a.attempt_id=?2 OR (a.status='parked' AND c.stop_proof_json IS NOT NULL))
+           AND c.turn_start_state='applied'
+           AND e.family IN ('turn','message','tool','request')
            AND e.kind='turn.completed'
-           AND e.task_rev=i.rev AND json_extract(e.data,'$.scope.op_id')=i.op_id
+           AND e.task_rev=i.rev
            AND json_extract(e.data,'$.turn_id')=c.turn_id
            AND json_extract(e.data,'$.outcome') IN ('success','failure','interrupted')
          AND ((e.source='runtime'
@@ -97,17 +114,20 @@ fn parked_executor_budget_receipt_on(
                )
                OR (e.source IN ('runtime','native_readback')
                    AND COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='null'))
-           AND NOT EXISTS (SELECT 1 FROM events charged
-               WHERE charged.kind='task.budget_charged'
-                 AND json_extract(charged.data,'$.receipt_seq')=e.seq)
+           AND NOT EXISTS (SELECT 1 FROM charged WHERE receipt=e.seq)
            AND e.runtime_id=(SELECT start.op_id FROM task_runtime_intents start
                WHERE start.task_id=i.task_id AND start.gen=i.gen AND start.attempt_id=i.attempt_id
                  AND start.kind='start' ORDER BY start.created_at DESC,start.rev DESC,start.op_id DESC LIMIT 1)
-         ORDER BY COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='integer' DESC,e.seq DESC LIMIT 1",
-        [task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional());
-    row.map(|(scope, seq, data)| {
-        let scope: CommandScope = runtime::decode_runtime_json(&scope)?;
+         )
+         SELECT scope_json,seq,data FROM ranked WHERE priority=1
+         ORDER BY COALESCE(json_type(data,'$.active_elapsed_ms'),'null')='integer' DESC,seq DESC"
+    ));
+    let mut rows = db!(statement.query(params![scope.task, scope.attempt_id]));
+    let mut receipts = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        let scope: CommandScope = runtime::decode_runtime_json(&db!(row.get::<_, String>(0)))?;
+        let seq = db!(row.get(1));
+        let data: String = db!(row.get(2));
         let data = decode_json(&data)?;
         if serde_json::from_value::<CommandScope>(data["scope"].clone())
             .ok()
@@ -119,20 +139,44 @@ fn parked_executor_budget_receipt_on(
                 "Parked executor elapsed receipt changed its scope",
             ));
         }
-        Ok(ParkedExecutorBudgetReceipt { scope, seq, data })
-    })
-    .transpose()
+        receipts.push(ParkedExecutorBudgetReceipt { scope, seq, data });
+    }
+    Ok(receipts)
 }
 
 pub(super) fn settle_parked_executor_budget_tx(
     tx: &Transaction<'_>,
-    task_id: &str,
+    stop: &PreparedTaskStop,
     now: i64,
 ) -> Result<Option<Event>> {
-    let Some(receipt) = parked_executor_budget_receipt_on(tx, task_id)? else {
-        return Ok(None);
-    };
-    settle_task_budget_values_tx(tx, &receipt.scope, receipt.seq, &receipt.data, now)
+    for receipt in &stop.budget_receipts {
+        // Stop can change which executor is parked. Recheck the exact
+        // immutable terminal and its live custody, never the turn history.
+        let eligible: bool = db!(tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM events e
+                JOIN task_attempts a ON a.task_id=e.task_id AND a.gen=e.task_gen AND a.attempt_id=e.attempt_id
+                JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                WHERE e.seq=?1 AND a.role='executor' AND a.status='parked'
+                  AND c.stop_proof_json IS NOT NULL AND c.turn_start_state='applied'
+                  AND json_extract(e.data,'$.turn_id')=c.turn_id
+                  AND e.runtime_id=(SELECT op_id FROM task_runtime_intents
+                     WHERE task_id=a.task_id AND gen=a.gen AND attempt_id=a.attempt_id AND kind='start'
+                     ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1))",
+            [receipt.seq], |row| row.get(0),
+        ));
+        if eligible {
+            return settle_task_budget_values_tx(
+                tx,
+                &receipt.scope,
+                receipt.seq,
+                &receipt.data,
+                stop.high_water,
+                now,
+            );
+        }
+    }
+    Ok(None)
 }
 
 fn task_turn_cost(

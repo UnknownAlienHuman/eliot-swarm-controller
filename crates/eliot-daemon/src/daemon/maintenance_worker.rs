@@ -1,5 +1,6 @@
 //! Supervised periodic maintenance workers and their shutdown loops.
 
+use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::now_ms,
     config, logging,
@@ -233,7 +234,7 @@ async fn run_power_hold(
             tokio::select! {
                 _ = ticker.tick() => {
                     let seen = turn_power_asserts();
-                    let active = store.lock().await.has_active_work();
+                    let active = store.admission().await.has_active_work();
                     match active.and_then(|active| refresh_turn_power(active, seen)) {
                         Ok(()) => failing = false,
                         Err(error) if !failing => {
@@ -334,7 +335,7 @@ async fn run_provider_maintenance(
             }
             _ = provider_ticker.tick() => {
                 let (recovered, writer_faulted) = {
-                    let mut store = store.lock().await;
+                    let mut store = store.admission().await;
                     let recovered = matches!(store.recover_writer(now_ms()), Ok(true));
                     (recovered, store.is_write_faulted())
                 };

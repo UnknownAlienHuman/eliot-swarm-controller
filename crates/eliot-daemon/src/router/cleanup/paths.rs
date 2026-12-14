@@ -92,9 +92,7 @@ impl Router {
         let owned = self
             .inner
             .store
-            .lock()
-            .await
-            .agent_artifact_root(&agent.id, agent.generation)?
+            .read(|snapshot| snapshot.agent_artifact_root(&agent.id, agent.generation))?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotAllowed,
@@ -124,9 +122,7 @@ impl Router {
                 if directory_identity(Path::new(workspace)).ok().as_ref() == Some(&identity) {
                     self.inner
                         .store
-                        .lock()
-                        .await
-                        .known_artifact_path(workspace)?
+                        .read(|snapshot| snapshot.known_artifact_path(workspace))?
                         .is_some_and(|artifact| {
                             artifact.agent == agent.id
                                 && artifact.generation == agent.generation
@@ -219,7 +215,7 @@ impl Router {
                 "owned artifact root binding changed",
             ));
         }
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let current = store.known_artifact_path(&artifact.path)?.ok_or_else(|| {
             Error::new(ErrorCode::NotAllowed, "Agent artifact root is not retained")
         })?;
@@ -384,9 +380,7 @@ impl Router {
                 let owned = self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .agent_artifact_root(&agent.id, agent.generation)?;
+                    .read(|snapshot| snapshot.agent_artifact_root(&agent.id, agent.generation))?;
                 let Some(owned) = owned else {
                     return Ok(false);
                 };
@@ -596,9 +590,7 @@ impl Router {
         let agent = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(&artifact.agent)?
+            .read(|snapshot| snapshot.get_agent(&artifact.agent))?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
         let path = self
             .checked_cleanup_artifact_path(&agent, artifact, false)
@@ -638,9 +630,7 @@ impl Router {
                 if self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .cleanup_root_has_descendants(artifact)?
+                    .read(|snapshot| snapshot.cleanup_root_has_descendants(artifact))?
                 {
                     return Err(Error::new(
                         ErrorCode::ArtifactRootHasDescendants,
@@ -674,9 +664,7 @@ impl Router {
             if self
                 .inner
                 .store
-                .lock()
-                .await
-                .cleanup_root_has_descendants(artifact)?
+                .read(|snapshot| snapshot.cleanup_root_has_descendants(artifact))?
             {
                 return Err(Error::new(
                     ErrorCode::ArtifactRootHasDescendants,

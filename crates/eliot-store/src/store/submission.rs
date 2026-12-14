@@ -251,7 +251,7 @@ impl Store {
     pub(crate) fn submit_one_command_tx(
         tx: &Transaction<'_>,
         hierarchy_limits: core::api::HierarchyLimits,
-        remote_manager_policy: Option<&remote_managers::PolicyLoader>,
+        remote_manager_policy: Option<&remote_managers::Policy>,
         principal: &str,
         submission: CommandSubmission,
         preparation: Option<WorkspacePreparationInput>,

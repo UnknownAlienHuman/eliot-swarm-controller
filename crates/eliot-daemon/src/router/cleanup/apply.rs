@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use crate::workspace_git::branch_retirement::delete_local_branch;
 
 pub(super) const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
@@ -269,7 +270,7 @@ impl Router {
             };
             response.bytes_reclaimed += outcome.bytes_reclaimed;
             let previous = std::mem::replace(&mut response.items[index], outcome.clone());
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let settled =
                 store.settle_cleanup_item(name, request, response, &item.artifact, &outcome);
             if let Err(error) = settled {
@@ -318,7 +319,7 @@ impl Router {
                 .as_ref()
                 .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "branch binding absent"))?;
             {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 if !store.cleanup_authorized(principal, artifact)?
                     || !store.cleanup_agent_quiescent(artifact)?
                 {
@@ -401,7 +402,7 @@ impl Router {
             }
             let absence_deadline = Instant::now() + CLEANUP_ABSENCE_OBSERVATION_BUDGET;
             {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 self.check_cleanup_worker_shutdown()?;
                 if !store.cleanup_authorized(principal, artifact)?
                     || !store.cleanup_agent_quiescent(artifact)?
@@ -413,7 +414,7 @@ impl Router {
                 }
             }
             crate::workspace_git::wait_for_absence_grace(absence_deadline).await?;
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if !store.cleanup_authorized(principal, artifact)?
                 || !store.cleanup_agent_quiescent(artifact)?
             {
@@ -422,6 +423,7 @@ impl Router {
                     "cleanup authority or generation changed",
                 ));
             }
+            drop(store);
             crate::workspace_git::confirm_worktree_absence(&missing, &parent).map_err(|error| {
                 if error.code == ErrorCode::WorktreePresent {
                     Error::new(
@@ -465,9 +467,7 @@ impl Router {
         let agent = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(&artifact.agent)?
+            .read(|snapshot| snapshot.get_agent(&artifact.agent))?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
         let path = self
             .checked_cleanup_artifact_path(&agent, artifact, true)
@@ -482,7 +482,7 @@ impl Router {
         if is_stand_artifact(artifact) {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
             {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 self.check_cleanup_worker_shutdown()?;
                 if !store.cleanup_authorized(principal, artifact)?
                     || !store.cleanup_agent_quiescent(artifact)?
@@ -521,50 +521,48 @@ impl Router {
                 // plan time.
                 Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
             }
-            let store = self.inner.store.lock().await;
-            self.check_cleanup_worker_shutdown()?;
-            if let Some(anchor) = &retired_anchor {
-                let current = store.retired_native_store_anchor(&artifact.agent)?;
-                if current.generation != artifact.generation
-                    || current.native_scope != anchor.native_scope
-                    || current.native_ref != anchor.native_ref
+            {
+                let store = self.inner.store.readers().snapshot()?;
+                self.check_cleanup_worker_shutdown()?;
+                if let Some(anchor) = &retired_anchor {
+                    let current = store.retired_native_store_anchor(&artifact.agent)?;
+                    if current.generation != artifact.generation
+                        || current.native_scope != anchor.native_scope
+                        || current.native_ref != anchor.native_ref
+                    {
+                        return Err(Error::new(
+                            ErrorCode::NativeScopeUnverified,
+                            "retired store binding changed after verification",
+                        ));
+                    }
+                }
+                let owned_tree =
+                    artifact.state == "ownership_root" || artifact.is_owned_cleanup_child();
+                if (owned_tree || retired_store) && tree.contains_daemon_lock {
+                    return Err(Error::new(
+                        ErrorCode::NestedDaemonLock,
+                        "owned artifact root contains a private daemon.lock marker",
+                    ));
+                }
+                if store.cleanup_root_has_descendants(artifact)? {
+                    return Err(Error::new(
+                        ErrorCode::ArtifactRootHasDescendants,
+                        "owned artifact root still has retained descendants",
+                    ));
+                }
+                if !store.cleanup_authorized(principal, artifact)?
+                    || !store.cleanup_agent_quiescent(artifact)?
                 {
                     return Err(Error::new(
-                        ErrorCode::NativeScopeUnverified,
-                        "retired store binding changed after verification",
+                        ErrorCode::AgentNotQuiescent,
+                        "cleanup authority or generation changed",
                     ));
                 }
             }
-            let owned_tree =
-                artifact.state == "ownership_root" || artifact.is_owned_cleanup_child();
-            if (owned_tree || retired_store) && tree.contains_daemon_lock {
-                return Err(Error::new(
-                    ErrorCode::NestedDaemonLock,
-                    "owned artifact root contains a private daemon.lock marker",
-                ));
-            }
-            if store.cleanup_root_has_descendants(artifact)? {
-                return Err(Error::new(
-                    ErrorCode::ArtifactRootHasDescendants,
-                    "owned artifact root still has retained descendants",
-                ));
-            }
-            if !store.cleanup_authorized(principal, artifact)?
-                || !store.cleanup_agent_quiescent(artifact)?
-            {
-                return Err(Error::new(
-                    ErrorCode::AgentNotQuiescent,
-                    "cleanup authority or generation changed",
-                ));
-            }
-            // The reservation fences Agent resume and another artifact
-            // attempt after this dispatch check. The pinned tree owns removal
-            // while the Store remains available to readers and other Agents.
+            // The reservation fences resume and competing cleanup while
+            // the pinned tree is removed outside Store.
             let router = self.clone();
-            let delete =
-                tokio::task::spawn_blocking(move || tree.remove(|| router.is_force_requested()));
-            drop(store);
-            delete
+            tokio::task::spawn_blocking(move || tree.remove(|| router.is_force_requested()))
                 .await
                 .map_err(|_| {
                     Error::new(ErrorCode::Unknown, "cleanup deletion worker did not settle")
@@ -615,9 +613,7 @@ impl Router {
         let gate = self
             .inner
             .store
-            .lock()
-            .await
-            .retirement_plan_gate(&candidate.artifact);
+            .read(|snapshot| snapshot.retirement_plan_gate(&candidate.artifact));
         match gate {
             Ok(None) => match self
                 .cleanup_preflight(&candidate.artifact, CLEANUP_PLAN_MAX_PREFLIGHT)
@@ -656,9 +652,7 @@ impl Router {
         let key = match self
             .inner
             .store
-            .lock()
-            .await
-            .assignment_key_for_agent(agent_id, generation)
+            .read(|snapshot| snapshot.assignment_key_for_agent(agent_id, generation))
         {
             Ok(key) => key,
             Err(_) => return,
@@ -675,7 +669,11 @@ impl Router {
         if !enabled {
             return;
         }
-        let agent = match self.inner.store.lock().await.get_agent(agent_id) {
+        let agent = match self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_agent(agent_id))
+        {
             Ok(Some(agent)) if agent.generation == generation => agent,
             _ => return,
         };
@@ -685,9 +683,7 @@ impl Router {
         let (inventory, retirement_truncated) = match self
             .inner
             .store
-            .lock()
-            .await
-            .cleanup_retirement_inventory(&agent)
+            .read(|snapshot| snapshot.cleanup_retirement_inventory(&agent))
         {
             Ok((artifacts, truncated)) => (artifacts, truncated),
             Err(_) => return,
@@ -708,9 +704,8 @@ impl Router {
         if self
             .inner
             .store
-            .lock()
+            .retain_cleanup_plan("owner", &plan)
             .await
-            .retain_cleanup_plan("owner", &plan, now_ms())
             .is_err()
         {
             return;
@@ -721,12 +716,12 @@ impl Router {
             delete_remote: false,
             artifacts: None,
         };
-        let (_, mut response, attempt) = match self.inner.store.lock().await.begin_cleanup_apply(
-            "owner",
-            &apply,
-            now_ms(),
-            false,
-        ) {
+        let (_, mut response, attempt) = match self
+            .inner
+            .store
+            .begin_cleanup_apply("owner", &apply, false)
+            .await
+        {
             Ok(applied) => applied,
             Err(_) => return,
         };
@@ -756,13 +751,11 @@ impl Router {
             };
             response.bytes_reclaimed += outcome.bytes_reclaimed;
             response.items[index] = outcome.clone();
-            let _ = self.inner.store.lock().await.settle_cleanup_item(
-                "owner",
-                &apply,
-                &mut response,
-                &item.artifact,
-                &outcome,
-            );
+            let _ = self
+                .inner
+                .store
+                .settle_cleanup_item("owner", &apply, &mut response, &item.artifact, &outcome)
+                .await;
         }
         if response.bytes_reclaimed > 0 {
             self.signal_launch_wake();

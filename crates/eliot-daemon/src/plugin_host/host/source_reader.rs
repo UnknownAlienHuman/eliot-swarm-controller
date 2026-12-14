@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 /// Settle a reader whose owning actor task ended without settling it. A live
 /// actor owns the drain even after it fences routing, so a missing route is
@@ -221,19 +222,21 @@ pub(super) async fn settle_drained_source_exit(
                 ));
             }
             record_root_exit_gap(state, key, reason, exited).await?;
-            let mut store = timeout_at(deadline(), host.store.lock())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "native reader drain persistence timed out",
-                    )
-                })?;
-            // The reader fact can arrive before the OS observer proves custody
-            // exit. Store releases capacity only once both are committed.
-            let events = store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
-            host.bus.publish(&events);
-            drop(store);
+            {
+                let mut store = timeout_at(deadline(), host.store.admission())
+                    .await
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "native reader drain persistence timed out",
+                        )
+                    })?;
+                // The reader fact can arrive before the OS observer proves custody
+                // exit. Store releases capacity only once both are committed.
+                let events =
+                    store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
+                host.bus.publish(&events);
+            }
             host.source_readers.lock_recover().remove(key);
             let children = async {
                 if native_children::has_native_child_grant(&host.store, &key.id).await? {
@@ -266,7 +269,7 @@ pub(super) async fn settle_drained_source_exit(
             .upgrade()
             .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
         let events = {
-            let mut store = timeout_at(deadline(), state.store.lock())
+            let mut store = timeout_at(deadline(), state.store.admission())
                 .await
                 .map_err(|_| {
                     Error::new(
@@ -339,7 +342,7 @@ async fn record_root_exit_gap(
     let state = state
         .upgrade()
         .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-    let mut store = timeout_at(deadline(), state.store.lock())
+    let mut store = timeout_at(deadline(), state.store.admission())
         .await
         .map_err(|_| {
             Error::new(

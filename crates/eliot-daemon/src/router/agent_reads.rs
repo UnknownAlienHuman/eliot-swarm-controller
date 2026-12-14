@@ -4,6 +4,7 @@ use super::{
     EVENT_RESPONSE_ENTRIES_MAX_BYTES, Principal, Router, RpcParams, RpcReply, hierarchy,
     patch_digest, require_owner, task_card,
 };
+use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::{OrJsonError, now_ms},
     harness_capabilities::HarnessCapabilities,
@@ -723,7 +724,7 @@ impl Router {
         let current_revision = || {
             self.inner
                 .store
-                .try_lock()
+                .try_admission()
                 .ok()
                 .and_then(|store| store.projection_revision().ok())
         };

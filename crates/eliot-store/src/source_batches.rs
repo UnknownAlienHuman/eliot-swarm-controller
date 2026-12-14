@@ -543,39 +543,6 @@ struct RetainedTaskEvent {
     cursor: Option<String>,
     digest: Option<Vec<u8>>,
     rev: i64,
-    data: String,
-}
-
-fn retained_task_event(
-    connection: &Connection,
-    runtime: &core::CommandScope,
-    native_id: &str,
-) -> Result<Option<RetainedTaskEvent>> {
-    connection
-        .query_row(
-            "SELECT seq,kind,cursor,payload_digest,task_rev,data FROM events
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-               AND runtime_id=?4 AND native_id=?5",
-            params![
-                runtime.task,
-                runtime.r#gen,
-                runtime.attempt_id,
-                runtime.op_id,
-                native_id,
-            ],
-            |row| {
-                Ok(RetainedTaskEvent {
-                    seq: row.get(0)?,
-                    kind: row.get(1)?,
-                    cursor: row.get(2)?,
-                    digest: row.get(3)?,
-                    rev: row.get(4)?,
-                    data: row.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(sql_error!())
 }
 
 fn replay_task_batch(
@@ -587,9 +554,32 @@ fn replay_task_batch(
     payload_digests: &[Vec<u8>],
     refused: &[usize],
 ) -> Result<Option<BatchAck>> {
-    let mut sequences = Vec::with_capacity(events.len());
+    let mut lookup = db!(connection.prepare_cached(
+        "SELECT seq,kind,cursor,payload_digest,task_rev FROM events
+         WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+           AND runtime_id=?4 AND native_id=?5"
+    ));
+    let mut first_seq = i64::MAX;
+    let mut last_seq = i64::MIN;
     for (index, event) in events.iter().enumerate() {
-        let retained = retained_task_event(connection, runtime, &event.native_id)?;
+        let retained = db!(lookup
+            .query_row(
+                params![
+                    runtime.task,
+                    runtime.r#gen,
+                    runtime.attempt_id,
+                    runtime.op_id,
+                    event.native_id,
+                ],
+                |row| Ok(RetainedTaskEvent {
+                    seq: row.get(0)?,
+                    kind: row.get(1)?,
+                    cursor: row.get(2)?,
+                    digest: row.get(3)?,
+                    rev: row.get(4)?,
+                }),
+            )
+            .optional());
         let Some(retained) = retained else {
             return Ok(None);
         };
@@ -608,12 +598,12 @@ fn replay_task_batch(
                 "Task native batch cursor does not match its retained event",
             ));
         }
-        sequences.push(retained.seq);
+        first_seq = first_seq.min(retained.seq);
+        last_seq = last_seq.max(retained.seq);
     }
-    let Some(first_seq) = sequences.iter().copied().min() else {
+    if events.is_empty() {
         return Ok(None);
-    };
-    let last_seq = sequences.iter().copied().max().unwrap_or(first_seq);
+    }
     Ok(Some(BatchAck {
         first_seq,
         last_seq,
@@ -639,6 +629,42 @@ fn workflow_child_parent(event: &NativeEvent) -> Option<(String, String)> {
 fn unclassified_workflow_child(data: &mut Value) {
     data["code"] = json!("muse_workflow_child_unclassified");
     data["message"] = json!("Muse workflow child has no proven parent under this Runtime scope");
+}
+
+// Decode usage and workflow payloads before the writer wait. Only a fresh
+// fact needs its parent checked, so defer any decode error until after replay.
+enum TaskEventParent {
+    None,
+    Terminal(String),
+    Child {
+        session: Option<String>,
+        turn: String,
+    },
+    Unclassified,
+}
+
+fn task_event_parent(event: &NativeEvent) -> Result<TaskEventParent> {
+    if event.kind == "turn.usage" {
+        let (turn_id, _) = late_turn_usage(event)?;
+        return Ok(TaskEventParent::Terminal(turn_id.to_owned()));
+    }
+    if event.kind == "turn.native_child_usage" {
+        let child = task_attempts::native_child_usage_turn(&event.data)?;
+        return Ok(TaskEventParent::Child {
+            session: None,
+            turn: child.parent_turn_id,
+        });
+    }
+    if is_workflow_child(event) {
+        return Ok(match workflow_child_parent(event) {
+            Some((session, turn)) => TaskEventParent::Child {
+                session: Some(session),
+                turn,
+            },
+            None => TaskEventParent::Unclassified,
+        });
+    }
+    Ok(TaskEventParent::None)
 }
 
 fn is_late_task_fact(event: &NativeEvent) -> bool {
@@ -708,6 +734,105 @@ fn prepare_task_source(
         exact_secrets,
     )?;
     Ok((batch.scope, prepared))
+}
+
+/// Bind sanitized facts and their replay digests to the authenticated runtime.
+/// The transaction still checks source ownership and current turn authority.
+pub struct PreparedTaskSourceBatch<'a> {
+    runtime: &'a core::CommandScope,
+    scope: core::CommandScope,
+    batch: SourceBatch,
+    refused: Vec<usize>,
+    batch_digest: Vec<u8>,
+    event_payload_digests: Vec<Vec<u8>>,
+    parents: Vec<Result<TaskEventParent>>,
+}
+
+impl<'a> PreparedTaskSourceBatch<'a> {
+    pub fn new(
+        runtime: &'a core::CommandScope,
+        batch: core::TaskSourceBatch,
+        exact_secrets: &[String],
+    ) -> Result<Self> {
+        runtime.validate()?;
+        batch.scope.validate()?;
+        if batch.scope.task != runtime.task
+            || batch.scope.r#gen != runtime.r#gen
+            || batch.scope.attempt_id != runtime.attempt_id
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task source batch does not match its runtime scope",
+            ));
+        }
+        require_nonempty(&batch.batch_id, "batch_id")?;
+        if batch.events.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task native batch must contain an event",
+            ));
+        }
+        if batch.events.len() > MAX_PAGE_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task native batch exceeds 1,000 events",
+            ));
+        }
+
+        // Reuse the source boundary's redaction and refusal rules. Task has no
+        // Agent id, so its id is only a bounded preparation binding.
+        let (scope, prepared) = prepare_task_source(runtime, batch, exact_secrets)?;
+        let PreparedSourceBatch { batch, refused, .. } = prepared;
+        if encode_json(&batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task native batch exceeds 900 KiB",
+            ));
+        }
+        let events = &batch.events;
+        let mut ids = HashSet::with_capacity(events.len());
+        for (index, event) in events.iter().enumerate() {
+            if refused.binary_search(&index).is_ok() {
+                continue;
+            }
+            require_nonempty(&event.kind, "event kind")?;
+            require_nonempty(&event.native_id, "native_id")?;
+            if !ids.insert(event.native_id.as_str()) {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task native id occurs more than once in the batch",
+                ));
+            }
+            if encode_json(&event.data)?.len() > MAX_EVENT_BYTES {
+                return Err(Error::new(
+                    ErrorCode::FrameTooLarge,
+                    format!("event {} data exceeds 64 KiB", event.native_id),
+                ));
+            }
+        }
+        // Move each semantic value from the per-event digest input into the
+        // ordered batch input, including refused positions in both digests.
+        let mut event_payload = json!({"scope": scope});
+        let mut event_payload_digests = Vec::with_capacity(events.len());
+        let mut semantic = Vec::with_capacity(events.len());
+        for event in events {
+            event_payload["event"] = event.semantic_value();
+            event_payload_digests.push(canonical::digest(&event_payload)?);
+            semantic.push(event_payload["event"].take());
+        }
+        let mut batch_payload = json!({"scope": scope});
+        batch_payload["events"] = Value::Array(semantic);
+        let parents = events.iter().map(task_event_parent).collect();
+        Ok(Self {
+            runtime,
+            scope,
+            batch,
+            refused,
+            batch_digest: canonical::digest(&batch_payload)?,
+            event_payload_digests,
+            parents,
+        })
+    }
 }
 
 impl Store {
@@ -850,14 +975,25 @@ impl Store {
         runtime: &core::CommandScope,
         native_id: &str,
     ) -> Result<Option<(String, i64, Value)>> {
-        let Some(retained) = retained_task_event(&self.connection, runtime, native_id)? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            retained.kind,
-            retained.rev,
-            decode_json(&retained.data)?,
-        )))
+        let retained: Option<(String, i64, String)> = db!(self
+            .connection
+            .query_row(
+                "SELECT kind,task_rev,data FROM events
+                 WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+                   AND runtime_id=?4 AND native_id=?5",
+                params![
+                    runtime.task,
+                    runtime.r#gen,
+                    runtime.attempt_id,
+                    runtime.op_id,
+                    native_id,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional());
+        retained
+            .map(|(kind, rev, data)| Ok((kind, rev, decode_json(&data)?)))
+            .transpose()
     }
 
     /// Commit native facts from an authenticated Task runtime. Only source
@@ -885,26 +1021,27 @@ impl Store {
         now: i64,
         turn_capture: Option<task_attempts::TaskTurnCapture>,
     ) -> Result<Change<BatchAck>> {
-        runtime.validate()?;
-        batch.scope.validate()?;
+        let prepared = PreparedTaskSourceBatch::new(runtime, batch, exact_secrets)?;
+        self.put_prepared_task_batch(prepared, now, turn_capture)
+    }
+
+    /// Commit a batch whose redaction, bounds, and digests were prepared
+    /// before acquiring the Store writer.
+    pub fn put_prepared_task_batch(
+        &mut self,
+        prepared: PreparedTaskSourceBatch<'_>,
+        now: i64,
+        turn_capture: Option<task_attempts::TaskTurnCapture>,
+    ) -> Result<Change<BatchAck>> {
         if now < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "invalid native fact timestamp",
             ));
         }
-        if batch.scope.task != runtime.task
-            || batch.scope.r#gen != runtime.r#gen
-            || batch.scope.attempt_id != runtime.attempt_id
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Task source batch does not match its runtime scope",
-            ));
-        }
         self.ensure_writer_healthy()?;
         let result = self
-            .put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref())
+            .put_task_batch_inner(prepared, now, turn_capture.as_ref())
             .map_err(source_batch_error);
         self.fault_on_persistence_error(&result);
         result
@@ -912,72 +1049,19 @@ impl Store {
 
     fn put_task_batch_inner(
         &mut self,
-        runtime: &core::CommandScope,
-        batch: core::TaskSourceBatch,
-        exact_secrets: &[String],
+        prepared: PreparedTaskSourceBatch<'_>,
         now: i64,
         turn_capture: Option<&task_attempts::TaskTurnCapture>,
     ) -> Result<Change<BatchAck>> {
-        require_nonempty(&batch.batch_id, "batch_id")?;
-        if batch.events.is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Task native batch must contain an event",
-            ));
-        }
-        if batch.events.len() > MAX_PAGE_ENTRIES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "Task native batch exceeds 1,000 events",
-            ));
-        }
-
-        // Reuse the mature source-boundary redaction and refusal rules. The
-        // Task source has no Agent id, so the task id is used only as a
-        // bounded, non-persisted preparation binding.
-        let (scope, prepared) = prepare_task_source(runtime, batch, exact_secrets)?;
-        let safe_batch = prepared.as_batch();
-        if encode_json(safe_batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "Task native batch exceeds 900 KiB",
-            ));
-        }
-        let refused = prepared.refused.clone();
-        let events = &safe_batch.events;
-        let replay_payload = Value::Array(
-            events
-                .iter()
-                .map(NativeEvent::semantic_value)
-                .collect::<Vec<_>>(),
-        );
-        let batch_digest = canonical::digest(&json!({"scope": scope, "events": replay_payload}))?;
-        let event_payload_digests = events
-            .iter()
-            .map(|event| {
-                canonical::digest(&json!({"scope": scope, "event": event.semantic_value()}))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut ids = HashSet::with_capacity(events.len());
-        for (index, event) in events.iter().enumerate() {
-            if refused.binary_search(&index).is_ok() {
-                continue;
-            }
-            require_nonempty(&event.kind, "event kind")?;
-            require_nonempty(&event.native_id, "native_id")?;
-            if !ids.insert(event.native_id.as_str()) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Task native id occurs more than once in the batch",
-                ));
-            }
-            if encode_json(&event.data)?.len() > MAX_EVENT_BYTES {
-                return Err(Error::new(
-                    ErrorCode::FrameTooLarge,
-                    format!("event {} data exceeds 64 KiB", event.native_id),
-                ));
-            }
-        }
+        let PreparedTaskSourceBatch {
+            runtime,
+            scope,
+            batch,
+            refused,
+            batch_digest,
+            event_payload_digests,
+            parents,
+        } = prepared;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1004,14 +1088,14 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        if intent.source_last_batch_id.as_deref() == Some(safe_batch.batch_id.as_str()) {
-            if intent.source_cursor == safe_batch.cursor
+        if intent.source_last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
+            if intent.source_cursor == batch.cursor
                 && intent
                     .source_last_batch_digest
                     .as_deref()
                     .is_some_and(|digest| digest == batch_digest.as_slice())
             {
-                let ack = task_batch_ack(&intent, safe_batch.cursor.clone(), refused)?;
+                let ack = task_batch_ack(&intent, batch.cursor, refused)?;
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
                     value: ack,
@@ -1028,8 +1112,8 @@ impl Store {
             &tx,
             runtime,
             &scope,
-            safe_batch.cursor.as_deref(),
-            events,
+            batch.cursor.as_deref(),
+            &batch.events,
             &event_payload_digests,
             &refused,
         )? {
@@ -1041,10 +1125,12 @@ impl Store {
         }
 
         let stale = !current;
-        let mut committed = Vec::new();
+        let event_count = batch.events.len();
+        let mut committed = Vec::with_capacity(event_count);
         let mut observation_events = Vec::new();
-        for (index, event) in events.iter().enumerate() {
-            if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(event) {
+        for (index, (mut event, parent)) in batch.events.into_iter().zip(parents).enumerate() {
+            let accepted = refused.binary_search(&index).is_err();
+            if accepted && stale && !is_late_task_fact(&event) {
                 continue;
             }
             if event.kind == "turn.notice" && event.data["code"] == "task_turn_control_receipt" {
@@ -1052,21 +1138,21 @@ impl Store {
                     &tx,
                     runtime,
                     &scope,
-                    event,
+                    &event,
                     current,
-                    refused.binary_search(&index).is_err().then_some(now),
+                    accepted.then_some(now),
                 )?;
             }
             if event.kind == "turn.notice"
                 && event.data["code"] == "task_correction_receipt"
-                && refused.binary_search(&index).is_err()
+                && accepted
             {
                 observation_events.extend(task_attempts::settle_task_input_corrections(
-                    &tx, runtime, &scope, event, now,
+                    &tx, runtime, &scope, &event, now,
                 )?);
             }
-            if event.kind == "turn.usage" && refused.binary_search(&index).is_err() {
-                let (turn_id, _) = late_turn_usage(event)?;
+            let parent = parent?;
+            if let TaskEventParent::Terminal(turn_id) = &parent {
                 let terminal: bool = db!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
                        AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
@@ -1082,19 +1168,8 @@ impl Store {
                     ));
                 }
             }
-            let mut data = event.data.clone();
-            let workflow_child = is_workflow_child(event);
-            if (event.kind == "turn.native_child_usage" || workflow_child)
-                && refused.binary_search(&index).is_err()
-            {
-                let binding = if workflow_child {
-                    workflow_child_parent(event).map(|(session, turn)| (Some(session), turn))
-                } else {
-                    let child = task_attempts::native_child_usage_turn(&event.data)?;
-                    Some((None, child.parent_turn_id))
-                };
-                let parent = if let Some((session, turn)) = binding {
-                    db!(tx.query_row(
+            if let TaskEventParent::Child { session, turn } = parent {
+                let found: bool = db!(tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
                          AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
                          AND source='runtime' AND family='turn' AND kind IN ('turn.started','turn.completed')
@@ -1103,12 +1178,9 @@ impl Store {
                        WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND native_ref=?8))",
                         params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,turn,session],
                         |row| row.get(0)
-                    ))
-                } else {
-                    false
-                };
-                if !parent {
-                    if !workflow_child {
+                ));
+                if !found {
+                    if session.is_none() {
                         return Err(Error::new(
                             ErrorCode::SourceIntegrity,
                             "Native child fact has no parent turn under the original Runtime scope",
@@ -1116,22 +1188,24 @@ impl Store {
                     }
                     // Retain an advisory receipt for the original payload.
                     // A missing parent must not stall later Runtime facts.
-                    unclassified_workflow_child(&mut data);
+                    unclassified_workflow_child(&mut event.data);
                 }
+            } else if matches!(parent, TaskEventParent::Unclassified) {
+                unclassified_workflow_child(&mut event.data);
             }
-            let family = if refused.binary_search(&index).is_ok() {
+            let family = if !accepted {
                 "source"
             } else if event.kind == "turn.native_child_usage" {
                 "turn"
             } else {
                 family_for_kind(&event.kind)?
             };
-            let cursor = (index + 1 == events.len())
-                .then_some(safe_batch.cursor.as_deref())
+            let cursor = (index + 1 == event_count)
+                .then_some(batch.cursor.as_deref())
                 .flatten();
             if stale
                 && event.kind == "turn.completed"
-                && let Some(fields) = data.as_object_mut()
+                && let Some(fields) = event.data.as_object_mut()
             {
                 fields.remove("task_hook_diagnostics");
             }
@@ -1149,21 +1223,21 @@ impl Store {
                     payload_digest: Some(&event_payload_digests[index]),
                     subject: None,
                     cause: None,
-                    data,
+                    data: event.data,
                 },
                 &scope,
                 &runtime.op_id,
                 !stale,
             )?;
             if event.kind == "turn.completed" {
-                if let Some(turn_id) = event.data["turn_id"].as_str() {
+                if let Some(turn_id) = stored.data["turn_id"].as_str() {
                     if scope == *runtime
                         && !turn_id.trim().is_empty()
                         && matches!(
-                            event.data["outcome"].as_str(),
+                            stored.data["outcome"].as_str(),
                             Some("success" | "failure" | "interrupted")
                         )
-                        && refused.binary_search(&index).is_err()
+                        && accepted
                     {
                         observation_events.extend(native_operation::settle_first_terminal(
                             &tx, runtime, turn_id, now,
@@ -1199,7 +1273,7 @@ impl Store {
         let ack = BatchAck {
             first_seq,
             last_seq,
-            cursor: safe_batch.cursor.clone(),
+            cursor: batch.cursor,
             dropped_unclassified: 0,
             refused_native_fields: refused,
             permission_refusal: None,
@@ -1209,7 +1283,7 @@ impl Store {
             &tx,
             runtime,
             &ack,
-            &safe_batch.batch_id,
+            &batch.batch_id,
             &batch_digest,
         )?;
         commit_transaction(tx, &self.write_faulted)?;

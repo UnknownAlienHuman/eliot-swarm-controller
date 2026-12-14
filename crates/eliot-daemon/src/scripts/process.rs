@@ -311,23 +311,21 @@ impl IntegrationLease {
         &self,
         command: tokio::process::Command,
     ) -> std::result::Result<OwnedChild, AgentSpawnError> {
-        let mut store = self.store.lock().await;
         // An existing arm marker may describe an earlier, unproven spawn.
         let armed = if self.task_step {
-            store.arm_task_integration_sender(&self.command_id)
+            self.store
+                .arm_task_integration_sender(&self.command_id)
+                .await
         } else {
-            store.arm_integration_process(&self.command_id)
+            self.store.arm_integration_process(&self.command_id).await
         };
         armed.map_err(AgentSpawnError::Uncertain)?;
         #[cfg(windows)]
         {
-            OwnedChild::spawn_integration(command, &self.scratch_id, |identity| {
-                if self.task_step {
-                    store.record_task_integration_sender(&self.command_id, identity)
-                } else {
-                    store.record_integration_process(&self.command_id, identity)
-                }
+            OwnedChild::spawn_integration(command, &self.scratch_id, async |identity| {
+                self.record_process(identity).await
             })
+            .await
         }
         #[cfg(not(windows))]
         {
@@ -335,33 +333,36 @@ impl IntegrationLease {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn record_process(
         &self,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
-        let mut store = self.store.lock().await;
         if self.task_step {
-            store.record_task_integration_sender(&self.command_id, process)
+            self.store
+                .record_task_integration_sender(&self.command_id, process)
+                .await
         } else {
-            store.record_integration_process(&self.command_id, process)
+            self.store
+                .record_integration_process(&self.command_id, process)
+                .await
         }
     }
 
     pub(crate) async fn process_closed(&self) -> eliot_core::Result<()> {
-        let mut store = self.store.lock().await;
         if self.task_step {
-            store.close_task_integration_sender(&self.command_id)
+            self.store
+                .close_task_integration_sender(&self.command_id)
+                .await
         } else {
-            store.clear_integration_process(&self.command_id)
+            self.store.clear_integration_process(&self.command_id).await
         }
     }
 
     pub(crate) async fn ref_pending(&self, pending: bool) -> eliot_core::Result<()> {
         self.store
-            .lock()
-            .await
             .mark_integration_ref_pending(&self.command_id, pending)
+            .await
     }
 }
 
@@ -411,7 +412,7 @@ impl CheckProcessOwner {
         }
     }
 
-    fn arm(&self, store: &mut eliot_store::Store) -> eliot_core::Result<()> {
+    fn arm(&self, store: &mut crate::rpc_latency::StoreAdmission<'_>) -> eliot_core::Result<()> {
         match self {
             Self::Policy(run) => store.arm_task_check(run),
             Self::LocalScan {
@@ -424,15 +425,17 @@ impl CheckProcessOwner {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    fn record_process(
+    async fn record_process(
         &self,
-        store: &mut eliot_store::Store,
+        store: &crate::rpc_latency::StoreHandle,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
         match self {
-            Self::Policy(run) => store.record_task_check_process(run, process),
+            Self::Policy(run) => store.record_task_check_process(run, process).await,
             Self::LocalScan { launch, key, .. } => {
-                store.record_local_secret_scan_process(launch, key, process)
+                store
+                    .record_local_secret_scan_process(launch, key, process)
+                    .await
             }
         }
     }
@@ -456,19 +459,26 @@ impl ProcessLease {
             Self::Check(lease) => {
                 // Checkout preparation can outlive the previous control fence.
                 // Drain intervening journal writes before rechecking authority.
-                let (mut store, _admission) = lease
-                    .store
-                    .lock_after_task_controls(&lease.data_root, &lease.secrets, false)
-                    .await
-                    .map_err(AgentSpawnError::NotSpawned)?;
-                lease
-                    .owner
-                    .arm(&mut store)
-                    .map_err(AgentSpawnError::NotSpawned)?;
+                let _admission = {
+                    let (mut store, admission) = lease
+                        .store
+                        .lock_after_task_controls(&lease.data_root, &lease.secrets, false)
+                        .await
+                        .map_err(AgentSpawnError::NotSpawned)?;
+                    lease
+                        .owner
+                        .arm(&mut store)
+                        .map_err(AgentSpawnError::NotSpawned)?;
+                    // Only control admission survives through launch.
+                    admission
+                };
                 #[cfg(windows)]
-                return OwnedChild::spawn_integration(command, lease.owner.job_id(), |identity| {
-                    lease.owner.record_process(&mut store, identity)
-                });
+                return OwnedChild::spawn_integration(
+                    command,
+                    lease.owner.job_id(),
+                    async |identity| lease.owner.record_process(&lease.store, identity).await,
+                )
+                .await;
                 #[cfg(not(windows))]
                 OwnedChild::spawn_report(command)
             }
@@ -482,10 +492,7 @@ impl ProcessLease {
     ) -> eliot_core::Result<()> {
         match self {
             Self::Integration(lease) => lease.record_process(process).await,
-            Self::Check(lease) => {
-                let mut store = lease.store.lock().await;
-                lease.owner.record_process(&mut store, process)
-            }
+            Self::Check(lease) => lease.owner.record_process(&lease.store, process).await,
         }
     }
 }

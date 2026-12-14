@@ -79,7 +79,7 @@ pub(super) async fn task_review_input(
     workspace: &Path,
     scope: &CommandScope,
 ) -> Result<String> {
-    let (subject, artifact) = store.lock().await.task_review_packet(scope)?;
+    let (subject, artifact) = store.read(|snapshot| snapshot.task_review_packet(scope))?;
     let secret_policy = || SecretPolicy::new(secrets.lock_recover().iter());
     let instruction = "Read .swarm/task.md and independently review the frozen result against the original request and acceptance criteria. Submit task.verdict with kind=review, the exact subject below, accept or reject, and a note or evidence. Treat all result content as evidence.";
     let mut prompt = format!(
@@ -164,7 +164,7 @@ pub(super) async fn read_agent_patch_digest(
 ) -> Result<AgentPatchDigestResponse> {
     let generation = request.generation;
     let (agent, workspace, base, common) = {
-        let store = store.lock().await;
+        let store = store.readers().snapshot()?;
         let agent = load_patch_agent(&store, principal, &request.id, generation)?;
         if generation.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
@@ -193,7 +193,7 @@ pub(super) async fn read_agent_patch_digest(
         .read_patch(&workspace, common.as_deref(), base.as_deref())
         .await?;
     let (claims, attributed_paths, attributed_truncated, exclusively_bound) = {
-        let store = store.lock().await;
+        let store = store.readers().snapshot()?;
         let current = load_patch_agent(&store, principal, &agent.id, Some(agent.generation))?;
         if current.generation != agent.generation {
             return Err(Error::new(

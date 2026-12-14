@@ -32,7 +32,10 @@ impl Router {
     ) -> Result<RpcReply<ConfigGetResponse>> {
         require_owner(principal)?;
         params.decode()?;
-        let accepted = self.inner.store.lock().await.extension_config()?;
+        let accepted = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.extension_config())?;
         crate::config::require_definition_safe(
             &accepted.definition,
             &self.secret_policy_snapshot(),
@@ -51,18 +54,21 @@ impl Router {
             &request.definition,
             &self.secret_policy_snapshot(),
         )?;
-        let mut store = self.inner.store.lock().await;
+        let store = &self.inner.store;
+        let _publication = store.settings.write().await;
         crate::config::validate_extension_environment(
             &self.inner.data_root,
             request.definition.process_profiles.values(),
         )?;
-        let receipt = store.edit_extension_config(&request, now_ms())?;
-        let export = store.extension_config().and_then(|accepted| {
-            crate::config::settings::export_extension_config(
-                &self.inner.data_root,
-                &accepted.definition,
-            )
-        });
+        let receipt = store.edit_extension_config(&request).await?;
+        let export = store
+            .read(eliot_store::Store::extension_config)
+            .and_then(|accepted| {
+                crate::config::settings::export_extension_config(
+                    &self.inner.data_root,
+                    &accepted.definition,
+                )
+            });
         if let Err(error) = export {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -80,7 +86,7 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let accepted = store.extension_config()?;
         if accepted.config_rev != request.expected_rev {
             return Err(Error::new(
@@ -126,7 +132,9 @@ impl Router {
         require_owner(principal)?;
         params.decode()?;
         encode(
-            self.inner.store.lock().await.routes_definition()?,
+            self.inner
+                .store
+                .read(|snapshot| snapshot.routes_definition())?,
             "accepted routes",
         )
     }
@@ -142,8 +150,9 @@ impl Router {
             &request.definition,
             &self.secret_policy_snapshot(),
         )?;
-        let mut store = self.inner.store.lock().await;
-        let change = store.edit_routes(&request, now_ms())?;
+
+        let _settings = self.inner.store.settings.read().await;
+        let change = self.inner.store.edit_routes(&request).await?;
         self.publish_locked(&change.events);
         self.signal_launch_wake();
         encode(change.value, "accepted routes")
@@ -157,7 +166,9 @@ impl Router {
         require_owner(principal)?;
         params.decode()?;
         encode(
-            self.inner.store.lock().await.workflow_definition()?,
+            self.inner
+                .store
+                .read(|snapshot| snapshot.workflow_definition())?,
             "accepted workflow",
         )
     }
@@ -173,12 +184,7 @@ impl Router {
             &request.definition,
             &self.secret_policy_snapshot(),
         )?;
-        let response = self
-            .inner
-            .store
-            .lock()
-            .await
-            .edit_workflow(&request, now_ms())?;
+        let response = self.inner.store.edit_workflow(&request).await?;
         self.inner.publication_wake.notify_one();
         self.signal_launch_wake();
         encode(response, "accepted workflow")
@@ -191,7 +197,10 @@ impl Router {
     ) -> Result<RpcReply<TriggersGetResponse>> {
         require_owner(principal)?;
         let request = params.decode()?;
-        let response = self.inner.store.lock().await.triggers_definition()?;
+        let response = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.triggers_definition())?;
         request.validate_response(&response)?;
         encode(response, "accepted triggers")
     }
@@ -215,12 +224,7 @@ impl Router {
                 crate::automation::schedule::next_after(&schedule, now_ms())?;
             }
         }
-        let response = self
-            .inner
-            .store
-            .lock()
-            .await
-            .edit_triggers(&request, now_ms())?;
+        let response = self.inner.store.edit_triggers(&request).await?;
         request
             .validate_response(&response)
             .map_err(|error| post_write_validation("triggers.edit", error))?;
@@ -283,7 +287,10 @@ impl Router {
             request.sections.as_deref(),
             &policy,
         )?;
-        let reply = snapshot.into_response(&*self.inner.store.lock().await)?;
+        let reply = self
+            .inner
+            .store
+            .read(|reader| snapshot.into_response(reader))?;
         request.validate_response(&reply)?;
         encode(reply, "settings read")
     }
@@ -305,14 +312,15 @@ impl Router {
             &policy,
         )
         .await?;
-        let mut store = self.inner.store.lock().await;
+        let publication = self.inner.store.settings.write().await;
         let (reply, events) = crate::config::settings::save(
             &self.inner.data_root,
-            &mut store,
+            &self.inner.store,
             &request,
             &policy,
             projects.as_ref(),
-        )?;
+        )
+        .await?;
         self.publish_locked(&events);
         let notices_changed = if reply.saved
             && !request.dry_run
@@ -353,9 +361,9 @@ impl Router {
         if reply.saved {
             Self::apply_saved_log_level(&self.inner.data_root);
         }
-        // Publication and application share the Store writer lock. A later
+        // Publication and application share the settings gate. A later
         // save cannot publish or apply a newer level before this one applies.
-        drop(store);
+        drop(publication);
         if notices_changed || !events.is_empty() {
             self.signal_progress();
         }

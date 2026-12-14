@@ -122,15 +122,24 @@ impl Router {
     }
 
     async fn prepare_chat_directory_once(&self, command: &Command) -> Result<()> {
-        let store = self.inner.store.lock().await;
-        let agent = store
-            .get_agent(
-                command
-                    .target
+        let id = command
+            .target
+            .clone()
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat Agent absent"))?;
+        let (agent, known) = self
+            .read_snapshot(move |store| {
+                let agent = store
+                    .get_agent(&id)?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "chat Agent absent"))?;
+                let known = agent
+                    .workspace
                     .as_deref()
-                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat Agent absent"))?,
-            )?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "chat Agent absent"))?;
+                    .map(|path| store.known_artifact_path(path))
+                    .transpose()?
+                    .flatten();
+                Ok((agent, known))
+            })
+            .await?;
         if !agent.chat {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -141,7 +150,7 @@ impl Router {
             .workspace
             .as_deref()
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "chat workspace absent"))?;
-        if let Some(known) = store.known_artifact_path(path)? {
+        if let Some(known) = known {
             if known.agent != agent.id
                 || known.identity != directory_identity(Path::new(path))?
                 || known.purpose != "Swarm chat directory"
@@ -153,7 +162,6 @@ impl Router {
             }
             return Ok(());
         }
-        drop(store);
         let path = Path::new(path);
         let parent = path
             .parent()
@@ -193,31 +201,35 @@ impl Router {
             Directory::open(&private_chat_root(path)?)?
         };
         drop(parent);
+        let artifact = ArtifactView {
+            reconciliation: None,
+            id: ulid::Ulid::generate().to_string(),
+            agent: agent.id,
+            generation: agent.generation,
+            project: String::new(),
+            tree: Vec::new(),
+            path: directory.path.to_string_lossy().into_owned(),
+            kind: ArtifactKind::Other,
+            purpose: "Swarm chat directory".to_owned(),
+            identity: directory.identity()?,
+            created_at: now_ms(),
+            expires_at: None,
+            state: "registered".to_owned(),
+            git: None,
+        };
         self.inner
             .store
-            .lock()
+            .apply(crate::rpc_latency::CreatedArtifact(artifact))
             .await
-            .record_created_artifact(ArtifactView {
-                reconciliation: None,
-                id: ulid::Ulid::generate().to_string(),
-                agent: agent.id,
-                generation: agent.generation,
-                project: String::new(),
-                tree: Vec::new(),
-                path: directory.path.to_string_lossy().into_owned(),
-                kind: ArtifactKind::Other,
-                purpose: "Swarm chat directory".to_owned(),
-                identity: directory.identity()?,
-                created_at: now_ms(),
-                expires_at: None,
-                state: "registered".to_owned(),
-                git: None,
-            })
     }
 
     pub(in crate::router) async fn prepare_agent_artifact_root(&self, agent: &Agent) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
-        if let Some(root) = store.agent_artifact_root(&agent.id, agent.generation)? {
+        let id = agent.id.clone();
+        let generation = agent.generation;
+        if let Some(root) = self
+            .read_snapshot(move |store| store.agent_artifact_root(&id, generation))
+            .await?
+        {
             if directory_identity(Path::new(&root.path))? != root.identity {
                 return Err(Error::new(
                     ErrorCode::IdentityChanged,
@@ -258,9 +270,14 @@ impl Router {
             state: "ownership_root".to_owned(),
             git: None,
         };
-        store.record_created_artifact(root.clone())?;
-        if store
-            .agent_artifact_root(&agent.id, agent.generation)?
+        let id = agent.id.clone();
+        self.inner
+            .store
+            .apply(crate::rpc_latency::CreatedArtifact(root.clone()))
+            .await?;
+        if self
+            .read_snapshot(move |store| store.agent_artifact_root(&id, generation))
+            .await?
             .as_ref()
             .map(|row| (&row.path, &row.identity))
             != Some((&root.path, &root.identity))
@@ -285,31 +302,36 @@ impl Router {
         agent: &Agent,
         planning: bool,
     ) -> Result<Option<(String, Error)>> {
-        let store = self.inner.store.lock().await;
-        let workspace = store.get_workspace(&agent.id)?;
-        let worktree_recorded = if planning && let Some(workspace) = &workspace {
-            let worktree = store.known_artifact_path(&workspace.worktree_path)?;
-            if let Some(worktree) = worktree.filter(|row| {
-                row.agent == agent.id
-                    && row.generation == agent.generation
-                    && row.kind == ArtifactKind::Worktree
-                    && row.state == "registered"
-            }) && let Ok(git) = check_worktree_binding(&worktree, workspace)
-            {
-                let branch = format!("{}::refs/heads/{}", git.common, git.branch);
-                store.known_artifact_path(&branch)?.is_some_and(|row| {
-                    row.agent == agent.id
-                        && row.generation == agent.generation
-                        && row.state == "registered"
-                        && row.kind == ArtifactKind::Branch
-                })
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        drop(store);
+        let subject = agent.clone();
+        let (workspace, worktree_recorded) = self
+            .read_snapshot(move |store| {
+                let agent = &subject;
+                let workspace = store.get_workspace(&agent.id)?;
+                let worktree_recorded = if planning && let Some(workspace) = &workspace {
+                    let worktree = store.known_artifact_path(&workspace.worktree_path)?;
+                    if let Some(worktree) = worktree.filter(|row| {
+                        row.agent == agent.id
+                            && row.generation == agent.generation
+                            && row.kind == ArtifactKind::Worktree
+                            && row.state == "registered"
+                    }) && let Ok(git) = check_worktree_binding(&worktree, workspace)
+                    {
+                        let branch = format!("{}::refs/heads/{}", git.common, git.branch);
+                        store.known_artifact_path(&branch)?.is_some_and(|row| {
+                            row.agent == agent.id
+                                && row.generation == agent.generation
+                                && row.state == "registered"
+                                && row.kind == ArtifactKind::Branch
+                        })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok((workspace, worktree_recorded))
+            })
+            .await?;
         let mut known = Vec::new();
         let mut issue = None;
         if let Some(workspace) = workspace
@@ -330,9 +352,7 @@ impl Router {
             && self
                 .inner
                 .store
-                .lock()
-                .await
-                .artifact_workspace_exclusive(root)?
+                .read(|snapshot| snapshot.artifact_workspace_exclusive(root))?
         {
             for relative in agent
                 .profile_snapshot
@@ -424,9 +444,7 @@ impl Router {
         let retained = self
             .inner
             .store
-            .lock()
-            .await
-            .registered_branches(&agent.id, agent.generation)?;
+            .read(|snapshot| snapshot.registered_branches(&agent.id, agent.generation))?;
         if retained.unusable > 0 {
             let error = Error::new(
                 ErrorCode::SourceIntegrity,
@@ -487,12 +505,15 @@ impl Router {
             }
             branch_updates.push((row, tip));
         }
-        let mut store = self.inner.store.lock().await;
         for artifact in known {
-            store.record_known_artifact(artifact)?;
+            self.inner.store.record_known_artifact(artifact).await?;
         }
         for (branch, tip) in branch_updates {
-            if let Err(error) = store.refresh_cleanup_branch_tip(&branch, &tip)
+            if let Err(error) = self
+                .inner
+                .store
+                .refresh_cleanup_branch_tip(&branch, &tip)
+                .await
                 && error.code != ErrorCode::IdentityChanged
             {
                 return Err(error);
@@ -634,14 +655,17 @@ impl Router {
             )
         })?;
         let name = principal_name(principal);
-        let store = self.inner.store.lock().await;
         // Replay precedes filesystem reads, including after successful cleanup.
-        if let Some(value) = store.cleanup_replay::<ArtifactView>(
-            &name,
-            &request.id,
-            "artifact.register",
-            params.as_value(),
-        )? {
+        let replay = {
+            let name = name.clone();
+            let id = request.id.clone();
+            let payload = params.as_value().clone();
+            self.read_snapshot(move |store| {
+                store.cleanup_replay::<ArtifactView>(&name, &id, "artifact.register", &payload)
+            })
+            .await?
+        };
+        if let Some(value) = replay {
             return cleanup_reply(value);
         }
         let Principal::Agent { id, generation } = principal else {
@@ -650,8 +674,10 @@ impl Router {
                 "only Agents register artifacts",
             ));
         };
-        let agent = store
-            .get_agent(id)?
+        let id = id.clone();
+        let agent = self
+            .read_snapshot(move |store| store.get_agent(&id))
+            .await?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
         if agent.generation != *generation {
             return Err(Error::new(
@@ -659,11 +685,10 @@ impl Router {
                 "Agent generation changed",
             ));
         }
-        drop(store);
         let path = self.checked_artifact_path(&agent, &request.path).await?;
         let identity = directory_identity(&path)?;
         self.cleanup_check_git(&agent, &path, false).await?;
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         cleanup_reply(
             store.register_artifact(
                 &name,
@@ -697,8 +722,9 @@ impl Router {
                 return Ok(if more { after } else { None });
             }
             tokio::select! {
-                store = self.inner.store.lock(), if fetch => {
+                () = tokio::task::yield_now(), if fetch => {
                     self.check_cleanup_worker_shutdown()?;
+                    let store = self.inner.store.readers().snapshot()?;
                     let (agents, truncated) = store.list_agents(after.as_deref(), room)?;
                     more = truncated || agents.len() == room;
                     for agent in agents {

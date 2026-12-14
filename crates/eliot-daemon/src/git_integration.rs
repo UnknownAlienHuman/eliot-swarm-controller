@@ -1007,12 +1007,7 @@ pub(crate) async fn execute(
             Some("git_integrate_custody_unavailable"),
         );
     };
-    if store
-        .lock()
-        .await
-        .reserve_integration_custody(&record)
-        .is_err()
-    {
+    if store.reserve_integration_custody(&record).await.is_err() {
         return execution(
             frozen,
             CommandState::Rejected,

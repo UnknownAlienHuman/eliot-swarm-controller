@@ -7,14 +7,13 @@ use eliot_core::api::{
 use eliot_plugin::sync::LockExt;
 use eliot_store::Store;
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, VecDeque},
     future::Future,
-    ops::{Deref, DerefMut},
     panic::Location,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,6 +23,20 @@ const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
 tokio::task_local! {
     static STORE_TIMING: Cell<RequestTiming>;
+}
+
+// Re-read the caller's Grant after any route or journal work. This loader
+// exists only in the authenticated RPC task and never reaches the Store.
+tokio::task_local! {
+    pub(crate) static REMOTE_GRANT: Box<dyn Fn() -> eliot_core::Result<(eliot_core::RemoteIdentity, eliot_core::RemoteAccessGrant)> + Send + Sync>;
+}
+
+struct GrantSnapshot<'a> {
+    _publication: tokio::sync::RwLockReadGuard<'a, ()>,
+    grant: eliot_core::Result<(
+        eliot_core::RemoteIdentity,
+        Arc<eliot_core::RemoteAccessGrant>,
+    )>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,227 +157,1584 @@ mod user_events;
 pub(crate) use user_events::UserEventDispatchContext;
 mod variable_writes;
 
-pub(crate) struct StoreLock {
-    writer: AsyncMutex<Store>,
-    last_write_faulted: AtomicBool,
-    ordinary_waiter: Semaphore,
-    owner_gate_waiters: Semaphore,
-    holds: Mutex<BTreeMap<WriterSite, WriterHolds>>,
-    log_holds: bool,
-    user_events: user_events::UserEventQueue,
-    var_writes: Mutex<variable_writes::VarWriteQueue>,
-    var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
-    pub(crate) task_control_journal: TaskControlJournal,
-}
+// Keep both the SQL capability and the Write trait private to the writer.
+// Even sibling queue workers cannot implement a callback for apply().
+mod writer {
+    use super::*;
 
-#[derive(Default)]
-pub(crate) struct TaskControlJournal {
-    pub(crate) admission: AsyncMutex<()>,
-    /// Separate from the Store writer. Held through the file witnesses and
-    /// the matching Store acknowledgement of their exact prefix.
-    pub(crate) append: Arc<AsyncMutex<()>>,
-    pub(crate) failed: AtomicBool,
-    /// Wake pre-native Task readers after a Stop commits in Store, even while
-    /// its separate file witness is pending. This never authorizes dispatch.
-    pub(crate) stop_committed: watch::Sender<()>,
-    pub(crate) progress: watch::Sender<()>,
-}
+    // Callers submit data. One acquisition consumes one operation.
+    mod prepared {
+        use eliot_core::{BatchAck, CommandScope, Event, ProcessIdentity, Result, api::OwnerWait};
+        use eliot_store::{
+            Change, NativeTurnProgress, PreparedTaskSourceBatch, PreparedTaskStop, RetentionBatch,
+            RetentionReport, Store, TaskTurnCapture, TaskWipPlan, TurnStallEvidence,
+        };
+        use std::sync::{Mutex, TryLockError};
 
-// Both dimensions are fixed by the binary. Never key on request data.
-type WriterSite = (&'static str, &'static Location<'static>);
-
-#[derive(Default)]
-struct WriterHolds {
-    duration: Histogram,
-    total_us: u64,
-}
-
-pub(crate) struct StoreGuard<'a> {
-    guard: Option<MutexGuard<'a, Store>>,
-    store: &'a StoreLock,
-    site: &'static Location<'static>,
-    acquired: Instant,
-    method: &'static str,
-}
-
-impl Deref for StoreGuard<'_> {
-    type Target = Store;
-
-    fn deref(&self) -> &Store {
-        self.guard.as_deref().expect("live Store guard")
-    }
-}
-
-impl DerefMut for StoreGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Store {
-        self.guard.as_deref_mut().expect("live Store guard")
-    }
-}
-
-impl Drop for StoreGuard<'_> {
-    fn drop(&mut self) {
-        self.store
-            .last_write_faulted
-            .store(self.is_write_faulted(), Ordering::Release);
-        let hold = self.acquired.elapsed();
-        // Keep aggregation and logging outside the writer.
-        drop(self.guard.take());
-        {
-            let mut sites = self.store.holds.lock_recover();
-            let sample = sites.entry((self.method, self.site)).or_default();
-            sample.duration.record(hold);
-            sample.total_us = sample.total_us.saturating_add(micros(hold));
+        pub trait Write {
+            type Output;
+            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output>;
         }
-        if hold >= Duration::from_millis(10) {
-            crate::logging::record_slow_writer(self.method, self.site, micros(hold));
+
+        impl Write for PreparedTaskStop {
+            type Output = Change<bool>;
+            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
+                store.record_task_stop_proof(self, now)
+            }
+        }
+
+        pub(crate) struct CloudStop(pub PreparedTaskStop);
+
+        impl Write for CloudStop {
+            type Output = Change<bool>;
+            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
+                store.settle_unstarted_cloud_stop(self.0, now)
+            }
+        }
+
+        impl Write for (PreparedTaskSourceBatch<'_>, Option<TaskTurnCapture>) {
+            type Output = Change<BatchAck>;
+            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
+                store.put_prepared_task_batch(self.0, now, self.1)
+            }
+        }
+
+        impl Write for (&CommandScope, &ProcessIdentity, TaskWipPlan<'_>) {
+            type Output = ();
+            fn commit(self, store: &mut Store, _: i64) -> Result<()> {
+                store.plan_task_wip(self.0, self.1, self.2)
+            }
+        }
+
+        impl Write for RetentionBatch<'_> {
+            type Output = RetentionReport;
+            fn commit(self, store: &mut Store, _: i64) -> Result<RetentionReport> {
+                self.apply(store)
+            }
+        }
+
+        pub(crate) struct RetentionWait<'a>(pub &'a str, pub Option<&'a OwnerWait>);
+
+        pub(crate) struct RemovedInstance<'a>(pub &'a eliot_core::api::ArtifactView);
+
+        impl Write for RemovedInstance<'_> {
+            type Output = ();
+            fn commit(self, store: &mut Store, _: i64) -> Result<()> {
+                store.settle_empty_plugin_instance_removal(self.0)
+            }
+        }
+
+        pub(crate) struct CreatedArtifact(pub eliot_core::api::ArtifactView);
+
+        impl Write for CreatedArtifact {
+            type Output = ();
+            fn commit(self, store: &mut Store, _: i64) -> Result<()> {
+                store.record_created_artifact(self.0)
+            }
+        }
+
+        impl Write for RetentionWait<'_> {
+            type Output = ();
+            fn commit(self, store: &mut Store, now: i64) -> Result<()> {
+                store.sync_runtime_retention_wait(self.0, self.1, now)
+            }
+        }
+
+        pub(crate) enum ProbeWrite<'a> {
+            Reconcile(&'a str),
+            CloseGit(&'a str, i64),
+        }
+
+        impl Write for ProbeWrite<'_> {
+            type Output = Vec<Event>;
+            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
+                match self {
+                    Self::Reconcile(agent) => store.reconcile_ended_provider_probe(agent, now),
+                    Self::CloseGit(agent, generation) => {
+                        store.close_ended_provider_probe_git(agent, generation, now)
+                    }
+                }
+            }
+        }
+
+        pub(crate) enum StallSubject<'a> {
+            Agent(&'a str, i64),
+            Task(&'a CommandScope),
+        }
+
+        pub(crate) struct StallWrite<'a, T> {
+            pub subject: StallSubject<'a>,
+            pub pulse: &'a Mutex<(u64, T)>,
+            pub expected: u64,
+            pub turn: NativeTurnProgress,
+            pub evidence: TurnStallEvidence,
+            pub sampled_at: i64,
+        }
+
+        impl<T> Write for StallWrite<'_, T> {
+            type Output = Vec<Event>;
+            fn commit(self, store: &mut Store, _: i64) -> Result<Self::Output> {
+                // A pulse can arrive while queued. Never wait on the observer
+                // under the writer. A racing sample is reconsidered next tick.
+                let pulse = match self.pulse.try_lock() {
+                    Ok(pulse) => pulse,
+                    Err(TryLockError::WouldBlock) => return Ok(Vec::new()),
+                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                };
+                if pulse.0 != self.expected {
+                    return Ok(Vec::new());
+                }
+                match self.subject {
+                    StallSubject::Agent(agent, generation) => store.record_agent_turn_stall(
+                        agent,
+                        generation,
+                        self.turn,
+                        self.evidence,
+                        self.sampled_at,
+                    ),
+                    StallSubject::Task(runtime) => store.record_task_turn_stall(
+                        runtime,
+                        &self.turn,
+                        self.evidence,
+                        self.sampled_at,
+                    ),
+                }
+            }
         }
     }
-}
+    pub(crate) use prepared::{
+        CloudStop, CreatedArtifact, ProbeWrite, RemovedInstance, RetentionWait, StallSubject,
+        StallWrite,
+    };
 
-impl StoreLock {
-    pub(crate) fn new(store: Store) -> Self {
-        Self {
-            last_write_faulted: AtomicBool::new(store.is_write_faulted()),
-            writer: AsyncMutex::new(store),
-            ordinary_waiter: Semaphore::new(1),
-            owner_gate_waiters: Semaphore::new(8),
-            holds: Mutex::default(),
-            log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
-            user_events: user_events::UserEventQueue::default(),
-            task_control_journal: TaskControlJournal::default(),
-            var_writes: Mutex::default(),
-            var_worker: AsyncMutex::default(),
+    // A declaration exposes exactly one Store operation. Callers supply only
+    // its arguments. A semicolon in the argument list injects the commit-side
+    // clock there, after queueing, so admission timestamps stay authoritative.
+    mod statements {
+        use super::StoreLock;
+        use eliot_core::api::{
+            auth_login::{
+                AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
+                AuthDesktopReportResponse, AuthLoginStatus,
+            },
+            inference::{
+                InferenceCall, InferenceCancelRequest, InferenceCredentialRequest,
+                InferenceCredentialResponse, InferenceReceipt, InferenceReleaseRequest,
+                InferenceRetentionRequest, InferenceState, InferenceTextRequest,
+                InferenceWriteResponse,
+            },
+        };
+        use eliot_core::{api::*, *};
+        use eliot_plugin::sync::LockExt;
+        use eliot_store::*;
+        use serde_json::Value;
+        use std::{
+            collections::{BTreeMap, HashSet},
+            future::Future,
+            sync::Arc,
+            time::Instant,
+        };
+
+        type ReservedCleanup = (
+            CleanupPlan,
+            CleanupApplyResponse,
+            Option<std::sync::Arc<Vec<String>>>,
+        );
+        type AgentDeleteAttempt = (
+            CleanupApplyRequest,
+            CleanupApplyResponse,
+            std::sync::Arc<Vec<String>>,
+        );
+
+        // The admission gate exposes explicit consistency checks, never a Store
+        // reference. Shared helpers also run on an offline Store or a projection.
+        // Only connection-local state and bounded durability fences require
+        // the live connection. All other queries use the committed reader.
+        macro_rules! check {
+        ($s:ident, is_write_faulted) => { $s.store.last_write_faulted() };
+        ($s:ident, ensure_committed_reads) => { $s.statement()?.current().ensure_committed_reads() };
+        ($s:ident, ensure_task_control_durable) => {{
+            $s.observe();
+            $s.statement()?.current().ensure_task_control_durable()
+        }};
+        ($s:ident, projection_revision) => {{
+            $s.observe();
+            $s.statement()?.current().projection_revision()
+        }};
+        ($s:ident, reserve_worktree_cache, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_cache($($arg),*) };
+        ($s:ident, reserve_worktree_scratch, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_scratch($($arg),*) };
+        // These checks require a healthy writer and autocommit. Run their
+        // SQL on a pooled autocommit reader and fence both sides of the read.
+        ($s:ident, require_task_workspace_creation, $($arg:ident),*) => { $s.checked_read(|reader| reader.require_task_workspace_creation($($arg),*)) };
+        ($s:ident, check_task_turn_dispatch, $($arg:ident),*) => { $s.checked_read(|reader| reader.check_task_turn_dispatch($($arg),*)) };
+        ($s:ident, recover_accepted_command_keys, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_command_keys($($arg),*)) };
+        ($s:ident, recover_accepted_admission, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_admission($($arg),*)) };
+        ($s:ident, next_task_export, $($arg:ident),*) => { $s.checked_read(|reader| reader.next_task_export($($arg),*)) };
+        ($s:ident, inference_credential_preflight, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_credential_preflight($($arg),*)) };
+        ($s:ident, inference_write_get, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_write_get($($arg),*)) };
+        ($s:ident, inference_text_replay, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_text_replay($($arg),*)) };
+        ($s:ident, $name:ident $(, $arg:ident)*) => { $s.snapshot()?.$name($($arg),*) };
+    }
+        macro_rules! checks {
+        ($($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
+            pub(crate) trait StoreChecks {
+                $( $(#[$attr])* fn $name(&self,$($arg:$ty),*) -> $result; )*
+            }
+            impl StoreChecks for Store {
+                $( $(#[$attr])* fn $name(&self,$($arg:$ty),*) -> $result {Store::$name(self,$($arg),*)} )*
+            }
+            impl StoreChecks for Projection<'_> {
+                $( $(#[$attr])* fn $name(&self,$($arg:$ty),*) -> $result {Store::$name(self,$($arg),*)} )*
+            }
+            impl StoreChecks for super::StoreAdmission<'_> {
+                $( $(#[$attr])* fn $name(&self,$($arg:$ty),*) -> $result {check!(self, $name $(, $arg)*)} )*
+            }
+        };
+    }
+        checks! {
+            child_worktree_branch(agent: &str, generation: i64) -> Result<Option<String>>;
+            completion_restart_input(agent: &str, generation: i64, turn_id: &str) -> Result<Option<String>>;
+            has_open_git_sources_within(worktree_path: &str) -> Result<bool>;
+            inference_token_hash(client: &str, version: i64) -> Result<Option<String>>;
+            render_injection(command: &Command, text: &str) -> Result<String>;
+            replay_command_submission(principal: &str, request: &SubmitCommand, remote: Option<&eliot_core::RemoteCallContext>) -> Result<Option<Admission>>;
+            task_result(task: &str) -> Result<Option<TaskResult>>;
+            turns_with_unknown_commands(agent: &str, generation: i64, turn_ids: &[String], memory_unknown: &[String]) -> Result<HashSet<String>>;
+            workflow_definition() -> Result<WorkflowGetResponse>;
+            agent_in_scope(caller: &Agent, target_id: &str) -> Result<bool>;
+            cleanup_job_receipt(principal: &str, id: &str) -> Result<CleanupJobReceipt>;
+            direct_launch_intent(principal: &str, id: &str) -> Result<Option<LaunchIntentView>>;
+            generation_start_command(agent: &str, generation: i64) -> Result<Option<Command>>;
+            get_turn(agent: &str, generation: i64, turn_id: &str) -> Result<Option<Turn>>;
+            handoff_predecessor_generation(successor: &str, successor_generation: i64, predecessor: &str) -> Result<Option<i64>>;
+            mail_mailbox_high_water(principal: &str, agent: Option<&str>) -> Result<i64>;
+            native_children_revision(manager: &str, generation: i64) -> Result<Option<i64>>;
+            task_cache_workspace_quiescent(row: &TaskWorkspaceCustodyRow) -> Result<bool>;
+            task_card_has_handoff(agent: &str, generation: i64) -> Result<bool>;
+            work_task_command(agent: &str, generation: i64) -> Result<Option<String>>;
+            worktree_branch_base(workspace: &str) -> Result<Option<(String, String)>>;
+            agent_cache_workspace_quiescent(preparation: &eliot_core::WorkspacePreparation) -> Result<bool>;
+            agent_has_active_stop(agent: &str, generation: i64) -> Result<bool>;
+            attention_owner_input_after(agent: &str, generation: i64, turn: &str, after: i64) -> Result<bool>;
+            attention_owner_notice_exists(incident_id: &str) -> Result<bool>;
+            attention_turn_step(agent: &str, generation: i64, turn: &str, step: &str, reason: Option<&str>) -> Result<Option<(i64, i64)>>;
+            authorize_task_runtime_dispatch(scope: &CommandScope, qualification: &RouteQualificationBinding, executable: &RouteExecutableIdentity, now: i64) -> Result<bool>;
+            cargo_check_target_has_writer(cache_key: &str) -> Result<bool>;
+            catalogue_auth_fingerprint() -> Result<String>;
+            check_owner_decision(item: &OwnerInboxItemRef, action_id: &str, now: i64) -> Result<()>;
+            check_task_turn_dispatch(admission: &TaskTurnAdmission) -> Result<()>;
+            cleanup_agent_quiescent(artifact: &ArtifactView) -> Result<bool>;
+            cleanup_artifact_matches_registration(artifact: &ArtifactView) -> Result<bool>;
+            cleanup_authorized(principal: &str, artifact: &ArtifactView) -> Result<bool>;
+            cleanup_listing_snapshot(saved_snapshot: Option<i64>, include_owner_issues: bool) -> Result<(i64, Vec<CleanupInventoryIssue>)>;
+            closed_completion_parent_eligible(agent: &str, generation: i64) -> Result<bool>;
+            command_still_stuck(subject: &str, reason: &str, now: i64) -> Result<bool>;
+            current_workflow_policy() -> Result<AcceptedWorkflowPolicy>;
+            due_task_claim_expiration(task_id: &str, now: i64) -> Result<Option<CommandScope>>;
+            due_task_infra_probe(task: &str, now: i64) -> Result<Option<TaskInfraProbe>>;
+            ensure_committed_reads() -> Result<()>;
+            ensure_task_control_durable() -> Result<()>;
+            event_bounds() -> Result<eliot_core::api::EventsBoundsResponse>;
+            exited_agent_job_namespace(agent: &str, generation: i64) -> Result<Option<String>>;
+            failed_generation_exit_basis(agent: &str, generation: i64) -> Result<Option<String>>;
+            first_work_task_send(agent: &str) -> Result<Option<Command>>;
+            frozen_native_delete_artifacts(producer: &Agent, reserved: bool) -> Result<Vec<eliot_core::api::CleanupNativeChild>>;
+            get_agent(id: &str) -> Result<Option<Agent>>;
+            get_agent_owner_rules_delivery(id: &str) -> Result<Option<OwnerRulesDeliveryView>>;
+            get_agent_token(agent: &str, generation: i64) -> Result<Option<String>>;
+            get_command(id: &str) -> Result<Option<Command>>;
+            get_completion_digest(id: &str) -> Result<Option<DigestRow>>;
+            get_linked_send(parent: &str) -> Result<Option<Command>>;
+            get_project_registration(principal: &str, id: &str) -> Result<Option<eliot_core::api::ProjectRegistrationView>>;
+            get_session_usage(agent: &str, generation: i64) -> Result<Option<SessionUsage>>;
+            get_workspace(agent: &str) -> Result<Option<WorkspacePreparation>>;
+            git_base_has_queued_input(agent: &str, generation: i64, workspace: &str, branch: &str) -> Result<bool>;
+            git_base_notice_admitted(after: i64, seq: i64, id: &str, agent: &str, generation: i64) -> Result<bool>;
+            git_base_notice_sent(thread: &str) -> Result<bool>;
+            git_hint_page(agent: &str, generation: i64, after: u64, limit: usize) -> Result<GitHintPage>;
+            goal_get(agent: &str, mode: &str) -> Result<Option<GoalView>>;
+            harness_auth_held(harness: &str) -> Result<bool>;
+            harness_check_blocks_automatic(harness: &str) -> Result<bool>;
+            has_active_work() -> Result<bool>;
+            has_restart_work(lossless: bool, exited: &[(String, i64)]) -> Result<bool>;
+            inference_controller_id() -> Result<String>;
+            inference_credential_preflight(method: &str, request: &InferenceCredentialRequest) -> Result<()>;
+            inference_get(client: &str, id: &str) -> Result<InferenceCall>;
+            inference_text_replay(client: &str, request: &InferenceTextRequest) -> Result<Option<InferenceReceipt>>;
+            inference_write_get(client: &str, id: &str, now: i64) -> Result<InferenceWriteResponse>;
+            is_restart_resume_intent(command_id: &str) -> Result<bool>;
+            is_write_faulted() -> bool;
+            known_artifact_path(path: &str) -> Result<Option<ArtifactView>>;
+            known_native_session_artifact(agent: &str, path: &str) -> Result<Option<ArtifactView>>;
+            latest_quota_observation(harness: &str, route_identity: &str, snapshot: &Value, now: i64) -> Result<Option<eliot_core::api::harness::QuotaObservation>>;
+            launch_task_receipt(launch: &SubmitCommand) -> Result<Option<TaskMutationResponse>>;
+            list_source_states(agent: &str, generation: i64) -> Result<Vec<Value>>;
+            local_check_receipt(run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>>;
+            local_secret_scan_retry(task: &str) -> Result<Option<LocalSecretScanRetry>>;
+            matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
+            native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
+            next_task_control(after: i64) -> Result<Option<(i64, String, String)>>;
+            next_task_done_submission(task: &str) -> Result<Option<TaskDoneSubmission>>;
+            next_task_export(after: &str, retry_blocked: bool) -> Result<TaskExportReadiness>;
+            owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
+            owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
+            owns_native_session(artifact: &ArtifactView) -> Result<bool>;
+            pending_harness_upgrade_resume(agent: &Agent) -> Result<Option<String>>;
+            pending_remote_task_import(task: &str, now: i64) -> Result<Option<TaskRemoteImportBinding>>;
+            pending_task_control(id: Option<&str>) -> Result<Option<i64>>;
+            pending_var_write_tail(through: Option<i64>) -> Result<Option<i64>>;
+            preflight_workspace_launch_resolution(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, now: i64) -> Result<Option<CommandResolveResponse>>;
+            process_loss_resume_evidence(agent: &str, generation: i64, event_seq: i64) -> Result<bool>;
+            process_loss_send_held(id: &str) -> Result<bool>;
+            projection_revision() -> Result<(i64, u64)>;
+            provider_holds_for_scopes(scopes: &[String]) -> Result<BTreeMap<String, ProviderHold>>;
+            read_native_child_source_state(producer: &str, producer_generation: i64, child: &str, generation: i64, source: &str) -> Result<Value>;
+            read_source_state(agent: &str, generation: i64, source: &str) -> Result<serde_json::Value>;
+            recover_accepted_admission(id: &str) -> Result<Option<Admission>>;
+            recover_accepted_command_keys(after: Option<(i64, i64)>, limit: usize) -> Result<Vec<(String, i64, i64)>>;
+            refused_initial_model_workspace(agent: &Agent, turn_id: &str, allowed_stop: Option<&str>) -> Result<Option<WorkspacePreparation>>;
+            refused_launch_cleanup_workspace(agent: &Agent, command_id: &str) -> Result<Option<WorkspacePreparation>>;
+            replay_handoff(principal: &str, request: &HandoffRequest) -> Result<Option<HandoffResponse>>;
+            replay_project_transfer(request: &ProjectTransferRequest, now: i64) -> Result<Option<ProjectTransferResult>>;
+            replay_switch(principal: &str, request: &SwitchRequest) -> Result<Option<SwitchResponse>>;
+            require_project_manager_task(principal: &str, task_id: &str) -> Result<()>;
+            require_task_workspace_creation(scope: &CommandScope, now: i64) -> Result<()>;
+            reserve_worktree_cache(path: &str, scope: &eliot_core::ExecutionScope, expected_identity: &str) -> Result<Option<Arc<String>>>;
+            reserve_worktree_scratch(workspace: &eliot_core::WorkspacePreparation, expected: &WorktreeScratchBinding) -> Result<Option<Arc<String>>>;
+            restart_command_blockers(limit: i64) -> Result<Vec<RestartCommandBlocker>>;
+            restart_exited_agents(owned: &[(String, i64)]) -> Result<Vec<(String, i64)>>;
+            restart_send_parked(id: &str) -> Result<bool>;
+            restore_agent_source_ack(prepared: &PreparedSourceBatch, native_producer: Option<(&str, i64)>) -> Result<Option<BatchAck>>;
+            retained_local_scan_writer(task: &str) -> Result<Option<LocalScanWriter>>;
+            retained_owner_pause_for_stop(scope: &CommandScope, rev: i64) -> Result<bool>;
+            prove_task_stop_turn(scope: &CommandScope) -> Result<()>;
+            session_ready_event(agent: &str, generation: i64) -> Result<Option<Event>>;
+            superseded_check_writer(task: &str) -> Result<Option<TaskCheckRun>>;
+            swarm_mail_receipt_matches_thread(id: &str, thread: &str) -> Result<bool>;
+            swarm_mail_thread_exists(thread: &str, recipient: &str) -> Result<bool>;
+            task_adoption_receipt(principal: &str, request: &TaskAdoptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Option<TaskAdoptResponse>>;
+            task_check_work(task: &str) -> Result<Option<TaskCheckWork>>;
+            task_control_watermark() -> Result<(i64, String)>;
+            task_definition(task_id: &str) -> Result<(TaskSummary, TaskDefinition)>;
+            task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
+            task_input_uses_current_source(scope: &CommandScope) -> Result<bool>;
+            task_remote_runtime(scope: &CommandScope) -> Result<Option<TaskRemoteRuntime>>;
+            task_route_blocker(binding: &AcceptedRouteBinding) -> Result<Option<ClaimBlocker>>;
+            task_route_is_qualified(binding: &AcceptedRouteBinding, qualification: &RouteQualificationBinding) -> Result<bool>;
+            task_runtime_dispatch(task_id: &str, now: i64, accept: impl Fn(&str) -> bool) -> Result<Option<(CommandScope, bool, TaskIntentKind, TaskDispatchState)>>;
+            task_runtime_intent(scope: &CommandScope) -> Result<Option<TaskRuntimeIntent>>;
+            task_source_runtime(scope: &CommandScope) -> Result<Option<CommandScope>>;
+            task_workspace_binding(scope: &CommandScope) -> Result<Option<TaskLaunchBinding>>;
+            trigger_definition_at(trigger_id: &str, rev: i64) -> Result<TriggerDefinition>;
+            verify_child_cleanup_manager(expected: &ChildCleanupJob) -> Result<()>;
+            work_task_ref(agent: &str, generation: i64) -> Result<Option<String>>;
+            work_task_send(agent: &str, id: &str) -> Result<Option<Command>>;
+            workspace_removal_eligibility(agent: &str, now: i64) -> Result<WorkspacePreparation>;
+        }
+        impl super::StoreAdmission<'_> {
+            pub(crate) fn cleanup_apply_replay(
+                &self,
+                principal: &str,
+                id: &str,
+                method: &str,
+                payload: &Value,
+            ) -> Result<Option<CleanupApplyResponse>> {
+                self.snapshot()?
+                    .cleanup_replay(principal, id, method, payload)
+            }
+            pub(crate) fn cleanup_bulk_replay(
+                &self,
+                principal: &str,
+                id: &str,
+                method: &str,
+                payload: &Value,
+            ) -> Result<Option<CleanupJobStatus>> {
+                self.snapshot()?
+                    .cleanup_replay(principal, id, method, payload)
+            }
+        }
+
+        /// The only accepted first input is the one prepared for this exact
+        /// generation's retained rules and the command's original text.
+        pub(crate) struct PreparedInput<'a> {
+            pub rules: OwnerRulesSnapshot,
+            pub original: &'a str,
+            pub rendered: String,
+        }
+
+        impl super::StoreAdmission<'_> {
+            // A competing source can settle an effect after dispatch. Keep
+            // the terminal-key recheck and its settlement in one statement.
+            pub(crate) fn settle_pending(
+                &mut self,
+                id: &str,
+                state: CommandState,
+                outcome: Option<Value>,
+            ) -> Result<Change<Command>> {
+                self.change(|store| match store.get_command(id)? {
+                    Some(command) if command.state.is_terminal() => Ok(Change {
+                        value: command,
+                        events: Vec::new(),
+                    }),
+                    _ => store.settle(id, state, outcome, crate::common::now_ms()),
+                })
+            }
+
+            pub(crate) fn commit_user_event(
+                &mut self,
+                id: &str,
+                secrets: &crate::redaction::SecretSet,
+                now: i64,
+            ) -> Result<UserEventDispatch> {
+                let secrets = secrets.lock_recover().iter().cloned().collect::<Vec<_>>();
+                self.change(|store| {
+                    store.commit_user_event(
+                        id,
+                        |value| crate::redaction::redact_outcome(value, &secrets),
+                        now,
+                    )
+                })
+            }
+
+            pub(in crate::rpc_latency) fn dispatch_user_event_group(
+                &mut self,
+                ids: &[String],
+                secrets: &crate::redaction::SecretSet,
+                now: i64,
+            ) -> Vec<GroupedUserEventOutcome> {
+                let secrets = secrets.lock_recover().iter().cloned().collect::<Vec<_>>();
+                self.change(|store| {
+                    Ok(store.dispatch_user_event_group(
+                        ids,
+                        |value| crate::redaction::redact_outcome(value, &secrets),
+                        now,
+                    ))
+                })
+                .unwrap_or_else(|error| {
+                    ids.iter()
+                        .map(|_| GroupedUserEventOutcome {
+                            dispatch: Err(error.clone()),
+                            effect: None,
+                        })
+                        .collect()
+                })
+            }
+
+            pub(crate) fn dispatch_with_context(
+                &mut self,
+                id: &str,
+                now: i64,
+                prepared: Result<Option<PreparedInput<'_>>>,
+            ) -> Result<Change<ContextDispatch>> {
+                self.change(|store| {
+                    store.dispatch_with_context(id, now, |view, frozen, input| {
+                        let plan = prepared
+                            .as_ref()
+                            .map_err(Clone::clone)?
+                            .as_ref()
+                            .filter(|plan| {
+                                plan.rules.view().revision == view.revision
+                                    && plan.rules.view().digest == view.digest
+                                    && plan.rules.first_input() == frozen
+                                    && plan.original == input
+                            })
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::OwnerRulesUnavailable,
+                                    "Owner rules or input changed before dispatch",
+                                )
+                            })?;
+                        Ok(plan.rendered.clone())
+                    })
+                })
+            }
+
+            pub(crate) fn dispatch_resume(
+                &mut self,
+                id: &str,
+                now: i64,
+                executable: Option<(&Agent, &RouteQualificationBinding)>,
+                prepared: Result<(String, Option<OwnerRulesSnapshot>)>,
+            ) -> Result<Change<Command>> {
+                self.change(|store| {
+                    store.dispatch_resume(id, now, executable, |harness| {
+                        let (expected, rules) = prepared.as_ref().map_err(Clone::clone)?;
+                        if harness != expected {
+                            return Err(Error::new(
+                                ErrorCode::StaleGeneration,
+                                "Resume harness changed before dispatch",
+                            ));
+                        }
+                        Ok(rules.clone())
+                    })
+                })
+            }
+        }
+
+        // Each operation binds the complete argument list before the private
+        // statement acquires the writer. A rejected group still answers every ID.
+        macro_rules! change {
+        // The Store rechecks the exact oldest sequence and hash. A later
+        // admission must not invalidate that immutable journal witness.
+        ($s:ident, acknowledge_task_control, $seq:ident, $hash:ident) => {{
+            $s.observed.set(None);
+            $s.change(|store| store.acknowledge_task_control($seq, $hash))
+        }};
+        ($s:ident, record_task_control_notice, $message:ident, $now:ident) => {{
+            $s.observed.set(None);
+            $s.change(|store| store.record_task_control_notice($message, $now))
+        }};
+        ($s:ident, $name:ident, $items:ident, $now:ident; group) => {{
+            let count = $items.len();
+            $s.change(|store| Ok(store.$name($items, $now)))
+                .unwrap_or_else(|error| (0..count).map(|_| Err(error.clone())).collect())
+        }};
+        ($s:ident, put_tool_batch_group, $items:ident, $now:ident) => {
+            change!($s, put_tool_batch_group, $items, $now; group)
+        };
+        ($s:ident, record_owner_submission_group, $items:ident, $now:ident) => {
+            change!($s, record_owner_submission_group, $items, $now; group)
+        };
+        ($s:ident, submit_command_group, $items:ident, $now:ident) => {
+            change!($s, submit_command_group, $items, $now; group)
+        };
+        ($s:ident, $name:ident $(, $(#[$cfg:meta])* $arg:ident)*) => {
+            $s.change(|store| store.$name($($(#[$cfg])* $arg,)*))
+        };
+    }
+        macro_rules! compound {
+        ($($(#[$attr:meta])* $name:ident( $($(#[$cfg:meta])* $arg:ident: $ty:ty),* ) -> $result:ty;)*) => {
+            impl super::StoreAdmission<'_> {
+                $(
+                    $(#[$attr])*
+                    #[allow(clippy::too_many_arguments, reason = "Forward the existing Store operation with its original typed inputs")]
+                    pub(crate) fn $name(&mut self, $($(#[$cfg])* $arg: $ty,)*) -> $result {
+                        change!(self, $name $(, $(#[$cfg])* $arg)*)
+                    }
+                )*
+            }
+        };
+    }
+
+        // Only these statements may act for a delegated principal. The caller
+        // supplies a binding and data, never code to run with Owner authority.
+        macro_rules! delegated {
+        ($($name:ident(principal: &str, $($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
+            impl super::StoreAdmission<'_> {
+                $(
+                    pub(crate) fn $name(&mut self, caller: &super::AdmissionCaller, $($arg: $ty,)*) -> $result {
+                        self.authorized(caller, |store, principal| store.$name(principal, $($arg,)*))
+                    }
+                )*
+            }
+        };
+    }
+        delegated! {
+            admit_task_interrupt(principal: &str, request: &TaskInterruptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
+            admit_task_steer(principal: &str, request: &TaskSteerRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
+            cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            create_task(principal: &str, request: &TaskCreateRequest, policy: Result<AcceptedWorkflowPolicy>, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            decide_task_gate(principal: &str, request: &TaskGateDecisionRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            mail_send(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
+            resume_task(principal: &str, request: &TaskResumeRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
+            stop_task(principal: &str, request: &TaskStopRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
+        }
+
+        pub(crate) enum ManagerStart {
+            Replay(Box<TaskManagerStartResponse>),
+            Ready(Option<(TaskClaimCandidate, bool)>),
+        }
+
+        impl super::StoreAdmission<'_> {
+            pub(crate) fn manager_start(
+                &mut self,
+                caller: &super::AdmissionCaller,
+                request: &TaskManagerStartRequest,
+            ) -> Result<ManagerStart> {
+                self.authorized(caller, |store, name| {
+                    match store.task_manager_start_receipt(name, request)? {
+                        Some(receipt) => Ok(ManagerStart::Replay(Box::new(receipt))),
+                        None => Ok(ManagerStart::Ready(
+                            store.ready_task_manager(&request.task_id, Some(name))?,
+                        )),
+                    }
+                })
+            }
+
+            pub(crate) fn admit_task_manager(
+                &mut self,
+                caller: Option<&super::AdmissionCaller>,
+                request: &TaskManagerStartRequest,
+                input: &TaskClaimInput,
+                now: i64,
+            ) -> Result<Change<TaskManagerStartResponse>> {
+                match caller {
+                    Some(caller) => self.authorized(caller, |store, name| {
+                        store.admit_task_manager(Some(name), request, input, now)
+                    }),
+                    None => {
+                        self.change(|store| store.admit_task_manager(None, request, input, now))
+                    }
+                }
+            }
+        }
+        compound! {
+            acknowledge_task_control(seq: i64, hash: &str) -> Result<()>;
+            activate_task_manager_provider_wait(task: &str, now: i64) -> Result<bool>;
+            activate_task_provider_wait(task: &str, now: i64) -> Result<Vec<Event>>;
+            admit_enqueued_launch(principal: &str, original: &LaunchQueueRequest, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<(LaunchIntentView, Option<Admission>)>;
+            admit_folder_intake(request: &TriggerFolderIntakeRequest, input: FolderTaskInput, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            admit_folder_trigger(trigger: TriggerAdmission<'_>, input: FolderTaskInput, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            admit_launch_intent(intent: &PendingLaunch, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, now: i64) -> Result<Admission>;
+            admit_provider_attention_notices(now: i64, policy: &eliot_core::SecretPolicy) -> Result<Vec<eliot_store::Admission>>;
+            admit_switch_launch(brief: &PreparedSwitchBrief, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, checkout: SwitchLaunchCheckout<'_>, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Admission>;
+            adopt_external_task(principal: &str, request: &TaskAdoptRequest, claim: &TaskClaimInput, accepted_project: &ProjectRegistrationView, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskAdoptResponse>>;
+            advance_context_notes_cursor(seq: i64) -> Result<()>;
+            advance_task_infra_retry(task: &str, now: i64) -> Result<Vec<Event>>;
+            agent_wake_finish(id: &str, generation: i64, command_id: Option<&str>, state: &str, now: i64) -> Result<bool>;
+            agent_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str) -> Result<bool>;
+            agent_wake_mark_unknown(id: &str, generation: i64, command_id: Option<&str>, now: i64) -> Result<bool>;
+            apply_drained_task_plan(task_id: &str, now: i64) -> Result<Vec<Event>>;
+            apply_task_config(scope: &CommandScope, request: &eliot_core::api::CommandSubmitRequest, qualified_effort: &str, now: i64) -> Result<Change<eliot_core::api::CommandSubmitResponse>>;
+            attach_chats(principal: &str, request: &ChatAttachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
+            background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> Result<bool>;
+            background_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str, verb: &str) -> Result<bool>;
+            begin_automatic_cleanup_apply(request: &CleanupApplyRequest, now: i64) -> Result<ReservedCleanup>;
+            begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest, now: i64, job: bool) -> Result<ReservedCleanup>;
+            begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
+            begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
+            begin_remote_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
+            arm_task_check(run: &TaskCheckRun) -> Result<()>;
+            arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
+            begin_secret_scan(scope: &CommandScope, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<SecretScanWork>>;
+            begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
+            begin_task_detector_steer(steer: &TaskDetectorSteer, text: Result<String>, disk_blocker: Option<String>, now: i64) -> Result<Change<Option<eliot_core::TaskAttemptInitialSendParams>>>;
+            begin_task_initial_turn(scope: &CommandScope, turn_op_id: &str, text: Result<String>, now: i64) -> Result<Option<(String, eliot_core::TaskAttemptInitialSendParams)>>;
+            begin_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, executable: &RouteExecutableIdentity, profile: &Value, now: i64) -> Result<bool>;
+            begin_task_stop(scope: &CommandScope, now: i64) -> Result<Option<CommandState>>;
+            begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>, now: i64) -> Result<WorkspaceGitReservation>;
+            bind_harness_auth_hold(harness: &str, scope: &str, updated_at: i64) -> Result<()>;
+            cancel_handoff_input(principal: &str, request: &CommandCancelRequest, now: i64) -> Result<Change<CommandCancelResponse>>;
+            claim_harness_check(harness: &str, version: &str, profile: &str, now: i64) -> Result<bool>;
+            claim_harness_login(harness: &str, revision: &str, now: i64) -> Result<AuthDesktopClaimResponse>;
+            claim_project_manager(principal: &str, request: &ProjectAssignmentClaimRequest, now: i64) -> Result<Change<ProjectAssignmentResult>>;
+            claim_remote_project_manager(principal: &str, request: &ProjectAssignmentClaimRequest, now: i64) -> Result<Change<ProjectAssignmentResult>>;
+            claim_task(input: &TaskClaimInput, now: i64) -> Result<Change<TaskClaimOutcome>>;
+            claim_timed_attention_step(agent: &str, generation: i64, reason: Option<&str>, reaction: &AttentionStep, after_question: Option<i64>, now: i64) -> Result<Option<Event>>;
+            claim_turn_safe_point_context(agent_id: &str, generation: i64, turn_id: &str, consumer_id: &str, callback: (&str, &Value), now: i64) -> Result<Change<Vec<ContextItem>>>;
+            clear_provider_hold(principal: &str, request: &ProviderClearHoldRequest, now: i64) -> Result<Change<ProviderClearHoldResponse>>;
+            clear_retired_text_quota_holds(harness: &str, now: i64) -> Result<Vec<eliot_core::Event>>;
+            close_native_sources(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
+            commit_acl_repair_notice(notice: &eliot_core::api::NotifyDefinitionArgs, now: i64) -> Result<Event>;
+            commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Result<Event>;
+            continue_due_provider_task(task: &str, hold: Option<&str>, reactions_enabled: bool, now: i64) -> Result<Vec<Event>>;
+            create_task_from_launch(launch: &SubmitCommand, definition: TaskDefinition, policy: AcceptedWorkflowPolicy, binding: Option<TaskLaunchBinding>, check_binding: Option<TaskLaunchCheckBinding>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            create_task_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            detach_chats(principal: &str, request: &ChatDetachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
+            digest_register(principal: &str, request: &SwarmDigestRequest, hidden: &[bool], now: i64) -> Result<DigestRegistered>;
+            dispatch(id: &str, now: i64) -> Result<Change<Command>>;
+            dispatch_stop_interrupt(stop_id: &str, now: i64) -> Result<Change<Command>>;
+            dispatch_with_native_store_binding(id: &str, now: i64, expected_agent: &Agent, binding: &eliot_core::ProfileStoreResult) -> Result<Change<Command>>;
+            drain_var_write_group(now: i64) -> Result<Vec<VarSetGroupOutcome>>;
+            enqueue_launch(principal: &str, original: &SubmitCommand, request: SubmitCommand, project: &str, context: SubmissionContext<'_>, direct: bool, reason: LaunchWaitReason, now: i64) -> Result<LaunchIntentView>;
+            enqueue_var_set(write: &GroupedVarSet, now: i64) -> Result<VarSetAdmission>;
+            ensure_git_source(agent: &str, generation: i64, workspace: &str, now: i64) -> Result<Vec<Event>>;
+            ensure_process_source(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
+            expire_parked_restart(restart_id: &str, now: i64) -> Result<Change<Option<Error>>>;
+            expire_task_claim(scope: &CommandScope, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
+            fail_switch_preparation(id: &str, error: &Error, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Command>>;
+            fence_refused_runtime(agent: &str, generation: i64, namespace: &str) -> Result<bool>;
+            finish_local_check_cleanup(run: &TaskCheckRun) -> Result<()>;
+            finish_switch(id: &str, policy: &eliot_core::SecretPolicy, brief: &PreparedSwitchBrief, now: i64) -> Result<Change<SwitchResponse>>;
+            group_by_content(principal: &str, request: &ChatGroupRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
+            handoff(principal: &str, request: &HandoffRequest, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, facts: &BriefFacts, now: i64) -> Result<HandoffAdmission>;
+            hold_task_provider_auth(scope: &CommandScope, now: i64) -> Result<Vec<Event>>;
+            import_update_commit(attempt: &str, now: i64) -> Result<Option<Event>>;
+            inference_credential(method: &str, request: &InferenceCredentialRequest, hash: &str, result: &InferenceCredentialResponse, now: i64) -> Result<Value>;
+            inference_recover() -> Result<()>;
+            inference_rotation_read(client: &str, version: i64, seq: i64) -> Result<()>;
+            inference_text(client: &str, version: i64, request: &InferenceTextRequest, route: &Value, now: i64) -> Result<(InferenceReceipt, bool)>;
+            launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectAssignmentResult>>;
+            mail_send_as_swarm(request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
+            mail_send_digest_delivery(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
+            mail_send_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
+            maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;
+            mark_lost_with_exit(agent: &str, generation: i64, now: i64, reason: &str, evidence: &AgentLossEvidence) -> Result<Vec<Event>>;
+            mark_native_children_unavailable(producer: &str, producer_generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
+            mark_remote_task_orphan(scope: &CommandScope, detail: &str, next_poll_at_ms: i64, now: i64) -> Result<Change<()>>;
+            mark_task_custody_unknown(scope: &CommandScope, kind: TaskIntentKind, now: i64) -> Result<Vec<Event>>;
+            mark_task_infra_fixed(principal: &str, request: &TaskInfraFixedRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            mark_task_start_unknown(scope: &CommandScope, native_work: NativeWorkEvidence, now: i64) -> Result<Change<bool>>;
+            note_harness_installed(harness: &str, version: Option<&str>, now: i64) -> Result<bool>;
+            note_launch_wait(intent: &PendingLaunch, reason: LaunchWaitReason, route: Option<&str>, rejected: bool) -> Result<()>;
+            note_task_turn_send_failure(input: &eliot_core::TaskAttemptInitialSendParams, turn_op_id: &str, not_dispatched: bool, now: i64) -> Result<bool>;
+            notice_claim(recipient: &str, notice_command: &str, now: i64) -> Result<Option<NoticeClaim>>;
+            observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Result<Vec<Event>>;
+            observe_workspace_processes(agent: &str, target_generation: i64, snapshot: &ProcessSnapshot, now: i64) -> Result<Vec<Event>>;
+            pause_unresolved_launch_probes(now: i64) -> Result<Vec<eliot_core::Event>>;
+            activate_approved_merge_gate(repository: &str) -> Result<Option<TaskPublicationWork>>;
+            begin_integration_preparation(id: &str, now: i64) -> Result<()>;
+            cancel_unpublished_integration(id: &str, now: i64) -> Result<Option<(Vec<Event>, bool)>>;
+            finish_integration_rebuild(id: &str, scan: &SecretScanKey, now: i64) -> Result<(Vec<Event>, Option<String>)>;
+            plan_task_integration(id: &str, candidate: &TaskPublicationCandidate, transport: &FrozenGitFetch, wake_ticket: Option<i64>, now: i64) -> Result<Option<Event>>;
+            recheck_publication_inputs(task: &str, now: i64) -> Result<Vec<Event>>;
+            record_integration_current_base(id: &str, next: &str, observed: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
+            record_integration_squash(id: &str, push_id: &str, new_oid: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
+            release_expired_integration_review_reservation(task: &str, now: i64) -> Result<Option<Event>>;
+            requalify_invalidated_merge_gate(id: &str, now: i64) -> Result<Vec<Event>>;
+            plan_task_start_readback(start: &CommandScope, readback_op_id: &str, now: i64) -> Result<TaskRuntimeIntent>;
+            prepare_provider_hold_recovery(plan: &ProviderHoldRecovery, now: i64) -> Result<Vec<eliot_core::Event>>;
+            project_transfer(request: &ProjectTransferRequest, launch: Option<Result<CommandSubmission>>, policy: &eliot_core::SecretPolicy, mail_limits: eliot_core::api::MailLimits, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectTransferResult>>;
+            put_batch(batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;
+            put_native_child_batch(producer: &str, producer_generation: i64, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;
+            put_session_usage_sample(agent: &str, generation: i64, turn_id: Option<&str>, usage: eliot_core::SessionUsage, now: i64) -> Result<eliot_core::SessionUsage>;
+            put_tool_batch_group(batches: Vec<ReadyToolBatch>, now: i64) -> Vec<Result<BatchCommit>>;
+            queue_fact_note(event: &Event, kind: &str, text: &str, id: Option<&str>, now: i64) -> Result<Change<Option<String>>>;
+            recognize_registered_cargo_target(existing: &ArtifactView, discovered: &ArtifactView) -> Result<()>;
+            reconcile_cleanup_artifact(observed: &ArtifactView, request: &ArtifactReconcileRequest, absent: bool, now: i64) -> Result<ArtifactView>;
+            reconcile_remote_input_terminal(scope: &CommandScope, now: i64) -> Result<Change<bool>>;
+            reconcile_retained_command_evidence(after: Option<&str>, now: i64) -> Result<Change<Option<String>>>;
+            reconcile_task_replacement(input: &TaskClaimInput, now: i64) -> Result<Vec<Event>>;
+            record_automatic_cleanup(data: Value, now: i64) -> Result<Event>;
+            record_cleanup_sweep_decisions(total: usize, entries: &[(String, i64, String)], now: i64) -> Result<Option<Event>>;
+            record_controlled_source_gap(gap: SourceGap, can_continue: bool, now: i64) -> Result<Change<SourceGapAck>>;
+            record_git_observation(agent: &str, generation: i64, snapshot: &GitSnapshot, hints: &[FileChangeHint], through: u64, now: i64, checkpoint: bool) -> Result<Vec<Event>>;
+            record_harness_check_passed(harness: &str, version: &str, profile: &str, now: i64) -> Result<()>;
+            record_integration_rebuild(prepared: PreparedIntegrationRebuild, now: i64) -> Result<Vec<Event>>;
+            record_known_artifact(artifact: ArtifactView) -> Result<()>;
+            record_launch_owner_rules_delivery(command_id: &str, view: &OwnerRulesDeliveryView) -> Result<bool>;
+            record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome, now: i64) -> Result<()>;
+            record_native_child_source_gap(producer: &str, producer_generation: i64, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;
+            record_native_exit_gaps(agent: &str, generation: i64, reason: &str, preserve_pending: bool, now: i64) -> Result<Vec<Event>>;
+            record_native_reader_unavailable(agent: &str, generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
+            record_owned_reader_drained(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
+            record_owner_submission(method: &str, mutation_id: Option<&str>, process: &OwnerProcess, now: i64) -> Result<Event>;
+            record_owner_submission_group(submissions: &[(String, Option<String>, OwnerProcess)], now: i64) -> Vec<Result<Event>>;
+            record_rejected_batch_gap(gap: SourceGap, producer: (&str, i64), now: i64) -> Result<Change<SourceGapAck>>;
+            record_remote_task_observation(scope: &CommandScope, task_id: Option<&str>, session_id: Option<&str>, poll_cursor: i64, last_observation: Option<&str>, provider_state: Option<&str>, state_class: RemoteProviderStateClass, next_poll_at_ms: i64, now: i64) -> Result<Change<bool>>;
+            record_restart_and_seal(id: &str, principal: &str, semantic_payload: &Value, result: &Value, now: i64, sources: RestartSources<'_>) -> Result<(WriteAdmission, Vec<Event>)>;
+            record_restart_capacity_retained(agent: &str, generation: i64, missing: &str, now: i64) -> Result<Vec<Event>>;
+            record_source_gap(gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;
+            record_source_handoff(handoff: SourceHandoff, now: i64) -> Result<Change<SourceHandoffAck>>;
+            record_swarm_mcp_tool_completed(agent: Option<(&str, i64)>, call_id: &str, status: SwarmMcpToolStatus, now: i64) -> Result<Vec<Event>>;
+            record_swarm_mcp_tool_started(agent: Option<(&str, i64)>, call_id: &str, method: &str, now: i64) -> Result<(bool, Option<String>, Vec<Event>)>;
+            record_task_control_notice(message: &str, now: i64) -> Result<()>;
+            record_unreplayable_child_gap(producer: (&str, i64), subject: (&str, i64), source: &str, now: i64) -> Result<Vec<Event>>;
+            record_write(id: &str, principal: &str, method: &str, semantic_payload: &Value, result: &Value, now: i64) -> Result<WriteAdmission>;
+            recover_harness_logins(now: i64, gone: &[AuthConsoleIdentity]) -> Result<Vec<Event>>;
+            recover_writer(now: i64) -> Result<bool>;
+            refuse_remote_task_start(scope: &CommandScope, reason: &str, now: i64) -> Result<Change<()>>;
+            register_artifact(principal: &str, request: &ArtifactRegisterRequest, path: &str, identity: &str, now: i64) -> Result<ArtifactView>;
+            register_native_child(producer: &str, producer_generation: i64, request: ChildRegistration, now: i64) -> Result<Change<ChildRegistrationAck>>;
+            reject_workspace_resume(command_id: &str, error_outcome: &Value, now: i64) -> Result<Change<Command>>;
+            release_expired_provider_holds(now: i64, limit: usize) -> Result<Vec<eliot_core::Event>>;
+            release_restart_closed_generation(agent: &str, generation: i64, evidence: &str, orphan_possible: bool, now: i64) -> Result<Vec<Event>>;
+            release_unsent_task_mail(admission: &TaskTurnAdmission) -> Result<()>;
+            replan_after_child_cancellation(task_id: &str, now: i64) -> Result<Vec<Event>>;
+            request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
+            request_route_qualification(request: &RouteQualifyRequest, task_id: Option<&str>, target: &RouteQualificationTarget, now: i64) -> Result<Option<RouteQualification>>;
+            request_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, now: i64) -> Result<Change<WorkspacePreparation>>;
+            reserve_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Option<SwitchResponse>>>;
+            reserve_native_recovery(principal: &str, request: &CleanupApplyRequest, plan: &CleanupPlan, response: &CleanupApplyResponse) -> Result<Option<Arc<Vec<String>>>>;
+            reserve_switch(principal: &str, request: &SwitchRequest, policy: &eliot_core::SecretPolicy, reservation: SwitchReservation<'_>, now: i64) -> Result<Change<SwitchResponse>>;
+            reserve_task_workspace(scope: &CommandScope, input: &WorkspacePreparationInput, handoff: Option<&TaskWorkspaceHandoff>, now: i64) -> Result<TaskWorkspaceCustody>;
+            resolve_command_with_absent_removal(request: &CommandResolveRequest, preparation: &WorkspacePreparation, outcome: &eliot_core::WorkspaceRemovalOutcome, now: i64) -> Result<Change<CommandResolveResponse>>;
+            resolve_command_with_readback(principal: &str, request: &CommandResolveRequest, readback: Option<&ConfigureReadback>, now: i64) -> Result<Change<CommandResolveResponse>>;
+            resolve_command_with_workspace_launch_cleanup(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, cleanup: &WorkspaceLaunchCleanup, now: i64) -> Result<Change<CommandResolveResponse>>;
+            resolve_turn(principal: &str, request: &TurnResolveRequest, proof: Option<&TurnInactiveProof>, now: i64) -> Result<Change<TurnResolveResponse>>;
+            retain_cleanup_plan(principal: &str, plan: &CleanupPlan, now: i64) -> Result<()>;
+            retire_observer_sources(now: i64) -> Result<Vec<Event>>;
+            select_work_task(agent: &str, generation: i64, command: &str, now: i64) -> Result<Option<String>>;
+            set_check_cleanup_wait(run: &TaskCheckRun, detail: &str, now: i64) -> Result<()>;
+            set_check_custody_wait(id: &str, waiting: bool, now: i64) -> Result<()>;
+            set_git_source_status(agent: &str, generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
+            set_hierarchy_limits(limits: eliot_core::api::HierarchyLimits) -> Result<()>;
+            set_process_source_status(agent: &str, generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
+            set_source_health(update: SourceHealthUpdate, now: i64) -> Result<Change<SourceHealthUpdate>>;
+            set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
+            settle(id: &str, state: CommandState, outcome: Option<Value>, now: i64) -> Result<Change<Command>>;
+            settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome) -> Result<()>;
+            settle_finished_task_manager(task_id: &str, stop_id: &str, now: i64) -> Result<Vec<Event>>;
+            settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
+            settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>, now: i64) -> Result<Vec<Event>>;
+            settle_native_session_readback(observed: &ArtifactView, present: bool, now: i64) -> Result<()>;
+            settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
+            settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
+            settle_remote_task_terminal(scope: &CommandScope, task_id: &str, session_id: &str, terminal_id: &str, state_class: RemoteProviderStateClass, branch: Option<&str>, oid: Option<&str>, now: i64) -> Result<Change<()>>;
+            settle_secret_scan(scope: &CommandScope, key: &SecretScanKey, id: &str, outcome: SecretScanOutcome, now: i64) -> Result<(bool, Vec<Event>)>;
+            settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
+            settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
+            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
+            settle_task_start_recovery(start: &CommandScope, prepared: Option<PreparedTaskStop>, resume_op_id: &str, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
+            settle_unspawned_start(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
+            settle_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, outcome: WorkspaceCancelOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
+            settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
+            settle_workspace_removal(command: &str, target_generation: i64, outcome: WorkspaceRemovalOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
+            skip_context_notes(after: i64, through: i64, message: &str, now: i64) -> Result<Event>;
+            submit(principal: &str, request: SubmitCommand, now: i64) -> Result<Admission>;
+            submit_claimed_attention_command(principal: &str, request: SubmitCommand, preparation: Option<WorkspacePreparationInput>, restart_send: Option<&str>, agent: &str, generation: i64, reaction: &AttentionStep, now: i64) -> Result<Option<(Admission, Event)>>;
+            submit_command_group(items: Vec<CommandSubmitGroupItem>, now: i64) -> Vec<Result<Admission>>;
+            submit_harness_upgrade_stop(agent: &Agent, qualification: &eliot_core::api::RouteQualificationBinding, now: i64) -> Result<Option<Admission>>;
+            submit_manager_worktree_cleanup(principal: &str, apply_id: &str, artifact_id: &str, request: &SubmitCommand, now: i64) -> Result<Admission>;
+            submit_restart_resume(request: SubmitCommand, continuation_brief: bool, now: i64) -> Result<Admission>;
+            submit_task_fact(scope: &CommandScope, credential_digest: &str, kind: TaskFactKind, request: &TaskFactRequest, now: i64) -> Result<Change<TaskFactReceipt>>;
+            submit_task_verdict(scope: &CommandScope, credential_digest: &str, request: &TaskVerdictRequest, now: i64) -> Result<Change<TaskMutationResponse>>;
+            submit_with_context(principal: &str, request: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<Admission>;
+            supersede_stale_task_checks(task: &str, now: i64) -> Result<()>;
+            sync_disk_reserve_wait(volume: u64, wait: Option<&eliot_core::api::OwnerWait>, now: i64) -> Result<()>;
+            sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool, now: i64) -> Result<()>;
+            tag_agents(principal: &str, request: &ChatTagRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
+            trigger_firing_needs_dispatch(trigger: TriggerAdmission<'_>) -> Result<bool>;
+            update_cleanup_job(principal: &str, id: &str, method: &str, result: Value, finished_at: Option<i64>) -> Result<()>;
+        }
+
+        macro_rules! writes {
+        ($($(#[$attr:meta])* $name:ident( $($arg:ident: $ty:ty),* $(; $($rest:ident: $other:ty),*)? ) -> $result:ty;)*) => {
+            impl StoreLock {
+                $(
+                    $(#[$attr])*
+                    #[track_caller]
+                    pub(crate) fn $name(&self, $($arg: $ty,)* $($($rest: $other,)*)?)
+                        -> impl Future<Output = eliot_core::Result<$result>>
+                    {
+                        let acquire = self.acquire();
+                        async move {
+                            let mut guard = acquire.await;
+                            guard.writer().$name($($arg,)* $(crate::common::now_ms(), $($rest,)*)?)
+                        }
+                    }
+                )*
+            }
+        };
+    }
+        writes! {
+            begin_command_retention(days: i64, now: i64) -> eliot_store::CommandRetention;
+            settle_integration_check(id: &str, run: &TaskCheckRun, outcome: TaskCheckOutcome;) -> (Vec<Event>, bool);
+            hold_unsent_publication(id: &str, reason: &str, error: &Error;) -> Vec<Event>;
+            wait_for_integration_origin(id: &str, reason: &str;) -> Vec<Event>;
+            confirm_cleanup_pr_closed(id: &str, number: u64;) -> ();
+            begin_remote_cleanup(id: &str, oid: &str, pr: Option<u64>, boot: &str;) -> ();
+            release_interrupted_harness_checks(now: i64) -> Vec<String>;
+            record_known_artifact(artifact: ArtifactView) -> ();
+            admit_live_task_mail(attached: &CommandScope, delivery: &str;) -> Option<(TaskTurnAdmission, TaskTurnAction)>;
+            update_cleanup_job(principal: &str, id: &str, method: &str, result: Value, finished_at: Option<i64>) -> ();
+            edit_extension_config(request: &ConfigEditRequest;) -> ConfigGetResponse;
+            prepare_settings_history(previous_revision: Option<&str>, current_revision: &str, changed_sections: &[SettingsSection], author: &str; route_update: Option<SettingsRouteUpdate>) -> i64;
+            reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> Change<Vec<ProjectRegistrationView>>;
+            reconcile_settings_history(current_revision: Option<&str>) -> ();
+            remove_project_registrations(ids: &[String]) -> ();
+            settle_project_cleanup(request: &CleanupApplyRequest, response: &CleanupApplyResponse) -> ();
+            settle_settings_history(revision: i64, status: SettingsHistoryStatus) -> ();
+            upsert_project_registration(principal: &str, input: &ProjectRegistrationInput;) -> Change<ProjectRegistrationView>;
+            inference_retirement_complete(client: &str, id: &str) -> ();
+            ensure_wake_indexes() -> ();
+            #[cfg(windows)]
+            commit_failed_generation_job_exit(snapshot: &FailedGenerationExitSnapshot;) -> Vec<Event>;
+            resolve_failed_custody(request: &FailedCustodyResolveRequest, observed: &FailedGenerationExitSnapshot;) -> Change<FailedCustodyResolveResponse>;
+            arm_task_integration_sender(id: &str) -> ();
+            arm_integration_process(id: &str) -> ();
+            record_task_integration_sender(id: &str, process: &ProcessIdentity) -> ();
+            record_integration_process(id: &str, process: &ProcessIdentity) -> ();
+            close_task_integration_sender(id: &str) -> ();
+            clear_integration_process(id: &str) -> ();
+            settle_integration_cleanup(id: &str, cause: Option<&Error>;) -> ();
+            record_task_check_process(run: &TaskCheckRun, process: &ProcessIdentity) -> ();
+            record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
+            record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
+            acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;
+            acknowledge_task_export_notice(notice: &TaskExportNotice) -> ();
+            admit_owner_decision(request: &OwnerDecideRequest, action_id: String; confirmed: &StuckStates) -> OwnerDecisionAdmission;
+            admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Vec<Event>;
+            admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Change<bool>;
+            admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute];) -> Vec<Event>;
+            advance_work_truth_cursor(event: &Event, skip: Option<&str>;) -> Vec<Event>;
+            agent_wake_arm(principal: &str, request: &AgentWakeRequest;) -> AgentWakeResponse;
+            agent_wake_delivery_pre_admission_failure(id: &str, generation: i64, now: i64, failure_reason: &str) -> bool;
+            agent_wake_expire(id: &str, generation: i64, now: i64) -> bool;
+            agent_wake_mark_stale(id: &str, generation: i64, now: i64) -> bool;
+            agent_wake_mark_unknown(id: &str, generation: i64, command_id: Option<&str>, now: i64) -> bool;
+            agent_wake_prune(now: i64, limit: usize) -> usize;
+            agent_wake_satisfy(id: &str, generation: i64, fact: &str, now: i64, allow_equal_seconds_deadline: bool) -> bool;
+            apply_agent_config(command_id: &str;) -> AgentConfig;
+            apply_agent_config_native(command_id: &str; native_model: Option<String>, native_effort: Option<String>) -> AgentConfig;
+            apply_unknown_native_configure(proof: &ConfigureReadback;) -> eliot_store::AgentConfig;
+            archive_agent_tree(id: &str, agent: &str, archived: bool;) -> Change<AgentTreeResponse>;
+            background_wake_admit_inject(wake: &BackgroundWakeRecord, active_turn: &str, text: &str, now: i64) -> Change<Option<String>>;
+            background_wake_arm(input: &BackgroundWakeArmInput, now: i64) -> Option<BackgroundWakeRecord>;
+            background_wake_begin_delivery(id: &str, generation: i64, outcome_kind: &str, exit_code: Option<i32>, output_tail: Option<&str>, note_text: &str) -> bool;
+            background_wake_delivery_pre_admission_failure(id: &str, generation: i64, now: i64) -> bool;
+            background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> bool;
+            background_wake_prune(now: i64, limit: usize) -> usize;
+            begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest; job: bool) -> ReservedCleanup;
+            begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, scan: &SecretScanKey, sender_boot: &str;) -> ();
+            begin_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> bool;
+            begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: &str, boot: &str; update_accepted: bool) -> Change<bool>;
+            begin_task_stop(scope: &CommandScope;) -> Option<CommandState>;
+            begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
+            begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
+            bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
+            bind_startup_recovery(resume: bool) -> ();
+            bind_task_credential(scope: &CommandScope, digest: &str) -> ();
+            block_task_export(task_id: &str, rev: i64, reason: &str, notice_id: &str) -> ();
+            claim_release(principal: &str, request: &ClaimReleaseRequest;) -> Change<ClaimReleaseResponse>;
+            claim_set(principal: &str, request: &ClaimSetRequest;) -> Change<ClaimSetResponse>;
+            clear_changed_model_hold(expected: &ProviderHold, revision: &str;) -> Vec<eliot_core::Event>;
+            clear_observed_quota_hold(expected: &ProviderHold, observed_at_ms: i64, now: i64) -> Vec<eliot_core::Event>;
+            clear_task_workspace_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
+            clear_workspace_removal_write_guard(expected: &WorkspacePreparation, command_id: &str) -> WorkspacePreparation;
+            close_observed_pr_sender(id: &str, boot: &str, process: Option<&ProcessIdentity>) -> bool;
+            commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Event;
+            commit_rule_coordination(prepared: PreparedRuleCoordination<'_>, limits: MailLimits;) -> RuleCoordinationDispatch;
+            confirm_revoked_task_workspace(stop: &CommandScope, workspace_process: Option<&ProcessIdentity>, present: bool;) -> ();
+            confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
+            continue_task_retained_route(refused: &CommandScope, qualification: &RouteQualificationBinding;) -> Vec<Event>;
+            decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
+            decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
+            defer_harness_check_profile(harness: &str, reason: &str, now: i64) -> ();
+            defer_provider_probe(expected: &ProviderHold; reason: &str) -> Vec<eliot_core::Event>;
+            defer_remote_task_import(binding: &TaskRemoteImportBinding, error: Option<ErrorCode>;) -> Vec<Event>;
+            defer_task_cleanup(id: &str, reason: &str;) -> Vec<Event>;
+            defer_task_runtime_intent(scope: &CommandScope, work: TaskIntentWork, detail: &str;) -> Vec<Event>;
+            dispatch_interrupt_stop(interrupt_id: &str, runtime_unavailable: bool;) -> Option<Change<(Agent, Command)>>;
+            edit_routes(request: &RoutesEditRequest;) -> Change<RoutesGetResponse>;
+            edit_triggers(request: &TriggersEditRequest;) -> TriggersEditResponse;
+            edit_workflow(request: &WorkflowEditRequest;) -> WorkflowGetResponse;
+            ensure_workspace_process_source(agent: &str, target_generation: i64;) -> Vec<Event>;
+            expire_next_input_contexts(;) -> Vec<Event>;
+            external_ci_work(id: &str;) -> TaskExternalCiWork;
+            fail_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, error: &Error) -> ();
+            fail_switch_preparation(id: &str, error: &Error, policy: &eliot_core::SecretPolicy;) -> Change<Command>;
+            finish_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<AgentTreeResponse>;
+            finish_child_cleanup(child: &str, generation: i64, outcome: ChildCleanupOutcome, reason: &str, detail: Option<&str>) -> ();
+            finish_route_qualification(request: &RouteQualifyRequest, task_id: Option<&str>, record: RouteQualification) -> (RouteQualification, Option<Event>);
+            finish_unsent_origin_wait(id: &str, observed: &str;) -> Vec<Event>;
+            hold_task_secret_scan(scope: &CommandScope, outcome: SecretScanOutcome, preparation_error: Option<&str>;) -> Vec<Event>;
+            hold_trigger_event_gap(checkpoint: &TriggerCheckpointView;) -> ();
+            inference_cancel(client: &str, version: i64, request: &InferenceCancelRequest;) -> Value;
+            inference_claim(client: &str, id: &str) -> bool;
+            inference_cleanup_complete(client: &str, id: &str) -> ();
+            inference_finish(client: &str, id: &str, state: InferenceState, result: Option<(&str, usize)>) -> ();
+            inference_release(client: &str, version: i64, request: &InferenceReleaseRequest;) -> Value;
+            inference_retention_advance(client: &str, version: i64, request: &InferenceRetentionRequest;) -> Value;
+            inference_success(client: &str, id: &str, digest: &str, bytes: usize, session: &str) -> ();
+            inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
+            install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
+            mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
+            mark_child_cleanup_notice_delivered(child: &str, generation: i64) -> ();
+            mark_integration_ref_pending(id: &str, pending: bool) -> ();
+            mark_task_custody_unknown(scope: &CommandScope, kind: TaskIntentKind;) -> Vec<Event>;
+            notice_release(recipient: &str, notice_command: &str) -> ();
+            observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Vec<Event>;
+            open_task_source(runtime: &CommandScope) -> ();
+            plan_task_cleanup(candidate: &CommandScope; update_accepted: bool) -> Option<String>;
+            plan_task_cleanup_wip(id: &str, wip: TaskWip) -> ();
+            project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;
+            prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
+            put_batch(batch: PreparedSourceBatch;) -> BatchCommit;
+            queue_worktree_edit_note(event: &Event, paths: &[ContextEditPath];) -> Change<Option<String>>;
+            rearm_task_planned_claims_on_boot(;) -> usize;
+            reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
+            reconcile_remote_terminal_controls(scope: &CommandScope;) -> ();
+            reconcile_switch_checkout_fences(;) -> Vec<Event>;
+            record_automatic_cache_cleanup(items: &[CleanupWorktreeCache];) -> Event;
+            record_cleanup_discovery_slice(issues: Vec<CleanupInventoryIssue>, complete: bool) -> ();
+            record_external_ci(id: &str, probe: &TaskExternalCiProbe, repository_id: Option<u64>, observations: &BTreeMap<String, ExternalCiObservation>;) -> (Option<i64>, Vec<Event>);
+            record_handoff_waiting(candidate: &AutomaticHandoff, message: &str, withheld_routes_blocked: bool, fallback_empty: bool;) -> Vec<Event>;
+            record_harness_check_failure(harness: &str, version: &str, profile: &str, failure: HarnessCheckFailure<'_>;) -> ();
+            record_launch_instruction_delivery(command_id: &str, facts: &InstructionDeliveryView, expected_text: Option<&str>, delivered_text: Option<&str>;) -> bool;
+            record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome;) -> ();
+            record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
+            #[expect(clippy::too_many_arguments, reason = "One SQL operation binds all seven frozen remote result inputs")]
+            record_remote_task_result(binding: &TaskRemoteImportBinding, base: &str, tree: &str, commit: &str, detector_fingerprint: &str, verification_rejection: Option<&str>, scan_key: &SecretScanKey;) -> Change<bool>;
+            record_retired_native_store(artifact: ArtifactView, expected: &Agent) -> ();
+            record_startup_native_session(command_id: &str, artifact: ArtifactView) -> ();
+            record_task_detector_after_exit(scope: &CommandScope, original: &CommandScope, exited: &ProcessIdentity, steer: &TaskDetectorSteer, turn_id: &str;) -> Vec<Event>;
+            record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;
+            record_task_export(task_id: &str, rev: i64, oid: &str) -> ();
+            record_task_native_session(scope: &CommandScope, native_scope: &str, native_ref: &str, ready: bool;) -> Change<bool>;
+            record_task_resume(scope: &CommandScope, native_scope: &str, native_ref: &str;) -> Change<bool>;
+            record_task_runtime_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
+            record_task_start_recovery_exit(start: &CommandScope, readback: &CommandScope, proof: &TaskStopProof) -> ();
+            record_task_terminal_after_exit(scope: &CommandScope, process: &ProcessIdentity, readback: &TaskTerminalReadback, native_outcome: Option<eliot_core::api::TurnResolveStatus>;) -> Option<Event>;
+            record_task_turn(scope: &CommandScope, turn_op_id: &str, turn_id: &str, stop_op_id: &str;) -> Change<bool>;
+            record_work_task(agent: &str, generation: i64, task_ref: &str, command: &Command, select: bool;) -> ();
+            recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
+            refresh_cleanup_branch_tip(expected: &ArtifactView, tip: &str) -> ();
+            refresh_task_publication_gate(step: &TaskIntegrationStep;) -> Vec<Event>;
+            reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str;) -> Option<Event>;
+            release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
+            release_unsent_task_mail(admission: &TaskTurnAdmission) -> ();
+            reparent(principal: &str, request: &ReparentRequest;) -> Change<ReparentResponse>;
+            report_harness_login(report: &AuthDesktopReportRequest;) -> (AuthDesktopReportResponse, bool, Vec<Event>);
+            requalify_unpublished_integration(id: &str, reason: &str;) -> Vec<Event>;
+            request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool;) -> AuthLoginStatus;
+            require_task_cleanup_effect(id: &str) -> ();
+            reserve_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, expected: &[Agent], plan: &CleanupPlan;) -> Option<AgentDeleteAttempt>;
+            reserve_child_cleanup_ids(child: &str, generation: i64) -> ChildCleanupJob;
+            reserve_integration_custody(record: &IntegrationCustody) -> ();
+            retain_cleanup_plan(principal: &str, plan: &CleanupPlan;) -> ();
+            retain_cleanup_plan_page(principal: &str, plan: &CleanupPlan, listing: Option<&str>;) -> ();
+            retain_launch_source_snapshot(id: &str, candidate: &serde_json::Value) -> serde_json::Value;
+            retain_task_stop_exit(scope: &CommandScope, proof: &TaskStopProof) -> ();
+            retire_owner_batch(id: &str) -> ();
+            retry_child_cleanup_after(child: &str, generation: i64, retry_after: i64, detail: &str) -> ();
+            select_trigger_slot(checkpoint: &TriggerCheckpointView, cursor: i64, source: TriggerSlotSource, matches: bool) -> Option<TriggerFiringView>;
+            set_check_custody_wait(id: &str, waiting: bool;) -> ();
+            set_git_source_status(agent: &str, generation: i64, health: &str, closed: bool;) -> Vec<Event>;
+            set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool;) -> Vec<Event>;
+            settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome) -> ();
+            settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
+            settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;
+            settle_journal_turn(agent: &str, generation: i64, command: Option<&str>, expected_task_ref: &str, completed_at: i64) -> bool;
+            settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>;) -> Vec<Event>;
+            settle_remote_cleanup(id: &str, observed: Option<&str>;) -> Vec<Event>;
+            settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>, scan: Option<&SecretScanKey>;) -> Vec<Event>;
+            settle_task_cleanup_effect(id: &str, applied: bool;) -> Vec<Event>;
+            settle_task_detector_steer(steer: &TaskDetectorSteer, outcome: TaskDispatchState, turn_id: Option<&str>;) -> Vec<Event>;
+            settle_task_infra_probe(probe: &TaskInfraProbe, failure: Option<&str>;) -> Vec<Event>;
+            settle_task_integration(id: &str, outcome: IntegrationOutcome, observed_oid: Option<&str>, detail: Option<&str>;) -> Vec<Event>;
+            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
+            settle_task_revision(request: &eliot_core::TaskRevisionChangedParams, outcome: TaskRevisionOutcome<'_>;) -> Change<bool>;
+            settle_task_start_adoption(start: &CommandScope, readback: &CommandScope, identity: &ProcessIdentity, session: &eliot_core::TaskNativeSession;) -> Change<bool>;
+            settle_trigger(trigger_id: &str, firing: &TriggerFiringView, settlement: TriggerSettlement;) -> ();
+            settle_unsent_task_revision_input(runtime: &CommandScope, scope: &CommandScope, operation: &str, exited: bool;) -> bool;
+            settle_work_commit(request: &WorkCommitRequest, item: &OwnerInboxItemRef, proof: &WorkCommitProof;) -> Value;
+            settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome;) -> Change<WorkspacePreparation>;
+            settle_workspace_removal(command: &str, target_generation: i64, outcome: WorkspaceRemovalOutcome;) -> Change<WorkspacePreparation>;
+            settle_workspace_setup(command: &str, target_generation: i64, index: usize, outcome: WorkspaceSetupOutcome;) -> Change<WorkspacePreparation>;
+            start_switch(id: &str;) -> Change<Option<SwitchWork>>;
+            submit_task_plan(scope: &CommandScope, credential_digest: &str, request: &TaskPlanRequest, secrets: &eliot_core::SecretPolicy;) -> Change<TaskPlanResponse>;
+            sync_runtime_custody_wait(scope: &eliot_core::ExecutionScope, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
+            sync_task_dispatch_wait(task: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
+            sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool;) -> ();
+            sync_update_stop_wait(stop: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
+            wait_for_publication_preflight(task: &str, attempted: Option<(&TaskPublicationCandidate, i64)>, ticket: Option<i64>, reason: &str, error: &Error;) -> Option<Vec<Event>>;
         }
     }
 
-    /// Diagnostic sample at the last writer release. Admission and dispatch
-    /// always check the Store itself under the lock.
-    pub(crate) fn last_write_faulted(&self) -> bool {
-        self.last_write_faulted.load(Ordering::Acquire)
+    pub(crate) use statements::{ManagerStart, PreparedInput, StoreChecks};
+
+    pub(crate) struct StoreLock {
+        writer: AsyncMutex<Store>,
+        epoch: AtomicU64,
+        mode_fence: tokio::sync::RwLock<()>,
+        /// File publication excludes changes to project use and policy-dependent
+        /// admission only. Always acquire before queueing for the SQL writer.
+        pub(crate) settings: tokio::sync::RwLock<()>,
+        readers: Arc<eliot_store::ProjectionReaders>,
+        last_write_faulted: AtomicBool,
+        ordinary_waiter: Semaphore,
+        owner_gate_waiters: Semaphore,
+        holds: Mutex<BTreeMap<WriterSite, WriterHolds>>,
+        log_holds: bool,
+        pub(super) user_events: user_events::UserEventQueue,
+        pub(super) var_writes: Mutex<variable_writes::VarWriteQueue>,
+        pub(super) var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
+        pub(crate) task_control_journal: TaskControlJournal,
     }
 
-    fn guard<'a>(
-        &'a self,
-        guard: MutexGuard<'a, Store>,
+    #[derive(Default)]
+    pub(crate) struct TaskControlJournal {
+        pub(crate) admission: AsyncMutex<()>,
+        /// Separate from the Store writer. Held through the file witnesses and
+        /// the matching Store acknowledgement of their exact prefix.
+        pub(crate) append: Arc<AsyncMutex<()>>,
+        pub(crate) failed: AtomicBool,
+        /// Wake pre-native Task readers after a Stop commits in Store, even while
+        /// its separate file witness is pending. This never authorizes dispatch.
+        pub(crate) stop_committed: watch::Sender<()>,
+        pub(crate) progress: watch::Sender<()>,
+    }
+
+    // Both dimensions are fixed by the binary. Never key on request data.
+    type WriterSite = (&'static str, &'static Location<'static>);
+
+    #[derive(Default)]
+    struct WriterHolds {
+        duration: Histogram,
+        total_us: u64,
+    }
+
+    // Caller-owned preparation state. No writer lease, exclusive queue slot or
+    // reference to the writable connection can escape a statement. A read pins
+    // a committed projection until the next mutation. If a competing statement
+    // changes the Store, refuse the stale decision before starting SQL.
+    type ManagerPolicy = Arc<eliot_core::Result<Vec<eliot_core::RemoteManagerGrant>>>;
+
+    pub(crate) struct StoreAdmission<'a> {
+        store: &'a StoreLock,
         site: &'static Location<'static>,
-    ) -> StoreGuard<'a> {
-        StoreGuard {
-            guard: Some(guard),
-            store: self,
-            site,
-            acquired: Instant::now(),
-            method: STORE_TIMING
-                .try_with(|timing| timing.get().method)
-                .ok()
-                .flatten()
-                .unwrap_or("background"),
+        snapshot: OnceCell<eliot_core::Result<eliot_store::Projection<'a>>>,
+        observed: Cell<Option<u64>>,
+        remote: Option<GrantSnapshot<'a>>,
+        managers: Option<ManagerPolicy>,
+        // Ordinary admissions share this fence. Only shutdown changes mode.
+        _mode: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+        immediate: bool,
+    }
+
+    impl StoreAdmission<'_> {
+        fn snapshot(&self) -> eliot_core::Result<&Store> {
+            self.snapshot
+                .get_or_init(|| {
+                    self.observe();
+                    self.store.readers.snapshot()
+                })
+                .as_deref()
+                .map_err(Clone::clone)
+        }
+
+        fn checked_read<T>(
+            &self,
+            read: impl FnOnce(&Store) -> eliot_core::Result<T>,
+        ) -> eliot_core::Result<T> {
+            self.observe();
+            {
+                let lease = self.statement()?;
+                lease.current().ensure_committed_reads()?;
+                if lease.current().is_write_faulted() {
+                    return Err(eliot_core::Error::new(
+                        eliot_core::ErrorCode::Unavailable,
+                        "Store writer recovery is pending; retry with the original operation ID",
+                    )
+                    .with_where(eliot_core::STORE_WRITER_RECOVERING));
+                }
+            }
+            let result = self.store.readers.with_reader(read);
+            drop(self.statement()?);
+            result
+        }
+
+        fn observe(&self) {
+            if self.observed.get().is_none() {
+                self.observed
+                    .set(Some(self.store.epoch.load(Ordering::Acquire)));
+            }
+        }
+
+        fn busy() -> eliot_core::Error {
+            eliot_core::Error::new(
+                eliot_core::ErrorCode::Busy,
+                "Store changed during admission; retry with the original operation ID",
+            )
+        }
+
+        fn statement(&self) -> eliot_core::Result<WriterLease<'_>> {
+            let store = self.store;
+            let raw = match store.writer.try_lock() {
+                Ok(raw) => raw,
+                Err(_) if self.immediate => return Err(Self::busy()),
+                Err(_) => {
+                    // A prepared write may have won the race since async admission.
+                    // Never park a runtime worker behind its own executor.
+                    let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle)
+                            if handle.runtime_flavor()
+                                == tokio::runtime::RuntimeFlavor::MultiThread =>
+                        {
+                            tokio::task::block_in_place(|| store.writer.blocking_lock())
+                        }
+                        Ok(_) => return Err(Self::busy()),
+                        Err(_) => store.writer.blocking_lock(),
+                    }
+                }
+            };
+            if self
+                .observed
+                .get()
+                .is_some_and(|seen| seen != store.epoch.load(Ordering::Acquire))
+            {
+                return Err(Self::busy());
+            }
+            Ok(store.guard(raw, self.site))
+        }
+
+        fn change<T>(
+            &mut self,
+            apply: impl FnOnce(&mut Store) -> eliot_core::Result<T>,
+        ) -> eliot_core::Result<T> {
+            // Release the pinned WAL reader before queueing for the mutation.
+            self.snapshot.take();
+            let mut lease = self.statement()?;
+            // The policy is fixed before admission and cleared on release.
+            lease
+                .writer()
+                .set_remote_manager_policy(self.managers.clone());
+            let result = apply(lease.writer());
+            // A subsequent statement may depend on this result. Preserve the
+            // fence through our own release, never through another writer's.
+            self.observed.set(Some(
+                self.store.epoch.load(Ordering::Relaxed).wrapping_add(1),
+            ));
+            drop(lease);
+            result
+        }
+
+        fn authorized<T>(
+            &mut self,
+            caller: &AdmissionCaller,
+            commit: impl FnOnce(&mut Store, &str) -> eliot_core::Result<T>,
+        ) -> eliot_core::Result<T> {
+            let (caller, rev) = match caller {
+                AdmissionCaller::Local(name) => return self.change(|store| commit(store, name)),
+                AdmissionCaller::ProjectManager(actor) => {
+                    return self.change(|store| store.as_project_task_manager(actor, commit));
+                }
+                AdmissionCaller::Remote {
+                    call,
+                    grant_revision,
+                } => (call, *grant_revision),
+            };
+            let grant = self
+                .remote
+                .as_ref()
+                .ok_or_else(eliot_core::remote_scope_refusal)?;
+            let (identity, current) = grant.grant.as_ref().map_err(Clone::clone)?;
+            if identity != &caller.identity {
+                return Err(eliot_core::remote_scope_refusal());
+            }
+            let current = Arc::clone(current);
+            self.change(|store| store.as_remote_manager(caller, rev, current, commit))
         }
     }
 
-    #[track_caller]
-    pub(crate) fn lock(&self) -> impl Future<Output = StoreGuard<'_>> {
-        let site = Location::caller();
-        async move {
-            // Only one admitted ordinary waiter can be ahead of a reserved Gate
-            // write. Release this permit as soon as the writer is acquired.
-            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-            let _waiting = self
-                .ordinary_waiter
-                .acquire()
-                .await
-                .expect("Store lane stays open");
-            self.guard(self.writer.lock().await, site)
+    pub(crate) enum AdmissionCaller {
+        Local(String),
+        ProjectManager(String),
+        Remote {
+            call: Box<eliot_core::RemoteCallContext>,
+            grant_revision: u64,
+        },
+    }
+
+    struct WriterLease<'a> {
+        _local: std::marker::PhantomData<std::rc::Rc<()>>,
+        guard: Option<MutexGuard<'a, Store>>,
+        changed: bool,
+        store: &'a StoreLock,
+        site: &'static Location<'static>,
+        acquired: Instant,
+        method: &'static str,
+    }
+
+    impl WriterLease<'_> {
+        fn writer(&mut self) -> &mut Store {
+            self.changed = true;
+            self.guard.as_deref_mut().expect("live Store guard")
+        }
+
+        fn current(&self) -> &Store {
+            self.guard.as_deref().expect("live Store guard")
         }
     }
 
-    #[track_caller]
-    pub(crate) fn lock_owner_gate(
-        &self,
-    ) -> impl Future<Output = eliot_core::Result<StoreGuard<'_>>> {
-        let site = Location::caller();
-        async move {
-            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-            // Limit only the Gate waiters ahead of ordinary writes and journal
-            // acknowledgements. Later decisions wait here without the writer.
-            let _waiting = self.owner_gate_waiters.acquire().await.map_err(|_| {
-                eliot_core::Error::new(
-                    eliot_core::ErrorCode::Unavailable,
-                    "Owner Gate writer reserve is closed",
-                )
-            })?;
-            Ok(self.guard(self.writer.lock().await, site))
+    impl Drop for WriterLease<'_> {
+        fn drop(&mut self) {
+            // A prepared legacy manager policy belongs to this admission only.
+            self.guard
+                .as_mut()
+                .expect("live writer")
+                .set_remote_manager_policy(None);
+            self.store.last_write_faulted.store(
+                self.guard.as_ref().expect("live writer").is_write_faulted(),
+                Ordering::Release,
+            );
+            if self.changed {
+                self.store.epoch.fetch_add(1, Ordering::Release);
+            }
+            let hold = self.acquired.elapsed();
+            // Keep aggregation and logging outside the writer.
+            drop(self.guard.take());
+            {
+                let mut sites = self.store.holds.lock_recover();
+                let sample = sites.entry((self.method, self.site)).or_default();
+                sample.duration.record(hold);
+                sample.total_us = sample.total_us.saturating_add(micros(hold));
+            }
+            if hold >= Duration::from_millis(10) {
+                crate::logging::record_slow_writer(self.method, self.site, micros(hold));
+            }
         }
     }
 
-    /// Only the current journal appender uses this path. It has one place at
-    /// the writer, independent of the queue for new ordinary admissions.
-    #[track_caller]
-    pub(crate) fn lock_task_control_ack(&self) -> impl Future<Output = StoreGuard<'_>> {
-        let site = Location::caller();
-        async move {
-            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-            self.guard(self.writer.lock().await, site)
+    impl StoreLock {
+        #[track_caller]
+        pub(crate) fn apply<W: prepared::Write>(
+            &self,
+            write: W,
+        ) -> impl Future<Output = eliot_core::Result<W::Output>> {
+            let pending = self.apply_timed(write);
+            async move { pending.await.0 }
         }
-    }
 
-    /// Acquire the writer for a group on behalf of queued callers: like
-    /// lock, but outside this task's timing scope. Each grouped item
-    /// reports its own queue-to-acquire wait, so instrumenting the
-    /// leader's scope as well would count this acquisition twice.
-    #[track_caller]
-    pub(crate) fn lock_for_group(&self) -> impl Future<Output = StoreGuard<'_>> {
-        let site = Location::caller();
-        async move {
-            let _waiting = self
-                .ordinary_waiter
-                .acquire()
-                .await
-                .expect("Store lane stays open");
-            self.guard(self.writer.lock().await, site)
+        #[track_caller]
+        pub(crate) fn apply_timed<W: prepared::Write>(
+            &self,
+            write: W,
+        ) -> impl Future<Output = (eliot_core::Result<W::Output>, Duration, Duration)> {
+            let queued = Instant::now();
+            let acquire = self.acquire();
+            async move {
+                let mut guard = acquire.await;
+                let result = write.commit(guard.writer(), crate::common::now_ms());
+                let lease = &guard;
+                let wait = lease.acquired.saturating_duration_since(queued);
+                (result, wait, lease.acquired.elapsed())
+            }
         }
-    }
 
-    #[track_caller]
-    pub(crate) fn try_lock(&self) -> Result<StoreGuard<'_>, TryLockError> {
-        let guard = self.writer.try_lock()?;
-        // An immediate acquisition waits for nothing; a failed one is not an
-        // acquisition at all and leaves the previous sample untouched.
-        let _ = STORE_TIMING.try_with(|timing| {
-            let mut sample = timing.get();
-            sample.last_acquire = Duration::ZERO;
-            timing.set(sample);
-        });
-        Ok(self.guard(guard, Location::caller()))
-    }
+        #[track_caller]
+        pub(crate) fn try_apply<W: prepared::Write>(
+            &self,
+            write: W,
+        ) -> Result<eliot_core::Result<W::Output>, TryLockError> {
+            let mut guard = self.guard(self.writer.try_lock()?, Location::caller());
+            Ok(write.commit(guard.writer(), crate::common::now_ms()))
+        }
 
-    fn writer_holds(&self) -> Vec<RpcStoreWriterHold> {
-        let mut report: Vec<_> = self
-            .holds
-            .lock_recover()
-            .iter()
-            .map(|(&(method, site), sample)| RpcStoreWriterHold {
-                method: method.to_owned(),
-                site: site.to_string(),
-                hold_us: sample.duration.percentiles(),
-                max_us: sample.duration.max_us,
-                total_us: sample.total_us,
+        pub(crate) fn new(store: Store, readers: eliot_store::ProjectionReaders) -> Self {
+            Self {
+                settings: tokio::sync::RwLock::new(()),
+                readers: Arc::new(readers),
+                last_write_faulted: AtomicBool::new(store.is_write_faulted()),
+                writer: AsyncMutex::new(store),
+                epoch: AtomicU64::new(0),
+                mode_fence: tokio::sync::RwLock::new(()),
+                ordinary_waiter: Semaphore::new(1),
+                owner_gate_waiters: Semaphore::new(8),
+                holds: Mutex::default(),
+                log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
+                user_events: user_events::UserEventQueue::default(),
+                task_control_journal: TaskControlJournal::default(),
+                var_writes: Mutex::default(),
+                var_worker: AsyncMutex::default(),
+            }
+        }
+
+        pub(crate) fn readers(&self) -> &Arc<eliot_store::ProjectionReaders> {
+            &self.readers
+        }
+
+        /// A borrowed projection cannot outlive its SQLite snapshot. Hand the
+        /// worker back to Tokio for its duration on the daemon's thread pool.
+        pub(crate) fn read<T>(
+            &self,
+            read: impl FnOnce(&Store) -> eliot_core::Result<T>,
+        ) -> eliot_core::Result<T> {
+            let project = || self.readers.read(read);
+            if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            }) {
+                tokio::task::block_in_place(project)
+            } else {
+                project()
+            }
+        }
+
+        /// Diagnostic sample at the last writer release. Admission and dispatch
+        /// always check the Store itself under the lock.
+        pub(crate) fn last_write_faulted(&self) -> bool {
+            self.last_write_faulted.load(Ordering::Acquire)
+        }
+
+        fn guard<'a>(
+            &'a self,
+            guard: MutexGuard<'a, Store>,
+            site: &'static Location<'static>,
+        ) -> WriterLease<'a> {
+            WriterLease {
+                _local: std::marker::PhantomData,
+                guard: Some(guard),
+                changed: false,
+                store: self,
+                site,
+                acquired: Instant::now(),
+                method: STORE_TIMING
+                    .try_with(|timing| timing.get().method)
+                    .ok()
+                    .flatten()
+                    .unwrap_or("background"),
+            }
+        }
+
+        async fn prepare_remote(&self) -> Option<GrantSnapshot<'_>> {
+            REMOTE_GRANT.try_with(|_| ()).ok()?;
+            let publication = self.settings.read().await;
+            let grant = REMOTE_GRANT
+                .with(|load| load().map(|(identity, grant)| (identity, Arc::new(grant))));
+            Some(GrantSnapshot {
+                _publication: publication,
+                grant,
             })
-            .collect();
-        report.sort_by_key(|row| std::cmp::Reverse(row.max_us));
-        report
-    }
+        }
 
-    pub(crate) fn log_writer_holds(
-        &self,
-        policy: &eliot_core::SecretPolicy,
-        report: &RpcLatencyReport,
-    ) {
-        if self.log_holds {
-            crate::logging::record_writer_holds(policy, &report.store_writer_holds);
+        #[track_caller]
+        pub(crate) fn admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
+            self.admission_with_managers(None)
+        }
+
+        #[track_caller]
+        pub(crate) fn admission_with_managers(
+            &self,
+            managers: Option<eliot_core::Result<Vec<eliot_core::RemoteManagerGrant>>>,
+        ) -> impl Future<Output = StoreAdmission<'_>> {
+            let site = Location::caller();
+            async move {
+                let remote = self.prepare_remote().await;
+                let mut admission = self
+                    .prepare_admission(site, Some(&self.ordinary_waiter), true)
+                    .await;
+                admission.remote = remote;
+                admission.managers = managers.map(Arc::new);
+                admission
+            }
+        }
+
+        #[track_caller]
+        pub(crate) fn owner_admission(
+            &self,
+        ) -> impl Future<Output = eliot_core::Result<StoreAdmission<'_>>> {
+            let site = Location::caller();
+            async move {
+                let remote = self.prepare_remote().await;
+                let mut admission = self
+                    .prepare_admission(site, Some(&self.owner_gate_waiters), true)
+                    .await;
+                admission.remote = remote;
+                Ok(admission)
+            }
+        }
+
+        #[track_caller]
+        pub(crate) fn control_ack(&self) -> impl Future<Output = StoreAdmission<'_>> {
+            self.prepare_admission(Location::caller(), None, true)
+        }
+
+        #[track_caller]
+        pub(crate) fn group_admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
+            self.prepare_admission(Location::caller(), Some(&self.ordinary_waiter), false)
+        }
+
+        async fn prepare_admission(
+            &self,
+            site: &'static Location<'static>,
+            lane: Option<&Semaphore>,
+            timed: bool,
+        ) -> StoreAdmission<'_> {
+            let mode = self.mode_fence.read().await;
+            let _wait = timed.then(|| STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok());
+            let _place = match lane {
+                Some(lane) => Some(lane.acquire().await.expect("Store lane stays open")),
+                None => None,
+            };
+            // Preserve the cancellable, ordered wait for an in-flight statement.
+            // Neither the queue position nor the writer crosses the return.
+            drop(self.writer.lock().await);
+            self.preparation(site, Some(mode), false)
+        }
+
+        fn preparation<'a>(
+            &'a self,
+            site: &'static Location<'static>,
+            mode: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+            immediate: bool,
+        ) -> StoreAdmission<'a> {
+            StoreAdmission {
+                store: self,
+                site,
+                snapshot: OnceCell::new(),
+                observed: Cell::new(None),
+                remote: None,
+                managers: None,
+                _mode: mode,
+                immediate,
+            }
+        }
+
+        #[track_caller]
+        pub(crate) fn try_admission(&self) -> Result<StoreAdmission<'_>, TryLockError> {
+            let mode = self.mode_fence.try_read()?;
+            drop(self.writer.try_lock()?);
+            let _ = STORE_TIMING.try_with(|timing| {
+                let mut sample = timing.get();
+                sample.last_acquire = Duration::ZERO;
+                timing.set(sample);
+            });
+            Ok(self.preparation(Location::caller(), Some(mode), true))
+        }
+
+        #[track_caller]
+        pub(crate) fn mode_change(
+            &self,
+        ) -> impl Future<Output = (StoreAdmission<'_>, tokio::sync::RwLockWriteGuard<'_, ()>)>
+        {
+            let site = Location::caller();
+            async move {
+                let mode = self.mode_fence.write().await;
+                drop(self.writer.lock().await);
+                (self.preparation(site, None, false), mode)
+            }
+        }
+
+        #[track_caller]
+        pub(crate) fn try_mode_change(
+            &self,
+        ) -> Result<(StoreAdmission<'_>, tokio::sync::RwLockWriteGuard<'_, ()>), TryLockError>
+        {
+            let mode = self.mode_fence.try_write()?;
+            drop(self.writer.try_lock()?);
+            Ok((self.preparation(Location::caller(), None, true), mode))
+        }
+
+        #[track_caller]
+        fn acquire(&self) -> impl Future<Output = WriterLease<'_>> {
+            let site = Location::caller();
+            async move {
+                let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+                let _place = self
+                    .ordinary_waiter
+                    .acquire()
+                    .await
+                    .expect("Store lane stays open");
+                self.guard(self.writer.lock().await, site)
+            }
+        }
+
+        pub(super) fn writer_holds(&self) -> Vec<RpcStoreWriterHold> {
+            let mut report: Vec<_> = self
+                .holds
+                .lock_recover()
+                .iter()
+                .map(|(&(method, site), sample)| RpcStoreWriterHold {
+                    method: method.to_owned(),
+                    site: site.to_string(),
+                    hold_us: sample.duration.percentiles(),
+                    max_us: sample.duration.max_us,
+                    total_us: sample.total_us,
+                })
+                .collect();
+            report.sort_by_key(|row| std::cmp::Reverse(row.max_us));
+            report
+        }
+
+        pub(crate) fn log_writer_holds(
+            &self,
+            policy: &eliot_core::SecretPolicy,
+            report: &RpcLatencyReport,
+        ) {
+            if self.log_holds {
+                crate::logging::record_writer_holds(policy, &report.store_writer_holds);
+            }
         }
     }
 }
-
+pub(crate) use writer::{
+    AdmissionCaller, CloudStop, CreatedArtifact, ManagerStart, PreparedInput, ProbeWrite,
+    RemovedInstance, RetentionWait, StallSubject, StallWrite, StoreAdmission, StoreChecks,
+    StoreLock,
+};
 pub(crate) mod command_submissions;
 
 struct StoreWait(Instant);

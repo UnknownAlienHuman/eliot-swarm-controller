@@ -174,7 +174,7 @@ pub(super) async fn resolve_send_config(
             "plugin host stopped before command resolution",
         ));
     };
-    let store = state.store.lock().await;
+    let store = state.store.readers().snapshot()?;
     store.send_effective_config(&command.id)
 }
 
@@ -194,24 +194,33 @@ pub(super) async fn resolve_commit_roots(actor: &AgentActorConfig) -> Result<Vec
             "plugin host stopped before workspace verification",
         )
     })?;
-    let store = state.store.lock().await;
-    let Some((original_branch, _)) = store.worktree_branch_base(workspace)? else {
+    let path = workspace.to_owned();
+    let id = agent.id.clone();
+    let generation = agent.generation;
+    let branches = crate::common::read_snapshot(&state.projection_readers, move |store| {
+        let workspace = &path;
+        let Some((original_branch, _)) = store.worktree_branch_base(workspace)? else {
+            return Ok(None);
+        };
+        if store
+            .worktree_commit_namespace_owner(workspace, &id, generation)?
+            .is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "workspace-write refused: managed checkout custody is unverified",
+            ));
+        }
+        let Some(branch) = store.worktree_ready_branch(workspace)? else {
+            // A ready, verified detached checkout has no branch to grant.
+            return Ok(None);
+        };
+        Ok(Some((branch, original_branch)))
+    })
+    .await?;
+    let Some((branch, original_branch)) = branches else {
         return Ok(Vec::new());
     };
-    if store
-        .worktree_commit_namespace_owner(workspace, &agent.id, agent.generation)?
-        .is_none()
-    {
-        return Err(Error::new(
-            ErrorCode::NativeNotDispatched,
-            "workspace-write refused: managed checkout custody is unverified",
-        ));
-    }
-    let Some(branch) = store.worktree_ready_branch(workspace)? else {
-        // A ready, verified detached checkout has no branch to grant.
-        return Ok(Vec::new());
-    };
-    drop(store);
     crate::work_truth::commit_roots(workspace, &branch, &original_branch).await
 }
 
@@ -238,7 +247,7 @@ pub(super) async fn resolve_resume_config(
             "plugin host stopped before command resolution",
         ));
     };
-    let store = state.store.lock().await;
+    let store = state.store.readers().snapshot()?;
     store
         .command_effective_config(
             &actor.start_command.id,

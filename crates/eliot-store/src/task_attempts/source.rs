@@ -63,26 +63,6 @@ pub(super) fn decode_wip(raw: &str) -> Result<TaskWip> {
     Ok(wip)
 }
 
-pub(super) fn stop_wip_json(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    proof: &TaskStopProof,
-    wip: Option<&TaskWip>,
-) -> Result<Option<String>> {
-    let expected = if matches!(proof, TaskStopProof::ProcessExited { .. }) {
-        wip_start_on(tx, scope)?.1
-    } else {
-        None
-    };
-    if expected.as_ref() != wip {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task WIP differs from its scanned plan",
-        ));
-    }
-    wip.map(encode_json).transpose()
-}
-
 pub(crate) fn require_task_source_scope_on(
     conn: &Connection,
     runtime: &CommandScope,
@@ -127,20 +107,21 @@ pub(super) fn task_terminal_outcome(
     scope: &CommandScope,
     runtime_id: &str,
     turn: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(i64, String)>> {
     // The native session binding is immutable for an Attempt. A promptless
     // resume can retain its exact turn while changing the Runtime start ID.
     Ok(db!(conn
         .query_row(
-            "SELECT json_extract(data,'$.outcome') FROM events
+            "SELECT seq,json_extract(data,'$.outcome') FROM events INDEXED BY events_task_turn_progress
          WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND kind='turn.completed'
+           AND family IN ('turn','message','tool','request')
            AND ((source IN ('runtime','native_readback') AND runtime_id IS NOT NULL)
                 OR (source='runtime_exit' AND runtime_id=?4))
            AND json_extract(data,'$.turn_id')=?5
            AND json_extract(data,'$.outcome') IN ('success','failure','interrupted')
          ORDER BY (source='runtime_exit'),seq DESC LIMIT 1",
             params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?,row.get(1)?)),
         )
         .optional()))
 }
@@ -182,10 +163,14 @@ pub(super) fn unproven_task_terminal_turn() -> Error {
     )
 }
 
-type TaskTurnBinding = (Option<String>, Option<String>, Option<String>);
+pub(super) type TaskTurnBinding = (Option<String>, Option<String>, Option<String>);
+type TerminalEvidence = (TaskTurnBinding, Option<(i64, String)>);
 
 /// Exit readback needs the admitted turn's identity even when its outcome is missing.
-fn task_admitted_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
+pub(super) fn task_admitted_turn_binding(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<TaskTurnBinding> {
     let (turn, state, runtime_id, possible_new_turn): (_, Option<String>, Option<String>, bool) =
         db!(conn.query_row(
             "SELECT c.turn_id,c.turn_start_state,
@@ -216,21 +201,31 @@ pub(super) fn task_terminal_turn_binding(
     conn: &Connection,
     scope: &CommandScope,
 ) -> Result<TaskTurnBinding> {
+    Ok(task_terminal_evidence(conn, scope)?.0)
+}
+
+pub(super) fn task_terminal_evidence(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<TerminalEvidence> {
     let (turn, state, runtime_id) = task_admitted_turn_binding(conn, scope)?;
-    if let Some(turn) = &turn {
+    let terminal = if let Some(turn) = &turn {
         let runtime_id = runtime_id
             .as_deref()
             .ok_or_else(unproven_task_terminal_turn)?;
-        if task_terminal_outcome(conn, scope, runtime_id, turn)?.is_none() {
-            return Err(unproven_task_terminal_turn());
-        }
+        Some(
+            task_terminal_outcome(conn, scope, runtime_id, turn)?
+                .ok_or_else(unproven_task_terminal_turn)?,
+        )
     } else if !matches!(
         state.as_deref(),
         None | Some("planned" | "refused" | "confirmed_absent")
     ) {
         return Err(unproven_task_terminal_turn());
-    }
-    Ok((turn, state, runtime_id))
+    } else {
+        None
+    };
+    Ok(((turn, state, runtime_id), terminal))
 }
 
 pub(super) fn last_task_terminal_turn_on(

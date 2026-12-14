@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 #[derive(Clone, Copy)]
 pub(super) struct StopDeadlines {
@@ -53,7 +54,7 @@ pub(super) async fn wait_for_stop_exit_proof(
     })?;
     let read_until = until + RPC_GRACE;
     let last = loop {
-        let proof = timeout_at(read_until, state.store.lock())
+        let proof = timeout_at(read_until, state.store.admission())
             .await
             .map_err(|_| {
                 Error::new(
@@ -342,7 +343,7 @@ impl PluginHost {
         let mut retry = true;
         loop {
             let snapshot = {
-                let store = self.state.store.lock().await;
+                let store = self.state.store.readers().snapshot()?;
                 if let Some(value) = store.replay_failed_custody_resolution(request)? {
                     return Ok(eliot_store::Change {
                         value,
@@ -379,13 +380,15 @@ impl PluginHost {
                     "failed custody observation did not return",
                 )
             })??;
-            let result = self.state.store.lock().await.resolve_failed_custody(
-                request,
-                &snapshot,
-                now_ms(),
-                #[cfg(windows)]
-                crate::platform::custody::recheck_failed_job,
-            );
+            // The startup gate excludes a new controlled Job. The Store
+            // transaction compares the exact retained generation and identities.
+            #[cfg(windows)]
+            crate::platform::custody::recheck_failed_job(&snapshot.retained)?;
+            let result = self
+                .state
+                .store
+                .resolve_failed_custody(request, &snapshot)
+                .await;
             if retry
                 && result
                     .as_ref()
@@ -408,7 +411,7 @@ impl PluginHost {
             ));
         }
         let snapshot = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.readers().snapshot()?;
             let snapshot = store.failed_generation_exit_snapshot(&agent.id, agent.generation)?;
             crate::platform::custody::require_local_namespace(
                 &store,
@@ -463,16 +466,12 @@ impl PluginHost {
                 "failed generation Job verification did not return",
             )
         })??;
+        crate::platform::custody::recheck_failed_job(&snapshot.retained)?;
         let events = self
             .state
             .store
-            .lock()
-            .await
-            .commit_failed_generation_job_exit(
-                &snapshot,
-                now_ms(),
-                crate::platform::custody::recheck_failed_job,
-            )?;
+            .commit_failed_generation_job_exit(&snapshot)
+            .await?;
         self.state.bus.publish(&events);
         Ok(())
     }
@@ -495,7 +494,7 @@ impl PluginHost {
             generation: agent.generation,
         };
         let (namespace, guard) = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.readers().snapshot()?;
             let current = store
                 .get_agent(&agent.id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "force-stop Agent was not found"))?;

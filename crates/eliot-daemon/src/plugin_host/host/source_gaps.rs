@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 impl PluginHost {
     pub(crate) fn take_late_batch_cause(&self, agent: &str, generation: i64) -> Option<String> {
@@ -158,7 +159,7 @@ pub(super) async fn record_source_gap(
     // Redaction changes only reason; immutable binding validation stays above.
     redact_source_gap(&mut gap, credentials)?;
     let (result, write_faulted, can_continue) = {
-        let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
+        let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
             Error::new(
                 ErrorCode::Busy,
                 "Store lock deadline elapsed for source.gap",
@@ -197,7 +198,7 @@ pub(super) async fn record_source_gap(
 }
 
 fn allow_compaction_gap(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     gap: &SourceGap,
     boundary: &eliot_core::CompactionGapBoundary,
 ) -> Result<bool> {

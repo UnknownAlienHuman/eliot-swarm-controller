@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::common::OrJsonError;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use tokio::sync::watch;
 
@@ -123,7 +124,7 @@ impl Router {
             let Some(binding) = self.qualified_resume_executable(agent, false).await? else {
                 return Ok(());
             };
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             self.check_command_admission_mode("stop")?;
             let admission = store.submit_harness_upgrade_stop(agent, &binding, now_ms())?;
             if let Some(admission) = &admission {
@@ -131,7 +132,7 @@ impl Router {
             }
             admission
         } else if agent.state == AgentState::Stopped {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             self.check_command_admission_mode("resume")?;
             let Some(resume_id) = store.pending_harness_upgrade_resume(agent)? else {
                 return Ok(());
@@ -172,27 +173,32 @@ impl Router {
         }
         self.maintain_harness_upgrades().await?;
         let now = now_ms();
-        let due = {
-            let mut store = self.inner.store.lock().await;
-            let released = store.release_interrupted_harness_checks(now)?;
-            if !released.is_empty() {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "harness.check_claim_released",
-                    &[("harness", released.join(",").as_str())],
-                    None,
-                );
-            }
-            for harness in eliot_core::api::harness::SUPPORTED_HARNESSES {
-                if let Some(candidate) = inventory.candidate(harness) {
-                    // A version change can restore a prior pass without running a check.
-                    let blocked = store.harness_check_blocks_automatic(harness)?;
-                    store.note_harness_installed(harness, candidate.version.as_deref(), now)?;
-                    if blocked && !store.harness_check_blocks_automatic(harness)? {
-                        self.signal_launch_wake();
-                    }
+        let released = self
+            .inner
+            .store
+            .release_interrupted_harness_checks(now)
+            .await?;
+        if !released.is_empty() {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "harness.check_claim_released",
+                &[("harness", released.join(",").as_str())],
+                None,
+            );
+        }
+        for harness in eliot_core::api::harness::SUPPORTED_HARNESSES {
+            if let Some(candidate) = inventory.candidate(harness) {
+                // A version change can restore a prior pass without running a check.
+                let mut store = self.inner.store.admission().await;
+                let blocked = store.harness_check_blocks_automatic(harness)?;
+                store.note_harness_installed(harness, candidate.version.as_deref(), now)?;
+                if blocked && !store.harness_check_blocks_automatic(harness)? {
+                    self.signal_launch_wake();
                 }
             }
+        }
+        let due = {
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(orphans) =
                 cleanup_scan.page(&store, available.min(eliot_core::HARNESS_CHECK_BATCH_LIMIT))?
             {
@@ -221,13 +227,12 @@ impl Router {
                 let reason = deferred.unwrap_or(eliot_core::NOT_CHECKED_NO_CHEAP_PROFILE);
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .defer_harness_check_profile(&harness, reason, now)?;
+                    .defer_harness_check_profile(&harness, reason, now)
+                    .await?;
                 continue;
             };
             let claimed = {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 if super::auth_login::supports_login(&harness)
                     && store.harness_auth_held(&harness)?
                 {
@@ -356,9 +361,7 @@ impl Router {
         let refusal = self
             .inner
             .store
-            .lock()
-            .await
-            .routing_refusal(profile, harness, snapshot, None)
+            .read(|reader| reader.routing_refusal(profile, harness, snapshot, None))
             .map_err(|error| (Box::new(error), "launch"))?;
         if let Some(error) = refusal
             && error.code == ErrorCode::ProviderHeld
@@ -411,21 +414,24 @@ impl Router {
     ) {
         self.note_harness_auth_required(harness, Some(error.code.as_str()))
             .await;
-        let result = self.inner.store.lock().await.record_harness_check_failure(
-            harness,
-            version,
-            profile,
-            eliot_store::HarnessCheckFailure {
-                step,
-                message: &check_error_text(error),
-                key: None,
-                quota: eliot_core::is_quota_refusal(error.code.as_str()),
-                preflight: true,
-                auth_pending: error.code == ErrorCode::AuthRequired
-                    && super::auth_login::supports_login(harness),
-            },
-            now_ms(),
-        );
+        let result = self
+            .inner
+            .store
+            .record_harness_check_failure(
+                harness,
+                version,
+                profile,
+                eliot_store::HarnessCheckFailure {
+                    step,
+                    message: &check_error_text(error),
+                    key: None,
+                    quota: eliot_core::is_quota_refusal(error.code.as_str()),
+                    preflight: true,
+                    auth_pending: error.code == ErrorCode::AuthRequired
+                        && super::auth_login::supports_login(harness),
+                },
+            )
+            .await;
         crate::logging::record(
             &self.secret_policy_snapshot(),
             "harness.check_preflight_deferred",
@@ -450,7 +456,7 @@ impl Router {
         let now = now_ms();
         match &result {
             Ok(()) => {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 if let Err(error) = store.record_harness_check_passed(
                     &work.harness,
                     &work.version,
@@ -516,21 +522,24 @@ impl Router {
                 && matches!(error.code.as_str(), "unsupported" | "native_protocol"));
         let key = (!quota && attributable)
             .then(|| json!([step, error.code, work.profile_digest]).to_string());
-        let record = self.inner.store.lock().await.record_harness_check_failure(
-            &work.harness,
-            &work.version,
-            &work.profile,
-            eliot_store::HarnessCheckFailure {
-                step,
-                message: &check_error_text(error),
-                key: key.as_deref(),
-                quota,
-                preflight: false,
-                auth_pending: error.code == ErrorCode::AuthRequired
-                    && super::auth_login::supports_login(&work.harness),
-            },
-            now_ms(),
-        );
+        let record = self
+            .inner
+            .store
+            .record_harness_check_failure(
+                &work.harness,
+                &work.version,
+                &work.profile,
+                eliot_store::HarnessCheckFailure {
+                    step,
+                    message: &check_error_text(error),
+                    key: key.as_deref(),
+                    quota,
+                    preflight: false,
+                    auth_pending: error.code == ErrorCode::AuthRequired
+                        && super::auth_login::supports_login(&work.harness),
+                },
+            )
+            .await;
         if let Err(record_error) = record {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
@@ -551,9 +560,7 @@ impl Router {
         };
         self.inner
             .store
-            .lock()
-            .await
-            .routing_refusal(&work.profile, &work.harness, &snapshot, None)
+            .read(|reader| reader.routing_refusal(&work.profile, &work.harness, &snapshot, None))
             .ok()
             .flatten()
             .is_some_and(|refusal| refusal.code == ErrorCode::ProviderHeld)
@@ -600,7 +607,9 @@ impl Router {
             )
         })?;
         let calls = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot().map_err(|error| {
+                CheckEnd::fail("turn_with_tool_call", error.code, *error.message)
+            })?;
             check_turn_verdict(&store, &turn, "turn_with_tool_call")?;
             store
                 .turn_tool_calls(&work.agent_id, turn.generation, &turn.turn_id)
@@ -667,15 +676,21 @@ impl Router {
                 "harness check resume left no provable turn outcome",
             )
         })?;
-        check_turn_verdict(&*self.inner.store.lock().await, &resumed, "resume")?;
+        let store = self
+            .inner
+            .store
+            .readers()
+            .snapshot()
+            .map_err(|error| CheckEnd::fail("resume", error.code, *error.message))?;
+        check_turn_verdict(&store, &resumed, "resume")?;
         Ok(())
     }
 
     /// The live check Agent, or a step failure when it disappeared.
     async fn check_agent(&self, agent_id: &str) -> CheckResult<Agent> {
-        let store = self.inner.store.lock().await;
-        store
-            .get_agent(agent_id)
+        self.inner
+            .store
+            .read(|store| store.get_agent(agent_id))
             .map_err(|error| CheckEnd::fail("launch", error.code, *error.message))
             .and_then(|agent| {
                 agent.ok_or_else(|| {
@@ -755,7 +770,9 @@ impl Router {
                 ));
             }
             let live = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot().map_err(|error| {
+                    CheckEnd::fail("turn_with_tool_call", error.code, *error.message)
+                })?;
                 let agent = store
                     .get_agent(&work.agent_id)
                     .map_err(|error| {
@@ -860,7 +877,12 @@ impl Router {
             let _ = *progress.borrow_and_update();
             let marks = self.wait_unknown_marks().await;
             let readback = {
-                let store = self.inner.store.lock().await;
+                let store = self
+                    .inner
+                    .store
+                    .readers()
+                    .snapshot()
+                    .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
                 let Some(command) = store
                     .get_command(command_id)
                     .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?
@@ -1004,7 +1026,7 @@ impl Router {
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let current = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.get_agent(agent_id)?
         };
         let Some(agent) = current else {
@@ -1045,8 +1067,8 @@ impl Router {
         let agent = required_text(&params, "agent")?;
         let deadline = tokio::time::Instant::now() + CHECK_CLEANUP_WAIT;
         loop {
-            let inspected = {
-                let mut store = self.inner.store.lock().await;
+            {
+                let mut store = self.inner.store.admission().await;
                 if let Some(current) = store.get_agent(agent)?
                     && current.is_harness_check()
                     && current.state.is_terminal()
@@ -1064,8 +1086,8 @@ impl Router {
                     )?;
                     self.publish_locked(&closed);
                 }
-                self.inspect_agent_delete_locked(&mut store, id, agent, None)
-            };
+            }
+            let inspected = self.inspect_agent_delete(id, agent, None).await;
             match inspected {
                 Ok(_) => break,
                 Err(error)

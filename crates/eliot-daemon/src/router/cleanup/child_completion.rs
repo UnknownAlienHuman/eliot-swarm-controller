@@ -1,6 +1,7 @@
 //! Direct-child completion handling in the existing K69 sweep.
 
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_store::{ChildCleanupJob, ChildCleanupOutcome, ChildCleanupState};
 
@@ -23,8 +24,8 @@ impl Router {
                         failure.get_or_insert(error);
                     }
                 }
-                store = self.inner.store.lock(), if more => {
-                    match store.child_cleanup_due(now, after.as_ref(), MAX_CLEANUP_ITEMS) {
+                () = tokio::task::yield_now(), if more => {
+                    match self.inner.store.read(|store| store.child_cleanup_due(now, after.as_ref(), MAX_CLEANUP_ITEMS)) {
                         Ok(jobs) => {
                             more = jobs.len() == MAX_CLEANUP_ITEMS;
                             after = jobs.last().cloned();
@@ -48,19 +49,21 @@ impl Router {
         let mut job = self
             .inner
             .store
-            .lock()
-            .await
-            .reserve_child_cleanup_ids(&job.child, job.child_generation)?;
+            .reserve_child_cleanup_ids(&job.child, job.child_generation)
+            .await?;
         if job.state == ChildCleanupState::Pending {
             match self.clean_completed_child_worktree(&job).await {
                 Ok(()) => {
-                    self.inner.store.lock().await.finish_child_cleanup(
-                        &job.child,
-                        job.child_generation,
-                        ChildCleanupOutcome::Removed,
-                        "removed",
-                        None,
-                    )?;
+                    self.inner
+                        .store
+                        .finish_child_cleanup(
+                            &job.child,
+                            job.child_generation,
+                            ChildCleanupOutcome::Removed,
+                            "removed",
+                            None,
+                        )
+                        .await?;
                     return Ok(());
                 }
                 Err(error) if error.code == ErrorCode::Interrupted => return Err(error),
@@ -82,13 +85,16 @@ impl Router {
                         self.secret_policy_snapshot()
                             .redact_bounded(&error.message, 512),
                     );
-                    self.inner.store.lock().await.finish_child_cleanup(
-                        &job.child,
-                        job.child_generation,
-                        ChildCleanupOutcome::Kept,
-                        &job.reason,
-                        job.detail.as_deref(),
-                    )?;
+                    self.inner
+                        .store
+                        .finish_child_cleanup(
+                            &job.child,
+                            job.child_generation,
+                            ChildCleanupOutcome::Kept,
+                            &job.reason,
+                            job.detail.as_deref(),
+                        )
+                        .await?;
                 }
             }
         }
@@ -115,17 +121,20 @@ impl Router {
     }
 
     async fn defer_child_cleanup(&self, job: &ChildCleanupJob, reason: &str) -> Result<()> {
-        self.inner.store.lock().await.retry_child_cleanup_after(
-            &job.child,
-            job.child_generation,
-            now_ms().saturating_add(CHILD_CLEANUP_RECHECK_MS),
-            reason,
-        )
+        self.inner
+            .store
+            .retry_child_cleanup_after(
+                &job.child,
+                job.child_generation,
+                now_ms().saturating_add(CHILD_CLEANUP_RECHECK_MS),
+                reason,
+            )
+            .await
     }
 
     async fn clean_completed_child_worktree(&self, job: &ChildCleanupJob) -> Result<()> {
         let (child, workspace) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.verify_child_cleanup_manager(job)?;
             let child = store
                 .get_agent(&job.child)?
@@ -168,17 +177,13 @@ impl Router {
         let mut artifact = self
             .inner
             .store
-            .lock()
-            .await
-            .known_artifact_path(&workspace.worktree_path)?;
+            .read(|snapshot| snapshot.known_artifact_path(&workspace.worktree_path))?;
         if artifact.is_none() {
             self.record_agent_artifacts(&child).await?;
             artifact = self
                 .inner
                 .store
-                .lock()
-                .await
-                .known_artifact_path(&workspace.worktree_path)?;
+                .read(|snapshot| snapshot.known_artifact_path(&workspace.worktree_path))?;
         }
         let artifact = artifact.ok_or_else(|| {
             Error::new(
@@ -213,9 +218,7 @@ impl Router {
         if let Some(reason) = self
             .inner
             .store
-            .lock()
-            .await
-            .retirement_plan_gate(&artifact)?
+            .read(|snapshot| snapshot.retirement_plan_gate(&artifact))?
         {
             return Err(Error::new(
                 reason,
@@ -237,7 +240,10 @@ impl Router {
             artifacts: None,
             delete_remote: false,
         };
-        let existing = self.inner.store.lock().await.cleanup_plan("owner", plan_id);
+        let existing = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.cleanup_plan("owner", plan_id));
         match existing {
             Ok(_) => {}
             Err(error) if error.code == ErrorCode::NotFound => {
@@ -272,16 +278,12 @@ impl Router {
                     truncated: false,
                     continuation: None,
                 };
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .retain_cleanup_plan("owner", &plan, now_ms())?;
+                self.inner.store.retain_cleanup_plan("owner", &plan).await?;
             }
             Err(error) => return Err(error),
         }
         let (plan, mut response, attempt) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             store.verify_child_cleanup_manager(job)?;
             store.begin_cleanup_apply("owner", &apply, now_ms(), false)?
         };
@@ -333,7 +335,7 @@ impl Router {
             ));
         }
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let child = store
                 .get_agent(&job.child)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "child missing"))?;
@@ -366,9 +368,8 @@ impl Router {
         let job = self
             .inner
             .store
-            .lock()
-            .await
-            .reserve_child_cleanup_ids(&job.child, job.child_generation)?;
+            .reserve_child_cleanup_ids(&job.child, job.child_generation)
+            .await?;
         let request = MailSendRequest {
             id: child_cleanup_id(&job.notice_id)?.to_owned(),
             to: vec![job.parent.clone()],
@@ -385,7 +386,7 @@ impl Router {
             reply_to_delivery: None,
         };
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let parent = store.get_agent(&job.parent)?;
             let child = store.get_agent(&job.child)?;
             let in_scope = parent.is_some_and(|agent| agent.generation == job.parent_generation)
@@ -404,9 +405,8 @@ impl Router {
         self.mail_send_finish(&request, change).await?;
         self.inner
             .store
-            .lock()
-            .await
             .mark_child_cleanup_notice_delivered(&job.child, job.child_generation)
+            .await
     }
 }
 

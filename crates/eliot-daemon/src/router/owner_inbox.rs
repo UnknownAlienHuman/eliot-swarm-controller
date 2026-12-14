@@ -2,6 +2,7 @@ use super::{
     DispatchTarget, Principal, Router, SubmissionContext, registered_method, require_owner,
 };
 use super::{RpcParams, RpcReply};
+use crate::rpc_latency::StoreChecks as _;
 use crate::rpc_latency::command_submissions::{OWNER_DECISION, OwnerDecisionBinding};
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -123,12 +124,15 @@ impl Router {
         }
         let request: OwnerDecideRequest = params.decode()?;
         request.validate()?;
-        let admission = self.inner.store.lock().await.admit_owner_decision(
-            &request,
-            ulid::Ulid::generate().to_string(),
-            super::now_ms(),
-            &self.confirmed_stuck(),
-        )?;
+        let admission = self
+            .inner
+            .store
+            .admit_owner_decision(
+                &request,
+                ulid::Ulid::generate().to_string(),
+                &self.confirmed_stuck(),
+            )
+            .await?;
         let (id, mut action) = match admission {
             OwnerDecisionAdmission::Action { id, action } => (id, action),
             OwnerDecisionAdmission::Snoozed => return decision_reply(true, None),
@@ -263,9 +267,8 @@ impl Router {
         };
         self.inner
             .store
-            .lock()
+            .settle_work_commit(&request, &item, &proof)
             .await
-            .settle_work_commit(&request, &item, &proof, super::now_ms())
     }
 
     pub(super) async fn sweep_liveness(&self) -> Result<StuckStates> {
@@ -278,9 +281,8 @@ impl Router {
         if !sweep.retired_snoozes.is_empty() {
             self.inner
                 .store
-                .lock()
-                .await
-                .prune_owner_inbox_snoozes(&sweep.retired_snoozes, super::now_ms())?;
+                .prune_owner_inbox_snoozes(&sweep.retired_snoozes)
+                .await?;
         }
         Ok(sweep.candidates)
     }
@@ -328,7 +330,7 @@ impl Router {
 
     async fn notify_stuck_command(&self, subject: &str, id: &str, reason: &str) -> Result<()> {
         let (request, change) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let Some(command) = store.get_command(id)? else {
                 return Ok(());
             };

@@ -23,7 +23,6 @@ use std::{
 use toml::de::{DeTable, Deserializer};
 
 const HISTORY_LIMIT: usize = 100;
-pub(super) static SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsAuthor {
@@ -232,16 +231,12 @@ pub(super) fn project_source_sections(source: &str, sections: &[&str]) -> String
     project_source_blocks(&split_blocks(source), sections)
 }
 
-/// Publish only the Store-owned sections using the existing settings file lock
-/// and replacement path. Repeating this after a lost reply exports the head.
+/// The live caller holds settings publication. Startup owns the daemon lock.
 pub(crate) fn export_extension_config(
     data_root: &Path,
     definition: &core::api::ExtensionConfig,
 ) -> core::Result<()> {
     use eliot_core::api::EXTENSION_CONFIG_SECTIONS;
-    let _guard = SETTINGS_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let original = read_config_source(data_root)?;
     let source = original.as_deref().unwrap_or_default();
     let blocks = split_blocks(source);
@@ -681,16 +676,13 @@ pub(crate) fn read_snapshot(
     })
 }
 
-pub(crate) fn save(
+pub(crate) async fn save(
     data_root: &Path,
-    store: &mut Store,
+    store: &crate::rpc_latency::StoreLock,
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
     projects: Option<&ResolvedProjects>,
 ) -> core::Result<(SettingsSaveResponse, Vec<core::Event>)> {
-    let _guard = SETTINGS_SAVE_LOCK
-        .lock()
-        .map_err(|_| core::Error::new(ErrorCode::Internal, "settings save lock poisoned"))?;
     if request.sections.contains_key(&SettingsSection::Projects)
         && projects.is_none_or(|projects| projects.source_revision != request.expected_revision)
     {
@@ -726,16 +718,17 @@ pub(crate) fn save(
             .into_iter()
             .map(|row| (row.id, row.path))
             .collect();
-        for row in store.list_project_registrations("owner", None, 1_000)? {
+        let reader = store.readers().snapshot()?;
+        for row in reader.list_project_registrations("owner", None, 1_000)? {
             previous.insert(row.id, row.checkout);
         }
         for (id, path) in previous {
             if !retained.contains(id.as_str()) {
-                require_project_unused(store, &id, &path)?;
+                require_project_unused(&reader, &id, &path)?;
             }
         }
     }
-    let reply = save_internal_locked(
+    let reply = save_internal(
         data_root,
         store,
         request.expected_revision.as_deref(),
@@ -743,7 +736,8 @@ pub(crate) fn save(
         SettingsAuthor::Owner(request.client),
         request.dry_run,
         policy,
-    )?;
+    )
+    .await?;
     let mut events = Vec::new();
     if reply.saved && reply.changed_sections.contains(&SettingsSection::Projects) {
         let projects = projects.expect("project settings were resolved before publication");
@@ -755,7 +749,7 @@ pub(crate) fn save(
                 "project settings source changed before registration reconciliation; read settings before retrying",
             ));
         }
-        let change = store.reconcile_project_registrations("owner", &projects.inputs, crate::common::now_ms())
+        let change = store.reconcile_project_registrations("owner", &projects.inputs).await
             .map_err(|_| core::Error::new(ErrorCode::Unknown, "project settings were saved but Store registration reconciliation is uncertain; read settings and projects before retrying"))?;
         events = change.events;
     }
@@ -763,7 +757,7 @@ pub(crate) fn save(
 }
 
 /// Reuse the complete Store usage fence for both settings removal and cleanup.
-/// Callers hold the Store lock through settings publication.
+/// Callers hold the settings publication gate through removal.
 pub(crate) fn require_project_unused(store: &Store, id: &str, path: &str) -> core::Result<()> {
     let registration = store.get_project_registration("owner", id)?;
     let checkout = registration
@@ -784,45 +778,17 @@ pub(crate) struct ResolvedProjects {
     pub inputs: Vec<eliot_store::ProjectRegistrationInput>,
 }
 
-/// Internal writer used by authenticated Owner RPCs and machine bootstrap.
-/// The author and dry-run state are not caller-controlled on this path.
-pub(crate) fn save_internal(
-    data_root: &Path,
-    store: &mut Store,
-    expected_revision: Option<&str>,
-    sections: &BTreeMap<SettingsSection, JsonValue>,
-    author: SettingsAuthor,
-    dry_run: bool,
-    policy: &SecretPolicy,
-) -> core::Result<SettingsSaveResponse> {
-    let _guard = SETTINGS_SAVE_LOCK
-        .lock()
-        .map_err(|_| core::Error::new(ErrorCode::Internal, "settings save lock poisoned"))?;
-    save_internal_locked(
-        data_root,
-        store,
-        expected_revision,
-        sections,
-        author,
-        dry_run,
-        policy,
-    )
-}
-
 /// Publish an Owner cleanup through the same settings writer and revoke
 /// exactly the removed registrations. Unselected paths may also be missing.
-pub(crate) fn remove_stale_projects(
+pub(crate) async fn remove_stale_projects(
     data_root: &Path,
-    store: &mut Store,
+    store: &crate::rpc_latency::StoreLock,
     revision: &str,
     projects: JsonMap<String, JsonValue>,
     removed: &[String],
     policy: &SecretPolicy,
 ) -> core::Result<()> {
-    let _guard = SETTINGS_SAVE_LOCK
-        .lock()
-        .map_err(|_| core::Error::new(ErrorCode::Internal, "settings save lock poisoned"))?;
-    let reply = save_internal_locked(
+    let reply = save_internal(
         data_root,
         store,
         Some(revision),
@@ -830,7 +796,8 @@ pub(crate) fn remove_stale_projects(
         SettingsAuthor::ProjectCleanup,
         false,
         policy,
-    )?;
+    )
+    .await?;
     if !reply.saved
         || current_revision(data_root).map_err(|_| {
             core::Error::new(
@@ -844,17 +811,20 @@ pub(crate) fn remove_stale_projects(
             "project cleanup publication could not be confirmed",
         ));
     }
-    store.remove_project_registrations(removed).map_err(|_| {
-        core::Error::new(
-            ErrorCode::Unknown,
-            "project settings were saved but Store reconciliation is uncertain",
-        )
-    })
+    store
+        .remove_project_registrations(removed)
+        .await
+        .map_err(|_| {
+            core::Error::new(
+                ErrorCode::Unknown,
+                "project settings were saved but Store reconciliation is uncertain",
+            )
+        })
 }
 
-fn save_internal_locked(
+pub(crate) async fn save_internal(
     data_root: &Path,
-    store: &mut Store,
+    store: &crate::rpc_latency::StoreLock,
     expected_revision: Option<&str>,
     sections: &BTreeMap<SettingsSection, JsonValue>,
     author: SettingsAuthor,
@@ -880,10 +850,12 @@ fn save_internal_locked(
     if !dry_run && !changed_sections.is_empty() {
         // Settle any earlier exact file publication before planning from the
         // current accepted routes revision.
-        store.reconcile_settings_history(current_revision.as_deref())?;
+        store
+            .reconcile_settings_history(current_revision.as_deref())
+            .await?;
     }
     let routes = if changed_sections.contains(&SettingsSection::Profiles) {
-        plan_profile_routes(store, original, &candidate, policy)?
+        store.read(|reader| plan_profile_routes(reader, original, &candidate, policy))?
     } else {
         None
     };
@@ -908,6 +880,7 @@ fn save_internal_locked(
         restart,
         author,
     )
+    .await
 }
 
 fn plan_profile_routes(
@@ -1170,15 +1143,15 @@ pub(crate) fn owner_rules_for_delivery(
     ))
 }
 
-/// Shared file publication and history path. Caller holds `SETTINGS_SAVE_LOCK`.
+/// The caller holds the settings publication gate across both history writes.
 struct SettingsPublication<'a> {
     source: &'a str,
     routes: Option<SettingsRouteUpdate>,
 }
 
-fn commit_candidate_locked(
+async fn commit_candidate_locked(
     data_root: &Path,
-    store: &mut Store,
+    store: &crate::rpc_latency::StoreLock,
     original: Option<&str>,
     publication: SettingsPublication<'_>,
     changed_sections: Vec<SettingsSection>,
@@ -1197,14 +1170,15 @@ fn commit_candidate_locked(
         ));
     }
     let new_revision = profiles_edit::revision_of(candidate);
-    let history_revision = store.prepare_settings_history(
-        previous_revision.as_deref(),
-        &new_revision,
-        &changed_sections,
-        author.as_str(),
-        crate::common::now_ms(),
-        routes,
-    )?;
+    let history_revision = store
+        .prepare_settings_history(
+            previous_revision.as_deref(),
+            &new_revision,
+            &changed_sections,
+            author.as_str(),
+            routes,
+        )
+        .await?;
     if let Err(error) = crate::platform::data_dir::replace_private_file(
         data_root,
         "config.toml",
@@ -1221,6 +1195,7 @@ fn commit_candidate_locked(
         };
         if store
             .settle_settings_history(history_revision, status)
+            .await
             .is_err()
             || status != SettingsHistoryStatus::NotApplied
         {
@@ -1233,6 +1208,7 @@ fn commit_candidate_locked(
     }
     if store
         .settle_settings_history(history_revision, SettingsHistoryStatus::Applied)
+        .await
         .is_err()
     {
         return Err(core::Error::new(

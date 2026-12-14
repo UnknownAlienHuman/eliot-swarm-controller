@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 
 impl Router {
@@ -21,7 +22,7 @@ impl Router {
             return Ok(());
         };
         let admission = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }

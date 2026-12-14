@@ -479,7 +479,7 @@ impl PluginHost {
         let is_resume = source_state.is_some();
         let caps = HarnessCapabilities::of(&agent.harness);
         let (overlay, rules_receipt) = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.readers().snapshot()?;
             let overlay = if is_resume && caps.resume_config {
                 store.get_agent_config_current(&agent.id, agent.generation)?
             } else {

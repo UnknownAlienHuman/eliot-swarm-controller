@@ -12,7 +12,7 @@ impl Router {
         let source_state = if kind == UpdateProbeKind::Resume {
             validate_retained_resume_subject(&agent)?;
             let mut snapshot = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 retained_resume_source(&store, &agent)?
             };
             self.redact_native_value(&mut snapshot);

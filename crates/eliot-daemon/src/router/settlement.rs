@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 pub(crate) enum SettlementPayload {
     Native(Option<Value>),
@@ -45,25 +46,13 @@ impl Router {
             .unwrap_or("store_settlement_failed")
             .to_owned();
         let (result, write_faulted) = {
-            let mut store = self.inner.store.lock().await;
-            // A source batch may have settled this command after the error
-            // handler's initial read. Retain that outcome under the writer lock.
-            let result = match store.get_command(id) {
-                Ok(Some(command)) if command.state.is_terminal() => Ok(eliot_store::Change {
-                    value: command,
-                    events: Vec::new(),
-                }),
-                Ok(_) => store.settle(id, state, outcome, now_ms()),
-                Err(error) => Err(error),
-            };
+            let mut store = self.inner.store.admission().await;
+            let result = store.settle_pending(id, state, outcome);
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
             (result, store.is_write_faulted())
         };
-        if let Ok(change) = &result
-            && !change.events.is_empty()
-        {}
         self.finish_settlement(id, result, write_faulted, &persistence_cause, true)
             .await
     }
@@ -81,7 +70,7 @@ impl Router {
         let outcome_budget = MAX_EVENT_BYTES.saturating_sub(overhead);
         crate::redaction::bound_outcome_diagnostics(&mut outcome, outcome_budget);
         let (result, write_faulted) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let result = store.settle_stop_after_proven_exit(id, outcome, now_ms());
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
@@ -132,7 +121,7 @@ impl Router {
 
     async fn forget_token_if_revoked(&self, agent: &str, generation: i64) {
         let token = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.admission().await;
             store.get_agent_token(agent, generation)
         };
         if matches!(token, Ok(None)) {
@@ -156,7 +145,7 @@ impl Router {
     }
 
     pub(crate) async fn note_unknown_if_uncertain(&self, id: &str, cause: &str) {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.admission().await;
         match store.get_command(id) {
             Ok(Some(command))
                 if matches!(
@@ -176,8 +165,9 @@ impl Router {
         if ids.is_empty() {
             return;
         }
-        let store = self.inner.store.lock().await;
-        self.clear_terminal_unknowns_on(&store, &mut ids);
+        if let Ok(store) = self.inner.store.readers().snapshot() {
+            self.clear_terminal_unknowns_on(&store, &mut ids);
+        }
     }
 
     pub(super) fn clear_terminal_unknowns_on(

@@ -3,6 +3,7 @@ use super::discovery::{
     TaggedWorktreeCache, WorktreeCacheWalk, measure_tagged_cache, prepare_tagged_cache,
 };
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use crate::workspace_git::{CacheGitCheck, WorkspaceGit};
 use eliot_core::{ExecutionScope, WorkspacePreparation};
 use eliot_store::{Store, TaskWorkspaceCustodyRow};
@@ -50,7 +51,7 @@ impl Workspace {
         }
     }
 
-    fn quiescent(&self, store: &Store) -> Result<bool> {
+    fn quiescent(&self, store: &impl crate::rpc_latency::StoreChecks) -> Result<bool> {
         match self {
             Self::Agent(workspace) => store.agent_cache_workspace_quiescent(workspace),
             Self::Task(row) => store.task_cache_workspace_quiescent(row),
@@ -134,7 +135,7 @@ impl Router {
     ) -> Result<CleanupPlan> {
         let (binding, cursor) = stopped_worktree_cursor(request)?;
         let (rows, more) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let (rows, more) = store.stopped_workspaces_page(
                 cursor.as_deref(),
                 request.project.as_deref(),
@@ -418,15 +419,15 @@ impl Router {
         let mut pending = futures_util::stream::FuturesUnordered::new();
         while (more || !pending.is_empty()) && Instant::now() < deadline {
             tokio::select! {
-                store = self.inner.store.lock(), if more => {
+                () = tokio::task::yield_now(), if more => {
                     self.check_cleanup_worker_shutdown()?;
-                    let (rows, _, remaining) = store.list_managed_workspaces(after.as_deref(), MAX_CLEANUP_ITEMS)?;
+                    let (rows, _, remaining) = self.inner.store.read(|store| store.list_managed_workspaces(after.as_deref(), MAX_CLEANUP_ITEMS))?;
                     more = remaining && !rows.is_empty();
                     after = rows.last().map(|row| row.agent.clone());
                     for row in rows {
                         pending.push(async move {
                             let mut found = Vec::new();
-                            let quiescent = self.inner.store.lock().await.agent_cache_workspace_quiescent(&row)?;
+                            let quiescent = self.inner.store.read(|store| store.agent_cache_workspace_quiescent(&row))?;
                             if quiescent
                                 && let Some(scan) = self.start_cache_scan(Workspace::Agent(Box::new(row))).await?
                                 && crate::platform::windows::disk_volume_serial(&scan.binding.root).ok() == Some(volume)
@@ -556,8 +557,11 @@ impl Router {
             {
                 self.signal_launch_wake();
             }
-            let mut store = self.inner.store.lock().await;
-            let event = store.record_automatic_cache_cleanup(&items, now_ms())?;
+            let event = self
+                .inner
+                .store
+                .record_automatic_cache_cleanup(&items)
+                .await?;
             self.publish_locked(&[event]);
         }
         Ok(())
@@ -571,9 +575,7 @@ impl Router {
         let Some(creation_identity) = self
             .inner
             .store
-            .lock()
-            .await
-            .worktree_cache_identity(&scope, source)?
+            .read(|snapshot| snapshot.worktree_cache_identity(&scope, source))?
         else {
             return Ok(None);
         };
@@ -610,7 +612,10 @@ impl Router {
     async fn run_cache_slice(&self, pass: &mut CachePass, project: Option<&str>) -> Result<bool> {
         let deadline = Instant::now() + SCAN_BUDGET;
         if pass.active.is_empty() {
-            let workspaces = pass.next_workspaces(&*self.inner.store.lock().await, project)?;
+            let workspaces = self
+                .inner
+                .store
+                .read(|reader| pass.next_workspaces(reader, project))?;
             if workspaces.is_empty() {
                 return Ok(true);
             }
@@ -621,10 +626,10 @@ impl Router {
         }
         let scans =
             futures_util::future::try_join_all(pass.active.drain(..).map(|scan| async move {
-                if !scan
-                    .binding
-                    .workspace
-                    .quiescent(&*self.inner.store.lock().await)?
+                if !self
+                    .inner
+                    .store
+                    .read(|reader| scan.binding.workspace.quiescent(reader))?
                 {
                     return Ok(None);
                 }
@@ -737,7 +742,7 @@ impl Router {
             return Ok(None);
         }
         let reservation = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.admission().await;
             self.check_cleanup_worker_shutdown()?;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
                 || !scan.workspace.quiescent(&store)?

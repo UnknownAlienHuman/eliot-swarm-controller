@@ -266,7 +266,7 @@ impl Router {
     /// identity or `final_text` excerpt. Synchronous, so a caller can keep
     /// the same guard through a write that depends on the authorization.
     pub(super) fn wait_snapshot_locked(
-        store: &eliot_store::Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         request: &SwarmWaitRequest,
         principal: &Principal,
         mailbox: Option<&str>,

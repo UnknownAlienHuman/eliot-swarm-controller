@@ -1,9 +1,8 @@
 //! Reclamation of Runtime scratch and retirement of covered journal chains.
 use super::*;
 use crate::{
-    common::now_ms,
     platform::data_dir::{OperatorLock, lock_retention},
-    rpc_latency::{StoreGuard, StoreHandle},
+    rpc_latency::{RetentionWait, StoreHandle},
 };
 use eliot_core::api::OwnerWait;
 use eliot_core::{AttemptStatus, CommandScope, ExecutionScope};
@@ -147,6 +146,33 @@ pub(crate) struct RuntimeRetention {
     temp_failures: BTreeSet<String>,
 }
 
+struct RetentionStore<'a> {
+    readers: ProjectionReaders,
+    writer: &'a StoreHandle,
+}
+
+impl RetentionStore<'_> {
+    fn wait_matches(&self, name: &str, wait: Option<&OwnerWait>) -> Result<bool> {
+        self.readers
+            .read(|store| store.runtime_retention_wait_matches(name, wait))
+    }
+
+    fn sync_wait(&self, name: &str, wait: Option<&OwnerWait>) -> Result<()> {
+        if self.wait_matches(name, wait)? {
+            return Ok(());
+        }
+        tokio::runtime::Handle::current()
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.writer.apply(RetentionWait(name, wait)),
+                )
+                .await
+            })
+            .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))?
+    }
+}
+
 pub(crate) fn sweep_runtime_retention(
     root: &Path,
     store: &StoreHandle,
@@ -165,6 +191,10 @@ pub(crate) fn sweep_runtime_retention(
     // Discovery only selects candidates. Recheck custody under a fresh transition
     // lock for each unit, leaving the operator free between removals.
     let entries = retention_entries(&plugins, retention.after.as_deref())?;
+    let store = &RetentionStore {
+        readers: ProjectionReaders::new(root.join("eliot.db")),
+        writer: store,
+    };
     #[cfg(windows)]
     sweep_runtime_temps(
         root,
@@ -205,7 +235,7 @@ pub(crate) fn sweep_runtime_retention(
 fn sweep_runtime_temps(
     root: &Path,
     plugins: &Path,
-    store: &StoreHandle,
+    store: &RetentionStore<'_>,
     mut temps: BTreeSet<String>,
     previous_failures: &mut BTreeSet<String>,
     policy: &eliot_core::SecretPolicy,
@@ -233,7 +263,7 @@ fn sweep_runtime_temps(
 
 #[cfg(windows)]
 fn report_temp_failure(
-    store: &StoreHandle,
+    store: &RetentionStore<'_>,
     policy: &eliot_core::SecretPolicy,
     name: &str,
     record: Option<&RuntimeTemp>,
@@ -285,9 +315,7 @@ fn report_temp_failure(
             next_at_ms: None,
             owner_action: None,
         };
-        if let Err(error) = retention_writer(store).and_then(|mut writer| {
-            writer.sync_runtime_retention_wait(&marker, Some(&wait), now_ms())
-        }) {
+        if let Err(error) = store.sync_wait(&marker, Some(&wait)) {
             log(&error);
         }
     }
@@ -298,7 +326,7 @@ fn settle_runtime_temp(
     root: &Path,
     plugins: &Path,
     name: &str,
-    store: &StoreHandle,
+    store: &RetentionStore<'_>,
     observed: &mut Option<RuntimeTemp>,
 ) -> Result<()> {
     // Yield to a draining update before opening the temp record.
@@ -308,19 +336,15 @@ fn settle_runtime_temp(
         return Ok(());
     };
     let record = observed.insert(record);
-    let writer = match retention_writer(store) {
-        Ok(writer) => writer,
-        Err(error) if error.code == ErrorCode::Busy => return Ok(()),
-        Err(error) => return Err(error),
-    };
     // Verify custody and the marker together before any disposition.
     let _operator = lock_retention(root)?;
-    if !runtime_temp_is_closed(&writer, &record.binding, name)?
+    if !store
+        .readers
+        .read(|snapshot| runtime_temp_is_closed(snapshot, &record.binding, name))?
         || !read_runtime_temp(&parent, name)?.is_some_and(|(_, current)| current == bytes)
     {
         return Ok(());
     }
-    drop(writer);
     // Yield to a waiting update without dropping the operator lock mid-walk.
     // A partial removal leaves the byte-checked marker for the next sweep.
     let data = crate::platform::data_dir::DataDir::open_existing(root)?;
@@ -333,11 +357,12 @@ fn settle_runtime_temp(
     // Do not wait under the operator lock. Leave the marker discoverable
     // until any scratch notice (distinct from the journal wait) is closed.
     let marker = format!("{name}{TEMP_RECORD_SUFFIX}");
-    let Ok(mut writer) = store.try_lock() else {
-        return Ok(());
-    };
-    writer.sync_runtime_retention_wait(&marker, None, now_ms())?;
-    drop(writer);
+    if !store.wait_matches(&marker, None)? {
+        let Ok(result) = store.writer.try_apply(RetentionWait(&marker, None)) else {
+            return Ok(());
+        };
+        result?;
+    }
     parent.remove_file(&marker, &bytes)
 }
 
@@ -398,7 +423,7 @@ fn settle_journal_retention(
     plugins: &Path,
     name: &str,
     last_part: Option<u64>,
-    store: &StoreHandle,
+    store: &RetentionStore<'_>,
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
 ) -> Result<()> {
@@ -422,16 +447,7 @@ fn settle_journal_retention(
         }
         Err(_) => return Ok(()),
     };
-    if let Ok(mut store) = retention_writer(store) {
-        store.sync_runtime_retention_wait(name, Some(&wait), now_ms())?;
-    }
-    Ok(())
-}
-
-fn retention_writer(store: &StoreHandle) -> Result<StoreGuard<'_>> {
-    tokio::runtime::Handle::current()
-        .block_on(async { tokio::time::timeout(Duration::from_secs(2), store.lock()).await })
-        .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))
+    store.sync_wait(name, Some(&wait))
 }
 
 #[derive(Default)]
@@ -593,7 +609,7 @@ fn retire_chain(
     plugins: &Path,
     name: &str,
     last_part: Option<u64>,
-    writer: &StoreHandle,
+    store: &RetentionStore<'_>,
 ) -> Result<()> {
     // Do not start a new proof during an update. This probe grants no
     // authority to mutate; every append and retirement enters separately.
@@ -611,12 +627,10 @@ fn retire_chain(
     let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let existing = read_receipt(plugins, name)?;
     let resuming = existing.is_some();
-    let coverage = {
-        let _store = retention_writer(writer)?;
-        restore_points(root)?
-    };
-    let enter = |expected: Option<&RetirementReceipt>| {
-        let operator = lock_retention(root)?;
+    // Discovery grants no custody. Compare both files of every restore point
+    // again under the operator lock before each ACK or retirement.
+    let coverage = restore_points(root)?;
+    let recheck_files = |expected: Option<&RetirementReceipt>| {
         // Publishing or replacing a sealed image need not change SQLite.
         if restore_points(root)? != coverage
             || existing_store_file(&plugins.join(format!("{name}.quarantine")))?
@@ -627,7 +641,7 @@ fn retire_chain(
                 "Runtime retirement custody changed during proof",
             ));
         }
-        Ok(operator)
+        Ok(())
     };
     let (receipt, live) = if let Some(receipt) = existing {
         for id in coverage.keys() {
@@ -640,7 +654,7 @@ fn retire_chain(
         let hashes = (0..=last_part)
             .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
             .collect::<Result<_>>()?;
-        let readers = ProjectionReaders::new(root.join("eliot.db"));
+        let readers = &store.readers;
         // Reject uncovered chains before reading full backup images. Keep the
         // live Store snapshot short so verification cannot hold back its WAL.
         {
@@ -659,11 +673,12 @@ fn retire_chain(
         // Backup verification may take seconds. Sample a new live snapshot
         // only after it finishes and repeat the custody and receipt checks.
         let begin_repair = |binding: &Binding, keys: &ReceiptKeys, revision| {
-            let store = writer
-                .try_lock()
-                .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))?;
-            keys.recheck(&store, binding, revision)?;
-            enter(None)
+            let operator = lock_retention(root)?;
+            // The journal holds its base lock across the append. Each ACK
+            // needs a new snapshot independent of the surrounding proof.
+            readers.read(|snapshot| keys.recheck(snapshot, binding, revision))?;
+            recheck_files(None)?;
+            Ok(operator)
         };
         let Some((binding, keys, revision)) = readers.read(|store| {
             prove_retirement(
@@ -676,7 +691,7 @@ fn retire_chain(
             )
         })?
         else {
-            return retention_writer(writer)?.sync_runtime_retention_wait(name, None, now_ms());
+            return store.sync_wait(name, None);
         };
         let receipt = RetirementReceipt {
             version: 1,
@@ -694,21 +709,28 @@ fn retire_chain(
         .transpose()?;
     let proof = Some((&mut budget, lock.as_mut()));
     let identities = verify_parts(plugins, last_part, &receipt, resuming, proof)?;
-    let store = retention_writer(writer)?;
-    if let Some((keys, revision)) = live.as_ref() {
-        keys.recheck(&store, &receipt.binding, *revision)?;
-    } else {
-        require_runtime_exit(&store, &receipt.binding)?;
-    }
-    let operator = enter(resuming.then_some(&receipt))?;
+    let raw = (!resuming)
+        .then(|| serde_json::to_vec(&receipt))
+        .transpose()
+        .map_err(|_| restore_gap("Runtime retirement receipt cannot be encoded"))?;
+    // The operator and locked base (or durable marker on retry) fence the
+    // transition. Check terminal custody and this chain's exact receipts at
+    // one fresh committed boundary before the final file identity checks.
+    let operator = lock_retention(root)?;
+    store.readers.read(|snapshot| {
+        if let Some((keys, revision)) = live.as_ref() {
+            keys.recheck(snapshot, &receipt.binding, *revision)
+        } else {
+            require_runtime_exit(snapshot, &receipt.binding).map(|_| ())
+        }
+    })?;
+    recheck_files(resuming.then_some(&receipt))?;
     if verify_parts(plugins, last_part, &receipt, resuming, None)? != identities {
         return Err(restore_gap(
             "Runtime journal changed after retirement proof",
         ));
     }
-    if !resuming {
-        let raw = serde_json::to_vec(&receipt)
-            .map_err(|_| restore_gap("Runtime retirement receipt cannot be encoded"))?;
+    if let Some(raw) = raw {
         replace_file_atomically(plugins, &format!("{name}{RETIREMENT_SUFFIX}"), &raw, true)?;
     }
     // Publish the marker and retire the locked base name as one transition.
@@ -716,11 +738,10 @@ fn retire_chain(
     // before opening any chain, even if the base rename did not survive.
     stage_part(plugins, name, 0)?;
     drop(operator);
-    drop(store);
     // Persist the base rename (also on retry) before deleting any payload.
     sync_directory(plugins)?;
     drop(lock);
-    unlink_parts(plugins, name, &marker, &receipt, writer)
+    unlink_parts(plugins, name, &marker, &receipt, store)
 }
 
 type BeginRepair<'a> = dyn Fn(&Binding, &ReceiptKeys, [u8; 32]) -> Result<OperatorLock> + 'a;
@@ -1086,7 +1107,7 @@ fn unlink_parts(
     name: &str,
     marker: &Path,
     receipt: &RetirementReceipt,
-    writer: &StoreHandle,
+    store: &RetentionStore<'_>,
 ) -> Result<()> {
     for part in 0..receipt.part_hashes.len() as u64 {
         if part != 0 {
@@ -1100,7 +1121,7 @@ fn unlink_parts(
     }
     sync_directory(plugins)?;
     // A writer timeout must leave a discoverable marker to retry settlement.
-    retention_writer(writer)?.sync_runtime_retention_wait(name, None, now_ms())?;
+    store.sync_wait(name, None)?;
     fs::remove_file(marker)
         .map_err(|error| io_error("finish Runtime journal retirement", error))?;
     sync_directory(plugins)

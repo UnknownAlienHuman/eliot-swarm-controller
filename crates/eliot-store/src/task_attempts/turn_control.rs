@@ -119,18 +119,26 @@ fn prepare_turn_control(
 }
 
 impl Store {
+    pub fn live_task_mail_scope(&self, task: &str) -> Result<CommandScope> {
+        self.ensure_committed_reads()?;
+        coordination::live_mail_scope(&self.connection, task)
+    }
+
     /// Only a committed, addressed mail row can supply the steer text.
     /// Peer mail never acquires Owner control or queues an Owner correction.
     pub fn admit_live_task_mail(
         &mut self,
-        task: &str,
+        attached: &CommandScope,
         delivery: &str,
-        attached: impl FnOnce(&CommandScope) -> bool,
         now: i64,
     ) -> Result<Option<(TaskTurnAdmission, TaskTurnAction)>> {
         self.task_write(|tx| {
+            let task = &attached.task;
             let scope = coordination::live_mail_scope(tx, task)?;
-            if !attached(&scope) {
+            if scope.rev != attached.rev
+                || scope.r#gen != attached.r#gen
+                || scope.attempt_id != attached.attempt_id
+            {
                 return Ok(None);
             }
             let Some((_, text)) = coordination::claim_task_mail_tx(

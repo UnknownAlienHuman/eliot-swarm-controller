@@ -227,9 +227,7 @@ async fn retained_losses(router: &Router, due: &mut Candidates) -> Result<()> {
         let page = router
             .inner
             .store
-            .lock()
-            .await
-            .startup_lost_agents(PAGE_SIZE, after)?;
+            .read(|snapshot| snapshot.startup_lost_agents(PAGE_SIZE, after))?;
         let Some(last) = page.last() else {
             return Ok(());
         };

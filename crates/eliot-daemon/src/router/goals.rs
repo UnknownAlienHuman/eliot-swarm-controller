@@ -29,9 +29,7 @@ impl Router {
         let view = self
             .inner
             .store
-            .lock()
-            .await
-            .goal_get(&request.agent, request.mode.as_str())?;
+            .read(|snapshot| snapshot.goal_get(&request.agent, request.mode.as_str()))?;
         request.validate_response(&view)?;
         RpcReply::encode_internal(view, "goal state could not be encoded")
     }

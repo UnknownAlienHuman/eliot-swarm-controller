@@ -184,14 +184,10 @@ impl Store {
         principal: &str,
         id: &str,
         method: &str,
-        result: &impl serde::Serialize,
+        mut result: Value,
         finished_at: Option<i64>,
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
-        let mut result = serde_json::to_value(result)
-            .map_err(|_| Error::new(ErrorCode::Internal, "cleanup receipt cannot encode"))?;
-        // Preserve the bulk receipt shape. The settlement clock is written
-        // separately for both job types, independent of the response JSON.
         if method == "cleanup.apply_all"
             && let Some(finished_at) = finished_at
         {

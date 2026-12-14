@@ -647,24 +647,37 @@ async fn initialize_runtime(
     }
     // Startup phase markers: a readiness timeout names the phase that stalled.
     logging::record(&policy, "daemon.store_opened", &[], None);
-    let remote_manager_root = data_dir.path().to_path_buf();
-    store.set_remote_manager_policy(move || {
-        crate::config::load_remote_manager_grants(&remote_manager_root)
-    });
-    let remote_access_root = data_dir.path().to_path_buf();
-    store.set_remote_access_grant_policy(move |identity| {
-        crate::config::active_cloud_access_grant(&remote_access_root, identity)
-    });
-    let store = Arc::new(crate::rpc_latency::StoreLock::new(store));
     // Settle crash-left pending settings history rows once at startup: reads
     // never reconcile, so this plus the save path cover every pending row.
-    {
-        let mut store = store.lock().await;
-        crate::config::settings::reconcile_at_startup(data_dir.path(), &mut store)?;
-    }
+    crate::config::settings::reconcile_at_startup(data_dir.path(), &mut store)?;
     let bus = Bus::new(1_024);
     let daemon_config =
         crate::config::load_daemon_config(data_dir.path()).map_err(startup_config_failure)?;
+    let previous_crash = {
+        let writer = &mut store;
+        if let Err(error) = crate::crash::import_restart_failures(data_dir.path(), writer, &policy)
+        {
+            crate::logging::record(
+                &policy,
+                "daemon.restart_evidence_pending",
+                &[],
+                Some(&error),
+            );
+        }
+        if let Err(error) = crate::crash::import_daemon_panics(data_dir.path(), writer, &policy) {
+            crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
+        }
+        match writer.latest_daemon_panic() {
+            Ok(previous) => previous,
+            Err(error) => {
+                crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
+                None
+            }
+        }
+    };
+    let readers = eliot_store::ProjectionReaders::new(data_dir.path().join("eliot.db"))
+        .with_hierarchy_limits(daemon_config.limits);
+    let store = Arc::new(crate::rpc_latency::StoreLock::new(store, readers));
     // Invalid `[mail]` fails startup like invalid retention; the Router keeps
     // the loaded limits for the run instead of re-reading the file per send.
     let mail_config =
@@ -681,36 +694,10 @@ async fn initialize_runtime(
 
     crate::config::settings::ensure_hot_start(data_dir.path(), &store, &policy).await?;
 
-    let previous_crash = {
-        let mut writer = store.lock().await;
-        if let Err(error) =
-            crate::crash::import_restart_failures(data_dir.path(), &mut writer, &policy)
-        {
-            crate::logging::record(
-                &policy,
-                "daemon.restart_evidence_pending",
-                &[],
-                Some(&error),
-            );
-        }
-        if let Err(error) =
-            crate::crash::import_daemon_panics(data_dir.path(), &mut writer, &policy)
-        {
-            crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
-        }
-        match writer.latest_daemon_panic() {
-            Ok(previous) => previous,
-            Err(error) => {
-                crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
-                None
-            }
-        }
-    };
-
     router.set_previous_crash(previous_crash);
     let mut recovered = router.recover_agent_runtime_sources().await?;
     {
-        let mut store = store.lock().await;
+        let mut store = store.admission().await;
         store.inference_recover()?;
         recovered.extend(store.retire_observer_sources(now_ms())?);
     }
@@ -725,16 +712,12 @@ async fn initialize_runtime(
         on_restart: daemon_config.on_restart,
     };
     let first_pass = restart_recovery::inventory(&capacity, true).await?;
-    let switch_events = store
-        .lock()
-        .await
-        .reconcile_switch_checkout_fences(now_ms())?;
+    let switch_events = store.reconcile_switch_checkout_fences().await?;
     bus.publish(&switch_events);
     router.note_events(&switch_events);
     store
-        .lock()
-        .await
-        .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)?;
+        .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)
+        .await?;
     let automation_config =
         crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
     router.set_git_base_notice_config(automation_config.git_base_notices);
@@ -747,7 +730,7 @@ async fn initialize_runtime(
     // Install `[daemon.limits]` once, before IPC binds: every launch and
     // selector admission in this run checks these bounds.
     {
-        let mut store = store.lock().await;
+        let mut store = store.admission().await;
         store.set_hierarchy_limits(daemon_config.limits)?;
     }
     Ok(DaemonRuntime {

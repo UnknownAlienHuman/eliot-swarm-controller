@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 pub(super) const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 
@@ -206,7 +207,7 @@ impl Router {
             }
         }
         if manual_listing && (owner || request.scope == CleanupScope::SelfTree) {
-            let (snapshot, issues) = timeout_at(lookup_deadline, self.inner.store.lock())
+            let (snapshot, issues) = timeout_at(lookup_deadline, self.inner.store.admission())
                 .await
                 .map_err(|_| lookup_timeout())?
                 .cleanup_listing_snapshot(page.snapshot_seq, owner)?;
@@ -312,25 +313,36 @@ impl Router {
             next,
         } = loop {
             let inventory = if manual_listing {
-                timeout_at(lookup_deadline, self.inner.store.lock())
-                    .await
-                    .map_err(|_| lookup_timeout())?
-                    .cleanup_manual_inventory(
+                let readers = self.inner.projection_readers.clone();
+                let name = name.clone();
+                let request = request.clone();
+                let cursor = inventory_cursor.clone();
+                timeout_at(
+                    lookup_deadline,
+                    tokio::task::spawn_blocking(move || {
+                        readers.snapshot()?.cleanup_manual_inventory(
+                            &name,
+                            &request,
+                            &cursor,
+                            artifact_limit,
+                            lookup_deadline.into_std(),
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| lookup_timeout())?
+                .map_err(|_| Error::new(ErrorCode::Internal, "cleanup inventory reader failed"))??
+            } else {
+                self.inner.store.read(|reader| {
+                    reader.cleanup_inventory(
                         &name,
                         &request,
                         &inventory_cursor,
                         artifact_limit,
-                        lookup_deadline.into_std(),
-                    )?
-            } else {
-                self.inner.store.lock().await.cleanup_inventory(
-                    &name,
-                    &request,
-                    &inventory_cursor,
-                    artifact_limit,
-                    auto_cleanup,
-                    bulk,
-                )?
+                        auto_cleanup,
+                        bulk,
+                    )
+                })?
             };
             if !manual_listing
                 || !inventory.truncated
@@ -438,12 +450,10 @@ impl Router {
             !plan.items.is_empty() || !plan.truncated
         };
         if retain_plan {
-            self.inner.store.lock().await.retain_cleanup_plan_page(
-                &name,
-                &plan,
-                listing.as_deref(),
-                now_ms(),
-            )?;
+            self.inner
+                .store
+                .retain_cleanup_plan_page(&name, &plan, listing.as_deref())
+                .await?;
         }
         Ok(plan)
     }
@@ -675,8 +685,7 @@ impl Router {
         candidate: &mut CleanupCandidate,
         bulk: bool,
     ) -> Result<bool> {
-        let store = self.inner.store.lock().await;
-        let eligible: Result<bool> = (|| {
+        let eligible = self.inner.store.read(|store| {
             if candidate.artifact.kind == ArtifactKind::NativeSession {
                 let agent = store.get_agent(&candidate.artifact.agent)?;
                 let supported = agent.as_ref().is_some_and(|agent| {
@@ -717,9 +726,9 @@ impl Router {
                 return Ok(false);
             }
             Ok(true)
-        })();
+        });
         match eligible {
-            Err(error) if bulk && !store.is_write_faulted() => {
+            Err(error) if bulk && !self.inner.store.admission().await.is_write_faulted() => {
                 candidate.verdict = "failed".to_owned();
                 candidate.reason = error.code.as_str().to_owned();
                 Ok(false)

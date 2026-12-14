@@ -47,6 +47,12 @@ pub struct TaskWip {
 }
 
 impl TaskWip {
+    pub fn prepare_plan(&self) -> Result<TaskWipPlan<'_>> {
+        let encoded = encode_json(self)?;
+        decode_wip(&encoded)?;
+        Ok(TaskWipPlan { wip: self, encoded })
+    }
+
     pub fn reference(&self) -> String {
         format!("refs/swarm/wip/{}", self.commit)
     }
@@ -1154,23 +1160,35 @@ impl Store {
         &mut self,
         start: &CommandScope,
         identity: &ProcessIdentity,
-        wip: &TaskWip,
+        plan: TaskWipPlan<'_>,
     ) -> Result<()> {
         self.ensure_task_control_durable()?;
-        let encoded = encode_runtime_json(wip)?;
-        decode_wip(&encoded)?;
+        let TaskWipPlan { wip, encoded } = plan;
         self.task_write(|tx| {
             let (latest, retained) = wip_start_on(tx, start)?;
-            let source = load_task_runtime_intent_on(tx, start)?;
+            let (process, workspace): (Option<String>, Option<String>) = db!(tx.query_row(
+                "SELECT c.process_identity_json,c.workspace_json FROM task_custody_with_workspace c
+                 JOIN task_attempts a USING(task_id,gen,attempt_id)
+                 WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3 AND a.role='executor'
+                   AND c.workspace_ready AND c.workspace_state='ready'",
+                params![start.task, start.r#gen, start.attempt_id],
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional())
+            .unwrap_or_default();
+            let process: Option<ProcessIdentity> =
+                process.as_deref().map(decode_runtime_json).transpose()?;
+            let workspace: Option<TaskWorkspaceReadback> =
+                workspace.as_deref().map(decode_runtime_json).transpose()?;
             if latest != *start
-                || !source.is_some_and(|intent| {
-                    intent.process_identity.as_ref() == Some(identity)
-                        && intent.attempt.role == AttemptRole::Executor
-                        && intent.workspace.as_ref().is_some_and(|workspace| {
-                            workspace.ready
-                                && workspace.state == "ready"
-                                && workspace.comparison_base() == Some(wip.scan.base.as_str())
+                || process.as_ref() != Some(identity)
+                || !workspace.is_some_and(|workspace| {
+                    workspace
+                        .handoff
+                        .as_ref()
+                        .map_or(&workspace.preparation.base_oid, |handoff| {
+                            &handoff.comparison_base
                         })
+                        == &wip.scan.base
                 })
                 || retained.as_ref().is_some_and(|value| value != wip)
             {

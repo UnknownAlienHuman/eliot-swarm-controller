@@ -45,20 +45,42 @@ impl Store {
         outcome: RecoveredTurn,
         now: i64,
     ) -> Result<Vec<Event>> {
+        self.settle_bound_turn(
+            &captured.id,
+            |agent| {
+                agent.generation == captured.generation
+                    && agent.native_scope == captured.native_scope
+                    && agent.native_ref == captured.native_ref
+            },
+            binding,
+            outcome,
+            now,
+        )
+    }
+
+    fn settle_bound_turn(
+        &mut self,
+        agent_id: &str,
+        is_current: impl FnOnce(&Agent) -> bool,
+        binding: &ActiveTurnRecovery,
+        outcome: RecoveredTurn,
+        now: i64,
+    ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        let result = self.settle_recovered_turn_inner(captured, binding, outcome, now);
+        let result = self.settle_recovered_turn_inner(agent_id, is_current, binding, outcome, now);
         self.fault_on_persistence_error(&result);
         result
     }
 
     fn settle_recovered_turn_inner(
         &mut self,
-        captured: &Agent,
+        agent_id: &str,
+        is_current: impl FnOnce(&Agent) -> bool,
         binding: &ActiveTurnRecovery,
         outcome: RecoveredTurn,
         now: i64,
     ) -> Result<Vec<Event>> {
-        let agent_num = parse_agent_id(&captured.id)?;
+        let agent_num = parse_agent_id(agent_id)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -66,9 +88,7 @@ impl Store {
         let Some(agent) = load_agent_by_num(&tx, agent_num)? else {
             return Ok(Vec::new());
         };
-        if agent.generation != captured.generation
-            || agent.native_scope != captured.native_scope
-            || agent.native_ref != captured.native_ref
+        if !is_current(&agent)
             || match &outcome {
                 RecoveredTurn::Stalled(expected, _) => {
                     progress::agent_turn_progress_on(&tx, &agent)?.as_ref() != Some(expected)

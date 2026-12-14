@@ -325,15 +325,10 @@ impl Store {
     /// Whether a dispatched or unresolved stop still targets this exact
     /// generation. The actor epilogue waits for progress only while this fence
     /// remains open.
-    pub fn generation_has_open_stop(&mut self, agent: &str, generation: i64) -> Result<bool> {
+    pub fn generation_has_open_stop(&self, agent: &str, generation: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
         let agent_num = parse_agent_id(agent)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(sql_error!())?;
-        let (dispatched, unknown) = crate::open_stops_tx(&tx, agent_num, generation)?;
-        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        let (dispatched, unknown) = crate::open_stops_tx(&self.connection, agent_num, generation)?;
         Ok(dispatched || unknown)
     }
 

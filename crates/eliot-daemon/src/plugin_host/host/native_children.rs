@@ -5,6 +5,7 @@
 
 use super::{Bus, StoreHandle};
 use crate::common::{OrJsonError, now_ms};
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, Error, Result, SecretPolicy, SourceGap};
 use eliot_plugin::protocol::ChildParams;
@@ -24,7 +25,7 @@ pub(super) async fn register_child(
         .map_err(|_| Error::new(ErrorCode::Invalid, "child params are malformed"))?;
     registration.validate()?;
     check_registration_secrets(&registration, secrets)?;
-    let mut store = timeout_at(until, store.lock())
+    let mut store = timeout_at(until, store.admission())
         .await
         .map_err(|_| Error::new(ErrorCode::Busy, "Store lock deadline elapsed for child"))?;
     let result = store.register_native_child(producer, producer_generation, registration, now_ms());
@@ -59,7 +60,7 @@ pub(super) async fn record_child_gap(
     let mut gap: SourceGap = serde_json::from_value(params)
         .map_err(|_| Error::new(ErrorCode::Invalid, "source.gap params are malformed"))?;
     super::redact_source_gap(&mut gap, secrets)?;
-    let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
+    let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
         Error::new(
             ErrorCode::Busy,
             "Store lock deadline elapsed for source.gap",
@@ -124,7 +125,7 @@ pub(super) async fn read_child_state(
     until: Instant,
 ) -> Result<Value> {
     let (child, child_generation, source) = child_state_binding(params)?;
-    let store = timeout_at(until, store.lock()).await.map_err(|_| {
+    let store = timeout_at(until, store.admission()).await.map_err(|_| {
         Error::new(
             ErrorCode::Busy,
             "Store lock deadline elapsed for source.state",
@@ -146,7 +147,7 @@ pub(super) async fn read_child_state(
 }
 
 pub(super) async fn has_native_child_grant(store: &StoreHandle, producer: &str) -> Result<bool> {
-    let store = timeout_at(super::deadline(), store.lock())
+    let store = timeout_at(super::deadline(), store.admission())
         .await
         .map_err(|_| Error::new(ErrorCode::Unknown, "native child producer read timed out"))?;
     let agent = store
@@ -163,7 +164,7 @@ pub(super) async fn mark_children_unavailable(
     reason: &str,
     reader_closed: bool,
 ) -> Result<()> {
-    let mut store = timeout_at(super::deadline(), store.lock())
+    let mut store = timeout_at(super::deadline(), store.admission())
         .await
         .map_err(|_| {
             Error::new(

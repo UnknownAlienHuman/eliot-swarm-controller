@@ -31,8 +31,13 @@ pub async fn save_settings_for_repair(
     request.validate()?;
     let (root, _lock, policy) = open_offline(path)?;
     let projects = resolve_projects_for_save(root.path(), request, &policy).await?;
-    let mut store = eliot_store::Store::open(&root.path().join("eliot.db"))?;
-    let (reply, _) = settings::save(root.path(), &mut store, request, &policy, projects.as_ref())?;
+    let db = root.path().join("eliot.db");
+    let store = crate::rpc_latency::StoreLock::new(
+        eliot_store::Store::open(&db)?,
+        eliot_store::ProjectionReaders::new(db),
+    );
+    let (reply, _) =
+        settings::save(root.path(), &store, request, &policy, projects.as_ref()).await?;
     request.validate_response(&reply).map_err(|_| {
         Error::new(
             ErrorCode::Unknown,

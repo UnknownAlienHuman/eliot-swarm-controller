@@ -128,9 +128,9 @@ impl Router {
         Ok(self
             .inner
             .store
-            .lock()
-            .await
-            .project_manager_task_project(&super::principal_name(principal))?
+            .read(|snapshot| {
+                snapshot.project_manager_task_project(&super::principal_name(principal))
+            })?
             .is_some())
     }
 
@@ -264,7 +264,7 @@ impl Router {
                 limits:"Owner authority; native actions still require the target generation's advertised capabilities.".to_owned(),
             }),
             Principal::Agent { id, generation } => {
-                let agent = self.inner.store.lock().await.get_agent(id)?
+                let agent = self.inner.store.read(|snapshot| snapshot.get_agent(id))?
                     .ok_or_else(|| Error::new(ErrorCode::NotFound, "authenticated Agent no longer exists"))?;
                 Ok(IdentityResponse {
                     principal:"agent".to_owned(), agent_id:Some(id.clone()), generation:Some(*generation),

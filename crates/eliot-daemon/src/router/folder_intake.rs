@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 impl Router {
     pub(crate) async fn folder_task_workflow_revision(&self, checks: &[String]) -> Result<i64> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let revision = store.current_workflow_policy()?.workflow_rev;
         let required = store.required_task_checks_for_workflow(revision)?;
         let required_names: HashSet<_> = required.iter().map(|(name, _)| name.as_str()).collect();
@@ -69,9 +69,7 @@ impl Router {
         if let Some(receipt) = self
             .inner
             .store
-            .lock()
-            .await
-            .folder_intake_receipt(&request)?
+            .read(|snapshot| snapshot.folder_intake_receipt(&request))?
         {
             request.validate_response(&receipt)?;
             return RpcReply::encode(receipt).map_err(|_| {
@@ -82,7 +80,7 @@ impl Router {
             });
         }
         let snapshot = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if !self.background_admission_open() {
                 return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
             }
@@ -152,9 +150,7 @@ impl Router {
         let registration = self
             .inner
             .store
-            .lock()
-            .await
-            .get_project_registration("owner", id)?
+            .read(|snapshot| snapshot.get_project_registration("owner", id))?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::Unavailable,

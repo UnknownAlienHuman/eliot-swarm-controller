@@ -1,11 +1,11 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ProjectAssignmentClaimRequest, ProjectAssignmentGetRequest, ProjectAssignmentLaunchRequest,
     ProjectAssignmentReleaseRequest, ProjectAssignmentUsageRequest, ProjectManagerIdentity,
     ProjectTransferAction, ProjectTransferOutcome, ProjectTransferRequest, ProjectTransferResult,
 };
-use eliot_store::Store;
 
 impl Router {
     pub(super) async fn project_transfer(
@@ -19,7 +19,7 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let source = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(retained) = self.replay_project_transfer(&store, &request)? {
                 return encode_assignment(retained);
             }
@@ -61,45 +61,56 @@ impl Router {
             ),
             _ => None,
         };
-        let mut store = self.inner.store.lock().await;
-        if let Some(retained) = self.replay_project_transfer(&store, &request)? {
-            return encode_assignment(retained);
-        }
-        if !matches!(request.action, ProjectTransferAction::Cancel { .. })
-            && self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
-        {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "drain prevents new project transfer actions",
-            ));
-        }
-        let change = store.project_transfer(
-            &request,
-            prepared,
-            &policy,
-            self.inner.mail.limits(),
-            owner_process,
-            now_ms(),
-        )?;
-        self.publish_locked(&change.events);
-        if !change.events.is_empty()
-            && change.value.outcome == ProjectTransferOutcome::LaunchAdmitted
-            && let Some(id) = &change.value.launch_command
-        {
-            self.schedule_command(id.clone(), None);
-        }
-        if let Some(handoff) = &change.value.handoff {
-            self.queue_handoff_task_card(&mut store, handoff, &change.events, None);
-            for child in &handoff.children {
-                self.schedule_command(child.clone(), None);
+        let change = {
+            let _settings = self.inner.store.settings.read().await;
+            let managers = matches!(
+                request.action,
+                ProjectTransferAction::Commit {
+                    destination: ProjectManagerIdentity::Remote { .. },
+                    ..
+                }
+            )
+            .then(|| crate::config::load_remote_manager_grants(&self.inner.data_root));
+            let mut store = self.inner.store.admission_with_managers(managers).await;
+            if let Some(retained) = self.replay_project_transfer(&store, &request)? {
+                return encode_assignment(retained);
             }
-        }
+            if !matches!(request.action, ProjectTransferAction::Cancel { .. })
+                && self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
+            {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "drain prevents new project transfer actions",
+                ));
+            }
+            let change = store.project_transfer(
+                &request,
+                prepared,
+                &policy,
+                self.inner.mail.limits(),
+                owner_process,
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
+            if !change.events.is_empty()
+                && change.value.outcome == ProjectTransferOutcome::LaunchAdmitted
+                && let Some(id) = &change.value.launch_command
+            {
+                self.schedule_command(id.clone(), None);
+            }
+            if let Some(handoff) = &change.value.handoff {
+                self.queue_handoff_task_card(&mut store, handoff, &change.events, None);
+                for child in &handoff.children {
+                    self.schedule_command(child.clone(), None);
+                }
+            }
+            change
+        };
         let wake_recipient = change.events.iter().find_map(|event| {
             (event.kind == "mail.delivered")
                 .then_some(event.agent.as_deref())
                 .flatten()
         });
-        drop(store);
         self.signal_progress();
         self.signal_launch_wake();
         if let Some(recipient) = wake_recipient {
@@ -110,7 +121,7 @@ impl Router {
 
     fn replay_project_transfer(
         &self,
-        store: &Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         request: &ProjectTransferRequest,
     ) -> Result<Option<ProjectTransferResult>> {
         let retained = store.replay_project_transfer(request, now_ms())?;
@@ -149,7 +160,10 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::ProjectAssignmentResult>> {
         let request: ProjectAssignmentClaimRequest = params.decode()?;
-        let mut store = self.inner.store.lock().await;
+        let _settings = self.inner.store.settings.read().await;
+        let managers = matches!(request.manager, Some(ProjectManagerIdentity::Remote { .. }))
+            .then(|| crate::config::load_remote_manager_grants(&self.inner.data_root));
+        let mut store = self.inner.store.admission_with_managers(managers).await;
         let name = principal_name(principal);
         let change = if matches!(
             request.manager.as_ref(),
@@ -188,9 +202,12 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::ProjectAssignmentResult>> {
         let request: ProjectAssignmentReleaseRequest = params.decode()?;
-        let mut store = self.inner.store.lock().await;
-        let change =
-            store.release_project_manager(&principal_name(principal), &request, now_ms())?;
+
+        let change = self
+            .inner
+            .store
+            .release_project_manager(&principal_name(principal), &request)
+            .await?;
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_wake();
@@ -207,7 +224,7 @@ impl Router {
         let request: ProjectAssignmentLaunchRequest = params.decode()?;
         request.validate()?;
         let registration = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(result) = store.replay_project_manager_launch(&request, now_ms())? {
                 return encode_assignment(result);
             }
@@ -302,7 +319,8 @@ impl Router {
             Ok((CommandSubmission::from(launch).with_launch_inputs(owner_rules, Some(available)), preparation))
         }
         .await;
-        let mut store = self.inner.store.lock().await;
+        let _settings = self.inner.store.settings.read().await;
+        let mut store = self.inner.store.admission().await;
         let prepared = prepared.and_then(|(launch, preparation)| {
             self.check_command_admission_mode("launch")?;
             if !store

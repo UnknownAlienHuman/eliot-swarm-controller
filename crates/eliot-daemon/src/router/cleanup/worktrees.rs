@@ -4,6 +4,7 @@ use crate::git_actions::containment::{
     require_stopped_worktree_retirement,
 };
 use crate::platform::script_file::measurement::disk_directory_bytes;
+use crate::rpc_latency::StoreChecks as _;
 use crate::workspace_git::branch_retirement::{pin_local_branch_tip, valid_cleanup_branch};
 
 pub(super) const EARLY_RECLAIM: &str = "merged_into_remote_default";
@@ -159,7 +160,7 @@ impl Router {
     ) -> Result<CleanupPlan> {
         let (binding, after) = stopped_worktree_cursor(request)?;
         let (rows, more) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let (rows, more) = store.stopped_workspaces_page(
                 after.as_deref(),
                 request.project.as_deref(),
@@ -222,7 +223,7 @@ impl Router {
                     generation: workspace.target_generation,
                     tip,
                 };
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 let current = store.workspace_removal_eligibility(&workspace.agent, now_ms())?;
                 require_stopped_retirement(&store, &candidate.artifact, &current, &retirement)?;
                 Ok::<_, Error>(retirement)
@@ -243,12 +244,10 @@ impl Router {
             plan.items.push(candidate);
         }
         if !plan.items.is_empty() {
-            self.inner.store.lock().await.retain_cleanup_plan_page(
-                "owner",
-                &plan,
-                None,
-                now_ms(),
-            )?;
+            self.inner
+                .store
+                .retain_cleanup_plan_page("owner", &plan, None)
+                .await?;
         }
         Ok(plan)
     }
@@ -372,7 +371,7 @@ impl Router {
             return Ok(());
         }
         let (workspaces, _, more) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(id) = in_flight.as_deref()
                 && store.get_command(id)?.is_some_and(|command| {
                     !command.state.is_terminal() && command.state != CommandState::Unknown
@@ -391,7 +390,7 @@ impl Router {
                         if let Some(id) = marker["command_id"].as_str()
                             && eliot_store::Store::is_no_write_unknown_removal(marker, id) =>
                     {
-                        self.inner.store.lock().await.get_command(id)?
+                        self.inner.store.read(|snapshot| snapshot.get_command(id))?
                     }
                     _ => None,
                 };
@@ -427,7 +426,7 @@ impl Router {
             request.expected_generation = Some(workspace.target_generation);
             request.args = json!({"observe_missing": true});
             let admission = {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 match self.admit_prepared_submission(
                     &mut store,
                     "owner",
@@ -480,7 +479,10 @@ impl Router {
             let workspace = agent.workspace.as_deref().ok_or_else(|| {
                 Error::new(ErrorCode::Unavailable, "artifact Agent has no workspace")
             })?;
-            let retained = self.inner.store.lock().await.get_workspace(&agent.id)?;
+            let retained = self
+                .inner
+                .store
+                .read(|snapshot| snapshot.get_workspace(&agent.id))?;
             let root = if Path::new(workspace).is_dir() {
                 workspace.to_owned()
             } else {
@@ -589,7 +591,7 @@ impl Router {
                 ));
             }
             let workspace = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 let workspace = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
                 require_stopped_retirement(&store, artifact, &workspace, retirement)?;
                 workspace
@@ -603,7 +605,7 @@ impl Router {
         };
         let mut progress = self.progress_receiver();
         let admission = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if !store.cleanup_authorized(principal, artifact)?
                 || !store.cleanup_agent_quiescent(artifact)?
             {
@@ -717,9 +719,7 @@ impl Router {
                 let command = self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .get_command(&admission.command.id)
+                    .read(|snapshot| snapshot.get_command(&admission.command.id))
                     .map_err(|_| unknown())?
                     .ok_or_else(unknown)?;
                 match command.state {
@@ -774,9 +774,7 @@ impl Router {
         let workspace = self
             .inner
             .store
-            .lock()
-            .await
-            .get_workspace(&artifact.agent)?;
+            .read(|snapshot| snapshot.get_workspace(&artifact.agent))?;
         if workspace.is_some_and(|workspace| {
             workspace.phase != WorkspacePhase::Removed
                 && workspace.requested_branch == git.branch
@@ -811,9 +809,8 @@ impl Router {
         if tip != artifact.identity {
             self.inner
                 .store
-                .lock()
-                .await
-                .refresh_cleanup_branch_tip(artifact, &tip)?;
+                .refresh_cleanup_branch_tip(artifact, &tip)
+                .await?;
             artifact.identity = tip;
         }
         candidate.verdict = "safe".to_owned();
@@ -831,9 +828,7 @@ impl Router {
         let workspace = self
             .inner
             .store
-            .lock()
-            .await
-            .get_workspace(&artifact.agent)?;
+            .read(|snapshot| snapshot.get_workspace(&artifact.agent))?;
         if workspace.is_some_and(|workspace| {
             workspace.phase != WorkspacePhase::Removed
                 && workspace.requested_branch == git.branch
@@ -932,7 +927,7 @@ impl Router {
 }
 
 fn require_stopped_retirement(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     artifact: &ArtifactView,
     workspace: &eliot_core::WorkspacePreparation,
     retirement: &StoppedWorktreeRetirement,

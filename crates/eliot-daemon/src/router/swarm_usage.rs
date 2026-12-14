@@ -42,7 +42,7 @@ impl Router {
             }
             _ => return None,
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let (tracked, turn_id, events) = store
             .record_swarm_mcp_tool_started(agent, call_id, method, crate::common::now_ms())
             .ok()?;
@@ -67,7 +67,7 @@ impl Router {
         } else {
             SwarmMcpToolStatus::Completed
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         if let Ok(events) = store.record_swarm_mcp_tool_completed(
             trace
                 .agent

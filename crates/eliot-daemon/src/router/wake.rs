@@ -5,6 +5,7 @@ use super::{
 };
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Command, CommandState, Error, ProcessState, Result,
@@ -50,10 +51,7 @@ impl Router {
             ));
         };
         let name = principal_name(principal);
-        let response = {
-            let mut store = self.inner.store.lock().await;
-            store.agent_wake_arm(&name, &request, now_ms())?
-        };
+        let response = { self.inner.store.agent_wake_arm(&name, &request).await? };
         // Arming a self-wake cancelled any waiting automatic wake; close its handle.
         self.inner
             .monitoring
@@ -69,12 +67,11 @@ impl Router {
         let now = now_ms();
         let equal_seconds_deadline = seconds_condition_is_deadline(wake);
         if wake.state == "waiting" && now >= wake.expires_at && !equal_seconds_deadline {
-            let _ =
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .agent_wake_expire(&wake.id, wake.generation, now)?;
+            let _ = self
+                .inner
+                .store
+                .agent_wake_expire(&wake.id, wake.generation, now)
+                .await?;
             self.signal_progress();
             return Ok(());
         }
@@ -90,42 +87,45 @@ impl Router {
             match fact {
                 WakeFact::Pending => {
                     if now >= wake.expires_at {
-                        let _ = self.inner.store.lock().await.agent_wake_expire(
-                            &wake.id,
-                            wake.generation,
-                            now,
-                        )?;
+                        let _ = self
+                            .inner
+                            .store
+                            .agent_wake_expire(&wake.id, wake.generation, now)
+                            .await?;
                         self.signal_progress();
                     }
                     return Ok(());
                 }
                 WakeFact::Unknown => {
-                    let _ = self.inner.store.lock().await.agent_wake_mark_unknown(
-                        &wake.id,
-                        wake.generation,
-                        None,
-                        now,
-                    )?;
+                    let _ = self
+                        .inner
+                        .store
+                        .agent_wake_mark_unknown(&wake.id, wake.generation, None, now)
+                        .await?;
                     self.signal_progress();
                     return Ok(());
                 }
                 WakeFact::Stale => {
-                    let _ = self.inner.store.lock().await.agent_wake_mark_stale(
-                        &wake.id,
-                        wake.generation,
-                        now,
-                    )?;
+                    let _ = self
+                        .inner
+                        .store
+                        .agent_wake_mark_stale(&wake.id, wake.generation, now)
+                        .await?;
                     self.signal_progress();
                     return Ok(());
                 }
                 WakeFact::Satisfied(fact) => {
-                    let changed = self.inner.store.lock().await.agent_wake_satisfy(
-                        &wake.id,
-                        wake.generation,
-                        &fact,
-                        now,
-                        equal_seconds_deadline,
-                    )?;
+                    let changed = self
+                        .inner
+                        .store
+                        .agent_wake_satisfy(
+                            &wake.id,
+                            wake.generation,
+                            &fact,
+                            now,
+                            equal_seconds_deadline,
+                        )
+                        .await?;
                     self.signal_progress();
                     if changed {
                         let mut satisfied = wake.clone();
@@ -145,18 +145,16 @@ impl Router {
         wake: &AgentWakeRecord,
         now: i64,
     ) -> Result<WakeFact> {
-        let readiness = self.inner.store.lock().await.agent_wake_turn_readiness(
-            &wake.agent,
-            wake.generation,
-            &wake.turn_id,
-        )?;
+        let readiness = self.inner.store.read(|snapshot| {
+            snapshot.agent_wake_turn_readiness(&wake.agent, wake.generation, &wake.turn_id)
+        })?;
         if readiness == AgentWakeTurnReadiness::Stale {
             return Ok(WakeFact::Stale);
         }
         match &wake.condition {
             AgentWakeCondition::FileAppears { path } => {
                 let workspace = {
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     let Some(agent) = store.get_agent(&wake.agent)? else {
                         return Ok(WakeFact::Stale);
                     };
@@ -189,11 +187,9 @@ impl Router {
                 }
             }
             AgentWakeCondition::ProcessExit { identity } => {
-                let record = self.inner.store.lock().await.agent_wake_process(
-                    &wake.agent,
-                    wake.generation,
-                    identity,
-                )?;
+                let record = self.inner.store.read(|snapshot| {
+                    snapshot.agent_wake_process(&wake.agent, wake.generation, identity)
+                })?;
                 let Some(record) = record else {
                     return Ok(WakeFact::Pending);
                 };
@@ -233,7 +229,7 @@ impl Router {
         let marks = self.wait_unknown_marks().await;
         let request = SwarmWaitRequest::new(Vec::new(), vec![child_turn.clone()], "all", 0);
         let snapshot = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(parent) = store.get_agent(&wake.agent)? else {
                 return Ok(WakeFact::Stale);
             };
@@ -276,15 +272,17 @@ impl Router {
 
     async fn process_agent_wake_delivery(&self, wake: &AgentWakeRecord, now: i64) -> Result<()> {
         let command_id = wake.delivery_command_id.as_str();
-        let existing = self.inner.store.lock().await.get_command(command_id)?;
+        let existing = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_command(command_id))?;
         if let Some(command) = existing {
             if !matches_wake_delivery(&command, wake) {
-                let _ = self.inner.store.lock().await.agent_wake_mark_unknown(
-                    &wake.id,
-                    wake.generation,
-                    Some(command_id),
-                    now,
-                )?;
+                let _ = self
+                    .inner
+                    .store
+                    .agent_wake_mark_unknown(&wake.id, wake.generation, Some(command_id), now)
+                    .await?;
                 return Ok(());
             }
             self.record_wake_delivery_state(wake, command_id, command.state, now)
@@ -292,12 +290,11 @@ impl Router {
             return Ok(());
         }
         if wake.state == "delivery_pending" {
-            let _ = self.inner.store.lock().await.agent_wake_mark_unknown(
-                &wake.id,
-                wake.generation,
-                Some(command_id),
-                now,
-            )?;
+            let _ = self
+                .inner
+                .store
+                .agent_wake_mark_unknown(&wake.id, wake.generation, Some(command_id), now)
+                .await?;
             return Ok(());
         }
         // Read back any admitted command first. Only an initial seconds
@@ -309,35 +306,32 @@ impl Router {
         {
             self.inner
                 .store
-                .lock()
-                .await
-                .agent_wake_expire(&wake.id, wake.generation, now)?;
+                .agent_wake_expire(&wake.id, wake.generation, now)
+                .await?;
             self.signal_progress();
             return Ok(());
         }
-        let readiness = self.inner.store.lock().await.agent_wake_turn_readiness(
-            &wake.agent,
-            wake.generation,
-            &wake.turn_id,
-        )?;
+        let readiness = self.inner.store.read(|snapshot| {
+            snapshot.agent_wake_turn_readiness(&wake.agent, wake.generation, &wake.turn_id)
+        })?;
         match readiness {
             AgentWakeTurnReadiness::Waiting => {
                 if now >= wake.expires_at {
-                    let _ = self.inner.store.lock().await.agent_wake_expire(
-                        &wake.id,
-                        wake.generation,
-                        now,
-                    )?;
+                    let _ = self
+                        .inner
+                        .store
+                        .agent_wake_expire(&wake.id, wake.generation, now)
+                        .await?;
                     self.signal_progress();
                 }
                 return Ok(());
             }
             AgentWakeTurnReadiness::Stale => {
-                let _ = self.inner.store.lock().await.agent_wake_mark_stale(
-                    &wake.id,
-                    wake.generation,
-                    now,
-                )?;
+                let _ = self
+                    .inner
+                    .store
+                    .agent_wake_mark_stale(&wake.id, wake.generation, now)
+                    .await?;
                 self.signal_progress();
                 return Ok(());
             }
@@ -347,12 +341,11 @@ impl Router {
             return Ok(());
         }
         let Some(fact) = wake.fact.as_deref() else {
-            let _ = self.inner.store.lock().await.agent_wake_mark_unknown(
-                &wake.id,
-                wake.generation,
-                None,
-                now,
-            )?;
+            let _ = self
+                .inner
+                .store
+                .agent_wake_mark_unknown(&wake.id, wake.generation, None, now)
+                .await?;
             return Ok(());
         };
         let params = json!({
@@ -365,7 +358,10 @@ impl Router {
         let submitted = self
             .submit(&params, &Principal::Owner, "command.submit")
             .await;
-        let command = self.inner.store.lock().await.get_command(command_id)?;
+        let command = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_command(command_id))?;
         if let Some(command) = command {
             self.record_wake_delivery_state(wake, command_id, command.state, now)
                 .await?;
@@ -374,12 +370,10 @@ impl Router {
         let Err(error) = submitted else {
             // An acknowledged admission without its retained row is an
             // integrity gap, so its effect remains unknown.
-            self.inner.store.lock().await.agent_wake_mark_unknown(
-                &wake.id,
-                wake.generation,
-                Some(command_id),
-                now,
-            )?;
+            self.inner
+                .store
+                .agent_wake_mark_unknown(&wake.id, wake.generation, Some(command_id), now)
+                .await?;
             self.signal_progress();
             return Ok(());
         };
@@ -402,14 +396,13 @@ impl Router {
         let _ = self
             .inner
             .store
-            .lock()
-            .await
             .agent_wake_delivery_pre_admission_failure(
                 &wake.id,
                 wake.generation,
                 now,
                 &failure_reason,
-            )?;
+            )
+            .await?;
         self.signal_progress();
         Ok(())
     }
@@ -421,7 +414,7 @@ impl Router {
         state: CommandState,
         now: i64,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         match state {
             CommandState::Applied => {
                 let _ = store.agent_wake_finish(
@@ -467,9 +460,8 @@ impl Router {
     async fn prune_agent_wakes(&self, now: i64) -> Result<()> {
         self.inner
             .store
-            .lock()
-            .await
-            .agent_wake_prune(now, WAKE_PRUNE_LIMIT)?;
+            .agent_wake_prune(now, WAKE_PRUNE_LIMIT)
+            .await?;
         Ok(())
     }
 }
@@ -580,7 +572,7 @@ pub(crate) async fn run_agent_wakes(
     // Subscribe before the initial recovery read. Progress covers arming
     // (which has no Event), and the bus also carries monitor process exits.
     let mut progress = router.progress_receiver();
-    router.inner.store.lock().await.ensure_wake_indexes()?;
+    router.inner.store.ensure_wake_indexes().await?;
     let mut tasks = JoinSet::new();
     let mut busy = HashMap::<String, AbortHandle>::new();
     let mut cursor = None;

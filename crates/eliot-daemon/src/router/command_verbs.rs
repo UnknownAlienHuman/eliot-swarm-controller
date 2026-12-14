@@ -6,6 +6,7 @@ use super::{
     plugin_host::{OWNER_INTERRUPT_TIMEOUT, PendingCommand},
 };
 use crate::common::now_ms;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Command, CommandState, Error, Event, FailureOrigin, Result, TurnOutcome, TurnState,
@@ -93,9 +94,7 @@ impl Router {
         let commands = self
             .inner
             .store
-            .lock()
-            .await
-            .recoverable_integration_commands(common_dir);
+            .read(|snapshot| snapshot.recoverable_integration_commands(common_dir));
         let policy = self.secret_policy_snapshot();
         let commands = match commands {
             Ok(commands) => commands,
@@ -252,9 +251,8 @@ impl Router {
         let committed = match settled {
             Some(outcome) => outcome,
             None => {
-                let mut store = self.inner.store.lock().await;
-                let result =
-                    store.commit_user_event(id, |data| self.redact_native_value(data), now_ms());
+                let mut store = self.inner.store.admission().await;
+                let result = store.commit_user_event(id, &self.inner.secrets, now_ms());
                 if let Ok(UserEventDispatch::Applied(events)) = &result
                     && !events.is_empty()
                 {
@@ -309,9 +307,11 @@ impl Router {
             }
         };
         let committed = {
-            let mut store = self.inner.store.lock().await;
-            let result =
-                store.commit_rule_coordination(prepared, self.inner.mail.limits(), now_ms());
+            let result = self
+                .inner
+                .store
+                .commit_rule_coordination(prepared, self.inner.mail.limits())
+                .await;
             if let Ok(change) = &result
                 && !change.events.is_empty()
             {
@@ -422,8 +422,10 @@ impl Router {
                     }
                     let _ = self.settle(id, CommandState::Failed, Some(value)).await;
                 } else {
-                    let artifact_snapshot =
-                        self.inner.store.lock().await.get_agent(&artifact_agent);
+                    let artifact_snapshot = self
+                        .inner
+                        .store
+                        .read(|snapshot| snapshot.get_agent(&artifact_agent));
                     if let Ok(Some(agent)) = artifact_snapshot {
                         let _ = self.record_agent_artifacts(&agent).await;
                     }
@@ -506,9 +508,7 @@ impl Router {
                 let unbound = self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .agent_send_ack_unbound(id, turn);
+                    .read(|snapshot| snapshot.agent_send_ack_unbound(id, turn));
                 if matches!(unbound, Ok(true)) {
                     let error = Error::new(
                         ErrorCode::Unknown,
@@ -554,15 +554,15 @@ impl Router {
                             })
                         });
                         let recorded = {
-                            let mut store = self.inner.store.lock().await;
-                            store
+                            self.inner
+                                .store
                                 .acknowledge_interrupt(
                                     id,
                                     value["command_id"].as_str(),
                                     value["turn_id"].as_str(),
                                     still_queued,
-                                    now_ms(),
                                 )
+                                .await
                                 .map(|events| self.publish_locked(&events))
                         };
                         if let Err(error) = recorded {
@@ -731,9 +731,10 @@ impl Router {
             return;
         }
         let dispatched_stop = {
-            let mut store = self.inner.store.lock().await;
-            store
-                .dispatch_interrupt_stop(&command.id, runtime_unavailable, now_ms())
+            self.inner
+                .store
+                .dispatch_interrupt_stop(&command.id, runtime_unavailable)
+                .await
                 .map(|change| {
                     change.map(|change| {
                         self.publish_locked(&change.events);
@@ -806,7 +807,7 @@ impl Router {
         ) else {
             return Ok(None);
         };
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         store.ensure_committed_reads()?;
         Ok(store
             .get_turn(agent, generation, turn_id)?
@@ -828,10 +829,7 @@ impl Router {
     /// Settlement happens only after the Store commit, so an applied
     /// configure always has a retained row to read back.
     pub(super) async fn execute_configure_command(&self, id: &str, agent: &Agent) {
-        let outcome = {
-            let mut store = self.inner.store.lock().await;
-            store.apply_agent_config(id, now_ms())
-        };
+        let outcome = { self.inner.store.apply_agent_config(id).await };
         match outcome {
             Ok(config) => {
                 let outcome = json!({
@@ -961,8 +959,10 @@ impl Router {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let outcome = {
-            let mut store = self.inner.store.lock().await;
-            store.apply_agent_config_native(id, now_ms(), native_model, native_effort)
+            self.inner
+                .store
+                .apply_agent_config_native(id, native_model, native_effort)
+                .await
         };
         match outcome {
             Ok(config) => {
@@ -1031,9 +1031,8 @@ impl Router {
         let config = self
             .inner
             .store
-            .lock()
-            .await
-            .apply_unknown_native_configure(&proof, now_ms());
+            .apply_unknown_native_configure(&proof)
+            .await;
         if let Ok(config) = config {
             let mut outcome = json!({
                 "state": "applied",
@@ -1208,7 +1207,7 @@ impl Router {
     async fn interrupt_before_stop(&self, agent: &Agent, stop_id: &str) {
         let events = self.inner.bus.subscribe();
         let (id, turn_id, pending) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.check_command_admission_mode("interrupt").is_err() {
                 return;
             }
@@ -1269,7 +1268,7 @@ impl Router {
         timeout(STOP_TURN_GRACE, async {
             loop {
                 {
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     store.ensure_committed_reads()?;
                     if store.get_agent(&agent.id)?.is_none_or(|current| {
                         current.generation != agent.generation || current.is_terminal()
@@ -1338,7 +1337,7 @@ impl Router {
         {
             return None;
         }
-        let store = timeout(Duration::from_secs(2), self.inner.store.lock())
+        let store = timeout(Duration::from_secs(2), self.inner.store.admission())
             .await
             .ok()?;
         let current = match store.get_agent(&agent.id) {

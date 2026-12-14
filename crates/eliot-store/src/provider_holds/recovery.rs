@@ -76,6 +76,59 @@ pub(super) fn orphaned_holds(
         .map_err(sql_error!())
 }
 
+fn require_ended_probe(conn: &Connection, num: i64) -> Result<i64> {
+    let Some(agent) = load_agent_by_num(conn, num)? else {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "provider probe Agent disappeared",
+        ));
+    };
+    if !agent.is_automatic_provider_probe()
+        || !matches!(
+            agent.state,
+            core::AgentState::Stopped | core::AgentState::Failed | core::AgentState::Lost
+        )
+        || agent.active_turn.is_some()
+        || !agent.pending.is_empty()
+    {
+        return Err(Error::new(ErrorCode::Busy, "provider probe has not ended"));
+    }
+    if let Some(blocker) = crate::agent_custody::custody_blocker_tx(conn, num, false, None)? {
+        let code = if blocker.unknown_artifact {
+            ErrorCode::ProviderProbeArtifactUnknown
+        } else {
+            ErrorCode::Busy
+        };
+        return Err(Error::new(
+            code,
+            format!("provider probe cleanup blocked by {}", blocker.detail),
+        ));
+    }
+    Ok(agent.generation)
+}
+
+fn linked_probe_send(conn: &Connection, num: i64) -> Result<Option<(String, String, i64)>> {
+    conn.query_row(
+        "SELECT c.id,c.state,c.generation FROM commands c JOIN commands p ON p.id=c.parent_command
+         WHERE c.target=?1 AND c.verb='send' AND c.probe=1 AND c.link_kind='send'
+           AND c.ordinal=0 AND p.target=c.target AND p.verb='launch'
+           AND json_type(p.args,'$._provider_probe')='text'",
+        [num],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(sql_error!())
+}
+
+fn probe_git_open(conn: &Connection, num: i64, generation: i64) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_state
+         WHERE agent=?1 AND generation=?2 AND source='git' AND state='open')",
+        params![num, generation],
+        |row| row.get(0),
+    )))
+}
+
 impl Store {
     /// Keyset page of ended maintenance Agents, independent of the hold
     /// result. Successful probes also need their scratch and session removed.
@@ -114,6 +167,47 @@ impl Store {
         .collect()
     }
 
+    /// Discover work on a snapshot. A blocked or already settled probe
+    /// needs no writer while the deletion preflight waits for custody.
+    pub fn ended_provider_probe_work(&self, agent_id: &str) -> Result<(bool, Option<i64>)> {
+        let _snapshot = self.begin_projection()?;
+        let conn = &self.connection;
+        let num = parse_agent_id(agent_id)?;
+        let generation = require_ended_probe(conn, num)?;
+        let reconcile = match linked_probe_send(conn, num)? {
+            Some((id, state, _)) => {
+                matches!(state.as_str(), "accepted" | "queued") || probe_hold(conn, &id)?.is_some()
+            }
+            None => false,
+        };
+        Ok((
+            reconcile,
+            probe_git_open(conn, num, generation)?.then_some(generation),
+        ))
+    }
+
+    /// A lost probe can retain an open Git observer. Recheck custody and the
+    /// exact generation under the single writer before closing it.
+    pub fn close_ended_provider_probe_git(
+        &mut self,
+        agent_id: &str,
+        generation: i64,
+        now: i64,
+    ) -> Result<Vec<core::Event>> {
+        self.ensure_writer_healthy()?;
+        let num = parse_agent_id(agent_id)?;
+        if require_ended_probe(&self.connection, num)? != generation {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "provider probe generation changed",
+            ));
+        }
+        if !probe_git_open(&self.connection, num, generation)? {
+            return Ok(Vec::new());
+        }
+        self.set_git_source_status(agent_id, generation, "stale", true, now)
+    }
+
     /// With custody closed, detach the exact interrupted maintenance
     /// claim. A missing terminal fact pauses automation; it is not success.
     pub fn reconcile_ended_provider_probe(
@@ -128,41 +222,8 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let Some(agent) = load_agent_by_num(&tx, num)? else {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "provider probe Agent disappeared",
-                ));
-            };
-            if !agent.is_automatic_provider_probe()
-                || !matches!(
-                    agent.state,
-                    core::AgentState::Stopped | core::AgentState::Failed | core::AgentState::Lost
-                )
-                || agent.active_turn.is_some()
-                || !agent.pending.is_empty()
-            {
-                return Err(Error::new(ErrorCode::Busy, "provider probe has not ended"));
-            }
-            if let Some(blocker) = crate::agent_custody::custody_blocker_tx(&tx, num, false, None)?
-            {
-                let code = if blocker.unknown_artifact {
-                    ErrorCode::ProviderProbeArtifactUnknown
-                } else {
-                    ErrorCode::Busy
-                };
-                return Err(Error::new(
-                    code,
-                    format!("provider probe cleanup blocked by {}", blocker.detail),
-                ));
-            }
-            let linked: Option<(String, String, i64)> = tx.query_row(
-                "SELECT c.id,c.state,c.generation FROM commands c JOIN commands p ON p.id=c.parent_command
-                 WHERE c.target=?1 AND c.verb='send' AND c.probe=1 AND c.link_kind='send'
-                   AND c.ordinal=0 AND p.target=c.target AND p.verb='launch'
-                   AND json_type(p.args,'$._provider_probe')='text'",
-                [num], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).optional().map_err(sql_error!())?;
+            require_ended_probe(&tx, num)?;
+            let linked = linked_probe_send(&tx, num)?;
             let mut events = Vec::new();
             if let Some((id, state, generation)) = linked {
                 if matches!(state.as_str(), "accepted" | "queued") {

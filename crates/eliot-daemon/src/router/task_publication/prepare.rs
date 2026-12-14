@@ -183,13 +183,11 @@ impl Router {
                     {
                         break;
                     }
-                    let rejected = self.inner.store.lock().await.reject_conflicting_follower(
-                        &step.id,
-                        ticket,
-                        &candidate,
-                        base,
-                        now_ms(),
-                    );
+                    let rejected = self
+                        .inner
+                        .store
+                        .reject_conflicting_follower(&step.id, ticket, &candidate, base)
+                        .await;
                     match rejected {
                         Ok(Some(event)) => self.publish_locked(&[event]),
                         Ok(None) => break,
@@ -308,8 +306,9 @@ impl Router {
         {
             return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
         }
-        self.publication_writer()
+        self.lock_after_task_controls(false)
             .await?
+            .0
             .begin_integration_preparation(&step.id, now_ms())?;
         let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
         let before = git.qualify_target().await?;
@@ -327,8 +326,9 @@ impl Router {
         if members.is_empty() && step.candidate.base == base {
             let next = Ulid::generate().to_string();
             let (events, successor) = self
-                .publication_writer()
+                .lock_after_task_controls(false)
                 .await?
+                .0
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
             self.publish_locked(&events);
             self.cleanup_publication_view(&step.id);
@@ -366,7 +366,7 @@ impl Router {
             return Ok(PublicationProgress::Idle);
         };
         {
-            let mut store = self.publication_writer().await?;
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
@@ -477,8 +477,9 @@ impl Router {
                     }
                     TaskCheckStep::Empty => {
                         let (events, successor) = self
-                            .publication_writer()
+                            .lock_after_task_controls(false)
                             .await?
+                            .0
                             .finish_integration_rebuild(&step.id, &scan, now_ms())?;
                         let rebuilt_ready = events.iter().any(|event| {
                             committed_rebuild_for(
@@ -507,27 +508,31 @@ impl Router {
                         } else {
                             IntegrationOutcome::Unexpected
                         };
-                        let events = self.inner.store.lock().await.settle_task_integration(
-                            &step.id,
-                            outcome,
-                            Some(&rebuild.base),
-                            Some(&detail),
-                            now_ms(),
-                        )?;
+                        let events = self
+                            .inner
+                            .store
+                            .settle_task_integration(
+                                &step.id,
+                                outcome,
+                                Some(&rebuild.base),
+                                Some(&detail),
+                            )
+                            .await?;
                         self.publish_locked(&events);
                         self.cleanup_publication_view(&step.id);
                         break;
                     }
                 }
             };
-            let mut store = self.inner.store.lock().await;
-            let (events, passed) =
-                store.settle_integration_check(&step.id, run, outcome, now_ms())?;
+            let (events, passed) = self
+                .inner
+                .store
+                .settle_integration_check(&step.id, run, outcome)
+                .await?;
             self.publish_locked(&events);
             if !passed || publication_stopping(&shutdown) {
                 break;
             }
-            drop(store);
             let id = step.id.clone();
             let (current, next_work) = match self
                 .read_snapshot(move |store| {

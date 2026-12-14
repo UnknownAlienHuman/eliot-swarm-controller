@@ -3,7 +3,7 @@ use super::StoreLock;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::{Error, ErrorCode, Result, SubmitCommand, api::OwnerInboxItemRef};
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Admission, Store, SubmissionContext};
+use eliot_store::{Admission, SubmissionContext};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -77,10 +77,14 @@ impl Drop for CommandWaiter<'_> {
 }
 
 impl CommandSubmissionQueue {
-    pub(crate) fn try_immediate<'a>(&self, store: &'a StoreLock) -> Option<super::StoreGuard<'a>> {
+    pub(crate) fn try_immediate<'a>(
+        &'a self,
+        store: &'a StoreLock,
+    ) -> Option<(super::StoreAdmission<'a>, tokio::sync::MutexGuard<'a, ()>)> {
+        let flush = self.flush.try_lock().ok()?;
         let ready = self.ready.lock_recover();
         if ready.callers.is_empty() {
-            store.try_lock().ok()
+            Some((store.try_admission().ok()?, flush))
         } else {
             None
         }
@@ -133,7 +137,7 @@ pub(crate) struct OwnerDecisionBinding {
 }
 
 impl OwnerDecisionBinding {
-    pub(crate) fn check(&self, store: &Store) -> Result<()> {
+    pub(crate) fn check(&self, store: &impl crate::rpc_latency::StoreChecks) -> Result<()> {
         store.check_owner_decision(&self.item, &self.action_id, now_ms())
     }
 }
@@ -142,9 +146,9 @@ tokio::task_local! {
     pub(crate) static OWNER_DECISION: OwnerDecisionBinding;
 }
 
-/// An inbox choice adds this check to the ordinary mutation while it holds the
-/// Store writer. Direct calls continue to use their normal admission rules.
-pub(crate) fn check_binding(store: &Store) -> Result<()> {
+/// An inbox choice adds a snapshot check fenced by the admission epoch.
+/// Direct calls continue to use their normal admission rules.
+pub(crate) fn check_binding(store: &impl crate::rpc_latency::StoreChecks) -> Result<()> {
     OWNER_DECISION
         .try_with(|binding| binding.check(store))
         .unwrap_or(Ok(()))
@@ -170,7 +174,7 @@ pub(crate) struct CommandSubmitDelivery {
 /// answer-target read. Single and grouped admission share it so both
 /// refuse the same submissions before any COMMIT.
 pub(crate) fn preflight_command_submission(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     principal: &str,
     request: &SubmitCommand,
     context: SubmissionContext<'_>,
@@ -188,7 +192,7 @@ pub(crate) fn preflight_command_submission(
         binding.check(store)?;
     }
     // The direct RPC exemption must survive asynchronous preparation.
-    // The writer keeps the selected lease fixed through admission.
+    // The mode fence keeps the selected lease fixed through admission.
     let restart_send = context
         .direct_command_rpc
         .then(|| restart_send_preparation(mode, restart_lease, &request.verb))
@@ -290,7 +294,10 @@ fn restart_send_preparation(
         .map(|lease| lease.id.clone())
 }
 
-fn validate_answer_request(store: &Store, request: &SubmitCommand) -> Result<()> {
+fn validate_answer_request(
+    store: &impl crate::rpc_latency::StoreChecks,
+    request: &SubmitCommand,
+) -> Result<()> {
     if store.get_command(&request.id)?.is_some() {
         // Store enforces the retained principal/payload binding on this retry.
         return Ok(());
@@ -368,13 +375,13 @@ impl StoreLock {
     ) -> Vec<CommandSubmitDelivery> {
         // Group acquisition on behalf of the batch: outside the leader's
         // own timing scope, since every item reports its own wait.
-        let mut store = self.lock_for_group().await;
+        let mut store = self.group_admission().await;
         let acquired_at = std::time::Instant::now();
         let mut batch = queue.take_group();
         if batch.is_empty() {
             return Vec::new();
         }
-        // Preflight every item under the same guard, mirroring the single
+        // Preflight every item on the same snapshot, mirroring the single
         // admission order: retained readback first, then the shared checks.
         let mut replies: Vec<Option<Result<CommandSubmitReceipt>>> =
             Vec::with_capacity(batch.len());
@@ -454,8 +461,8 @@ impl StoreLock {
                 }));
             }
         }
-        // Publish all committed rows in Store order before another writer can
-        // publish a later sequence, then deliver each caller's own outcome.
+        // The flush gate orders publication against the next command batch
+        // and the immediate path. Deliver individual outcomes afterwards.
         for reply in replies.iter().flatten() {
             if let Ok(receipt) = reply
                 && !receipt.admission.events.is_empty()

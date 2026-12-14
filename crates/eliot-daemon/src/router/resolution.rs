@@ -9,6 +9,7 @@
 //! transaction re-checks the stored terminality and the proof binding.
 use super::{Principal, Router, contains_known_secret_including_keys, require_owner};
 use super::{RpcParams, RpcReply};
+use crate::rpc_latency::StoreChecks as _;
 use crate::{common::now_ms, redaction::SecretSet};
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -98,9 +99,7 @@ impl Router {
             let keys = self
                 .inner
                 .store
-                .lock()
-                .await
-                .historical_unknown_turn_keys(after.as_ref());
+                .read(|snapshot| snapshot.historical_unknown_turn_keys(after.as_ref()));
             let keys = match keys {
                 Ok(keys) => keys,
                 Err(error) => {
@@ -116,9 +115,7 @@ impl Router {
                     let turn = router
                         .inner
                         .store
-                        .lock()
-                        .await
-                        .historical_unknown_turn_at(&key)?;
+                        .read(|snapshot| snapshot.historical_unknown_turn_at(&key))?;
                     if let Some(turn) = turn {
                         router.reconcile_historical_turn(&turn).await?;
                     }
@@ -191,7 +188,7 @@ impl Router {
             None
         };
         if let Some(status) = status {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
                 return Ok(());
             }
@@ -239,7 +236,7 @@ impl Router {
         &self,
         after: Option<&str>,
     ) -> Result<Option<String>> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         if self.inner.mode.load(std::sync::atomic::Ordering::SeqCst) != super::MODE_OPEN {
             return Ok(None);
         }
@@ -293,7 +290,7 @@ impl Router {
             )
         })?;
         let (change, restart_ids) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             super::check_binding(&store)?;
             let change = store.settle_stopped(&request, now_ms())?;
             self.publish_locked(&change.events);
@@ -335,7 +332,7 @@ impl Router {
             )
         })?;
         let command = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(value) = store.stored_command_resolution("owner", &request)? {
                 return RpcReply::encode_internal(value, "command resolution could not be encoded");
             }
@@ -366,9 +363,7 @@ impl Router {
             let preparation = self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_workspace(target)?
+                .read(|snapshot| snapshot.get_workspace(target))?
                 .ok_or_else(|| {
                     Error::new(ErrorCode::BadState, "command has no workspace to read back")
                 })?;
@@ -381,7 +376,7 @@ impl Router {
             return RpcReply::encode_internal(value, "command resolution could not be encoded");
         }
         let live_agent = if request.resolution == eliot_core::api::CommandResolution::Applied {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             match command {
                 Some(command)
                     if command.verb == "configure"
@@ -411,7 +406,7 @@ impl Router {
             None => None,
         };
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             super::check_binding(&store)?;
             let change = store.resolve_command_with_readback(
                 "owner",
@@ -477,7 +472,7 @@ impl Router {
         // conflicting binding fails here exactly as the resolving
         // transaction would report it.
         let replay = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.stored_turn_resolution("owner", &request)?
         };
         if let Some(value) = replay {
@@ -487,7 +482,7 @@ impl Router {
         // Read the stored generation and the readback binding first; the
         // resolving transaction below re-checks terminality and the proof.
         let (agent, readback) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let agent = store.get_agent(&request.agent)?;
             let readback = match &agent {
                 Some(agent)
@@ -524,7 +519,7 @@ impl Router {
             _ => None,
         };
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             super::check_binding(&store)?;
             let change = store.resolve_turn("owner", &request, proof.as_ref(), now_ms())?;
             self.publish_locked(&change.events);

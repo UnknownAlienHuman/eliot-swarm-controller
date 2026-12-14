@@ -2,7 +2,7 @@
 //! `lost` or `stopped` keeps its reservation until a later daemon verifies,
 //! outside the Store lock, that its custody closed.
 //!
-//! Store pages bound the read under the writer lock. A generation can finish
+//! Store pages bound each snapshot read. A generation can finish
 //! as soon as its own probe and any required retirement have settled.
 
 use crate::platform::RestartCustody::{self, Closed, Retained};
@@ -33,11 +33,10 @@ pub(super) async fn inventory(context: &Reconcile, boot: bool) -> Result<Pass> {
     let mut generations = Vec::<RetainedGeneration>::new();
     loop {
         let after = generations.last().map(|g| g.agent.as_str());
-        let page = context
-            .store
-            .lock()
-            .await
-            .restart_retained_generations(after)?;
+        let page = {
+            let store = context.store.readers().snapshot()?;
+            store.restart_retained_generations(after)?
+        };
         if page.is_empty() {
             break;
         }
@@ -78,7 +77,7 @@ pub(super) async fn settle(context: &Reconcile, mut pass: Pass, first_pass: bool
         // Publish in writer order. A refused release (e.g. a still-open
         // source) needs the same wait as any other missing proof.
         {
-            let mut store = context.store.lock().await;
+            let mut store = context.store.admission().await;
             let mut commit = |proof| -> Result<()> {
                 let events = restart_capacity::commit(&mut store, &owner, proof)?;
                 context.bus.publish(&events);

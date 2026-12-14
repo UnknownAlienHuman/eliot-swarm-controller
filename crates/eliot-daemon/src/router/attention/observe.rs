@@ -18,7 +18,7 @@ const MAX_PENDING_KINDS: usize = 16;
 const MAX_PROCESS_FACTS: usize = 16;
 
 pub(super) fn child_capture_is_current(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     captured: &CapturedAgent,
 ) -> Result<bool> {
     let Some(revision) = captured.children_revision else {
@@ -248,7 +248,7 @@ pub(super) async fn source_incident_recovered(
     agent_id: &str,
     generation: i64,
 ) -> Result<bool> {
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.readers().snapshot()?;
     let Some(agent) = store.get_agent(agent_id)? else {
         return Ok(true);
     };

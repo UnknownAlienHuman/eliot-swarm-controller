@@ -197,9 +197,7 @@ impl Router {
                 })?;
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .get_agent(target)?
+                    .read(|snapshot| snapshot.get_agent(target))?
                     .and_then(|agent| agent.workspace)
                     .map(PathBuf::from)
             }
@@ -269,12 +267,9 @@ impl Router {
             let Some(id) = request.target.as_deref() else {
                 return Ok(0);
             };
-            let snapshot = self
-                .inner
-                .store
-                .lock()
-                .await
-                .get_agent_owner_rules_input(id, request.expected_generation)?;
+            let snapshot = self.inner.store.read(|snapshot| {
+                snapshot.get_agent_owner_rules_input(id, request.expected_generation)
+            })?;
             let Some(snapshot) = snapshot else {
                 return Ok(0);
             };

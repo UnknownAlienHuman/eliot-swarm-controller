@@ -109,9 +109,8 @@ use scheduling::{
 use serde::{Deserialize, Serialize};
 pub use source::TaskTerminalReadback;
 use source::{
-    decode_wip, last_task_terminal_turn_on, require_task_terminal_turn, stop_wip_json,
-    task_custody_wait_thread, task_terminal_outcome, task_terminal_turn_binding,
-    unproven_task_terminal_turn, wip_start_on,
+    decode_wip, last_task_terminal_turn_on, require_task_terminal_turn, task_custody_wait_thread,
+    task_terminal_outcome, task_terminal_turn_binding, unproven_task_terminal_turn, wip_start_on,
 };
 pub(crate) use source::{
     require_task_source_scope_on, task_source_runtime_on, task_terminal_readback_for_turn_on,
@@ -133,3 +132,21 @@ pub use workspaces::{TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspac
 pub(crate) use workspaces::{
     TaskWorkspaceReadback, task_cleanup_workspace_on, task_workspace_custody_page_on,
 };
+
+/// Read-only evidence. The writer rechecks custody and mutable inputs before settlement.
+pub struct PreparedTaskStop {
+    scope: CommandScope,
+    proof: TaskStopProof,
+    encoded: String,
+    process: Option<String>,
+    binding: source::TaskTurnBinding,
+    terminal: Option<(i64, String)>,
+    wip: Option<String>,
+    high_water: i64,
+    budget_receipts: Vec<usage_history::ParkedExecutorBudgetReceipt>,
+}
+
+pub struct TaskWipPlan<'a> {
+    wip: &'a TaskWip,
+    encoded: String,
+}

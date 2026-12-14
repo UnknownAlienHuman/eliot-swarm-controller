@@ -2,6 +2,7 @@ use super::super::Principal;
 use super::{AttentionReport, CapturedAgent, IncidentKey, IncidentKind, Router};
 use crate::common::{OrJsonError, now_ms};
 use crate::config::AttentionConfig;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{CommandState, Error, Result, api::CommandSubmitRequest};
 use serde_json::json;
@@ -44,7 +45,7 @@ pub(super) async fn advance_time_ladder(
     }
 
     let report_event = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         store.attention_incident_event(&incident.incident_id)?
     };
     let Some(report_event) = report_event else {
@@ -71,7 +72,7 @@ pub(super) async fn advance_time_ladder(
         return Ok(());
     };
     let question = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         store.attention_turn_step(
             &key.agent,
             key.generation,
@@ -237,7 +238,7 @@ async fn claim_step(
     // All turn-bound terminal steps share the cap across stall episodes.
     // The Owner notice is also shared across the timed incident kinds.
     let reason = (!matches!(step, Step::OwnerNotice)).then(|| key.kind.as_str());
-    let mut store = router.inner.store.lock().await;
+    let mut store = router.inner.store.admission().await;
     if store
         .attention_turn_step(&key.agent, key.generation, turn, step.name(), reason)?
         .is_some()
@@ -297,7 +298,7 @@ async fn send_turn_notice(
         .as_deref()
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "timed attention notice has no turn"))?;
     let (operation_id, stored_report, command, mail_delivered, owner_receipt) = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         let Some((Some(operation_id), incident_id)) = store.attention_step_binding_for_turn(
             &key.agent,
             key.generation,
@@ -372,7 +373,10 @@ async fn submit_step(router: &Router, request: CommandSubmitRequest, wait: bool)
         let mut progress = router.progress_receiver();
         let _ = timeout(STEP_SETTLEMENT_TIMEOUT, async {
             loop {
-                let command = router.inner.store.lock().await.get_command(&id)?;
+                let command = router
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.get_command(&id))?;
                 if command.is_none_or(|command| {
                     command.state.is_terminal() || command.state == CommandState::Unknown
                 }) || progress.changed().await.is_err()

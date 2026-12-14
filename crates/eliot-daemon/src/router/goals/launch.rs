@@ -35,9 +35,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
         let registration = router
             .inner
             .store
-            .lock()
-            .await
-            .get_project_registration("owner", project_id)?;
+            .read(|snapshot| snapshot.get_project_registration("owner", project_id))?;
         if registration.is_none() {
             return Err(Error::new(
                 ErrorCode::NotAllowed,

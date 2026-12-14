@@ -634,7 +634,7 @@ async fn inspect_agent(
         )
         .await?
     {
-        let mut store = router.inner.store.lock().await;
+        let mut store = router.inner.store.admission().await;
         // The adapter's terminal write may have reached the host while the
         // readback was in flight. Let that write settle the original turn.
         if !runtime.terminal_write_in_flight(&captured.agent, &binding.turn_id) {
@@ -659,7 +659,7 @@ async fn inspect_agent(
         let event_seq = match trigger {
             Trigger::AgentLost { event_seq } => Some(event_seq),
             Trigger::Sweep | Trigger::SourceEvent { .. } => {
-                let store = router.inner.store.lock().await;
+                let store = router.inner.store.readers().snapshot()?;
                 store.latest_lost_event_seq(&captured.agent.id, captured.agent.generation)?
             }
         };
@@ -667,9 +667,7 @@ async fn inspect_agent(
             let process_loss_turn = router
                 .inner
                 .store
-                .lock()
-                .await
-                .process_loss_turn(agent_id, generation, event_seq)?;
+                .read(|snapshot| snapshot.process_loss_turn(agent_id, generation, event_seq))?;
             if process_loss_turn.is_some() || !unattended_children {
                 return inspect_lost_agent(
                     router,
@@ -773,32 +771,33 @@ async fn inspect_agent(
     let incident_id = frozen.report.incident_id.clone();
     let baseline_progress_at = frozen.report.progress_basis_at;
     let baseline_model_progress_at = frozen.report.last_model_progress_at;
-    let child_guard = if key.kind == IncidentKind::ChildrenUnattended {
-        Some(router.inner.store.lock().await)
-    } else {
-        None
-    };
-    if let Some(store) = child_guard.as_deref()
-        && !child_capture_is_current(store, &after_probe)?
     {
-        return Ok(());
+        let child_guard = if key.kind == IncidentKind::ChildrenUnattended {
+            Some(router.inner.store.admission().await)
+        } else {
+            None
+        };
+        if let Some(store) = child_guard.as_ref()
+            && !child_capture_is_current(store, &after_probe)?
+        {
+            return Ok(());
+        }
+        state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .insert(
+                key.clone(),
+                ActiveIncident {
+                    incident_id,
+                    baseline_progress_at,
+                    baseline_model_progress_at,
+                    incident_delivery: Some(frozen),
+                    recovery_delivery: None,
+                    is_loss: false,
+                },
+            );
     }
-    state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .active
-        .insert(
-            key.clone(),
-            ActiveIncident {
-                incident_id,
-                baseline_progress_at,
-                baseline_model_progress_at,
-                incident_delivery: Some(frozen),
-                recovery_delivery: None,
-                is_loss: false,
-            },
-        );
-    drop(child_guard);
     let _ = deliver_active_incident(router, &state, &key).await?;
     if matches!(
         key.kind,
@@ -849,7 +848,7 @@ async fn inspect_lost_agent(
     // the evidence was pruned between the trigger and this read, there is
     // nothing to anchor on: skip rather than synthesize an event identity.
     let loss_ts = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         store.daemon_event_timestamp(event_seq)?
     };
     let Some(loss_ts) = loss_ts else {
@@ -859,9 +858,7 @@ async fn inspect_lost_agent(
         let turn = router
             .inner
             .store
-            .lock()
-            .await
-            .historical_unknown_turn(agent_id, generation, &turn_id)?;
+            .read(|snapshot| snapshot.historical_unknown_turn(agent_id, generation, &turn_id))?;
         if let Some(turn) = turn {
             router.reconcile_historical_turn(&turn).await?;
         }
@@ -935,7 +932,7 @@ async fn inspect_lost_agent(
         return Ok(());
     };
     let loss_turn_id = {
-        let store = router.inner.store.lock().await;
+        let store = router.inner.store.readers().snapshot()?;
         store.attention_loss_turn_id(agent_id, generation, event_seq)?
     };
     let mut report = build_report(

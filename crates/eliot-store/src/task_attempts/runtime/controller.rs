@@ -2,13 +2,11 @@
 use super::*;
 
 impl Store {
-    pub fn sync_task_dispatch_wait(
-        &mut self,
+    pub fn prepare_task_dispatch_wait(
         task: &str,
         rows: &[(&str, &str)],
-        now: i64,
-    ) -> Result<()> {
-        let wait = (!rows.is_empty()).then(|| core::api::OwnerWait {
+    ) -> Option<core::api::OwnerWait> {
+        (!rows.is_empty()).then(|| core::api::OwnerWait {
             reason: format!(
                 "Task {task} dispatched without effect: {}",
                 rows.iter()
@@ -20,14 +18,17 @@ impl Store {
                 .to_owned(),
             next_at_ms: None,
             owner_action: None,
-        });
+        })
+    }
+
+    pub fn sync_task_dispatch_wait(
+        &mut self,
+        task: &str,
+        wait: Option<&core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
         self.task_write(|tx| {
-            crate::coordination::sync_owner_wait_tx(
-                tx,
-                &format!("task-dispatch:{task}"),
-                wait.as_ref(),
-                now,
-            )
+            crate::coordination::sync_owner_wait_tx(tx, &format!("task-dispatch:{task}"), wait, now)
         })
     }
 

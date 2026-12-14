@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::LaunchWaitReason;
 use eliot_core::api::{LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest};
@@ -199,7 +200,7 @@ impl Router {
         use eliot_core::api::LaunchIntentState;
         let state = match view.state {
             LaunchIntentState::Admitted => {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 let command = store.get_command(&view.id)?.ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotFound,
@@ -247,7 +248,7 @@ impl Router {
                 .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
         };
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if task_intake && store.launch_task_receipt(&request)?.is_some() {
                 return task_intent_reply(&store);
             }
@@ -276,7 +277,7 @@ impl Router {
             .await?
             .is_some()
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             return task_intent_reply(&store);
         }
         let attempt = async {
@@ -288,7 +289,8 @@ impl Router {
                     SubmissionScope::Verify,
                 )
                 .await?;
-            let mut store = self.inner.store.lock().await;
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
             check_binding(&store)?;
             self.check_queued_launch(&store, &prepared.request)?;
             let (view, admission) = store.admit_enqueued_launch(
@@ -326,9 +328,7 @@ impl Router {
                 if let Some(view) = self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .replay_launch_intent(&caller, &original)?
+                    .read(|snapshot| snapshot.replay_launch_intent(&caller, &original))?
                 {
                     return encode(view);
                 }
@@ -339,7 +339,7 @@ impl Router {
 
     fn check_queued_launch(
         &self,
-        store: &eliot_store::Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         request: &SubmitCommand,
     ) -> Result<()> {
         self.check_command_admission_mode("launch")?;
@@ -367,7 +367,7 @@ impl Router {
     ) -> Result<eliot_core::api::LaunchIntentView> {
         let caller = principal_name(principal);
         if request.args.get("chat") != Some(&Value::Bool(true)) {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             hierarchy::default_child_workspace(&store, &mut request)?;
             drop(store);
             normalize_launch(&mut request, principal)?;
@@ -379,7 +379,8 @@ impl Router {
         // while this waits must not reinterpret the request at dispatch.
         request.args[PLAIN_AGENT_LAUNCH] = Value::Bool(true);
         let view = {
-            let mut store = self.inner.store.lock().await;
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
             check_binding(&store)?;
             self.check_command_admission_mode("launch")?;
             store.enqueue_launch(
@@ -431,9 +432,7 @@ impl Router {
             return self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_agent(parent)?
+                .read(|snapshot| snapshot.get_agent(parent))?
                 .map(|agent| agent.project)
                 .ok_or_else(|| {
                     Error::new(
@@ -612,9 +611,8 @@ impl Router {
             let retained = self
                 .inner
                 .store
-                .lock()
-                .await
-                .retain_launch_source_snapshot(&intent.view.id, &candidate)?;
+                .retain_launch_source_snapshot(&intent.view.id, &candidate)
+                .await?;
             frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
         }
         let prepared = self
@@ -676,7 +674,8 @@ impl Router {
                 .prepare_launch_intent(&intent, request, &mut limiting)
                 .await?;
             route = checked_route(&prepared.request, route.as_deref(), automatic)?;
-            let mut store = self.inner.store.lock().await;
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
             self.check_queued_launch(&store, &prepared.request)?;
             let admission = store.admit_launch_intent(
                 &intent,
@@ -731,7 +730,7 @@ impl Router {
             }
         });
         if rejected || intent.view.reason.as_ref() != Some(&reason) || intent.route != route {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if store.is_write_faulted() {
                 return Err(error);
             }

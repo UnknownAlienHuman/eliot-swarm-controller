@@ -1,6 +1,7 @@
 //! Command submission, preparation and retained admission readback.
 
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
     let value = match timeout {
@@ -95,7 +96,10 @@ impl Router {
         else {
             return error;
         };
-        let admitted = !matches!(self.inner.store.lock().await.get_command(id), Ok(None));
+        let admitted = !matches!(
+            self.inner.store.read(|store| store.get_command(id)),
+            Ok(None)
+        );
         if admitted {
             error
         } else {
@@ -129,7 +133,7 @@ impl Router {
             require_owner(principal)?;
             self.reject_secret_command_args(&request)?;
             let effort = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 if let Some(value) = store.task_configure_replay(&request)? {
                     return Ok(json!(value));
                 }
@@ -141,7 +145,7 @@ impl Router {
                 .check_task_effort(&scope, &effort)
                 .await?;
             let change = {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 check_binding(&store)?;
                 self.check_command_admission_mode("configure")?;
                 let change = store.apply_task_config(&scope, &request, &effort, now_ms())?;
@@ -186,9 +190,7 @@ impl Router {
                 let receipt = self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .launch_task_receipt(&replay_request)?;
+                    .read(|snapshot| snapshot.launch_task_receipt(&replay_request))?;
                 return receipt.map(task_launch_submit_result).ok_or(error);
             }
             Err(error) => return Err(error),
@@ -234,11 +236,9 @@ impl Router {
                     )
                 })?;
                 let stop = eliot_core::ResumeContinuationArgs::read(&request.args)?;
-                let turn = self.inner.store.lock().await.continuation_stop_turn(
-                    agent,
-                    generation,
-                    stop.continue_from_stop,
-                )?;
+                let turn = self.inner.store.read(|snapshot| {
+                    snapshot.continuation_stop_turn(agent, generation, stop.continue_from_stop)
+                })?;
                 let text = self
                     .continuation_brief(agent, generation, Some(&turn), &request.id)
                     .await?;
@@ -332,12 +332,12 @@ impl Router {
         })
     }
 
-    // Caller holds the writer used by shutdown to change mode. Retained reads
+    // Caller shares the mode fence with other admissions. Retained reads
     // precede both the shutdown gate and Store's writer-health check, including
     // when an identical admission won during asynchronous preparation.
     pub(super) fn admit_prepared_submission(
         &self,
-        store: &mut eliot_store::Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         principal: &str,
         prepared: PreparedSubmission,
         context: SubmissionContext<'_>,
@@ -362,7 +362,8 @@ impl Router {
         prepared: PreparedSubmission,
     ) -> Result<Admission> {
         let admission = {
-            let mut store = self.inner.store.lock().await;
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
             let admission = self.admit_prepared_submission(
                 &mut store,
                 "owner",
@@ -379,7 +380,7 @@ impl Router {
 
     pub(super) fn admit_submission(
         &self,
-        store: &mut eliot_store::Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         principal: &str,
         submission: CommandSubmission,
         workspace: Option<WorkspacePreparationInput>,
@@ -406,7 +407,7 @@ impl Router {
 
     pub(super) fn preflight_command_submission(
         &self,
-        store: &eliot_store::Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         principal: &str,
         request: &SubmitCommand,
         context: SubmissionContext<'_>,
@@ -435,9 +436,10 @@ impl Router {
         workspace: Option<WorkspacePreparationInput>,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
+        let _settings = self.inner.store.settings.read().await;
         let queue = &self.inner.command_submits;
         let queued_at = std::time::Instant::now();
-        if let Some(mut store) = queue.try_immediate(&self.inner.store) {
+        if let Some((mut store, flush)) = queue.try_immediate(&self.inner.store) {
             let principal = principal_name(principal);
             let admission =
                 self.admit_submission(&mut store, &principal, submission, workspace, context)?;
@@ -445,6 +447,7 @@ impl Router {
                 self.publish_locked(&admission.events);
             }
             drop(store);
+            drop(flush);
             self.note_and_schedule_admission(&admission);
             self.signal_progress();
             return Ok(admission);
@@ -576,71 +579,82 @@ impl Router {
                 .map(|admission| self.retained_command_result(admission))
                 .transpose();
         }
-        let store = self.inner.store.lock().await;
-        store.ensure_committed_reads()?;
-        if has_daemon_owned_source {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "source delivery metadata is daemon-owned",
-            ));
-        }
-        if request.verb == "launch" {
-            reject_launch_derived_keys(&request.args)?;
-            if let Some(intent) = store.replay_direct_launch(&principal_name(principal), request)? {
-                drop(store);
-                return self.direct_launch_result(intent).await.map(Some);
-            }
-        }
-        // A same-ID retry of a launch or send with `sources` replays the text
-        // its first admission delivered, when that text is this request's
-        // prompt plus the delivered block.
-        if matches!(request.verb.as_str(), "launch" | "send")
-            && request.args.get("sources").is_some()
-            && let Some(retained) = store.get_command(&request.id)?
-            && let Some(stored) = eliot_store::input_before_owner_rules(&retained)
-            && sources::is_delivery_of(
-                stored,
-                request
-                    .args
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )
-        {
-            request.args["text"] = json!(stored);
-            if let Some(args) = request.args.as_object_mut() {
-                args.remove("sources");
-            }
-        }
-        match request.verb.as_str() {
-            "launch" => {
-                if let Some(retained) = retained_launch_profile(&store, request)? {
-                    if request.args.get("chat") == Some(&Value::Bool(true))
-                        && request.args.get("workspace").is_none()
-                    {
-                        if let Some(workspace) = retained.workspace.clone() {
-                            request.args["workspace"] = workspace;
-                        }
-                        request.args["project"] = json!("");
-                    }
-                    align_retained_workspace_alias(request, retained.workspace.as_ref());
-                    install_retained_profile(request, retained)?;
+        let replay = {
+            let store = self.inner.store.readers().snapshot()?;
+            (|| {
+                store.ensure_committed_reads()?;
+                if has_daemon_owned_source {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "source delivery metadata is daemon-owned",
+                    ));
                 }
-            }
-            "attach" => {
-                normalize_attach(request)?;
-                install_retained_attach_profile(&store, request)?;
-            }
-            "detach" => Self::hydrate_detach_generation_from_store(&store, request)?,
-            "resume" => normalize_resume(request)?,
-            _ => {}
-        }
+                if request.verb == "launch" {
+                    reject_launch_derived_keys(&request.args)?;
+                    if let Some(intent) =
+                        store.replay_direct_launch(&principal_name(principal), request)?
+                    {
+                        return Ok((Some(intent), None));
+                    }
+                }
+                // A same-ID retry of a launch or send with `sources` replays the text
+                // its first admission delivered, when that text is this request's
+                // prompt plus the delivered block.
+                if matches!(request.verb.as_str(), "launch" | "send")
+                    && request.args.get("sources").is_some()
+                    && let Some(retained) = store.get_command(&request.id)?
+                    && let Some(stored) = eliot_store::input_before_owner_rules(&retained)
+                    && sources::is_delivery_of(
+                        stored,
+                        request
+                            .args
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                {
+                    request.args["text"] = json!(stored);
+                    if let Some(args) = request.args.as_object_mut() {
+                        args.remove("sources");
+                    }
+                }
+                match request.verb.as_str() {
+                    "launch" => {
+                        if let Some(retained) = retained_launch_profile(&store, request)? {
+                            if request.args.get("chat") == Some(&Value::Bool(true))
+                                && request.args.get("workspace").is_none()
+                            {
+                                if let Some(workspace) = retained.workspace.clone() {
+                                    request.args["workspace"] = workspace;
+                                }
+                                request.args["project"] = json!("");
+                            }
+                            align_retained_workspace_alias(request, retained.workspace.as_ref());
+                            install_retained_profile(request, retained)?;
+                        }
+                    }
+                    "attach" => {
+                        normalize_attach(request)?;
+                        install_retained_attach_profile(&store, request)?;
+                    }
+                    "detach" => Self::hydrate_detach_generation_from_store(&store, request)?,
+                    "resume" => normalize_resume(request)?,
+                    _ => {}
+                }
 
-        let admission =
-            store.replay_command_submission(&principal_name(principal), request, remote)?;
-        admission
-            .map(|admission| self.retained_command_result(admission))
-            .transpose()
+                let admission =
+                    store.replay_command_submission(&principal_name(principal), request, remote)?;
+                let retained = admission
+                    .map(|admission| self.retained_command_result(admission))
+                    .transpose()?;
+                Ok((None, retained))
+            })()
+        };
+        let (intent, retained) = replay?;
+        match intent {
+            Some(intent) => self.direct_launch_result(intent).await.map(Some),
+            None => Ok(retained),
+        }
     }
 
     pub(super) fn retained_command_result(&self, admission: Admission) -> Result<Value> {
@@ -720,7 +734,8 @@ impl Router {
         };
         let saved_principal = principal_name(principal);
         let admission = {
-            let mut store = self.inner.store.lock().await;
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
             self.admit_prepared_submission(&mut store, &saved_principal, prepared, context)
                 .inspect(|admission| self.publish_locked(&admission.events))
         };
@@ -758,7 +773,7 @@ impl Router {
         timeout_ms: i64,
     ) -> Result<Option<Value>> {
         let admission = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let principal = principal_name(principal);
             match kind {
                 GitSubmission::Fetch => {
@@ -819,7 +834,7 @@ impl Router {
             Principal::Owner => None,
             Principal::Agent { id, generation } => {
                 let (agent, registration) = {
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     let agent = store.get_agent(id)?.ok_or_else(|| {
                         Error::new(ErrorCode::StaleGeneration, "manager Agent is absent")
                     })?;
@@ -891,9 +906,9 @@ impl Router {
             Principal::Owner => self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_project_registration("owner", &definition.repository)?
+                .read(|snapshot| {
+                    snapshot.get_project_registration("owner", &definition.repository)
+                })?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotFound,
@@ -903,9 +918,9 @@ impl Router {
             Principal::Agent { .. } => self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_project_registration("owner", &definition.repository)?
+                .read(|snapshot| {
+                    snapshot.get_project_registration("owner", &definition.repository)
+                })?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotAllowed,
@@ -957,7 +972,7 @@ impl Router {
             .prepare_submission_after_authorization(request, &Principal::Owner, false, true)
             .await?;
         let submitted = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let submitted = self.admit_prepared_submission(
                 &mut store,
                 &principal_name(&Principal::Owner),
@@ -1021,9 +1036,9 @@ impl Router {
             Principal::Owner => self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_project_registration("owner", &definition.repository)?
+                .read(|snapshot| {
+                    snapshot.get_project_registration("owner", &definition.repository)
+                })?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotFound,
@@ -1077,7 +1092,7 @@ impl Router {
         if request.verb == "worktree.remove" {
             require_owner(principal)?;
         }
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         store.ensure_committed_reads()?;
         hierarchy::authorize_agent_submit_scope(&store, principal, request)
     }
@@ -1160,7 +1175,7 @@ impl Router {
             } else {
                 let frozen = async {
                     {
-                        let store = self.inner.store.lock().await;
+                        let store = self.inner.store.readers().snapshot()?;
                         hierarchy::authorize_agent_submit(&store, principal)?;
                         hierarchy::default_child_workspace(&store, &mut request)?;
                     }
@@ -1214,7 +1229,7 @@ impl Router {
                         request.args[eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG] = json!(identity);
                     }
                     let parent_workspace = {
-                        let store = self.inner.store.lock().await;
+                        let store = self.inner.store.readers().snapshot()?;
                         hierarchy::inherit_launch_project_scope(&store, &mut request)?
                     };
                     let resolve_project = !chat && request.args.get("parent").is_none();
@@ -1334,7 +1349,7 @@ impl Router {
         if is_native_control_verb(&request.verb)
             && let Some(target) = request.target.as_deref()
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             // Preserve idempotent command retries; Store checks new controls
             // transactionally after resolving an existing command binding.
             if store.get_command(&request.id)?.is_none() {
@@ -1365,7 +1380,7 @@ impl Router {
             return Ok(());
         };
         let agent = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if !matches!(store.get_command(&request.id), Ok(None)) {
                 return Ok(());
             }
@@ -1391,7 +1406,7 @@ impl Router {
     }
 
     async fn hydrate_retained_launch(&self, request: &mut SubmitCommand) -> Result<bool> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         store.ensure_committed_reads()?;
         if let Some(retained) = retained_launch_profile(&store, request)? {
             if request.args.get("chat") == Some(&Value::Bool(true))
@@ -1410,7 +1425,7 @@ impl Router {
     }
 
     async fn hydrate_detach_generation(&self, request: &mut SubmitCommand) -> Result<()> {
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         store.ensure_committed_reads()?;
         Self::hydrate_detach_generation_from_store(&store, request)
     }
@@ -1513,9 +1528,7 @@ impl Router {
         };
         self.inner
             .store
-            .lock()
-            .await
-            .get_project_registration("owner", &project)
+            .read(|snapshot| snapshot.get_project_registration("owner", &project))
     }
 
     pub(super) async fn freeze_launch_admission(
@@ -1592,7 +1605,7 @@ impl Router {
             .as_deref()
             .filter(|project| !project.trim().is_empty())
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             registered_checkout = store
                 .get_project_registration("owner", project)?
                 .map(|registration| registration.checkout);
@@ -1663,9 +1676,7 @@ impl Router {
             registered_checkout = Some(
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .get_workspace_by_path(base_workspace)?
+                    .read(|snapshot| snapshot.get_workspace_by_path(base_workspace))?
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::NotAllowed,
@@ -1814,7 +1825,7 @@ impl Router {
                 )
             })?
         } else if let Some(parent_id) = request.args.get("parent").and_then(Value::as_str) {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let parent = store
                 .get_agent(parent_id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch parent was not found"))?;
@@ -2002,7 +2013,7 @@ impl Router {
                 .await?;
             install_frozen_profile(request, &harness, snapshot, true)?;
             {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 hierarchy::check_agent_launch_authority(&store, principal, request)?;
             }
             return Ok(false);
@@ -2023,7 +2034,7 @@ impl Router {
                     .await?;
             }
             install_frozen_profile(request, &harness, snapshot, true)?;
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             hierarchy::check_agent_launch_authority(&store, principal, request)?;
             return Ok(false);
         }
@@ -2047,7 +2058,7 @@ impl Router {
                 Error::new(ErrorCode::Invalid, "launch parent must be an Agent id")
             })?;
             let parent = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 store.get_agent(parent_id)?.ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotFound,
@@ -2176,7 +2187,7 @@ impl Router {
         if matches!(principal, Principal::Agent { .. }) {
             launch.check_delegated_selectors(&snapshot)?;
             install_frozen_profile(request, &harness, snapshot.clone(), true)?;
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             hierarchy::check_agent_launch_authority(&store, principal, request)?;
         }
         if command_bound {
@@ -2231,7 +2242,7 @@ impl Router {
             .await?;
         install_frozen_profile(request, &harness, snapshot, true)?;
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             hierarchy::check_agent_launch_authority(&store, principal, request)?;
         }
         self.check_automatic_harness_admission(principal, routing, &harness)

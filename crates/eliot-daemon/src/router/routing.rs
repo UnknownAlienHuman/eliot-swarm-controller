@@ -197,7 +197,7 @@ impl Router {
             return Ok(Vec::new());
         }
         let (project_profiles, routes_rev, routes) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let Some(project) = store.get_project_registration("owner", project_id)? else {
                 return Ok(Vec::new());
             };
@@ -278,9 +278,7 @@ impl Router {
         let withheld = self
             .inner
             .store
-            .lock()
-            .await
-            .withheld_provider_routes(source, now_ms())?;
+            .read(|snapshot| snapshot.withheld_provider_routes(source, now_ms()))?;
         let route_withheld = eliot_core::provider_response_route_key(&snapshot)
             .is_some_and(|key| withheld.contains(&key));
         if route_withheld
@@ -355,7 +353,7 @@ impl Router {
         let routing = crate::config::load_routing_config(&self.inner.data_root)?;
         let provider_reactions = self.inner.attention.provider_refusal.enabled;
         let parent = if matches!(principal, Principal::Agent { .. }) {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let id = required_text(&request.args, "parent")?;
             Some(
                 store
@@ -425,9 +423,7 @@ impl Router {
         if self
             .inner
             .store
-            .lock()
-            .await
-            .harness_check_blocks_automatic(harness)?
+            .read(|snapshot| snapshot.harness_check_blocks_automatic(harness))?
         {
             return Err(Error::new(
                 ErrorCode::HarnessCheckFailed,
@@ -487,9 +483,7 @@ impl Router {
             withheld_provider_routes: self
                 .inner
                 .store
-                .lock()
-                .await
-                .withheld_provider_routes(source, now_ms())?,
+                .read(|snapshot| snapshot.withheld_provider_routes(source, now_ms()))?,
             ..RoutePreflight::default()
         };
         let (name, _, snapshot) = self
@@ -587,7 +581,10 @@ impl Router {
         &self,
         refused_route: &str,
     ) -> Result<Vec<(RouteDefinition, CyberAccessProgram)>> {
-        let accepted = self.inner.store.lock().await.routes_definition()?;
+        let accepted = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.routes_definition())?;
         let Some(routes) = accepted.definition else {
             return Ok(Vec::new());
         };
@@ -614,9 +611,7 @@ impl Router {
             if self
                 .inner
                 .store
-                .lock()
-                .await
-                .check_route_qualification(&binding)?
+                .read(|snapshot| snapshot.check_route_qualification(&binding))?
                 == RouteQualificationStatus::Qualified
             {
                 eligible.push((route.clone(), program));
@@ -647,7 +642,12 @@ impl Router {
             u128::from_be_bytes(random),
         )
         .to_string();
-        if self.inner.store.lock().await.get_command(&id)?.is_some() {
+        if self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_command(&id))?
+            .is_some()
+        {
             return Ok(());
         }
         // A provider message can carry line breaks; notify text admits none.
@@ -787,9 +787,7 @@ impl Router {
                     Some(workspace) => self
                         .inner
                         .store
-                        .lock()
-                        .await
-                        .worktree_branch_base(workspace)?
+                        .read(|snapshot| snapshot.worktree_branch_base(workspace))?
                         .is_some(),
                     None => false,
                 };
@@ -798,9 +796,7 @@ impl Router {
         let withheld_provider_routes = self
             .inner
             .store
-            .lock()
-            .await
-            .withheld_provider_routes(source, now_ms())?;
+            .read(|snapshot| snapshot.withheld_provider_routes(source, now_ms()))?;
         let preflight = RoutePreflight {
             provider_switch: true,
             automatic: true,
@@ -961,9 +957,7 @@ impl Router {
         if self
             .inner
             .store
-            .lock()
-            .await
-            .harness_check_blocks_automatic(&harness)?
+            .read(|snapshot| snapshot.harness_check_blocks_automatic(&harness))?
         {
             return Ok(Err(RouteSkipReason::HarnessCheckFailed));
         }
@@ -987,7 +981,7 @@ impl Router {
             let mut candidate = request.clone();
             candidate.args["profile"] = Value::String(name.to_owned());
             install_frozen_profile(&mut candidate, &harness, snapshot.clone(), true)?;
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if hierarchy::check_agent_launch_authority(&store, principal, &candidate).is_err() {
                 return Ok(Err(RouteSkipReason::Unauthorized));
             }
@@ -1093,7 +1087,7 @@ impl Router {
             if !preflight.preview {
                 self.refresh_model_hold(name, &snapshot).await;
             }
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let probe_at = preflight.offer_due_probe.then(now_ms);
             if let Some(error) = store.routing_refusal_with_reserve(
                 name,

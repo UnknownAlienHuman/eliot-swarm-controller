@@ -2,6 +2,7 @@
 //! in the Claude plugin; this module owns Store-before-effect and publication.
 
 use super::{MODE_OPEN, Principal, Router, RpcParams, RpcReply, require_owner};
+use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::{now_ms, secure_eq},
     platform::data_dir::{ensure_private_root, read_private_bytes, replace_private_file},
@@ -92,7 +93,10 @@ impl Router {
         let _request = params.decode()?;
         let (client, version) = scope(principal)?;
         encode(InferenceIdentityResponse {
-            controller_id: self.inner.store.lock().await.inference_controller_id()?,
+            controller_id: self
+                .inner
+                .store
+                .read(|snapshot| snapshot.inference_controller_id())?,
             client_id: client.to_owned(),
             principal: "memory_inference".to_owned(),
             token_version: version,
@@ -110,15 +114,19 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let _operation = self.inner.inference_ops.lock().await;
-        let mut store = self.inner.store.lock().await;
-        if let Some(value) = store.inference_owner_replay(method, &request)? {
+        let replay = self
+            .inner
+            .store
+            .read(|reader| reader.inference_owner_replay(method, &request))?;
+        if let Some(value) = replay {
             if method == "inference.client.retire" {
-                self.reconcile_credential_retirement(&mut store, &request, &value)?;
+                self.reconcile_credential_retirement(&request, &value)
+                    .await?;
                 return RpcReply::from_stored(value).map_err(|_| unknown());
             }
             let result: InferenceCredentialResponse =
                 serde_json::from_value(value.clone()).map_err(|_| unknown())?;
-            self.check_credential_file(&store, &result)?;
+            self.check_credential_file(&result)?;
             return RpcReply::from_stored(value).map_err(|_| unknown());
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -127,11 +135,19 @@ impl Router {
                 "daemon admission is closed",
             ));
         }
-        store.inference_credential_preflight(method, &request)?;
-        let controller = store.inference_controller_id()?;
+        self.inner
+            .store
+            .admission()
+            .await
+            .inference_credential_preflight(method, &request)?;
+        let controller = self
+            .inner
+            .store
+            .read(eliot_store::Store::inference_controller_id)?;
         if method == "inference.client.retire" {
-            let (previous_version, previous_file) = store
-                .inference_previous_credential(&request.client_id, request.expected_version)?;
+            let (previous_version, previous_file) = self.inner.store.read(|reader| {
+                reader.inference_previous_credential(&request.client_id, request.expected_version)
+            })?;
             let previous = InferenceCredentialResponse {
                 client_id: request.client_id.clone(),
                 token_version: previous_version,
@@ -140,19 +156,24 @@ impl Router {
             };
             // Validate and hash-check the old file before committing the durable
             // fence that removes its hash from the authentication table.
-            self.check_credential_file(&store, &previous)?;
+            self.check_credential_file(&previous)?;
             let result = InferenceCredentialResponse {
                 client_id: request.client_id.clone(),
                 token_version: request.expected_version,
                 credential_file: previous_file,
                 phase: "retired".to_owned(),
             };
-            let value = store.inference_credential(method, &request, "", &result, now_ms())?;
-            self.reconcile_credential_retirement(&mut store, &request, &value)?;
+            let value = self
+                .commit_client_update(method, &request, "", &result)
+                .await?;
+            self.reconcile_credential_retirement(&request, &value)
+                .await?;
             return RpcReply::from_stored(value).map_err(|_| unknown());
         }
         let file_name = if method == "inference.client.promote" {
-            store.inference_pending_file(&request.client_id)?
+            self.inner
+                .store
+                .read(|reader| reader.inference_pending_file(&request.client_id))?
         } else {
             format!("inference-credential-{}.json", request.id)
         };
@@ -210,21 +231,40 @@ impl Router {
             }
             .to_owned(),
         };
-        let value = store.inference_credential(
-            method,
-            &request,
-            &sha256_hex(record.credential.as_bytes()),
-            &response,
-            now_ms(),
-        )?;
+        let value = self
+            .commit_client_update(
+                method,
+                &request,
+                &sha256_hex(record.credential.as_bytes()),
+                &response,
+            )
+            .await?;
         RpcReply::from_stored(value)
+    }
+
+    // The caller owns inference_ops across file publication. Check admission
+    // again under the shutdown mode fence before committing the binding.
+    async fn commit_client_update(
+        &self,
+        method: &str,
+        request: &InferenceCredentialRequest,
+        hash: &str,
+        response: &InferenceCredentialResponse,
+    ) -> Result<Value> {
+        let mut writer = self.inner.store.admission().await;
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "daemon admission is closed",
+            ));
+        }
+        writer.inference_credential(method, request, hash, response, now_ms())
     }
 
     /// Reconcile a committed retirement intent by deleting only its fixed,
     /// daemon-owned credential basename and recording verified absence.
-    fn reconcile_credential_retirement(
+    async fn reconcile_credential_retirement(
         &self,
-        store: &mut eliot_store::Store,
         request: &InferenceCredentialRequest,
         value: &Value,
     ) -> Result<()> {
@@ -237,7 +277,10 @@ impl Router {
         {
             return Err(unknown());
         }
-        let retirement_file = store.inference_retirement_file(&request.client_id, &request.id)?;
+        let retirement_file = self
+            .inner
+            .store
+            .read(|reader| reader.inference_retirement_file(&request.client_id, &request.id))?;
         if retirement_file
             .as_deref()
             .is_some_and(|file_name| file_name != result.credential_file)
@@ -262,7 +305,10 @@ impl Router {
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if retirement_file.is_some() {
-                    store.inference_retirement_complete(&request.client_id, &request.id)?;
+                    self.inner
+                        .store
+                        .inference_retirement_complete(&request.client_id, &request.id)
+                        .await?;
                 }
                 Ok(())
             }
@@ -270,11 +316,7 @@ impl Router {
         }
     }
 
-    fn check_credential_file(
-        &self,
-        store: &eliot_store::Store,
-        result: &InferenceCredentialResponse,
-    ) -> Result<()> {
+    fn check_credential_file(&self, result: &InferenceCredentialResponse) -> Result<()> {
         if Path::new(&result.credential_file)
             .file_name()
             .and_then(|s| s.to_str())
@@ -287,6 +329,7 @@ impl Router {
                 .map_err(|_| unknown())?,
         )
         .map_err(|_| unknown())?;
+        let store = self.inner.store.readers().snapshot()?;
         if record.controller_id != store.inference_controller_id()?
             || record.client_id != result.client_id
             || record.token_version != result.token_version
@@ -325,7 +368,7 @@ impl Router {
         if let Some(receipt) = self
             .inner
             .store
-            .lock()
+            .admission()
             .await
             .inference_text_replay(client, &request)?
         {
@@ -355,15 +398,16 @@ impl Router {
         let frozen_executable = serde_json::to_value(&executable)
             .map_err(|_| Error::new(ErrorCode::Internal, "inference DTO could not be encoded"))?;
         let frozen = serde_json::json!({(adapter.executable_key): frozen_executable});
-        let mut store = self.inner.store.lock().await;
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "daemon admission is closed",
-            ));
-        }
-        let (receipt, is_new) =
-            store.inference_text(client, version, &request, &frozen, now_ms())?;
+        let (receipt, is_new) = {
+            let mut store = self.inner.store.admission().await;
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "daemon admission is closed",
+                ));
+            }
+            store.inference_text(client, version, &request, &frozen, now_ms())?
+        };
         if is_new {
             // Call-owned private input exists completely before `sending` or spawn.
             let name = format!("inference-{}.input", request.id);
@@ -373,7 +417,10 @@ impl Router {
                     .as_deref()
                     != Some(request.text.as_bytes())
             {
-                store.inference_finish(client, &request.id, InferenceState::Failed, None)?;
+                self.inner
+                    .store
+                    .inference_finish(client, &request.id, InferenceState::Failed, None)
+                    .await?;
             } else if self.inference_dispatch_fenced() {
                 // Never dispatch native work while a previous process family
                 // exit is unproven; the admitted call stays queued as debt
@@ -418,12 +465,11 @@ impl Router {
             {
                 Ok(quiescent) => quiescent,
                 Err(_) => {
-                    let _ = self.inner.store.lock().await.inference_finish(
-                        &client,
-                        &request.id,
-                        InferenceState::Unknown,
-                        None,
-                    );
+                    let _ = self
+                        .inner
+                        .store
+                        .inference_finish(&client, &request.id, InferenceState::Unknown, None)
+                        .await;
                     // The result is uncertain, but quiescence is a recorded
                     // fact: only run_inference_inner, from the actual
                     // ProcessOutcome, ever marks a call unquiescent.
@@ -431,12 +477,11 @@ impl Router {
                 }
             }
         } else {
-            let _ = self.inner.store.lock().await.inference_finish(
-                &client,
-                &request.id,
-                InferenceState::Failed,
-                None,
-            );
+            let _ = self
+                .inner
+                .store
+                .inference_finish(&client, &request.id, InferenceState::Failed, None)
+                .await;
             true
         };
         // Released calls may never publish a late result. Cleanup is retriable by
@@ -447,9 +492,7 @@ impl Router {
             && self
                 .inner
                 .store
-                .lock()
-                .await
-                .inference_get(&client, &request.id)
+                .read(|snapshot| snapshot.inference_get(&client, &request.id))
                 .is_ok_and(|c| c.state == InferenceState::Released)
         {
             let _ = self.cleanup_inference(&client, &request.id).await;
@@ -473,12 +516,10 @@ impl Router {
         {
             let _operation = self.inner.inference_ops.lock().await;
             if *cancellation.borrow() || tokio::time::Instant::now() >= deadline {
-                self.inner.store.lock().await.inference_finish(
-                    client,
-                    &request.id,
-                    InferenceState::Cancelled,
-                    None,
-                )?;
+                self.inner
+                    .store
+                    .inference_finish(client, &request.id, InferenceState::Cancelled, None)
+                    .await?;
                 return Ok(true);
             }
             // Verify exact immutable input before setting the at-most-once fence.
@@ -490,9 +531,8 @@ impl Router {
             if !self
                 .inner
                 .store
-                .lock()
-                .await
-                .inference_claim(client, &request.id)?
+                .inference_claim(client, &request.id)
+                .await?
             {
                 return Ok(true);
             }
@@ -551,9 +591,7 @@ impl Router {
         if self
             .inner
             .store
-            .lock()
-            .await
-            .inference_get(client, &request.id)?
+            .read(|snapshot| snapshot.inference_get(client, &request.id))?
             .state
             == InferenceState::Released
         {
@@ -568,20 +606,21 @@ impl Router {
             if exact != text.as_bytes() {
                 return Err(unknown());
             }
-            self.inner.store.lock().await.inference_success(
-                client,
-                &request.id,
-                &sha256_hex(&exact),
-                exact.len(),
-                &output.session_id,
-            )?;
+            self.inner
+                .store
+                .inference_success(
+                    client,
+                    &request.id,
+                    &sha256_hex(&exact),
+                    exact.len(),
+                    &output.session_id,
+                )
+                .await?;
         } else {
-            self.inner.store.lock().await.inference_finish(
-                client,
-                &request.id,
-                InferenceState::Unknown,
-                None,
-            )?;
+            self.inner
+                .store
+                .inference_finish(client, &request.id, InferenceState::Unknown, None)
+                .await?;
         }
         Ok(quiescent)
     }
@@ -594,7 +633,7 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let (client, version) = scope(principal)?;
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let call = store.inference_get(client, &request.call_id)?;
         store.inference_rotation_read(client, version, call.admission_seq)?;
         encode(call)
@@ -607,13 +646,11 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let (client, _) = scope(principal)?;
-        encode(
-            self.inner
-                .store
-                .lock()
-                .await
-                .inference_write_get(client, &request.id, now_ms())?,
-        )
+        encode(self.inner.store.admission().await.inference_write_get(
+            client,
+            &request.id,
+            now_ms(),
+        )?)
     }
     pub(super) async fn inference_high_water(
         &self,
@@ -622,7 +659,11 @@ impl Router {
     ) -> Result<RpcReply<InferenceHighWaterResponse>> {
         let _request = params.decode()?;
         let (client, _) = scope(principal)?;
-        encode(self.inner.store.lock().await.inference_high_water(client)?)
+        encode(
+            self.inner
+                .store
+                .read(|snapshot| snapshot.inference_high_water(client))?,
+        )
     }
 
     pub(super) async fn inference_list(
@@ -636,9 +677,7 @@ impl Router {
         encode(
             self.inner
                 .store
-                .lock()
-                .await
-                .inference_list(client, &request)?,
+                .read(|snapshot| snapshot.inference_list(client, &request))?,
         )
     }
 
@@ -651,12 +690,11 @@ impl Router {
         request.validate()?;
         let (client, version) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
-        let value = self.inner.store.lock().await.inference_retention_advance(
-            client,
-            version,
-            &request,
-            now_ms(),
-        )?;
+        let value = self
+            .inner
+            .store
+            .inference_retention_advance(client, version, &request)
+            .await?;
         RpcReply::from_stored(value)
     }
 
@@ -672,9 +710,7 @@ impl Router {
         let call = self
             .inner
             .store
-            .lock()
-            .await
-            .inference_get(client, &request.call_id)?;
+            .read(|snapshot| snapshot.inference_get(client, &request.call_id))?;
         if call.state != InferenceState::Succeeded
             || call.result_sha256.as_deref() != Some(&request.result_sha256)
         {
@@ -712,12 +748,11 @@ impl Router {
         request.validate()?;
         let (client, version) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
-        let value =
-            self.inner
-                .store
-                .lock()
-                .await
-                .inference_cancel(client, version, &request, now_ms())?;
+        let value = self
+            .inner
+            .store
+            .inference_cancel(client, version, &request)
+            .await?;
         RpcReply::from_stored(value)
     }
     pub(super) async fn inference_release(
@@ -729,12 +764,11 @@ impl Router {
         request.validate()?;
         let (client, version) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
-        let result =
-            self.inner
-                .store
-                .lock()
-                .await
-                .inference_release(client, version, &request, now_ms())?;
+        let result = self
+            .inner
+            .store
+            .inference_release(client, version, &request)
+            .await?;
         let active = self
             .inner
             .inference_workers
@@ -788,9 +822,8 @@ impl Router {
         }
         self.inner
             .store
-            .lock()
-            .await
             .inference_cleanup_complete(client, id)
+            .await
     }
     pub(super) fn inference_workers_active(&self) -> bool {
         self.inner

@@ -7,6 +7,7 @@ use super::models::{
 use super::quota::{ScopedQuota, availability, quota_fresh};
 use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
 use crate::router::{MODE_OPEN, Principal, Router, RpcParams, RpcReply, now_ms, require_owner};
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::harness::{ModelsCatalogWatchRequest, ModelsCatalogWatchResponse};
 use eliot_core::api::{
     HarnessCapabilities, HarnessEntry, HarnessModelsRequest, HarnessModelsResponse,
@@ -270,7 +271,7 @@ impl Router {
     }
 
     async fn catalog_key(&self, deadline: Instant) -> Result<CatalogKey> {
-        let durable_auth = tokio::time::timeout_at(deadline.into(), self.inner.store.lock())
+        let durable_auth = tokio::time::timeout_at(deadline.into(), self.inner.store.admission())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())?
             .catalogue_auth_fingerprint()?;
@@ -682,7 +683,7 @@ impl Router {
             }
         }
         if !exact_scopes.is_empty() {
-            let holds = tokio::time::timeout_at(deadline.into(), self.inner.store.lock())
+            let holds = tokio::time::timeout_at(deadline.into(), self.inner.store.admission())
                 .await
                 .map_err(|_| crate::adhoc::discovery_timeout())?
                 .provider_holds_for_scopes(&exact_scopes)?;

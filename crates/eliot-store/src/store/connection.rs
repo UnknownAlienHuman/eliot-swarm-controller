@@ -274,8 +274,7 @@ pub struct Store {
     pub(crate) retention_attention_advisory_cursor: Option<(i64, i64)>,
     pub(crate) hierarchy_limits: core::api::HierarchyLimits,
     pub(crate) startup_recovery: Option<capacity::StartupRecovery>,
-    pub(crate) remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
-    pub(crate) remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
+    pub(crate) remote_manager_policy: Option<std::sync::Arc<remote_managers::Policy>>,
     /// Armed only for one synchronous remote manager mutation.
     pub(crate) delegated_task_fence: Option<tasks::DelegatedTaskFence>,
     /// Live readback watermark, including unchanged probes. This is not a
@@ -350,7 +349,6 @@ impl Store {
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
             remote_manager_policy: None,
-            remote_access_grant_policy: None,
             delegated_task_fence: None,
             git_observed_at: BTreeMap::new(),
         })
@@ -458,7 +456,6 @@ impl Store {
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
             remote_manager_policy: None,
-            remote_access_grant_policy: None,
             delegated_task_fence: None,
         };
         store.migrate(before_migration)?;

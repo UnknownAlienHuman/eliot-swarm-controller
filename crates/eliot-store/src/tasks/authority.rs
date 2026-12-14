@@ -1,8 +1,5 @@
 use super::*;
 
-pub(crate) type RemoteAccessGrantLoader =
-    dyn Fn(&core::RemoteIdentity) -> Result<core::RemoteAccessGrant> + Send + Sync;
-
 /// One remote manager mutation: the verified Access identity and the Grant
 /// revision the daemon authorized. A remote manager acts with delegated Owner
 /// authority narrowed by its Grant: the admitting transaction rechecks the
@@ -13,7 +10,7 @@ pub(crate) struct RemoteFence {
     identity: core::RemoteIdentity,
     expires_at: u64,
     grant_revision: u64,
-    load: std::sync::Arc<RemoteAccessGrantLoader>,
+    grant: std::sync::Arc<core::RemoteAccessGrant>,
 }
 
 const LOCAL_MANAGER_MUTATION: &str = "task.manager_mutation";
@@ -380,7 +377,7 @@ impl RemoteFence {
         tx: &Transaction<'_>,
         method: &str,
     ) -> Result<core::RemoteAccessGrant> {
-        let grant = (self.load)(&self.identity)?;
+        let grant = &self.grant;
         let method_decl = core::api::discovery::method(method).ok_or_else(|| {
             Error::new(
                 ErrorCode::NotAllowed,
@@ -422,7 +419,7 @@ impl RemoteFence {
                 "remote access grant does not authorize this mutation",
             ));
         }
-        Ok(grant)
+        Ok(grant.as_ref().clone())
     }
 
     fn verify_scope_tx(
@@ -590,13 +587,6 @@ fn remote_scope_denial(reason: &'static str) -> Error {
 }
 
 impl Store {
-    pub fn set_remote_access_grant_policy(
-        &mut self,
-        load: impl Fn(&core::RemoteIdentity) -> Result<core::RemoteAccessGrant> + Send + Sync + 'static,
-    ) {
-        self.remote_access_grant_policy = Some(std::sync::Arc::new(load));
-    }
-
     /// Run one synchronous Store mutation as a remote manager. `mutate`
     /// receives the delegated Owner principal; its admitting transaction
     /// applies the fence for the verified Access identity and the Grant
@@ -606,19 +596,14 @@ impl Store {
         &mut self,
         remote: &core::RemoteCallContext,
         grant_revision: u64,
+        grant: std::sync::Arc<core::RemoteAccessGrant>,
         mutate: impl FnOnce(&mut Self, &str) -> Result<T>,
     ) -> Result<T> {
-        let load = self.remote_access_grant_policy.clone().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "remote access grants are unavailable",
-            )
-        })?;
         let fence = DelegatedTaskFence::Remote(RemoteFence {
             identity: remote.identity.clone(),
             expires_at: remote.expires_at,
             grant_revision,
-            load,
+            grant,
         });
         self.as_delegated_task_manager(fence, mutate)
     }

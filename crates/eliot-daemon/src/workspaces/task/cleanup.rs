@@ -47,9 +47,7 @@ impl WorkspaceManager {
         let definition = self
             .inner
             .store
-            .lock()
-            .await
-            .task_cleanup_card_definition(scope, revision)?;
+            .read(|snapshot| snapshot.task_cleanup_card_definition(scope, revision))?;
         let Some(definition) = definition else {
             return Ok(false);
         };
@@ -70,12 +68,11 @@ impl WorkspaceManager {
         let update_accepted =
             crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
                 .unwrap_or(false);
-        let id =
-            self.inner
-                .store
-                .lock()
-                .await
-                .plan_task_cleanup(scope, now_ms(), update_accepted)?;
+        let id = self
+            .inner
+            .store
+            .plan_task_cleanup(scope, update_accepted)
+            .await?;
         let Some(id) = id else { return Ok(false) };
         // Read the committed journal entry and its Runtime, WIP and custody
         // together. Effect admission rechecks the live step under the writer.
@@ -84,19 +81,18 @@ impl WorkspaceManager {
             let result = self.drive_remote_cleanup(&step, shutdown).await;
             let events = match result {
                 Ok(RemoteCleanup::PrClosed(number)) => {
-                    self.inner.store.lock().await.confirm_cleanup_pr_closed(
-                        &step.id,
-                        number,
-                        now_ms(),
-                    )?;
+                    self.inner
+                        .store
+                        .confirm_cleanup_pr_closed(&step.id, number)
+                        .await?;
                     Vec::new()
                 }
                 Ok(RemoteCleanup::Branch(tip)) => {
-                    let events = self.inner.store.lock().await.settle_remote_cleanup(
-                        &step.id,
-                        tip.as_deref(),
-                        now_ms(),
-                    )?;
+                    let events = self
+                        .inner
+                        .store
+                        .settle_remote_cleanup(&step.id, tip.as_deref())
+                        .await?;
                     task_publication::cleanup(&self.inner.data_root, &step.id);
                     events
                 }
@@ -107,9 +103,8 @@ impl WorkspaceManager {
                     };
                     self.inner
                         .store
-                        .lock()
-                        .await
-                        .defer_task_cleanup(&step.id, reason, now_ms())?
+                        .defer_task_cleanup(&step.id, reason)
+                        .await?
                 }
             };
             self.inner.bus.publish(&events);
@@ -118,11 +113,12 @@ impl WorkspaceManager {
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
         let settlement = match result {
-            Ok(Some(applied)) => self.inner.store.lock().await.settle_task_cleanup_effect(
-                &step.id,
-                applied,
-                now_ms(),
-            )?,
+            Ok(Some(applied)) => {
+                self.inner
+                    .store
+                    .settle_task_cleanup_effect(&step.id, applied)
+                    .await?
+            }
             Ok(None) => Vec::new(),
             Err(error) => {
                 let reason = match error.code {
@@ -131,9 +127,8 @@ impl WorkspaceManager {
                 };
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .defer_task_cleanup(&step.id, reason, now_ms())?
+                    .defer_task_cleanup(&step.id, reason)
+                    .await?
             }
         };
         events.extend(settlement);
@@ -146,7 +141,10 @@ impl WorkspaceManager {
         step: &TaskCleanupStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<RemoteCleanup> {
-        let gh = self.inner.store.lock().await.verify_remote_cleanup(step)?;
+        let gh = self
+            .inner
+            .store
+            .read(|reader| reader.verify_remote_cleanup(step))?;
         let scope = &step.workspace.scope;
         let head = step.remote_head()?;
         let short = head
@@ -180,9 +178,7 @@ impl WorkspaceManager {
             if !self
                 .inner
                 .store
-                .lock()
-                .await
-                .remote_cleanup_tip_matches(step, oid)?
+                .read(|reader| reader.remote_cleanup_tip_matches(step, oid))?
             {
                 return Ok(RemoteCleanup::Branch(tip));
             }
@@ -207,13 +203,10 @@ impl WorkspaceManager {
         if *shutdown.borrow() {
             return Err(unknown_effect());
         }
-        self.inner.store.lock().await.begin_remote_cleanup(
-            &step.id,
-            expected,
-            pr,
-            &boot,
-            now_ms(),
-        )?;
+        self.inner
+            .store
+            .begin_remote_cleanup(&step.id, expected, pr, &boot)
+            .await?;
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let Some(number) = pr else {
             let _ = git
@@ -386,9 +379,8 @@ impl WorkspaceManager {
                     }
                     self.inner
                         .store
-                        .lock()
-                        .await
-                        .plan_task_cleanup_wip(&step.id, wip)?;
+                        .plan_task_cleanup_wip(&step.id, wip)
+                        .await?;
                     // Re-enter from the durable plan, including after a crash.
                     // No card, cache or checkout has been removed yet.
                     return Ok(None);
@@ -408,14 +400,11 @@ impl WorkspaceManager {
             crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
                 .unwrap_or(false);
         let boot = boot_id()?;
-        let admission = self.inner.store.lock().await.begin_task_cleanup_effect(
-            &step.id,
-            step.effect,
-            &tip,
-            &boot,
-            now_ms(),
-            update_accepted,
-        )?;
+        let admission = self
+            .inner
+            .store
+            .begin_task_cleanup_effect(&step.id, step.effect, &tip, &boot, update_accepted)
+            .await?;
         events.extend(admission.events);
         if !admission.value {
             return Ok(None);
@@ -427,18 +416,16 @@ impl WorkspaceManager {
             if let Some((parent, bytes)) = preflight.card {
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .require_task_cleanup_effect(&step.id)?;
+                    .require_task_cleanup_effect(&step.id)
+                    .await?;
                 parent.remove_file("task.md", &bytes)?;
             }
             #[cfg(windows)]
             if let Some(caches) = preflight.caches {
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .require_task_cleanup_effect(&step.id)?;
+                    .require_task_cleanup_effect(&step.id)
+                    .await?;
                 Self::remove_task_tagged_caches(caches, deadline).await?;
             }
             let covered = removal_coverage(step, branch_tip);

@@ -170,7 +170,7 @@ pub(crate) async fn run_epochs(
 ) -> Result<RetentionReport> {
     let mut total = RetentionReport::default();
     let mut cursor = match retention.commands_days {
-        Some(days) => Some(store.lock().await.begin_command_retention(days, now)?),
+        Some(days) => Some(store.begin_command_retention(days, now).await?),
         None => None,
     };
     loop {
@@ -298,42 +298,48 @@ async fn run_once(
 
     let start = Instant::now();
     let mut total = RetentionReport::default();
+    let mut limit = 16_i64;
     loop {
         if let Some(mut plan) = cursor.take() {
             let readers = Arc::clone(readers);
             *cursor = Some(
                 tokio::task::spawn_blocking(move || {
-                    plan.discover(&readers)?;
+                    plan.discover(&readers, limit)?;
                     Ok::<_, Error>(plan)
                 })
                 .await
                 .map_err(|error| maintenance_join_error("command retention", &error))??,
             );
         }
-        let queued = Instant::now();
-        let mut guard = store.lock().await;
-        let acquired = Instant::now();
-        let pass = guard.prune_retention(
-            Some(retention.events_retention_seconds()),
-            retention.processes_seconds,
-            cursor.as_mut(),
-            retention.mail_days,
-            now,
-        );
-        let held = acquired.elapsed();
-        drop(guard);
-        logging::record_debug(
-            policy,
-            "store.retention_pass",
-            &[],
-            &[
-                ("lock_wait_us", (acquired - queued).as_micros() as u64),
-                ("lock_hold_us", held.as_micros() as u64),
-            ],
-        );
-        let pass = pass?;
+        let events = retention.events_retention_seconds();
+        let processes = retention.processes_seconds;
+        let mail = retention.mail_days;
+        let batches = crate::common::read_snapshot(readers, move |reader| {
+            reader.retention_batches(events, processes, mail, now, limit)
+        })
+        .await?;
+        let mut pass = RetentionReport::default();
+        let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
+        for batch in commands.into_iter().chain(batches) {
+            let (partial, wait, hold) = store.apply_timed(batch).await;
+            logging::record_debug(
+                policy,
+                "store.retention_pass",
+                &[],
+                &[
+                    ("lock_wait_us", wait.as_micros() as u64),
+                    ("lock_hold_us", hold.as_micros() as u64),
+                ],
+            );
+            accumulate_retention_pass(&mut pass, partial?);
+            // Back off before reaching the 10 ms slow-writer threshold.
+            // Never interrupt a COMMIT or split a command tree to meet it.
+            if hold >= Duration::from_millis(5) {
+                limit = (limit / 2).max(1);
+                tokio::task::yield_now().await;
+            }
+        }
         total.accumulate(pass);
-        // Other retention classes can require more passes after the root scan ends.
         if !pass.command_scan_more {
             *cursor = None;
         }
@@ -352,4 +358,17 @@ async fn run_once(
         tokio::task::yield_now().await;
     }
     Ok(total)
+}
+
+/// Merge one operation into the current pass without losing a watermark or a
+/// continuation signal contributed by an earlier operation in that pass.
+/// Epoch totals continue to use `RetentionReport::accumulate` unchanged.
+fn accumulate_retention_pass(total: &mut RetentionReport, batch: RetentionReport) {
+    let pruned_through = total.pruned_through.max(batch.pruned_through);
+    let command_scan_more = total.command_scan_more || batch.command_scan_more;
+    let process_scan_more = total.process_scan_more || batch.process_scan_more;
+    total.accumulate(batch);
+    total.pruned_through = pruned_through;
+    total.command_scan_more = command_scan_more;
+    total.process_scan_more = process_scan_more;
 }

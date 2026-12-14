@@ -9,8 +9,8 @@
 //! retained row, same id plus a different payload rejects with `id_conflict`.
 
 use super::{
-    Event, MAX_PAGE_ENTRIES, Store, canonical, command_binding, commit_transaction, encode_json,
-    load_agent_by_num, validate_id_age, validate_mutation_admission, write_binding,
+    Event, Store, canonical, command_binding, commit_transaction, encode_json, load_agent_by_num,
+    validate_id_age, validate_mutation_admission, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -42,13 +42,14 @@ pub(super) fn delete_agent_tree_digests_tx(tx: &Transaction<'_>) -> rusqlite::Re
 pub(super) fn prune_delivered_digests_tx(
     tx: &Transaction<'_>,
     delivery_cutoff: i64,
+    limit: i64,
 ) -> rusqlite::Result<usize> {
     tx.execute(
         &format!(
             "DELETE FROM completion_digests WHERE id IN ({})",
             prune_digest_select()
         ),
-        params![delivery_cutoff, MAX_PAGE_ENTRIES as i64],
+        params![delivery_cutoff, limit],
     )
 }
 
@@ -663,13 +664,13 @@ impl Store {
     /// ticks within a sweep keep the captured bound and read only the page
     /// with [`Self::pending_completion_digests_after`].
     pub fn pending_completion_digests_page(
-        &mut self,
+        &self,
         after: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<PendingDigestPage> {
-        self.ensure_committed_reads()?;
-        let tx = self.connection.transaction().map_err(sql_error!())?;
-        let high_water: Option<(i64, String)> = tx
+        let _snapshot = self.begin_projection()?;
+        let high_water: Option<(i64, String)> = self
+            .connection
             .query_row(
                 "SELECT created_at, id FROM completion_digests
                  WHERE delivered_at IS NULL
@@ -681,7 +682,7 @@ impl Store {
             .map_err(sql_error!())?;
         let mut rows = Vec::new();
         let mut skipped = Vec::new();
-        for stored in pending_page_rows(&tx, after, limit)? {
+        for stored in pending_page_rows(&self.connection, after, limit)? {
             let id = stored.id.clone();
             let created_at = stored.created_at;
             match parse_row(stored) {
@@ -693,9 +694,6 @@ impl Store {
                 }),
             }
         }
-        // Read-only snapshot: rolling back releases the shared lock with no
-        // writes to persist.
-        drop(tx);
         Ok(PendingDigestPage {
             rows,
             high_water,

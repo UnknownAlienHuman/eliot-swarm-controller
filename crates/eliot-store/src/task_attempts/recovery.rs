@@ -303,8 +303,7 @@ impl Store {
     pub fn settle_task_start_recovery(
         &mut self,
         start: &CommandScope,
-        proof: Option<TaskStopProof>,
-        wip: Option<&TaskWip>,
+        prepared: Option<PreparedTaskStop>,
         resume_op_id: &str,
         stop_op_id: &str,
         now: i64,
@@ -312,11 +311,15 @@ impl Store {
         start.validate()?;
         require_nonempty(resume_op_id, "Task resume operation ID")?;
         require_nonempty(stop_op_id, "Task stop operation ID")?;
-        let Some(proof) = proof else {
+        let Some(mut prepared) = prepared else {
             return self.mark_task_start_unknown(start, NativeWorkEvidence::Unknown, now);
         };
         self.task_write(|tx| {
-            require_task_terminal_turn(tx, start)?;
+            if prepared.scope != *start {
+                return Err(Error::new(ErrorCode::ScopeMismatch, "Task recovery proof belongs to another start"));
+            }
+            prepared.verify(tx)?;
+            let proof = prepared.proof.clone();
             let intent = load_task_runtime_intent_on(tx, start)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
             let TaskStopProof::ProcessExited { identity, .. } = &proof else {
@@ -352,7 +355,8 @@ impl Store {
                     if begin_task_stop_on(tx, &scope, now)?.is_none() {
                         return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
                     }
-                    let mut change = Self::record_task_stop_proof_on(tx, &scope, &proof, wip, now)?;
+                    prepared.scope = scope.clone();
+                    let mut change = Self::record_task_stop_proof_on(tx, prepared, now)?;
                     change.events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"stop":scope,"proof":proof}))?);
                     return Ok(change);
                 }
@@ -416,7 +420,8 @@ impl Store {
                     || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms)
                     || retry_manager);
             let interrupted_turn = if retry && let Some(turn) = intent.turn_id.as_deref()
-                && task_terminal_outcome(tx, start, &start.op_id, turn)?.as_deref() == Some("interrupted")
+                && prepared.binding.0.as_deref() == Some(turn)
+                && prepared.terminal.as_ref().is_some_and(|(_, outcome)| outcome == "interrupted")
             {
                 Some(turn)
             } else {
@@ -450,11 +455,11 @@ impl Store {
             }
             // Check the exiting writer's scanned WIP before the replacement
             // start becomes the latest start for this Attempt.
-            let retained_wip = stop_wip_json(tx, &stop_scope, &proof, wip)?;
+            let retained_wip = prepared.wip;
             // Continue consumes the old Runtime's exit proof when resetting
             // custody for the resumed session. Record it in this transaction
             // before persisting the replacement intent.
-            transitions::record_stop_proof_tx(tx, start, &encode_runtime_json(&proof)?, now)?;
+            transitions::record_stop_proof_tx(tx, start, &prepared.encoded, now)?;
             events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
             if retry {
                 transitions::clear_recovered_process_tx(tx, start, now)?;

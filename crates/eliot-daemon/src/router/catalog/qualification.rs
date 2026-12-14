@@ -20,7 +20,7 @@ impl Router {
         require_owner(principal)?;
         params.decode()?;
         let (routes_rev, routes) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let accepted = store.routes_definition()?;
             let routes = accepted
                 .definition
@@ -59,7 +59,7 @@ impl Router {
                 .collect::<Result<Vec<_>>>()
         })
         .await??;
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         if store.routes_definition()?.routes_rev != routes_rev {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -118,7 +118,7 @@ impl Router {
         owner_qualification: bool,
     ) -> Result<RouteQualification> {
         let route = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(record) = store.route_qualification_receipt(request, task_id)? {
                 return Ok(record);
             }
@@ -158,7 +158,7 @@ impl Router {
             })
             .await??;
         {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Some(record) =
                 store.request_route_qualification(request, task_id, &target, now_ms())?
             {
@@ -250,8 +250,12 @@ impl Router {
             launch_capabilities,
             task_hook_surface,
         };
-        let mut store = self.inner.store.lock().await;
-        let (record, event) = store.finish_route_qualification(request, task_id, record)?;
+
+        let (record, event) = self
+            .inner
+            .store
+            .finish_route_qualification(request, task_id, record)
+            .await?;
         if let Some(event) = event {
             self.publish_locked(&[event]);
             if record.refusal.is_none() {
@@ -402,7 +406,7 @@ impl Router {
         let frozen_route =
             agent.profile_snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD]["route_id"].as_str();
         let Some(route) = ({
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let routes = store.routes_definition()?.definition;
             routes.and_then(|routes| {
                 let mut matching = routes.route.into_iter().filter(|route| {
@@ -419,9 +423,7 @@ impl Router {
         let retained = self
             .inner
             .store
-            .lock()
-            .await
-            .route_qualification(&route.id)?;
+            .read(|snapshot| snapshot.route_qualification(&route.id))?;
         if !refresh
             && retained.as_ref().is_none_or(|record| {
                 !resume_executable_changed(agent, &record.binding) && record.refusal.is_none()
@@ -477,9 +479,7 @@ impl Router {
             && self
                 .inner
                 .store
-                .lock()
-                .await
-                .get_command(&notice_id)?
+                .read(|snapshot| snapshot.get_command(&notice_id))?
                 .is_some()
         {
             return Ok(None);
@@ -493,7 +493,7 @@ impl Router {
             },
         )?;
         let mut source_state = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let current = store.get_agent(&agent.id)?.filter(|current| {
                 current.generation == agent.generation
                     && current.native_scope == agent.native_scope
@@ -526,7 +526,12 @@ impl Router {
         error: &Error,
     ) -> Result<()> {
         let id = executable_upgrade_notice_id(agent, record)?;
-        if self.inner.store.lock().await.get_command(&id)?.is_none() {
+        if self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_command(&id))?
+            .is_none()
+        {
             Box::pin(self.submit(
                 &json!({
                     "id": id,

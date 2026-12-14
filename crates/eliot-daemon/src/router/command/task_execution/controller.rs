@@ -9,6 +9,8 @@ type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
 
 #[derive(Default)]
 struct TaskQueue {
+    // Only coalesce shared scans. Per-Task and parent wakes must still run.
+    shared_through: i64,
     ready: HashSet<String>,
     deferred: HashSet<String>,
     // A wake during reconciliation needs one more pass after it finishes.
@@ -67,7 +69,8 @@ impl TaskQueue {
                             wakes.children.insert(key.to_owned());
                         }
                     }
-                    wakes.shared |= shared_task_wake(&event);
+                    wakes.shared |= (event.seq <= 0 || event.seq > self.shared_through)
+                        && shared_task_wake(&event);
                 }
                 Err(RecvError::Lagged(_)) => {
                     wakes.rebuild = true;
@@ -371,11 +374,7 @@ impl Router {
                 .or_default()
                 .push((scope, None));
         }
-        self.inner
-            .store
-            .lock()
-            .await
-            .rearm_task_planned_claims_on_boot(now_ms())?;
+        self.inner.store.rearm_task_planned_claims_on_boot().await?;
         for (task, scopes) in by_task {
             queue.reconciling.insert(task.clone(), false);
             self.spawn_task_recovery(workers, task, scopes);
@@ -420,18 +419,42 @@ impl Router {
         wakes: Wakes,
         in_flight: HashMap<String, bool>,
     ) -> Result<(Option<i64>, HashMap<String, bool>)> {
+        let scan = wakes.rebuild || wakes.shared;
+        let durable = if scan {
+            let boundary = self
+                .read_snapshot(|store| store.pending_task_control(None))
+                .await?;
+            self.flush_task_controls(Ok(boundary)).await.is_ok()
+        } else {
+            true
+        };
         if wakes.rebuild {
-            let store = self.inner.store.lock().await;
-            let (store, _) = self.flush_task_controls(store).await;
-            store.ensure_committed_reads()?;
             queue.deferred.clear();
-            for task in store.task_dispatch_wait_keys()? {
-                if let Some(rows) = queue.suppressed.get(&task) {
-                    if let Some(after) = rows.values().min()
-                        && let Some(seq) = store.task_dispatch_wake_after(&task, *after)?
-                    {
-                        queue.task_event(&task, seq);
+            let fences: HashMap<_, _> = queue
+                .suppressed
+                .iter()
+                .filter_map(|(task, rows)| Some((task.clone(), *rows.values().min()?)))
+                .collect();
+            let waits = self
+                .read_snapshot(move |store| {
+                    let mut waits = Vec::new();
+                    for task in store.task_dispatch_wait_keys()? {
+                        let seq = if let Some(after) = fences.get(&task) {
+                            let Some(seq) = store.task_dispatch_wake_after(&task, *after)? else {
+                                continue;
+                            };
+                            Some(seq)
+                        } else {
+                            None
+                        };
+                        waits.push((task, seq));
                     }
+                    Ok(waits)
+                })
+                .await?;
+            for (task, seq) in waits {
+                if let Some(seq) = seq {
+                    queue.task_event(&task, seq);
                 } else {
                     // A fresh controller rebuilds its transient guard from work.
                     queue.changed_waits.insert(task.clone());
@@ -447,11 +470,11 @@ impl Router {
                 .flat_map(|rows| rows.keys().map(|(kind, id)| (*kind, id.as_str())))
                 .collect();
             rows.sort_unstable();
+            let wait = eliot_store::Store::prepare_task_dispatch_wait(&task, &rows);
             self.inner
                 .store
-                .lock()
-                .await
-                .sync_task_dispatch_wait(&task, &rows, now_ms())?;
+                .sync_task_dispatch_wait(&task, wait.as_ref())
+                .await?;
         }
         // Read all wake keys in one snapshot after the journal barrier.
         let readers = self.inner.projection_readers.clone();
@@ -466,16 +489,22 @@ impl Router {
                     .map(|(kind, id)| (task.clone(), *kind, id.clone()))
             })
             .collect();
-        let (keys, parents, next, in_flight) = tokio::task::spawn_blocking(move || {
+        let (keys, parents, next, in_flight, through) = tokio::task::spawn_blocking(move || {
             readers.read(|store| {
                 let now = now_ms();
                 let mut keys = Vec::new();
-                if wakes.rebuild || wakes.shared {
+                let through = if scan {
+                    let high_water = store.high_water()?;
                     keys = store.task_controller_keys(now, !wakes.rebuild)?;
                     keys.extend(store.task_aggregate_work_keys()?);
-                }
-                if wakes.rebuild {
                     keys.extend(store.task_result_work_keys(now)?);
+                    // A control may have committed after the barrier. Leave
+                    // its wake pending until the journal has caught up.
+                    (durable && store.pending_task_control(None)?.is_none()).then_some(high_water)
+                } else {
+                    None
+                };
+                if wakes.rebuild {
                     keys.extend(store.due_remote_task_keys(now)?);
                     keys.extend(store.task_replacement_disk_wait_keys()?);
                 }
@@ -499,7 +528,7 @@ impl Router {
                 let (due, next) =
                     store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
                 keys.extend(due);
-                Ok((keys, parents, next, in_flight))
+                Ok((keys, parents, next, in_flight, through))
             })
         })
         .await
@@ -507,6 +536,9 @@ impl Router {
         queue.ready.extend(keys);
         for parent in parents {
             queue.wake(&parent);
+        }
+        if let Some(through) = through {
+            queue.shared_through = through;
         }
         Ok((next, in_flight))
     }

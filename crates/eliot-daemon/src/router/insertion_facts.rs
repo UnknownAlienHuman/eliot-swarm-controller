@@ -28,9 +28,7 @@ impl Router {
         let workspace = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(agent_id)?
+            .read(|snapshot| snapshot.get_agent(agent_id))?
             .filter(|agent| agent.generation == generation)
             .and_then(|agent| agent.workspace);
         let Some(workspace) = workspace.as_deref() else {

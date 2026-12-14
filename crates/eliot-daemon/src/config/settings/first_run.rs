@@ -5,7 +5,6 @@ use eliot_core::{
     Result, SecretPolicy,
     api::{SUPPORTED_HARNESSES, SettingsReadResponse, SettingsSection},
 };
-use eliot_store::Store;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -27,7 +26,7 @@ pub(crate) async fn ensure_hot_start(
     {
         let snapshot = settings::read_snapshot(data_root, Some(&[Profiles, Routing]), policy)?;
         let needs = {
-            let store = store.lock().await;
+            let store = store.readers().snapshot()?;
             bootstrap_needed(snapshot.into_response(&store)?)
         };
         let profiles = if needs {
@@ -39,8 +38,8 @@ pub(crate) async fn ensure_hot_start(
         };
 
         let snapshot = settings::read_snapshot(data_root, Some(&[Profiles, Routing]), policy)?;
-        let mut store = store.lock().await;
-        ensure_bootstrap_settings(data_root, &mut store, policy, profiles, snapshot)?;
+        let _publication = store.settings.write().await;
+        ensure_bootstrap_settings(data_root, store, policy, profiles, snapshot).await?;
     }
     Ok(())
 }
@@ -55,15 +54,15 @@ fn bootstrap_needed(read: eliot_core::api::SettingsReadResponse) -> bool {
             .is_none_or(serde_json::Map::is_empty)
 }
 
-fn ensure_bootstrap_settings(
+async fn ensure_bootstrap_settings(
     data_root: &Path,
-    store: &mut Store,
+    store: &crate::rpc_latency::StoreLock,
     policy: &SecretPolicy,
     profiles: serde_json::Map<String, Value>,
     snapshot: crate::config::settings::SettingsSnapshot,
 ) -> Result<()> {
     use crate::config::settings::{self, SettingsAuthor};
-    let read = snapshot.into_response(&*store)?;
+    let read = store.read(|reader| snapshot.into_response(reader))?;
     let sections = bootstrap_sections(&read, profiles);
     if sections.is_empty() {
         return Ok(());
@@ -76,7 +75,8 @@ fn ensure_bootstrap_settings(
         SettingsAuthor::Bootstrap,
         false,
         policy,
-    )?;
+    )
+    .await?;
     Ok(())
 }
 

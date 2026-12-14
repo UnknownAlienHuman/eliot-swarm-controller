@@ -805,11 +805,10 @@ impl OwnedChild {
         #[cfg(windows)]
         {
             let name = agent_custody_name(namespace, agent, generation);
-            Self::spawn_in_job_checked(
+            Self::spawn_in_job(
                 command,
                 super::windows::Job::new_named_kill_on_close(&name)
                     .map_err(AgentSpawnError::NotSpawned)?,
-                |_| Ok(()),
             )
         }
         #[cfg(not(windows))]
@@ -828,7 +827,9 @@ impl OwnedChild {
         command: Command,
         job: super::windows::Job,
     ) -> std::result::Result<Self, AgentSpawnError> {
-        Self::spawn_in_job_checked(command, job, |_| Ok(()))
+        let mut command = command;
+        let child = spawn_windows_job_child(&mut command, &job)?;
+        Ok(Self::from_job_child(child, job))
     }
 
     #[cfg(windows)]
@@ -836,15 +837,18 @@ impl OwnedChild {
         clippy::disallowed_types,
         reason = "This Windows entry point records identity for a named integration child Job."
     )]
-    pub(crate) fn spawn_integration(
-        command: Command,
+    pub(crate) async fn spawn_integration(
+        mut command: Command,
         scratch_id: &str,
-        record: impl FnOnce(&eliot_core::ProcessIdentity) -> Result<()>,
+        record: impl AsyncFnOnce(&eliot_core::ProcessIdentity) -> Result<()>,
     ) -> std::result::Result<Self, AgentSpawnError> {
         let name = agent_custody_name("integration", scratch_id, 1);
         let job = super::windows::Job::new_named_kill_on_close(&name)
             .map_err(AgentSpawnError::NotSpawned)?;
-        Self::spawn_in_job_checked(command, job, |child| {
+        // The kill-on-close Job owns the suspended child across the receipt
+        // wait. Neither cancellation nor an unconfirmed write may resume it.
+        let child = spawn_suspended(&mut command, &job)?;
+        let recorded = async {
             let pid = child.id().ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProcessIdentity,
@@ -856,29 +860,27 @@ impl OwnedChild {
                 host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
-        })
+            .await
+        }
+        .await;
+        if let Err(error) = recorded {
+            let _ = job.terminate();
+            return Err(AgentSpawnError::Uncertain(error));
+        }
+        resume_child(&job, &child)?;
+        Ok(Self::from_job_child(child, job))
     }
 
     #[cfg(windows)]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This Windows helper assigns the suspended child before resuming it."
-    )]
-    fn spawn_in_job_checked(
-        command: Command,
-        job: super::windows::Job,
-        before_resume: impl FnOnce(&Child) -> Result<()>,
-    ) -> std::result::Result<Self, AgentSpawnError> {
-        let mut command = command;
-        let child = spawn_windows_job_child(&mut command, &job, before_resume)?;
-        Ok(Self {
+    fn from_job_child(child: Child, job: super::windows::Job) -> Self {
+        Self {
             windows: WindowsChild::Owned {
                 job,
                 child: Box::new(child),
             },
             observation: std::sync::Mutex::new(None),
             local_custody: None,
-        })
+        }
     }
 
     #[expect(
@@ -1095,7 +1097,35 @@ impl OwnedChild {
 pub(super) fn spawn_windows_job_child(
     command: &mut Command,
     job: &super::windows::Job,
-    before_resume: impl FnOnce(&Child) -> Result<()>,
+) -> std::result::Result<Child, AgentSpawnError> {
+    let child = spawn_suspended(command, job)?;
+    resume_child(job, &child)?;
+    Ok(child)
+}
+
+#[cfg(windows)]
+fn resume_child(
+    job: &super::windows::Job,
+    child: &Child,
+) -> std::result::Result<(), AgentSpawnError> {
+    let process = child.raw_handle().ok_or_else(|| {
+        AgentSpawnError::Uncertain(Error::new(
+            ErrorCode::ProcessHandleUnavailable,
+            "suspended child lost its process handle",
+        ))
+    })?;
+    job.resume_assigned(process)
+        .map_err(AgentSpawnError::Uncertain)
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Assign the suspended Windows child to its Job before recording its identity."
+)]
+fn spawn_suspended(
+    command: &mut Command,
+    job: &super::windows::Job,
 ) -> std::result::Result<Child, AgentSpawnError> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
@@ -1118,7 +1148,7 @@ pub(super) fn spawn_windows_job_child(
             )));
         }
     };
-    job.assign_then_resume(process, || before_resume(&child))
+    job.assign_suspended(process)
         .map_err(AgentSpawnError::Uncertain)?;
     Ok(child)
 }

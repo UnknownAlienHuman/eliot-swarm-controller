@@ -1,37 +1,24 @@
 use super::*;
 
 impl Store {
-    pub fn record_task_stop_proof(
-        &mut self,
+    pub fn prepare_task_stop_proof(
+        &self,
         scope: &CommandScope,
         proof: &TaskStopProof,
         wip: Option<&TaskWip>,
-        now: i64,
-    ) -> Result<Change<bool>> {
+    ) -> Result<PreparedTaskStop> {
+        let _snapshot = self.begin_projection()?;
+        let conn = &self.connection;
         scope.validate()?;
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
             validate_process_identity(identity)?;
         }
-        self.task_write(|tx| Self::record_task_stop_proof_on(tx, scope, proof, wip, now))
-    }
-
-    pub(super) fn record_task_stop_proof_on(
-        tx: &Transaction<'_>,
-        scope: &CommandScope,
-        proof: &TaskStopProof,
-        wip: Option<&TaskWip>,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        NativeOperation::task(tx, scope, TaskIntentKind::Stop)?
-            .require(&[CommandState::Dispatched, CommandState::Unknown])?;
-        let (process, existing): (Option<String>, Option<String>) = tx
-            .query_row(
-                "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(sql_error!())?;
+        let process: Option<String> = db!(conn.query_row(
+            "SELECT process_identity_json FROM task_attempt_custody
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| row.get(0),
+        ));
         let stored_identity: Option<ProcessIdentity> =
             process.as_deref().map(decode_runtime_json).transpose()?;
         let canonical_proof = match (proof, stored_identity.as_ref()) {
@@ -47,20 +34,94 @@ impl Store {
                 exit_code: *exit_code,
                 observed_at_ms: *observed_at_ms,
             },
+            (TaskStopProof::ProcessExited { .. }, _) => {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task stop proof does not match recorded process",
+                ));
+            }
             _ => proof.clone(),
         };
         let encoded = encode_runtime_json(&canonical_proof)?;
-        if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
-            require_task_terminal_turn(tx, scope)?;
-        }
-        let stop_reason = TaskIntentReason::read(
-            tx.query_row(
-                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
-                [&scope.op_id],
+        let (binding, terminal) = source::task_terminal_evidence(conn, scope)?;
+        let planned: Option<String> = if matches!(proof, TaskStopProof::ProcessExited { .. }) {
+            db!(conn.query_row(
+                "SELECT wip_json FROM task_runtime_intents WHERE op_id=?1",
+                [&binding.2],
                 |row| row.get(0),
-            )
-            .map_err(sql_error!())?,
-        )?;
+            ))
+        } else {
+            None
+        };
+        if planned.as_deref().map(decode_wip).transpose()?.as_ref() != wip {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task WIP differs from its scanned plan",
+            ));
+        }
+        let high_water = event_high_water(conn)?;
+        let budget_receipts = usage_history::prepare_parked_budget(conn, scope)?;
+        Ok(PreparedTaskStop {
+            scope: scope.clone(),
+            proof: canonical_proof,
+            encoded,
+            process,
+            binding,
+            terminal,
+            wip: planned,
+            high_water,
+            budget_receipts,
+        })
+    }
+
+    pub fn record_task_stop_proof(
+        &mut self,
+        stop: PreparedTaskStop,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| Self::record_task_stop_proof_on(tx, stop, now))
+    }
+
+    /// The absence check, dispatch receipt and proof share a transaction.
+    /// A newly observed provider identity invalidates the snapshot.
+    pub fn settle_unstarted_cloud_stop(
+        &mut self,
+        stop: PreparedTaskStop,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| {
+            let scope = &stop.scope;
+            let started: bool = db!(tx.query_row(
+                "SELECT COALESCE((SELECT terminal_id IS NULL OR task_id IS NOT NULL
+                 FROM task_remote_runtimes WHERE swarm_task_id=?1 AND gen=?2 AND attempt_id=?3
+                 ORDER BY rev DESC LIMIT 1),0)",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            ));
+            if started || !matches!(stop.proof, TaskStopProof::ConfirmedAbsent { .. }) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Remote Task start changed during Stop",
+                ));
+            }
+            if begin_task_stop_on(tx, scope, now)?.is_none() {
+                return Ok(Change::without_events(false));
+            }
+            Self::record_task_stop_proof_on(tx, stop, now)
+        })
+    }
+
+    pub(super) fn record_task_stop_proof_on(
+        tx: &Transaction<'_>,
+        mut stop: PreparedTaskStop,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        let scope = &stop.scope;
+        let proof = &stop.proof;
+        NativeOperation::task(tx, scope, TaskIntentKind::Stop)?
+            .require(&[CommandState::Dispatched, CommandState::Unknown])?;
+        let existing = stop.verify(tx)?;
+        let stop_reason = task_intent_reason_on(tx, &scope.op_id)?;
         if stop_reason
             .recovery_exit
             .as_ref()
@@ -73,7 +134,7 @@ impl Store {
         }
         if let Some(existing) = &existing {
             let retained: TaskStopProof = decode_runtime_json(existing)?;
-            if retained != canonical_proof {
+            if retained != *proof {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "Task Attempt already has different stop proof",
@@ -88,7 +149,8 @@ impl Store {
                 )
                 .map_err(sql_error!())?;
             if start_open
-                || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some())
+                || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. })
+                    && stop.process.is_some())
             {
                 return Err(Error::new(
                     ErrorCode::ProcessCustodyUnproven,
@@ -99,7 +161,6 @@ impl Store {
             // An unspawned replacement has no turn to settle. Recovery
             // already proved the retained turn and drained its source
             // when it committed the preceding stop.
-            task_terminal_turn_binding(tx, scope)?;
             let absent: bool = tx.query_row(
                     "SELECT i.state IN ('planned','superseded','refused')
                        AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
@@ -128,18 +189,8 @@ impl Store {
                 ));
             }
         }
-        if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            let stored: Option<ProcessIdentity> =
-                process.as_deref().map(decode_runtime_json).transpose()?;
-            if stored.as_ref() != Some(identity) {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    "Task stop proof does not match recorded process",
-                ));
-            }
-        }
         if existing.is_none() {
-            transitions::record_stop_proof_tx(tx, scope, &encoded, now)?;
+            transitions::record_stop_proof_tx(tx, scope, &stop.encoded, now)?;
         }
         let state = load_task_execution_state_on(tx, &scope.task)?;
         let attempt = state.current_attempt.as_ref().ok_or_else(|| {
@@ -209,8 +260,8 @@ impl Store {
             authorize_edited_attempt_tx(tx, attempt, now)?;
         }
         let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-        settle_task_stop_on(tx, scope, stop_wip_json(tx, scope, proof, wip)?, now)?;
-        events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
+        settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
+        events.extend(settle_parked_executor_budget_tx(tx, &stop, now)?);
         super::super::coordination::sync_owner_wait_tx(
             tx,
             &task_custody_wait_thread(scope),
@@ -265,7 +316,7 @@ impl Store {
         scope: &CommandScope,
         identity: &ProcessIdentity,
     ) -> Result<(CommandScope, Option<TaskWip>)> {
-        self.ensure_task_control_durable()?;
+        self.require_acknowledged_controls()?;
         let (start, wip) = wip_start_on(&self.connection, scope)?;
         let source = load_task_runtime_intent_on(&self.connection, &start)?;
         let operation = load_task_runtime_intent_on(&self.connection, scope)?;
@@ -368,4 +419,61 @@ pub(super) fn close_pending_on(
         NativeOperation::task(tx, &original, kind)?.transition(tx, next, now)?;
     }
     Ok(())
+}
+
+impl PreparedTaskStop {
+    pub(super) fn verify(&self, tx: &Transaction<'_>) -> Result<Option<String>> {
+        let scope = &self.scope;
+        let (process, existing): (Option<String>, Option<String>) = db!(tx.query_row(
+            "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ));
+        // The admitted turn and latest start must still be the ones proved
+        // by the snapshot. Event IDs are immutable, but may be pruned.
+        if process != self.process
+            || source::task_admitted_turn_binding(tx, scope)? != self.binding
+            || (self.terminal.is_some()
+                && !db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND kind='turn.completed')",
+                    [self.terminal.as_ref().map(|(seq, _)| seq)],
+                    |row| row.get::<_, bool>(0),
+                )))
+        {
+            return Err(unproven_task_terminal_turn());
+        }
+        if matches!(self.proof, TaskStopProof::ProcessExited { .. }) {
+            let planned: Option<String> = db!(tx.query_row(
+                "SELECT wip_json FROM task_runtime_intents WHERE op_id=?1",
+                [&self.binding.2],
+                |row| row.get(0),
+            ));
+            if planned != self.wip {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task WIP differs from its scanned plan",
+                ));
+            }
+        }
+
+        // The source is drained. A new terminal or a competing settlement
+        // invalidates the ranked candidates. Bound the intervening read even
+        // when preparation was descheduled for a long time.
+        for kind in ["turn.completed", "task.budget_charged"] {
+            let changed: bool = db!(tx.query_row(
+                "SELECT COUNT(*)>64 OR COALESCE(MAX(task_id=?3 OR json_extract(data,'$.scope.task')=?3),0)
+                 FROM (SELECT task_id,data FROM events INDEXED BY events_kind
+                       WHERE kind=?1 AND seq>?2 LIMIT 65)",
+                params![kind, self.high_water, scope.task], |row| row.get(0),
+            ));
+            if changed {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Task terminal evidence changed during stop preparation",
+                ));
+            }
+        }
+        Ok(existing)
+    }
 }

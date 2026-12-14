@@ -35,8 +35,11 @@ impl PluginHost {
         let generation = agent.generation;
         let namespace = match &stop {
             RecordedStop::Refused => {
-                let mut store = self.state.store.lock().await;
-                let local = store.custody_namespace()?;
+                let local = self
+                    .state
+                    .store
+                    .read(|snapshot| snapshot.custody_namespace())?;
+                let mut store = self.state.store.admission().await;
                 if !store.fence_refused_runtime(id, generation, &local)? {
                     return Ok(false);
                 }
@@ -46,8 +49,11 @@ impl PluginHost {
             RecordedStop::RootOnly(Some(namespace)) => namespace.clone(),
             #[cfg(windows)]
             _ => {
-                let store = self.state.store.lock().await;
-                let Some(recorded) = store.process_custody_namespace(id, generation)? else {
+                let Some(recorded) = self
+                    .state
+                    .store
+                    .read(|snapshot| snapshot.process_custody_namespace(id, generation))?
+                else {
                     return Ok(false);
                 };
                 recorded

@@ -1,4 +1,5 @@
 use super::Router;
+use crate::rpc_latency::StoreChecks as _;
 use crate::{automation::schedule, common::now_ms, logging};
 use eliot_core::api::{
     MailMode, MailSendRequest, TaskCreateRequest, TriggerAction, TriggerCheckpointView,
@@ -15,6 +16,12 @@ use tokio::sync::watch;
 const CRON_WINDOW_MS: i64 = 60_000;
 const EVENT_PAGE: usize = 128;
 const TRIGGER_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+
+enum EventSlot {
+    Wait,
+    Gap,
+    Advance(i64, TriggerSlotSource, bool),
+}
 
 pub(crate) async fn run_trigger_scheduler(
     router: Router,
@@ -50,7 +57,10 @@ impl Router {
         if !self.background_admission_open() {
             return Ok(());
         }
-        let snapshot = self.inner.store.lock().await.triggers_definition()?;
+        let snapshot = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.triggers_definition())?;
         let Some(definition) = snapshot.definition else {
             return Ok(());
         };
@@ -113,95 +123,95 @@ impl Router {
             else {
                 return Ok(());
             };
-            self.inner.store.lock().await.select_trigger_slot(
-                checkpoint,
-                slot,
-                TriggerSlotSource::Cron,
-                true,
-            )
+            self.inner
+                .store
+                .select_trigger_slot(checkpoint, slot, TriggerSlotSource::Cron, true)
+                .await
         } else if let Some(subscription) = &trigger.on_event {
-            let mut store = self.inner.store.lock().await;
-            let bounds = store.event_bounds()?;
-            if !(bounds.pruned_through..=bounds.hi).contains(&checkpoint.cursor) {
-                return store.hold_trigger_event_gap(checkpoint, now_ms());
-            }
-            if checkpoint.cursor == bounds.hi {
-                return Ok(());
-            }
-            let events = store.read_events(checkpoint.cursor, EVENT_PAGE, Some(bounds.hi))?;
-            if events.is_empty() {
-                // A fully compacted tail is proven-removed duplicates, not lost
-                // history: wait for new events without holding the revision,
-                // unless the tail holds this subscription's firing.
-                match store.event_compaction_gap(
-                    checkpoint.cursor,
-                    bounds.hi,
-                    &subscription.kind,
-                    subscription.filter.is_empty(),
-                )? {
-                    CompactionGap::Skip => return Ok(()),
-                    CompactionGap::FireAt(seq) => store.select_trigger_slot(
-                        checkpoint,
-                        seq,
-                        TriggerSlotSource::CompactedEvent,
-                        true,
-                    ),
-                    CompactionGap::Hold => {
-                        return store.hold_trigger_event_gap(checkpoint, now_ms());
-                    }
+            // The write rechecks the replay floor, firing and checkpoint CAS.
+            // Event decoding, filter matching and gap scans use one snapshot.
+            let slot = self.inner.store.read(|store| {
+                let bounds = store.event_bounds()?;
+                if !(bounds.pruned_through..=bounds.hi).contains(&checkpoint.cursor) {
+                    return Ok(EventSlot::Gap);
                 }
-            } else {
-                let mut through = checkpoint.cursor;
-                let mut matched = false;
-                let mut tombstone_fire = None;
-                for event in &events {
-                    if through.checked_add(1) != Some(event.seq) {
-                        // Skip a proven compaction hole no tombstone can match;
-                        // a kind-matching tombstone fires, and any unproven gap
-                        // (or a filter needing the removed data) still holds.
-                        let Some(gap_end) = event.seq.checked_sub(1) else {
-                            break;
-                        };
-                        match store.event_compaction_gap(
-                            through,
-                            gap_end,
-                            &subscription.kind,
-                            subscription.filter.is_empty(),
-                        )? {
-                            CompactionGap::Skip => {}
-                            CompactionGap::FireAt(seq) => {
-                                through = seq;
-                                matched = true;
-                                tombstone_fire = Some(seq);
+                if checkpoint.cursor == bounds.hi {
+                    return Ok(EventSlot::Wait);
+                }
+                let events = store.read_events(checkpoint.cursor, EVENT_PAGE, Some(bounds.hi))?;
+                if events.is_empty() {
+                    // A fully compacted tail is proven-removed duplicates, not lost
+                    // history: wait for new events without holding the revision,
+                    // unless the tail holds this subscription's firing.
+                    match store.event_compaction_gap(
+                        checkpoint.cursor,
+                        bounds.hi,
+                        &subscription.kind,
+                        subscription.filter.is_empty(),
+                    )? {
+                        CompactionGap::Skip => Ok(EventSlot::Wait),
+                        CompactionGap::FireAt(seq) => Ok(EventSlot::Advance(
+                            seq,
+                            TriggerSlotSource::CompactedEvent,
+                            true,
+                        )),
+                        CompactionGap::Hold => Ok(EventSlot::Gap),
+                    }
+                } else {
+                    let mut through = checkpoint.cursor;
+                    let mut matched = false;
+                    let mut tombstone_fire = None;
+                    for event in &events {
+                        if through.checked_add(1) != Some(event.seq) {
+                            // Skip a proven compaction hole no tombstone can match;
+                            // a kind-matching tombstone fires, and any unproven gap
+                            // (or a filter needing the removed data) still holds.
+                            let Some(gap_end) = event.seq.checked_sub(1) else {
                                 break;
+                            };
+                            match store.event_compaction_gap(
+                                through,
+                                gap_end,
+                                &subscription.kind,
+                                subscription.filter.is_empty(),
+                            )? {
+                                CompactionGap::Skip => {}
+                                CompactionGap::FireAt(seq) => {
+                                    through = seq;
+                                    matched = true;
+                                    tombstone_fire = Some(seq);
+                                    break;
+                                }
+                                CompactionGap::Hold => break,
                             }
-                            CompactionGap::Hold => break,
+                        }
+                        through = event.seq;
+                        if event_matches(subscription, event) {
+                            matched = true;
+                            break;
                         }
                     }
-                    through = event.seq;
-                    if event_matches(subscription, event) {
-                        matched = true;
-                        break;
+                    if through == checkpoint.cursor {
+                        return Ok(EventSlot::Gap);
                     }
+                    Ok(match tombstone_fire {
+                        // The compacted row is gone, so no presence proof can pass
+                        // for it, but the firing keeps the event's admission ID.
+                        Some(seq) => {
+                            EventSlot::Advance(seq, TriggerSlotSource::CompactedEvent, true)
+                        }
+                        None => EventSlot::Advance(through, TriggerSlotSource::Event, matched),
+                    })
                 }
-                if through == checkpoint.cursor {
-                    return store.hold_trigger_event_gap(checkpoint, now_ms());
-                }
-                match tombstone_fire {
-                    // The compacted row is gone, so no presence proof can pass
-                    // for it, but the firing keeps the event's admission ID.
-                    Some(seq) => store.select_trigger_slot(
-                        checkpoint,
-                        seq,
-                        TriggerSlotSource::CompactedEvent,
-                        true,
-                    ),
-                    None => store.select_trigger_slot(
-                        checkpoint,
-                        through,
-                        TriggerSlotSource::Event,
-                        matched,
-                    ),
+            })?;
+            match slot {
+                EventSlot::Wait => return Ok(()),
+                EventSlot::Gap => return self.inner.store.hold_trigger_event_gap(checkpoint).await,
+                EventSlot::Advance(cursor, source, matched) => {
+                    self.inner
+                        .store
+                        .select_trigger_slot(checkpoint, cursor, source, matched)
+                        .await
                 }
             }
         } else {
@@ -213,12 +223,9 @@ impl Router {
         match selected {
             Ok(Some(firing)) => self.dispatch_trigger(&checkpoint.trigger_id, &firing).await,
             Ok(None) => Ok(()),
-            Err(error) if error.code == ErrorCode::HistoryGap => self
-                .inner
-                .store
-                .lock()
-                .await
-                .hold_trigger_event_gap(checkpoint, now_ms()),
+            Err(error) if error.code == ErrorCode::HistoryGap => {
+                self.inner.store.hold_trigger_event_gap(checkpoint).await
+            }
             Err(error) => Err(error),
         }
     }
@@ -226,7 +233,7 @@ impl Router {
     async fn dispatch_trigger(&self, trigger_id: &str, firing: &TriggerFiringView) -> Result<()> {
         let trigger = TriggerAdmission { trigger_id, firing };
         let definition = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if !store.trigger_firing_needs_dispatch(trigger)? {
                 return Ok(());
             }
@@ -265,9 +272,8 @@ impl Router {
         };
         self.inner
             .store
-            .lock()
+            .settle_trigger(trigger_id, firing, settlement)
             .await
-            .settle_trigger(trigger_id, firing, settlement, now_ms())
     }
 
     async fn admit_trigger(
@@ -307,7 +313,7 @@ impl Router {
                 };
                 crate::config::require_definition_safe(&request, &policy)?;
                 let change = {
-                    let mut store = self.inner.store.lock().await;
+                    let mut store = self.inner.store.admission().await;
                     if !self.background_admission_open() {
                         return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                     }

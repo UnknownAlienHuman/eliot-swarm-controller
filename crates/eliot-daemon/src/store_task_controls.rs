@@ -1,16 +1,18 @@
 //! Store operations that acknowledge Task controls after journal durability.
+use crate::rpc_latency::StoreChecks as _;
 use crate::{
     bus::Bus,
     common::now_ms,
-    rpc_latency::{StoreGuard, StoreLock, measure_admission, record_owner_ack},
+    rpc_latency::{
+        AdmissionCaller, StoreAdmission, StoreLock, measure_admission, record_owner_ack,
+    },
     update_backup::{PendingTaskControl, witness_task_control},
 };
 use eliot_core::{
-    Error, ErrorCode, RemoteCallContext, Result, SecretPolicy,
+    Error, ErrorCode, Result, SecretPolicy,
     api::{OwnerInboxItemRef, TaskControlResponse, TaskResumeRequest, TaskStopRequest},
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Change, Store};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -59,46 +61,28 @@ async fn wait_for_witness(job: JoinHandle<ControlWitness>) -> Result<ControlWitn
     })
 }
 
-pub(crate) enum TaskControlCaller {
-    Local(String),
-    ProjectManager(String),
-    Remote {
-        call: Box<RemoteCallContext>,
-        grant_revision: u64,
-    },
-}
-
 pub(crate) struct TaskControlContext {
-    pub(crate) caller: TaskControlCaller,
+    pub(crate) caller: AdmissionCaller,
     pub(crate) inbox_decision: Option<(OwnerInboxItemRef, String)>,
     pub(crate) data_root: PathBuf,
     pub(crate) secrets: Arc<Mutex<HashSet<String>>>,
     pub(crate) bus: Bus,
 }
 
+impl StoreAdmission<'_> {
+    pub(crate) fn into_task_control_boundary(self, id: Option<&str>) -> Result<Option<i64>> {
+        let boundary = self.pending_task_control(id);
+        drop(self);
+        boundary
+    }
+}
+
 impl TaskControlContext {
-    fn check_decision(&self, store: &Store) -> Result<()> {
+    fn check_decision(&self, store: &impl crate::rpc_latency::StoreChecks) -> Result<()> {
         if let Some((item, action_id)) = &self.inbox_decision {
             store.check_owner_decision(item, action_id, now_ms())?;
         }
         Ok(())
-    }
-
-    fn admit(
-        &self,
-        store: &mut Store,
-        mutate: impl FnOnce(&mut Store, &str) -> Result<Change<TaskControlResponse>>,
-    ) -> Result<Change<TaskControlResponse>> {
-        measure_admission(|| match &self.caller {
-            TaskControlCaller::Local(principal) => mutate(store, principal),
-            TaskControlCaller::ProjectManager(actor) => {
-                store.as_project_task_manager(actor, mutate)
-            }
-            TaskControlCaller::Remote {
-                call,
-                grant_revision,
-            } => store.as_remote_manager(call, *grant_revision, mutate),
-        })
     }
 }
 
@@ -109,19 +93,23 @@ impl StoreLock {
         context: TaskControlContext,
     ) -> Result<TaskControlResponse> {
         let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
-        let (mut store, admission) = self.lock_task_control_admission().await;
-        context.check_decision(&store)?;
-        // Admit the pause behind earlier pending records. The dispatcher
-        // must see the committed fact even if the journal append fails.
-        let change = context.admit(&mut store, |store, principal| {
-            store.stop_task(principal, &request, &policy, now_ms())
-        })?;
-        self.task_control_journal.stop_committed.send_replace(());
-        drop(admission);
         let id =
-            matches!(&context.caller, TaskControlCaller::Local(_)).then_some(request.id.as_str());
-        let (_store, durability) = self
-            .flush_task_controls(store, &context.data_root, &context.secrets, id)
+            matches!(&context.caller, AdmissionCaller::Local(_)).then_some(request.id.as_str());
+        let (change, boundary) = {
+            let (mut store, admission) = self.lock_task_control_admission().await;
+            context.check_decision(&store)?;
+            // Admit the pause behind earlier pending records. The dispatcher
+            // must see the committed fact even if the journal append fails.
+            let change = measure_admission(|| {
+                store.stop_task(&context.caller, &request, &policy, now_ms())
+            })?;
+            self.task_control_journal.stop_committed.send_replace(());
+            drop(admission);
+
+            (change, store.into_task_control_boundary(id))
+        };
+        let durability = self
+            .flush_task_controls(boundary, &context.data_root, &context.secrets, id)
             .await;
         if durability.is_ok() {
             record_owner_ack();
@@ -137,35 +125,42 @@ impl StoreLock {
         context: TaskControlContext,
     ) -> Result<TaskControlResponse> {
         let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
-        let (mut store, admission) = self.lock_task_control_admission().await;
-        if self.task_control_journal.failed.load(Ordering::Relaxed) {
-            // Preserve the pre-admission fence after a known journal failure.
-            let (next, durability) = self
-                .flush_task_controls(store, &context.data_root, &context.secrets, None)
-                .await;
-            durability?;
-            store = next;
-        }
-        context.check_decision(&store)?;
-        // Order the committed intent behind earlier frames. Runtime dispatch
-        // and the RPC receipt still wait for the journal acknowledgement.
-        let change = context.admit(&mut store, |store, principal| {
-            store.resume_task(principal, &request, &policy, now_ms())
-        })?;
-        drop(admission);
         let id =
-            matches!(&context.caller, TaskControlCaller::Local(_)).then_some(request.id.as_str());
-        let (_store, durability) = self
-            .flush_task_controls(store, &context.data_root, &context.secrets, id)
-            .await;
-        durability?;
+            matches!(&context.caller, AdmissionCaller::Local(_)).then_some(request.id.as_str());
+        let admission = self.task_control_journal.admission.lock().await;
+        let (change, boundary) = loop {
+            let pending = {
+                let mut store = self.admission().await;
+                if self.task_control_journal.failed.load(Ordering::Relaxed)
+                    && let Some(through) = store.pending_task_control(None)?
+                {
+                    through
+                } else {
+                    context.check_decision(&store)?;
+                    let change = measure_admission(|| {
+                        store.resume_task(&context.caller, &request, &policy, now_ms())
+                    })?;
+                    break (change, store.into_task_control_boundary(id));
+                }
+            };
+            self.flush_task_controls(
+                Ok(Some(pending)),
+                &context.data_root,
+                &context.secrets,
+                None,
+            )
+            .await?;
+        };
+        drop(admission);
+        self.flush_task_controls(boundary, &context.data_root, &context.secrets, id)
+            .await?;
         record_owner_ack();
         context.bus.publish(&change.events);
         Ok(change.value)
     }
 
-    async fn lock_task_control_admission(&self) -> (StoreGuard<'_>, MutexGuard<'_, ()>) {
-        let store = self.lock().await;
+    async fn lock_task_control_admission(&self) -> (StoreAdmission<'_>, MutexGuard<'_, ()>) {
+        let store = self.admission().await;
         if let Ok(admission) = self.task_control_journal.admission.try_lock() {
             return (store, admission);
         }
@@ -173,7 +168,7 @@ impl StoreLock {
         // predecessors. Wait outside Store, then keep our place at admission.
         drop(store);
         let admission = self.task_control_journal.admission.lock().await;
-        (self.lock().await, admission)
+        (self.admission().await, admission)
     }
 
     pub(crate) async fn lock_after_task_controls<'a>(
@@ -181,76 +176,68 @@ impl StoreLock {
         root: &Path,
         secrets: &Arc<Mutex<HashSet<String>>>,
         owner_gate: bool,
-    ) -> Result<(StoreGuard<'a>, MutexGuard<'a, ()>)> {
+    ) -> Result<(StoreAdmission<'a>, MutexGuard<'a, ()>)> {
         // Reserve the next control admission while draining its predecessors.
         // Without this fence a stream of Stops can keep a Resume waiting for
         // an empty outbox indefinitely.
         let admission = self.task_control_journal.admission.lock().await;
-        let mut store = if owner_gate {
-            self.lock_owner_gate().await?
-        } else {
-            self.lock().await
-        };
-        while store.pending_task_control(None)?.is_some() {
-            let (next, durability) = self.flush_task_controls(store, root, secrets, None).await;
-            durability?;
-            store = if owner_gate {
-                drop(next);
-                self.lock_owner_gate().await?
-            } else {
-                next
+        loop {
+            let through = {
+                let store = if owner_gate {
+                    self.owner_admission().await?
+                } else {
+                    self.admission().await
+                };
+                let Some(through) = store.pending_task_control(None)? else {
+                    return Ok((store, admission));
+                };
+                through
             };
+            self.flush_task_controls(Ok(Some(through)), root, secrets, None)
+                .await?;
         }
-        Ok((store, admission))
     }
 
     /// Drain through the captured receipt. The next committed frame can reach
     /// disk during the current FULL ACK. Each receipt waits for its own ACK.
-    pub(crate) async fn flush_task_controls<'a>(
-        self: &'a Arc<Self>,
-        store: StoreGuard<'a>,
+    pub(crate) async fn flush_task_controls(
+        self: &Arc<Self>,
+        boundary: Result<Option<i64>>,
         root: &Path,
         secrets: &Arc<Mutex<HashSet<String>>>,
         id: Option<&str>,
-    ) -> (StoreGuard<'a>, Result<()>) {
-        let through = match store.pending_task_control(id) {
-            Ok(Some(through)) => through,
-            Ok(None) => return (store, Ok(())),
-            Err(error) => return (store, Err(error)),
+    ) -> Result<()> {
+        let Some(through) = boundary? else {
+            return Ok(());
         };
-        let (append, mut store) = match self.task_control_journal.append.clone().try_lock_owned() {
-            Ok(append) => (append, store),
-            Err(_) => {
-                drop(store);
-                let append = self.task_control_journal.append.clone().lock_owned().await;
-                (append, self.lock_task_control_ack().await)
+        let append = self.task_control_journal.append.clone().lock_owned().await;
+        let (watermark, successor, pending) = {
+            let store = self.control_ack().await;
+            let pending = store.next_task_control(0).and_then(|pending| {
+                pending
+                    .filter(|(seq, _, _)| *seq <= through)
+                    .map(|record| {
+                        Ok((
+                            store.task_control_watermark()?,
+                            store.next_task_control(record.0)?,
+                            record,
+                        ))
+                    })
+                    .transpose()
+            });
+            match pending {
+                Ok(Some(record)) => record,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    let error = self.task_control_failure(store, secrets, error);
+                    return Err(error);
+                }
             }
         };
-        let pending = store.next_task_control(0).and_then(|pending| {
-            pending
-                .filter(|(seq, _, _)| *seq <= through)
-                .map(|record| {
-                    Ok((
-                        store.task_control_watermark()?,
-                        store.next_task_control(record.0)?,
-                        record,
-                    ))
-                })
-                .transpose()
-        });
-        let (watermark, successor, pending) = match pending {
-            Ok(Some(record)) => record,
-            Ok(None) => return (store, Ok(())),
-            Err(error) => {
-                let error = self.task_control_failure(&mut store, secrets, error);
-                return (store, Err(error));
-            }
-        };
-        drop(store);
         let mut witness = start_witness(root, append, watermark, pending, successor);
         loop {
             let witnessed = wait_for_witness(witness).await;
-            store = self.lock_task_control_ack().await;
+            let store = self.control_ack().await;
             let ControlWitness {
                 append,
                 seq,
@@ -259,44 +246,40 @@ impl StoreLock {
             } = match witnessed {
                 Ok(witnessed) => witnessed,
                 Err(error) => {
-                    let error = self.task_control_failure(&mut store, secrets, error);
-                    return (store, Err(error));
+                    let error = self.task_control_failure(store, secrets, error);
+                    return Err(error);
                 }
             };
             if let Err(error) = outcome {
-                let error = self.task_control_failure(&mut store, secrets, error);
-                return (store, Err(error));
+                let error = self.task_control_failure(store, secrets, error);
+                return Err(error);
             }
             let reached = seq >= through;
             let successor = if !reached || id.is_some() {
                 match store.next_task_control(seq) {
                     Ok(next) => next,
                     Err(error) => {
-                        let error = self.task_control_failure(&mut store, secrets, error);
-                        return (store, Err(error));
+                        let error = self.task_control_failure(store, secrets, error);
+                        return Err(error);
                     }
                 }
             } else {
                 None
             };
             let Some(pending) = successor else {
-                let result = self.acknowledge_witness(&mut store, secrets, seq, &hash);
-                return (store, result);
+                return self.acknowledge_witness(store, secrets, seq, &hash);
             };
             let next = start_witness(root, append, (seq, hash.clone()), pending, None);
-            if let Err(error) = self.acknowledge_witness(&mut store, secrets, seq, &hash) {
-                return (store, Err(error));
-            }
+            self.acknowledge_witness(store, secrets, seq, &hash)?;
             if reached {
                 // Its immutable witness is already in flight. Finish its
                 // independent ACK even if the original RPC disconnects.
                 let writer = Arc::clone(self);
                 let secrets = Arc::clone(secrets);
                 tokio::spawn(async move { writer.finish_successor(next, &secrets).await });
-                return (store, Ok(()));
+                return Ok(());
             }
             witness = next;
-            drop(store);
         }
     }
 
@@ -306,7 +289,7 @@ impl StoreLock {
         secrets: &Mutex<HashSet<String>>,
     ) {
         let witnessed = wait_for_witness(job).await;
-        let mut store = self.lock_task_control_ack().await;
+        let store = self.control_ack().await;
         match witnessed {
             Ok(ControlWitness {
                 append: _append,
@@ -315,28 +298,28 @@ impl StoreLock {
                 outcome,
             }) => match outcome {
                 Ok(()) => {
-                    let _ = self.acknowledge_witness(&mut store, secrets, seq, &hash);
+                    let _ = self.acknowledge_witness(store, secrets, seq, &hash);
                 }
                 Err(error) => {
-                    self.task_control_failure(&mut store, secrets, error);
+                    self.task_control_failure(store, secrets, error);
                 }
             },
             Err(error) => {
-                self.task_control_failure(&mut store, secrets, error);
+                self.task_control_failure(store, secrets, error);
             }
         }
     }
 
     fn acknowledge_witness(
         &self,
-        store: &mut Store,
+        mut store: StoreAdmission<'_>,
         secrets: &Mutex<HashSet<String>>,
         seq: i64,
         hash: &str,
     ) -> Result<()> {
-        store
-            .acknowledge_task_control(seq, hash)
-            .map_err(|error| self.task_control_failure(store, secrets, error))?;
+        if let Err(error) = store.acknowledge_task_control(seq, hash) {
+            return Err(self.task_control_failure(store, secrets, error));
+        }
         self.task_control_journal
             .failed
             .store(false, Ordering::Relaxed);
@@ -348,7 +331,7 @@ impl StoreLock {
 
     fn task_control_failure(
         &self,
-        store: &mut Store,
+        mut store: StoreAdmission<'_>,
         secrets: &Mutex<HashSet<String>>,
         error: Error,
     ) -> Error {
@@ -360,7 +343,9 @@ impl StoreLock {
             "{}. Task dispatch is paused. The daemon will retry the pending record. If the journal remains unavailable, restore journal access or supply the matching files and restart.",
             error.message,
         );
-        if let Err(notice) = store.record_task_control_notice(&message, now_ms()) {
+        let notice = store.record_task_control_notice(&message, now_ms());
+        drop(store);
+        if let Err(notice) = notice {
             let policy = SecretPolicy::new(secrets.lock_recover().iter());
             crate::logging::record(&policy, "task.control_notice_failed", &[], Some(&notice));
         }

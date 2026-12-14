@@ -10,13 +10,25 @@ use eliot_core::{
 pub struct NativeTurnProgress {
     pub turn_id: String,
     pub native_seq: i64,
-    command_id: Option<String>,
-    task_scope: Option<CommandScope>,
+    subject: TurnSubject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TurnSubject {
+    Agent {
+        command_id: Option<String>,
+        native_scope: Option<String>,
+        native_ref: Option<String>,
+    },
+    Task(CommandScope),
 }
 
 impl NativeTurnProgress {
     pub fn task_scope(&self) -> Option<&CommandScope> {
-        self.task_scope.as_ref()
+        match &self.subject {
+            TurnSubject::Task(scope) => Some(scope),
+            TurnSubject::Agent { .. } => None,
+        }
     }
 }
 
@@ -70,20 +82,20 @@ impl Store {
         evidence: TurnStallEvidence,
         now: i64,
     ) -> Result<Vec<Event>> {
-        let Some(agent) = self
-            .get_agent(agent_id)?
-            .filter(|agent| agent.generation == generation)
-        else {
+        let TurnSubject::Agent { command_id, .. } = &turn.subject else {
             return Ok(Vec::new());
         };
         let binding = ActiveTurnRecovery {
-            command_id: turn.command_id.clone(),
+            command_id: command_id.clone(),
             turn_id: turn.turn_id.clone(),
             source_event_seq: turn.native_seq,
             view_projection_gap: false,
         };
-        self.settle_recovered_turn(
-            &agent,
+        // The progress comparison also fences the native subject captured
+        // by the reader. Load the current Agent only inside the transaction.
+        self.settle_bound_turn(
+            agent_id,
+            |agent| agent.generation == generation,
             &binding,
             RecoveredTurn::Stalled(turn, evidence),
             now,
@@ -170,9 +182,12 @@ pub(super) fn agent_turn_progress_on(
         params![agent_num, agent.generation, turn_id],
         |row| Ok(NativeTurnProgress {
             turn_id: turn_id.clone(),
-            command_id: row.get(0)?,
             native_seq: row.get(1)?,
-            task_scope: None,
+            subject: TurnSubject::Agent {
+                command_id: row.get(0)?,
+                native_scope: agent.native_scope.clone(),
+                native_ref: agent.native_ref.clone(),
+            },
         }),
     )
     .optional()
@@ -241,8 +256,7 @@ fn task_turn_progress_on(
     Ok(Some(NativeTurnProgress {
         turn_id,
         native_seq,
-        command_id: None,
-        task_scope: Some(scope),
+        subject: TurnSubject::Task(scope),
     }))
 }
 

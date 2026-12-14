@@ -1,5 +1,6 @@
 //! Discover regenerable targets and private stands under durable artifact roots.
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_plugin::FileIdentity;
 use std::fs::ReadDir;
@@ -289,9 +290,8 @@ impl Router {
         let complete = matches!(result, Ok(true));
         self.inner
             .store
-            .lock()
-            .await
-            .record_cleanup_discovery_slice(issues, complete)?;
+            .record_cleanup_discovery_slice(issues, complete)
+            .await?;
         result
     }
 
@@ -306,9 +306,7 @@ impl Router {
         let roots = self
             .inner
             .store
-            .lock()
-            .await
-            .cleanup_owned_roots_page(after)?;
+            .read(|snapshot| snapshot.cleanup_owned_roots_page(after))?;
         // The old in-memory walk token may be stale after restart. Start at
         // the same durable root key and revalidate each directory identity.
         page.owned_root_scan = None;
@@ -322,9 +320,7 @@ impl Router {
                     && !self
                         .inner
                         .store
-                        .lock()
-                        .await
-                        .cleanup_authorized(principal, root)?)
+                        .read(|snapshot| snapshot.cleanup_authorized(principal, root))?)
             {
                 return Ok::<_, Error>(None);
             }
@@ -421,7 +417,7 @@ impl Router {
             )
         })?;
         for artifact in candidates {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if !store.cleanup_agent_quiescent(&artifact)? {
                 continue;
             }
@@ -471,9 +467,7 @@ impl Router {
         let root = self
             .inner
             .store
-            .lock()
-            .await
-            .agent_artifact_root(&artifact.agent, artifact.generation)?
+            .read(|snapshot| snapshot.agent_artifact_root(&artifact.agent, artifact.generation))?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotAllowed,

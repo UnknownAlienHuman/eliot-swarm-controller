@@ -26,10 +26,11 @@ pub(super) use inventory::{
 use inventory::{PENDING_CLEANUP_ITEMS, PENDING_NATIVE_ONLY};
 use ledger::STARTUP_NATIVE_SESSION_PURPOSE;
 pub(super) use ledger::{
-    CLEANUP_PLAN_AGE, ChatDirectoryResume, REMOVED_ARTIFACT, WorkspaceArtifactTransfer,
-    artifact_capacity, artifact_tombstone_select, cleanup_metadata_cutoff,
-    delete_agent_tree_artifacts_tx, resume_chat_directory_artifact_tx, settled_cleanup_plan_select,
-    stale_cleanup_plan_select, start_chat_directory_artifact_tx, transfer_workspace_artifacts_tx,
+    CLEANUP_PLAN_AGE, ChatDirectoryResume, CleanupPrune, REMOVED_ARTIFACT,
+    WorkspaceArtifactTransfer, artifact_capacity, artifact_tombstone_select,
+    cleanup_metadata_cutoff, delete_agent_tree_artifacts_tx, resume_chat_directory_artifact_tx,
+    settled_cleanup_plan_select, stale_cleanup_plan_select, start_chat_directory_artifact_tx,
+    transfer_workspace_artifacts_tx,
 };
 use native::{
     confirmed_native_effects, native_cascade_custody_changed, require_native_cascade_root,

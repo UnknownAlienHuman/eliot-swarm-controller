@@ -63,7 +63,7 @@ impl LaunchDiskWaits {
     }
 }
 
-fn accepted_disk_reserve(store: &eliot_store::Store) -> EliotResult<u64> {
+fn accepted_disk_reserve(store: &impl crate::rpc_latency::StoreChecks) -> EliotResult<u64> {
     Ok(store
         .workflow_definition()?
         .definition
@@ -199,7 +199,7 @@ impl Router {
         if waits.by_volume.is_empty() {
             return Ok(HashMap::new());
         }
-        let reserve = accepted_disk_reserve(&*self.inner.store.lock().await)?;
+        let reserve = self.inner.store.read(accepted_disk_reserve)?;
         let volumes: Vec<_> = waits
             .by_volume
             .values_mut()
@@ -307,7 +307,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         #[cfg(windows)]
         let samples = {
-            let reserve = accepted_disk_reserve(&*self.inner.store.lock().await)?;
+            let reserve = self.inner.store.read(accepted_disk_reserve)?;
             let mut attempted = false;
             for sample in samples.iter().filter(|sample| sample.available < reserve) {
                 attempted = true;
@@ -329,7 +329,7 @@ impl Router {
                 samples
             }
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let reserve = accepted_disk_reserve(&store)?;
         let mut blocker = None;
         for sample in &samples {

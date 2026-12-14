@@ -400,8 +400,54 @@ struct AgentDeleteBinding {
 }
 
 type DeleteInspection = Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
+fn preflight_agent_delete_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    agent: &str,
+    native_subtree_generation: Option<i64>,
+    now: i64,
+) -> Result<Vec<Agent>> {
+    validate_id_age(id, now)?;
+    let root = parse_agent_id(agent)?;
+    let (members, current) = current_agent_tree_tx(tx, root, None, true)?;
+    if let Some(generation) = native_subtree_generation
+        && !current
+            .iter()
+            .any(|member| member.id == agent && member.generation == generation)
+    {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "the Agent changed after its native subtree was approved",
+        ));
+    }
+    prepare_delete_tree_tx(tx, &members)?;
+    Ok(current)
+}
 
 impl Store {
+    /// Preflight only. The ordinary delete path owns reservation and any
+    /// exact-ID settlement, including a pending receipt.
+    pub fn inspect_provider_probe_delete(
+        path: &std::path::Path,
+        id: &str,
+        agent: &str,
+        now: i64,
+    ) -> Result<Option<Vec<Agent>>> {
+        let mut reader = Self::open_read_only(path)?;
+        // Tree selection uses TEMP tables. Only this private connection may
+        // write TEMP, and SQLITE_OPEN_READ_ONLY still protects the main DB.
+        db!(reader.connection.pragma_update(None, "query_only", false));
+        let tx = db!(reader.connection.transaction());
+        let digest = canonical::digest(&agent_delete_payload(agent, None))?;
+        let tree = match agent_delete_receipt_tx(&tx, id, &digest)? {
+            Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
+            Some(_) => None,
+            None => Some(preflight_agent_delete_tx(&tx, id, agent, None, now)?),
+        };
+        tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
+        Ok(tree)
+    }
+
     /// Read and preflight a tree before the manager plans external cleanup.
     /// A retry can only settle from the original reservation. It never plans
     /// another cleanup, even when the retained evidence is incomplete.
@@ -467,20 +513,8 @@ impl Store {
                 None if !preflight => return Err(cleanup::unproven_agent_delete()),
                 None => {}
             }
-            validate_id_age(id, now)?;
-            let root = parse_agent_id(agent)?;
-            let (members, current) = current_agent_tree_tx(&tx, root, None, true)?;
-            if let Some(generation) = native_subtree_generation
-                && !current
-                    .iter()
-                    .any(|member| member.id == agent && member.generation == generation)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "the Agent changed after its native subtree was approved",
-                ));
-            }
-            prepare_delete_tree_tx(&tx, &members)?;
+            let current =
+                preflight_agent_delete_tx(&tx, id, agent, native_subtree_generation, now)?;
             tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             Ok(Change::without_events((None, current)))
         })();

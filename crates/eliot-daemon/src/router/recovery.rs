@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::{OwnerInboxItemRef, OwnerInboxKind};
 use eliot_store::RestartResumeCandidate;
 use futures_util::future::{BoxFuture, select_all};
@@ -44,9 +45,7 @@ impl ResumeOrder {
             let Some(parent) = router
                 .inner
                 .store
-                .lock()
-                .await
-                .get_agent(&id)?
+                .read(|snapshot| snapshot.get_agent(&id))?
                 .and_then(|a| a.parent)
             else {
                 break;
@@ -235,7 +234,7 @@ impl Router {
     pub(crate) async fn recover_workspaces(&self) -> Result<()> {
         for id in self.inner.workspaces.recover().await? {
             let linked = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 let Some(command) = store.get_command(&id)? else {
                     continue;
                 };
@@ -398,7 +397,7 @@ impl Router {
         order: &mut ResumeOrder,
     ) -> Result<()> {
         if let Some(attempt) = update_attempt {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Some(event) = store.import_update_commit(attempt, now_ms())? {
                 self.publish_locked(&[event]);
             }
@@ -406,7 +405,7 @@ impl Router {
         let mut after = None;
         loop {
             let keys = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.admission().await;
                 store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
             };
             if keys.is_empty() {
@@ -415,7 +414,7 @@ impl Router {
             for (id, created_at, rowid) in keys {
                 after = Some((created_at, rowid));
                 let (admission, restart_intent) = {
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.admission().await;
                     let admission = store.recover_accepted_admission(&id)?;
                     let restart_intent = if admission
                         .as_ref()
@@ -507,7 +506,7 @@ impl Router {
         let mut after = None;
         loop {
             let candidates = {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 store.restart_resume_candidates(
                     after.as_ref(),
                     self.attention_config().agent_lost.enabled,
@@ -560,9 +559,7 @@ impl Router {
             if !self
                 .inner
                 .store
-                .lock()
-                .await
-                .restart_resume_after_custody(&candidate)?
+                .read(|snapshot| snapshot.restart_resume_after_custody(&candidate))?
             {
                 return Ok(None);
             }
@@ -610,7 +607,10 @@ impl Router {
             .map(|command| command.id.clone());
         drop(admission);
         self.clone().process_command(id.clone(), linked).await;
-        let command = self.inner.store.lock().await.get_command(&id)?;
+        let command = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_command(&id))?;
         let Some(command) =
             command.filter(|c| c.state.is_terminal() || c.state == CommandState::Unknown)
         else {
@@ -715,7 +715,7 @@ impl Router {
                 "automatic restart Resume cannot prepare a workspace",
             ));
         }
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         self.check_command_admission_mode("resume")?;
         let admission = store.submit_restart_resume(request, candidate.interrupted, now_ms())?;
         if !admission.events.is_empty() {
@@ -741,7 +741,7 @@ impl Router {
         );
         let data = json!({"message": &message, "detail": detail});
         let record: Result<bool> = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             (|| {
                 let Some(current) = store.get_agent(agent)? else {
                     return Ok(false);

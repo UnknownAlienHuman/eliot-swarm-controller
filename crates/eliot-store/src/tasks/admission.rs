@@ -544,6 +544,10 @@ impl Store {
 
     pub fn ensure_task_control_durable(&self) -> Result<()> {
         self.ensure_writer_healthy()?;
+        self.require_acknowledged_controls()
+    }
+
+    pub(crate) fn require_acknowledged_controls(&self) -> Result<()> {
         if let Some((seq, _, _)) = self.next_task_control(0)? {
             return Err(Error::new(
                 ErrorCode::Unavailable,

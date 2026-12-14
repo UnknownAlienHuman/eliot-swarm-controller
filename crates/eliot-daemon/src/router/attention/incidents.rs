@@ -24,7 +24,10 @@ pub(super) async fn retire_superseded_incidents(
     state: &Arc<Mutex<AttentionState>>,
     agent: &AgentKey,
 ) -> Result<()> {
-    let current = router.inner.store.lock().await.get_agent(&agent.agent)?;
+    let current = router
+        .inner
+        .store
+        .read(|snapshot| snapshot.get_agent(&agent.agent))?;
     let superseded = current
         .as_ref()
         .is_none_or(|row| row.generation != agent.generation);
@@ -133,7 +136,7 @@ pub(super) async fn loss_report_already_complete(
     loss_ts: i64,
     agent: &Agent,
 ) -> Result<bool> {
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.readers().snapshot()?;
     if !store.attention_incident_exists(incident_id)? {
         return Ok(false);
     }
@@ -357,12 +360,12 @@ async fn retire_finished_child_cohort(
     }
     // Settle only the already-frozen delivery, using its retained IDs.
     deliver_active_incident(router, state, &key).await?;
-    let store = router.inner.store.lock().await;
+    let store = router.inner.store.admission().await;
     retire_child_incident_if_current(&store, state, &key, captured)
 }
 
 fn retire_child_incident_if_current(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     state: &Arc<Mutex<AttentionState>>,
     key: &IncidentKey,
     captured: &CapturedAgent,

@@ -261,7 +261,7 @@ impl Router {
         expected_revision: Option<&str>,
     ) -> Result<Vec<ProjectRegistrationView>> {
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let _publication = self.inner.store.settings.write().await;
             if crate::config::settings::current_revision(&self.inner.data_root)?.as_deref()
                 != expected_revision
             {
@@ -273,13 +273,21 @@ impl Router {
             // Reconciliation removes omitted IDs. Keep the last verified row
             // for a configured but unavailable checkout so it stays visible.
             for id in unavailable {
-                if let Some(existing) = store.get_project_registration("owner", id)? {
+                if let Some(existing) = self
+                    .inner
+                    .store
+                    .read(|reader| reader.get_project_registration("owner", id))?
+                {
                     inputs.push(crate::project_registration::project_registration_snapshot(
                         &existing,
                     ));
                 }
             }
-            let change = store.reconcile_project_registrations("owner", &inputs, now_ms())?;
+            let change = self
+                .inner
+                .store
+                .reconcile_project_registrations("owner", &inputs)
+                .await?;
             self.publish_locked(&change.events);
             change
         };

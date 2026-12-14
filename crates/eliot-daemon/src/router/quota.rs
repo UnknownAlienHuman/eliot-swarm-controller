@@ -2,6 +2,7 @@
 
 use super::{Router, now_ms};
 use crate::config::MetadataRoute;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{HARNESS_READ_TTL_MS, HarnessQuotaResponse, harness::QuotaObservation};
 use eliot_core::{Error, FailureOrigin, Result};
@@ -197,7 +198,7 @@ impl Router {
             }
         }
         let AllowanceSnapshot { good, failure, .. } = entry.cached.lock_recover().clone();
-        let stream = match tokio::time::timeout_at(deadline, self.inner.store.lock()).await {
+        let stream = match tokio::time::timeout_at(deadline, self.inner.store.admission()).await {
             Ok(store) => {
                 store.latest_quota_observation(&response.harness, identity, &profile, now_ms())?
             }

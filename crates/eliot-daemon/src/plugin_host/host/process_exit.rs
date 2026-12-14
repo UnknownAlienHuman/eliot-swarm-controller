@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
 /// After the plugin leader exited on its own, how long the rest of its
@@ -311,7 +312,7 @@ pub(super) async fn mark_lost_state_with_exit(
     };
     fence_runtime_generation(&state, key);
     {
-        let mut store = state.store.lock().await;
+        let mut store = state.store.admission().await;
         // A force command owns this generation's settlement: retain the
         // observed cause with its exit status and stderr tail together for
         // the guard to replay. First-writer-wins keeps an independently
@@ -342,7 +343,7 @@ pub(super) fn signal_progress(state: &HostState) {
 
 async fn forget_if_revoked(state: &HostState, key: &AgentKey) {
     let token = {
-        let store = state.store.lock().await;
+        let store = state.store.admission().await;
         store.get_agent_token(&key.id, key.generation)
     };
     if matches!(token, Ok(None)) {

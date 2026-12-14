@@ -75,8 +75,7 @@ impl Router {
         })?;
         let name = principal_name(principal);
         let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.claim_set(&name, &request, now_ms())?;
+            let change = self.inner.store.claim_set(&name, &request).await?;
             self.publish_locked(&change.events);
             change
         };
@@ -132,8 +131,7 @@ impl Router {
         })?;
         let name = principal_name(principal);
         let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.claim_release(&name, &request, now_ms())?;
+            let change = self.inner.store.claim_release(&name, &request).await?;
             self.publish_locked(&change.events);
             change
         };

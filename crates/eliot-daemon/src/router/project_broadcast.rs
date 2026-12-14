@@ -21,14 +21,16 @@ impl Router {
             ));
         }
         let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.project_broadcast(
-                &principal_name(principal),
-                &request,
-                owner_process,
-                self.check_command_admission_mode("inject"),
-                now_ms(),
-            )?;
+            let change = self
+                .inner
+                .store
+                .project_broadcast(
+                    &principal_name(principal),
+                    &request,
+                    owner_process,
+                    self.check_command_admission_mode("inject"),
+                )
+                .await?;
             self.publish_locked(&change.events);
             change
         };

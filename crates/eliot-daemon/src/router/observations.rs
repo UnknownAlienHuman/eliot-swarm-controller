@@ -38,7 +38,7 @@ impl Router {
         let request: ProviderClearHoldRequest = params.decode()?;
         request.validate()?;
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             check_binding(&store)?;
             let change = store.clear_provider_hold("owner", &request, now_ms())?;
             self.publish_locked(&change.events);

@@ -207,12 +207,13 @@ impl WorkspaceManager {
         }
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
             .await?;
-        let (start, retained) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_wip_source(&intent.scope, identity)?;
+        let scope = intent.scope.clone();
+        let process = identity.clone();
+        let (start, retained) =
+            crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
+                store.task_wip_source(&scope, &process)
+            })
+            .await?;
         let wip = if let Some(wip) = retained {
             wip
         } else {
@@ -222,11 +223,8 @@ impl WorkspaceManager {
             else {
                 return Ok(None);
             };
-            self.inner
-                .store
-                .lock()
-                .await
-                .plan_task_wip(&start, identity, &wip)?;
+            let plan = wip.prepare_plan()?;
+            self.inner.store.apply((&start, identity, plan)).await?;
             wip
         };
         if *shutdown.borrow() {
@@ -237,7 +235,7 @@ impl WorkspaceManager {
         }
         self.inner
             .store
-            .lock()
+            .admission()
             .await
             .ensure_task_control_durable()?;
         let preparation = workspace.git_preparation()?;
@@ -494,14 +492,8 @@ impl WorkspaceManager {
         };
         self.inner
             .store
-            .lock()
+            .confirm_revoked_task_workspace(stop, saved.workspace_process.as_ref(), present)
             .await
-            .confirm_revoked_task_workspace(
-                stop,
-                saved.workspace_process.as_ref(),
-                present,
-                now_ms(),
-            )
     }
 
     pub(crate) async fn prepare_task_workspace(
@@ -519,9 +511,7 @@ impl WorkspaceManager {
         let launch = if role == eliot_core::AttemptRole::Executor {
             self.inner
                 .store
-                .lock()
-                .await
-                .task_workspace_binding(scope)?
+                .read(|snapshot| snapshot.task_workspace_binding(scope))?
         } else {
             None
         };
@@ -540,9 +530,7 @@ impl WorkspaceManager {
             let predecessor = self
                 .inner
                 .store
-                .lock()
-                .await
-                .task_workspace_predecessor(scope, now_ms())?;
+                .read(|snapshot| snapshot.task_workspace_predecessor(scope, now_ms()))?;
             let handoff = if let Some(predecessor) = predecessor.as_ref() {
                 Some(
                     self.read_task_workspace_handoff(&git, registration, predecessor)
@@ -556,9 +544,7 @@ impl WorkspaceManager {
             let rejected = if handoff.is_none() && role == eliot_core::AttemptRole::Executor {
                 self.inner
                     .store
-                    .lock()
-                    .await
-                    .task_integration_rework(scope)?
+                    .read(|snapshot| snapshot.task_integration_rework(scope))?
             } else {
                 None
             };
@@ -628,7 +614,7 @@ impl WorkspaceManager {
                 };
                 (input, handoff)
             };
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if store
                 .get_project_registration("owner", &registration.id)?
                 .is_none_or(|current| current.revision != registration.revision)
@@ -702,7 +688,7 @@ impl WorkspaceManager {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let (probe, launch) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
                 return Ok(());
@@ -754,8 +740,12 @@ impl WorkspaceManager {
             let policy = SecretPolicy::new(self.inner.secrets.lock_recover().iter());
             policy.redact_bounded(&error.message, 4096)
         });
-        let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_infra_probe(&probe, failure.as_deref(), now_ms())?;
+
+        let events = self
+            .inner
+            .store
+            .settle_task_infra_probe(&probe, failure.as_deref())
+            .await?;
         self.inner.bus.publish(&events);
         Ok(())
     }
@@ -807,9 +797,7 @@ impl WorkspaceManager {
             && let Some(branch) = self
                 .inner
                 .store
-                .lock()
-                .await
-                .task_workspace_binding(scope)?
+                .read(|snapshot| snapshot.task_workspace_binding(scope))?
                 .and_then(|binding| binding.branch)
         {
             return Ok((branch, true));
@@ -938,12 +926,19 @@ impl WorkspaceManager {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = {
-            let mut store = self.inner.store.lock().await;
-            store.require_task_workspace_creation(scope, now_ms())?;
+            self.inner
+                .store
+                .admission()
+                .await
+                .require_task_workspace_creation(scope, now_ms())?;
             #[cfg(windows)]
-            let child = OwnedChild::spawn_integration(command, start, |identity| {
-                store.record_task_workspace_process(scope, identity, now_ms())
-            });
+            let child = OwnedChild::spawn_integration(command, start, async |identity| {
+                self.inner
+                    .store
+                    .record_task_workspace_process(scope, identity)
+                    .await
+            })
+            .await;
             #[cfg(not(windows))]
             let child = OwnedChild::spawn_report(command);
             let child = child.map_err(crate::platform::custody::AgentSpawnError::into_error)?;
@@ -955,7 +950,10 @@ impl WorkspaceManager {
                         "Task workspace Git identity is unavailable",
                     )
                 })?;
-                store.record_task_workspace_process(scope, &identity, now_ms())?;
+                self.inner
+                    .store
+                    .record_task_workspace_process(scope, &identity)
+                    .await?;
             }
             child
         };

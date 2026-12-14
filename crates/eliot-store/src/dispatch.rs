@@ -1845,7 +1845,7 @@ impl Store {
     )]
     fn dispatch_one_user_event_tx(
         tx: &Transaction<'_>,
-        remote_manager_policy: Option<&remote_managers::PolicyLoader>,
+        remote_manager_policy: Option<&remote_managers::Policy>,
         id: &str,
         redact: impl Fn(&mut Value),
         now: i64,

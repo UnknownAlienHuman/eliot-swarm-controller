@@ -8,6 +8,66 @@ pub struct ProjectionReaders {
     idle: Mutex<Vec<Store>>,
 }
 
+/// One pinned, read-only SQLite connection. This is never the Store writer.
+/// A multi-query caller can use early returns without leaving the WAL pinned.
+pub struct Projection<'a> {
+    pool: &'a ProjectionReaders,
+    reader: Option<Store>,
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl std::ops::Deref for Projection<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        self.reader.as_ref().expect("live projection")
+    }
+}
+
+impl Projection<'_> {
+    /// The SQLite progress handler requires mutable connection access. Keep
+    /// it local to a read-only checkout, never the live writer.
+    pub fn cleanup_manual_inventory(
+        mut self,
+        principal: &str,
+        request: &core::api::CleanupPlanRequest,
+        page: &core::api::PlanContinuation,
+        limit: usize,
+        deadline: std::time::Instant,
+    ) -> Result<CleanupInventoryPage> {
+        let result = self
+            .reader
+            .as_mut()
+            .expect("live projection")
+            .cleanup_manual_inventory(principal, request, page, limit, deadline);
+        if result.is_err() {
+            // The handler may have failed to detach. Discard this checkout.
+            self.reader.take();
+        } else {
+            self.release()?;
+        }
+        result
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if let Some(reader) = self.reader.take() {
+            *reader.snapshot_agent.borrow_mut() = None;
+            reader
+                .connection
+                .execute_batch("ROLLBACK")
+                .map_err(sql_error!(@ "ROLLBACK"))?;
+            self.pool.recycle(reader);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Projection<'_> {
+    fn drop(&mut self) {
+        // Failed rollback discards the connection, including on early return.
+        let _ = self.release();
+    }
+}
+
 impl Store {
     /// Multi-query projections share a pinned read-only snapshot. Standalone
     /// callers still need a transaction of their own.
@@ -36,11 +96,38 @@ impl ProjectionReaders {
     }
 
     pub fn read<T>(&self, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let store = self.checkout()?;
-        let result = Self::project(&store, project);
-        if result.is_ok() && !store.is_write_faulted() {
-            self.recycle(store);
-        }
+        let mut snapshot = self.snapshot()?;
+        let result = project(&snapshot);
+        snapshot.release()?;
+        result
+    }
+
+    pub fn snapshot(&self) -> Result<Projection<'_>> {
+        let reader = self.checkout()?;
+        // Pin before checking an external Grant. BEGIN DEFERRED alone does
+        // not establish the database version the projection will observe.
+        reader
+            .connection
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(sql_error!())?;
+        let _: i64 = reader
+            .connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| row.get(0))
+            .map_err(sql_error!())?;
+        *reader.snapshot_agent.borrow_mut() = Some(SnapshotAgentCache::default());
+        Ok(Projection {
+            pool: self,
+            reader: Some(reader),
+            _local: std::marker::PhantomData,
+        })
+    }
+
+    /// Only for projections that open their own read transaction. Never
+    /// return a connection with a pending transaction to the idle pool.
+    pub fn with_reader<T>(&self, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let reader = self.checkout()?;
+        let result = project(&reader);
+        self.recycle(reader);
         result
     }
 
@@ -50,7 +137,7 @@ impl ProjectionReaders {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
-        Ok(match cached {
+        let store = match cached {
             Some(store) => store,
             None => {
                 let mut store = Store::open_read_only(&self.path)?;
@@ -62,33 +149,16 @@ impl ProjectionReaders {
                 store.connection.set_prepared_statement_cache_capacity(128);
                 store
             }
-        })
-    }
-
-    fn project<T>(store: &Store, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let snapshot = store
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
-        // BEGIN DEFERRED does not pin a snapshot until the first database read.
-        // Pin it before the callback can recheck an external Grant, so the
-        // authorized scope and projected rows refer to the same Store state.
-        let _: i64 = store
-            .connection
-            .query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| row.get(0))
-            .map_err(sql_error!())?;
-        // Source and workspace views repeatedly resolve the same Agent.
-        // Reuse that row only inside this read transaction.
-        *store.snapshot_agent.borrow_mut() = Some(SnapshotAgentCache::default());
-        let result = project(store);
-        *store.snapshot_agent.borrow_mut() = None;
-        // End the snapshot before returning the connection to the pool.
-        // A failed rollback drops the connection rather than reusing it.
-        snapshot.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
-        result
+        };
+        Ok(store)
     }
 
     fn recycle(&self, store: Store) {
+        // Only the writer receives recovery probes. Retire a faulted reader
+        // instead of carrying its connection-local fence into the next read.
+        if !store.connection.is_autocommit() || store.is_write_faulted() {
+            return;
+        }
         let mut idle = self
             .idle
             .lock()

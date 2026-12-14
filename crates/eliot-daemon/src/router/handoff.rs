@@ -1,5 +1,6 @@
 //! Owner transfer admission; delivery stays on ordinary Router command workers.
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{CommandCancelRequest, HandoffRequest};
 
@@ -17,7 +18,7 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(value) = store.replay_handoff(&principal_name(principal), &request)? {
                 return RpcReply::encode(value)
                     .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff replay"));
@@ -27,9 +28,7 @@ impl Router {
         let source = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(&request.from)?
+            .read(|snapshot| snapshot.get_agent(&request.from))?
             .filter(|source| source.generation == request.from_generation)
             .ok_or_else(|| {
                 Error::new(
@@ -41,7 +40,7 @@ impl Router {
             .prepare_handoff_facts(&source, Some(&request.task_command))
             .await?;
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Some(value) = store.replay_handoff(&principal_name(principal), &request)? {
                 return RpcReply::encode(value)
                     .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff replay"));
@@ -106,7 +105,7 @@ impl Router {
         let request: CommandCancelRequest = params.decode()?;
         request.validate()?;
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             super::check_binding(&store)?;
             let change =
                 store.cancel_handoff_input(&principal_name(principal), &request, now_ms())?;

@@ -8,7 +8,7 @@ impl Router {
     ) -> Result<()> {
         let artifact = &item.artifact;
         let (agent, root) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let agent = store.native_cleanup_owner(principal, artifact)?;
             let (_, root) = frozen_session_profile(&agent, artifact)?;
             (agent, root)
@@ -19,7 +19,7 @@ impl Router {
                 .plugin_host
                 .native_subtree_inventory(&agent, &root)
                 .await?;
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             store.native_cleanup_owner(principal, artifact)?;
             item.native_cascade =
                 Some(store.native_cleanup_children(principal, artifact, &ids, None)?);
@@ -36,7 +36,7 @@ impl Router {
     ) -> Result<CleanupRemoval> {
         let artifact = &item.artifact;
         let prepare = async {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let agent = store.native_cleanup_owner(principal, artifact)?;
             let (profile, root) = frozen_session_profile(&agent, artifact)?;
             let cascade = item.native_cascade.as_deref();

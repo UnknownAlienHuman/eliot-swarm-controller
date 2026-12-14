@@ -1,5 +1,6 @@
 //! The Store owns queued writes. Only live RPC reply channels stay here.
 use super::StoreLock;
+use crate::rpc_latency::StoreChecks as _;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::{
     Error, ErrorCode, Result,
@@ -115,10 +116,11 @@ impl StoreLock {
         audit: Option<VarSetAudit>,
     ) -> Result<(oneshot::Receiver<Result<VarWriteReceipt>>, bool)> {
         let queued_at = super::observes_admission().then(Instant::now);
-        // Admission, worker retirement and shutdown all take the writer
-        // first. No cancellation point separates COMMIT from the wake.
-        let mut store = self.lock_for_group().await;
-        if self.var_writes.lock_recover().closed {
+        // Serialize waiter registration with drain and shutdown on this
+        // queue. No cancellation point separates COMMIT from the wake.
+        let mut store = self.group_admission().await;
+        let mut queue = self.var_writes.lock_recover();
+        if queue.closed {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "variable write admission is closed",
@@ -139,7 +141,6 @@ impl StoreLock {
             }));
             return Ok((received, false));
         }
-        let mut queue = self.var_writes.lock_recover();
         queue
             .waiters
             .entry(write.request.id)
@@ -194,69 +195,69 @@ impl StoreLock {
             armed: true,
         };
         loop {
-            let mut store = self.lock().await;
-            let acquired_at = Instant::now();
-            let (results, commit) =
-                eliot_store::observe_commit(|| store.drain_var_write_group(now_ms()));
-            let results = match results {
-                Ok(results) if !results.is_empty() => results,
-                // Busy with a healthy writer means no transaction survived.
-                // Keep the waiters and reread the durable head after letting
-                // other writers run. An uncertain commit must go through
-                // writer recovery instead, and shutdown must be able to join.
-                Err(error)
-                    if error.code == ErrorCode::Busy
-                        && !store.is_write_faulted()
-                        && !self.var_writes.lock_recover().closed =>
-                {
-                    drop(store);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                result => {
-                    let mut queue = self.var_writes.lock_recover();
-                    queue.active = false;
-                    failure.armed = false;
-                    // A non-lock failure can leave pending rows even when
-                    // no writer recovery is needed. Recheck on maintenance.
-                    if result.is_err() || !queue.waiters.is_empty() {
-                        queue.fail_pending(
-                            result.err().map_or(ErrorCode::Unknown, |error| error.code),
-                            "variable write settlement unconfirmed; retry with the same id",
-                        );
-                        progress.send_modify(|value| *value = value.wrapping_add(1));
-                    }
-                    return;
-                }
-            };
-            // Publish in commit order, then detach exactly this group's
-            // waiters before another caller can observe a final receipt.
-            publish_group(bus, &results);
-            let deliveries: Vec<_> = {
+            'group: {
+                let mut store = self.admission().await;
                 let mut queue = self.var_writes.lock_recover();
-                results
-                    .into_iter()
-                    .filter_map(|outcome| {
-                        queue
-                            .waiters
-                            .remove(&outcome.id)
-                            .map(|waiters| (waiters, outcome.result))
-                    })
-                    .collect()
-            };
-            drop(store);
-            progress.send_modify(|value| *value = value.wrapping_add(1));
-            for (waiters, result) in deliveries {
-                for VarWaiter { queued_at, reply } in waiters {
-                    let _ = reply.send(result.as_ref().map_err(Clone::clone).map(|change| {
-                        VarWriteReceipt {
-                            value: change.value.clone(),
-                            commit: commit.filter(|_| queued_at.is_some()),
-                            writer_wait: queued_at.map_or(Duration::ZERO, |queued| {
-                                acquired_at.saturating_duration_since(queued)
-                            }),
+                let acquired_at = Instant::now();
+                let (results, commit) =
+                    eliot_store::observe_commit(|| store.drain_var_write_group(now_ms()));
+                let results = match results {
+                    Ok(results) if !results.is_empty() => results,
+                    // Busy with a healthy writer means no transaction survived.
+                    // Keep the waiters and reread the durable head after letting
+                    // other writers run. An uncertain commit must go through
+                    // writer recovery instead, and shutdown must be able to join.
+                    Err(error)
+                        if error.code == ErrorCode::Busy
+                            && !store.is_write_faulted()
+                            && !queue.closed =>
+                    {
+                        break 'group;
+                    }
+                    result => {
+                        queue.active = false;
+                        failure.armed = false;
+                        // A non-lock failure can leave pending rows even when
+                        // no writer recovery is needed. Recheck on maintenance.
+                        if result.is_err() || !queue.waiters.is_empty() {
+                            queue.fail_pending(
+                                result.err().map_or(ErrorCode::Unknown, |error| error.code),
+                                "variable write settlement unconfirmed; retry with the same id",
+                            );
+                            progress.send_modify(|value| *value = value.wrapping_add(1));
                         }
-                    }));
+                        return;
+                    }
+                };
+                // Publish in commit order, then detach exactly this group's
+                // waiters before another caller can observe a final receipt.
+                publish_group(bus, &results);
+                let deliveries: Vec<_> = {
+                    results
+                        .into_iter()
+                        .filter_map(|outcome| {
+                            queue
+                                .waiters
+                                .remove(&outcome.id)
+                                .map(|waiters| (waiters, outcome.result))
+                        })
+                        .collect()
+                };
+                drop(queue);
+                drop(store);
+                progress.send_modify(|value| *value = value.wrapping_add(1));
+                for (waiters, result) in deliveries {
+                    for VarWaiter { queued_at, reply } in waiters {
+                        let _ = reply.send(result.as_ref().map_err(Clone::clone).map(|change| {
+                            VarWriteReceipt {
+                                value: change.value.clone(),
+                                commit: commit.filter(|_| queued_at.is_some()),
+                                writer_wait: queued_at.map_or(Duration::ZERO, |queued| {
+                                    acquired_at.saturating_duration_since(queued)
+                                }),
+                            }
+                        }));
+                    }
                 }
             }
             // A recovered backlog can otherwise run many synchronous group
@@ -266,10 +267,7 @@ impl StoreLock {
     }
 
     pub(crate) async fn finish_var_writes(&self) {
-        {
-            let _writer = self.lock().await;
-            self.var_writes.lock_recover().closed = true;
-        }
+        self.var_writes.lock_recover().closed = true;
         // Borrow the handle so a cancelled shutdown caller leaves it for
         // the daemon's final join.
         let mut worker = self.var_worker.lock().await;

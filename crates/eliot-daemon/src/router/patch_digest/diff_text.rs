@@ -21,7 +21,7 @@ impl Router {
         let request: AgentDiffRequest = params.decode()?;
         request.validate()?;
         let (agent, workspace, prepared, turn) = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let agent = load_patch_agent(&store, principal, &request.id, request.generation)?;
             if request
                 .generation
@@ -157,7 +157,7 @@ impl Router {
             ));
         }
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let current = load_patch_agent(&store, principal, &agent.id, Some(agent.generation))?;
             if current.generation != agent.generation
                 || current.workspace != agent.workspace

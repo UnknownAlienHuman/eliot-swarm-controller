@@ -488,9 +488,11 @@ impl Router {
     async fn read_control_facts(&self, report_drain: bool) -> Result<(ControlFacts, bool)> {
         self.clear_terminal_unknown_cache().await;
         let unknown_commands = self.inner.bus.unknown_ids();
-        let store = self.inner.store.lock().await;
-        let facts = Self::read_control_facts_from(&store, report_drain, unknown_commands)?;
-        Ok((facts, store.is_write_faulted()))
+        let facts = self
+            .inner
+            .store
+            .read(|store| Self::read_control_facts_from(store, report_drain, unknown_commands))?;
+        Ok((facts, self.inner.store.last_write_faulted()))
     }
 
     fn read_control_facts_from(
@@ -551,7 +553,7 @@ impl Router {
     pub(super) async fn blockers_and_drain(&self) -> Result<(Vec<StatusBlocker>, DrainReport)> {
         let (facts, write_faulted) = self.read_control_facts(true).await?;
         let retained = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             self.retained_unresolved_unknowns(&store)?
         };
         Ok((

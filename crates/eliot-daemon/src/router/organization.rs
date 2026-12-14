@@ -10,6 +10,13 @@ use eliot_core::api::{
     ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest,
 };
 
+enum Mutation<'a> {
+    Attach(&'a ChatAttachRequest),
+    Detach(&'a ChatDetachRequest),
+    Tag(&'a ChatTagRequest),
+    Group(&'a ChatGroupRequest),
+}
+
 impl Router {
     pub(super) async fn chat_organization(
         &self,
@@ -27,20 +34,20 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::Internal, "organization could not be encoded"))
     }
 
-    async fn organization_mutation<T>(
+    async fn organization_mutation(
         &self,
         principal: &Principal,
-        request: T,
-        apply: impl FnOnce(
-            &mut eliot_store::Store,
-            &str,
-            &T,
-            i64,
-        ) -> Result<eliot_store::Change<ChatOrganizationMutationResponse>>,
+        request: Mutation<'_>,
     ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
+        let name = principal_name(principal);
         let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = apply(&mut store, &principal_name(principal), &request, now_ms())?;
+            let mut store = self.inner.store.admission().await;
+            let change = match request {
+                Mutation::Attach(request) => store.attach_chats(&name, request, now_ms()),
+                Mutation::Detach(request) => store.detach_chats(&name, request, now_ms()),
+                Mutation::Tag(request) => store.tag_agents(&name, request, now_ms()),
+                Mutation::Group(request) => store.group_by_content(&name, request, now_ms()),
+            }?;
             self.publish_locked(&change.events);
             change
         };
@@ -55,10 +62,8 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        self.organization_mutation(principal, request, |store, name, request, now| {
-            store.attach_chats(name, request, now)
-        })
-        .await
+        self.organization_mutation(principal, Mutation::Attach(&request))
+            .await
     }
 
     pub(super) async fn chat_detach(
@@ -69,10 +74,8 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        self.organization_mutation(principal, request, |store, name, request, now| {
-            store.detach_chats(name, request, now)
-        })
-        .await
+        self.organization_mutation(principal, Mutation::Detach(&request))
+            .await
     }
 
     pub(super) async fn chat_tag(
@@ -83,10 +86,8 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        self.organization_mutation(principal, request, |store, name, request, now| {
-            store.tag_agents(name, request, now)
-        })
-        .await
+        self.organization_mutation(principal, Mutation::Tag(&request))
+            .await
     }
 
     pub(super) async fn chat_group(
@@ -96,9 +97,7 @@ impl Router {
     ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
         require_owner(principal)?;
         let request = params.decode()?;
-        self.organization_mutation(principal, request, |store, name, request, now| {
-            store.group_by_content(name, request, now)
-        })
-        .await
+        self.organization_mutation(principal, Mutation::Group(&request))
+            .await
     }
 }

@@ -569,7 +569,33 @@ pub(crate) fn settle_var_write_tx(
 
 pub(crate) struct WriteRetentionBatch {
     pub(crate) cutoff: i64,
-    pub(crate) limit: i64,
+    limit: i64,
+    candidates: String,
+    recheck: String,
+}
+
+impl WriteRetentionBatch {
+    pub(crate) fn prepare(db: &Connection, cutoff: i64, limit: i64) -> Result<Self> {
+        let select = retention::prune_write_select("cleanup_plans");
+        let candidates = db
+            .query_row(
+                &format!("SELECT json_group_array(id) FROM ({select})"),
+                rusqlite::named_params! { ":write_cutoff": cutoff, ":write_limit": limit },
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        let recheck = retention::write_candidates("cleanup_plans", true);
+        Ok(Self {
+            cutoff,
+            limit,
+            candidates,
+            recheck,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.candidates == "[]"
+    }
 }
 
 pub(crate) fn delete_expired_writes(
@@ -577,13 +603,11 @@ pub(crate) fn delete_expired_writes(
     batch: WriteRetentionBatch,
 ) -> Result<usize> {
     tx.execute(
-        &format!(
-            "DELETE FROM writes WHERE id IN ({})",
-            retention::prune_write_select("cleanup_plans")
-        ),
+        &format!("DELETE FROM writes WHERE id IN ({})", batch.recheck),
         rusqlite::named_params! {
             ":write_cutoff": batch.cutoff,
             ":write_limit": batch.limit,
+            ":candidates": batch.candidates,
         },
     )
     .map_err(sql_error!())

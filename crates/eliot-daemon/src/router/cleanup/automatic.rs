@@ -1,5 +1,6 @@
 use super::*;
 use crate::platform::script_file::measurement::advisory_directory_bytes;
+use crate::rpc_latency::StoreChecks as _;
 use sha2::{Digest, Sha256};
 
 const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
@@ -140,7 +141,7 @@ impl Router {
         };
         let mut disk_usage = CleanupDiskUsage::default();
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let mut state = self.inner.automatic_cleanup.lock_recover();
         let mut observations = Vec::new();
         let mut measurement_updates = Vec::new();
@@ -356,7 +357,7 @@ impl Router {
         artifact: ArtifactView,
         bytes: Option<u64>,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let mut state = self.inner.automatic_cleanup.lock_recover();
         let Some((_, Some((plan_id, mut observation)))) =
             state.directory_measurements.remove(&artifact.id)
@@ -530,9 +531,7 @@ impl Router {
                 let state = self
                     .inner
                     .store
-                    .lock()
-                    .await
-                    .get_command(&id)?
+                    .read(|snapshot| snapshot.get_command(&id))?
                     .map(|c| c.state);
                 match state {
                     Some(CommandState::Applied) => return Ok(()),
@@ -617,9 +616,9 @@ impl Router {
                         result?;
                     }
                 }
-                store = self.inner.store.lock(), if more => {
+                () = tokio::task::yield_now(), if more => {
                     self.check_cleanup_worker_shutdown()?;
-                    let keys = store.terminal_scratch_page(after.as_deref(), MAX_CLEANUP_ITEMS)?;
+                    let keys = self.inner.store.read(|store| store.terminal_scratch_page(after.as_deref(), MAX_CLEANUP_ITEMS))?;
                     more = keys.len() == MAX_CLEANUP_ITEMS;
                     after = keys.last().map(|(agent, _)| agent.clone());
                     let state = self.inner.automatic_cleanup.lock_recover();
@@ -804,7 +803,7 @@ impl Router {
             owner_decisions,
         ) {
             {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 if let Some(event) = store.record_cleanup_sweep_decisions(
                     sweep.owner_decision_worktrees,
                     &sweep.owner_decisions,
@@ -849,7 +848,7 @@ impl Router {
         // The restart seal observes the whole receipt until every dispatched
         // effect settles. Only the admission transition needs the writer.
         let (_worker, _attempt, plan, mut response) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             let worker = self.claim_cleanup_worker(&request.id)?;
             let (plan, response, attempt) =
                 store.begin_automatic_cleanup_apply(&request, now_ms())?;

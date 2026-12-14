@@ -1,17 +1,21 @@
 use super::ownership::require_native_cleanup_ownership;
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 
 impl Router {
-    pub(in crate::router) fn inspect_agent_delete_locked(
+    pub(in crate::router) async fn inspect_agent_delete(
         &self,
-        store: &mut eliot_store::Store,
         id: &str,
         agent: &str,
         generation: Option<i64>,
     ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
         // An interrupted deletion may finish during inspection.
-        let change = store.inspect_agent_delete(id, agent, generation, now_ms())?;
+        let change = self
+            .inner
+            .store
+            .inspect_agent_delete(id, agent, generation)
+            .await?;
         self.publish_locked(&change.events);
         Ok(change.value)
     }
@@ -25,29 +29,40 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
 
-        let (replay, agents) = {
-            let mut store = self.inner.store.lock().await;
-            self.inspect_agent_delete_locked(
-                &mut store,
+        let (replay, agents) = self
+            .inspect_agent_delete(
                 &request.id,
                 &request.agent,
                 request.native_subtree_generation,
-            )?
-        };
+            )
+            .await?;
         if let Some(replay) = replay {
             return cleanup_reply(replay);
         }
+        self.delete_inspected_agents(request, agents).await
+    }
+
+    /// Reservation compares this inspected tree with the current one before
+    /// authorizing cleanup, including when a probe was inspected on a reader.
+    pub(in crate::router) async fn delete_inspected_agents(
+        &self,
+        request: AgentDeleteRequest,
+        agents: Vec<Agent>,
+    ) -> Result<RpcReply<AgentTreeResponse>> {
         let plan = self
             .plan_agent_deletion(&agents, request.native_subtree)
             .await?;
-        let started = self.inner.store.lock().await.reserve_agent_delete(
-            &request.id,
-            &request.agent,
-            request.native_subtree_generation,
-            &agents,
-            &plan,
-            now_ms(),
-        )?;
+        let started = self
+            .inner
+            .store
+            .reserve_agent_delete(
+                &request.id,
+                &request.agent,
+                request.native_subtree_generation,
+                &agents,
+                &plan,
+            )
+            .await?;
 
         // After reserving the write, settle the operation even if the client
         // disconnects. The durable receipts fence effects across daemon exit.
@@ -69,13 +84,15 @@ impl Router {
                         .map_err(|error| error.with_code(ErrorCode::Unknown))?;
                     require_agent_delete_cleanup(&plan, &response)?;
                 }
-                let mut store = router.inner.store.lock().await;
-                let change = store.finish_agent_delete(
-                    &request.id,
-                    &request.agent,
-                    request.native_subtree_generation,
-                    now_ms(),
-                )?;
+                let change = router
+                    .inner
+                    .store
+                    .finish_agent_delete(
+                        &request.id,
+                        &request.agent,
+                        request.native_subtree_generation,
+                    )
+                    .await?;
                 router.publish_locked(&change.events);
                 Ok(change.value)
             }
@@ -84,14 +101,13 @@ impl Router {
                 && router
                     .inner
                     .store
-                    .lock()
-                    .await
                     .fail_agent_delete(
                         &request.id,
                         &request.agent,
                         request.native_subtree_generation,
                         error,
                     )
+                    .await
                     .is_err()
             {
                 return Err(Error::new(
@@ -128,7 +144,7 @@ impl Router {
                 && native_delete_supported(&agent.harness)
                 && !needs_owner_native_subtree(agent)
             {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 sessions = store.native_cleanup_history(agent)?;
                 for (scope, reference) in store.agent_native_sessions(&agent.id)? {
                     if store
@@ -164,7 +180,7 @@ impl Router {
                             "this native delete can affect the spawned subtree; use --native-subtree <GENERATION> to authorize it",
                         ));
                     }
-                    let store = self.inner.store.lock().await;
+                    let store = self.inner.store.readers().snapshot()?;
                     let root = native_session_reference(&artifact)?;
                     if store.agent_native_sessions(&agent.id)?.as_slice()
                         != [(artifact.identity.clone(), root)]
@@ -282,7 +298,7 @@ impl Router {
                 ));
             }
         };
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         let artifact = store
             .known_artifact_path(&path.to_string_lossy())?
             .filter(|artifact| {
@@ -316,7 +332,7 @@ impl Router {
             )
         })?;
         let path = expected.path.clone();
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         if store
             .known_native_session_artifact(&agent.id, &path)?
             .is_some_and(|artifact| matches!(artifact.state.as_str(), "removed" | "released"))
@@ -359,8 +375,17 @@ impl Router {
     }
 
     async fn agent_delete_worktree(&self, agent: &Agent) -> Result<Option<ArtifactView>> {
-        let store = self.inner.store.lock().await;
-        let Some(workspace) = store.get_workspace(&agent.id)? else {
+        let id = agent.id.clone();
+        let observed = self
+            .read_snapshot(move |store| {
+                let Some(workspace) = store.get_workspace(&id)? else {
+                    return Ok(None);
+                };
+                let current = store.known_artifact_path(&workspace.worktree_path)?;
+                Ok(Some((workspace, current)))
+            })
+            .await?;
+        let Some((workspace, current)) = observed else {
             return Ok(None);
         };
         if workspace.phase == WorkspacePhase::Removed {
@@ -372,17 +397,13 @@ impl Router {
         {
             return Ok(None);
         }
-        let current = store.known_artifact_path(&workspace.worktree_path)?;
-        drop(store);
         let artifact = if let Some(artifact) = current {
             artifact
         } else {
             self.record_agent_artifacts(agent).await?;
             self.inner
                 .store
-                .lock()
-                .await
-                .known_artifact_path(&workspace.worktree_path)?
+                .read(|snapshot| snapshot.known_artifact_path(&workspace.worktree_path))?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::SourceIntegrity,

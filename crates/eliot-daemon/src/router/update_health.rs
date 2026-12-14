@@ -177,26 +177,34 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let expected = request.subject;
-        let store = self.inner.store.lock().await;
-        let Some(agent) = store.get_agent(&expected.agent)? else {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "update readiness Agent disappeared",
-            ));
-        };
-        if agent.observe_only || agent.archived || subject(&agent, expected.kind)? != expected {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "update readiness subject changed",
-            ));
-        }
-        // The workspace may have changed since the inventory snapshot.
-        // Recheck under the same lock as the binding before opening an adapter.
-        let removed = store.get_workspace(&agent.id)?.is_some_and(|workspace| {
-            workspace.target_generation == agent.generation
-                && workspace.phase == eliot_core::WorkspacePhase::Removed
-        });
-        drop(store);
+        let subject_at_request = expected.clone();
+        let (agent, removed) = self
+            .read_snapshot(move |store| {
+                let expected = subject_at_request;
+                let Some(agent) = store.get_agent(&expected.agent)? else {
+                    return Err(Error::new(
+                        ErrorCode::StaleGeneration,
+                        "update readiness Agent disappeared",
+                    ));
+                };
+                if agent.observe_only
+                    || agent.archived
+                    || subject(&agent, expected.kind)? != expected
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleGeneration,
+                        "update readiness subject changed",
+                    ));
+                }
+                // The workspace may have changed since the inventory snapshot.
+                // Check the binding and workspace in the same committed snapshot.
+                let removed = store.get_workspace(&agent.id)?.is_some_and(|workspace| {
+                    workspace.target_generation == agent.generation
+                        && workspace.phase == eliot_core::WorkspacePhase::Removed
+                });
+                Ok((agent, removed))
+            })
+            .await?;
         let skipped = if removed {
             Some(match expected.kind {
                 UpdateProbeKind::Resume => {
@@ -267,9 +275,7 @@ impl Router {
         let subject = self
             .inner
             .store
-            .lock()
-            .await
-            .get_agent(id)
+            .read(|snapshot| snapshot.get_agent(id))
             .ok()
             .flatten()
             .filter(|agent| agent.generation == generation)

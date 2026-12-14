@@ -10,7 +10,7 @@ pub(super) fn is_retired_opencode_store(artifact: &ArtifactView) -> bool {
 }
 
 pub(super) fn require_native_cleanup_ownership(
-    store: &eliot_store::Store,
+    store: &impl crate::rpc_latency::StoreChecks,
     artifact: &ArtifactView,
 ) -> Result<()> {
     if !store.owns_native_session(artifact)? {
@@ -36,9 +36,7 @@ impl Router {
         let anchor = self
             .inner
             .store
-            .lock()
-            .await
-            .retired_native_store_anchor(id)?;
+            .read(|snapshot| snapshot.retired_native_store_anchor(id))?;
         let path = self.retired_store_path(&anchor)?;
         let identity = directory_identity(path.path())?;
         path.require_identity(&identity)?;
@@ -48,25 +46,28 @@ impl Router {
             .verify_retired_native_store(&anchor)
             .await?;
         check_retired_store_proof(&anchor, &proof, &path)?;
-        self.inner.store.lock().await.record_retired_native_store(
-            ArtifactView {
-                id: ulid::Ulid::generate().to_string(),
-                agent: anchor.id.clone(),
-                generation: anchor.generation,
-                project: anchor.project.clone(),
-                tree: Vec::new(),
-                path: path.path().to_string_lossy().into_owned(),
-                kind: ArtifactKind::DataDir,
-                purpose: SWARM_RETIRED_OPENCODE_STORE_PURPOSE.to_owned(),
-                identity,
-                created_at: now_ms(),
-                expires_at: None,
-                state: "registered".to_owned(),
-                git: None,
-                reconciliation: None,
-            },
-            &anchor,
-        )
+        self.inner
+            .store
+            .record_retired_native_store(
+                ArtifactView {
+                    id: ulid::Ulid::generate().to_string(),
+                    agent: anchor.id.clone(),
+                    generation: anchor.generation,
+                    project: anchor.project.clone(),
+                    tree: Vec::new(),
+                    path: path.path().to_string_lossy().into_owned(),
+                    kind: ArtifactKind::DataDir,
+                    purpose: SWARM_RETIRED_OPENCODE_STORE_PURPOSE.to_owned(),
+                    identity,
+                    created_at: now_ms(),
+                    expires_at: None,
+                    state: "registered".to_owned(),
+                    git: None,
+                    reconciliation: None,
+                },
+                &anchor,
+            )
+            .await
     }
 
     fn retired_store_path(&self, anchor: &Agent) -> Result<CleanupPath> {
@@ -103,9 +104,7 @@ impl Router {
         let anchor = self
             .inner
             .store
-            .lock()
-            .await
-            .retired_native_store_anchor(&artifact.agent)?;
+            .read(|snapshot| snapshot.retired_native_store_anchor(&artifact.agent))?;
         let path = self.retired_store_path(&anchor)?;
         path.require_identity(&artifact.identity)?;
         let proof = self
@@ -143,7 +142,7 @@ impl Router {
         };
         let data_root = &self.inner.data_root;
         if is_retired_opencode_store(artifact) {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             let anchor = store.retired_native_store_anchor(&artifact.agent)?;
             if anchor.generation != artifact.generation
                 || !store.artifact_registered_here(artifact)?
@@ -186,7 +185,7 @@ impl Router {
                     .map(|()| None);
             }
             ArtifactKind::NativeSession => {
-                let store = self.inner.store.lock().await;
+                let store = self.inner.store.readers().snapshot()?;
                 require_native_cleanup_ownership(&store, artifact)?;
                 return Ok(None);
             }
@@ -210,7 +209,7 @@ impl Router {
             return Ok(Some(path));
         }
         let root = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if store.artifact_registered_here(artifact)? {
                 return Ok(Some(path));
             }

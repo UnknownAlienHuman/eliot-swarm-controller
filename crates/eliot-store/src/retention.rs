@@ -29,7 +29,7 @@ const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CL
 // A delivery's lookup may include both admission and readback clock skew.
 const DELIVERY_RETENTION_MS: i64 = EXTERNAL_CALL_RETENTION_MS + RETRY_CLOCK_SKEW_MS;
 /// Event retention amortizes commit overhead over one bounded sequence range.
-const RETENTION_EVENT_BATCH_ENTRIES: i64 = 512;
+const RETENTION_EVENT_BATCH_ENTRIES: i64 = 32;
 // Task readers use these immutable decision facts even after the general
 // Event replay floor advances past them. Manager mutation Events bind
 // delegated receipts to their originating identities for readback.
@@ -53,7 +53,7 @@ const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
 const RETENTION_BATCH_ENTRIES: i64 = 128;
 /// Incremental auto-vacuum work is page-bounded for fairness with writers.
-const INCREMENTAL_VACUUM_PAGES: i64 = 32;
+const INCREMENTAL_VACUUM_PAGES: i64 = 4;
 /// Stream roots in index order. The plan holds any unfinished tree.
 const PRUNE_COMMAND_CANDIDATES_FIRST: &str =
     "SELECT id, created_at FROM commands INDEXED BY commands_prune_roots
@@ -144,6 +144,209 @@ impl RetentionReport {
     }
 }
 
+/// One prepared, bounded retention transaction. Build one value per Store
+/// writer acquisition; command discovery and its membership checks happen on
+/// a projection snapshot before this value reaches the writer.
+pub struct RetentionBatch<'a>(RetentionOperation<'a>, i64);
+
+enum RetentionOperation<'a> {
+    Events {
+        cutoff: i64,
+        end: Option<i64>,
+        released: String,
+    },
+    CleanupMetadata(cleanup::CleanupPrune),
+    Commands(&'a mut CommandRetention),
+    Writes(WriteRetentionBatch),
+    Mail {
+        delivery_cutoff: i64,
+        mail_cutoff: Option<i64>,
+        acknowledged: String,
+        orphan_wakes: String,
+    },
+    Digests {
+        delivery_cutoff: i64,
+    },
+    Processes {
+        cutoff: i64,
+    },
+    ProcessesDisabled,
+    ReclaimSpace,
+}
+
+impl Store {
+    /// Discover expensive history candidates in one committed read. The writer
+    /// still owns current pins, cursor movement and deletion of entire trees.
+    pub fn retention_batches(
+        &self,
+        events_seconds: i64,
+        processes_seconds: Option<i64>,
+        mail_days: Option<i64>,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<RetentionBatch<'static>>> {
+        use RetentionOperation::*;
+        let limit = limit.clamp(1, RETENTION_BATCH_ENTRIES);
+        let event_limit = limit.min(RETENTION_EVENT_BATCH_ENTRIES);
+        let _snapshot = self.begin_projection()?;
+        let cutoffs = retention_cutoffs(
+            Some(events_seconds),
+            processes_seconds,
+            None,
+            mail_days,
+            now,
+        )?;
+        let cutoff = cutoffs.events.expect("event window supplied");
+        let conn = &self.connection;
+        let floor = coverage_pruned_through(conn)?;
+        let prunable = prunable_event_predicate(&prunable_event_kind());
+        let expired = released_event_predicate(&prunable);
+        let released = db!(conn.query_row(
+            &format!("SELECT json_group_array(seq) FROM (
+                SELECT seq FROM events INDEXED BY events_kind WHERE {expired}
+                ORDER BY seq LIMIT {event_limit})"),
+            rusqlite::named_params! { ":release_end": released_event_end(conn, floor)?, ":release_cutoff": cutoff },
+            |row| row.get(0),
+        ));
+        let end: Option<i64> = db!(conn.query_row(
+            &format!(
+                "SELECT MAX(seq) FROM (SELECT seq FROM events WHERE seq>?1 AND {prunable}
+                ORDER BY seq LIMIT ?2)"
+            ),
+            params![floor, event_limit],
+            |row| row.get(0),
+        ));
+        let mut batches = vec![Events {
+            cutoff,
+            end,
+            released,
+        }];
+        batches.extend(
+            cleanup::CleanupPrune::prepare(conn, now, limit)?
+                .into_iter()
+                .map(CleanupMetadata),
+        );
+        // Discover beyond arbitrarily long runs of pinned receipts and mail
+        // on the snapshot. Only recheck these exact keys under the writer.
+        let writes = WriteRetentionBatch::prepare(conn, cutoffs.writes, limit)?;
+        if !writes.is_empty() {
+            batches.push(Writes(writes));
+        }
+        let acknowledged = db!(conn.query_row(
+            &format!(
+                "SELECT json_group_array(delivery_id) FROM ({})",
+                coordination::prune_acknowledged_mail_select()
+            ),
+            params![cutoffs.deliveries, limit],
+            |row| row.get(0),
+        ));
+        // Most wakes can still have live mail. LIMIT after NOT EXISTS alone
+        // would let the writer walk the whole wake table looking for one.
+        let orphan_wakes = db!(conn.query_row(
+            &format!(
+                "SELECT json_group_array(rowid) FROM ({} LIMIT ?1)",
+                coordination::orphan_attention_wake_select("messages")
+            ),
+            [limit],
+            |row| row.get(0),
+        ));
+        batches.extend([
+            Mail {
+                delivery_cutoff: cutoffs.deliveries,
+                mail_cutoff: cutoffs.mail,
+                acknowledged,
+                orphan_wakes,
+            },
+            Digests {
+                delivery_cutoff: cutoffs.deliveries,
+            },
+            cutoffs
+                .processes
+                .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
+            ReclaimSpace,
+        ]);
+        Ok(batches
+            .into_iter()
+            .map(|op| RetentionBatch(op, limit))
+            .collect())
+    }
+}
+
+impl RetentionBatch<'_> {
+    /// Apply exactly one prepared bounded retention transaction.
+    pub fn apply(self, store: &mut Store) -> Result<RetentionReport> {
+        store.ensure_writer_healthy()?;
+        let limit = self.1;
+        let result = (|| {
+            let mut report = RetentionReport::default();
+            match self.0 {
+                RetentionOperation::Events {
+                    cutoff,
+                    end,
+                    released,
+                } => {
+                    (report.events_deleted, report.pruned_through) = store.prune_events(
+                        cutoff,
+                        end,
+                        &released,
+                        limit.min(RETENTION_EVENT_BATCH_ENTRIES),
+                    )?;
+                }
+                RetentionOperation::CleanupMetadata(batch) => {
+                    (
+                        report.cleanup_plans_deleted,
+                        report.artifact_tombstones_deleted,
+                    ) = store.prune_cleanup_metadata(batch, limit)?;
+                }
+                RetentionOperation::Commands(plan) => {
+                    (report.commands_deleted, report.command_scan_more) =
+                        store.prune_commands(plan)?;
+                }
+                RetentionOperation::Writes(batch) => {
+                    report.writes_deleted = store.prune_writes(batch)?;
+                }
+                RetentionOperation::Mail {
+                    delivery_cutoff,
+                    mail_cutoff,
+                    acknowledged,
+                    orphan_wakes,
+                } => {
+                    report.mail_deleted = store.prune_mail(
+                        delivery_cutoff,
+                        mail_cutoff,
+                        &acknowledged,
+                        &orphan_wakes,
+                        limit,
+                    )?;
+                }
+                RetentionOperation::Digests { delivery_cutoff } => {
+                    report.digests_deleted =
+                        store.prune_delivered_digests(delivery_cutoff, limit)?;
+                }
+                RetentionOperation::Processes { cutoff } => {
+                    (
+                        report.processes_deleted,
+                        report.processes_examined,
+                        report.process_scan_more,
+                    ) = store.prune_exited_processes(cutoff, limit)?;
+                }
+                RetentionOperation::ProcessesDisabled => {
+                    store.retention_processes_cursor = None;
+                }
+                RetentionOperation::ReclaimSpace => {
+                    let (pages, space) = store.reclaim_retention_space()?;
+                    report.pages_reclaimed = pages;
+                    report.freelist_pages = space.freelist_pages;
+                    report.auto_vacuum_mode = space.auto_vacuum_mode;
+                }
+            }
+            Ok(report)
+        })();
+        store.fault_on_persistence_error(&result);
+        result
+    }
+}
+
 /// Each scan owns its root cursor and at most one unfinished tree.
 pub struct CommandRetention {
     cutoff: i64,
@@ -177,7 +380,12 @@ pub(crate) struct CommandWatch {
 }
 
 impl CommandRetention {
-    pub fn discover(&mut self, readers: &ProjectionReaders) -> Result<()> {
+    pub fn batch(&mut self) -> RetentionBatch<'_> {
+        RetentionBatch(RetentionOperation::Commands(self), 0)
+    }
+
+    pub fn discover(&mut self, readers: &ProjectionReaders, limit: i64) -> Result<()> {
+        let limit = limit.clamp(1, RETENTION_BATCH_ENTRIES) as usize;
         if !self.trees.is_empty() {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -199,10 +407,10 @@ impl CommandRetention {
                         "retention plan belongs to another Store",
                     ));
                 }
-                reader.discover_command_retention(self)
+                reader.discover_command_retention(self, limit)
             })?;
         } else {
-            self.take_batch(RETENTION_BATCH_ENTRIES as usize);
+            self.take_batch(limit);
         }
         Ok(())
     }
@@ -479,81 +687,6 @@ impl Store {
         })
     }
 
-    /// Delete one bounded batch of expired history. Event pruning removes an
-    /// expired contiguous prefix below every live cursor and revisits released
-    /// interrupt ACKs already below the replay floor. Exited child rows
-    /// use their own shorter cutoff and remain protected while live or while
-    /// their generation holds capacity. Command pruning retires eligible
-    /// trees leaf-first; mail pruning preserves ordinary unread rows and
-    /// removes only expired legacy advisory rows for terminal Agents. Event
-    /// identities, projections, source recovery state, timers, and the event
-    /// allocator are preserved.
-    pub fn prune_retention(
-        &mut self,
-        events_seconds: Option<i64>,
-        processes_seconds: Option<i64>,
-        commands: Option<&mut CommandRetention>,
-        mail_days: Option<i64>,
-        now: i64,
-    ) -> Result<RetentionReport> {
-        self.ensure_writer_healthy()?;
-        let result =
-            self.prune_retention_inner(events_seconds, processes_seconds, commands, mail_days, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn prune_retention_inner(
-        &mut self,
-        events_seconds: Option<i64>,
-        processes_seconds: Option<i64>,
-        commands: Option<&mut CommandRetention>,
-        mail_days: Option<i64>,
-        now: i64,
-    ) -> Result<RetentionReport> {
-        let cutoffs = retention_cutoffs(events_seconds, processes_seconds, None, mail_days, now)?;
-        let (commands_deleted, command_scan_more) = match commands {
-            Some(plan) => self.prune_commands(plan)?,
-            None => (0, false),
-        };
-        let (events_deleted, pruned_through) = match cutoffs.events {
-            Some(cutoff) => self.prune_events(cutoff)?,
-            None => (0, coverage_pruned_through(&self.connection)?),
-        };
-        let (cleanup_plans_deleted, artifact_tombstones_deleted) =
-            self.prune_cleanup_metadata(now)?;
-        let writes_deleted = self.prune_writes(cutoffs.writes)?;
-        let mail_deleted = self.prune_mail(cutoffs.deliveries, cutoffs.mail)?;
-        let digests_deleted = self.prune_delivered_digests(cutoffs.deliveries)?;
-        // Exited child rows have an independent, shorter age window.
-        let (processes_deleted, processes_examined, process_scan_more) = match cutoffs.processes {
-            Some(cutoff) => self.prune_exited_processes(cutoff)?,
-            None => {
-                self.retention_processes_cursor = None;
-                (0, 0, false)
-            }
-        };
-        let (pages_reclaimed, space) = self.reclaim_retention_space()?;
-        Ok(RetentionReport {
-            events_deleted,
-            pruned_through,
-            commands_deleted,
-            command_scan_more,
-            writes_deleted,
-            mail_deleted,
-            digests_deleted,
-            artifact_tombstones_deleted,
-            cleanup_plans_deleted,
-            processes_deleted,
-            processes_examined,
-            process_scan_more,
-            pages_reclaimed,
-            freelist_pages: space.freelist_pages,
-            auto_vacuum_mode: space.auto_vacuum_mode,
-            ..RetentionReport::default()
-        })
-    }
-
     fn reclaim_retention_space(&mut self) -> Result<(i64, RetentionSpaceStatus)> {
         let before = self.retention_space_status()?;
         if before.auto_vacuum_mode != 2 || before.freelist_pages == 0 {
@@ -601,41 +734,31 @@ impl Store {
         Ok((frames, checkpointed, busy))
     }
 
-    fn prune_events(&mut self, cutoff: i64) -> Result<(i64, i64)> {
+    fn prune_events(
+        &mut self,
+        cutoff: i64,
+        end: Option<i64>,
+        candidates: &str,
+        limit: i64,
+    ) -> Result<(i64, i64)> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let pruned_through: i64 = tx
-            .query_row(
-                "SELECT pruned_through FROM rule_history_coverage WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "rule history coverage is absent",
-                )
-            })?;
+        let pruned_through = coverage_pruned_through(&tx)?;
         let prunable = prunable_event_predicate(&prunable_event_kind());
-        let released = prune_released_events_tx(&tx, pruned_through, cutoff, &prunable)?;
-        // Bound the sequence range before applying the age and source pins.
-        // A large expired prefix must not be scanned again on every batch.
-        let batch_end: Option<i64> = tx
-            .query_row(
-                &format!(
-                    "SELECT MAX(seq) FROM (
-                         SELECT seq FROM events WHERE seq > ?1 AND {prunable}
-                         ORDER BY seq LIMIT ?2
-                     )"
-                ),
-                params![pruned_through, RETENTION_EVENT_BATCH_ENTRIES],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
+        let released =
+            prune_released_events_tx(&tx, pruned_through, cutoff, &prunable, candidates)?;
+        // A formerly pinned row can become eligible after discovery. Cap the
+        // live prefix again and never extend past the prepared upper bound.
+        let batch_end: Option<i64> = db!(tx.query_row(
+            &format!(
+                "SELECT MAX(seq) FROM (SELECT seq FROM events
+                WHERE seq>?1 AND seq<=?2 AND {prunable} ORDER BY seq LIMIT ?3)"
+            ),
+            params![pruned_through, end, limit],
+            |row| row.get(0),
+        ));
         let Some(batch_end) = batch_end else {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok((released, pruned_through));
@@ -712,8 +835,11 @@ impl Store {
         })
     }
 
-    fn discover_command_retention(&self, plan: &mut CommandRetention) -> Result<()> {
-        let mut remaining = RETENTION_BATCH_ENTRIES as usize;
+    fn discover_command_retention(
+        &self,
+        plan: &mut CommandRetention,
+        mut remaining: usize,
+    ) -> Result<()> {
         let sql = if plan.next.is_some() {
             PRUNE_COMMAND_CANDIDATES_AFTER
         } else {
@@ -811,12 +937,12 @@ impl Store {
         Ok((deleted, plan.more))
     }
 
-    fn prune_writes(&mut self, cutoff: i64) -> Result<i64> {
+    fn prune_writes(&mut self, batch: WriteRetentionBatch) -> Result<i64> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let deleted = prune_writes_tx(&tx, cutoff)?;
+        let deleted = prune_writes_tx(&tx, batch)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted)
     }
@@ -828,12 +954,16 @@ impl Store {
     /// replays an effect: the digest mail row is untouched, and a later
     /// re-registration of a pruned id reads `id_expired` through the
     /// write-id age rule instead of a new row.
-    fn prune_delivered_digests(&mut self, delivery_cutoff: i64) -> Result<i64> {
+    fn prune_delivered_digests(&mut self, delivery_cutoff: i64, limit: i64) -> Result<i64> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let deleted = db!(digests::prune_delivered_digests_tx(&tx, delivery_cutoff));
+        let deleted = db!(digests::prune_delivered_digests_tx(
+            &tx,
+            delivery_cutoff,
+            limit
+        ));
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted as i64)
     }
@@ -843,7 +973,7 @@ impl Store {
     /// Plugin and harness rows stay as owned-exit and restart-custody evidence;
     /// live/unknown rows and generations holding capacity never match.
     /// Deletion is silent and never replays a process.
-    fn prune_exited_processes(&mut self, cutoff: i64) -> Result<(i64, i64, bool)> {
+    fn prune_exited_processes(&mut self, cutoff: i64, limit: i64) -> Result<(i64, i64, bool)> {
         let (after_time, after_row) = self
             .retention_processes_cursor
             .unwrap_or((i64::MIN, i64::MIN));
@@ -858,16 +988,13 @@ impl Store {
                 .prepare(&process_retention_candidates(true))
                 .map_err(sql_error!())?;
             statement
-                .query_map(
-                    params![cutoff, after_time, after_row, RETENTION_BATCH_ENTRIES],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    },
-                )
+                .query_map(params![cutoff, after_time, after_row, limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })
                 .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql_error!())?
@@ -883,7 +1010,7 @@ impl Store {
             processes::delete_expired_process_rows(&tx, &rowids)?
         };
         commit_transaction(tx, &self.write_faulted)?;
-        let more = examined == RETENTION_BATCH_ENTRIES;
+        let more = examined == limit;
         self.retention_processes_cursor = candidates
             .last()
             .filter(|_| more)
@@ -894,17 +1021,28 @@ impl Store {
     /// Delete one bounded batch of terminal Delivery rows by their ack time,
     /// then apply the configured legacy mail window to unread advisory rows.
     /// Ordinary unread mail and pending owner-wait deliveries remain retained.
-    fn prune_mail(&mut self, delivery_cutoff: i64, legacy_mail_cutoff: Option<i64>) -> Result<i64> {
+    fn prune_mail(
+        &mut self,
+        delivery_cutoff: i64,
+        legacy_mail_cutoff: Option<i64>,
+        acknowledged: &str,
+        orphan_wakes: &str,
+        limit: i64,
+    ) -> Result<i64> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let deleted = db!(coordination::delete_acknowledged_messages(
-            &tx,
-            delivery_cutoff,
-            MAX_PAGE_ENTRIES as i64
-        ));
-        let advisory_limit = MAX_PAGE_ENTRIES.saturating_sub(deleted);
+        let deleted = if acknowledged == "[]" {
+            0
+        } else {
+            db!(coordination::delete_acknowledged_messages(
+                &tx,
+                delivery_cutoff,
+                acknowledged
+            ))
+        };
+        let advisory_limit = (limit as usize).saturating_sub(deleted);
         let mut advisory_cursor = self.retention_attention_advisory_cursor;
         let mut advisory_deleted = 0;
         if let Some(cutoff) = legacy_mail_cutoff.filter(|_| advisory_limit > 0) {
@@ -935,10 +1073,11 @@ impl Store {
                 .filter(|_| candidates.len() == advisory_limit)
                 .map(|&(time, id, _)| (time, id));
         }
-        // A spent attention wake lives only as long as mail on its thread:
-        // once every message on the thread is gone, the bound can go. A new
-        // mail on the same thread (same incident re-mailed) then wakes again.
-        db!(coordination::prune_orphan_attention_wakes_tx(&tx));
+        // Recheck older orphans too. Mail arriving since discovery keeps the wake.
+        db!(coordination::prune_orphan_attention_wakes_tx(
+            &tx,
+            orphan_wakes
+        ));
         commit_transaction(tx, &self.write_faulted)?;
         self.retention_attention_advisory_cursor = advisory_cursor;
         Ok((deleted + advisory_deleted) as i64)
@@ -1075,18 +1214,17 @@ fn prune_released_events_tx(
     pruned_through: i64,
     cutoff: i64,
     prunable: &str,
+    candidates: &str,
 ) -> Result<i64> {
-    if pruned_through == 0 {
+    if pruned_through == 0 || candidates == "[]" {
         return Ok(0);
     }
     let release_end = released_event_end(tx, pruned_through)?;
     let expired = released_event_predicate(prunable);
-    let filter = format!(
-        "seq IN (SELECT seq FROM events INDEXED BY events_kind
-                 WHERE {expired} ORDER BY seq LIMIT {RETENTION_BATCH_ENTRIES})"
-    );
-    let bindings =
-        rusqlite::named_params! { ":release_end": release_end, ":release_cutoff": cutoff };
+    let filter = format!("seq IN (SELECT value FROM json_each(:candidates)) AND {expired}");
+    let bindings = rusqlite::named_params! {
+        ":release_end": release_end, ":release_cutoff": cutoff, ":candidates": candidates
+    };
     db!(crate::event_coverage::record_event_pruning_tx(
         tx, &filter, bindings,
     ));
@@ -1384,7 +1522,7 @@ pub(super) fn delete_commands_tx<'a>(
     Ok(deleted)
 }
 
-fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
+fn prune_writes_tx(tx: &Transaction<'_>, batch: WriteRetentionBatch) -> Result<i64> {
     // Filter pins before the page limit. Unresolved goal rounds still need
     // their write receipts for the retry fence. Every consumed cleanup plan
     // keeps its apply receipt while the plan row exists, so write retention
@@ -1394,13 +1532,8 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
     // reclaims a settled plan, its receipt becomes eligible for pruning and
     // exact retries read back as retained (plan present) or history-gap
     // (receipt pruned after reclaim).
-    let deleted = delete_expired_writes(
-        tx,
-        WriteRetentionBatch {
-            cutoff,
-            limit: RETENTION_BATCH_ENTRIES,
-        },
-    )? as i64;
+    let cutoff = batch.cutoff;
+    let deleted = delete_expired_writes(tx, batch)? as i64;
     if deleted > 0 {
         advance_external_call_id_fence_tx(tx, cutoff).map_err(sql_error!())?;
     }
@@ -1435,8 +1568,17 @@ pub(super) fn restore_needs_refs(db: &Connection) -> Result<bool> {
 /// the admission prefix of every recipient's delivery, including trigger mail.
 /// An unfinished outer receipt also protects its nested operation.
 pub(super) fn prune_write_select(plans: &str) -> String {
+    write_candidates(plans, false)
+}
+
+pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
+    let keys = if recheck {
+        "id IN (SELECT value FROM json_each(:candidates)) AND"
+    } else {
+        ""
+    };
     format!(
-        "SELECT id FROM writes WHERE {WRITE_AGE} AND {WRITE_INCLUDED}
+        "SELECT id FROM writes WHERE {keys} {WRITE_AGE} AND {WRITE_INCLUDED}
            AND settled_at <= :write_cutoff
            AND NOT EXISTS (
                SELECT 1 FROM commands c WHERE c.id=writes.effect_id

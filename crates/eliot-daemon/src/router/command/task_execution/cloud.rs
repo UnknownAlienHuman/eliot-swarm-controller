@@ -4,6 +4,7 @@ use super::{Router, now_ms, transient_admission_change};
 use crate::git_actions::task_publication::{
     cloud_forge_binding, fetch_cloud_result_branch, qualify_cloud_policy,
 };
+use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{ProcessOutcome, local_process_command, run_owned_process};
 use eliot_core::api::{
     HardenedGitHubBinding, ProjectRegistrationView, TaskKind, TaskPublicationMode,
@@ -110,9 +111,7 @@ impl Router {
             if self
                 .inner
                 .store
-                .lock()
-                .await
-                .task_definition(&scope.task)?
+                .read(|snapshot| snapshot.task_definition(&scope.task))?
                 .1
                 .kind
                 != TaskKind::Change
@@ -160,7 +159,10 @@ impl Router {
         {
             return self.defer_task_disk_reserve(scope, detail).await;
         }
-        let rework = self.inner.store.lock().await.task_integration_rework(scope);
+        let rework = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.task_integration_rework(scope));
         let rework = match rework {
             Ok(rework) => rework,
             Err(error) => return self.defer_conflict_port(scope, &error).await,
@@ -226,7 +228,7 @@ impl Router {
             scope.task, scope.rev, scope.r#gen, scope.attempt_id
         );
         let sending = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             if !store
                 .get_project_registration("owner", &intent.project_id)?
@@ -267,7 +269,7 @@ impl Router {
             .await;
         let (observation, status) = match reply {
             Ok(reply) if reply["state"] == "refused" => {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 let reason = reply["reason"]
                     .as_str()
                     .unwrap_or("Provider refused before create");
@@ -289,7 +291,7 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let (runtime, project) = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             let Some(runtime) = store.task_remote_runtime(scope)? else {
                 return Ok(());
@@ -336,33 +338,41 @@ impl Router {
         intent: &TaskRuntimeIntent,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let (runtime, project) = {
-            let store = self.inner.store.lock().await;
-            let runtime = store.remote_task_start_for_attempt(
-                &intent.scope.task,
-                intent.scope.r#gen,
-                &intent.scope.attempt_id,
-            )?;
-            let project = store.get_project_registration("owner", &intent.project_id)?;
-            (runtime, project)
-        };
+        let scope = intent.scope.clone();
+        let project_id = intent.project_id.clone();
+        let (runtime, project) = self
+            .read_snapshot(move |store| {
+                let runtime = store.remote_task_start_for_attempt(
+                    &scope.task,
+                    scope.r#gen,
+                    &scope.attempt_id,
+                )?;
+                let project = store.get_project_registration("owner", &project_id)?;
+                Ok((runtime, project))
+            })
+            .await?;
         let unstarted = runtime
             .as_ref()
             .is_none_or(|runtime| runtime.terminal_id.is_some() && runtime.task_id.is_none());
         if intent.intent_kind == eliot_store::TaskIntentKind::Stop && unstarted {
-            let mut store = self.inner.store.lock().await;
-            let now = now_ms();
-            if store.begin_task_stop(&intent.scope, now)?.is_some() {
-                let stopped = store.record_task_stop_proof(
-                    &intent.scope,
-                    &TaskStopProof::ConfirmedAbsent {
-                        observed_at_ms: now,
-                    },
-                    None,
-                    now,
-                )?;
-                self.publish_locked(&stopped.events);
-            }
+            let scope = intent.scope.clone();
+            let stop = self
+                .read_snapshot(move |store| {
+                    store.prepare_task_stop_proof(
+                        &scope,
+                        &TaskStopProof::ConfirmedAbsent {
+                            observed_at_ms: now_ms(),
+                        },
+                        None,
+                    )
+                })
+                .await?;
+            let stopped = self
+                .inner
+                .store
+                .apply(crate::rpc_latency::CloudStop(stop))
+                .await?;
+            self.publish_locked(&stopped.events);
             return Ok(());
         }
         let Some(runtime) = runtime else {
@@ -372,9 +382,8 @@ impl Router {
             return self
                 .inner
                 .store
-                .lock()
-                .await
-                .reconcile_remote_terminal_controls(&runtime.scope, now_ms());
+                .reconcile_remote_terminal_controls(&runtime.scope)
+                .await;
         }
         let mut refused = false;
         if let Some(project) = project
@@ -398,7 +407,7 @@ impl Router {
         } else {
             "Copilot stop is unconfirmed. Swarm will retain the account slot until exact terminal readback."
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let now = now_ms();
         let changed = store.mark_remote_task_orphan(&runtime.scope, detail, now, now)?;
         self.publish_locked(&changed.events);
@@ -413,7 +422,7 @@ impl Router {
         unknown_state: &str,
     ) -> Result<()> {
         let now = now_ms();
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         match observation {
             Some(observed) => {
                 let state = match observed.state.as_str() {

@@ -1,6 +1,7 @@
 //! Explicit cleanup jobs outlive their admission RPC, while the Store owns
 //! the original binding, every attempt fence and the visible progress.
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_store::CleanupJobReceipt;
 
@@ -40,9 +41,9 @@ impl Router {
         }
         let name = principal_name(principal);
         let payload = encoded(&request)?;
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         if let Some(mut retained) =
-            store.cleanup_replay::<CleanupApplyResponse>(&name, &request.id, APPLY, &payload)?
+            store.cleanup_apply_replay(&name, &request.id, APPLY, &payload)?
         {
             let active = self.cleanup_worker_is_live(&request.id);
             if !active {
@@ -75,13 +76,9 @@ impl Router {
                 )
                 .await;
             response.state = Some(settlement_state(&result));
-            let settle = router.inner.store.lock().await.update_cleanup_job(
-                &name,
-                &request.id,
-                APPLY,
-                &response,
-                Some(now_ms()),
-            );
+            let settle = router
+                .persist_apply_status(&name, &request.id, &response)
+                .await;
             router.log_cleanup_error(&request.id, result.and(settle));
         });
         cleanup_reply(accepted)
@@ -91,7 +88,7 @@ impl Router {
     /// mutations and worktree removals keep their original dispatch fence.
     pub(super) fn resume_native_apply(
         &self,
-        store: &mut eliot_store::Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         principal: &str,
         request: &CleanupApplyRequest,
         plan: &CleanupPlan,
@@ -112,7 +109,7 @@ impl Router {
         );
         if response.state.is_some() {
             response.state = Some(CleanupJobState::Running);
-            store.update_cleanup_job(&principal, &request.id, APPLY, &response, None)?;
+            store.update_cleanup_job(&principal, &request.id, APPLY, encoded(&response)?, None)?;
         }
         tokio::spawn(async move {
             let _attempt = attempt;
@@ -128,13 +125,9 @@ impl Router {
                 .await;
             let settle = if response.state.is_some() {
                 response.state = Some(settlement_state(&result));
-                router.inner.store.lock().await.update_cleanup_job(
-                    &principal,
-                    &request.id,
-                    APPLY,
-                    &response,
-                    Some(now_ms()),
-                )
+                router
+                    .persist_apply_status(&principal, &request.id, &response)
+                    .await
             } else {
                 Ok(())
             };
@@ -158,10 +151,8 @@ impl Router {
             )
         })?;
         let payload = encoded(&request)?;
-        let mut store = self.inner.store.lock().await;
-        if let Some(status) =
-            store.cleanup_replay::<CleanupJobStatus>(OWNER, &request.id, APPLY_ALL, &payload)?
-        {
+        let mut store = self.inner.store.admission().await;
+        if let Some(status) = store.cleanup_bulk_replay(OWNER, &request.id, APPLY_ALL, &payload)? {
             return cleanup_reply(self.visible_bulk_status(
                 &store,
                 OWNER,
@@ -219,7 +210,7 @@ impl Router {
                 CleanupStatusRequest::validate,
             )
         })?;
-        let store = self.inner.store.lock().await;
+        let store = self.inner.store.readers().snapshot()?;
         cleanup_reply(self.read_cleanup_status(&store, &principal_name(principal), &request.id)?)
     }
 
@@ -272,7 +263,7 @@ impl Router {
 
     fn visible_bulk_status(
         &self,
-        store: &eliot_store::Store,
+        store: &impl crate::rpc_latency::StoreChecks,
         principal: &str,
         mut status: CleanupJobStatus,
         live: bool,
@@ -307,11 +298,9 @@ impl Router {
         response: &mut CleanupApplyResponse,
         mode: CleanupApplyMode<'_>,
     ) -> Result<()> {
-        {
-            let mut store = self.inner.store.lock().await;
-            self.check_cleanup_worker_shutdown()?;
-            self.apply_project_registrations(&mut store, request, plan, response)?;
-        }
+        self.check_cleanup_worker_shutdown()?;
+        self.apply_project_registrations(request, plan, response)
+            .await?;
         self.apply_cleanup_artifacts(name, request, plan, response, mode)
             .await
     }
@@ -429,7 +418,7 @@ impl Router {
             status.current_apply_id = Some(request.id.clone());
             self.persist_bulk_status(status).await?;
             let admission = {
-                let mut store = self.inner.store.lock().await;
+                let mut store = self.inner.store.admission().await;
                 self.check_cleanup_worker_shutdown()?;
                 let now = now_ms();
                 store
@@ -455,7 +444,7 @@ impl Router {
                 .await
             {
                 if error.code == ErrorCode::Interrupted
-                    || self.inner.store.lock().await.is_write_faulted()
+                    || self.inner.store.admission().await.is_write_faulted()
                 {
                     return Err(error);
                 }
@@ -480,14 +469,35 @@ impl Router {
         self.persist_bulk_status(status).await
     }
 
+    async fn persist_apply_status(
+        &self,
+        principal: &str,
+        id: &str,
+        response: &CleanupApplyResponse,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .update_cleanup_job(
+                principal,
+                id,
+                APPLY,
+                encoded(response)?,
+                (response.state != Some(CleanupJobState::Running)).then(now_ms),
+            )
+            .await
+    }
+
     async fn persist_bulk_status(&self, status: &CleanupJobStatus) -> Result<()> {
-        self.inner.store.lock().await.update_cleanup_job(
-            OWNER,
-            &status.id,
-            APPLY_ALL,
-            status,
-            (status.state != CleanupJobState::Running).then(now_ms),
-        )
+        self.inner
+            .store
+            .update_cleanup_job(
+                OWNER,
+                &status.id,
+                APPLY_ALL,
+                encoded(status)?,
+                (status.state != CleanupJobState::Running).then(now_ms),
+            )
+            .await
     }
 
     pub(super) fn check_cleanup_worker_shutdown(&self) -> Result<()> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 
 #[cfg(any(windows, target_os = "linux"))]
 struct AdoptableAgent {
@@ -49,7 +50,7 @@ pub(super) async fn replay_agent_source(
         )
     };
     let start = {
-        let store = host.store.lock().await;
+        let store = host.store.readers().snapshot()?;
         let start = store.generation_start_command(agent_id, generation)?;
         if restart_seal
             && start.is_none()
@@ -128,7 +129,7 @@ pub(super) async fn replay_agent_source(
                 .events
                 .iter()
                 .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
-        let commit = host.store.lock().await.put_batch(batch, now_ms());
+        let commit = host.store.put_batch(batch).await;
         match commit {
             Ok(commit) => {
                 host.bus.publish(&commit.events);
@@ -150,9 +151,8 @@ pub(super) async fn replay_agent_source(
         return Ok(false);
     }
     host.store
-        .lock()
-        .await
-        .sync_runtime_journal_wait(&binding.scope, false, now_ms())?;
+        .sync_runtime_journal_wait(&binding.scope, false)
+        .await?;
     Ok(true)
 }
 
@@ -163,9 +163,7 @@ async fn prepare_agent_source_frame(
 ) -> Result<eliot_store::PreparedSourceBatch> {
     let agent = host
         .store
-        .lock()
-        .await
-        .get_agent(producer)?
+        .read(|snapshot| snapshot.get_agent(producer))?
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -195,7 +193,7 @@ async fn replay_exited_child_frame(
     let child_generation = batch.generation;
     let source = batch.source.clone();
     let prepared = prepare_agent_source_frame(host, producer.0, batch).await;
-    let mut store = host.store.lock().await;
+    let mut store = host.store.admission().await;
     store.ensure_committed_reads()?;
     let attempt = match prepared {
         Ok(prepared) => {
@@ -260,9 +258,7 @@ impl PluginHost {
             let (agents, _) = self
                 .state
                 .store
-                .lock()
-                .await
-                .list_agents(after.as_deref(), 64)?;
+                .read(|snapshot| snapshot.list_agents(after.as_deref(), 64))?;
             if agents.is_empty() {
                 break;
             }
@@ -275,12 +271,9 @@ impl PluginHost {
                 // Replaying a closed source as live can reject a pending tail.
                 #[cfg(any(windows, target_os = "linux"))]
                 if matches!(agent.state, AgentState::Lost | AgentState::Stopped)
-                    && self
-                        .state
-                        .store
-                        .lock()
-                        .await
-                        .holds_generation_capacity(&agent.id, agent.generation)?
+                    && self.state.store.read(|snapshot| {
+                        snapshot.holds_generation_capacity(&agent.id, agent.generation)
+                    })?
                 {
                     continue;
                 }
@@ -364,12 +357,7 @@ impl PluginHost {
                 )))?;
             }
         }
-        let events = self
-            .state
-            .store
-            .lock()
-            .await
-            .recover_on_restart(&readbacks, now_ms())?;
+        let events = self.state.store.recover_on_restart(&readbacks).await?;
         #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {
@@ -395,12 +383,10 @@ impl PluginHost {
         let mut cursor = None;
         let mut process = None;
         loop {
-            let page =
-                self.state
-                    .store
-                    .lock()
-                    .await
-                    .list_processes(&owner, cursor.as_ref(), 128)?;
+            let page = self
+                .state
+                .store
+                .read(|snapshot| snapshot.list_processes(&owner, cursor.as_ref(), 128))?;
             for record in &page {
                 if record.role == "plugin"
                     && record.state != eliot_core::ProcessState::Exited
@@ -448,7 +434,7 @@ impl PluginHost {
         };
         let generation = agent.generation;
         let (start, namespace, agent_token) = {
-            let store = self.state.store.lock().await;
+            let store = self.state.store.readers().snapshot()?;
             let start = store
                 .generation_start_command(&agent.id, generation)?
                 .ok_or_else(missing)?;
@@ -516,13 +502,19 @@ impl PluginHost {
                 "Runtime native scope differs from its retained Agent",
             ));
         }
-        if !self.state.store.lock().await.matches_agent_runtime_start(
-            &agent.id,
-            generation,
-            &start.id,
-            &identity,
-            (&native_scope, &native_ref),
-        )? {
+        if !self
+            .state
+            .store
+            .admission()
+            .await
+            .matches_agent_runtime_start(
+                &agent.id,
+                generation,
+                &start.id,
+                &identity,
+                (&native_scope, &native_ref),
+            )?
+        {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "Authenticated Agent Runtime differs from the retained start or native session",

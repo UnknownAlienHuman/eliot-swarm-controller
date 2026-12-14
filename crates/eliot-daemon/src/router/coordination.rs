@@ -13,6 +13,7 @@ use super::{
     Principal, Router, RpcParams, RpcReply, contains_known_secret_including_keys, principal_name,
 };
 use crate::common::now_ms;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     AgentState, Error, Event, Result,
@@ -82,11 +83,15 @@ impl Router {
             // A remote manager's mail is Owner mail inside its Grant fence;
             // the Store checks every recipient's Project.
             Principal::RemoteAccess(..) => {
+                let caller = principal.admission_caller();
+                let limits = self.inner.mail.limits();
                 let change = {
-                    let mut store = self.inner.store.lock().await;
-                    super::auth::store_as(&mut store, principal, |store, name| {
-                        self.mail_send_locked(store, name, &request, false)
-                    })?
+                    let mut store = self.inner.store.admission().await;
+                    let change = store.mail_send(&caller, &request, limits, now_ms())?;
+                    if change.outcome == MailSendOutcome::Fresh {
+                        self.publish_locked(&change.events);
+                    }
+                    change
                 };
                 self.mail_send_finish(&request, change).await?
             }
@@ -110,7 +115,7 @@ impl Router {
             MailSendRequest::validate,
         )?;
         let change = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             self.mail_send_locked(&mut store, sender, &request, false)?
         };
         self.mail_send_finish(&request, change).await
@@ -124,7 +129,7 @@ impl Router {
     /// digest-bound ids.
     pub(super) fn mail_send_locked(
         &self,
-        store: &mut eliot_store::Store,
+        store: &mut crate::rpc_latency::StoreAdmission<'_>,
         name: &str,
         request: &MailSendRequest,
         allow_digest_id: bool,
@@ -135,7 +140,12 @@ impl Router {
         } else if name == eliot_core::api::SWARM_MAIL_SENDER {
             store.mail_send_as_swarm(request, limits, now_ms())?
         } else {
-            store.mail_send(name, request, limits, now_ms())?
+            store.mail_send(
+                &crate::rpc_latency::AdmissionCaller::Local(name.to_owned()),
+                request,
+                limits,
+                now_ms(),
+            )?
         };
         if change.outcome == MailSendOutcome::Fresh {
             self.publish_locked(&change.events);
@@ -254,8 +264,7 @@ impl Router {
         })?;
         let name = principal_name(principal);
         let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.mail_ack(&name, &request, now_ms())?;
+            let change = self.inner.store.mail_ack(&name, &request).await?;
             self.publish_locked(&change.events);
             change
         };
@@ -459,17 +468,23 @@ impl Router {
 
     async fn offer_task_mail(&self, task: &str, delivery: &str) -> Result<()> {
         let host = &self.inner.plugin_host;
-        let Some((admission, action)) = self.inner.store.lock().await.admit_live_task_mail(
-            task,
-            delivery,
-            |scope| host.controls_task_attempt(scope),
-            now_ms(),
-        )?
+        let scope = self
+            .inner
+            .store
+            .read(|reader| reader.live_task_mail_scope(task))?;
+        if !host.controls_task_attempt(&scope) {
+            return Ok(());
+        }
+        let Some((admission, action)) = self
+            .inner
+            .store
+            .admit_live_task_mail(&scope, delivery)
+            .await?
         else {
             return Ok(());
         };
         {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if let Err(error) = store.check_task_turn_dispatch(&admission) {
                 store.release_unsent_task_mail(&admission)?;
                 return Err(error);
@@ -484,9 +499,8 @@ impl Router {
         }) {
             self.inner
                 .store
-                .lock()
-                .await
-                .release_unsent_task_mail(&admission)?;
+                .release_unsent_task_mail(&admission)
+                .await?;
         }
         result
     }
@@ -503,7 +517,7 @@ impl Router {
     /// only on native presentation or definite unsuccessful settlement.
     pub(super) async fn offer_notice(&self, recipient: &str) {
         let agent = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.admission().await;
             match store.get_agent(recipient) {
                 Ok(Some(agent)) => agent,
                 _ => return,
@@ -530,7 +544,7 @@ impl Router {
         }
         let notice_id = ulid::Ulid::generate().to_string();
         let claim = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             match store.notice_claim(recipient, &notice_id, now_ms()) {
                 Ok(claim) => claim,
                 Err(error) if error.code == ErrorCode::HistoryGap => {
@@ -573,8 +587,7 @@ impl Router {
             Err(error) => Err(error),
         };
         if submitted.is_err() {
-            let mut store = self.inner.store.lock().await;
-            let _ = store.notice_release(recipient, &notice_id);
+            let _ = self.inner.store.notice_release(recipient, &notice_id).await;
         }
     }
 
@@ -584,12 +597,9 @@ impl Router {
     async fn resume_completion_parent(&self, agent: &eliot_core::Agent) -> Result<()> {
         if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart
             != crate::config::OnRestart::Continue
-            || !self
-                .inner
-                .store
-                .lock()
-                .await
-                .closed_completion_parent_eligible(&agent.id, agent.generation)?
+            || !self.inner.store.read(|snapshot| {
+                snapshot.closed_completion_parent_eligible(&agent.id, agent.generation)
+            })?
         {
             return Ok(());
         }
@@ -599,7 +609,7 @@ impl Router {
         request.expected_generation = Some(agent.generation);
         let prepared = self.prepare_submission(request, &Principal::Owner).await?;
         let admission = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             self.check_command_admission_mode("resume")?;
             if !store.closed_completion_parent_eligible(&agent.id, agent.generation)? {
                 return Ok(());
@@ -695,10 +705,10 @@ pub(crate) async fn run_mail_reoffer(
             }
             _ = ticks.tick() => {}
         }
-        let page = {
-            let store = router.inner.store.lock().await;
-            scan.page(&store, now_ms())
-        };
+        let page = router
+            .inner
+            .store
+            .read(|reader| scan.page(reader, now_ms()));
         match page {
             Ok(recipients) => {
                 for recipient in &recipients {

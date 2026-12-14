@@ -2,6 +2,7 @@ use super::{MODE_OPEN, Principal, Router, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use crate::platform::custody::LocalPeer;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, Result,
@@ -135,9 +136,7 @@ impl Router {
             let candidates = self
                 .inner
                 .store
-                .lock()
-                .await
-                .harness_login_console_candidates(now)?;
+                .read(|snapshot| snapshot.harness_login_console_candidates(now))?;
             let gone = if candidates.is_empty() {
                 Vec::new()
             } else {
@@ -162,11 +161,8 @@ impl Router {
                     Error::new(ErrorCode::Internal, "could not observe sign-in consoles")
                 })?
             };
-            let mut store = self.inner.store.lock().await;
-            let events = store.recover_harness_logins(now, |console| {
-                gone.iter()
-                    .any(|old| old.pid == console.pid && old.start_time == console.start_time)
-            })?;
+            let mut store = self.inner.store.admission().await;
+            let events = store.recover_harness_logins(now, &gone)?;
             self.publish_locked(&events);
         }
         Ok(())
@@ -208,7 +204,7 @@ impl Router {
         ) else {
             return Ok(());
         };
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         let Some(agent) = store.get_agent(agent)?.filter(|agent| {
             agent.generation == generation
                 && !agent.observe_only
@@ -269,7 +265,7 @@ impl Router {
         }
         self.recover_auth_attempts().await?;
         let status = {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Err(Error::new(
                     ErrorCode::Unavailable,
@@ -299,13 +295,11 @@ impl Router {
         {
             return;
         }
-        let result = self.inner.store.lock().await.request_harness_login(
-            harness,
-            None,
-            false,
-            true,
-            now_ms(),
-        );
+        let result = self
+            .inner
+            .store
+            .request_harness_login(harness, None, false, true)
+            .await;
         match result {
             Ok(_) => self.signal_progress(),
             Err(error) => crate::logging::record(
@@ -329,9 +323,7 @@ impl Router {
         let pending = self
             .inner
             .store
-            .lock()
-            .await
-            .harness_auth_pending(now_ms())?;
+            .read(|snapshot| snapshot.harness_auth_pending(now_ms()))?;
         RpcReply::encode(AuthDesktopPollResponse { pending }).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
@@ -349,7 +341,7 @@ impl Router {
             && self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
         {
             self.recover_auth_attempts().await?;
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN {
                 store.claim_harness_login(&request.harness, &request.revision, now_ms())?
             } else {
@@ -384,8 +376,8 @@ impl Router {
             }
         }
         let (response, resolved) = {
-            let mut store = self.inner.store.lock().await;
-            let (response, resolved, events) = store.report_harness_login(&request, now_ms())?;
+            let (response, resolved, events) =
+                self.inner.store.report_harness_login(&request).await?;
             self.publish_locked(&events);
             (response, resolved)
         };

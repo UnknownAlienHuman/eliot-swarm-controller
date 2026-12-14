@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 
 enum NativeRecovery {
@@ -35,7 +36,7 @@ impl Router {
         (artifact, mut agent): (ArtifactView, Agent),
     ) -> Result<(ArtifactView, bool)> {
         {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             self.check_cleanup_worker_shutdown()?;
             // Live attempt leases exist only on the writer. Fence the exact
             // snapshot subject again before launching a native reader.
@@ -79,15 +80,11 @@ impl Router {
         let subject = match recovery {
             NativeRecovery::Session(subject) => *subject,
             NativeRecovery::Cascade(principal, request) => {
-                let mut store = self.inner.store.lock().await;
+                let payload = encoded(&request)?;
+                let mut store = self.inner.store.admission().await;
                 if !self.cleanup_worker_is_live(&request.id)
                     && store
-                        .cleanup_replay::<CleanupApplyResponse>(
-                            &principal,
-                            &request.id,
-                            "cleanup.apply",
-                            &encoded(&request)?,
-                        )?
+                        .cleanup_apply_replay(&principal, &request.id, "cleanup.apply", &payload)?
                         .is_some()
                 {
                     let (plan, response, _) =
@@ -98,7 +95,7 @@ impl Router {
             }
         };
         let (artifact, present) = self.read_native_presence(subject).await?;
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         self.check_cleanup_worker_shutdown()?;
         ownership::require_native_cleanup_ownership(&store, &artifact)?;
         store.settle_native_session_readback(&artifact, present, now_ms())
@@ -176,7 +173,7 @@ impl Router {
         })?;
         let payload = encoded(&request)?;
         let artifact = {
-            let store = self.inner.store.lock().await;
+            let store = self.inner.store.readers().snapshot()?;
             if let Some(replay) = store.cleanup_replay::<ArtifactView>(
                 "owner",
                 &request.id,
@@ -236,7 +233,7 @@ impl Router {
                 present = self.require_cleanup_ownership(&artifact).await?;
             }
         }
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.admission().await;
         self.check_cleanup_admission()?;
         if native && request.release_custody.is_none() {
             ownership::require_native_cleanup_ownership(&store, &artifact)?;

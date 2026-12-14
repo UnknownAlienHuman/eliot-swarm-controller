@@ -102,8 +102,9 @@ impl PublicationExit {
         // The new worker reads its current phase and custody before acting.
         if !matches!(self, Self::CheckReady(_))
             && let Some(work) = router
-                .publication_writer()
+                .lock_after_task_controls(false)
                 .await?
+                .0
                 .activate_approved_merge_gate(repository)?
         {
             return Ok(Some((work, None)));
@@ -185,13 +186,6 @@ struct Preview {
 
 impl Router {
     pub(crate) const TASK_PUBLICATION: &str = "task_publication";
-
-    // A committed control can still be awaiting its journal ACK. Wait outside
-    // the writer instead of consuming a recovery hint against that fence.
-    async fn publication_writer(&self) -> Result<crate::rpc_latency::StoreGuard<'_>> {
-        let (store, _admission) = self.lock_after_task_controls(false).await?;
-        Ok(store)
-    }
 
     pub(crate) async fn run_task_publication(
         &self,
@@ -479,8 +473,9 @@ impl Router {
             .read_snapshot(move |store| store.approved_merge_repositories(Some(&task)))
             .await?
         {
-            self.publication_writer()
+            self.lock_after_task_controls(false)
                 .await?
+                .0
                 .activate_approved_merge_gate(&repository)?;
         }
         self.read_snapshot(move |store| {
@@ -563,8 +558,9 @@ impl Router {
                 if publication_stopping(&shutdown) {
                     break;
                 }
-                let mut store = match router.publication_writer().await {
-                    Ok(store) => store,
+                // Drain pending journal ACKs before consuming a recovery hint.
+                let (mut store, admission) = match router.lock_after_task_controls(false).await {
+                    Ok(guards) => guards,
                     Err(error) => {
                         router.publication_error(&repository, error);
                         failed = true;
@@ -582,10 +578,10 @@ impl Router {
                         .release_expired_integration_review_reservation(&task, now_ms())
                         .map(|event| event.into_iter().collect()),
                 };
+                drop((store, admission));
                 match result {
                     Ok(events) => {
                         router.publish_locked(&events);
-                        drop(store);
                         // Readmission already knows its repository. Avoid another
                         // snapshot on the event receiver for every requeued Task.
                         if events
@@ -596,7 +592,6 @@ impl Router {
                         }
                     }
                     Err(error) => {
-                        drop(store);
                         router.publication_error(&repository, error);
                         failed = true;
                     }
@@ -676,12 +671,15 @@ impl Router {
                     // A committed send always retains its readback path, even
                     // if the worker failed before returning its next Step.
                     if scheduled_step && !publication_stopping(&shutdown) {
-                        let recorded = router.inner.store.lock().await.record_publication_failure(
-                            &id,
-                            publication_wait_reason(&error),
-                            &error,
-                            now_ms(),
-                        );
+                        let recorded = router
+                            .inner
+                            .store
+                            .record_publication_failure(
+                                &id,
+                                publication_wait_reason(&error),
+                                &error,
+                            )
+                            .await;
                         match recorded {
                             Ok(events) => router.publish_locked(&events),
                             Err(write_error) => crate::logging::record(
@@ -819,9 +817,8 @@ impl Router {
         let Some(events) = self
             .inner
             .store
-            .lock()
-            .await
-            .wait_for_publication_preflight(task, attempted, ticket, reason, &error, now_ms())?
+            .wait_for_publication_preflight(task, attempted, ticket, reason, &error)
+            .await?
         else {
             // This exact queued head is waiting for a remote probe.
             return Ok(PublicationExit::Waiting(task.to_owned()));
@@ -845,17 +842,17 @@ impl Router {
         .map_err(|error| error.with_where("publication.target.registration"))?;
         let transport = task_publication::freeze(registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
-        let mut store = self.publication_writer().await?;
-        if publication_stopping(shutdown) {
-            return Ok(None);
-        }
-        let Some(event) =
+        let event = {
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            if publication_stopping(shutdown) {
+                return Ok(None);
+            }
             store.plan_task_integration(&id, candidate, &transport, wake_ticket, now_ms())?
-        else {
+        };
+        let Some(event) = event else {
             return Ok(None);
         };
         self.publish_locked(&[event]);
-        drop(store);
         self.publication_step(id).await.map(Some)
     }
 
@@ -961,8 +958,9 @@ impl Router {
         use IntegrationPhase::*;
         if !step.phase.effect_pending() {
             let events = self
-                .publication_writer()
+                .lock_after_task_controls(false)
                 .await?
+                .0
                 .cancel_unpublished_integration(&step.id, now_ms())?;
             if let Some((events, released_initial)) = events {
                 self.publish_locked(&events);
@@ -996,11 +994,11 @@ impl Router {
             .await;
             match probe {
                 Ok(tip) => {
-                    let events = self.inner.store.lock().await.finish_unsent_origin_wait(
-                        &step.id,
-                        &tip,
-                        now_ms(),
-                    )?;
+                    let events = self
+                        .inner
+                        .store
+                        .finish_unsent_origin_wait(&step.id, &tip)
+                        .await?;
                     self.publish_locked(&events);
                     self.cleanup_publication_view(&step.id);
                 }
@@ -1017,8 +1015,9 @@ impl Router {
             }
             SquashPlanned | SquashSending => {
                 let started = self
-                    .publication_writer()
+                    .lock_after_task_controls(false)
                     .await?
+                    .0
                     .begin_integration_preparation(&step.id, now_ms());
                 if let Err(error) = started {
                     return self
@@ -1030,9 +1029,7 @@ impl Router {
                     let (definition, done, checks) = self
                         .inner
                         .store
-                        .lock()
-                        .await
-                        .integration_squash_text_inputs(&step.id)?;
+                        .read(|snapshot| snapshot.integration_squash_text_inputs(&step.id))?;
                     let mut git =
                         PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
                     git.squash(
@@ -1049,8 +1046,9 @@ impl Router {
                     Ok(new_oid) => {
                         let next = Ulid::generate().to_string();
                         let (events, successor) = self
-                            .publication_writer()
+                            .lock_after_task_controls(false)
                             .await?
+                            .0
                             .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;
                         self.publish_locked(&events);
                         self.cleanup_publication_view(&step.id);
@@ -1267,13 +1265,17 @@ impl Router {
             reason,
             "integration_target_access" | "integration_origin_unreadable"
         );
-        let mut store = self.inner.store.lock().await;
         let events = if remote {
-            store.wait_for_integration_origin(&step.id, reason, now_ms())?
+            self.inner
+                .store
+                .wait_for_integration_origin(&step.id, reason)
+                .await?
         } else {
-            store.hold_unsent_publication(&step.id, reason, &error, now_ms())?
+            self.inner
+                .store
+                .hold_unsent_publication(&step.id, reason, &error)
+                .await?
         };
-        drop(store);
         self.publish_locked(&events);
         if !remote && !events.is_empty() {
             self.cleanup_publication_view(&step.id);
@@ -1342,13 +1344,11 @@ impl Router {
         observed: Option<&str>,
         sender_gone: bool,
     ) -> Result<()> {
-        let events = self.inner.store.lock().await.settle_task_integration(
-            &step.id,
-            outcome,
-            observed,
-            None,
-            now_ms(),
-        )?;
+        let events = self
+            .inner
+            .store
+            .settle_task_integration(&step.id, outcome, observed, None)
+            .await?;
         self.publish_locked(&events);
         if !matches!(
             outcome,
