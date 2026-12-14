@@ -135,7 +135,7 @@ callers = ["src/router/launch_queue.rs"]
 
 [[table]]
 name = "artifacts"
-owner = "src/cleanup.rs"
+owner = "src/cleanup/ledger.rs"
 legacy_writers = []
 callers = [
     "src/operator.rs",
@@ -239,7 +239,7 @@ callers = ["src/router/attribution.rs", "src/router/child_run.rs", "src/router/p
 
 [[table]]
 name = "cleanup_plans"
-owner = "src/cleanup.rs"
+owner = "src/cleanup/ledger.rs"
 legacy_writers = []
 callers = [
     "src/operator.rs",

@@ -1,0 +1,1405 @@
+//! All writes to the artifacts and cleanup_plans tables.
+use super::apply::{prior_project_cleanup, update_cleanup_receipt};
+use super::custody::{cleanup_path, cleanup_root_has_descendants};
+use super::native::{known_native_session_artifact, native_cascade_binding, native_root_absent};
+use super::*;
+use crate::coordination::{Sender, parse_sender, retain_write_tx};
+use rusqlite::named_params;
+
+/// Retained cleanup plans. A full ledger self-heals on retain (see
+/// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
+const MAX_CLEANUP_PLANS: i64 = 1_024;
+/// Reclaimable plans deleted per self-heal batch: fully settled consumed
+/// plans and abandoned never-consumed previews, oldest first.
+const CLEANUP_PLAN_RECLAIM_BATCH: i64 = 64;
+
+const SWARM_PLUGIN_INSTANCE_PURPOSE: &str = "Swarm plugin instance directory";
+const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
+/// Bound daemon-owned custody metadata within one Agent generation. This is
+/// deliberately per generation: user artifact capacity must not stop launches.
+const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
+const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
+
+pub(super) const STARTUP_NATIVE_SESSION_PURPOSE: &str = "failed native start";
+
+pub(crate) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(crate) fn start_chat_directory_artifact_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE artifacts SET generation=1,body=json_set(body,'$.generation',1) WHERE agent=?1 AND generation=0 AND json_extract(body,'$.purpose')='Swarm chat directory'",[agent])
+}
+
+pub(crate) struct ChatDirectoryResume<'a> {
+    pub(crate) generation: i64,
+    pub(crate) agent: i64,
+    pub(crate) old_generation: i64,
+    pub(crate) workspace: &'a str,
+    pub(crate) agent_id: &'a str,
+}
+
+pub(crate) fn resume_chat_directory_artifact_tx(
+    tx: &Transaction<'_>,
+    resume: ChatDirectoryResume<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE artifacts
+             SET generation = ?1, body = json_set(body, '$.generation', ?1)
+             WHERE agent = ?2 AND generation = ?3 AND path = ?4
+               AND json_extract(body, '$.agent') = ?5
+               AND json_extract(body, '$.generation') = ?3
+               AND json_extract(body, '$.path') = ?4
+               AND json_extract(body, '$.kind') = 'other'
+               AND json_extract(body, '$.purpose') = 'Swarm chat directory'
+               AND json_extract(body, '$.state') = 'registered'",
+        params![
+            resume.generation,
+            resume.agent,
+            resume.old_generation,
+            resume.workspace,
+            resume.agent_id
+        ],
+    )
+}
+
+pub(crate) struct WorkspaceArtifactTransfer<'a> {
+    pub(crate) successor_agent: i64,
+    pub(crate) successor_generation: i64,
+    pub(crate) successor_id: &'a str,
+    pub(crate) ancestry_json: &'a str,
+    pub(crate) predecessor_agent: i64,
+    pub(crate) path: &'a str,
+}
+
+pub(crate) fn transfer_workspace_artifacts_tx(
+    tx: &Transaction<'_>,
+    transfer: WorkspaceArtifactTransfer<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE artifacts SET agent=?1,generation=?2,
+         body=json_set(body,'$.agent',?3,'$.generation',?2,'$.tree',json(?4))
+         WHERE agent=?5 AND json_extract(body,'$.state')='registered'
+           AND ((path=?6 AND json_extract(body,'$.kind')='worktree')
+             OR (json_extract(body,'$.git.worktree')=?6 AND json_extract(body,'$.kind')='branch'))",
+        params![
+            transfer.successor_agent,
+            transfer.successor_generation,
+            transfer.successor_id,
+            transfer.ancestry_json,
+            transfer.predecessor_agent,
+            transfer.path
+        ],
+    )
+}
+
+pub(crate) const REMOVED_ARTIFACT: &str = "json_extract(a.body, '$.state') = 'removed'";
+pub(crate) const CLEANUP_PLAN_AGE: &str = "json_extract(p.body, '$.created_at') <= :plan_cutoff";
+
+pub(crate) fn artifact_tombstone_select(plans: &str) -> String {
+    format!(
+        "WITH refs AS MATERIALIZED (
+                 SELECT DISTINCT json_extract(i.value, '$.artifact.id') AS id
+                 FROM {plans} p, json_each(p.body, '$.items') i
+             )
+             SELECT a.id FROM artifacts a
+                 WHERE a.seq < (SELECT MAX(seq) FROM artifacts)
+                   AND {REMOVED_ARTIFACT}
+                   AND json_extract(a.body, '$.kind') <> 'native_session'
+                   AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.id = a.id)
+                 ORDER BY a.seq LIMIT :tombstone_limit"
+    )
+}
+
+// A completed apply is still needed until the outer Agent deletion settles.
+// Use an uncorrelated set so a retention pass reads the write ledger once.
+const UNBOUND_DELETE_PLAN: &str = "p.id NOT IN (
+    SELECT COALESCE(json_extract(result,'$.__eliot_agent_delete.binding.cleanup.request.plan_id'),'')
+    FROM writes WHERE method='agent.delete'
+      AND json_extract(result,'$.__eliot_agent_delete.state')='pending'
+)";
+
+pub(crate) fn settled_cleanup_plan_select() -> String {
+    format!(
+        "SELECT p.id FROM cleanup_plans p JOIN writes w ON w.id = p.apply_id
+             WHERE w.method = 'cleanup.apply'
+               AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
+               AND json_extract(w.result, '$.state') IS NOT 'running'
+               AND json_type(w.result, '$.items') = 'array'
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(w.result, '$.items') r
+                   WHERE json_extract(r.value, '$.outcome') = 'unknown'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM json_each(p.body, '$.items') i
+                         LEFT JOIN artifacts a ON a.id = json_extract(i.value, '$.artifact.id')
+                         WHERE json_extract(i.value, '$.artifact.id') = json_extract(r.value, '$.artifact_id')
+                           AND json_extract(i.value, '$.artifact.kind') <> 'project_registration'
+                           AND (
+                               (json_type(r.value, '$.native_cascade') IS NOT 'array'
+                                AND json_type(a.body, '$.reconciliation') = 'object'
+                                AND json_extract(a.body, '$.state') IN ('registered','removed','released'))
+                               OR (a.id IS NULL AND NOT EXISTS (
+                                   SELECT 1 FROM agents g WHERE g.id =
+                                       CAST(substr(json_extract(i.value, '$.artifact.agent'), 2) AS INTEGER)
+                               ))
+                           )
+                     )
+               )
+             ORDER BY p.id LIMIT :plan_limit"
+    )
+}
+
+pub(crate) fn stale_cleanup_plan_select() -> String {
+    format!(
+        "SELECT p.id FROM cleanup_plans p
+        WHERE p.apply_id IS NULL AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
+        ORDER BY p.id LIMIT :plan_limit"
+    )
+}
+
+pub(crate) fn cleanup_metadata_cutoff(now: i64) -> i64 {
+    now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1)
+}
+
+impl Store {
+    pub fn artifact_capacity(&self) -> Result<ArtifactCapacityView> {
+        self.ensure_committed_reads()?;
+        artifact_capacity(&self.connection)
+    }
+
+    pub(crate) fn prune_cleanup_metadata(&mut self, now: i64) -> Result<(i64, i64)> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        let cutoff = cleanup_metadata_cutoff(now);
+        let plans = prune_settled_cleanup_plans_tx(&tx, cutoff)?
+            + prune_stale_cleanup_plans_tx(&tx, cutoff)?;
+        // The maximum sequence anchors later insertion and inventory cursors,
+        // and native-session tombstones fence resuming the archived subject.
+        let artifacts = tx
+            .execute(
+                &format!(
+                    "DELETE FROM artifacts WHERE id IN ({})",
+                    artifact_tombstone_select("cleanup_plans")
+                ),
+                named_params! { ":tombstone_limit": ARTIFACT_TOMBSTONE_BATCH },
+            )
+            .map_err(sql_error!())? as i64;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok((plans, artifacts))
+    }
+
+    /// Retire exactly one empty plugin instance after the daemon has removed
+    /// its directory. This leaves the normal artifact tombstone without
+    /// creating a synthetic cleanup plan or receipt.
+    pub fn settle_empty_plugin_instance_removal(&mut self, expected: &ArtifactView) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        if expected.kind != ArtifactKind::Other
+            || expected.purpose != SWARM_PLUGIN_INSTANCE_PURPOSE
+            || expected.state != "registered"
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "artifact is not a registered plugin instance directory",
+            ));
+        }
+        if !self.cleanup_agent_quiescent(expected)? {
+            return Err(Error::new(
+                ErrorCode::AgentNotQuiescent,
+                "plugin instance generation is not terminal and quiescent",
+            ));
+        }
+
+        let agent_num = parse_agent_id(&expected.agent)?;
+        let mut retired = expected.clone();
+        retired.state = "removed".to_owned();
+        retired.path = format!("retired:{}", retired.id);
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        let changed = tx
+            .execute(
+                "UPDATE artifacts SET body=?1,path=?2
+                 WHERE id=?3 AND agent=?4 AND generation=?5 AND path=?6
+                   AND json_extract(body,'$.id')=?3
+                   AND json_extract(body,'$.agent')=?7
+                   AND json_extract(body,'$.generation')=?5
+                   AND json_extract(body,'$.path')=?6
+                   AND json_extract(body,'$.identity')=?8
+                   AND json_extract(body,'$.kind')='other'
+                   AND json_extract(body,'$.purpose')=?9
+                   AND json_extract(body,'$.state')='registered'",
+                params![
+                    encode_json(&retired)?,
+                    retired.path,
+                    expected.id,
+                    agent_num,
+                    expected.generation,
+                    expected.path,
+                    expected.agent,
+                    expected.identity,
+                    SWARM_PLUGIN_INSTANCE_PURPOSE
+                ],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "plugin instance artifact registration changed before settlement",
+            ));
+        }
+        commit_transaction(tx, &self.write_faulted)
+    }
+
+    /// Reclassify an existing exact build registration without changing its
+    /// owner, identity, expiry or plan binding.
+    pub fn recognize_registered_cargo_target(
+        &mut self,
+        existing: &ArtifactView,
+        discovered: &ArtifactView,
+    ) -> Result<()> {
+        if discovered.kind != ArtifactKind::Build
+            || discovered.purpose != core::api::SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
+            || existing.kind != ArtifactKind::Build
+            || existing.state != "registered"
+            || existing.purpose == discovered.purpose
+            || existing.agent != discovered.agent
+            || existing.generation != discovered.generation
+            || existing.path != discovered.path
+            || existing.identity != discovered.identity
+            || !self.contains_owned_cleanup_child(discovered)?
+        {
+            return Ok(());
+        }
+        self.ensure_writer_healthy()?;
+        let mut updated = existing.clone();
+        updated.purpose.clone_from(&discovered.purpose);
+        let result = self
+            .connection
+            .execute(
+                "UPDATE artifacts SET body=?1 WHERE id=?2 AND path=?3
+                 AND json_extract(body,'$.state')='registered'
+                 AND json_extract(body,'$.identity')=?4",
+                params![
+                    encode_json(&updated)?,
+                    existing.id,
+                    existing.path,
+                    existing.identity
+                ],
+            )
+            .map_err(sql_error!());
+        self.fault_on_persistence_error(&result);
+        result.map(|_| ())
+    }
+
+    /// Derive ownership from the retained generation's frozen workspace or
+    /// profile, or from a recognized child of its exact durable artifact root.
+    pub fn record_known_artifact(&mut self, artifact: ArtifactView) -> Result<()> {
+        self.record_artifact_custody(artifact, false)
+    }
+
+    /// Retain the native identity reported by the exact dispatched start.
+    /// This records possible custody without admitting a native archive.
+    pub fn record_startup_native_session(
+        &mut self,
+        command_id: &str,
+        mut artifact: ArtifactView,
+    ) -> Result<()> {
+        let command = self
+            .get_command(command_id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact start command absent"))?;
+        if !core::is_start_verb(&command.verb)
+            || !matches!(
+                command.state,
+                CommandState::Dispatched | CommandState::Unknown
+            )
+            || command.target.as_deref() != Some(artifact.agent.as_str())
+            || command.generation != Some(artifact.generation)
+            || artifact.kind != ArtifactKind::NativeSession
+        {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "artifact start binding changed",
+            ));
+        }
+        artifact.purpose = STARTUP_NATIVE_SESSION_PURPOSE.to_owned();
+        artifact.state = "unknown".to_owned();
+        self.record_known_artifact(artifact)
+    }
+
+    /// Only use after this daemon exclusively created the directory. A read
+    /// or rediscovery of an existing path cannot establish this binding.
+    pub fn record_created_artifact(&mut self, artifact: ArtifactView) -> Result<()> {
+        self.record_artifact_custody(artifact, true)
+    }
+
+    pub(super) fn record_artifact_custody(
+        &mut self,
+        mut artifact: ArtifactView,
+        created_here: bool,
+    ) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let agent = self
+            .get_agent(&artifact.agent)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact Agent absent"))?;
+        if artifact.generation > agent.generation
+            || (agent.generation != artifact.generation
+                && !self.contains_owned_cleanup_child(&artifact)?)
+        {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "automatic artifact generation changed",
+            ));
+        }
+        artifact.tree.clear();
+        let mut current = Some(agent);
+        for _ in 0..64 {
+            let Some(row) = current else {
+                break;
+            };
+            artifact.tree.push(format!("{}:{}", row.id, row.generation));
+            current = row
+                .parent
+                .as_deref()
+                .map(|p| self.get_agent(p))
+                .transpose()?
+                .flatten();
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        if matches!(artifact.kind, ArtifactKind::Worktree | ArtifactKind::Branch)
+            && let Some(git) = &artifact.git
+            && let Some(workspace) = workspace::load_workspace_by_path(&tx, &git.worktree)?
+            && workspace.agent != artifact.agent
+        {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "worktree artifact custody changed",
+            ));
+        }
+        let agent_num = parse_agent_id(&artifact.agent)?;
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT body FROM artifacts WHERE id=?1",
+                [&artifact.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some(body) = existing_id {
+            let existing: ArtifactView = serde_json::from_str(&body).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "invalid artifact custody row")
+            })?;
+            if !same_known_custody(&existing, &artifact) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "daemon artifact custody ID collides with another binding",
+                ));
+            }
+            return commit_transaction(tx, &self.write_faulted);
+        }
+        if artifact.kind == ArtifactKind::NativeSession
+            && let Some(previous) = known_native_session_artifact(&tx, agent_num, &artifact.path)?
+        {
+            // Resuming the same native subject retains its old attempt fence.
+            if previous.state == "registered"
+                && (previous.generation < artifact.generation
+                    || (previous.generation == artifact.generation && artifact.state == "unknown"))
+            {
+                if previous.generation != artifact.generation {
+                    require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
+                }
+                artifact.id = previous.id;
+                tx.execute(
+                    "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
+                    params![artifact.generation, encode_json(&artifact)?, artifact.id],
+                )
+                .map_err(sql_error!())?;
+            }
+            return commit_transaction(tx, &self.write_faulted);
+        }
+        if artifact.kind == ArtifactKind::NativeSession {
+            let reference = artifact
+                .path
+                .strip_prefix(&format!("native:{}:", artifact.identity))
+                .ok_or_else(native_cascade_custody_changed)?;
+            require_native_cleanup_unreserved(&tx, &artifact.identity, reference)?;
+        }
+        let existing_path: Option<String> = tx
+            .query_row(
+                "SELECT body FROM artifacts WHERE path=?1",
+                [&artifact.path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some(body) = existing_path {
+            let mut existing: ArtifactView = serde_json::from_str(&body).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "invalid artifact custody row")
+            })?;
+            if same_known_custody(&existing, &artifact) {
+                return commit_transaction(tx, &self.write_faulted);
+            }
+            if let Some(workspace) = superseding_workspace(&tx, &existing, &artifact)? {
+                require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
+                artifact.id.clone_from(&existing.id);
+                tx.execute(
+                    "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
+                    params![artifact.generation, encode_json(&artifact)?, artifact.id],
+                )
+                .map_err(sql_error!())?;
+                crate::insert_daemon_event(
+                    &tx,
+                    workspace.updated_at,
+                    "artifact.custody_rebound",
+                    "cleanup",
+                    Some(agent_num),
+                    Some(artifact.generation),
+                    json!({"artifact_id":artifact.id,"previous_generation":existing.generation,
+                        "workspace_start_command":workspace.start_command_id}),
+                )?;
+                return commit_transaction(tx, &self.write_faulted);
+            }
+            if existing.kind == ArtifactKind::Branch
+                && artifact.kind == ArtifactKind::Branch
+                && existing.agent == artifact.agent
+                && existing.generation == artifact.generation
+                && existing.state == "registered"
+            {
+                // Keep the same branch row and sequence while its exact tip moves.
+                existing.identity = artifact.identity;
+                existing.tree = artifact.tree;
+                existing.git = artifact.git;
+                tx.execute(
+                    "UPDATE artifacts SET body=?1 WHERE id=?2",
+                    params![encode_json(&existing)?, existing.id],
+                )
+                .map_err(sql_error!())?;
+                return commit_transaction(tx, &self.write_faulted);
+            }
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "daemon artifact custody path has another binding",
+            ));
+        }
+        require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
+        let seq: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM artifacts", [], |r| {
+                r.get(0)
+            })
+            .map_err(sql_error!())?;
+        tx.execute(
+            "INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace)
+             VALUES (?1,?2,?3,?4,?5,?6,
+                     CASE WHEN ?7 THEN (SELECT namespace FROM custody_binding WHERE singleton=1) END)",
+            params![
+                artifact.id,
+                agent_num,
+                artifact.generation,
+                artifact.path,
+                encode_json(&artifact)?,
+                seq,
+                created_here,
+            ],
+        )
+        .map_err(sql_error!())?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
+    /// Refresh the tip of the exact registered branch without rebinding
+    /// its frozen custody or invalidating its inventory position.
+    pub fn refresh_cleanup_branch_tip(&mut self, expected: &ArtifactView, tip: &str) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let current = self.known_artifact_path(&expected.path)?.filter(|current| {
+            current.kind == ArtifactKind::Branch
+                && current.state == "registered"
+                && current.id == expected.id
+                && current.agent == expected.agent
+                && current.generation == expected.generation
+                && current.git == expected.git
+                && current.reconciliation.as_ref().map(|r| &r.id)
+                    == expected.reconciliation.as_ref().map(|r| &r.id)
+                && (current.identity == expected.identity || current.identity == tip)
+        });
+        let mut current = current.ok_or_else(|| {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "branch registration changed during planning",
+            )
+        })?;
+        if current.identity != tip {
+            current.identity = tip.to_owned();
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            tx.execute(
+                "UPDATE artifacts SET body=?1 WHERE id=?2",
+                params![encode_json(&current)?, current.id],
+            )
+            .map_err(sql_error!())?;
+            commit_transaction(tx, &self.write_faulted)?;
+        }
+        Ok(())
+    }
+
+    /// Called after the Router pins and validates the existing local directory.
+    pub fn register_artifact(
+        &mut self,
+        principal: &str,
+        request: &ArtifactRegisterRequest,
+        path: &str,
+        identity: &str,
+        now: i64,
+    ) -> Result<ArtifactView> {
+        self.ensure_writer_healthy()?;
+        request.validate()?;
+        let payload = serde_json::to_value(request)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?;
+        if let Some(value) =
+            self.cleanup_replay(principal, &request.id, "artifact.register", &payload)?
+        {
+            return Ok(value);
+        }
+        validate_external_call_id(&self.connection, &request.id, now)?;
+        if let Some(expires_at) = request.expires_at
+            && (expires_at <= 0 || expires_at > now.saturating_add(MAX_ARTIFACT_TTL_MS))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "artifact expiry is out of range (must be positive and within 30 days)",
+            ));
+        }
+        let Sender::Agent {
+            num, generation, ..
+        } = parse_sender(principal, "artifact")?
+        else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "artifact registration requires an Agent",
+            ));
+        };
+        let agent = self
+            .get_agent(&format!("a{num}"))?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact Agent is absent"))?;
+        observer::require_controlled(&agent)?;
+        if agent.generation != generation || agent.state.is_terminal() {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "artifact needs a current live Agent",
+            ));
+        }
+        let root = self
+            .agent_artifact_root(&agent.id, generation)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Agent has no Swarm-created artifact root",
+                )
+            })?;
+        let normalized = |path: &str| {
+            if cfg!(windows) {
+                cleanup_path(&path.to_lowercase())
+            } else {
+                cleanup_path(path)
+            }
+        };
+        let proposed = normalized(path);
+        let owned = normalized(&root.path);
+        if proposed == owned || !proposed.starts_with(&owned) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "artifact is outside the Agent generation's durable root",
+            ));
+        }
+        let mut tree = Vec::new();
+        let mut current = Some(agent.clone());
+        while let Some(row) = current {
+            if tree.len() >= 64 {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "artifact ancestry exceeds bound",
+                ));
+            }
+            tree.push(format!("{}:{}", row.id, row.generation));
+            current = row
+                .parent
+                .as_deref()
+                .map(|id| self.get_agent(id))
+                .transpose()?
+                .flatten();
+        }
+        let artifact = ArtifactView {
+            reconciliation: None,
+            id: request.id.clone(),
+            agent: agent.id,
+            generation,
+            project: agent.project,
+            tree,
+            path: path.to_owned(),
+            kind: request.kind,
+            purpose: request.purpose.clone(),
+            identity: identity.to_owned(),
+            created_at: now,
+            expires_at: request.expires_at,
+            state: "registered".to_owned(),
+            git: None,
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        if artifact_capacity(&tx)?.active >= ACTIVE_ARTIFACT_LIMIT {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "active artifact registration limit reached; see Owner artifact capacity status",
+            ));
+        }
+        {
+            let mut query = tx
+                .prepare("SELECT path FROM artifacts WHERE id <> ?1")
+                .map_err(sql_error!())?;
+            let paths = query
+                .query_map([&root.id], |r| r.get::<_, String>(0))
+                .map_err(sql_error!())?;
+            for existing in paths {
+                let existing = normalized(&existing.map_err(sql_error!())?);
+                if existing.starts_with(&proposed) || proposed.starts_with(&existing) {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "artifact overlaps an existing ownership record",
+                    ));
+                }
+            }
+        }
+        let body = encode_json(&artifact)?;
+        let seq: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM artifacts", [], |r| {
+                r.get(0)
+            })
+            .map_err(sql_error!())?;
+        tx.execute(
+            "INSERT INTO artifacts(id,agent,generation,path,body,seq) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![artifact.id, num, generation, artifact.path, body, seq],
+        )
+        .map_err(sql_error!())?;
+        retain_write_tx(
+            &tx,
+            &request.id,
+            principal,
+            "artifact.register",
+            &canonical::digest(&payload)?,
+            &serde_json::to_value(&artifact)
+                .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?,
+            now,
+        )?;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(artifact)
+    }
+
+    pub(super) fn settle_artifact_readback(
+        &mut self,
+        observed: &ArtifactView,
+        id: &str,
+        release: Option<&String>,
+        absent: bool,
+        owner_payload: Option<&Value>,
+        now: i64,
+    ) -> Result<ArtifactView> {
+        let mut artifact = self.unknown_cleanup_artifact(&observed.id)?;
+        if encode_json(&artifact)? != encode_json(observed)? {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "artifact custody changed during readback",
+            ));
+        }
+        if !self.artifact_reconciliation_quiescent(&artifact)? {
+            return Err(Error::new(
+                ErrorCode::AgentNotQuiescent,
+                "artifact Agent custody is still active",
+            ));
+        }
+        artifact.state = if release.is_some() {
+            "released"
+        } else if absent {
+            "removed"
+        } else {
+            "registered"
+        }
+        .to_owned();
+        artifact.reconciliation = Some(ArtifactReconciliation {
+            id: id.to_owned(),
+            owner_reason: release.cloned(),
+        });
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        let path = if absent {
+            format!("retired:{}", artifact.id)
+        } else {
+            artifact.path.clone()
+        };
+        tx.execute(
+            "UPDATE artifacts SET body=?1,path=?2 WHERE id=?3",
+            params![encode_json(&artifact)?, path, artifact.id],
+        )
+        .map_err(sql_error!())?;
+        if let Some(payload) = owner_payload {
+            retain_write_tx(
+                &tx,
+                id,
+                "owner",
+                "artifact.reconcile",
+                &canonical::digest(payload)?,
+                &serde_json::to_value(&artifact)
+                    .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?,
+                now,
+            )?;
+        }
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(artifact)
+    }
+
+    pub(crate) fn retain_cleanup_plan_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        plan: &CleanupPlan,
+        listing: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        if plan.items.len() > MAX_CLEANUP_ITEMS
+            || plan.items.iter().any(|item| {
+                item.native_cascade
+                    .as_ref()
+                    .is_some_and(|c| c.len() >= MAX_CLEANUP_ITEMS)
+            })
+        {
+            return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
+        }
+        let mut count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM cleanup_plans", [], |r| r.get(0))
+            .map_err(sql_error!())?;
+        if count >= MAX_CLEANUP_PLANS {
+            count -= prune_reclaimable_cleanup_plans_tx(tx, now)?;
+            if count >= MAX_CLEANUP_PLANS {
+                let stranded = count_stranded_consumed_plans_tx(tx)?;
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    if stranded > 0 {
+                        format!(
+                            "cleanup plan ledger is full (1024 entries); {stranded} consumed plans stranded by uncertain settlement (receipt pruned)"
+                        )
+                    } else {
+                        "cleanup plan ledger is full (1024 entries)".to_owned()
+                    },
+                ));
+            }
+        }
+        let assignment_binding = project_assignment::coordination_binding(tx, principal)?;
+        let mut body = serde_json::to_value(plan)
+            .map_err(|_| Error::new(ErrorCode::Internal, "cleanup plan cannot encode"))?;
+        if let Some(listing) = listing {
+            body["listing"] = json!(listing);
+        }
+        tx.execute(
+            "INSERT INTO cleanup_plans(id,principal,body,assignment_binding) VALUES (?1,?2,?3,?4)",
+            params![
+                plan.plan_id,
+                principal,
+                encode_json(&body)?,
+                assignment_binding
+            ],
+        )
+        .map_err(sql_error!())?;
+        Ok(())
+    }
+
+    pub(crate) fn admit_cleanup_apply_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        plan: &CleanupPlan,
+        selected_plan: Option<String>,
+        now: i64,
+        mode: CleanupAdmission,
+    ) -> Result<CleanupApplyResponse> {
+        let job = mode == CleanupAdmission::Job;
+        let mut covered = HashSet::new();
+        for root in plan.items.iter().filter(|item| {
+            item.verdict == "safe"
+                && request.selects(&item.artifact.id)
+                && item.artifact.workspace_native_session()
+        }) {
+            for child in root
+                .native_cascade
+                .iter()
+                .flatten()
+                .filter_map(|c| c.artifact.as_ref())
+            {
+                if !request.selects(&child.id)
+                    || child.expires_at.is_some_and(|expiry| expiry > now)
+                    || !Self::cleanup_authorized_at(tx, principal, child)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeDeleteRefused,
+                        "select every authorized native descendant with its root",
+                    ));
+                }
+                covered.insert(child.id.as_str());
+            }
+        }
+        let attempted = |item: &CleanupCandidate| {
+            item.verdict == "safe"
+                && request.selects(&item.artifact.id)
+                && !covered.contains(item.artifact.id.as_str())
+        };
+        let mut response = CleanupApplyResponse {
+            id: job.then(|| request.id.clone()),
+            state: job.then_some(CleanupJobState::Running),
+            plan_id: plan.plan_id.clone(),
+            bytes_reclaimed: 0,
+            items: plan
+                .items
+                .iter()
+                .map(|item| CleanupItemOutcome {
+                    native_cascade: item.native_cascade.clone().filter(|_| attempted(item)),
+                    native_effects: Vec::new(),
+                    artifact_id: item.artifact.id.clone(),
+                    detail: None,
+                    outcome: if attempted(item) {
+                        "unknown"
+                    } else if item.verdict == "failed" {
+                        "failed"
+                    } else {
+                        "skipped"
+                    }
+                    .to_owned(),
+                    reason: Some(
+                        if attempted(item) {
+                            "attempt_reserved"
+                        } else if covered.contains(item.artifact.id.as_str()) {
+                            "native_cascade"
+                        } else if item.verdict == "safe" {
+                            "not_selected"
+                        } else {
+                            &item.reason
+                        }
+                        .to_owned(),
+                    ),
+                    bytes_reclaimed: 0,
+                })
+                .collect(),
+        };
+        let retained_binding: Option<String> = tx
+            .query_row(
+                "SELECT assignment_binding FROM cleanup_plans WHERE id=?1",
+                [&request.plan_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if retained_binding != project_assignment::coordination_binding(tx, principal)? {
+            return Err(Error::new(
+                ErrorCode::StaleAssignment,
+                "project assignment changed after cleanup planning",
+            ));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE cleanup_plans SET apply_id=?1,body=json_set(COALESCE(?3,body),'$.apply_request',json(?4))
+                 WHERE id=?2 AND apply_id IS NULL AND principal=?5",
+                params![request.id, request.plan_id, selected_plan, encode_json(request)?,principal],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "cleanup plan is already consumed; read the original apply id",
+            ));
+        }
+        for (index, item) in plan.items.iter().enumerate() {
+            if attempted(item)
+                && let Err(error) = require_workspace_unreserved(
+                    tx,
+                    &item.artifact.path,
+                    item.artifact.git.as_ref().map(|git| git.common.as_str()),
+                )
+            {
+                if mode != CleanupAdmission::Automatic || error.code != ErrorCode::Busy {
+                    return Err(error);
+                }
+                response.items[index].outcome = "skipped".to_owned();
+                response.items[index].reason = Some(error.code.as_str().to_owned());
+                continue;
+            }
+            // A project registration belongs to settings, not to an Agent, so
+            // Agent deletion never supersedes it.
+            if item.artifact.kind == ArtifactKind::ProjectRegistration {
+                if attempted(item) {
+                    if principal != "owner" {
+                        return Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "project cleanup requires Owner",
+                        ));
+                    }
+                    if prior_project_cleanup(tx, &request.id, &item.artifact)? {
+                        response.items[index].outcome = "skipped".to_owned();
+                        response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
+                    }
+                }
+                continue;
+            }
+            // Read ownership in the same transaction that reserves attempts. Agent
+            // ids are never reused, so deletion supersedes even a snapshot retained
+            // after the Agent was removed.
+            let agent = parse_agent_id(&item.artifact.agent)?;
+            let retained: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
+                    [agent],
+                    |r| r.get(0),
+                )
+                .map_err(sql_error!())?;
+            if !retained {
+                response.items[index].outcome = "skipped".to_owned();
+                response.items[index].reason = Some("superseded".to_owned());
+                continue;
+            }
+            // Fence every attempted artifact across new plans and daemon restarts.
+            if attempted(item) {
+                if item.artifact.kind == ArtifactKind::Worktree
+                    && let Some(preparation) = workspace::load_workspace(tx, agent)?
+                    && cleanup_path(&preparation.worktree_path) == cleanup_path(&item.artifact.path)
+                    && workspace::workspace_removal_fence_tx(tx, agent, &preparation)?.is_some()
+                {
+                    response.items[index].outcome = "skipped".to_owned();
+                    response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
+                    continue;
+                }
+                let body: Option<String> = tx
+                    .query_row(
+                        "SELECT body FROM artifacts WHERE id=?1 AND agent=?2",
+                        params![item.artifact.id, agent],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error!())?;
+                let current: Option<ArtifactView> = body
+                    .map(|body| {
+                        serde_json::from_str(&body).map_err(|_| {
+                            Error::new(ErrorCode::SourceIntegrity, "invalid artifact row")
+                        })
+                    })
+                    .transpose()?;
+                let mut expected = item.artifact.clone();
+                if let Some(git) = expected.git.as_mut() {
+                    // Worktree preflight adds this tip to the preview only.
+                    git.planned_tip = None;
+                }
+                // A preview is only a proposal. Discovery can reclassify an
+                // exact registered path without changing its id or identity.
+                // Reserve only the classification and eligibility still in
+                // the ledger, in this transaction.
+                let Some(current) = current.filter(|a| {
+                    (a.state == "registered"
+                        || (principal == "owner"
+                            && a.state == "ownership_root"
+                            && item.artifact.state == "ownership_root"))
+                        && a == &expected
+                        && a.expires_at.is_none_or(|expiry| now >= expiry)
+                }) else {
+                    response.items[index].outcome = "skipped".to_owned();
+                    response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
+                    continue;
+                };
+                if matches!(
+                    current.kind,
+                    ArtifactKind::Worktree
+                        | ArtifactKind::Build
+                        | ArtifactKind::DataDir
+                        | ArtifactKind::Temp
+                        | ArtifactKind::Other
+                ) && cleanup_root_has_descendants(tx, &current)?
+                {
+                    response.items[index].outcome = "skipped".to_owned();
+                    response.items[index].reason = Some("registered_descendants".to_owned());
+                    continue;
+                }
+                if let Some(cascade) = &item.native_cascade {
+                    let workspace = item.artifact.workspace_native_session();
+                    if (!workspace && principal != "owner")
+                        || item.artifact.kind != ArtifactKind::NativeSession
+                    {
+                        return Err(native_cascade_custody_changed());
+                    }
+                    for child in cascade {
+                        if (!workspace && child.agent == item.artifact.agent)
+                            || child.generation <= 0
+                            || child.native_ref.is_empty()
+                        {
+                            return Err(native_cascade_custody_changed());
+                        }
+                        let Some(artifact) = &child.artifact else {
+                            continue;
+                        };
+                        if artifact.kind != ArtifactKind::NativeSession
+                            || !matches!(artifact.state.as_str(), "registered" | "removed")
+                            || artifact.agent != child.agent
+                            || artifact.generation != child.generation
+                            || artifact.identity != item.artifact.identity
+                            || artifact.purpose != item.artifact.purpose
+                            || artifact.path
+                                != format!("native:{}:{}", item.artifact.identity, child.native_ref)
+                        {
+                            return Err(native_cascade_custody_changed());
+                        }
+                        let after = if child.already_removed() {
+                            "removed"
+                        } else {
+                            "unknown"
+                        };
+                        transition_native_cascade_artifact(tx, artifact, &artifact.state, after)?;
+                    }
+                }
+                if item.artifact.kind != ArtifactKind::Worktree {
+                    let mut artifact = item.artifact.clone();
+                    artifact.state = "unknown".to_owned();
+                    tx.execute(
+                        "UPDATE artifacts SET body=?1 WHERE id=?2",
+                        params![encode_json(&artifact)?, artifact.id],
+                    )
+                    .map_err(sql_error!())?;
+                }
+            }
+        }
+        retain_write_tx(
+            tx,
+            &request.id,
+            principal,
+            "cleanup.apply",
+            &canonical::digest_serializable(request)?,
+            &serde_json::to_value(&response)
+                .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup response cannot encode"))?,
+            now,
+        )?;
+        Ok(response)
+    }
+
+    pub(super) fn settle_cleanup_item_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        response: &CleanupApplyResponse,
+        artifact: &ArtifactView,
+        outcome: &CleanupItemOutcome,
+    ) -> Result<()> {
+        update_cleanup_receipt(tx, principal, request, response)?;
+        if artifact.kind != ArtifactKind::Worktree || outcome.outcome == "removed" {
+            let mut updated = artifact.clone();
+            updated.state = match outcome.outcome.as_str() {
+                "removed" => "removed",
+                // The receipt covers the whole cascade. This row covers only
+                // its exact root, which can disappear before any child does.
+                _ if native_root_absent(artifact, outcome) => "removed",
+                "skipped" | "failed" if artifact.state == "ownership_root" => "ownership_root",
+                "skipped" | "failed" => "registered",
+                _ => "unknown",
+            }
+            .to_owned();
+            tx.execute(
+                "UPDATE artifacts SET body=?1,path=?3 WHERE id=?2",
+                params![
+                    encode_json(&updated)?,
+                    artifact.id,
+                    if outcome.outcome == "removed" && artifact.kind != ArtifactKind::NativeSession
+                    {
+                        format!("retired:{}", artifact.id)
+                    } else {
+                        artifact.path.clone()
+                    }
+                ],
+            )
+            .map_err(sql_error!())?;
+        }
+        if artifact.kind == ArtifactKind::Worktree && outcome.outcome == "removed" {
+            let git = artifact.git.as_ref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "worktree Git binding absent")
+            })?;
+            // The workspace row is keyed by agent; its target generation
+            // advances past the artifact's creation-time fence on resume,
+            // restart-resume and switch, so the live row is found by
+            // agent and path, not by the stale fence generation.
+            let current: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT phase, outcome FROM workspaces WHERE agent=?1 AND worktree_path=?2",
+                    params![parse_agent_id(&artifact.agent)?, artifact.path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            let settled = current.is_some_and(|(phase, outcome)| {
+                phase == "removed"
+                    && serde_json::from_str::<Value>(&outcome)
+                        .ok()
+                        .is_some_and(|value| {
+                            value
+                                .get("result")
+                                .and_then(|result| result.get("branch"))
+                                .and_then(Value::as_str)
+                                == Some(git.branch.as_str())
+                                && value
+                                    .get("result")
+                                    .and_then(|result| result.get("branch_retained"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                        })
+            });
+            if !settled {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "worktree removal has not settled in its workspace row",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn transition_native_cascade_artifact(
+    tx: &Transaction<'_>,
+    expected: &ArtifactView,
+    before: &str,
+    after: &str,
+) -> Result<()> {
+    let (current, row) = native_cascade_binding(tx, expected)?;
+    let mut bound = expected.clone();
+    bound.state = before.to_owned();
+    if row != bound {
+        return Err(native_cascade_custody_changed());
+    }
+    bound.state = after.to_owned();
+    if tx
+        .execute(
+            "UPDATE artifacts SET body=?1 WHERE id=?2 AND body=?3",
+            params![encode_json(&bound)?, expected.id, current],
+        )
+        .map_err(sql_error!())?
+        != 1
+    {
+        return Err(native_cascade_custody_changed());
+    }
+    Ok(())
+}
+
+fn same_known_custody(existing: &ArtifactView, artifact: &ArtifactView) -> bool {
+    existing.agent == artifact.agent
+        && existing.generation == artifact.generation
+        && existing.path == artifact.path
+        && existing.kind == artifact.kind
+        && (existing.purpose == artifact.purpose
+            || (existing.purpose == core::api::SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
+                && artifact.kind == ArtifactKind::Build
+                && matches!(
+                    artifact.purpose.as_str(),
+                    "frozen CARGO_TARGET_DIR" | "frozen profile scratch"
+                )))
+        && existing.identity == artifact.identity
+}
+
+fn superseding_workspace(
+    tx: &Transaction<'_>,
+    existing: &ArtifactView,
+    artifact: &ArtifactView,
+) -> Result<Option<core::WorkspacePreparation>> {
+    if !matches!(artifact.kind, ArtifactKind::Worktree | ArtifactKind::Branch)
+        || existing.kind != artifact.kind
+        || existing.agent != artifact.agent
+        || existing.generation >= artifact.generation
+        || existing.state != "registered"
+        || artifact.state != "registered"
+        || existing.purpose != artifact.purpose
+        || (artifact.kind == ArtifactKind::Worktree && existing.identity != artifact.identity)
+    {
+        return Ok(None);
+    }
+    let (Some(previous), Some(current)) = (&existing.git, &artifact.git) else {
+        return Ok(None);
+    };
+    if cleanup_path(&previous.worktree) != cleanup_path(&current.worktree)
+        || cleanup_path(&previous.repo) != cleanup_path(&current.repo)
+        || cleanup_path(&previous.common) != cleanup_path(&current.common)
+        || previous.branch != current.branch
+        || cleanup_path(&previous.admin) != cleanup_path(&current.admin)
+        || previous.admin_identity != current.admin_identity
+    {
+        return Ok(None);
+    }
+    let Some(workspace) = workspace::load_workspace_by_path(tx, &current.worktree)? else {
+        return Ok(None);
+    };
+    if workspace.agent != artifact.agent
+        || workspace.target_generation != artifact.generation
+        || !matches!(
+            workspace.phase,
+            core::WorkspacePhase::Ready | core::WorkspacePhase::Failed
+        )
+        || cleanup_path(&workspace.repo_path) != cleanup_path(&current.repo)
+        || cleanup_path(&workspace.repo_common_dir) != cleanup_path(&current.common)
+        || workspace.requested_branch != current.branch
+    {
+        return Ok(None);
+    }
+    let agent_num = parse_agent_id(&artifact.agent)?;
+    let mut prior = workspace.clone();
+    prior.target_generation = existing.generation;
+    prior.outcome = None;
+    if workspace::workspace_removal_fence_tx(tx, agent_num, &workspace)?.is_some()
+        || workspace::workspace_removal_fence_tx(tx, agent_num, &prior)?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(workspace))
+}
+
+fn require_daemon_custody_room(connection: &Connection, agent: i64, generation: i64) -> Result<()> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE agent=?1 AND generation=?2
+      AND json_extract(body,'$.state') IN ('registered','unknown','ownership_root')",
+            params![agent, generation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if count >= DAEMON_CUSTODY_LIMIT_PER_GENERATION {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "daemon artifact custody limit reached for this Agent generation",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapacityView> {
+    // Only a current generation that can register can hold a slot. Retained
+    // cleanup rows still carry custody and keep their original state.
+    connection
+        .query_row(
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM agents g CROSS JOIN artifacts a
+                         ON g.id=a.agent AND g.generation=a.generation
+                         WHERE {NONTERMINAL_AGENTS_WHERE}
+                           AND a.cleanup_state IN ('registered','unknown')),
+                        (SELECT COUNT(*) FROM artifacts WHERE json_extract(body, '$.state') = 'ownership_root'),
+                        (SELECT COUNT(*) FROM artifacts WHERE json_extract(body, '$.state') = 'removed')"
+            ),
+            [],
+            |row| {
+                Ok(ArtifactCapacityView {
+                    active: row.get(0)?,
+                    limit: ACTIVE_ARTIFACT_LIMIT,
+                    ownership_roots: row.get(1)?,
+                    tombstones: row.get(2)?,
+                })
+            },
+        )
+        .map_err(sql_error!())
+}
+
+/// Bounded self-heal for a full cleanup-plan ledger, oldest first. Deletes
+/// fully settled consumed plans (their receipt is retained and no item
+/// outcome is `unknown`, so the exact-apply replay and the unknown-attempt
+/// fences no longer need the row), consumed plans whose receipt is gone but
+/// whose own settlement is terminal and known (no item artifact is still
+/// `unknown`, so retention-time pruning stranded a row that exact replay can
+/// no longer use anyway), and abandoned never-consumed previews (older than
+/// the write-id retry window plus clock skew, so no live manager can still
+/// be about to apply them). Never touches a plan with an outstanding
+/// `unknown` attempt, a receipt-less consumed plan with an uncertain outcome,
+/// or a fresh preview. Returns the reclaimed count.
+fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<i64> {
+    let settled = prune_settled_cleanup_plans_tx(tx, i64::MAX)?;
+    // A consumed plan whose receipt was pruned before retention pinned
+    // consumed receipts can never replay (exact replay needs the receipt) and
+    // can never settle further through this row. Reclaim it when its own
+    // settlement is terminal and known: none of its item artifacts is still
+    // `unknown`. An uncertain outcome keeps the row; the full-ledger refusal
+    // names those stranded plans as the blocker. Nothing is replayed and no
+    // outcome is invented here, only the unusable plan row is deleted.
+    let stranded = tx
+        .execute(
+            &format!(
+                "DELETE FROM cleanup_plans WHERE id IN (
+                 SELECT p.id FROM cleanup_plans p
+                 WHERE p.apply_id IS NOT NULL AND {UNBOUND_DELETE_PLAN}
+                   AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.id = p.apply_id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM json_each(p.body, '$.items') i
+                       JOIN artifacts a ON a.id = json_extract(i.value, '$.artifact.id')
+                       WHERE json_extract(a.body, '$.state') = 'unknown'
+                   )
+                 ORDER BY p.id LIMIT ?1
+             )"
+            ),
+            [CLEANUP_PLAN_RECLAIM_BATCH],
+        )
+        .map_err(sql_error!())? as i64;
+    // A manager that previews applies promptly; a preview nobody consumed
+    // within the retry window is abandoned, and its delayed apply reads
+    // `not_found` so the manager re-previews through this same path.
+    let stale_cutoff = now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS);
+    let stale = prune_stale_cleanup_plans_tx(tx, stale_cutoff)?;
+    Ok(settled + stranded + stale)
+}
+
+fn prune_settled_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
+    tx.execute(
+        &format!(
+            "DELETE FROM cleanup_plans WHERE id IN ({})",
+            settled_cleanup_plan_select()
+        ),
+        named_params! { ":plan_cutoff": cutoff, ":plan_limit": CLEANUP_PLAN_RECLAIM_BATCH },
+    )
+    .map(|rows| rows as i64)
+    .map_err(sql_error!())
+}
+
+fn prune_stale_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
+    tx.execute(
+        &format!(
+            "DELETE FROM cleanup_plans WHERE id IN ({})",
+            stale_cleanup_plan_select()
+        ),
+        named_params! { ":plan_cutoff": cutoff, ":plan_limit": CLEANUP_PLAN_RECLAIM_BATCH },
+    )
+    .map(|rows| rows as i64)
+    .map_err(sql_error!())
+}
+
+/// Consumed plans whose receipt is gone and whose outcome is still uncertain
+/// (one of their item artifacts is `unknown`): kept by the reclaim above and
+/// reported as the blocker when the ledger stays full. Never replayed, never
+/// re-settled, and never given an invented outcome here.
+fn count_stranded_consumed_plans_tx(tx: &Transaction<'_>) -> Result<i64> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM cleanup_plans p
+         WHERE p.apply_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.id = p.apply_id)
+           AND EXISTS (
+               SELECT 1 FROM json_each(p.body, '$.items') i
+               JOIN artifacts a ON a.id = json_extract(i.value, '$.artifact.id')
+               WHERE json_extract(a.body, '$.state') = 'unknown'
+           )",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}

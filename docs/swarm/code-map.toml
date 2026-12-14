@@ -4254,9 +4254,49 @@ stage = 7
 target = "integrator.md"
 why = "чистка с планом и предпросмотром (Gate, план до apply)"
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/cleanup/apply.rs"
+fate = "rewrite"
+stage = 7
+target = "integrator.md"
+why = "Cleanup plan admission, jobs, worktree dispatch and receipt settlement."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/cleanup/custody.rs"
+fate = "rewrite"
+stage = 7
+target = "integrator.md"
+why = "Workspace and artifact custody checks before cleanup."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/cleanup/inventory.rs"
+fate = "rewrite"
+stage = 7
+target = "integrator.md"
+why = "Discovery, visibility and snapshot-bound inventory pages."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/cleanup/ledger.rs"
+fate = "rewrite"
+stage = 7
+target = "integrator.md"
+why = "Single SQL writer for artifacts and cleanup_plans."
+src = "checked"
 edits = [
-  { stage = 12, what = "P9e early native subtree slice: commit affected IDs and existing artifact bindings in original cleanup.apply receipt before DELETE. Same-ID recovery reads this set and settles all affected artifacts together. Current replay only repairs worktree removal and unknown NativeSession is kept; extend this owner. Old receipts without the set retain uncertainty.", refs = ["crates/eliot-store/src/cleanup.rs:2555-2620", "crates/eliot-store/src/cleanup.rs:2830"] },
+  { stage = 12, what = "P9e early native subtree slice: commit affected IDs and existing artifact bindings in original cleanup.apply receipt before DELETE. Same-ID recovery reads this set and settles all affected artifacts together. Current replay only repairs worktree removal and unknown NativeSession is kept; extend this owner. Old receipts without the set retain uncertainty.", refs = ["crates/eliot-store/src/cleanup/ledger.rs:773-825", "crates/eliot-store/src/cleanup/ledger.rs:827-918"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/cleanup/native.rs"
+fate = "rewrite"
+stage = 7
+target = "integrator.md"
+why = "Native session history, retirement and cascade settlement."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/cleanup/reservations.rs"
