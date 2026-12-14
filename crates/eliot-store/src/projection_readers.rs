@@ -44,23 +44,6 @@ impl ProjectionReaders {
         result
     }
 
-    pub fn discover_command_retention(
-        &self,
-        cursor: Option<(i64, String)>,
-        days: i64,
-        now: i64,
-    ) -> Result<CommandRetention> {
-        let store = self.checkout()?;
-        let version = retention::projection_version(&store.connection)?;
-        let mut plan = Self::project(&store, |reader| {
-            reader.discover_command_retention(cursor, days, now)
-        })?;
-        if let Some(store) = plan.finish_discovery(store, version)? {
-            self.recycle(store);
-        }
-        Ok(plan)
-    }
-
     fn checkout(&self) -> Result<Store> {
         let cached = self
             .idle

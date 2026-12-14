@@ -268,6 +268,7 @@ pub struct Store {
     pub(crate) autonomy_cache: RefCell<Option<autonomy::AutonomyCache>>,
     pub(crate) fleet_summaries: RefCell<Option<fleet::FleetSummaries>>,
     pub(crate) snapshot_agent: RefCell<Option<SnapshotAgentCache>>,
+    pub(crate) command_watches: Option<retention::CommandWatches>,
     pub(crate) retention_processes_cursor: Option<(i64, i64)>,
     /// Keyset cursor for bounded scans of legacy unread advisory mail.
     pub(crate) retention_attention_advisory_cursor: Option<(i64, i64)>,
@@ -335,6 +336,7 @@ impl Store {
         Ok(Self {
             connection,
             has_first_owner_message,
+            command_watches: None,
             has_event_prune_coverage,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Vec::new(),
@@ -441,6 +443,7 @@ impl Store {
         let mut store = Self {
             connection,
             has_first_owner_message: true,
+            command_watches: None,
             has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Vec::new(),

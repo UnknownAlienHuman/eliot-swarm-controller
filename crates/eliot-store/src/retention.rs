@@ -13,6 +13,7 @@
 
 use super::*;
 use eliot_core::ErrorCode;
+use std::sync::{Mutex, Weak};
 
 mod preview;
 
@@ -53,7 +54,7 @@ const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_
 const RETENTION_BATCH_ENTRIES: i64 = 128;
 /// Incremental auto-vacuum work is page-bounded for fairness with writers.
 const INCREMENTAL_VACUUM_PAGES: i64 = 32;
-/// Stream roots in index order. The cursor stays before a partially retired tree.
+/// Stream roots in index order. The plan holds any unfinished tree.
 const PRUNE_COMMAND_CANDIDATES_FIRST: &str =
     "SELECT id, created_at FROM commands INDEXED BY commands_prune_roots
      WHERE parent_command IS NULL AND created_at <= ?1 ORDER BY created_at, id";
@@ -143,50 +144,199 @@ impl RetentionReport {
     }
 }
 
-/// A private scan cursor belongs to one maintenance run. Overlapping runs
-/// revalidate their own plans and never advance each other's scan.
+/// Each scan owns its root cursor and at most one unfinished tree.
 pub struct CommandRetention {
     cutoff: i64,
     next: Option<(i64, String)>,
     more: bool,
     trees: Vec<Vec<SubtreeMember>>,
-    partial_root: Option<(i64, String)>,
-    witness: Option<(Connection, i64)>,
+    pending: Vec<SubtreeMember>,
+    skip_pending: bool,
+    watch: Arc<Mutex<CommandWatch>>,
+    writer: CommandWatches,
+    writer_version: i64,
+    database: String,
+}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+enum WatchKey {
+    Command(String),
+    Turn(String),
+}
+
+type Keys = HashSet<WatchKey>;
+pub(crate) type CommandWatches = Arc<Mutex<Vec<Weak<Mutex<CommandWatch>>>>>;
+
+#[derive(Default)]
+pub(crate) struct CommandWatch {
+    // Before discovery publishes membership the writer records touched keys.
+    // Afterwards it needs just one lookup, even for a very deep tree.
+    touched: Keys,
+    members: Option<Arc<Keys>>,
+    stale: bool,
 }
 
 impl CommandRetention {
-    pub fn into_next_cursor(self) -> Option<(i64, String)> {
-        self.next
+    pub fn discover(&mut self, readers: &ProjectionReaders) -> Result<()> {
+        if !self.trees.is_empty() {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "command retention batch is still pending",
+            ));
+        }
+        if self.skip_pending {
+            self.pending.clear();
+            self.skip_pending = false;
+        }
+        if self.pending.is_empty() {
+            // Release the previous tree's keys outside the notification lock.
+            let previous = std::mem::take(&mut *self.watch.lock().unwrap());
+            drop(previous);
+            readers.read(|reader| {
+                if database_file(&reader.connection)? != self.database {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "retention plan belongs to another Store",
+                    ));
+                }
+                reader.discover_command_retention(self)
+            })?;
+        } else {
+            self.take_batch(RETENTION_BATCH_ENTRIES as usize);
+        }
+        Ok(())
     }
 
-    /// Do not make a busy foreground writer invalidate a long scan of
-    /// protected roots. Refresh only the partial tree on a fresh snapshot.
-    pub(crate) fn finish_discovery(
-        &mut self,
-        reader: Store,
-        version: i64,
-    ) -> Result<Option<Store>> {
-        let Some((_, root)) = &self.partial_root else {
-            return Ok(Some(reader));
-        };
-        let current = projection_version(&reader.connection)?;
-        if current != version {
-            let selected = self.trees.last_mut().ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "missing partial retention tree")
-            })?;
-            let mut members = subtree_members(&reader.connection, root)?;
-            if !prunable_tree(&members, self.cutoff) {
-                self.next = self.partial_root.take();
-                self.trees.pop();
-                return Ok(Some(reader));
-            }
-            members.sort_unstable_by_key(|m| std::cmp::Reverse(m.depth));
-            members.truncate(selected.len());
-            *selected = members;
-        }
-        self.witness = Some((reader.connection, current));
-        Ok(None)
+    fn take_batch(&mut self, limit: usize) {
+        let count = self.pending.len().min(limit);
+        self.trees.push(
+            self.pending
+                .drain(self.pending.len() - count..)
+                .rev()
+                .collect(),
+        );
     }
+
+    fn watch_tree(&self, members: &[SubtreeMember]) {
+        let mut keys = Keys::with_capacity(members.len());
+        for member in members {
+            keys.insert(WatchKey::Command(member.id.clone()));
+            if let Some(turn) = &member.turn {
+                keys.insert(WatchKey::Turn(turn.clone()));
+            }
+        }
+        let keys = Arc::new(keys);
+        let touched = {
+            let mut watch = self.watch.lock().unwrap();
+            watch.members = Some(Arc::clone(&keys));
+            std::mem::take(&mut watch.touched)
+        };
+        // Intersect off the writer, without holding the notification lock.
+        if !keys.is_disjoint(&touched) {
+            self.watch.lock().unwrap().stale = true;
+        }
+    }
+}
+
+/// Observe the same command and turn keys as command_tree_query on the sole
+/// Store writer. TEMP triggers need no migration or recovery. Rollback may
+/// conservatively defer a tree, but cannot make a stale plan look current.
+fn install_command_watches(db: &Connection) -> Result<CommandWatches> {
+    let watches = CommandWatches::default();
+    let active = Arc::clone(&watches);
+    db.create_scalar_function(
+        "retention_touch",
+        2,
+        rusqlite::functions::FunctionFlags::default(),
+        move |args| {
+            let mut active = active.lock().unwrap();
+            if active.is_empty() {
+                return Ok(0);
+            }
+            let Some(id) = args.get::<Option<String>>(0)? else {
+                return Ok(0);
+            };
+            let key = if args.get::<bool>(1)? {
+                WatchKey::Turn(id)
+            } else {
+                WatchKey::Command(id)
+            };
+            active.retain(|weak| {
+                let Some(watch) = weak.upgrade() else {
+                    return false;
+                };
+                let mut watch = watch.lock().unwrap();
+                if let Some(members) = &watch.members {
+                    if members.contains(&key) {
+                        watch.stale = true;
+                    }
+                } else {
+                    watch.touched.insert(key.clone());
+                }
+                true
+            });
+            Ok(0)
+        },
+    )
+    .map_err(sql_error!())?;
+
+    // New references can add a pin. Removing one cannot make deletion unsafe.
+    // Changing a command's parent also adds a member to the receiving tree.
+    let mut sql = String::new();
+    for (table, columns, key) in [
+        (
+            "commands",
+            "id,parent_command,target,generation,turn_id,verb,args,state,outcome,created_at",
+            "NEW.id",
+        ),
+        (
+            "turns",
+            "agent,generation,turn_id,state",
+            "json_array(NEW.agent,NEW.generation,NEW.turn_id)",
+        ),
+        ("workspaces", "start_command_id", "NEW.start_command_id"),
+        (
+            "project_assignments",
+            "project,start_command",
+            "NEW.start_command",
+        ),
+        ("project_transfers", "launch_command", "NEW.launch_command"),
+        (
+            "switch_checkout_owners",
+            "switch_command",
+            "NEW.switch_command",
+        ),
+        (
+            "git_integration_custody",
+            "command_id,cleaned",
+            "NEW.command_id",
+        ),
+        ("provider_holds", "probe_command", "NEW.probe_command"),
+        (
+            "goals",
+            "agent,mode,generation,state",
+            "CASE WHEN NEW.mode='eliot' AND json_valid(NEW.state)
+             THEN CAST(json_extract(NEW.state,'$.last_continuation_command_id') AS TEXT) END",
+        ),
+        ("agent_config", "command_id", "NEW.command_id"),
+        ("agents", "first_owner_command", "NEW.first_owner_command"),
+    ] {
+        let parent = if table == "commands" {
+            "SELECT retention_touch(NEW.parent_command,0);"
+        } else {
+            ""
+        };
+        let turn = i32::from(table == "turns");
+        let body = format!("BEGIN SELECT retention_touch({key},{turn}); {parent} END;");
+        sql.push_str(&format!(
+            "CREATE TEMP TRIGGER retention_{table}_insert AFTER INSERT ON main.{table} {body}
+             CREATE TEMP TRIGGER retention_{table}_update AFTER UPDATE OF {columns} ON main.{table} {body}"
+        ));
+    }
+    let tx = db.unchecked_transaction().map_err(sql_error!())?;
+    tx.execute_batch(&sql).map_err(sql_error!())?;
+    tx.commit().map_err(sql_error!())?;
+    Ok(watches)
 }
 
 #[derive(PartialEq)]
@@ -197,6 +347,7 @@ struct SubtreeMember {
     state: String,
     created_at: i64,
     turn_state: Option<String>,
+    turn: Option<String>,
     workspace_ref: bool,
     probe_ref: bool,
     goal_ref: bool,
@@ -532,66 +683,85 @@ impl Store {
         Ok((released + deleted as i64, last_deleted))
     }
 
-    pub(crate) fn discover_command_retention(
-        &self,
-        mut cursor: Option<(i64, String)>,
-        days: i64,
-        now: i64,
-    ) -> Result<CommandRetention> {
+    /// Register before the first reader snapshot so admission cannot slip
+    /// between discovering a member and starting to observe its protections.
+    pub fn begin_command_retention(&mut self, days: i64, now: i64) -> Result<CommandRetention> {
+        self.ensure_writer_healthy()?;
         let cutoff = command_cutoff(days, now)?;
-        let mut trees = Vec::new();
-        let mut partial_root = None;
+        if self.command_watches.is_none() {
+            self.command_watches = Some(install_command_watches(&self.connection)?);
+        }
+        let writer = self.command_watches.as_ref().unwrap();
+        let watch = Arc::default();
+        {
+            let mut active = writer.lock().unwrap();
+            active.retain(|weak| weak.strong_count() > 0);
+            active.push(Arc::downgrade(&watch));
+        }
+        Ok(CommandRetention {
+            cutoff,
+            next: None,
+            more: true,
+            trees: Vec::new(),
+            pending: Vec::new(),
+            skip_pending: false,
+            watch,
+            writer: Arc::clone(writer),
+            writer_version: projection_version(&self.connection)?,
+            database: database_file(&self.connection)?,
+        })
+    }
+
+    fn discover_command_retention(&self, plan: &mut CommandRetention) -> Result<()> {
         let mut remaining = RETENTION_BATCH_ENTRIES as usize;
-        let sql = if cursor.is_some() {
+        let sql = if plan.next.is_some() {
             PRUNE_COMMAND_CANDIDATES_AFTER
         } else {
             PRUNE_COMMAND_CANDIDATES_FIRST
         };
         let mut statement = self.connection.prepare_cached(sql).map_err(sql_error!())?;
-        let mut roots = match &cursor {
-            None => statement.query([cutoff]),
-            Some((time, id)) => statement.query(params![cutoff, time, id]),
+        let mut roots = match &plan.next {
+            None => statement.query([plan.cutoff]),
+            Some((time, id)) => statement.query(params![plan.cutoff, time, id]),
         }
         .map_err(sql_error!())?;
-        let more = loop {
+        while remaining > 0 {
             let Some(row) = roots.next().map_err(sql_error!())? else {
-                cursor = None;
-                break false;
+                plan.more = false;
+                break;
             };
             let root: String = row.get(0).map_err(sql_error!())?;
-            let created = row.get(1).map_err(sql_error!())?;
             let mut members = subtree_members(&self.connection, &root)?;
-            if prunable_tree(&members, cutoff) {
-                // Keep the whole-tree decision, but only send one transaction
-                // of deepest members to the writer. Revisit the same root next.
-                members.sort_unstable_by_key(|m| std::cmp::Reverse(m.depth));
+            plan.next = Some((row.get(1).map_err(sql_error!())?, root));
+            if prunable_tree(&members, plan.cutoff) {
+                members.sort_unstable_by_key(|m| m.depth);
                 if members.len() > remaining {
-                    partial_root = Some((created, root));
-                    members.truncate(remaining);
-                    trees.push(members);
-                    break true;
+                    plan.watch_tree(&members);
+                    plan.pending = members;
+                    plan.take_batch(remaining);
+                    break;
                 }
                 remaining -= members.len();
-                trees.push(members);
+                members.reverse();
+                plan.trees.push(members);
             }
-            cursor = Some((created, root));
-            if remaining == 0 {
-                break true;
-            }
-        };
-        Ok(CommandRetention {
-            cutoff,
-            next: cursor,
-            more,
-            trees,
-            partial_root,
-            witness: None,
-        })
+        }
+        Ok(())
     }
 
     fn prune_commands(&mut self, plan: &mut CommandRetention) -> Result<(i64, bool)> {
         if plan.trees.is_empty() {
             return Ok((0, plan.more));
+        }
+        if !self
+            .command_watches
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(w, &plan.writer))
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "retention plan belongs to another writer",
+            ));
         }
         let tx = self
             .connection
@@ -599,25 +769,13 @@ impl Store {
             .map_err(sql_error!())?;
         let mut doomed: Vec<&SubtreeMember> = Vec::new();
         for (index, expected) in plan.trees.iter().enumerate() {
-            if index + 1 == plan.trees.len() && plan.partial_root.is_some() {
-                // Rewalking an unbounded tree here would defeat snapshot
-                // discovery. Check the same connection after its read ended,
-                // with IMMEDIATE excluding further commits. A stale tree waits
-                // for the next sweep without starving later roots.
-                let Some((reader, version)) = &plan.witness else {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "missing retention snapshot",
-                    ));
-                };
-                if database_file(reader)? != database_file(&tx)? {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "retention plan belongs to another Store",
-                    ));
-                }
-                if projection_version(reader)? != *version {
-                    plan.next = plan.partial_root.clone();
+            if index + 1 == plan.trees.len() && !plan.pending.is_empty() {
+                // Only an out-of-band writer can change the writer connection's
+                // own data_version. Normal Store commits use the scoped watch.
+                let version = projection_version(&tx)?;
+                if version != plan.writer_version || plan.watch.lock().unwrap().stale {
+                    plan.writer_version = version;
+                    plan.skip_pending = true;
                     continue;
                 }
             } else if !tree_unchanged(&tx, expected)? {
@@ -647,6 +805,9 @@ impl Store {
             advance_external_call_id_fence_tx(&tx, plan.cutoff).map_err(sql_error!())?;
         }
         commit_transaction(tx, &self.write_faulted)?;
+        // Our own detachment of pinned rows is part of this plan.
+        plan.watch.lock().unwrap().stale = false;
+        plan.trees.clear();
         Ok((deleted, plan.more))
     }
 
@@ -1090,16 +1251,11 @@ pub(crate) fn coverage_pruned_through(connection: &Connection) -> Result<i64> {
         })
 }
 
-/// The anchor must still be a root. Each row has one parent, so a cycle
-/// cannot be reachable from a root. No depth or host-parameter limit applies.
-fn command_tree_query() -> String {
+/// The reader walks from a root. The writer only looks up expected IDs.
+fn command_tree_query(tree: &str) -> String {
     let task_authority_arg = core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG;
     format!(
-        "WITH RECURSIVE tree(id,depth) AS (
-             SELECT id,0 FROM commands WHERE id=?1 AND parent_command IS NULL
-             UNION ALL
-             SELECT c.id,t.depth+1 FROM tree t JOIN commands c ON c.parent_command=t.id
-         )
+        "WITH RECURSIVE tree(id,depth) AS ({tree})
          SELECT c.id, tree.depth, c.state, c.created_at,
                 (
                     SELECT state FROM turns t
@@ -1132,7 +1288,8 @@ fn command_tree_query() -> String {
                 ),
                 EXISTS(SELECT 1 FROM agent_config a WHERE a.command_id = c.id),
                 EXISTS(SELECT 1 FROM agents a WHERE a.first_owner_command = c.id),
-                c.parent_command
+                c.parent_command,
+                CASE WHEN c.turn_id IS NOT NULL THEN json_array(c.target,c.generation,c.turn_id) END
          FROM tree JOIN commands c ON c.id=tree.id"
     )
 }
@@ -1150,35 +1307,52 @@ fn subtree_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubtreeMember> {
         config_ref: row.get(8)?,
         first_owner_message_ref: row.get(9)?,
         parent: row.get(10)?,
+        turn: row.get(11)?,
     })
 }
 
 fn subtree_members(db: &Connection, root: &str) -> Result<Vec<SubtreeMember>> {
-    db.prepare_cached(&command_tree_query())
-        .map_err(sql_error!())?
-        .query_map([root], subtree_member)
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(sql_error!())
+    // A row has one parent, so no cycle is reachable from a root.
+    db.prepare_cached(&command_tree_query(
+        "SELECT id,0 FROM commands WHERE id=?1 AND parent_command IS NULL
+         UNION ALL
+         SELECT c.id,t.depth+1 FROM tree t JOIN commands c ON c.parent_command=t.id",
+    ))
+    .map_err(sql_error!())?
+    .query_map([root], subtree_member)
+    .map_err(sql_error!())?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(sql_error!())
 }
 
 fn tree_unchanged(db: &Connection, expected: &[SubtreeMember]) -> Result<bool> {
-    let Some(root) = expected.last() else {
-        return Ok(false);
-    };
-    let mut statement = db
-        .prepare_cached(&command_tree_query())
+    // A new fan-out could fill a recursive CTE's queue before its first
+    // child is returned. Instead check every expected parent link and count
+    // at most one extra edge across the whole batch.
+    let mut lookup = db
+        .prepare_cached(&command_tree_query("SELECT ?1,?2"))
         .map_err(sql_error!())?;
-    let mut rows = statement.query([&root.id]).map_err(sql_error!())?;
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(sql_error!())? {
-        let member = subtree_member(row).map_err(sql_error!())?;
-        if count == expected.len() || !expected.contains(&member) {
+    let mut children = db
+        .prepare_cached("SELECT 1 FROM commands WHERE parent_command=?1")
+        .map_err(sql_error!())?;
+    let mut edges = 0;
+    for member in expected {
+        let current = lookup
+            .query_row(params![member.id, member.depth], subtree_member)
+            .optional()
+            .map_err(sql_error!())?;
+        if current.as_ref() != Some(member) {
             return Ok(false);
         }
-        count += 1;
+        let mut rows = children.query([&member.id]).map_err(sql_error!())?;
+        while rows.next().map_err(sql_error!())?.is_some() {
+            edges += 1;
+            if edges >= expected.len() {
+                return Ok(false);
+            }
+        }
     }
-    Ok(count == expected.len())
+    Ok(edges + 1 == expected.len())
 }
 
 fn database_file(db: &Connection) -> Result<String> {
@@ -1186,8 +1360,8 @@ fn database_file(db: &Connection) -> Result<String> {
         .map_err(sql_error!())
 }
 
-pub(crate) fn projection_version(reader: &Connection) -> Result<i64> {
-    reader
+fn projection_version(writer: &Connection) -> Result<i64> {
+    writer
         .query_row("PRAGMA data_version", [], |r| r.get(0))
         .map_err(sql_error!())
 }

@@ -1206,11 +1206,16 @@ open or unknown command, running or unknown turn, or live projection protects
 the tree. Each maintenance run streams expired roots in `commands_prune_roots`
 order with its own cursor. It can scan past any number of protected roots.
 
-A writer transaction retires up to 128 command members, deepest first. It
-rechecks complete trees against their membership and protection signals.
-For a partial tree it verifies the reader's SQLite data version under the
-write transaction. A changed snapshot defers that tree to the next sweep.
-After a successful partial batch the next pass resumes at the same root.
+A writer transaction retires up to 128 command members, deepest first.
+The writer rechecks complete trees by ID, parent links and protection signals.
+For a larger tree the reader orders the members once and keeps the remaining
+batches in the run's cursor. Before discovery the sole Store writer starts
+observing changes to command links, turn identities and protection references.
+A change affecting the tree defers its remaining batches to the next sweep.
+Unrelated Store admissions leave the plan valid. A commit outside that writer
+bypasses its temporary triggers, so the writer's own SQLite data version
+guards against using an unobserved snapshot. See [command retention](../../crates/eliot-store/src/retention.rs#L715)
+and [writer validation](../../crates/eliot-store/src/retention.rs#L752).
 A parent losing a child is marked in the transaction, so `command.children`
 reports `history_gap` throughout pruning.
 
