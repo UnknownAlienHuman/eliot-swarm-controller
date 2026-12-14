@@ -156,6 +156,7 @@ fn main() -> ExitCode {
         eliot_plugin_muse::install::discovery(),
         eliot_plugin_opencode::install::discovery(),
         eliot_plugin_antigravity::install::discovery(),
+        eliot_plugin_qwen_code::install::discovery(),
     ]) {
         return report_failure(Failure::new(1, error.to_string()));
     }
@@ -575,6 +576,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 PluginCommand::Muse => {
                     eliot_daemon::run_detached_runtime(eliot_plugin_muse::run_attached_muse).await
                 }
+                PluginCommand::QwenCode => {
+                    eliot_daemon::run_detached_runtime(
+                        eliot_plugin_qwen_code::run_attached_qwen_code,
+                    )
+                    .await
+                }
                 _ => return Err(Failure::new(1, "This harness has no detached Runtime")),
             };
             return result
@@ -614,6 +621,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
         }
         PluginCommand::Antigravity => {
             eliot_plugin_antigravity::run()
+                .await
+                .map_err(|error| Failure::new(1, error.to_string()))?;
+            Ok(0)
+        }
+        PluginCommand::QwenCode => {
+            eliot_plugin_qwen_code::run()
                 .await
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)

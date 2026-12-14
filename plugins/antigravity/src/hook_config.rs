@@ -3,7 +3,7 @@
 
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_plugin::{
-    acp::{hooks, vendor::OwnedNativeConfig},
+    acp::{env::without_verbatim_prefix, hooks, vendor::OwnedNativeConfig},
     skill,
 };
 use std::{
@@ -289,32 +289,6 @@ pub(crate) fn stage_hook_config(
         skill_files,
         skill_dirs: vec![skill_dir, skills_dir],
     })))
-}
-
-/// Strip the Windows verbatim path prefix (`\\?\`, including the long-UNC
-/// `\\?\UNC\` form) so a canonicalized directory can be handed to native
-/// tooling that builds `file://` URLs from its roots: AGY 1.5.3 rejects the
-/// escaped `?` and drops the whole root, with its hooks, without firing.
-/// The stripped path names the identical directory on Windows; elsewhere,
-/// and for non-UTF-8 paths, this is the identity.
-pub(crate) fn without_verbatim_prefix(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let Some(text) = path.as_os_str().to_str() else {
-            return path.to_owned();
-        };
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(plain) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(plain);
-        }
-        path.to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_owned()
-    }
 }
 
 fn hook_command(helper: &Path) -> Result<String> {

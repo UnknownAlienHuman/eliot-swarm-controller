@@ -34,6 +34,7 @@ pub const SUPPORTED_HARNESSES: &[&str] = &[
     "opencode",
     "antigravity",
     "copilot",
+    "qwen-code",
 ];
 
 /// How `configure` switches the live native session before Store records an overlay.

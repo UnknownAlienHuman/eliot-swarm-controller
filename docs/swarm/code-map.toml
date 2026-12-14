@@ -7965,3 +7965,75 @@ target = "plugins/antigravity.md"
 take = "Stage and remove the per-generation Antigravity hook-discovery root with its hooks.json and bundled skill."
 why = "Stage and remove the per-generation Antigravity hook-discovery root with its hooks.json and bundled skill."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-plugin/src/acp/probe.rs"
+fate = "keep"
+stage = 12
+target = "plugins/acp.md"
+take = "Negotiate a pinned ACP executable's Task route capabilities and run bounded read-only ACP exchanges without a session."
+why = "Negotiate a pinned ACP executable's Task route capabilities and run bounded read-only ACP exchanges without a session."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-plugin/src/acp/mcp.rs"
+fate = "keep"
+stage = 12
+target = "plugins/acp.md"
+take = "Build the scoped eliot-swarm MCP server entry offered in ACP session setup."
+why = "Build the scoped eliot-swarm MCP server entry offered in ACP session setup."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-plugin/src/acp/env.rs"
+fate = "keep"
+stage = 12
+target = "plugins/acp.md"
+take = "Build child environments for ACP launches and bounded read-only native commands."
+why = "Build child environments for ACP launches and bounded read-only native commands."
+src = "checked"
+
+[[entry]]
+path = "plugins/qwen-code/src/lib.rs"
+fate = "keep"
+stage = 12
+target = "plugins/qwen-code.md"
+take = "Export the Qwen Code entry points on the shared ACP driver."
+why = "Export the Qwen Code entry points on the shared ACP driver."
+src = "checked"
+
+[[entry]]
+path = "plugins/qwen-code/src/capabilities.rs"
+fate = "keep"
+stage = 12
+target = "plugins/qwen-code.md"
+take = "Declare Qwen Code launch policy and Runtime capabilities."
+why = "Declare Qwen Code launch policy and Runtime capabilities."
+src = "checked"
+
+[[entry]]
+path = "plugins/qwen-code/src/install.rs"
+fate = "keep"
+stage = 12
+target = "plugins/qwen-code.md"
+take = "Discover the JavaScript runtime and cli-entry.js of an installed Qwen Code and probe its ACP Task capabilities."
+why = "Discover the JavaScript runtime and cli-entry.js of an installed Qwen Code and probe its ACP Task capabilities."
+src = "checked"
+
+[[entry]]
+path = "plugins/qwen-code/src/profile.rs"
+fate = "keep"
+stage = 12
+target = "plugins/qwen-code.md"
+take = "Freeze the Qwen Code launch plan, check the opened ACP session and resolve configure targets."
+why = "Freeze the Qwen Code launch plan, check the opened ACP session and resolve configure targets."
+src = "checked"
+
+[[entry]]
+path = "plugins/qwen-code/src/vendor.rs"
+fate = "keep"
+stage = 12
+target = "plugins/qwen-code.md"
+take = "The Qwen Code ACP vendor: names, option ids and the provider model catalogue."
+why = "The Qwen Code ACP vendor: names, option ids and the provider model catalogue."
+src = "checked"

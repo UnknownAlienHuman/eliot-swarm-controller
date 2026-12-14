@@ -12,6 +12,7 @@
 
 ## Контракт API
 
+- One ACP v1 driver serves every ACP harness: `eliot_plugin::acp` (session setup and resume, ordered prompt fences, permission bridge, cancel, configure, Task source, host RPC, capability probe). A harness contributes only an `AcpVendor`: names, its launch plan, option ids, optional command hooks and read-only side commands. Vendors: [Antigravity](antigravity.md), [Qwen Code](qwen-code.md).
 - describe сообщает фактическую версию ACP и только объявленные сервером возможности: resume, loadSession, hooks/steer, если они реально доступны.
 - start создаёт ACP session и возвращает session_id. Первый durable Envelope становится session/prompt.
 - Базовый ACP v1 не задаёт универсального steer для работающего хода. Vendor может поддерживать такой ввод отдельным соглашением: Antigravity документирует повторный prompt во время работы. Это возможность его адаптера, которую нельзя автоматически объявлять для любого ACP peer.

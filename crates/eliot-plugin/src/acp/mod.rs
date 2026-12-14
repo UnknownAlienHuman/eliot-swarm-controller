@@ -2,10 +2,13 @@
 //! child, and the one ACP driver every ACP harness runs. A harness supplies
 //! only its [`vendor::AcpVendor`].
 
+pub mod env;
 mod events;
 mod frames;
 pub mod hooks;
 pub mod host;
+pub mod mcp;
+pub mod probe;
 mod session;
 mod task;
 mod updates;
@@ -240,6 +243,9 @@ pub struct InitializeResult {
     pub protocol_version: u64,
     #[serde(default, rename = "agentCapabilities")]
     pub agent_capabilities: Value,
+    /// `agentInfo` (`name`, `title`, `version`), when the agent reports it.
+    #[serde(default, rename = "agentInfo")]
+    pub agent_info: Option<Value>,
 }
 
 impl InitializeResult {

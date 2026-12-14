@@ -37,6 +37,10 @@ pub fn register_harness_capabilities() -> eliot_core::Result<()> {
             eliot_plugin_antigravity::capabilities::declaration(),
         ),
         ("copilot", eliot_plugin_copilot::capabilities::declaration()),
+        (
+            "qwen-code",
+            eliot_plugin_qwen_code::capabilities::declaration(),
+        ),
     ])
 }
 

@@ -1,0 +1,28 @@
+# Qwen Code adapter
+
+**Why.** A local harness for Qwen Code, the second vendor of the shared ACP v1 driver. Its priority route is a local model served by Basalt through Qwen Code's own OpenAI-compatible provider settings.
+
+**Owns.** The Qwen Code vendor description: install discovery of the JavaScript runtime and `cli-entry.js`, the frozen launch plan, the session check, configure targets and the provider model catalogue. Session setup, prompts, cancel, permissions, Task receipts and recovery belong to the shared driver in [acp.md](acp.md).
+
+**Input/output.** The common commands in [README.md](README.md). Launch is `<runtime> <cli-entry.js> --acp`; Runtime kind = local.
+
+## Contract
+
+- Install. Qwen Code ships no native executable. Swarm pins its JavaScript runtime (`node` or `bun`) as `cmd` and passes `cli-entry.js` as the first argument; no shell or `.cmd` shim takes part. Discovery order: the standalone layout (also bundled by Qwen Code Desktop) `<root>/node/node(.exe)` beside `<root>/lib/cli-entry.js`, found from PATH `qwen` shims, `QWEN_INSTALL_ROOT`, `%LOCALAPPDATA%\qwen-code` and `%LOCALAPPDATA%\Qwen Code Desktop\runtime\qwen-code`; then the npm package beside a PATH shim, run by the `node` on PATH (a runtime Qwen Code does not own). The route version is the `version` of the `@qwen-code/qwen-code` `package.json` beside the entry. A profile `cmd` that names `qwen`, `qwen.cmd` or a `.js` file is refused.
+- Native identity: `(qwen-home:<QWEN_HOME or ~/.qwen>, exact ACP sessionId)`. Resume refuses a session from another native home.
+- Task launch adds `--chat-recording`, so the same native session can be resumed after stop or a daemon restart. An ordinary chat keeps the owner's recording setting.
+- MCP. Session setup offers the scoped `eliot-swarm` stdio entry. `mcp = "minimal"` adds `--allowed-mcp-server-names` for `eliot-swarm` and each allow-list name; `inherit` adds nothing.
+- Selectors. `model` values pass verbatim as Qwen Code advertises them (for example `qwen4-local(openai)`): a Qwen model is a provider, protocol and base URL, so no suffix is parsed. Effort is the `reasoning_effort` option; a value the selected model does not advertise is refused before any write. `mode` is one of `plan`, `default`, `auto-edit`, `auto`, `yolo`; `auto` is Qwen Code's own classifier, not `auto-edit`.
+- Model catalogue: `qwen/status/workspace/providers` in a bounded reader process, without a session.
+- Owner rules are delivered as the first input. Steer, hooks, native delete and quota readback are not declared: the shared driver answers agent-to-client requests other than permission with `-32601`, which Qwen Code treats as unsupported.
+
+## Not yet in this adapter
+
+- Steer through `craft/drainMidTurnQueue` with a native transcript receipt (`mid_turn_user_message`).
+- Commandless turns from `_qwencode/start_turn` and `_qwencode/end_turn`.
+- Native session delete: `deleteSession` only reaches sessions of the process's own project directory.
+- A check that `initialize.agentInfo.version` matches the qualified package version; the effective readiness reports it as `native_version`.
+
+**Depends on.** [acp.md](acp.md), [runtime.md](../runtime.md), [security.md](../security.md).
+
+**Stage.** [Stage 12](../../backlog.md#этап-12-вторая-волна-эксплуатация-и-сокращение).

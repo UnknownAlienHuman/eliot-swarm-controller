@@ -8,16 +8,15 @@ use crate::ANTIGRAVITY_MODES;
 use eliot_core::{Error, Result, SecretPolicy, TaskAttemptStartParams};
 use eliot_plugin::{
     AgentStartParams,
-    native_cli::{WORKER_SWARM_MCP_SERVER_NAME, require_agent_mcp_root, worker_swarm_mcp_args},
     native_transport::NativeLaunch,
     session::{
-        TargetEnvironment, agent_resume_subject, optional_profile_text, target_environment,
-        validate_source_plan,
+        agent_resume_subject, optional_profile_text, target_environment, validate_source_plan,
     },
 };
 use serde_json::{Value, json};
 
-use crate::{hook_config::without_verbatim_prefix, profile_config::ANTIGRAVITY_EFFORTS};
+use crate::profile_config::ANTIGRAVITY_EFFORTS;
+use eliot_plugin::acp::env::without_verbatim_prefix;
 use eliot_plugin::acp::{
     InitializeResult, SessionResult,
     vendor::{AcpPlan, ConfigureTarget, OwnedNativeConfig},
@@ -39,167 +38,12 @@ pub(crate) struct Plan {
     pub scope: String,
     pub resume: Option<String>,
     pub hook_discovery: PathBuf,
-    pub swarm_mcp: SwarmMcp,
+    pub swarm_mcp: eliot_plugin::acp::mcp::SwarmMcp,
     pub mcp_policy: eliot_core::McpPolicy,
     pub mcp_allow: Vec<String>,
     pub mcp_root: Option<PathBuf>,
     mode: Option<String>,
     skip_permissions: bool,
-}
-
-/// Agent-scoped swarm MCP server offered to one Antigravity session through
-/// the ACP `session/new` / `session/load` `mcpServers` entries (official ACP
-/// v1 schema `schema/v1/schema.json`: stdio entries carry name, command,
-/// args and env, all required, and every Agent MUST support stdio).
-/// The command is the current Eliot executable with the Agent-bound data
-/// root; `--require-agent` enforces the scoped Agent identity and never
-/// falls back to Owner auth. The ACP stdio entry carries that identity in its
-/// per-session `env` list, so shell tools do not inherit it.
-pub(crate) struct SwarmMcp {
-    name: String,
-    command: PathBuf,
-    data_dir: PathBuf,
-    environment: Vec<(OsString, OsString)>,
-    task_attempt: bool,
-}
-
-impl SwarmMcp {
-    fn require(
-        environment: &[(OsString, OsString)],
-        agent_id: &str,
-        generation: i64,
-    ) -> Result<Self> {
-        let data_dir = require_agent_mcp_root(
-            environment,
-            agent_id,
-            generation,
-            "Antigravity MCP requires the matching inherited Agent generation identity",
-            "Antigravity MCP requires the Agent-bound Eliot data root",
-        )?;
-        let command = std::env::current_exe().map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                "could not locate the current Eliot executable for Antigravity MCP",
-            )
-        })?;
-        if !command.is_absolute() || !command.is_file() {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "the current Eliot executable for Antigravity MCP is unavailable",
-            ));
-        }
-        Ok(Self {
-            name: WORKER_SWARM_MCP_SERVER_NAME.to_owned(),
-            command,
-            data_dir,
-            environment: environment.to_vec(),
-            task_attempt: false,
-        })
-    }
-
-    fn for_task(params: &TaskAttemptStartParams) -> Result<Self> {
-        let data_dir = PathBuf::from(&params.task_data_root);
-        if !data_dir.is_absolute() || !data_dir.is_dir() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity Task MCP requires the Attempt data root",
-            ));
-        }
-        let command = std::env::current_exe().map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                "could not locate Eliot for Antigravity Task MCP",
-            )
-        })?;
-        Ok(Self {
-            name: WORKER_SWARM_MCP_SERVER_NAME.to_owned(),
-            command,
-            data_dir,
-            environment: [
-                ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
-                ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
-                ("ELIOT_TASK_ID", params.scope.task.as_str()),
-                ("ELIOT_TASK_ATTEMPT_ID", params.scope.attempt_id.as_str()),
-                ("ELIOT_TASK_OP_ID", params.scope.op_id.as_str()),
-            ]
-            .into_iter()
-            .map(|(name, value)| (name.into(), value.into()))
-            .collect(),
-            task_attempt: true,
-        })
-    }
-
-    /// The exact ACP `McpServer` stdio entry for `session/new` / `session/load`.
-    fn entry(&self) -> Result<Value> {
-        let command = self.command.to_str().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "Antigravity MCP executable path is not UTF-8",
-            )
-        })?;
-        let data_dir = self.data_dir.to_str().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "Antigravity MCP data-root path is not UTF-8",
-            )
-        })?;
-        let mut args = worker_swarm_mcp_args(data_dir);
-        if self.task_attempt {
-            args[3] = "--require-attempt".to_owned();
-        }
-        Ok(json!({
-            "name": self.name,
-            "command": command,
-            "args": args,
-            "env": self.environment.iter().map(|(name, value)| json!({
-                "name": name.to_string_lossy(),
-                "value": value.to_string_lossy(),
-            })).collect::<Vec<_>>(),
-        }))
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn prepend_system32_to_path(environment: &mut Vec<(OsString, OsString)>) -> Result<()> {
-    let system_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Antigravity Windows system root is unavailable",
-            )
-        })?;
-    let system32 = PathBuf::from(system_root).join("System32");
-    if !system32.is_absolute() || !system32.is_dir() {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "Antigravity Windows System32 directory is unavailable",
-        ));
-    }
-
-    let path_index = environment
-        .iter()
-        .position(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case("PATH"));
-    let existing_path = match path_index {
-        Some(index) => Some(environment[index].1.clone()),
-        None => std::env::var_os("PATH"),
-    };
-    let mut path_entries = vec![system32];
-    if let Some(existing_path) = existing_path.filter(|path| !path.is_empty()) {
-        path_entries.extend(std::env::split_paths(&existing_path));
-    }
-    let path = std::env::join_paths(path_entries).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "Antigravity Windows child PATH is invalid",
-        )
-    })?;
-    if let Some(index) = path_index {
-        environment[index].1 = path;
-    } else {
-        environment.push((OsString::from("PATH"), path));
-    }
-    Ok(())
 }
 
 impl Plan {
@@ -329,13 +173,13 @@ impl Plan {
         #[cfg(windows)]
         let environment = {
             let mut environment = environment;
-            prepend_system32_to_path(&mut environment.variables)?;
+            eliot_plugin::acp::env::prepend_system32_to_path(&mut environment.variables)?;
             environment
         };
         let mut secrets = environment.secrets;
         let swarm_mcp = if let Some(task) = task {
             secrets.push(task.task_credential.clone());
-            SwarmMcp::for_task(task)?
+            eliot_plugin::acp::mcp::SwarmMcp::for_task(task)?
         } else {
             let mcp_environment = eliot_plugin::session::agent_mcp_environment(
                 params.mcp_environment.as_ref(),
@@ -346,7 +190,7 @@ impl Plan {
                 "Antigravity",
             )?;
             secrets.extend(mcp_environment.secrets.iter().cloned());
-            SwarmMcp::require(
+            eliot_plugin::acp::mcp::SwarmMcp::require(
                 &mcp_environment.variables,
                 &params.agent_id,
                 params.generation,
@@ -910,51 +754,6 @@ pub(crate) fn translate_model(model: &str) -> (String, Option<String>) {
         }
     }
     (model.to_owned(), None)
-}
-
-/// Build the child environment for the read-only `model.list` catalogue
-/// probe: the same construction as the launch path (`target_environment`
-/// over the frozen `pass_env` names plus the Windows `System32` prepend),
-/// resolved from the plugin's own minimal process environment. Agent
-/// identity is never added here: discovery carries no Agent credentials, and
-/// frozen `pass_env` names in Eliot's reserved namespace are refused rather
-/// than leaked into the child.
-pub(crate) fn reader_environment(snapshot: &Value) -> Result<TargetEnvironment> {
-    let mut object = serde_json::Map::new();
-    if let Some(names) = snapshot.get("pass_env").and_then(Value::as_array) {
-        for name in names.iter().filter_map(Value::as_str) {
-            if name
-                .get(..6)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ELIOT_"))
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "discovery cannot receive reserved ELIOT_* environment names",
-                ));
-            }
-            if let Some(value) = std::env::var_os(name) {
-                let value = value.into_string().map_err(|_| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "Antigravity model.list environment is not valid Unicode",
-                    )
-                })?;
-                object.insert(name.to_owned(), Value::String(value));
-            }
-        }
-    }
-    #[cfg_attr(
-        not(windows),
-        allow(unused_mut, reason = "only Windows prepends System32 to PATH")
-    )]
-    let mut environment = target_environment(
-        Some(&Value::Object(object)),
-        snapshot.get("pass_env"),
-        "Antigravity",
-    )?;
-    #[cfg(windows)]
-    prepend_system32_to_path(&mut environment.variables)?;
-    Ok(environment)
 }
 
 fn native_args(skip_permissions: bool, hook_discovery_dir: &Path) -> Vec<OsString> {

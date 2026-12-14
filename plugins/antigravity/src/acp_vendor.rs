@@ -150,7 +150,7 @@ fn owner_rules_session_meta(
 }
 
 fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
-    let root = crate::hook_config::without_verbatim_prefix(input.root);
+    let root = eliot_plugin::acp::env::without_verbatim_prefix(input.root);
     let plan = match input.task {
         Some(task) => crate::profile::Plan::for_task(
             input.params,
@@ -187,7 +187,7 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
             &snapshot,
             "Antigravity model.list requires a frozen native cmd",
         )?;
-        let environment = crate::profile::reader_environment(&snapshot)?;
+        let environment = eliot_plugin::acp::env::reader_environment(&snapshot)?;
         // The catalogue errors are static typed strings (stderr is discarded),
         // so there is no native text to redact.
         let models = crate::native::run_models(
@@ -226,7 +226,7 @@ fn native_delete(
             &params.profile,
             "Antigravity native.delete requires a frozen native cmd",
         )?;
-        let environment = crate::profile::reader_environment(&params.profile)?;
+        let environment = eliot_plugin::acp::env::reader_environment(&params.profile)?;
         crate::native::run_conversation_clean(
             std::ffi::OsStr::new(program),
             &environment.variables,
@@ -267,6 +267,7 @@ mod owner_rules_extension_tests {
         let mut init = InitializeResult {
             protocol_version: 1,
             agent_capabilities: json!({}),
+            agent_info: None,
         };
         assert_eq!(owner_rules_session_meta(&init, None).unwrap(), None);
         assert_eq!(
