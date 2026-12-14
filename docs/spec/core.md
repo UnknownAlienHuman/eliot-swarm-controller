@@ -1201,36 +1201,41 @@ Do not discard native deduplication bindings while an accepted replay/recovery p
 still refer to them. Preserve each source's latest committed batch ACK/digest, cursor,
 gap and handoff ACK even when ordinary event rows expire.
 
-Retain parent/child command sets while required by open work or the supported history
-window; prune the set transactionally, children before parent, so callers never see a
-partly pruned expansion. Keep any set containing accepted, queued, dispatched or unknown
-work. Keep the first Owner message for each Agent tree root and chat, including its
+Evaluate the entire command tree on a projection reader. Any recent member,
+open or unknown command, running or unknown turn, or live projection protects
+the tree. Each maintenance run streams expired roots in `commands_prune_roots`
+order with its own cursor. It can scan past any number of protected roots.
+
+A writer transaction retires up to 128 command members, deepest first. It
+rechecks complete trees against their membership and protection signals.
+For a partial tree it verifies the reader's SQLite data version under the
+write transaction. A changed snapshot defers that tree to the next sweep.
+After a successful partial batch the next pass resumes at the same root.
+A parent losing a child is marked in the transaction, so `command.children`
+reports `history_gap` throughout pruning.
+
+Keep the first Owner message for each Agent tree root and chat, including its
 command row and stored input. Pin the launch with text, or the first admitted Owner
 SEND when there is no such launch, in the same transaction as admission. The pin
 survives generation changes and archival. Upgrades pin the oldest eligible message
-still retained. When only the first-message pin remains, detach the pinned rows and
-prune the other members in the same transaction. A surviving parent whose expansion
-expired reports `history_gap` for `command.children`.
+still retained. Detach pinned inputs as their expansion expires.
 `agent.get` and `swarm show` expose the full message under the existing command read
 scope with the same native-value redaction as observation pages. The bounded preview
 used by the desktop header follows Agent list scope.
-Each pass resumes a persistent keyset cursor past the last examined expired
-root (wrapping only once the eligible set is exhausted) instead of restarting at
-the oldest root, and examines at most a bounded number of candidates per pass;
-each candidate walks one bounded breadth-first subtree over the
-`commands_prune_roots` index with a per-parent limit, skipping kept or oversize
-sets in place, so no pass revisits every kept root, rewinds the root index, or
-materializes an oversize tree into an automatic index before the outer limit.
-A pass deletes at most 128 commands and 128 writes. A command set larger than
-128 is kept intact. Retain command bindings/results in `commands` and other mutation bindings/results
-in `writes` for at least the supported retry window plus the allowed clock-skew
-margin. Cleanup must not make an accepted id look new or replay an external effect.
-[Receipt retention](../../crates/eliot-store/src/retention.rs#L1355) still pins
-legacy round reservations with a stored `Running` outcome. Age cannot establish
-the outcome of an interrupted check. The deletion query excludes these pins
-before paging. Completed receipts use the usual retention window. The historical
-read path does not execute or replay a round.
-Once a complete expansion is gone, `command.children` returns `history_gap`.
+
+Retain command bindings in `commands` and mutation receipts in `writes` through
+the retry window plus clock skew. [Receipt admission](../../crates/eliot-store/src/store/receipts.rs)
+records the effect ID. Each unread delivery belongs to its admission ID.
+Schema 216 backfills existing links and records unsettled receipt-only work,
+including unknown restores and running legacy rounds. [Retention](../../crates/eliot-store/src/retention.rs)
+excludes unresolved effects before selecting up to 128 writes per transaction.
+Cleanup jobs start their receipt window at terminal settlement, including
+after native recovery. Item progress leaves the settlement clock unchanged.
+An immutable `owner.decide.bulk` receipt expires from admission. Expiry also
+removes its unfinished ID from `owner_decision_batches`. Each decision keeps
+its own effect link for readback after batch expiry.
+A deleted receipt advances the expiry fence in the same transaction. Cleanup
+must never make an accepted ID look new or replay an external effect.
 
 The sweep prunes delivered completion digests seven days after `delivered_at`
 and acknowledged mail seven days after `read_at`, oldest first in both cases.

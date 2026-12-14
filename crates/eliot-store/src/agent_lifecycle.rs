@@ -575,8 +575,14 @@ impl Store {
             cleanup: cleanup::AgentDeleteCleanup::freeze(plan)?,
         };
         let result = encode_json(&agent_delete_pending_value(&binding))?;
-        insert_write_tx(&tx, id, "owner", "agent.delete", &digest, &result, now)?;
-        let attempt = if let Some(request) = binding.cleanup.into_request() {
+        let request = binding.cleanup.into_request();
+        let effect = WriteEffect {
+            id,
+            effect_id: request.as_ref().map_or(id, |r| r.id.as_str()),
+            settled_at: None,
+        };
+        insert_effect_write_tx(&tx, effect, "owner", "agent.delete", &digest, &result, now)?;
+        let attempt = if let Some(request) = request {
             request.validate()?;
             validate_external_call_id(&tx, &request.id, now)?;
             if write_exists(&tx, &request.id)? || command_binding(&tx, &request.id)?.is_some() {

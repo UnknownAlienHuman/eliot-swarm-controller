@@ -170,6 +170,7 @@ pub(crate) async fn run_epochs(
 ) -> Result<RetentionReport> {
     let mut total = RetentionReport::default();
     let mut remaining = retention.clone();
+    let mut cursor = None;
     loop {
         // Shutdown is checked at the top of every epoch, so a signal
         // arriving during the inter-epoch yield below still stops the
@@ -178,21 +179,22 @@ pub(crate) async fn run_epochs(
             return Ok(total);
         }
         let epoch_start = std::time::Instant::now();
-        let mut report = match run_once(store, readers, &mut remaining, policy, now).await {
-            Ok(report) => report,
-            Err(error) => {
-                logging::record(
-                    policy,
-                    "daemon.retention_failed",
-                    &[
-                        ("producer", "daemon.retention"),
-                        ("method", "retention.run"),
-                    ],
-                    Some(&error),
-                );
-                return Err(error);
-            }
-        };
+        let mut report =
+            match run_once(store, readers, &mut remaining, &mut cursor, policy, now).await {
+                Ok(report) => report,
+                Err(error) => {
+                    logging::record(
+                        policy,
+                        "daemon.retention_failed",
+                        &[
+                            ("producer", "daemon.retention"),
+                            ("method", "retention.run"),
+                        ],
+                        Some(&error),
+                    );
+                    return Err(error);
+                }
+            };
         let rows = report.rows_deleted();
         let path = data_root.join("eliot.db");
         let queued_at = std::time::Instant::now();
@@ -287,6 +289,7 @@ async fn run_once(
     store: &crate::rpc_latency::StoreLock,
     readers: &Arc<ProjectionReaders>,
     retention: &mut RetentionConfig,
+    cursor: &mut Option<(i64, String)>,
     policy: &SecretPolicy,
     now: i64,
 ) -> Result<RetentionReport> {
@@ -295,14 +298,15 @@ async fn run_once(
     let start = Instant::now();
     let mut total = RetentionReport::default();
     loop {
-        let commands = if let Some(days) = retention.commands_days {
-            let cursor = store.lock().await.command_retention_cursor();
-            Some(
-                crate::common::read_snapshot(readers, move |reader| {
-                    reader.discover_command_retention(cursor, days, now)
-                })
-                .await?,
-            )
+        let mut commands = if let Some(days) = retention.commands_days {
+            let readers = Arc::clone(readers);
+            let start = cursor.take();
+            let plan = tokio::task::spawn_blocking(move || {
+                readers.discover_command_retention(start, days, now)
+            })
+            .await
+            .map_err(|error| maintenance_join_error("command retention", &error))??;
+            Some(plan)
         } else {
             None
         };
@@ -312,7 +316,7 @@ async fn run_once(
         let pass = guard.prune_retention(
             Some(retention.events_retention_seconds()),
             retention.processes_seconds,
-            commands,
+            commands.as_mut(),
             retention.mail_days,
             now,
         );
@@ -328,10 +332,10 @@ async fn run_once(
             ],
         );
         let pass = pass?;
+        *cursor = commands.and_then(eliot_store::CommandRetention::into_next_cursor);
         total.accumulate(pass);
-        // A page of protected roots can still precede expired commands. Once
-        // exhausted, avoid wrapping that scan while other cursors catch up.
-        if !pass.command_scan_more && pass.commands_deleted == 0 {
+        // Other retention classes can require more passes after the root scan ends.
+        if !pass.command_scan_more {
             retention.commands_days = None;
         }
         if pass.rows_deleted() == 0

@@ -227,7 +227,17 @@ impl Store {
             }
         }
         validate_external_call_id(&tx, id, now)?;
-        insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)?;
+        let pending = match method {
+            "cleanup.apply_all" => result["state"] == "running",
+            "goal.round" => result["outcome"] == "Running",
+            _ => false,
+        };
+        let effect = WriteEffect {
+            id,
+            effect_id: id,
+            settled_at: (!pending).then_some(now),
+        };
+        insert_effect_write_tx(&tx, effect, principal, method, &digest, &result_json, now)?;
         if principal == "owner" && method == crate::owner_decisions::BATCH_METHOD {
             crate::owner_decisions::enqueue_batch_tx(&tx, id)?;
         }
@@ -274,14 +284,52 @@ pub(crate) fn insert_write_tx(
     result_json: &str,
     now: i64,
 ) -> Result<()> {
-    validate_mutation_admission(tx, id)?;
-    insert_write_receipt_tx(tx, id, principal, method, digest, result_json, now)
+    insert_effect_write_tx(
+        tx,
+        WriteEffect::direct(id, now),
+        principal,
+        method,
+        digest,
+        result_json,
+        now,
+    )
+}
+
+/// A receipt can name a different operation, or be the sole record of
+/// an in-flight effect. Only the effect owner can settle the latter.
+pub(crate) struct WriteEffect<'a> {
+    pub id: &'a str,
+    pub effect_id: &'a str,
+    pub settled_at: Option<i64>,
+}
+
+impl<'a> WriteEffect<'a> {
+    pub(crate) fn direct(id: &'a str, now: i64) -> Self {
+        Self {
+            id,
+            effect_id: id,
+            settled_at: Some(now),
+        }
+    }
+}
+
+pub(crate) fn insert_effect_write_tx(
+    tx: &Transaction<'_>,
+    effect: WriteEffect<'_>,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    result_json: &str,
+    now: i64,
+) -> Result<()> {
+    validate_mutation_admission(tx, effect.id)?;
+    insert_write_receipt_tx(tx, effect, principal, method, digest, result_json, now)
 }
 
 /// Persist a receipt for an ID already admitted by the caller's transaction.
 pub(crate) fn insert_write_receipt_tx(
     tx: &Transaction<'_>,
-    id: &str,
+    effect: WriteEffect<'_>,
     principal: &str,
     method: &str,
     digest: &[u8],
@@ -289,9 +337,9 @@ pub(crate) fn insert_write_receipt_tx(
     now: i64,
 ) -> Result<()> {
     db!(tx.execute(
-        "INSERT INTO writes(id, principal, method, payload_digest, result, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, principal, method, digest, result_json, now],
+        "INSERT INTO writes(id, principal, method, payload_digest, result, created_at, effect_id, settled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![effect.id, principal, method, digest, result_json, now, effect.effect_id, effect.settled_at],
     ));
     Ok(())
 }
@@ -308,7 +356,7 @@ pub(crate) fn settle_agent_delete_write(
     receipt: AgentDeleteWriteResult<'_>,
 ) -> rusqlite::Result<usize> {
     tx.execute(
-        "UPDATE writes SET result=?1
+        "UPDATE writes SET result=?1, settled_at=created_at, effect_id=id
                  WHERE id=?2 AND principal='owner' AND method='agent.delete'
                    AND payload_digest=?3 AND result=?4",
         params![
@@ -325,8 +373,8 @@ pub(crate) fn retain_deleted_command_write_tombstones(
     created_at: i64,
 ) -> rusqlite::Result<usize> {
     tx.execute(
-        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at)
-         SELECT c.id,c.principal,c.method,c.payload_digest,'{}',?1
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at,effect_id,settled_at)
+         SELECT c.id,c.principal,c.method,c.payload_digest,'{}',?1,c.id,?1
          FROM deleted_commands d JOIN commands c ON c.id=d.id
          WHERE NOT EXISTS (SELECT 1 FROM writes w WHERE w.id=c.id)",
         [created_at],
@@ -340,7 +388,7 @@ pub(crate) fn interrupt_running_bulk_cleanup_writes(
     tx.execute(
         "UPDATE writes
              SET result=json_set(result, '$.state', 'interrupted',
-                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1)
+                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1), settled_at=?1
              WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
         [finished_at],
     )
@@ -351,6 +399,7 @@ pub(crate) struct CleanupWriteResult<'a> {
     pub(crate) principal: &'a str,
     pub(crate) method: &'a str,
     pub(crate) result_json: &'a str,
+    pub(crate) finished_at: Option<i64>,
 }
 
 pub(crate) fn record_cleanup_write_result(
@@ -358,12 +407,14 @@ pub(crate) fn record_cleanup_write_result(
     receipt: CleanupWriteResult<'_>,
 ) -> rusqlite::Result<usize> {
     tx.execute(
-        "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
+        "UPDATE writes SET result=?1, settled_at=COALESCE(?5,settled_at)
+         WHERE id=?2 AND principal=?3 AND method=?4",
         params![
             receipt.result_json,
             receipt.id,
             receipt.principal,
-            receipt.method
+            receipt.method,
+            receipt.finished_at
         ],
     )
 }
@@ -424,7 +475,7 @@ pub(crate) fn record_launch_intent_write_result(
         // prepared binding from the command inserted in this transaction.
         tx.execute(
             "UPDATE writes AS w SET method=c.method, payload_digest=c.payload_digest,
-                    result=?2, created_at=c.created_at
+                    result=?2, created_at=c.created_at, settled_at=c.created_at
              FROM commands AS c
              WHERE w.id=?1 AND w.method=?3 AND c.id=w.id AND c.principal=w.principal
                AND c.method=?4 AND c.verb='launch'",
@@ -432,8 +483,8 @@ pub(crate) fn record_launch_intent_write_result(
         )
     } else {
         tx.execute(
-            "UPDATE writes SET result=?2 WHERE id=?1",
-            params![view.id, result],
+            "UPDATE writes SET result=?2, effect_id=COALESCE(?3,id) WHERE id=?1",
+            params![view.id, result, view.command_id],
         )
     }
     .map_err(sql_error!())?;
@@ -506,7 +557,7 @@ pub(crate) fn settle_var_write_tx(
 ) -> Result<()> {
     let changed = tx
         .execute(
-            "UPDATE writes SET method=?2, result=?3, created_at=?4
+            "UPDATE writes SET method=?2, result=?3, created_at=?4, settled_at=?4
          WHERE id=?1 AND method='var.set.pending'",
             params![id, method, result, now],
         )
@@ -532,7 +583,7 @@ pub(crate) fn delete_expired_writes(
     tx.execute(
         &format!(
             "DELETE FROM writes WHERE id IN ({})",
-            retention::prune_write_select(tx, "cleanup_plans")?
+            retention::prune_write_select("cleanup_plans")
         ),
         rusqlite::named_params! {
             ":write_cutoff": batch.cutoff,

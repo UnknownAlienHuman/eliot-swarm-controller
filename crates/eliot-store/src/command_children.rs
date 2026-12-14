@@ -1,8 +1,8 @@
 //! Bounded child-set readback for retained command expansions.
 //!
-//! Owning contract: `command.children` in docs/spec/api.md. Retention prunes
-//! parent/child sets atomically (docs/spec/core.md#retention). A first-message
-//! parent whose expansion expired reports a gap.
+//! Owning contract: `command.children` in docs/spec/api.md. Retention marks
+//! the parent as soon as any child expires (docs/spec/core.md#retention).
+//! Such a parent reports a gap even between batches.
 //! The caller loads the parent and authorizes it (same as `command.get`)
 //! before paging, so cursor membership is never checked for an unauthorized
 //! caller. An absent parent id whose ULID time is older than the retry window

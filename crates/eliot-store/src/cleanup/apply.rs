@@ -190,14 +190,18 @@ impl Store {
         self.ensure_writer_healthy()?;
         let mut result = serde_json::to_value(result)
             .map_err(|_| Error::new(ErrorCode::Internal, "cleanup receipt cannot encode"))?;
-        if let Some(finished_at) = finished_at {
+        // Preserve the bulk receipt shape. The settlement clock is written
+        // separately for both job types, independent of the response JSON.
+        if method == "cleanup.apply_all"
+            && let Some(finished_at) = finished_at
+        {
             result["finished_at"] = Value::from(finished_at);
         }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        update_cleanup_result(&tx, principal, id, method, &result)?;
+        update_cleanup_result(&tx, principal, id, method, &result, finished_at)?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -526,7 +530,8 @@ pub(super) fn update_cleanup_receipt(
     request: &CleanupApplyRequest,
     response: &CleanupApplyResponse,
 ) -> Result<()> {
-    update_cleanup_result(tx, principal, &request.id, "cleanup.apply", response)
+    // An item outcome is progress, not the end of the enclosing job.
+    update_cleanup_result(tx, principal, &request.id, "cleanup.apply", response, None)
 }
 
 fn update_cleanup_result(
@@ -535,6 +540,7 @@ fn update_cleanup_result(
     id: &str,
     method: &str,
     response: &impl serde::Serialize,
+    finished_at: Option<i64>,
 ) -> Result<()> {
     let changed = record_cleanup_write_result(
         tx,
@@ -543,6 +549,7 @@ fn update_cleanup_result(
             id,
             principal,
             method,
+            finished_at,
         },
     )
     .map_err(sql_error!())?;

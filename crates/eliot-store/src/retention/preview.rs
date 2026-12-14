@@ -37,7 +37,7 @@ impl Store {
         let mut rows = vec![
             events,
             processes(db, cutoffs.processes)?,
-            commands(db, cutoffs.commands, self.has_first_owner_message)?,
+            commands(db, cutoffs.commands)?,
         ];
         let plan_cutoff = cleanup_metadata_cutoff(now);
         let expiring_plans = format!(
@@ -87,7 +87,7 @@ impl Store {
                 "writes",
                 "mutation receipts",
                 write_ledger,
-                &prune_write_select(db, &kept_plans)?,
+                &prune_write_select(&kept_plans),
                 named_params! {
                     ":write_cutoff": cutoff,
                     ":write_limit": ALL_ROWS,
@@ -107,18 +107,19 @@ impl Store {
                 ),
                 named_params! {":write_cutoff": cutoff},
             )?;
-            let kept = old - write_row.would_delete - separate;
+            let unresolved_commands = count(
+                db,
+                "SELECT COUNT(*) FROM writes w WHERE w.created_at<=:write_cutoff
+                 AND EXISTS (SELECT 1 FROM commands c WHERE c.id=w.effect_id
+                   AND c.state IN ('accepted','queued','dispatched','unknown'))",
+                named_params! {":write_cutoff": cutoff},
+            )?;
+            let kept = old - write_row.would_delete - separate - unresolved_commands;
             protect(&mut write_row, "live_receipt", kept);
             protect(
                 &mut write_row,
                 "unresolved_command_effect",
-                count(
-                    db,
-                    "SELECT COUNT(*) FROM writes w WHERE w.created_at<=:write_cutoff
-                     AND EXISTS (SELECT 1 FROM commands c WHERE c.id=w.id
-                       AND c.state IN ('accepted','queued','dispatched','unknown'))",
-                    named_params! {":write_cutoff": cutoff},
-                )?,
+                unresolved_commands,
             );
             protect(&mut write_row, "separate_inference_policy", separate);
             rows.push(write_row);
@@ -232,7 +233,7 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             blocker: None,
         },
     };
-    let kind = prunable_event_kind(db)?;
+    let kind = prunable_event_kind();
     let prunable = prunable_event_predicate(&kind);
     let (prefix_deleted, projected): (i64, i64) = db
         .query_row(
@@ -352,11 +353,7 @@ fn processes(db: &Connection, cutoff: Option<i64>) -> Result<RetentionPreviewRow
     Ok(result)
 }
 
-fn commands(
-    db: &Connection,
-    cutoff: Option<i64>,
-    has_first_owner_message: bool,
-) -> Result<RetentionPreviewRow> {
+fn commands(db: &Connection, cutoff: Option<i64>) -> Result<RetentionPreviewRow> {
     let Some(cutoff) = cutoff else {
         return summary(
             db,
@@ -372,34 +369,20 @@ fn commands(
     let mut select = db
         .prepare(PRUNE_COMMAND_CANDIDATES_FIRST)
         .map_err(sql_error!())?;
-    let mut roots = select
-        .query(params![cutoff, ALL_ROWS])
-        .map_err(sql_error!())?;
+    let mut roots = select.query([cutoff]).map_err(sql_error!())?;
     while let Some(root) = roots.next().map_err(sql_error!())? {
         let root: String = root.get(0).map_err(sql_error!())?;
-        if let Some(members) =
-            bounded_command_set(db, &root, has_first_owner_message, MAX_SET_MEMBERS)?
-        {
-            if let Some(reason) = command_set_protection(&members, cutoff) {
-                *kept.entry(reason.to_owned()).or_insert(0) += members.len() as i64;
-            } else {
-                for member in members {
-                    if member.first_owner_message_ref {
-                        *kept.entry("first_owner_message".to_owned()).or_insert(0) += 1;
-                    } else {
-                        deleted.insert(member.id);
-                    }
+        let members = subtree_members(db, &root)?;
+        if let Some(reason) = command_set_protection(&members, cutoff) {
+            *kept.entry(reason.to_owned()).or_insert(0) += members.len() as i64;
+        } else {
+            for member in members {
+                if member.first_owner_message_ref {
+                    *kept.entry("first_owner_message".to_owned()).or_insert(0) += 1;
+                } else {
+                    deleted.insert(member.id);
                 }
             }
-        } else {
-            let members = count(
-                db,
-                "WITH RECURSIVE tree(id) AS (
-                SELECT ?1 UNION SELECT c.id FROM commands c JOIN tree t ON c.parent_command=t.id
-            ) SELECT count(*) FROM tree",
-                [root],
-            )?;
-            *kept.entry("whole_set_limit".to_owned()).or_insert(0) += members;
         }
     }
     let mut sql = db
@@ -440,18 +423,7 @@ fn mail(
         "SELECT delivery_id,admitted_at FROM messages WHERE {MAIL_UNREAD} AND NOT ({LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE})"
     );
     let wake_ledger = "SELECT rowid,woken_at FROM attention_wakes";
-    let has_owner_wait_closed: bool = db!(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages')
-                       WHERE name='owner_wait_closed_at')",
-        [],
-        |row| row.get(0),
-    ));
-    let owner_wait_closed = if has_owner_wait_closed {
-        OWNER_WAIT_CLOSED
-    } else {
-        "recipient<>0"
-    };
-    let ack_selected = prune_acknowledged_mail_select(owner_wait_closed);
+    let ack_selected = prune_acknowledged_mail_select();
     let legacy_candidates = legacy_advisory_retention_candidates(false);
     let mut ack = summary(
         db,
@@ -468,7 +440,7 @@ fn mail(
             db,
             &format!(
                 "SELECT count(*) FROM messages WHERE {MAIL_ACKNOWLEDGED} AND read_at<=?1
-                 AND (NOT ({ACK_UNPINNED}) OR NOT ({owner_wait_closed}))"
+                 AND (NOT ({ACK_UNPINNED}) OR NOT ({OWNER_WAIT_CLOSED}))"
             ),
             [delivery_cutoff],
         )?,

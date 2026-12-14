@@ -640,7 +640,18 @@ impl Store {
                 "owner choice exceeds 64 KiB",
             ));
         }
-        insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)?;
+        let effect_id = match &admission {
+            OwnerDecisionAdmission::Action { id, .. } => id,
+            OwnerDecisionAdmission::Snoozed | OwnerDecisionAdmission::Acknowledged { .. } => {
+                &request.id
+            }
+        };
+        let effect = super::WriteEffect {
+            id: &request.id,
+            effect_id,
+            settled_at: Some(now),
+        };
+        super::insert_effect_write_tx(&tx, effect, "owner", METHOD, &digest, &result, now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(admission)
     }

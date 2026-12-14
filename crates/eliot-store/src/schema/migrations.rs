@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_VERDICT_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = WRITE_EFFECT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -110,6 +110,7 @@ const LEGACY_PROJECT_CHECK_EVIDENCE_VERSION: i64 = 212;
 const PUBLICATION_REGISTRATION_VERSION: i64 = 213;
 const ACCOUNT_ADMISSION_VERSION: i64 = 214;
 const PUBLICATION_VERDICT_VERSION: i64 = 215;
+const WRITE_EFFECT_VERSION: i64 = 216;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -647,6 +648,30 @@ impl Store {
             ));
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
+        // Decode old receipt shapes once. Ordinary commands and mail fan-out
+        // share the admission ID. Inference owns its own expiry policy.
+        migrate!(WRITE_EFFECT_VERSION =>
+            "ALTER TABLE writes ADD COLUMN effect_id TEXT;
+             ALTER TABLE writes ADD COLUMN settled_at INTEGER;
+             UPDATE writes SET effect_id=COALESCE(CASE
+                 WHEN method='owner.decide' THEN json_extract(result,'$.Action.id')
+                 WHEN method='launch.enqueue' THEN json_extract(result,'$.command_id')
+                 WHEN method='agent.delete' THEN json_extract(result,'$.__eliot_agent_delete.binding.cleanup.request.id')
+                 END, id),
+               settled_at=CASE
+                 WHEN method='var.set.pending' THEN NULL
+                 WHEN method='goal.round' AND json_extract(result,'$.outcome')='Running' THEN NULL
+                 WHEN method='checkpoint.restore' AND CASE WHEN NOT json_valid(result) THEN 1
+                     ELSE json_type(result)='null' OR json_extract(result,'$.Err.code') IS 'unknown' END THEN NULL
+                 WHEN method='agent.delete' AND json_extract(result,'$.__eliot_agent_delete.state')='pending' THEN NULL
+                 WHEN method='cleanup.apply_all' THEN CASE WHEN json_extract(result,'$.state') IS NOT 'running'
+                     THEN COALESCE(json_extract(result,'$.finished_at'),created_at) END
+                 ELSE created_at END
+               WHERE method NOT LIKE 'inference.%';
+             CREATE INDEX writes_pending_effect ON writes(effect_id) WHERE settled_at IS NULL;
+             CREATE INDEX messages_unread_effect ON messages(substr(delivery_id,1,instr(delivery_id,'/')-1))
+                 WHERE read_at IS NULL;",
+        );
         Ok(())
     }
 

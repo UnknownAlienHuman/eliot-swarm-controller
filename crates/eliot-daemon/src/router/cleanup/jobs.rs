@@ -80,7 +80,7 @@ impl Router {
                 &request.id,
                 APPLY,
                 &response,
-                None,
+                Some(now_ms()),
             );
             router.log_cleanup_error(&request.id, result.and(settle));
         });
@@ -133,7 +133,7 @@ impl Router {
                     &request.id,
                     APPLY,
                     &response,
-                    None,
+                    Some(now_ms()),
                 )
             } else {
                 Ok(())

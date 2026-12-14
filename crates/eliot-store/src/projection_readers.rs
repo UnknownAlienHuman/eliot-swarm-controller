@@ -36,12 +36,38 @@ impl ProjectionReaders {
     }
 
     pub fn read<T>(&self, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let store = self.checkout()?;
+        let result = Self::project(&store, project);
+        if result.is_ok() && !store.is_write_faulted() {
+            self.recycle(store);
+        }
+        result
+    }
+
+    pub fn discover_command_retention(
+        &self,
+        cursor: Option<(i64, String)>,
+        days: i64,
+        now: i64,
+    ) -> Result<CommandRetention> {
+        let store = self.checkout()?;
+        let version = retention::projection_version(&store.connection)?;
+        let mut plan = Self::project(&store, |reader| {
+            reader.discover_command_retention(cursor, days, now)
+        })?;
+        if let Some(store) = plan.finish_discovery(store, version)? {
+            self.recycle(store);
+        }
+        Ok(plan)
+    }
+
+    fn checkout(&self) -> Result<Store> {
         let cached = self
             .idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
-        let store = match cached {
+        Ok(match cached {
             Some(store) => store,
             None => {
                 let mut store = Store::open_read_only(&self.path)?;
@@ -53,7 +79,10 @@ impl ProjectionReaders {
                 store.connection.set_prepared_statement_cache_capacity(128);
                 store
             }
-        };
+        })
+    }
+
+    fn project<T>(store: &Store, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let snapshot = store
             .connection
             .unchecked_transaction()
@@ -68,16 +97,15 @@ impl ProjectionReaders {
         // Source and workspace views repeatedly resolve the same Agent.
         // Reuse that row only inside this read transaction.
         *store.snapshot_agent.borrow_mut() = Some(SnapshotAgentCache::default());
-        let result = project(&store);
+        let result = project(store);
         *store.snapshot_agent.borrow_mut() = None;
         // End the snapshot before returning the connection to the pool.
         // A failed rollback drops the connection rather than reusing it.
         snapshot.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
-        // Only the writer receives recovery probes. Retire a faulted reader
-        // instead of carrying its connection-local fence into the next read.
-        if store.is_write_faulted() {
-            return result;
-        }
+        result
+    }
+
+    fn recycle(&self, store: Store) {
         let mut idle = self
             .idle
             .lock()
@@ -85,6 +113,5 @@ impl ProjectionReaders {
         if idle.len() < 4 {
             idle.push(store);
         }
-        result
     }
 }

@@ -1,4 +1,4 @@
-//! Bounded physical retention: expired event-prefix pruning, atomic
+//! Bounded physical retention: expired event-prefix pruning, leaf-first
 //! command/child-set cleanup, exited child process pruning, and mail pruning
 //! through the one Store writer.
 //!
@@ -53,31 +53,14 @@ const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_
 const RETENTION_BATCH_ENTRIES: i64 = 128;
 /// Incremental auto-vacuum work is page-bounded for fairness with writers.
 const INCREMENTAL_VACUUM_PAGES: i64 = 32;
-/// Traversal backstop for parent/child sets. Parent links are bound once at
-/// admission, so sets are acyclic; reaching this fails the pass loudly rather
-/// than looping.
-const MAX_SET_DEPTH: i64 = 1_000;
-/// Members collected per command set. A set larger than this is kept, not an
-/// error: fan-out is legitimate, while the depth bound above trips only on
-/// corruption. Total deleted commands stay within the retention batch limit.
-const MAX_SET_MEMBERS: usize = RETENTION_BATCH_ENTRIES as usize;
-/// Prunable roots deleted per pass. The candidate sweep skips kept roots in
-/// place and stops here, so kept sets never starve the pass.
-const MAX_PRUNE_ROOTS: usize = 50;
-/// Expired root candidates, oldest first: the first page and the keyed
-/// continuation past the last examined `(created_at, id)`. Both ride the
-/// `commands_prune_roots` partial index and stop at the batch bound, so no
-/// pass scans or materializes the whole expired history to find the next
-/// roots. The continuation uses a single row-value lower bound plus the
-/// cutoff upper bound so SQLite seeks the index instead of rewinding it.
+/// Stream roots in index order. The cursor stays before a partially retired tree.
 const PRUNE_COMMAND_CANDIDATES_FIRST: &str =
     "SELECT id, created_at FROM commands INDEXED BY commands_prune_roots
-             WHERE parent_command IS NULL AND created_at <= ? ORDER BY created_at, id LIMIT ?";
+     WHERE parent_command IS NULL AND created_at <= ?1 ORDER BY created_at, id";
 const PRUNE_COMMAND_CANDIDATES_AFTER: &str =
     "SELECT id, created_at FROM commands INDEXED BY commands_prune_roots
-             WHERE parent_command IS NULL AND created_at <= ?
-               AND (created_at, id) > (?2, ?3)
-             ORDER BY created_at, id LIMIT ?4";
+     WHERE parent_command IS NULL AND created_at <= ?1
+       AND (created_at, id) > (?2, ?3) ORDER BY created_at, id";
 
 /// SQLite storage facts exposed by the daemon retention status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,16 +143,55 @@ impl RetentionReport {
     }
 }
 
-/// Advisory results from one committed snapshot. Only the writer advances
-/// the cursor, and only current rows can authorize deletion.
+/// A private scan cursor belongs to one maintenance run. Overlapping runs
+/// revalidate their own plans and never advance each other's scan.
 pub struct CommandRetention {
     cutoff: i64,
-    start: Option<(i64, String)>,
     next: Option<(i64, String)>,
-    roots: Vec<(String, std::collections::HashSet<String>)>,
+    more: bool,
+    trees: Vec<Vec<SubtreeMember>>,
+    partial_root: Option<(i64, String)>,
+    witness: Option<(Connection, i64)>,
 }
 
+impl CommandRetention {
+    pub fn into_next_cursor(self) -> Option<(i64, String)> {
+        self.next
+    }
+
+    /// Do not make a busy foreground writer invalidate a long scan of
+    /// protected roots. Refresh only the partial tree on a fresh snapshot.
+    pub(crate) fn finish_discovery(
+        &mut self,
+        reader: Store,
+        version: i64,
+    ) -> Result<Option<Store>> {
+        let Some((_, root)) = &self.partial_root else {
+            return Ok(Some(reader));
+        };
+        let current = projection_version(&reader.connection)?;
+        if current != version {
+            let selected = self.trees.last_mut().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "missing partial retention tree")
+            })?;
+            let mut members = subtree_members(&reader.connection, root)?;
+            if !prunable_tree(&members, self.cutoff) {
+                self.next = self.partial_root.take();
+                self.trees.pop();
+                return Ok(Some(reader));
+            }
+            members.sort_unstable_by_key(|m| std::cmp::Reverse(m.depth));
+            members.truncate(selected.len());
+            *selected = members;
+        }
+        self.witness = Some((reader.connection, current));
+        Ok(None)
+    }
+}
+
+#[derive(PartialEq)]
 struct SubtreeMember {
+    parent: Option<String>,
     id: String,
     depth: i64,
     state: String,
@@ -310,8 +332,8 @@ impl Store {
     /// expired contiguous prefix below every live cursor and revisits released
     /// interrupt ACKs already below the replay floor. Exited child rows
     /// use their own shorter cutoff and remain protected while live or while
-    /// their generation holds capacity. Command pruning removes whole closed
-    /// child-sets leaf-first; mail pruning preserves ordinary unread rows and
+    /// their generation holds capacity. Command pruning retires eligible
+    /// trees leaf-first; mail pruning preserves ordinary unread rows and
     /// removes only expired legacy advisory rows for terminal Agents. Event
     /// identities, projections, source recovery state, timers, and the event
     /// allocator are preserved.
@@ -319,7 +341,7 @@ impl Store {
         &mut self,
         events_seconds: Option<i64>,
         processes_seconds: Option<i64>,
-        commands: Option<CommandRetention>,
+        commands: Option<&mut CommandRetention>,
         mail_days: Option<i64>,
         now: i64,
     ) -> Result<RetentionReport> {
@@ -334,22 +356,21 @@ impl Store {
         &mut self,
         events_seconds: Option<i64>,
         processes_seconds: Option<i64>,
-        commands: Option<CommandRetention>,
+        commands: Option<&mut CommandRetention>,
         mail_days: Option<i64>,
         now: i64,
     ) -> Result<RetentionReport> {
         let cutoffs = retention_cutoffs(events_seconds, processes_seconds, None, mail_days, now)?;
+        let (commands_deleted, command_scan_more) = match commands {
+            Some(plan) => self.prune_commands(plan)?,
+            None => (0, false),
+        };
         let (events_deleted, pruned_through) = match cutoffs.events {
             Some(cutoff) => self.prune_events(cutoff)?,
             None => (0, coverage_pruned_through(&self.connection)?),
         };
         let (cleanup_plans_deleted, artifact_tombstones_deleted) =
             self.prune_cleanup_metadata(now)?;
-        let scan_commands = commands.is_some();
-        let commands_deleted = match commands {
-            Some(plan) => self.prune_commands(plan)?,
-            None => 0,
-        };
         let writes_deleted = self.prune_writes(cutoffs.writes)?;
         let mail_deleted = self.prune_mail(cutoffs.deliveries, cutoffs.mail)?;
         let digests_deleted = self.prune_delivered_digests(cutoffs.deliveries)?;
@@ -366,7 +387,7 @@ impl Store {
             events_deleted,
             pruned_through,
             commands_deleted,
-            command_scan_more: scan_commands && self.retention_commands_cursor.is_some(),
+            command_scan_more,
             writes_deleted,
             mail_deleted,
             digests_deleted,
@@ -448,7 +469,7 @@ impl Store {
                     "rule history coverage is absent",
                 )
             })?;
-        let prunable = prunable_event_predicate(&prunable_event_kind(&tx)?);
+        let prunable = prunable_event_predicate(&prunable_event_kind());
         let released = prune_released_events_tx(&tx, pruned_through, cutoff, &prunable)?;
         // Bound the sequence range before applying the age and source pins.
         // A large expired prefix must not be scanned again on every batch.
@@ -511,144 +532,122 @@ impl Store {
         Ok((released + deleted as i64, last_deleted))
     }
 
-    pub fn command_retention_cursor(&self) -> Option<(i64, String)> {
-        self.retention_commands_cursor.clone()
-    }
-
-    /// Scan on a projection reader, resuming at the writer's last examined
-    /// root. Protected and oversized trees never enter the writer's batch.
-    pub fn discover_command_retention(
+    pub(crate) fn discover_command_retention(
         &self,
-        start: Option<(i64, String)>,
+        mut cursor: Option<(i64, String)>,
         days: i64,
         now: i64,
     ) -> Result<CommandRetention> {
-        const CANDIDATE_BATCH: i64 = 64;
-        const MAX_CANDIDATES_EXAMINED: i64 = 256;
         let cutoff = command_cutoff(days, now)?;
-        let mut roots = Vec::new();
-        let mut member_count = 0;
-        let mut examined: i64 = 0;
-        let mut cursor = start.clone();
-        'sweep: loop {
-            let (sql, mut candidate_params): (&str, Vec<rusqlite::types::Value>) = match &cursor {
-                None => (
-                    PRUNE_COMMAND_CANDIDATES_FIRST,
-                    vec![rusqlite::types::Value::from(cutoff)],
-                ),
-                Some((created_at, id)) => (
-                    PRUNE_COMMAND_CANDIDATES_AFTER,
-                    vec![
-                        rusqlite::types::Value::from(cutoff),
-                        rusqlite::types::Value::from(*created_at),
-                        rusqlite::types::Value::from(id.clone()),
-                    ],
-                ),
-            };
-            candidate_params.push(rusqlite::types::Value::from(CANDIDATE_BATCH));
-            let mut statement = self.connection.prepare(sql).map_err(sql_error!())?;
-            let batch: Vec<(String, i64)> = statement
-                .query_map(rusqlite::params_from_iter(candidate_params.iter()), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(sql_error!())?;
-            for (root, root_created) in &batch {
-                if roots.len() >= MAX_PRUNE_ROOTS || examined >= MAX_CANDIDATES_EXAMINED {
-                    break 'sweep;
-                }
-                examined += 1;
-                // Advance the persistent cursor past every examined root so
-                // a budget stop resumes at the first unexamined root instead
-                // of skipping the rest of this batch on the next pass.
-                let previous_cursor = cursor.replace((*root_created, root.clone()));
-                let Some(members) =
-                    prunable_command_set(&self.connection, root, cutoff, MAX_SET_MEMBERS)?
-                else {
-                    continue;
-                };
-                if members.len() + member_count > MAX_SET_MEMBERS {
-                    // This eligible set fits a fresh batch. Revisit it first.
-                    cursor = previous_cursor;
-                    break 'sweep;
-                }
-                member_count += members.len();
-                roots.push((root.clone(), members.into_iter().map(|m| m.id).collect()));
-                if member_count >= MAX_SET_MEMBERS {
-                    break 'sweep;
-                }
-            }
-            if batch.len() < CANDIDATE_BATCH as usize {
-                cursor = None;
-                break;
-            }
+        let mut trees = Vec::new();
+        let mut partial_root = None;
+        let mut remaining = RETENTION_BATCH_ENTRIES as usize;
+        let sql = if cursor.is_some() {
+            PRUNE_COMMAND_CANDIDATES_AFTER
+        } else {
+            PRUNE_COMMAND_CANDIDATES_FIRST
+        };
+        let mut statement = self.connection.prepare_cached(sql).map_err(sql_error!())?;
+        let mut roots = match &cursor {
+            None => statement.query([cutoff]),
+            Some((time, id)) => statement.query(params![cutoff, time, id]),
         }
+        .map_err(sql_error!())?;
+        let more = loop {
+            let Some(row) = roots.next().map_err(sql_error!())? else {
+                cursor = None;
+                break false;
+            };
+            let root: String = row.get(0).map_err(sql_error!())?;
+            let created = row.get(1).map_err(sql_error!())?;
+            let mut members = subtree_members(&self.connection, &root)?;
+            if prunable_tree(&members, cutoff) {
+                // Keep the whole-tree decision, but only send one transaction
+                // of deepest members to the writer. Revisit the same root next.
+                members.sort_unstable_by_key(|m| std::cmp::Reverse(m.depth));
+                if members.len() > remaining {
+                    partial_root = Some((created, root));
+                    members.truncate(remaining);
+                    trees.push(members);
+                    break true;
+                }
+                remaining -= members.len();
+                trees.push(members);
+            }
+            cursor = Some((created, root));
+            if remaining == 0 {
+                break true;
+            }
+        };
         Ok(CommandRetention {
             cutoff,
-            start,
             next: cursor,
-            roots,
+            more,
+            trees,
+            partial_root,
+            witness: None,
         })
     }
 
-    fn prune_commands(&mut self, plan: CommandRetention) -> Result<i64> {
-        // Periodic maintenance and maintenance.run can overlap. A losing
-        // scan must neither rewind the cursor nor skip another scan's work.
-        if self.retention_commands_cursor != plan.start {
-            return Ok(0);
-        }
-        if plan.roots.is_empty() {
-            self.retention_commands_cursor = plan.next;
-            return Ok(0);
+    fn prune_commands(&mut self, plan: &mut CommandRetention) -> Result<(i64, bool)> {
+        if plan.trees.is_empty() {
+            return Ok((0, plan.more));
         }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let mut doomed = Vec::new();
-        for (root, expected) in plan.roots {
-            let still_root: bool = db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND parent_command IS NULL)",
-                [&root],
-                |row| row.get(0)
-            ));
-            if !still_root {
+        let mut doomed: Vec<&SubtreeMember> = Vec::new();
+        for (index, expected) in plan.trees.iter().enumerate() {
+            if index + 1 == plan.trees.len() && plan.partial_root.is_some() {
+                // Rewalking an unbounded tree here would defeat snapshot
+                // discovery. Check the same connection after its read ended,
+                // with IMMEDIATE excluding further commits. A stale tree waits
+                // for the next sweep without starving later roots.
+                let Some((reader, version)) = &plan.witness else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "missing retention snapshot",
+                    ));
+                };
+                if database_file(reader)? != database_file(&tx)? {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "retention plan belongs to another Store",
+                    ));
+                }
+                if projection_version(reader)? != *version {
+                    plan.next = plan.partial_root.clone();
+                    continue;
+                }
+            } else if !tree_unchanged(&tx, expected)? {
                 continue;
             }
-            // Bound even a growing tree by its share of the original batch.
-            // Recompute depth, first-message references and every keep signal.
-            if let Some(members) = prunable_command_set(&tx, &root, plan.cutoff, expected.len())?
-                && members.len() == expected.len()
-                && members.iter().all(|m| expected.contains(&m.id))
-            {
-                doomed.extend(members);
-            }
+            doomed.extend(expected);
         }
-        doomed.sort_by_key(|member| std::cmp::Reverse(member.depth));
-        // Preserve the input rows and retire the expansion before deleting its other members.
-        detach_first_message_commands(
+        retire_command_links(
             &tx,
-            doomed
-                .iter()
-                .filter(|member| member.first_owner_message_ref)
-                .map(|member| member.id.as_str()),
+            doomed.iter().map(|m| {
+                (
+                    m.parent.as_deref(),
+                    m.first_owner_message_ref.then_some(m.id.as_str()),
+                )
+            }),
         )
         .map_err(sql_error!())?;
         let deleted = delete_commands_tx(
             &tx,
             doomed
                 .iter()
-                .filter(|member| !member.first_owner_message_ref)
-                .map(|member| member.id.as_str()),
+                .filter(|m| !m.first_owner_message_ref)
+                .map(|m| m.id.as_str()),
         )
         .map_err(sql_error!())?;
         if deleted > 0 {
             advance_external_call_id_fence_tx(&tx, plan.cutoff).map_err(sql_error!())?;
         }
         commit_transaction(tx, &self.write_faulted)?;
-        self.retention_commands_cursor = plan.next;
-        Ok(deleted)
+        Ok((deleted, plan.more))
     }
 
     fn prune_writes(&mut self, cutoff: i64) -> Result<i64> {
@@ -840,33 +839,9 @@ fn legacy_advisory_retention_candidates(bounded: bool) -> String {
     )
 }
 
-fn prunable_command_set(
-    connection: &Connection,
-    root: &str,
-    cutoff: i64,
-    limit: usize,
-) -> Result<Option<Vec<SubtreeMember>>> {
-    Ok(
-        bounded_command_set(connection, root, true, limit)?.filter(|members| {
-            command_set_protection(members, cutoff).is_none()
-                && members.iter().any(|member| !member.first_owner_message_ref)
-        }),
-    )
-}
-
-fn bounded_command_set(
-    connection: &Connection,
-    root: &str,
-    has_first_owner_message: bool,
-    limit: usize,
-) -> Result<Option<Vec<SubtreeMember>>> {
-    match subtree_members_tx(connection, root, has_first_owner_message, limit) {
-        Ok((members, false)) => Ok(Some(members)),
-        Ok((_, true)) => Ok(None),
-        // Preserve a set past the traversal bound without failing the pass.
-        Err(error) if error.code == ErrorCode::SourceIntegrity => Ok(None),
-        Err(error) => Err(error),
-    }
+fn prunable_tree(members: &[SubtreeMember], cutoff: i64) -> bool {
+    command_set_protection(members, cutoff).is_none()
+        && members.iter().any(|m| !m.first_owner_message_ref)
 }
 
 fn command_set_protection(members: &[SubtreeMember], cutoff: i64) -> Option<&'static str> {
@@ -903,12 +878,8 @@ struct EventPruneBoundary {
     blocker: Option<&'static str>,
 }
 
-fn prunable_event_kind(db: &Connection) -> Result<String> {
-    // Older read-only Stores lack done_seq. Keep unprojected executor facts.
-    if !has_retention_table(db, "check_runs")? {
-        return Ok(PRUNABLE_EVENT_KIND.to_owned());
-    }
-    Ok(format!(
+fn prunable_event_kind() -> String {
+    format!(
         "{PRUNABLE_EVENT_KIND} AND NOT (kind='task.done_submitted' AND EXISTS (
             SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id')
               AND t.done_seq=events.seq AND t.status NOT IN ('done','cancelled')
@@ -917,7 +888,7 @@ fn prunable_event_kind(db: &Connection) -> Result<String> {
             SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id') AND t.status IN ('claimed','running')
               AND t.current_attempt_id=json_extract(events.data,'$.scope.attempt_id') AND t.rev=json_extract(events.data,'$.scope.rev')
         ))"
-    ))
+    )
 }
 
 fn prunable_event_predicate(kind: &str) -> String {
@@ -934,11 +905,7 @@ fn released_event_predicate(prunable: &str) -> String {
 }
 
 fn released_event_end(db: &Connection, pruned_through: i64) -> Result<i64> {
-    let trigger: Option<i64> = if has_retention_table(db, "trigger_checkpoints")? {
-        db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)))
-    } else {
-        None
-    };
+    let trigger: Option<i64> = db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
     Ok(trigger.unwrap_or(pruned_through).min(pruned_through))
 }
 
@@ -1002,7 +969,7 @@ fn event_prune_end(
         end = pin;
         blocker = Some("source");
     }
-    if has_retention_table(tx, "trigger_checkpoints")? {
+    {
         let trigger_pin: Option<i64> = db!(tx.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
         if let Some(pin) = trigger_pin.filter(|pin| *pin < end) {
             end = pin;
@@ -1055,13 +1022,7 @@ fn event_prune_end(
         end = pinned - 1;
         blocker = Some("source");
     }
-    // Older read-only Stores may not have a Task done cursor yet.
-    let has_task_checks: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='check_runs' AND type='table')",
-        [],
-        |row| row.get(0),
-    ));
-    if has_task_checks {
+    {
         // A pause can park the Attempt while its accepted result still awaits verification.
         let sql = format!(
             "SELECT MIN(e.seq) {}
@@ -1129,88 +1090,17 @@ pub(crate) fn coverage_pruned_through(connection: &Connection) -> Result<i64> {
         })
 }
 
-/// Every member of one command set with its keep signals. The caller deletes
-/// the set only when no member asks to be kept. Collection stops past
-/// `MAX_SET_MEMBERS` rows and reports truncation so the caller keeps the set:
-/// an oversize set is never partly pruned. Ids are collected breadth-first in
-/// Rust with a per-parent `LIMIT` bounded by the remaining budget, so an
-/// oversize tree never materializes a recursive result into an automatic
-/// index before the outer `LIMIT` applies; the detail fetch below then runs
-/// over at most `MAX_SET_MEMBERS + 1` ids.
-fn subtree_members_tx(
-    connection: &Connection,
-    root: &str,
-    has_first_owner_message: bool,
-    limit: usize,
-) -> Result<(Vec<SubtreeMember>, bool)> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    let cap = limit + 1;
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut depth_of: HashMap<String, i64> = HashMap::new();
-    let mut frontier: VecDeque<String> = VecDeque::new();
-    visited.insert(root.to_owned());
-    depth_of.insert(root.to_owned(), 0);
-    frontier.push_back(root.to_owned());
-    let mut truncated = false;
-    let mut statement = connection
-        .prepare_cached("SELECT id FROM commands WHERE parent_command = ?1 LIMIT ?2")
-        .map_err(sql_error!())?;
-    while let Some(parent) = frontier.pop_front() {
-        let depth = depth_of[&parent];
-        if depth >= MAX_SET_DEPTH {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "command set exceeds its traversal bound",
-            ));
-        }
-        let remaining = cap.saturating_sub(visited.len());
-        if remaining == 0 {
-            truncated = true;
-            break;
-        }
-        // One bounded child page per parent: an oversize fan-out reports
-        // truncation without fetching the whole child list.
-        let rows = statement
-            .query_map(params![parent, (remaining as i64) + 1], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(sql_error!())?;
-        let mut children = Vec::new();
-        for row in rows {
-            children.push(row.map_err(sql_error!())?);
-        }
-        if children.len() > remaining {
-            truncated = true;
-            break;
-        }
-        for child in children {
-            if visited.insert(child.clone()) {
-                depth_of.insert(child.clone(), depth + 1);
-                frontier.push_back(child);
-            }
-        }
-        if visited.len() > cap {
-            truncated = true;
-            break;
-        }
-    }
-    if truncated || visited.len() > limit {
-        return Ok((Vec::new(), true));
-    }
-    let depth_of_snapshot = depth_of;
-    let ids: Vec<String> = visited.into_iter().collect();
-    if ids.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let first_message = if has_first_owner_message {
-        "EXISTS(SELECT 1 FROM agents a WHERE a.first_owner_command = c.id)"
-    } else {
-        "0"
-    };
+/// The anchor must still be a root. Each row has one parent, so a cycle
+/// cannot be reachable from a root. No depth or host-parameter limit applies.
+fn command_tree_query() -> String {
     let task_authority_arg = core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG;
-    let sql = format!(
-        "SELECT c.id, 0, c.state, c.created_at,
+    format!(
+        "WITH RECURSIVE tree(id,depth) AS (
+             SELECT id,0 FROM commands WHERE id=?1 AND parent_command IS NULL
+             UNION ALL
+             SELECT c.id,t.depth+1 FROM tree t JOIN commands c ON c.parent_command=t.id
+         )
+         SELECT c.id, tree.depth, c.state, c.created_at,
                 (
                     SELECT state FROM turns t
                     WHERE t.agent = c.target AND t.generation = c.generation
@@ -1241,42 +1131,65 @@ fn subtree_members_tx(
                       AND json_extract(g.state, '$.last_continuation_command_id') = c.id
                 ),
                 EXISTS(SELECT 1 FROM agent_config a WHERE a.command_id = c.id),
-                {first_message}
-         FROM commands c WHERE c.id IN ({placeholders})"
-    );
-    let mut statement = connection.prepare(&sql).map_err(sql_error!())?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-            Ok(SubtreeMember {
-                id: row.get(0)?,
-                depth: row.get(1)?,
-                state: row.get(2)?,
-                created_at: row.get(3)?,
-                turn_state: row.get(4)?,
-                workspace_ref: row.get(5)?,
-                probe_ref: row.get(6)?,
-                goal_ref: row.get(7)?,
-                config_ref: row.get(8)?,
-                first_owner_message_ref: row.get(9)?,
-            })
-        })
+                EXISTS(SELECT 1 FROM agents a WHERE a.first_owner_command = c.id),
+                c.parent_command
+         FROM tree JOIN commands c ON c.id=tree.id"
+    )
+}
+
+fn subtree_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubtreeMember> {
+    Ok(SubtreeMember {
+        id: row.get(0)?,
+        depth: row.get(1)?,
+        state: row.get(2)?,
+        created_at: row.get(3)?,
+        turn_state: row.get(4)?,
+        workspace_ref: row.get(5)?,
+        probe_ref: row.get(6)?,
+        goal_ref: row.get(7)?,
+        config_ref: row.get(8)?,
+        first_owner_message_ref: row.get(9)?,
+        parent: row.get(10)?,
+    })
+}
+
+fn subtree_members(db: &Connection, root: &str) -> Result<Vec<SubtreeMember>> {
+    db.prepare_cached(&command_tree_query())
+        .map_err(sql_error!())?
+        .query_map([root], subtree_member)
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sql_error!())
+}
+
+fn tree_unchanged(db: &Connection, expected: &[SubtreeMember]) -> Result<bool> {
+    let Some(root) = expected.last() else {
+        return Ok(false);
+    };
+    let mut statement = db
+        .prepare_cached(&command_tree_query())
         .map_err(sql_error!())?;
-    let mut members = Vec::new();
-    for row in rows {
-        members.push(row.map_err(sql_error!())?);
+    let mut rows = statement.query([&root.id]).map_err(sql_error!())?;
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let member = subtree_member(row).map_err(sql_error!())?;
+        if count == expected.len() || !expected.contains(&member) {
+            return Ok(false);
+        }
+        count += 1;
     }
-    // BFS depths are exact for a parent-linked tree; reuse them for the
-    // leaf-first delete ordering below.
-    for member in &mut members {
-        member.depth = depth_of_snapshot.get(&member.id).copied().unwrap_or(0);
-    }
-    if members.iter().any(|member| member.depth >= MAX_SET_DEPTH) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "command set exceeds its traversal bound",
-        ));
-    }
-    Ok((members, false))
+    Ok(count == expected.len())
+}
+
+fn database_file(db: &Connection) -> Result<String> {
+    db.query_row("PRAGMA database_list", [], |row| row.get(2))
+        .map_err(sql_error!())
+}
+
+pub(crate) fn projection_version(reader: &Connection) -> Result<i64> {
+    reader
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .map_err(sql_error!())
 }
 
 /// The shared leaf-first physical command cleanup for retention and explicit Agent deletion.
@@ -1320,7 +1233,7 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
 }
 
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
-const WRITE_INCLUDED: &str = "method NOT LIKE 'inference.%' AND method <> 'var.set.pending'";
+const WRITE_INCLUDED: &str = "effect_id IS NOT NULL";
 
 // The original writer stored JSON null before applying. A missing intent
 // cannot supply a checkout for this receipt or turn it into a known failure.
@@ -1343,167 +1256,34 @@ pub(super) fn restore_needs_refs(db: &Connection) -> Result<bool> {
     .map_err(sql_error!())
 }
 
-fn has_retention_table(connection: &Connection, table: &str) -> Result<bool> {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
-            [table],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
-}
-
-pub(super) fn prune_write_select(db: &Connection, plans: &str) -> Result<String> {
-    let trigger_pin = if has_retention_table(db, "trigger_checkpoints")? {
-        "AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)"
-    } else {
-        ""
-    };
-    // A retained restore intent still owns its original receipt, even though
-    // fresh checkpoint restore requests are no longer admitted.
-    let restore_pin = if has_retention_table(db, "checkpoint_restore_intents")? {
-        "AND NOT EXISTS (SELECT 1 FROM checkpoint_restore_intents r WHERE r.id = writes.id)"
-    } else {
-        ""
-    };
-    // An owner.decide write is the only link from the caller's decision
-    // to the generated action ID. Keep it while that action is unresolved.
-    let task_pin = if has_retention_table(db, "task_admissions")? {
-        "OR EXISTS (
-            SELECT 1 FROM task_admissions a
-            WHERE a.id=json_extract(writes.result,'$.Action.id')
-              AND (a.control_record IS NOT NULL OR EXISTS (
-                  SELECT 1 FROM tasks t WHERE t.id=a.task_id AND (
-                      t.pending_edit_id=a.id OR EXISTS (
-                          SELECT 1 FROM json_each(t.pending) p
-                          WHERE p.type='object' AND json_extract(p.value,'$.id')=a.id
-                      )
-                  )
-              ))
-        )"
-    } else {
-        ""
-    };
-    Ok(format!(
-        "SELECT id FROM writes WHERE {WRITE_AGE}
-               AND {WRITE_INCLUDED}
-               AND NOT ({UNKNOWN_RESTORE})
-               AND NOT EXISTS (SELECT 1 FROM launch_intents q WHERE q.id = writes.id)
-               {trigger_pin}
-               {restore_pin}
-               AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
-                               AND c.state IN ('accepted','queued','dispatched','unknown'))
-               AND NOT (method='owner.decide' AND (
-                   EXISTS (SELECT 1 FROM commands c WHERE c.id=json_extract(writes.result,'$.Action.id')
-                           AND c.state IN ('accepted','queued','dispatched','unknown'))
-                   {task_pin}
-               ))
-               AND NOT (method = 'mail.send' AND EXISTS (
-                   SELECT 1 FROM messages m WHERE m.read_at IS NULL
-                   AND m.delivery_id IN (writes.id, CASE WHEN writes.principal='trigger'
-                       THEN json_extract(writes.result,'$.deliveries[0].delivery_id') END)
-               ))
-               AND NOT (method = 'goal.round'
-                        AND json_extract(result, '$.outcome') IS 'Running')
-               AND NOT (method = 'agent.delete'
-                        AND json_extract(result,'$.__eliot_agent_delete.state') IS 'pending')
-               AND NOT (method = 'cleanup.apply' AND (
-                   EXISTS(SELECT 1 FROM {plans} p WHERE p.apply_id=writes.id)
-                   OR id IN (
-                       SELECT json_extract(result,'$.__eliot_agent_delete.binding.cleanup.request.id')
-                       FROM writes WHERE method='agent.delete'
-                         AND json_extract(result,'$.__eliot_agent_delete.state')='pending'
-                         AND json_type(result,'$.__eliot_agent_delete.binding.cleanup.request.id')='text'
-                   )
-               ))
-               AND NOT (method = 'cleanup.apply_all' AND (
-                   json_extract(result, '$.state') IS 'running'
-                   OR COALESCE(json_extract(result, '$.finished_at'), created_at) > :write_cutoff
-               ))
-             ORDER BY created_at, id LIMIT :write_limit"
-    ))
-}
-
-#[cfg(test)]
-mod legacy_restore_receipt_tests {
-    use super::*;
-
-    #[test]
-    fn prune_keeps_inherited_restore_receipts_and_deletes_only_unpinned_writes() {
-        let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON;
-             CREATE TABLE writes(
-                 id TEXT PRIMARY KEY NOT NULL,
-                 principal TEXT,
-                 method TEXT NOT NULL,
-                 result TEXT,
-                 created_at INTEGER NOT NULL
-             );
-             CREATE TABLE launch_intents(id TEXT);
-             CREATE TABLE trigger_checkpoints(pending_id TEXT);
-             CREATE TABLE commands(id TEXT, state TEXT);
-             CREATE TABLE messages(delivery_id TEXT, read_at INTEGER);
-             CREATE TABLE cleanup_plans(apply_id TEXT);
-             CREATE TABLE checkpoint_restore_intents(
-                 id TEXT PRIMARY KEY NOT NULL REFERENCES writes(id),
-                 workspace TEXT NOT NULL UNIQUE,
-                 common_dir TEXT NOT NULL,
-                 writer_boot TEXT,
-                 applying INTEGER NOT NULL DEFAULT 0,
-                 writer_identity TEXT
-             );
-             INSERT INTO writes(id,method,result,created_at) VALUES
-                ('restore-pending','checkpoint.restore',NULL,0),
-                ('restore-finished','checkpoint.restore','{}',0),
-                ('ordinary','example','{}',0);
-             INSERT INTO checkpoint_restore_intents(id,workspace,common_dir,applying)
-             VALUES ('restore-pending','workspace-a','git-a',0),
-                    ('restore-finished','workspace-b','git-b',1);",
-        )
-        .unwrap();
-
-        let preview = |db: &Connection| {
-            let sql = prune_write_select(db, "cleanup_plans").unwrap();
-            db.prepare(&sql)
-                .unwrap()
-                .query_map(
-                    rusqlite::named_params! {":write_cutoff": 1, ":write_limit": 10},
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        assert_eq!(preview(&db), ["ordinary"]);
-        let tx = db.transaction().unwrap();
-        assert_eq!(
-            delete_expired_writes(
-                &tx,
-                WriteRetentionBatch {
-                    cutoff: 1,
-                    limit: 10,
-                },
-            )
-            .unwrap(),
-            1
-        );
-        tx.commit().unwrap();
-        assert!(preview(&db).is_empty());
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM checkpoint_restore_intents r
-                 JOIN writes w ON r.id=w.id",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            2
-        );
-
-        // Even without the legacy table a pending receipt stays unscoped Unknown.
-        db.execute_batch("DROP TABLE checkpoint_restore_intents;")
-            .unwrap();
-        assert_eq!(preview(&db), ["restore-finished"]);
-    }
+/// Each effect owner exposes the IDs it still needs. A delivery group uses
+/// the admission prefix of every recipient's delivery, including trigger mail.
+/// An unfinished outer receipt also protects its nested operation.
+pub(super) fn prune_write_select(plans: &str) -> String {
+    format!(
+        "SELECT id FROM writes WHERE {WRITE_AGE} AND {WRITE_INCLUDED}
+           AND settled_at <= :write_cutoff
+           AND NOT EXISTS (
+               SELECT 1 FROM commands c WHERE c.id=writes.effect_id
+                 AND c.state IN ('accepted','queued','dispatched','unknown')
+               UNION ALL SELECT 1 FROM launch_intents WHERE id=writes.effect_id
+               UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
+               UNION ALL SELECT 1 FROM checkpoint_restore_intents WHERE id=writes.effect_id
+               UNION ALL SELECT 1 FROM messages WHERE read_at IS NULL
+                 AND (delivery_id=writes.effect_id OR
+                      substr(delivery_id,1,instr(delivery_id,'/')-1)=writes.effect_id)
+               UNION ALL SELECT 1 FROM {plans} p WHERE p.apply_id=writes.effect_id
+               UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id
+               UNION ALL SELECT 1 FROM task_admissions a WHERE a.id=writes.effect_id
+                 AND (a.control_record IS NOT NULL OR EXISTS (
+                     SELECT 1 FROM tasks t WHERE t.id=a.task_id AND (
+                         t.pending_edit_id=a.id OR EXISTS (
+                             SELECT 1 FROM json_each(t.pending) p
+                             WHERE p.type='object' AND json_extract(p.value,'$.id')=a.id
+                         )
+                     )
+                 ))
+           )
+         ORDER BY created_at, id LIMIT :write_limit"
+    )
 }

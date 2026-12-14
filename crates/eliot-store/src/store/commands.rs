@@ -199,27 +199,24 @@ pub(crate) fn promote_deferred_sends(
         .collect()
 }
 
-pub(crate) fn detach_first_message_commands<'a>(
+/// A partially retired expansion must never look like a complete child page.
+pub(crate) fn retire_command_links<'a>(
     tx: &Transaction<'_>,
-    ids: impl Iterator<Item = &'a str> + Clone,
+    links: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>,
 ) -> rusqlite::Result<()> {
-    let mut pinned = ids.peekable();
-    if pinned.peek().is_none() {
-        return Ok(());
-    }
-    let mut mark = tx.prepare(
-        "UPDATE commands SET children_pruned = 1 WHERE id = ?1
-           AND EXISTS (SELECT 1 FROM commands child WHERE child.parent_command = ?1)",
-    )?;
+    let mut mark =
+        tx.prepare("UPDATE commands SET children_pruned=1 WHERE id=?1 AND children_pruned=0")?;
     let mut detach = tx.prepare(
-        "UPDATE commands SET parent_command = NULL, link_kind = NULL, ordinal = NULL
-         WHERE id = ?1 AND parent_command IS NOT NULL",
+        "UPDATE commands SET parent_command=NULL, link_kind=NULL, ordinal=NULL
+         WHERE id=?1 AND parent_command IS NOT NULL",
     )?;
-    for id in pinned.clone() {
-        mark.execute([id])?;
-    }
-    for id in pinned {
-        detach.execute([id])?;
+    for (parent, pinned) in links {
+        if let Some(parent) = parent {
+            mark.execute([parent])?;
+        }
+        if let Some(id) = pinned {
+            detach.execute([id])?;
+        }
     }
     Ok(())
 }

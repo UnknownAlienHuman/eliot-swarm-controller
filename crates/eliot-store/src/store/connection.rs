@@ -268,11 +268,6 @@ pub struct Store {
     pub(crate) autonomy_cache: RefCell<Option<autonomy::AutonomyCache>>,
     pub(crate) fleet_summaries: RefCell<Option<fleet::FleetSummaries>>,
     pub(crate) snapshot_agent: RefCell<Option<SnapshotAgentCache>>,
-    /// Persistent keyset cursor for retention command pruning: the last
-    /// examined expired root `(created_at, id)`, or `None` at the oldest.
-    /// Successive passes resume here instead of restarting at the oldest
-    /// root, so kept roots are not revisited every pass under the Store lock.
-    pub(crate) retention_commands_cursor: Option<(i64, String)>,
     pub(crate) retention_processes_cursor: Option<(i64, i64)>,
     /// Keyset cursor for bounded scans of legacy unread advisory mail.
     pub(crate) retention_attention_advisory_cursor: Option<(i64, i64)>,
@@ -348,7 +343,6 @@ impl Store {
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
-            retention_commands_cursor: None,
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
             hierarchy_limits: core::api::HierarchyLimits::default(),
@@ -455,7 +449,6 @@ impl Store {
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
-            retention_commands_cursor: None,
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
             git_observed_at: BTreeMap::new(),

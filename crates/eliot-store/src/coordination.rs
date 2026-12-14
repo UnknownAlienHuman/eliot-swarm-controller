@@ -247,11 +247,11 @@ pub(super) const MAIL_ACKNOWLEDGED: &str = "read_at IS NOT NULL";
 const ACK_AGE: &str = "read_at <= ?1";
 pub(super) const ACK_UNPINNED: &str = "inline_ack_pending = 0";
 
-pub(super) fn prune_acknowledged_mail_select(owner_wait_closed: &str) -> String {
+pub(super) fn prune_acknowledged_mail_select() -> String {
     format!(
         "SELECT delivery_id FROM messages
         WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED}
-          AND {owner_wait_closed}
+          AND {OWNER_WAIT_CLOSED}
         ORDER BY read_at, delivery_id LIMIT ?2"
     )
 }
@@ -264,7 +264,7 @@ pub(super) fn delete_acknowledged_messages(
     connection.execute(
         &format!(
             "DELETE FROM messages WHERE delivery_id IN ({})",
-            prune_acknowledged_mail_select(OWNER_WAIT_CLOSED)
+            prune_acknowledged_mail_select()
         ),
         params![delivery_cutoff, page_limit],
     )
@@ -1728,9 +1728,13 @@ impl Store {
                 .map_err(sql_error!())?;
             validate_external_call_id(&tx, &request.id, now)?;
             super::project_assignment::authorize_coordination(&tx, principal, None)?;
-            super::insert_write_tx(
+            super::insert_effect_write_tx(
                 &tx,
-                &request.id,
+                super::WriteEffect {
+                    id: &request.id,
+                    effect_id: &request.id,
+                    settled_at: None,
+                },
                 principal,
                 super::PENDING_VAR_SET,
                 &prepared.payload_digest,
@@ -3916,5 +3920,13 @@ pub(super) fn retain_write_tx_allow_digest(
             "coordination write result exceeds 64 KiB",
         ));
     }
-    insert_write_receipt_tx(tx, id, principal, method, payload_digest, &result_json, now)
+    insert_write_receipt_tx(
+        tx,
+        super::WriteEffect::direct(id, now),
+        principal,
+        method,
+        payload_digest,
+        &result_json,
+        now,
+    )
 }
