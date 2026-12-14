@@ -6,8 +6,6 @@ const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
 const DIRECTORY_MEASUREMENT_REFRESH: Duration = Duration::from_secs(5 * 60);
 
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
-const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
-const TRANSIENT_SCRATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(in crate::router) struct AutomaticCleanupState {
@@ -684,32 +682,22 @@ impl Router {
         }
         let previous_diagnostic = previous.map(|refusal| refusal.diagnostic);
         let observation = TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
-        let mut attempts = 0;
-        let (outcome, observation) = loop {
-            attempts += 1;
-            let outcome = self
-                .inner
-                .workspaces
-                .reclaim_terminal_scratch(&workspace)
-                .await;
-            // Only the checkout itself is observed for restoration. The frozen
-            // source or its registry can recover without a checkout change.
-            let transient = outcome.as_ref().is_err_and(|error| {
-                error.code == ErrorCode::Unavailable
-                    && observation.root_stamp != Err(std::io::ErrorKind::NotFound)
-            });
-            if !transient || attempts > TRANSIENT_SCRATCH_RETRIES {
-                break (outcome, (!transient).then_some(observation));
-            }
-            tokio::time::sleep_until(Instant::now() + TRANSIENT_SCRATCH_RETRY_DELAY).await;
-        };
-        match outcome {
+        match self
+            .inner
+            .workspaces
+            .reclaim_terminal_scratch(&workspace)
+            .await
+        {
             Ok(Some(_)) => {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
                 state.terminal_scratch_done.insert(key);
             }
             Ok(None) => {}
             Err(error) => {
+                // The frozen source can recover without a checkout change.
+                // Retry on the next sweep unless the checkout itself is missing.
+                let transient = error.code == ErrorCode::Unavailable
+                    && observation.root_stamp != Err(std::io::ErrorKind::NotFound);
                 let diagnostic = (
                     error.code.clone(),
                     Sha256::digest(error.message.as_bytes()).into(),
@@ -723,7 +711,7 @@ impl Router {
                         key,
                         TerminalScratchRefusal {
                             seen: true,
-                            observation,
+                            observation: (!transient).then_some(observation),
                             diagnostic,
                         },
                     );

@@ -142,8 +142,9 @@ struct RetirementReceipt {
 #[derive(Default)]
 pub(crate) struct RuntimeRetention {
     after: Option<String>,
+    // Only repeated failures create an Owner wait. Never gate a sweep on this set.
     #[cfg(windows)]
-    deferred: BTreeMap<String, Instant>,
+    temp_failures: BTreeSet<String>,
 }
 
 pub(crate) fn sweep_runtime_retention(
@@ -164,6 +165,15 @@ pub(crate) fn sweep_runtime_retention(
     // Discovery only selects candidates. Recheck custody under a fresh transition
     // lock for each unit, leaving the operator free between removals.
     let entries = retention_entries(&plugins, retention.after.as_deref())?;
+    #[cfg(windows)]
+    sweep_runtime_temps(
+        root,
+        &plugins,
+        store,
+        entries.temps,
+        &mut retention.temp_failures,
+        policy,
+    );
     if let Some((name, last_part)) = entries.journal {
         if let Err(error) = settle_journal_retention(
             root,
@@ -188,15 +198,6 @@ pub(crate) fn sweep_runtime_retention(
     } else {
         retention.after = None;
     }
-    #[cfg(windows)]
-    sweep_runtime_temps(
-        root,
-        &plugins,
-        store,
-        entries.temps,
-        &mut retention.deferred,
-        policy,
-    );
     Ok(())
 }
 
@@ -206,34 +207,28 @@ fn sweep_runtime_temps(
     plugins: &Path,
     store: &StoreHandle,
     mut temps: BTreeSet<String>,
-    deferred: &mut BTreeMap<String, Instant>,
+    previous_failures: &mut BTreeSet<String>,
     policy: &eliot_core::SecretPolicy,
 ) {
-    // Event wakes can come faster than the periodic sweep. Visit fresh records
-    // first and retry each surviving failure at most once per minute.
-    let mut retries = Vec::new();
-    deferred.retain(|name, failed_at| {
-        if !temps.remove(name) {
-            return false;
-        }
-        if failed_at.elapsed() >= Duration::from_secs(60) {
-            retries.push(name.clone());
-        }
-        true
-    });
-    for name in temps.into_iter().chain(retries) {
+    temps.retain(|name| {
         let mut observed = None;
-        match settle_runtime_temp(root, plugins, &name, store, &mut observed) {
-            Ok(()) => {
-                deferred.remove(&name);
-            }
-            Err(error) if error.code == ErrorCode::OperatorBusy => break,
-            Err(error) => {
-                let repeated = deferred.insert(name.clone(), Instant::now()).is_some();
-                report_temp_failure(store, policy, &name, observed.as_ref(), &error, repeated);
-            }
-        }
-    }
+        let Err(error) = settle_runtime_temp(root, plugins, name, store, &mut observed) else {
+            return false;
+        };
+        // An operator transition interrupts cleanup without implicating this temp.
+        let interrupted = error.code == ErrorCode::OperatorBusy;
+        let repeated = previous_failures.contains(name);
+        report_temp_failure(
+            store,
+            policy,
+            name,
+            observed.as_ref(),
+            &error,
+            repeated && !interrupted,
+        );
+        repeated || !interrupted
+    });
+    *previous_failures = temps;
 }
 
 #[cfg(windows)]
@@ -305,7 +300,7 @@ fn settle_runtime_temp(
     store: &StoreHandle,
     observed: &mut Option<RuntimeTemp>,
 ) -> Result<()> {
-    // Stop even a run of refused preflights when an update is draining.
+    // Yield to a draining update before opening the temp record.
     drop(lock_retention(root)?);
     let parent = std::sync::Arc::new(crate::platform::script_file::Directory::open(plugins)?);
     let Some((record, bytes)) = read_runtime_temp(&parent, name)? else {
