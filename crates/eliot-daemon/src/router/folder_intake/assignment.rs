@@ -2,7 +2,6 @@
 //! Store records the selected brief with the admitted Task transaction.
 
 use super::Router;
-use crate::fs_invalidation::WorkspaceInvalidation;
 use eliot_core::api::{TaskCreateRequest, TaskDefinition};
 use eliot_core::limits::MAX_EVENT_BYTES;
 use eliot_core::{Error, ErrorCode, Result};
@@ -137,8 +136,9 @@ impl Observations {
 // Only unadmitted names need another proof. Notifications are hints: rebuild
 // after lost coverage, a silent directory change, or a bounded quiet period.
 struct Discovery {
-    watcher: WorkspaceInvalidation,
-    changes: Arc<Mutex<HashSet<String>>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    _watcher: notify::RecommendedWatcher,
+    changes: Arc<Mutex<Option<HashSet<String>>>>,
     scanned: Instant,
     modified: SystemTime,
     pending: Vec<String>,
@@ -147,36 +147,35 @@ struct Discovery {
 impl Discovery {
     #[cfg(any(windows, target_os = "linux"))]
     fn start(root: &Path, modified: SystemTime) -> Option<Self> {
-        use crate::fs_invalidation::WatchChange;
-        let changes = Arc::new(Mutex::new(HashSet::new()));
+        let changes = Arc::new(Mutex::new(Some(HashSet::new())));
         let dirty = Arc::clone(&changes);
         let directory = root.to_owned();
-        let watcher = WorkspaceInvalidation::watch_paths(
-            vec![(directory.clone(), notify::RecursiveMode::NonRecursive)],
-            None,
-            move |path, _| {
-                if path.parent() != Some(&directory) {
-                    return WatchChange::Rebind;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    return WatchChange::Ignore;
-                };
-                if !is_brief(name) {
-                    return WatchChange::Ignore;
-                }
+        let watcher = crate::fs_invalidation::watch_events(
+            move |event| {
                 let mut dirty = dirty.lock_recover();
-                // Bound queued hints only. Overflow falls back to a full walk.
-                if dirty.len() >= 1024 {
-                    return WatchChange::Rebind;
+                let Some(event) = event.filter(|event| !event.paths.is_empty()) else {
+                    *dirty = None;
+                    return;
+                };
+                let Some(names) = dirty.as_mut() else { return };
+                for path in event.paths {
+                    // Bound queued hints only. Overflow falls back to a full walk.
+                    if path.parent() != Some(&directory) || names.len() >= 1024 {
+                        *dirty = None;
+                        return;
+                    }
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && is_brief(name)
+                    {
+                        names.insert(name.to_owned());
+                    }
                 }
-                dirty.insert(name.to_owned());
-                WatchChange::Content
             },
+            vec![(root.to_owned(), notify::RecursiveMode::NonRecursive)],
         )
         .ok()?;
-        watcher.take_dirty();
         Some(Self {
-            watcher,
+            _watcher: watcher,
             changes,
             scanned: Instant::now(),
             modified,
@@ -190,13 +189,14 @@ impl Discovery {
     }
 
     fn refresh(&mut self, root: &Path, modified: SystemTime) -> Result<bool> {
-        if self.scanned.elapsed() >= Duration::from_secs(300) || self.watcher.revision().is_none() {
+        if self.scanned.elapsed() >= Duration::from_secs(300) {
             return Ok(false);
         }
-        let dirty = self.watcher.take_dirty();
-        let changes = std::mem::take(&mut *self.changes.lock_recover());
+        let Some(changes) = self.changes.lock_recover().as_mut().map(std::mem::take) else {
+            return Ok(false);
+        };
         if changes.is_empty() {
-            return Ok(!dirty && self.modified == modified);
+            return Ok(self.modified == modified);
         }
         self.modified = modified;
         self.pending.retain(|name| !changes.contains(name));
