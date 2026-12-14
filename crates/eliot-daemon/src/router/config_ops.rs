@@ -179,6 +179,7 @@ impl Router {
             .lock()
             .await
             .edit_workflow(&request, now_ms())?;
+        self.inner.publication_wake.notify_one();
         self.signal_launch_wake();
         encode(response, "accepted workflow")
     }

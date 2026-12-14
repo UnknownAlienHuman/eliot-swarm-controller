@@ -1,5 +1,8 @@
 use super::*;
 
+// Expired (common-dir, Task) pairs and the earliest still-live reservation.
+type ReviewReservations = (Vec<(String, String)>, Option<i64>);
+
 pub(crate) fn write_task_infra_retry_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -118,10 +121,10 @@ impl Store {
         })
     }
 
-    pub fn integration_review_reservations(&self, now: i64) -> Result<(Vec<String>, Option<i64>)> {
+    pub fn integration_review_reservations(&self, now: i64) -> Result<ReviewReservations> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
-            "SELECT id,reserved_at+ttl AS due FROM ({REBASED_REVIEW_RESERVATIONS}) ORDER BY due"
+            "SELECT id,reserved_at+ttl AS due,common_dir FROM ({REBASED_REVIEW_RESERVATIONS}) ORDER BY due"
         )));
         let mut rows = db!(statement.query([]));
         let mut expired = Vec::new();
@@ -130,7 +133,7 @@ impl Store {
             if due > now {
                 return Ok((expired, Some(due)));
             }
-            expired.push(db!(row.get(0)));
+            expired.push((db!(row.get(2)), db!(row.get(0))));
         }
         Ok((expired, None))
     }

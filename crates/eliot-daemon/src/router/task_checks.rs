@@ -54,6 +54,15 @@ impl CargoCheckTarget {
 }
 
 impl Router {
+    pub(super) fn check_process_lease(&self, owner: CheckProcessOwner) -> ProcessLease {
+        ProcessLease::Check(CheckProcessLease {
+            store: self.inner.store.clone(),
+            data_root: self.inner.data_root.clone(),
+            secrets: self.inner.secrets.clone(),
+            owner,
+        })
+    }
+
     pub(super) async fn execute_frozen_check(
         &self,
         phase: CheckPhase<'_>,
@@ -114,7 +123,7 @@ impl Router {
         };
         let environment_digest = environment.digest();
         {
-            let mut store = self.inner.store.lock().await;
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
             match phase {
                 CheckPhase::Initial(task) => {
                     if !store.begin_task_check(
@@ -181,10 +190,7 @@ impl Router {
                 timeout,
                 policy.clone(),
                 cancellation,
-                Some(ProcessLease::Check(CheckProcessLease {
-                    store: self.inner.store.clone(),
-                    owner: CheckProcessOwner::Policy(Arc::new(run.clone())),
-                })),
+                Some(self.check_process_lease(CheckProcessOwner::Policy(Arc::new(run.clone())))),
             );
             let monitor = self
                 .watch_check_authority(shutdown.clone(), |store| store.task_check_is_current(run));

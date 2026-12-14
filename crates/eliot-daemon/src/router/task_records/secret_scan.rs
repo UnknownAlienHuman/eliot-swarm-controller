@@ -49,12 +49,10 @@ impl Router {
         let _active = self.scan_lane(&scope.task).lock_owned().await;
         let now = now_ms();
         let receipt = crate::git_integration::PreparedSecretScan::receipt(now)?;
-        let work =
-            self.inner
-                .store
-                .lock()
-                .await
-                .begin_secret_scan(scope, &prepared.key, &receipt, now)?;
+        let work = {
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            store.begin_secret_scan(scope, &prepared.key, &receipt, now)?
+        };
         let unfinished = || {
             Error::new(
                 ErrorCode::CustodyUnproven,
@@ -67,14 +65,13 @@ impl Router {
             Some(SecretScanWork::Interrupted(_)) => return Err(unfinished()),
             Some(SecretScanWork::Run(id)) => id,
         };
-        let lease = prepared.lease(
-            self.inner.store.clone(),
+        let lease = self.check_process_lease(prepared.check_owner(
             eliot_store::ScanLaunch::First {
                 id: id.clone(),
                 scope: scope.clone(),
             },
             receipt,
-        );
+        ));
         let outcome = prepared
             .run_with_custody(policy, shutdown, Some(lease))
             .await

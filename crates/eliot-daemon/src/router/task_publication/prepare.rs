@@ -308,10 +308,8 @@ impl Router {
         {
             return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
         }
-        self.inner
-            .store
-            .lock()
-            .await
+        self.publication_writer()
+            .await?
             .begin_integration_preparation(&step.id, now_ms())?;
         let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
         let before = git.qualify_target().await?;
@@ -329,10 +327,8 @@ impl Router {
         if members.is_empty() && step.candidate.base == base {
             let next = Ulid::generate().to_string();
             let (events, successor) = self
-                .inner
-                .store
-                .lock()
-                .await
+                .publication_writer()
+                .await?
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
             self.publish_locked(&events);
             self.cleanup_publication_view(&step.id);
@@ -370,7 +366,7 @@ impl Router {
             return Ok(PublicationProgress::Idle);
         };
         {
-            let mut store = self.inner.store.lock().await;
+            let mut store = self.publication_writer().await?;
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
@@ -481,10 +477,8 @@ impl Router {
                     }
                     TaskCheckStep::Empty => {
                         let (events, successor) = self
-                            .inner
-                            .store
-                            .lock()
-                            .await
+                            .publication_writer()
+                            .await?
                             .finish_integration_rebuild(&step.id, &scan, now_ms())?;
                         let rebuilt_ready = events.iter().any(|event| {
                             committed_rebuild_for(

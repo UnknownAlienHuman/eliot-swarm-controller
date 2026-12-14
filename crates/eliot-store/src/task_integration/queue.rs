@@ -30,7 +30,7 @@ macro_rules! publication_queue_heads {
 impl Store {
     // Requalify legacy, unlabelled preflight failures once. Both discovery and
     // readmission require the exact failed local Step, never a pending sender.
-    const CHANGED_VERDICTS: &str = "SELECT t.id,t.held_reason FROM tasks t
+    const CHANGED_VERDICTS: &str = "SELECT t.id,t.held_reason,p.repo_common_dir FROM tasks t
         JOIN project_registrations p ON p.id=t.project_id
         WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
           AND (t.verdict_publication_rev IS NOT COALESCE(p.publication_since,p.revision)
@@ -47,14 +47,14 @@ impl Store {
                   AND s.kind IN ('merge_test','squash') AND s.sender_started=0
                   AND s.sender_armed=0 AND s.sender_process IS NULL)))";
 
-    pub fn changed_publication_inputs(&self) -> Result<Vec<String>> {
+    pub fn changed_publication_inputs(&self) -> Result<Vec<(String, String)>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(Self::CHANGED_VERDICTS));
         let mut rows = db!(statement.query([]));
         let mut changed = Vec::new();
         while let Some(row) = db!(rows.next()) {
             if core::TaskExecutionState::publication_verdict(&db!(row.get::<_, String>(1))) {
-                changed.push(db!(row.get(0)));
+                changed.push((db!(row.get(2)), db!(row.get(0))));
             }
         }
         Ok(changed)
@@ -805,7 +805,7 @@ fn publication_ready_head_on(
     settled_step: Option<&str>,
 ) -> Result<Option<TaskPublicationWork>> {
     // Decode in start_publication, so a malformed current candidate takes
-    // the same durable verdict path as a head found on a controller wake.
+    // the same durable verdict path as a head found during discovery.
     let mut statement = db!(conn.prepare_cached(&format!(
             "{} SELECT q.task_id,q.project_id FROM queued_publications q
                JOIN tasks t ON t.id=q.task_id

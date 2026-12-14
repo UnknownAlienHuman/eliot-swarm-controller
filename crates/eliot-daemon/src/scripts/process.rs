@@ -374,6 +374,8 @@ pub(crate) enum ProcessLease {
 #[derive(Clone)]
 pub(crate) struct CheckProcessLease {
     pub(crate) store: crate::rpc_latency::StoreHandle,
+    pub(crate) data_root: std::path::PathBuf,
+    pub(crate) secrets: crate::redaction::SecretSet,
     pub(crate) owner: CheckProcessOwner,
 }
 
@@ -452,7 +454,13 @@ impl ProcessLease {
         match self {
             Self::Integration(lease) => lease.spawn(command).await,
             Self::Check(lease) => {
-                let mut store = lease.store.lock().await;
+                // Checkout preparation can outlive the previous control fence.
+                // Drain intervening journal writes before rechecking authority.
+                let (mut store, _admission) = lease
+                    .store
+                    .lock_after_task_controls(&lease.data_root, &lease.secrets, false)
+                    .await
+                    .map_err(AgentSpawnError::NotSpawned)?;
                 lease
                     .owner
                     .arm(&mut store)

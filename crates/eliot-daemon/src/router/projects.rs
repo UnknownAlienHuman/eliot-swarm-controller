@@ -283,6 +283,8 @@ impl Router {
             self.publish_locked(&change.events);
             change
         };
+        // Registration revisions commit without a Task event.
+        self.inner.publication_wake.notify_one();
         if !change.events.is_empty() {
             self.signal_progress();
         }

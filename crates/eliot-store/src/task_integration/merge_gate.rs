@@ -10,7 +10,7 @@ use eliot_core::api::{TaskGateDecisionRequest, TaskGateState, TaskGateSubject, T
 
 pub(super) const MERGE_HOLD: &str = "gate:merge";
 
-const INVALIDATED_GATES: &str = "SELECT s.id FROM integration_steps s
+const INVALIDATED_GATES: &str = "SELECT s.common_dir,s.id FROM integration_steps s
     JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
     LEFT JOIN project_registrations p ON p.id=t.project_id
     WHERE s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait'
@@ -33,12 +33,12 @@ pub(super) struct MergeGate {
 }
 
 impl Store {
-    pub fn invalidated_merge_gates(&self) -> Result<Vec<String>> {
+    pub fn invalidated_merge_gates(&self) -> Result<Vec<(String, String)>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{INVALIDATED_GATES} ORDER BY s.common_dir,s.updated_at,s.id"
         )));
-        let rows = db!(statement.query_map([], |row| row.get(0)));
+        let rows = db!(statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))));
         Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
     }
 

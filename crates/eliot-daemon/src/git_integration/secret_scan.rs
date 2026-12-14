@@ -105,21 +105,17 @@ impl PreparedSecretScan {
         })
     }
 
-    pub(crate) fn lease(
+    pub(crate) fn check_owner(
         &self,
-        store: crate::rpc_latency::StoreHandle,
         launch: eliot_store::ScanLaunch,
         receipt: eliot_store::TaskCheckReceipt,
-    ) -> ProcessLease {
-        ProcessLease::Check(CheckProcessLease {
-            store,
-            owner: CheckProcessOwner::LocalScan {
-                launch: Arc::new(launch),
-                key: Arc::new(self.key.clone()),
-                receipt: Arc::new(receipt),
-                publication: false,
-            },
-        })
+    ) -> CheckProcessOwner {
+        CheckProcessOwner::LocalScan {
+            launch: Arc::new(launch),
+            key: Arc::new(self.key.clone()),
+            receipt: Arc::new(receipt),
+            publication: false,
+        }
     }
 
     fn with_publication_text(mut self, text: Vec<u8>) -> Self {

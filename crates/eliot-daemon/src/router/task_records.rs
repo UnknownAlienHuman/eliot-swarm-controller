@@ -1486,11 +1486,10 @@ impl Router {
         {
             return Ok(());
         }
-        let lease = prepared.lease(
-            self.inner.store.clone(),
+        let lease = self.check_process_lease(prepared.check_owner(
             eliot_store::ScanLaunch::Retry(Box::new(retry.clone())),
             receipt,
-        );
+        ));
         let (cancel, cancellation) = tokio::sync::watch::channel(*shutdown.borrow());
         let execution =
             prepared.run_with_custody(self.secret_policy_snapshot(), cancellation, Some(lease));
