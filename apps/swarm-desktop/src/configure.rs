@@ -239,23 +239,6 @@ pub fn locked_words(harness: &str, model_locked: bool, effort_locked: bool) -> O
     }
 }
 
-/// A read can settle only the exact command bound at submission, even
-/// when the Agent has since changed model or effort again.
-pub fn check_receipt(
-    request: &eliot_core::SubmitCommand,
-    command: Command,
-) -> Result<Command, String> {
-    if command.id != request.id
-        || command.verb != request.verb
-        || command.target != request.target
-        || command.generation != request.expected_generation
-        || command.args != request.args
-    {
-        return Err("The command does not match the original change.".to_owned());
-    }
-    Ok(command)
-}
-
 /// The `configure` a choice asks for, checked against the catalogue of the
 /// exact Agent generation: only the fields that change, each one the
 /// daemon accepts for this route (a refused field, an unknown model or an

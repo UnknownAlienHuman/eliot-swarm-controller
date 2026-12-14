@@ -12,6 +12,7 @@
 //! * reopening the app performs no stop and no duplicate submit: selection
 //!   and drafts are local only, and nothing here issues commands.
 
+use eliot_core::{Command, api::AgentGetResponse};
 use std::collections::HashMap;
 
 /// Project/Agent/profile selection. Local only; changing it never touches a
@@ -208,7 +209,7 @@ enum Mutation {
     Configure {
         request: Box<eliot_core::SubmitCommand>,
         /// Only the original choice can retry a possibly unsent request.
-        /// Once admission is known, all further checks are read-only.
+        /// Admission or an expiry refusal makes all further checks read-only.
         retry: Option<(Option<String>, Option<String>)>,
     },
 }
@@ -216,8 +217,121 @@ enum Mutation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigureAction {
     Submit,
-    Read,
+    /// A different choice cannot retry an ambiguous submission.
+    CheckOnly,
     RetryIfMissing,
+    /// Admission or expiry is known. A missing receipt cannot be retried.
+    Read,
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfigureResult {
+    SubmitFailed(Box<eliot_core::Error>),
+    ReadFailed(String),
+    Receipt(Result<Box<Command>, String>),
+    HistoryUnavailable(Result<Box<AgentGetResponse>, String>),
+}
+
+impl ConfigureResult {
+    pub fn settled(
+        &self,
+        ledger: &mut MutationLedger,
+        key: &str,
+        action: ConfigureAction,
+        current: bool,
+    ) -> bool {
+        if matches!(self, Self::Receipt(_) | Self::HistoryUnavailable(_)) {
+            ledger.configure_read_only(key);
+        }
+        match self {
+            Self::Receipt(command) => {
+                command_mutation_settled(Ok(command.as_ref().ok().map(|command| command.state)))
+            }
+            // A refusal of a later retry says nothing about the first send.
+            Self::SubmitFailed(error) if action == ConfigureAction::Submit => {
+                command_mutation_settled(Err(error))
+            }
+            Self::HistoryUnavailable(settings) => current && settings.is_ok(),
+            _ => false,
+        }
+    }
+}
+
+/// Reconcile the frozen request before evaluating another settings delta.
+/// Only the caller performs IO, so the inert Agent fixture follows the
+/// same receipt, expiry and settings checks as the background worker.
+pub fn reconcile_configure(
+    request: &eliot_core::SubmitCommand,
+    action: ConfigureAction,
+    read: impl Fn(&str) -> eliot_core::Result<Command>,
+    submit: impl FnOnce(&eliot_core::SubmitCommand) -> eliot_core::Result<Result<Command, String>>,
+    get_agent: impl FnOnce(&str) -> eliot_core::Result<AgentGetResponse>,
+    cancelled: &dyn Fn() -> bool,
+) -> ConfigureResult {
+    use eliot_core::ErrorCode;
+    let settings = || -> Result<_, String> {
+        let agent = request
+            .target
+            .as_deref()
+            .ok_or("Missing Agent for the previous change.")?;
+        let reply = get_agent(agent).map_err(|error| error.to_string())?;
+        if reply.agent.id != agent || Some(reply.agent.generation) != request.expected_generation {
+            return Err("The Agent generation has changed.".to_owned());
+        }
+        Ok(Box::new(reply))
+    };
+    // Store retains open commands, including Unknown. After admission or
+    // expiry a miss rules out a pending effect, not a past application.
+    let resolve = |receipt: eliot_core::Result<Command>| match receipt {
+        Ok(command) => ConfigureResult::Receipt(check_receipt(request, command).map(Box::new)),
+        Err(error) if error.code == ErrorCode::NotFound => {
+            ConfigureResult::HistoryUnavailable(settings())
+        }
+        Err(error) => ConfigureResult::Receipt(Err(error.to_string())),
+    };
+    if action != ConfigureAction::Submit {
+        match read(&request.id) {
+            // Only the original choice may retry the same frozen request.
+            Err(error)
+                if action == ConfigureAction::RetryIfMissing
+                    && error.code == ErrorCode::NotFound
+                    && !cancelled() => {}
+            Err(error)
+                if action == ConfigureAction::CheckOnly && error.code == ErrorCode::NotFound =>
+            {
+                return ConfigureResult::ReadFailed(
+                    "No receipt was found. Choose the original model or effort to retry that request.".to_owned(),
+                );
+            }
+            Err(error) if action != ConfigureAction::Read => {
+                return ConfigureResult::ReadFailed(plain_error(&error.to_string()));
+            }
+            receipt => return resolve(receipt),
+        }
+    }
+    match submit(request) {
+        Ok(observed) => ConfigureResult::Receipt(
+            observed
+                .and_then(|command| check_receipt(request, command))
+                .map(Box::new),
+        ),
+        Err(error) if error.code == ErrorCode::IdExpired => resolve(read(&request.id)),
+        Err(error) => ConfigureResult::SubmitFailed(Box::new(error)),
+    }
+}
+
+/// A read can settle only the exact command bound at submission, even
+/// when the Agent has since changed model or effort again.
+fn check_receipt(request: &eliot_core::SubmitCommand, command: Command) -> Result<Command, String> {
+    if command.id != request.id
+        || command.verb != request.verb
+        || command.target != request.target
+        || command.generation != request.expected_generation
+        || command.args != request.args
+    {
+        return Err("The command does not match the original change.".to_owned());
+    }
+    Ok(command)
 }
 
 impl Mutation {
@@ -251,12 +365,14 @@ impl MutationLedger {
         match self.entries.entry(key.to_owned()) {
             Entry::Occupied(entry) => match entry.get() {
                 Mutation::Configure { request, retry } => {
-                    let action = if retry.as_ref().is_some_and(|(model, effort)| {
-                        (model.as_deref(), effort.as_deref()) == choice
-                    }) {
-                        ConfigureAction::RetryIfMissing
-                    } else {
-                        ConfigureAction::Read
+                    let action = match retry {
+                        None => ConfigureAction::Read,
+                        Some((model, effort))
+                            if (model.as_deref(), effort.as_deref()) == choice =>
+                        {
+                            ConfigureAction::RetryIfMissing
+                        }
+                        Some(_) => ConfigureAction::CheckOnly,
                     };
                     Some((request.as_ref().clone(), action))
                 }
@@ -273,7 +389,7 @@ impl MutationLedger {
         }
     }
 
-    pub fn configure_admitted(&mut self, key: &str) {
+    pub fn configure_read_only(&mut self, key: &str) {
         if let Some(Mutation::Configure { retry, .. }) = self.entries.get_mut(key) {
             *retry = None;
         }
@@ -398,6 +514,157 @@ impl BoundAction {
             generation,
             turn: None,
             request: Some(request.to_owned()),
+        }
+    }
+}
+
+/// Exercise Configure with the two successive Agent reads from the inert
+/// Desktop detail fixture. No daemon, native turn or UI thread is involved.
+#[cfg(test)]
+pub fn inert_receipt_recovery(before: &AgentGetResponse, after: &AgentGetResponse) {
+    use eliot_core::{CommandState, Error, ErrorCode};
+    use std::cell::Cell;
+
+    let agent = &before.agent.id;
+    let generation = before.agent.generation;
+    let target = ConversationTarget {
+        agent: agent.clone(),
+        generation,
+        epoch: 3,
+    };
+    let key = &format!("configure:{agent}:{generation}");
+    let choice = (Some("two"), Some("high"));
+    let fresh = || {
+        crate::client::configure_request(agent, generation, Some("two".into()), Some("high".into()))
+            .ok()
+    };
+    let missing = || Error::new(ErrorCode::NotFound, "no retained command");
+    let mut current = before.clone();
+    current.agent.profile_snapshot = serde_json::json!({"model":"one","effort":"low"});
+
+    for admitted in [false, true] {
+        let mut ledger = MutationLedger::default();
+        let (original, action) = ledger.configure_for(key, choice, fresh).unwrap();
+        assert_eq!(action, ConfigureAction::Submit);
+        // A lost submit reply leaves admission uncertain. Losing readback
+        // after the acknowledgement must instead disable all further sends.
+        let lost = reconcile_configure(
+            &original,
+            action,
+            |_| panic!("read before first submission"),
+            |_| {
+                if admitted {
+                    Ok(Err("lost readback".into()))
+                } else {
+                    Err(Error::new(ErrorCode::Timeout, "lost reply"))
+                }
+            },
+            |_| panic!("recovered without evidence"),
+            &|| false,
+        );
+        assert!(!lost.settled(&mut ledger, key, action, true));
+        if !admitted {
+            let (pending, check) = ledger
+                .configure_for(key, (None, Some("low")), fresh)
+                .unwrap();
+            assert_eq!(pending, original);
+            let miss = reconcile_configure(
+                &pending,
+                check,
+                |_| Err(missing()),
+                |_| panic!("retried a different choice"),
+                |_| panic!("absence alone cannot establish expiry"),
+                &|| false,
+            );
+            assert!(!miss.settled(&mut ledger, key, check, true));
+        }
+        let (request, action) = ledger
+            .configure_for(key, choice, || panic!("recomputed delta"))
+            .unwrap();
+        assert_eq!(request, original);
+        let reads = Cell::new(0);
+        let result = reconcile_configure(
+            &request,
+            action,
+            |id| {
+                assert_eq!(id, original.id);
+                reads.set(reads.get() + 1);
+                Err(missing())
+            },
+            |retry| {
+                assert!(!admitted, "retired terminal receipt must be read-only");
+                assert_eq!(retry, &original);
+                assert_eq!(reads.get(), 1);
+                Err(Error::new(ErrorCode::IdExpired, "expired before admission"))
+            },
+            |id| {
+                assert_eq!(id, agent);
+                assert_eq!(reads.get(), if admitted { 1 } else { 2 });
+                Ok(current.clone())
+            },
+            &|| false,
+        );
+        let ConfigureResult::HistoryUnavailable(Ok(settings)) = &result else {
+            panic!("missing history must leave the past outcome unknown");
+        };
+        assert_eq!(settings.as_ref(), &current);
+        for (generation, epoch) in [(after.agent.generation, 3), (generation, 4)] {
+            let visible = target.is_current(Some(agent), Some(generation), epoch);
+            assert!(!result.settled(&mut ledger, key, action, visible));
+        }
+        let (same, read) = ledger
+            .configure_for(key, (None, Some("low")), fresh)
+            .unwrap();
+        assert_eq!(same, original);
+        assert_eq!(read, ConfigureAction::Read);
+        for reply in [
+            Ok(after.clone()),
+            Err(Error::new(ErrorCode::Busy, "no settings")),
+        ] {
+            let failed = reconcile_configure(
+                &same,
+                read,
+                |_| Err(missing()),
+                |_| panic!("resubmitted"),
+                |_| reply,
+                &|| false,
+            );
+            assert!(!failed.settled(&mut ledger, key, read, true));
+        }
+        assert!(result.settled(&mut ledger, key, action, true));
+        ledger.complete(key);
+        let (next, action) = ledger.configure_for(key, choice, fresh).unwrap();
+        assert_eq!(action, ConfigureAction::Submit);
+        assert_ne!(next.id, original.id);
+
+        // A retained receipt always wins. Never recompute the combined
+        // delta or retry the send while the outcome is Unknown.
+        for state in [CommandState::Unknown, CommandState::Applied] {
+            let (same, retry) = ledger
+                .configure_for(key, choice, || panic!("new delta"))
+                .unwrap();
+            assert_eq!(same, next);
+            let command: Command = serde_json::from_value(serde_json::json!({
+                "id": next.id, "method": "command.submit", "principal": "owner",
+                "verb": "configure", "target": agent, "generation": generation,
+                "args": next.args, "state": state, "created_at": 0, "updated_at": 0
+            }))
+            .unwrap();
+            let outcome = reconcile_configure(
+                &same,
+                retry,
+                |id| {
+                    assert_eq!(id, next.id);
+                    Ok(command.clone())
+                },
+                |_| panic!("duplicate submission"),
+                |_| panic!("ignored retained receipt"),
+                &|| false,
+            );
+            assert_eq!(
+                outcome.settled(&mut ledger, key, retry, true),
+                state == CommandState::Applied
+            );
         }
     }
 }

@@ -4,7 +4,7 @@
 //! panel.
 
 use super::*;
-use crate::state::{ConfigureAction, ConversationTarget};
+use crate::state::{ConfigureAction, ConfigureResult, ConversationTarget, reconcile_configure};
 
 /// Reads after which a failed catalogue stops re-reading on every
 /// open: further tries need an explicit retry or a refresh (#681).
@@ -54,43 +54,23 @@ pub(super) enum ConfigureMsg {
     },
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum ConfigureResult {
-    SubmitFailed(Box<eliot_core::Error>),
-    ReadFailed(String),
-    Admitted(Fallible<Box<Command>>),
-}
-
 fn run_configure(
     data_dir: &Path,
     request: &eliot_core::SubmitCommand,
     action: ConfigureAction,
     cancelled: &dyn Fn() -> bool,
 ) -> ConfigureResult {
-    if action != ConfigureAction::Submit {
-        match client::block_on(client::read_command(data_dir, &request.id)) {
-            Ok(command) => {
-                return ConfigureResult::Admitted(
-                    configure::check_receipt(request, command).map(Box::new),
-                );
-            }
-            // Absence is not a refusal. Only an explicit retry of the
-            // original choice may submit the same frozen request again.
-            Err(error)
-                if action == ConfigureAction::RetryIfMissing
-                    && error.code == eliot_core::ErrorCode::NotFound
-                    && !cancelled() => {}
-            Err(error) => return ConfigureResult::ReadFailed(error.to_string()),
-        }
-    }
-    match client::block_on(client::call(data_dir, request)) {
-        Ok(reply) => ConfigureResult::Admitted(
-            settle_command(data_dir, &reply.command_id, 90, cancelled)
-                .and_then(|command| configure::check_receipt(request, command))
-                .map(Box::new),
-        ),
-        Err(error) => ConfigureResult::SubmitFailed(Box::new(error)),
-    }
+    reconcile_configure(
+        request,
+        action,
+        |id| client::block_on(client::read_command(data_dir, id)),
+        |original| {
+            let reply = client::block_on(client::call(data_dir, original))?;
+            Ok(settle_command(data_dir, &reply.command_id, 90, cancelled))
+        },
+        |agent| client::block_on(client::get_agent(data_dir, agent)),
+        cancelled,
+    )
 }
 
 /// The catalogue of the exact Agent generation and the last `configure`
@@ -198,6 +178,9 @@ impl DesktopApp {
                 ) else {
                     return;
                 };
+                if detail.agent != agent {
+                    return;
+                }
                 let generation = detail.generation;
                 // An unresolved change owns this generation even if the
                 // refreshed settings would now give a different or empty delta.
@@ -254,33 +237,43 @@ impl DesktopApp {
                 {
                     return;
                 }
-                // A refusal of a later retry says nothing about the first send.
-                let readback = match &result {
-                    ConfigureResult::Admitted(observed) => {
-                        self.ledger.configure_admitted(&key);
-                        Ok(observed.as_ref().ok().map(|command| command.state))
-                    }
-                    ConfigureResult::SubmitFailed(error) if action == ConfigureAction::Submit => {
-                        Err(error.as_ref())
-                    }
-                    _ => Ok(None),
-                };
-                let settled = crate::state::command_mutation_settled(readback);
-                self.settle_mutation(settled);
-                if !target.is_current(
+                let current = target.is_current(
                     self.nav.selection.agent.as_deref(),
-                    self.chat.detail.as_ref().map(|detail| detail.generation),
+                    self.chat
+                        .detail
+                        .as_ref()
+                        .filter(|detail| detail.agent == target.agent)
+                        .map(|detail| detail.generation),
                     self.chat.epoch,
-                ) {
+                );
+                let settled = result.settled(&mut self.ledger, &key, action, current);
+                self.settle_mutation(settled);
+                if !current {
                     return;
                 }
                 let mut alert = true;
                 let message = match result {
-                    ConfigureResult::Admitted(Ok(command)) if !settled => format!(
+                    ConfigureResult::HistoryUnavailable(Ok(reply)) => {
+                        let settings = configure::Settings::from_reply(&reply);
+                        let message = format!(
+                            "The previous receipt is unavailable. Its outcome is unknown, but the request is no longer pending. Next turn: {} · {} effort. Choose again to make a change.",
+                            settings.next_model().unwrap_or("default model"),
+                            settings.next_effort().unwrap_or("default"),
+                        );
+                        if let Some(detail) = self.chat.detail.as_mut() {
+                            detail.settings = settings;
+                        }
+                        message
+                    }
+                    ConfigureResult::HistoryUnavailable(Err(error)) => format!(
+                        "The previous receipt is unavailable. Could not verify current settings. Choose again to check them. {}",
+                        crate::state::plain_error(&error)
+                    ),
+                    ConfigureResult::Receipt(Ok(command)) if !settled => format!(
                         "The previous change is still {}. Choose again to check it.",
                         command.state.as_str()
                     ),
-                    ConfigureResult::Admitted(Ok(command)) => {
+                    ConfigureResult::Receipt(Ok(command)) => {
                         if command.state != eliot_core::CommandState::Applied {
                             configure::failure_alert(&command, &configure::outcome_words(&command))
                         } else if action != ConfigureAction::Submit {
@@ -291,7 +284,10 @@ impl DesktopApp {
                             configure::outcome_words(&command)
                         }
                     }
-                    ConfigureResult::Admitted(Err(error)) | ConfigureResult::ReadFailed(error) => {
+                    ConfigureResult::ReadFailed(reason) => {
+                        format!("Could not confirm the previous change. {reason}")
+                    }
+                    ConfigureResult::Receipt(Err(error)) => {
                         format!(
                             "Could not confirm the previous change. Choose again to check it. {}",
                             crate::state::plain_error(&error)

@@ -2466,6 +2466,10 @@ mod monitor_detail_refresh_tests {
 
         assert_eq!(DetailParts::due(8, cached), DetailParts::ALL);
         let mut generation_eight = auxiliary(agent_read(8));
+        crate::state::inert_receipt_recovery(
+            &monitor.detail.as_ref().unwrap().read.agent,
+            &generation_eight.agent,
+        );
         let mail = generation_eight.mail.take().unwrap().unwrap();
         generation_eight.mail = Some(Err("offline".to_owned()));
         apply_detail(&mut monitor, generation_eight, 20);
