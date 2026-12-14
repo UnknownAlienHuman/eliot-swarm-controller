@@ -121,6 +121,7 @@ impl DecisionReceipt {
         decision: &OwnerDecideRequest,
         reply: &Fallible<OwnerBulkDecideResponse>,
         readback: bool,
+        previous: Option<Self>,
     ) -> Self {
         let result = match reply {
             Ok(reply) => reply,
@@ -132,10 +133,11 @@ impl DecisionReceipt {
                 {
                     Self::refused(&error.user_message(), false)
                 } else {
-                    Self::refused(
-                        "No confirmed response from Swarm. Read pending decisions.",
-                        true,
-                    )
+                    previous.unwrap_or_else(|| {
+                        Self::Unknown(
+                            "No confirmed response from Swarm. Read pending decisions.".into(),
+                        )
+                    })
                 };
             }
         };
@@ -159,14 +161,16 @@ impl DecisionReceipt {
                 false,
             );
         }
-        let failure = result
+        // An exact command can become unknown after admission. Only a missing
+        // read leaves the previously confirmed state unchanged.
+        let Some(failure) = result
             .failed
             .iter()
-            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item);
-        Self::refused(
-            failure.map_or("No exact receipt returned.", |entry| entry.message.as_str()),
-            failure.is_none_or(|entry| entry.uncertain),
-        )
+            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+        else {
+            return previous.unwrap_or_else(|| Self::Unknown("No exact receipt returned.".into()));
+        };
+        Self::refused(&failure.message, failure.uncertain)
     }
 }
 

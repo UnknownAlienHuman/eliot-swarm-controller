@@ -5,7 +5,7 @@
 //! commands with Copy. `owner.inbox` items grouped by
 //! kind, each with its subject, age and reason, the recommended action as
 //! the filled button, the other offered choices and Snooze; every choice
-//! goes to `owner.decide` bound to the revision shown, so a stale choice
+//! is bound to the revision shown, so a stale choice
 //! comes back refused (`stale_item`), says why and reads the inbox again.
 //! The per-kind counts in the navigation are `daemon.sidebar` `owner_inbox`,
 //! refreshed by the fleet subscription. Wire shapes:
@@ -145,7 +145,8 @@ fn display_receipt(receipt: &DecisionReceipt) -> Outcome {
         DecisionReceipt::Applied(receipt) => match receipt.outcome.as_str() {
             "suppressed_by_cancel" => "Accepted, then superseded by cancellation.",
             "snoozed" => "Snoozed for this revision.",
-            _ if receipt.pending => "Accepted. Awaiting the retained outcome.",
+            _ if receipt.pending => "Accepted. Outcome pending.",
+            "applied" => "Applied.",
             _ => "Accepted.",
         }
         .to_owned(),
@@ -233,7 +234,13 @@ impl InboxState {
                     .decisions
                     .iter()
                     .find(|d| item.matches(&d.item))?;
-                batch.outcomes.get(&decision.id).map(display_receipt)
+                Some(batch.outcomes.get(&decision.id).map_or_else(
+                    || Outcome {
+                        text: "Deciding…".to_owned(),
+                        error: false,
+                    },
+                    display_receipt,
+                ))
             })
     }
 
@@ -507,10 +514,20 @@ impl DesktopApp {
                 }
             }
             InboxMsg::Decide(item, choice, words) => {
-                if !self.inbox.items().iter().any(|shown| shown.matches(&item)) {
+                let Some(shown) = self.inbox.items().iter().find(|shown| shown.matches(&item))
+                else {
                     return;
-                }
-                if item.kind == OwnerInboxKind::TaskWait {
+                };
+                let action = match choice.as_str() {
+                    RECOMMENDED => shown.recommended.as_ref(),
+                    choice => shown.choices.iter().find(|action| action.choice == choice),
+                };
+                // A submitted command can outlive its card. Use the same concrete
+                // choice as Apply recommended so both paths share the pending ID.
+                if item.kind == OwnerInboxKind::TaskWait
+                    || action.is_some_and(|action| action.method == "command.submit")
+                {
+                    let choice = action.map_or(choice, |action| action.choice.clone());
                     self.begin_decisions(
                         vec![OwnerDecideRequest {
                             id: client::new_mutation_id(),
@@ -531,17 +548,7 @@ impl DesktopApp {
                 let Ok(data_dir) = self.data_dir.clone() else {
                     return;
                 };
-                let needs = self
-                    .inbox
-                    .items()
-                    .iter()
-                    .find(|shown| shown.matches(&item))
-                    .and_then(|shown| match choice.as_str() {
-                        RECOMMENDED => shown.recommended.as_ref(),
-                        choice => shown.choices.iter().find(|action| action.choice == choice),
-                    })
-                    .is_some_and(needs_reason);
-                let args = if needs {
+                let args = if action.is_some_and(needs_reason) {
                     let Some(reason) = self
                         .inbox
                         .reasons
@@ -900,6 +907,13 @@ impl DesktopApp {
             self.set_status("This decision is awaiting readback.".to_owned());
             return;
         }
+        // An earlier Inspect result would otherwise mask the new receipt.
+        for decision in &request.decisions {
+            let item = &decision.item;
+            self.inbox
+                .outcomes
+                .remove(&format!("{}@{}", cursor(item), item.revision));
+        }
         let id = request.id.clone();
         self.inbox.batches.insert(
             id.clone(),
@@ -957,15 +971,8 @@ impl DesktopApp {
             if !batch.waiting(decision) {
                 continue;
             }
-            let outcome = DecisionReceipt::read(decision, &result, readback);
-            if matches!(outcome, DecisionReceipt::Unknown(_))
-                && matches!(
-                    batch.outcomes.get(&decision.id),
-                    Some(DecisionReceipt::Applied(_))
-                )
-            {
-                continue;
-            }
+            let previous = batch.outcomes.remove(&decision.id);
+            let outcome = DecisionReceipt::read(decision, &result, readback, previous);
             batch.outcomes.insert(decision.id.clone(), outcome);
             if !batch.waiting(decision) {
                 self.inbox.selected.remove(&format!(
@@ -1470,7 +1477,9 @@ impl DesktopApp {
         });
         if let Some(choice) = primary {
             let (label, click) = main_click(choice);
-            let enabled = !busy && (explained || !open_reason(choice));
+            let enabled = !busy
+                && !self.decision_waiting(&reference, choice)
+                && (explained || !open_reason(choice));
             actions.push(KeyedView::new(
                 format!("main:{choice}"),
                 // The recommended action is the accent button; without a
@@ -1519,7 +1528,10 @@ impl DesktopApp {
                 .map(|choice| {
                     let (label, _) = main_click(choice);
                     let key = format!("{at}@{}\u{1f}{choice}", item.revision);
-                    if busy || (open_reason(choice) && !explained) {
+                    if busy
+                        || self.decision_waiting(&reference, choice)
+                        || (open_reason(choice) && !explained)
+                    {
                         MenuItem::disabled(key, label)
                     } else {
                         MenuItem::item(key, label)
