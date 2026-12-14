@@ -1,0 +1,670 @@
+use crate::*;
+use eliot_core::ErrorCode;
+
+mod after_146;
+mod after_42;
+mod rebuilds;
+mod through_42;
+
+const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_VERDICT_VERSION;
+const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
+const WORK_TRUTH_VERSION: i64 = 113;
+const WORK_TRUTH_INTENT_VERSION: i64 = 114;
+const SWITCH_CHECKOUT_VERSION: i64 = 115;
+const HANDOFF_BUDGET_VERSION: i64 = 116;
+const WORK_TASK_BINDINGS_VERSION: i64 = 117;
+const CHECKPOINT_RESTORE_POINTS_VERSION: i64 = 118;
+const MODEL_MISMATCH_HOLD_VERSION: i64 = 119;
+const REPEAT_FAILURE_ALERTS_VERSION: i64 = 120;
+const NATIVE_FOLLOWUP_SCHEMA_VERSION: i64 = 121;
+const MUSE_TURN_MODEL_VERSION: i64 = 122;
+const AUTH_LOGIN_SCHEMA_VERSION: i64 = 123;
+const MAIL_PENDING_WAKE_VERSION: i64 = 124;
+const ATTENTION_LOOKUPS_VERSION: i64 = 125;
+const MAIL_NOTICE_REVISION_VERSION: i64 = 126;
+const CHECKPOINT_RESTORE_INTENT_VERSION: i64 = 127;
+const CHECKPOINT_RESTORE_CUSTODY_VERSION: i64 = 128;
+const FAILED_CUSTODY_VERSION: i64 = 129;
+const CHAT_ARTIFACT_RESUME_VERSION: i64 = 130;
+const OWNER_INBOX_LOOKUPS_VERSION: i64 = 131;
+const ATTENTION_NATIVE_TURN_ACTIVITY_VERSION: i64 = 132;
+const AUTH_LOGIN_UNKNOWN_VERSION: i64 = 133;
+const ATTENTION_ENDPOINTS_CUSTODY_VERSION: i64 = 134;
+const PROJECT_OVERVIEW_GIT_VERSION: i64 = 135;
+const BROKEN_NATIVE_SESSION_VERSION: i64 = 136;
+const CHILD_CLEANUP_VERSION: i64 = 137;
+const RESTART_DEFERRED_SENDS_VERSION: i64 = 138;
+const RESTART_CONTINUATION_BRIEF_VERSION: i64 = 139;
+const NEXT_INPUT_CONTEXT_EXPIRY_VERSION: i64 = 140;
+const SOURCE_REPLAY_COMPARISON_VERSION: i64 = 141;
+const CHILD_DIGEST_ASSIGNMENT_VERSION: i64 = 142;
+const OWNER_PROJECTION_LOOKUP_VERSION: i64 = 143;
+const AGENT_RESULT_READS_VERSION: i64 = 144;
+const FLUENT_READ_REVISIONS_VERSION: i64 = 145;
+const DESKTOP_USAGE_LOOKUP_VERSION: i64 = 146;
+const SWITCH_CHILD_ID_RESERVATIONS_VERSION: i64 = 147;
+const WITHHELD_FRESH_SESSION_VERSION: i64 = 148;
+const ORGANIZATION_KEY_INDEX_VERSION: i64 = 149;
+const ORGANIZATION_MEMBERSHIP_INDEX_VERSION: i64 = 150;
+const PROJECT_CHECK_OBLIGATIONS_VERSION: i64 = 151;
+const ASSIGNMENT_USAGE_VERSION: i64 = 152;
+const REMOTE_MANAGERS_VERSION: i64 = 153;
+const AUTONOMY_OUTCOMES_VERSION: i64 = 154;
+const CLEANUP_PATH_CUSTODY_VERSION: i64 = 155;
+const ORGANIZATION_CONTENT_SOURCE_VERSION: i64 = 156;
+const HANDOFF_READ_INDEX_VERSION: i64 = 157;
+const DIAGNOSE_READ_INDEX_VERSION: i64 = 158;
+const FIRST_OWNER_MESSAGE_VERSION: i64 = 159;
+const OWNER_INBOX_GOAL_STATUS_VERSION: i64 = 160;
+const EVENT_PRUNE_COVERAGE_VERSION: i64 = 161;
+const ACCEPTED_DEFINITIONS_VERSION: i64 = 162;
+const TASK_DEFINITIONS_VERSION: i64 = 163;
+const ROUTE_QUALIFICATION_VERSION: i64 = 164;
+const TASK_EXECUTION_VERSION: i64 = 165;
+const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
+pub(crate) const TASK_CONTROL_LOG_VERSION: i64 = 167;
+pub(crate) const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
+const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
+const TASK_BUDGET_VERSION: i64 = 170;
+const TASK_CHECK_RUNS_VERSION: i64 = 171;
+const TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION: i64 = 172;
+const TASK_AUXILIARY_GENERATION_VERSION: i64 = 173;
+const TASK_INTEGRATION_STEPS_VERSION: i64 = 174;
+const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
+const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
+const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
+const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
+const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 180;
+const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
+const SCOPED_CONFIG_VERSION: i64 = 182;
+const TRIGGERS_VERSION: i64 = 183;
+const TASK_STOP_WIP_VERSION: i64 = 184;
+const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
+const EXTENSION_CONFIG_VERSION: i64 = 186;
+const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
+const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
+const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
+const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
+const DEFINITION_CODEC_VERSION: i64 = 191;
+const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
+const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
+const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
+const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
+const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
+const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
+const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
+const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
+const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
+const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
+const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
+const EVENT_COMPACTION_KIND_VERSION: i64 = 203;
+const CLEANUP_LISTING_INDEX_VERSION: i64 = 204;
+const CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION: i64 = 205;
+const AGENT_JOURNAL_CURSOR_VERSION: i64 = 206;
+const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
+const SESSION_USAGE_SUBJECT_VERSION: i64 = 208;
+const TASK_MAIL_VERSION: i64 = 209;
+const WORKSPACE_VERSION: i64 = 210;
+const PUBLICATION_GATE_VERSION: i64 = 211;
+const LEGACY_PROJECT_CHECK_EVIDENCE_VERSION: i64 = 212;
+const PUBLICATION_REGISTRATION_VERSION: i64 = 213;
+const ACCOUNT_ADMISSION_VERSION: i64 = 214;
+const PUBLICATION_VERDICT_VERSION: i64 = 215;
+
+pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
+    let has_versions: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name='schema_migrations'
+                   AND EXISTS(SELECT 1 FROM pragma_table_info('schema_migrations')
+                               WHERE name='version'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    let version = if has_versions {
+        checked_schema_version(connection)
+            .map_err(|error| error.with_where("store.open_read_only.schema"))?
+    } else {
+        0
+    };
+    if version == 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidStore,
+            "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
+        ).with_where("store.open_read_only.schema"));
+    }
+    Ok(version)
+}
+
+// Only a verified prefix can drive the ordered migration steps. A missing receipt
+// below a later one cannot tell us whether it is safe to replay the earlier SQL.
+fn checked_schema_version(connection: &Connection) -> Result<i64> {
+    let mut statement = connection
+        .prepare(
+            "SELECT CASE WHEN typeof(version)='integer' THEN version ELSE 0 END
+                  FROM schema_migrations ORDER BY version",
+        )
+        .map_err(sql_error!())?;
+    let mut versions = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(sql_error!())?;
+    let mut current = 0;
+    while let Some(version) = versions.next() {
+        let version = version.map_err(sql_error!())?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
+                ),
+            ));
+        }
+        if version <= current {
+            return Err(Error::new(
+                ErrorCode::InvalidStore,
+                "Invalid Store migration receipt. Select a compatible Store backup.",
+            ));
+        }
+        // The migration sequence skips 89 -> 91, 92 -> 94 and 176 -> 178.
+        if let Some(missing) = (current + 1..version).find(|v| !matches!(v, 90 | 93 | 177)) {
+            // The receipt shape from #1579 can guide recovery, never authorize replay.
+            let advice = if missing == NATIVE_FOLLOWUP_SCHEMA_VERSION
+                && version == SWITCH_CHILD_ID_RESERVATIONS_VERSION
+                && versions
+                    .eq((version + 1..=TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION).map(Ok))
+            {
+                "For a confirmed interrupted v172 initialization (#1579) only, follow docs/swarm/implementation/operations.md to run build 9aca9ace9 with --operator-check-store on a private copy. Otherwise restore a complete Store backup."
+            } else {
+                "Restore a complete Store backup before retrying."
+            };
+            return Err(Error::new(
+                ErrorCode::InvalidStore,
+                format!(
+                    "Store migration receipt {missing} is missing before version {version}. {advice}"
+                ),
+            ));
+        }
+        current = version;
+    }
+    Ok(current)
+}
+
+fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('restart_resume_intents')
+                           WHERE name='continuation_brief')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
+impl Store {
+    pub const SCHEMA_VERSION: i64 = CURRENT_SCHEMA_VERSION;
+
+    pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = RESTART_CONTINUATION_BRIEF_VERSION;
+
+    pub fn recorded_schema_version(&self) -> Result<i64> {
+        self.ensure_committed_reads()?;
+        checked_schema_version(&self.connection)
+    }
+
+    pub(crate) fn migrate(
+        &mut self,
+        before_migration: impl FnOnce(&Store, i64) -> Result<()>,
+    ) -> Result<()> {
+        self.connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version INTEGER PRIMARY KEY
+                 );",
+            )
+            .map_err(sql_error!())?;
+        let current = self.recorded_schema_version()?;
+        // Use the same verified receipt prefix for the restore point and the SQL.
+        before_migration(self, current)?;
+        macro_rules! migrate {
+            ($version:ident => $sql:expr $(,)?) => {
+                if current < $version {
+                    self.migrate_sql($sql, Some($version))?;
+                }
+            };
+        }
+        self.migrate_through_42(current)?;
+        self.migrate_after_42(current)?;
+        migrate!(WORK_TRUTH_VERSION =>
+            "CREATE TABLE work_truth_cursor (id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL);
+                 INSERT INTO work_truth_cursor VALUES(1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'), 0));
+                 CREATE TABLE git_checkpoints (
+                     agent INTEGER NOT NULL,
+                     generation INTEGER NOT NULL,
+                     state TEXT NOT NULL CHECK(state IN ('none','snapshot','clean','failed')),
+                     trigger TEXT,
+                     turn_id TEXT,
+                     head TEXT,
+                     checkpoint_ref TEXT,
+                     oid TEXT,
+                     fingerprint TEXT,
+                     paths TEXT NOT NULL DEFAULT '[]',
+                     paths_truncated INTEGER NOT NULL DEFAULT 0,
+                     withheld TEXT NOT NULL DEFAULT '[]',
+                     withheld_truncated INTEGER NOT NULL DEFAULT 0,
+                     captured_bytes INTEGER NOT NULL DEFAULT 0,
+                     session_end_pending INTEGER NOT NULL DEFAULT 0,
+                     error TEXT,
+                     task_ref TEXT,
+                     journaled_through INTEGER NOT NULL DEFAULT 0,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(agent, generation)
+                 );
+                 CREATE INDEX git_checkpoints_session_end ON git_checkpoints(agent, generation)
+                     WHERE session_end_pending = 1;
+                 CREATE INDEX work_truth_events_window ON events(kind, ts, seq)
+                     WHERE kind = 'git.checkpoint' OR kind = 'handoff.settled';
+                 CREATE TABLE agent_successors (
+                     agent INTEGER PRIMARY KEY,
+                     generation INTEGER NOT NULL,
+                     successor INTEGER NOT NULL
+                 );
+                 CREATE INDEX agent_successors_successor ON agent_successors(successor);",
+        );
+        migrate!(WORK_TRUTH_INTENT_VERSION =>
+            "ALTER TABLE git_checkpoints ADD COLUMN task_command TEXT;
+                 CREATE TABLE git_checkpoint_intents (
+                     common_dir TEXT PRIMARY KEY,
+                     agent INTEGER NOT NULL,
+                     generation INTEGER NOT NULL,
+                     workspace TEXT NOT NULL,
+                     input TEXT NOT NULL,
+                     UNIQUE(agent, generation)
+                 );",
+        );
+        for (version, sql) in [
+            (
+                SWITCH_CHECKOUT_VERSION,
+                include_str!("../../migrations/switch_checkout_owners.sql"),
+            ),
+            (
+                HANDOFF_BUDGET_VERSION,
+                include_str!("../../migrations/automatic_handoff_budget.sql"),
+            ),
+            (
+                WORK_TASK_BINDINGS_VERSION,
+                include_str!("../../migrations/git_work_tasks.sql"),
+            ),
+            (
+                CHECKPOINT_RESTORE_POINTS_VERSION,
+                include_str!("../../migrations/git_checkpoint_restore_points.sql"),
+            ),
+        ] {
+            if current < version {
+                self.migrate_sql(sql, Some(version))?;
+            }
+        }
+        self.migrate_model_mismatch_hold(current)?;
+        migrate!(REPEAT_FAILURE_ALERTS_VERSION =>
+            include_str!("../../migrations/repeat_failure_alerts.sql"),
+        );
+        migrate!(NATIVE_FOLLOWUP_SCHEMA_VERSION =>
+            "ALTER TABLE turns ADD COLUMN native_followup_pending INTEGER NOT NULL DEFAULT 0
+                 CHECK (native_followup_pending IN (0, 1));
+             ALTER TABLE turns ADD COLUMN native_wake_cancel_reason TEXT;
+             ALTER TABLE agents ADD COLUMN native_wake_interrupted_generation INTEGER;",
+        );
+        migrate!(MUSE_TURN_MODEL_VERSION => include_str!("../../migrations/muse_turn_models.sql"));
+        if current < AUTH_LOGIN_SCHEMA_VERSION {
+            self.migrate_auth_login(AUTH_LOGIN_SCHEMA_VERSION)?;
+        }
+        migrate!(MAIL_PENDING_WAKE_VERSION =>
+            "CREATE INDEX messages_pending_wake ON messages(recipient)
+             WHERE read_at IS NULL AND wake = 1;",
+        );
+        migrate!(ATTENTION_LOOKUPS_VERSION =>
+            "CREATE INDEX attention_successful_turns ON turns(agent, completed_at DESC, turn_id DESC)
+             WHERE state = 'completed' AND outcome = 'success'
+               AND started_at > 0 AND completed_at >= started_at;",
+        );
+        migrate!(MAIL_NOTICE_REVISION_VERSION =>
+            include_str!("../../migrations/mail_notice_revision.sql"),
+        );
+        migrate!(CHECKPOINT_RESTORE_INTENT_VERSION =>
+            "CREATE TABLE checkpoint_restore_intents (
+                 id TEXT PRIMARY KEY NOT NULL REFERENCES writes(id),
+                 workspace TEXT NOT NULL UNIQUE,
+                 common_dir TEXT NOT NULL,
+                 writer_boot TEXT,
+                 applying INTEGER NOT NULL DEFAULT 0,
+                 writer_identity TEXT
+             );
+             CREATE INDEX checkpoint_restore_common_dir
+                 ON checkpoint_restore_intents(common_dir);",
+        );
+        migrate!(CHECKPOINT_RESTORE_CUSTODY_VERSION =>
+            "ALTER TABLE checkpoint_restore_intents ADD COLUMN writer_namespace TEXT;
+                 ALTER TABLE checkpoint_restore_intents ADD COLUMN custody_error TEXT;",
+        );
+        if current < FAILED_CUSTODY_VERSION {
+            self.migrate_failed_custody(FAILED_CUSTODY_VERSION)?;
+        }
+        migrate!(CHAT_ARTIFACT_RESUME_VERSION =>
+            "UPDATE artifacts AS artifact
+                 SET generation = agent.generation,
+                     body = json_set(artifact.body, '$.generation', agent.generation)
+                 FROM agents AS agent
+                 WHERE agent.id = artifact.agent AND agent.chat = 1
+                   AND agent.generation > artifact.generation
+                   AND agent.workspace = artifact.path
+                   AND json_extract(artifact.body, '$.agent') = 'a' || agent.id
+                   AND json_extract(artifact.body, '$.path') = agent.workspace
+                   AND json_extract(artifact.body, '$.generation') = artifact.generation
+                   AND json_extract(artifact.body, '$.kind') = 'other'
+                   AND json_extract(artifact.body, '$.purpose') = 'Swarm chat directory'
+                   AND json_extract(artifact.body, '$.state') = 'registered';",
+        );
+        migrate!(OWNER_INBOX_LOOKUPS_VERSION =>
+            "CREATE INDEX owner_inbox_resume_failures ON commands(id, updated_at)
+                   WHERE verb = 'resume' AND principal = 'owner'
+                     AND state IN ('rejected', 'failed');",
+        );
+        migrate!(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION =>
+            "CREATE INDEX attention_native_turn_activity
+                 ON events(agent, generation, json_extract(data, '$.turn_id'), seq, ts, source)
+                 WHERE native_id IS NOT NULL
+                   AND source NOT IN ('daemon', 'os', 'git', 'workspace_process')
+                   AND kind IN ('turn.started', 'turn.completed', 'message.completed',
+                                'tool.started', 'tool.completed', 'request.opened',
+                                'request.resolved', 'request.closed');",
+        );
+        if current < AUTH_LOGIN_UNKNOWN_VERSION {
+            self.migrate_auth_login_unknown(AUTH_LOGIN_UNKNOWN_VERSION)?;
+        }
+        migrate!(ATTENTION_ENDPOINTS_CUSTODY_VERSION =>
+            include_str!("../../migrations/attention_endpoints_and_custody.sql"),
+        );
+        migrate!(PROJECT_OVERVIEW_GIT_VERSION =>
+            "CREATE INDEX project_overview_git ON events(agent, generation, seq DESC)
+                   WHERE source = 'git' AND kind = 'git.changed';",
+        );
+        migrate!(BROKEN_NATIVE_SESSION_VERSION =>
+            "CREATE TABLE broken_native_sessions (
+                    agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    generation INTEGER NOT NULL,
+                    command_id TEXT NOT NULL,
+                    recorded_at INTEGER NOT NULL,
+                    PRIMARY KEY (agent, generation)
+                 );
+                 CREATE INDEX broken_native_sessions_recent ON broken_native_sessions(recorded_at DESC);",
+        );
+        migrate!(CHILD_CLEANUP_VERSION =>
+            "CREATE TABLE child_cleanup (
+                     child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                     child_generation INTEGER NOT NULL CHECK(child_generation > 0),
+                     parent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                     parent_generation INTEGER NOT NULL CHECK(parent_generation > 0),
+                     stop_id TEXT NOT NULL,
+                     not_before INTEGER NOT NULL CHECK(not_before >= 0),
+                     state TEXT NOT NULL CHECK(state IN ('pending','kept','removed')),
+                     reason TEXT NOT NULL,
+                     detail TEXT,
+                     plan_id TEXT, apply_id TEXT, notice_id TEXT,
+                     notice_delivered INTEGER NOT NULL DEFAULT 0 CHECK(notice_delivered IN (0,1)),
+                     PRIMARY KEY(child, child_generation),
+                     CHECK((plan_id IS NULL AND apply_id IS NULL AND notice_id IS NULL)
+                        OR (plan_id IS NOT NULL AND apply_id IS NOT NULL AND notice_id IS NOT NULL))
+                 ) WITHOUT ROWID;
+                 CREATE INDEX child_cleanup_due ON child_cleanup(not_before, child, child_generation)
+                     WHERE state = 'pending' OR (state = 'kept' AND notice_delivered = 0);",
+        );
+        migrate!(RESTART_DEFERRED_SENDS_VERSION =>
+            "CREATE TABLE IF NOT EXISTS restart_deferred_sends (
+               command_id TEXT PRIMARY KEY NOT NULL REFERENCES commands(id) ON DELETE CASCADE,
+               restart_id TEXT NOT NULL,
+               native_scope TEXT NOT NULL,
+               native_ref TEXT NOT NULL,
+               sealed INTEGER NOT NULL DEFAULT 0 CHECK (sealed IN (0, 1))
+             );",
+        );
+        // An earlier private build recorded 138 before it tracked the seal.
+        if !self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('restart_deferred_sends') WHERE name='sealed')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(sql_error!())? {
+            self.connection.execute_batch(
+                "ALTER TABLE restart_deferred_sends ADD COLUMN sealed INTEGER NOT NULL
+                    DEFAULT 0 CHECK (sealed IN (0, 1));",
+            ).map_err(sql_error!())?;
+        }
+        if current < RESTART_CONTINUATION_BRIEF_VERSION {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            if !has_restart_continuation_brief_column(&tx)? {
+                tx.execute_batch(
+                    "ALTER TABLE restart_resume_intents ADD COLUMN continuation_brief INTEGER NOT NULL
+                         DEFAULT 0 CHECK (continuation_brief IN (0, 1));",
+                )
+                .map_err(sql_error!())?;
+            }
+            tx.execute_batch(
+                "UPDATE restart_resume_intents AS r SET continuation_brief=1
+                 WHERE continuation_brief=0 AND EXISTS (
+                   SELECT 1 FROM commands c JOIN events e
+                     ON e.agent=c.target AND e.generation=c.expected_generation
+                   WHERE c.id=r.command_id AND e.kind='agent.lost'
+                     AND json_extract(e.data,'$.reason')='daemon_restart'
+                     AND (json_type(e.data,'$.turn_id') IS 'text'
+                          OR json_extract(e.data,'$.previous_state') IN ('busy','waiting'))
+                 );",
+            )
+            .map_err(sql_error!())?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [RESTART_CONTINUATION_BRIEF_VERSION],
+            )
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
+        migrate!(NEXT_INPUT_CONTEXT_EXPIRY_VERSION =>
+            "CREATE INDEX commands_next_input_context_expiry
+                 ON commands(json_extract(args, '$.expires_at_ms'))
+                 WHERE verb='inject' AND state IN ('accepted','queued')
+                   AND target IS NOT NULL AND generation IS NOT NULL AND turn_id IS NULL
+                   AND json_extract(args, '$.point')='next_input'
+                   AND json_type(args, '$.expires_at_ms')='integer';",
+        );
+        migrate!(SOURCE_REPLAY_COMPARISON_VERSION =>
+            "ALTER TABLE source_state ADD COLUMN last_batch_replay TEXT;",
+        );
+        migrate!(CHILD_DIGEST_ASSIGNMENT_VERSION =>
+            "ALTER TABLE completion_digests ADD COLUMN requested_parent INTEGER;
+                 ALTER TABLE completion_digests ADD COLUMN transferred_child INTEGER;
+                 ALTER TABLE completion_digests ADD COLUMN transferred_mail_id TEXT;
+                 CREATE INDEX completion_digests_wake_mail
+                   ON completion_digests(COALESCE(transferred_mail_id, delivered_mail_id))
+                   WHERE COALESCE(transferred_mail_id, delivered_mail_id) IS NOT NULL;",
+        );
+        migrate!(OWNER_PROJECTION_LOOKUP_VERSION =>
+            include_str!("../../migrations/owner_projection_lookup.sql"),
+        );
+        migrate!(AGENT_RESULT_READS_VERSION =>
+            "CREATE TABLE agent_result_reads (
+                     child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                     generation INTEGER NOT NULL,
+                     parent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                     turn_id TEXT NOT NULL,
+                     PRIMARY KEY(child,generation)
+                 ) WITHOUT ROWID;",
+        );
+        migrate!(FLUENT_READ_REVISIONS_VERSION =>
+            include_str!("../../migrations/fluent_read_revisions.sql"),
+        );
+        if current < DESKTOP_USAGE_LOOKUP_VERSION {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            tx.execute_batch(
+                "CREATE INDEX usage_daemon_tool_pairs ON events(
+                      agent, generation, json_extract(data, '$.turn_id'),
+                      json_extract(data, '$.call_id'), kind, json_extract(data, '$.status'), seq)
+                 WHERE source = 'daemon' AND kind IN ('tool.started', 'tool.completed')
+                   AND json_extract(data, '$.origin') = 'swarm_mcp'
+                   AND json_extract(data, '$.tool') = 'swarm'
+                   AND json_type(data, '$.turn_id') = 'text';",
+            )
+            .map_err(sql_error!())?;
+            tx.execute_batch(autonomy::SHELL_COVERING_INDEX)
+                .map_err(sql_error!())?;
+            usage::context::backfill(&tx)?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [DESKTOP_USAGE_LOOKUP_VERSION],
+            )
+            .map_err(sql_error!())?;
+            commit_transaction(tx, &self.write_faulted)?;
+        }
+        self.migrate_after_146(current)?;
+        if current < WORKSPACE_VERSION {
+            self.migrate_workspaces()?;
+        }
+        migrate!(PUBLICATION_GATE_VERSION =>
+            "UPDATE integration_steps SET outcome='gate_wait'
+               WHERE kind='push_main' AND state='planned' AND outcome IS NULL
+                 AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=integration_steps.task_id
+                   AND t.status='held' AND t.held_reason='gate:merge'
+                   AND json_extract(t.gate_wait,'$.subject.step_id')=integration_steps.id)
+                 AND NOT EXISTS (SELECT 1 FROM check_runs c WHERE c.task_id=integration_steps.task_id
+                   AND json_extract(c.ci_receipt,'$.subject.step_id')=integration_steps.id);
+             CREATE INDEX tasks_publication_held ON tasks(id)
+                WHERE status='held' AND held_reason GLOB 'integration_*';
+             CREATE INDEX events_publication_blocked ON events(json_extract(data,'$.task_id'),seq DESC)
+                WHERE kind='task.publication_blocked';
+             CREATE INDEX integration_steps_recoverable ON integration_steps(task_id,rev,gen)
+                WHERE kind='merge_test' AND state='failed' AND outcome='unexpected';
+             CREATE INDEX integration_steps_parked ON integration_steps(common_dir,updated_at,id)
+                WHERE kind='push_main' AND state='planned' AND outcome='gate_wait';
+             DROP INDEX integration_steps_repo_open;
+             CREATE UNIQUE INDEX integration_steps_repo_open ON integration_steps(common_dir)
+               WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+                 AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait');",
+        );
+        // The completion sequence identifies the Inbox item even after event
+        // pruning. Apply the same cascade rule to events already missing on upgrade.
+        migrate!(LEGACY_PROJECT_CHECK_EVIDENCE_VERSION =>
+            "CREATE TABLE project_check_obligations_new (
+                 completion_seq INTEGER PRIMARY KEY,
+                 agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                 generation INTEGER NOT NULL,
+                 turn_id TEXT NOT NULL,
+                 fingerprint TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK(state IN ('not_started','checker_started','settled')),
+                 outcome TEXT CHECK(outcome IS NULL OR outcome IN ('passed','refused','unknown','stale')),
+                 created_at INTEGER NOT NULL,
+                 settled_at INTEGER,
+                 prune_with_event INTEGER AS (
+                     CASE WHEN state='checker_started' OR (state='settled' AND outcome='unknown')
+                          THEN NULL ELSE completion_seq END
+                 ) VIRTUAL UNIQUE REFERENCES events(seq) ON DELETE CASCADE,
+                 UNIQUE(agent,generation,completion_seq)
+             ) WITHOUT ROWID;
+             INSERT INTO project_check_obligations_new
+                 SELECT completion_seq,agent,generation,turn_id,fingerprint,state,outcome,created_at,settled_at
+                 FROM project_check_obligations o
+                 WHERE state='checker_started' OR (state='settled' AND outcome='unknown')
+                    OR EXISTS(SELECT 1 FROM events WHERE seq=o.completion_seq);
+             DROP TABLE project_check_obligations;
+             ALTER TABLE project_check_obligations_new RENAME TO project_check_obligations;
+             CREATE INDEX project_check_obligations_pending
+                 ON project_check_obligations(completion_seq)
+                 WHERE state='not_started';",
+        );
+        migrate!(PUBLICATION_REGISTRATION_VERSION =>
+            "ALTER TABLE project_registrations ADD COLUMN publication_since INTEGER
+                 CHECK (publication_since BETWEEN 1 AND revision);",
+        );
+        // Earlier releases stored project rotation and manager limits separately
+        // from launch intents and their receipts. Preserve every pending launch.
+        migrate!(ACCOUNT_ADMISSION_VERSION =>
+            "DROP INDEX IF EXISTS launch_intents_fifo;
+             DROP TABLE IF EXISTS arbitration_cursor;
+             DROP TABLE IF EXISTS manager_budgets;",
+        );
+        if current < PUBLICATION_VERDICT_VERSION {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            let now = db!(tx.query_row("SELECT unixepoch()*1000", [], |row| row.get(0)));
+            db!(tx.execute_batch(
+                "ALTER TABLE tasks ADD COLUMN verdict_workflow_rev INTEGER;
+                 ALTER TABLE tasks ADD COLUMN verdict_publication_rev INTEGER;
+                 UPDATE tasks AS t SET (verdict_workflow_rev,verdict_publication_rev)=(
+                    SELECT json_extract(data,'$.workflow_rev'),json_extract(data,'$.publication_rev')
+                    FROM events WHERE kind='task.publication_blocked'
+                      AND json_extract(data,'$.task_id')=t.id AND json_extract(data,'$.rev')=t.rev
+                      AND json_extract(data,'$.gen')=t.gen
+                      AND json_extract(data,'$.reason')=CASE WHEN t.held_reason='blocked:owner_stop'
+                          THEN t.held_reason_before ELSE t.held_reason END
+                    ORDER BY seq DESC LIMIT 1)
+                 WHERE status='held';
+                 DROP INDEX events_publication_blocked;"
+            ));
+            Self::migrate_interrupted_rebuilds_tx(&tx, now)?;
+            let retries = {
+                let mut stmt = db!(tx.prepare(
+                    "UPDATE tasks SET
+                       held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN 'infra' ELSE held_reason_before END,
+                       held_reason=CASE WHEN held_reason='blocked:owner_stop' THEN held_reason ELSE 'infra' END,
+                       updated_at=?1
+                     WHERE status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
+                        THEN held_reason_before ELSE held_reason END) IN
+                        ('integration_unexpected','integration_forge_failed','integration_ci_deadline','integration_failed')
+                     RETURNING id,rev,held_reason"
+                ));
+                let rows = db!(stmt.query_map([now], |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?
+                ))));
+                db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+            };
+            for (task, rev, reason) in retries {
+                task_attempts::schedule_local_retry_tx(
+                    &tx,
+                    &task,
+                    rev,
+                    tasks::InfraRetryKind::Integration,
+                    now,
+                )?;
+                tasks::sync_task_wait_tx(&tx, &task, Some(&reason), now)?;
+            }
+            db!(tx.execute_batch("DROP INDEX integration_steps_recoverable"));
+            db!(tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [PUBLICATION_VERDICT_VERSION]
+            ));
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
+        Ok(())
+    }
+
+    /// Run one migration in its own immediate transaction. Pass a version
+    /// when the batch does not insert its own schema migration row.
+    fn migrate_sql(&mut self, sql: &str, version: Option<i64>) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        tx.execute_batch(sql).map_err(sql_error!())?;
+        if let Some(version) = version {
+            tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [version],
+            )
+            .map_err(sql_error!())?;
+        }
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
+    }
+}

@@ -390,7 +390,8 @@ fn analyze(files: &Sources) -> Result<Analysis> {
                 if is_ddl
                     || op.name("quoted").is_some()
                     || op.name("update_clause").is_some()
-                    || path == "src/schema.rs"
+                    || path == "src/schema/migrations.rs"
+                    || path.starts_with("src/schema/migrations/")
                     || migrations.iter().any(|span| span.contains(&start))
                 {
                     continue;

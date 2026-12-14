@@ -5124,6 +5124,14 @@ why = "The Task Attempt writer owns correction input admission, revision fencing
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/schema/"
+fate = "rewrite"
+stage = 7
+target = "store.md"
+why = "The split schema modules retain the schema's migration and live-definition ownership while superseded Task projections are retired."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7
