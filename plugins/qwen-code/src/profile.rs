@@ -145,6 +145,8 @@ impl Plan {
             .as_deref()
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
+            // Node cannot resolve a Windows verbatim (`\\?\`) working directory.
+            .map(|path| eliot_plugin::acp::env::without_verbatim_prefix(&path))
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProfileError,
