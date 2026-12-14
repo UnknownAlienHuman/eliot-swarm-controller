@@ -24,6 +24,7 @@ pub(super) use inventory::{
     InitialCleanupDiscovery, PENDING_CLEANUP_INDEX, pending_native_only_agents,
 };
 use inventory::{PENDING_CLEANUP_ITEMS, PENDING_NATIVE_ONLY};
+pub use ledger::GitResource;
 use ledger::STARTUP_NATIVE_SESSION_PURPOSE;
 pub(super) use ledger::{
     CLEANUP_PLAN_AGE, ChatDirectoryResume, CleanupPrune, REMOVED_ARTIFACT,
@@ -32,6 +33,7 @@ pub(super) use ledger::{
     settled_cleanup_plan_select, stale_cleanup_plan_select, start_chat_directory_artifact_tx,
     transfer_workspace_artifacts_tx,
 };
+pub(crate) use ledger::{backfill_task_remote_resources_tx, record_git_tx, reserve_task_ref_tx};
 use native::{
     confirmed_native_effects, native_cascade_custody_changed, require_native_cascade_root,
 };

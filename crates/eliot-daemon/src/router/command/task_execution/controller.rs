@@ -141,6 +141,8 @@ impl Router {
         let mut reconciles = JoinSet::new();
         let mut claims = HashMap::new();
         let mut workers = JoinSet::new();
+        let mut resources = JoinSet::new();
+        let mut progress = self.progress_receiver();
         let mut dispatches: HashMap<Id, (String, TaskDispatch)> = HashMap::new();
         loop {
             if *shutdown.borrow() {
@@ -150,7 +152,7 @@ impl Router {
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
             }
-            let (next, in_flight) = self
+            let (next, resource_next, in_flight) = self
                 .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight)
                 .await?;
             if initial {
@@ -160,6 +162,8 @@ impl Router {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            let resource_next = resource_next.filter(|_| resources.is_empty());
+            let next = next.into_iter().chain(resource_next).min();
             for key in queue.ready.drain() {
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
@@ -207,7 +211,19 @@ impl Router {
             };
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
-                () = deadline, if next.is_some() => {}
+                () = deadline, if next.is_some() => {
+                    if resource_next.is_some_and(|at| at <= now_ms()) {
+                        let router = self.clone();
+                        resources.spawn(async move {
+                            router.reconcile_missing_worktrees().await?;
+                            router.reconcile_git_resources().await
+                        });
+                    }
+                }
+                Ok(()) = progress.changed(), if resources.is_empty() => {}
+                Some(result) = resources.join_next(), if !resources.is_empty() => {
+                    result.map_err(|_| Error::new(ErrorCode::WorkerTaskFailed, "Resource reconciliation worker failed"))??;
+                }
                 (scope, identity) = self.inner.plugin_host.next_task_exit() => {
                     queue.wake(&scope.task);
                     queue.exits.entry(scope.task.clone()).or_default().push((scope, Some(identity)));
@@ -418,7 +434,7 @@ impl Router {
         queue: &mut TaskQueue,
         wakes: Wakes,
         in_flight: HashMap<String, bool>,
-    ) -> Result<(Option<i64>, HashMap<String, bool>)> {
+    ) -> Result<(Option<i64>, Option<i64>, HashMap<String, bool>)> {
         let scan = wakes.rebuild || wakes.shared;
         let durable = if scan {
             let boundary = self
@@ -489,50 +505,57 @@ impl Router {
                     .map(|(kind, id)| (task.clone(), *kind, id.clone()))
             })
             .collect();
-        let (keys, parents, next, in_flight, through) = tokio::task::spawn_blocking(move || {
-            readers.read(|store| {
-                let now = now_ms();
-                let mut keys = Vec::new();
-                let through = if scan {
-                    let high_water = store.high_water()?;
-                    keys = store.task_controller_keys(now, !wakes.rebuild)?;
-                    keys.extend(store.task_aggregate_work_keys()?);
-                    keys.extend(store.task_result_work_keys(now)?);
-                    // A control may have committed after the barrier. Leave
-                    // its wake pending until the journal has caught up.
-                    (durable && store.pending_task_control(None)?.is_none()).then_some(high_water)
-                } else {
-                    None
-                };
-                if wakes.rebuild {
-                    keys.extend(store.due_remote_task_keys(now)?);
-                    keys.extend(store.task_replacement_disk_wait_keys()?);
-                }
-                // A failed follow-up read is not a failed Runtime operation.
-                for task in wakes.check_intents {
-                    if store.next_task_runtime_intent(&task, now)?.is_some() {
-                        keys.push(task);
+        let (keys, parents, next, resource_next, in_flight, through) =
+            tokio::task::spawn_blocking(move || {
+                readers.read(|store| {
+                    let now = now_ms();
+                    let mut keys = Vec::new();
+                    let through = if scan {
+                        let high_water = store.high_water()?;
+                        keys = store.task_controller_keys(now, !wakes.rebuild)?;
+                        keys.extend(store.task_aggregate_work_keys()?);
+                        keys.extend(store.task_result_work_keys(now)?);
+                        // A control may have committed after the barrier. Leave
+                        // its wake pending until the journal has caught up.
+                        (durable && store.pending_task_control(None)?.is_none())
+                            .then_some(high_water)
+                    } else {
+                        None
+                    };
+                    if wakes.rebuild {
+                        keys.extend(store.due_remote_task_keys(now)?);
+                        keys.extend(store.task_replacement_disk_wait_keys()?);
                     }
-                }
-                for task in wakes.check_results {
-                    if store.has_task_result_work(&task, now)? {
-                        keys.push(task);
+                    // A failed follow-up read is not a failed Runtime operation.
+                    for task in wakes.check_intents {
+                        if store.next_task_runtime_intent(&task, now)?.is_some() {
+                            keys.push(task);
+                        }
                     }
-                }
-                let mut parents = Vec::new();
-                for child in wakes.children {
-                    if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
-                        parents.push(parent);
+                    for task in wakes.check_results {
+                        if store.has_task_result_work(&task, now)? {
+                            keys.push(task);
+                        }
                     }
-                }
-                let (due, next) =
-                    store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
-                keys.extend(due);
-                Ok((keys, parents, next, in_flight, through))
+                    let mut parents = Vec::new();
+                    for child in wakes.children {
+                        if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
+                            parents.push(parent);
+                        }
+                    }
+                    let (due, next) =
+                        store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
+                    keys.extend(due);
+                    let resource_next = store
+                        .git_resource_deadline()?
+                        .into_iter()
+                        .chain(store.worktree_observation_deadline()?)
+                        .min();
+                    Ok((keys, parents, next, resource_next, in_flight, through))
+                })
             })
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
         queue.ready.extend(keys);
         for parent in parents {
             queue.wake(&parent);
@@ -540,7 +563,7 @@ impl Router {
         if let Some(through) = through {
             queue.shared_through = through;
         }
-        Ok((next, in_flight))
+        Ok((next, resource_next, in_flight))
     }
 
     async fn run_task_dispatch(

@@ -291,7 +291,7 @@ impl Store {
             return Ok(Vec::new());
         };
         let mut statement = connection
-            .prepare("SELECT body FROM artifacts")
+            .prepare("SELECT body FROM artifacts WHERE agent IS NOT NULL")
             .map_err(sql_error!())?;
         let bodies = statement
             .query_map([], |row| row.get::<_, String>(0))

@@ -86,6 +86,7 @@ pub(crate) async fn require_stopped_worktree_retirement(
 }
 
 pub(crate) struct BranchClassification {
+    pub(crate) present: bool,
     pub(crate) remote: String,
     pub(crate) url: String,
     pub(crate) tip: String,
@@ -275,7 +276,13 @@ pub(crate) async fn classify_branch(
             "remote branch exists without a freshly resolved tracking tip",
         ));
     }
-    Ok(BranchClassification { remote, url, tip })
+    let present = super::parse_remote_ref(&remote_heads.stdout, &branch_ref)?.is_some();
+    Ok(BranchClassification {
+        remote,
+        url,
+        tip,
+        present,
+    })
 }
 
 async fn fetch_default_tip(
@@ -392,7 +399,7 @@ async fn branch_upstream_remote(
 /// Read the exact remote URL from local repository config. The URL is
 /// validated as an endpoint by the isolated transport before any network
 /// use; only file/HTTPS/HTTP/git transports are admitted.
-async fn branch_remote_url(
+pub(crate) async fn branch_remote_url(
     probe: &crate::git_monitor::GitProbe,
     repo: &Path,
     remote: &str,
@@ -430,7 +437,7 @@ async fn branch_remote_url(
     Ok(url)
 }
 
-async fn branch_default(
+pub(crate) async fn branch_default(
     data_root: &Path,
     checkout: &str,
     remote: &str,

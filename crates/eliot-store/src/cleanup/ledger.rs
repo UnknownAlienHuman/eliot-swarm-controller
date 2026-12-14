@@ -49,6 +49,405 @@ fn insert_artifact(tx: &Transaction<'_>, agent: i64, artifact: &ArtifactView) ->
     Ok(())
 }
 
+// The creating operation owns the row, even when a later publication reuses
+// the same ref name. Only the original operation can bind its readback.
+pub(crate) fn record_git_tx(tx: &Connection, id: &str, path: &str, body: Value) -> Result<()> {
+    let raw = encode_json(&body)?;
+    if body["state"] == "live" {
+        // Only the latest publication owns this head or native PR. Do not
+        // retire an unresolved sender or a receipt for another endpoint.
+        db!(tx.execute(
+            "UPDATE artifacts AS a SET body=json_set(a.body,'$.state','superseded')
+             WHERE a.agent IS NULL AND json_valid(a.body) AND a.cleanup_state='live' AND a.id<>?1
+               AND a.generation=json_extract(?2,'$.gen')
+               AND json_extract(a.body,'$.task')=json_extract(?2,'$.task')
+               AND json_extract(a.body,'$.kind')=json_extract(?2,'$.kind')
+               AND json_extract(a.body,'$.reference')=json_extract(?2,'$.reference')
+               AND json_extract(a.body,'$.pr') IS json_extract(?2,'$.pr')
+               AND EXISTS (SELECT 1 FROM integration_steps old JOIN integration_steps new
+                 ON new.common_dir=old.common_dir AND json_extract(new.transport,'$.endpoint')=json_extract(old.transport,'$.endpoint')
+                 WHERE old.id=json_extract(a.body,'$.op_id') AND new.id=json_extract(?2,'$.op_id'))",
+            params![id,raw]));
+    }
+    let changed = db!(tx.execute(
+        "INSERT INTO artifacts(id,generation,path,body,seq)
+         SELECT ?1,COALESCE(json_extract(?3,'$.gen'),0),?2,?3,COALESCE(MAX(seq),0)+1 FROM artifacts WHERE true
+         ON CONFLICT(id) DO UPDATE SET body=excluded.body
+         WHERE artifacts.agent IS NULL AND artifacts.path=excluded.path
+           AND json_extract(artifacts.body,'$.op_id')=json_extract(excluded.body,'$.op_id')
+           AND json_extract(artifacts.body,'$.kind')=json_extract(excluded.body,'$.kind')
+           AND json_extract(artifacts.body,'$.oid')=json_extract(excluded.body,'$.oid')",
+        params![id,path,raw]));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Git resource binding changed",
+        ));
+    }
+    Ok(())
+}
+
+/// Backfill remote resources from settled Task publication receipts. Receipt
+/// fields provide ownership and ref identity, including the final train member.
+pub(crate) fn backfill_task_remote_resources_tx(tx: &Connection) -> Result<()> {
+    db!(tx.execute_batch(
+        "CREATE INDEX artifacts_git_owner ON artifacts(json_extract(body,'$.task'),generation,json_extract(body,'$.reference'))
+           WHERE agent IS NULL AND json_valid(body);
+         WITH receipts AS (
+            SELECT id,task_id,gen,new_oid AS oid,common_dir,updated_at,
+              json_extract(transport,'$.canonical_checkout') AS repo,
+              json_extract(admissions,'$.pr_receipt.repository_id') AS repository_id,
+              CASE kind WHEN 'pr' THEN 'pull_request' ELSE 'remote_branch' END AS kind,
+              CASE kind WHEN 'pr' THEN 'refs/heads/'||json_extract(admissions,'$.pr_receipt.head_ref')
+                   ELSE json_extract(admissions,'$.forge.head_ref') END AS head,
+              json_extract(admissions,'$.pr_receipt.number') AS pr,
+              json_extract(input,'$.train.members[#-1].candidate.author') AS tail
+            FROM integration_steps WHERE kind IN ('push_branch','pr') AND state='done' AND outcome='published'
+         ), owned AS (
+            SELECT *, 'git:'||kind||':'||id AS key,
+              CASE WHEN head IN ('refs/heads/swarm/'||task_id,'refs/heads/swarm/'||task_id||'-g'||gen)
+                   THEN task_id ELSE json_extract(tail,'$.task') END AS owner,
+              CASE WHEN head IN ('refs/heads/swarm/'||task_id,'refs/heads/swarm/'||task_id||'-g'||gen)
+                   THEN gen ELSE json_extract(tail,'$.gen') END AS generation
+            FROM receipts WHERE oid IS NOT NULL
+         )
+         INSERT INTO artifacts(id,path,generation,body,seq)
+         SELECT key,key,generation,json_object('kind',kind,'op_id',id,'task',owner,'gen',generation,
+            'reference',head,'oid',oid,'pr',pr,'repo',repo,'common',common_dir,'repository_id',repository_id,
+            'state',CASE WHEN EXISTS (
+              SELECT 1 FROM integration_steps c WHERE c.kind='cleanup' AND c.task_id=owned.owner
+                AND c.common_dir=owned.common_dir AND c.gen=owned.generation AND c.updated_at>=owned.updated_at
+                AND json_extract(c.admissions,'$.head_ref')=owned.head AND c.outcome='remote_absent'
+            ) THEN 'removed'
+              WHEN row_number() OVER (PARTITION BY owner,generation,common_dir,kind,head,pr
+                                      ORDER BY updated_at DESC,id DESC)>1 THEN 'superseded'
+              ELSE 'live' END),
+            (SELECT COALESCE(MAX(seq),0) FROM artifacts)+row_number() OVER (ORDER BY id)
+         FROM owned WHERE head IN ('refs/heads/swarm/'||owner,'refs/heads/swarm/'||owner||'-g'||generation);
+
+         UPDATE artifacts AS a SET body=json_set(a.body,'$.removal',c.id,'$.boot',c.sender_boot,
+             '$.armed',json(CASE WHEN c.sender_armed THEN 'true' ELSE 'false' END),
+             '$.process',json(c.sender_process),'$.state','removing')
+         FROM integration_steps c JOIN integration_steps p ON p.common_dir=c.common_dir
+           AND json_extract(p.transport,'$.endpoint') IS json_extract(c.transport,'$.endpoint')
+         WHERE c.kind='cleanup' AND c.state IN ('sending','unknown')
+           AND json_extract(a.body,'$.op_id')=p.id AND json_extract(a.body,'$.oid')=c.new_oid
+           AND json_extract(c.admissions,'$.effect')='remove_remote_branch'
+           AND a.agent IS NULL AND json_valid(a.body) AND a.cleanup_state='live' AND a.generation=c.gen
+           AND json_extract(a.body,'$.task')=c.task_id
+           AND json_extract(a.body,'$.reference')=json_extract(c.admissions,'$.head_ref')
+           AND json_extract(a.body,'$.pr') IS json_extract(c.admissions,'$.closing_pr');"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct GitResource {
+    pub kind: String,
+    pub task: Option<String>,
+    pub pr: Option<u64>,
+    pub repository_id: Option<u64>,
+    pub id: String,
+    pub op_id: String,
+    pub removal: Option<String>,
+    pub boot: Option<String>,
+    #[serde(default)]
+    pub armed: bool,
+    pub process: Option<core::ProcessIdentity>,
+    pub state: String,
+    pub repo: String,
+    pub common: String,
+    pub reference: String,
+    pub oid: String,
+    pub remote: Option<String>,
+    pub endpoint_digest: Option<String>,
+    pub branch: Option<ArtifactView>,
+}
+
+fn ref_id(op: &str, reference: &str) -> String {
+    format!(
+        "git:{op}:{}",
+        core::task_revision_digest(reference.as_bytes())
+    )
+}
+
+pub(crate) fn reserve_task_ref_tx(
+    tx: &Connection,
+    op: &str,
+    scope: &core::CommandScope,
+    input: &core::WorkspacePreparationInput,
+    reference: &str,
+    oid: &str,
+) -> Result<()> {
+    let id = ref_id(op, reference);
+    let kind = if reference.starts_with("refs/swarm/cloud/") {
+        "cloud_ref"
+    } else {
+        "archive_ref"
+    };
+    record_git_tx(
+        tx,
+        &id,
+        &id,
+        json!({"kind":kind,"state":"planned","op_id":op,
+        "task":scope.task,"gen":scope.r#gen,"attempt":scope.attempt_id,
+        "repo":input.repo_path,"common":input.repo_common_dir,"reference":reference,"oid":oid}),
+    )
+}
+
+impl Store {
+    pub fn reserve_cloud_pin(
+        &mut self,
+        scope: &core::CommandScope,
+        input: &core::WorkspacePreparationInput,
+        reference: &str,
+        oid: &str,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            if !is_git_oid(oid) || reference != format!("refs/swarm/cloud/{}-g{}",scope.task,scope.r#gen)
+                || !db!(tx.query_row("SELECT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t ON t.id=a.task_id
+                   WHERE a.task_id=?1 AND a.gen=?2 AND a.attempt_id=?3 AND t.project_id=?4 AND t.gen=a.gen
+                     AND t.status NOT IN ('done','cancelled'))",
+                   params![scope.task,scope.r#gen,scope.attempt_id,input.project],|r| r.get::<_,bool>(0))) {
+                return Err(Error::new(ErrorCode::IdentityChanged,"Cloud pin authority changed"));
+            }
+            reserve_task_ref_tx(tx,&scope.op_id,scope,input,reference,oid)
+        })
+    }
+
+    pub fn confirm_cloud_pin(&mut self, scope: &core::CommandScope, oid: &str) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE artifacts SET body=json_set(body,'$.state','live')
+                 WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.kind')='cloud_ref'
+                   AND json_extract(body,'$.attempt')=?1 AND json_extract(body,'$.oid')=?2
+                   AND cleanup_state='planned'",
+                params![scope.attempt_id, oid]
+            ));
+            Ok(())
+        })
+    }
+
+    pub fn reserve_branch_retirement(
+        &mut self,
+        op: &str,
+        artifact: &ArtifactView,
+        creating: bool,
+        remote: Option<(&str, &str)>,
+        now: i64,
+    ) -> Result<()> {
+        let git = artifact
+            .git
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing branch binding"))?;
+        self.task_write(|tx|{
+            if !db!(tx.query_row("SELECT EXISTS(SELECT 1 FROM artifacts a JOIN cleanup_plans p ON p.apply_id=?1
+                WHERE a.id=?2 AND a.agent=?3 AND a.generation=?4 AND a.cleanup_state='unknown'
+                  AND json_extract(a.body,'$.identity')=?5
+                  AND (?6=0 OR (p.principal='owner' AND json_extract(p.body,'$.apply_request.delete_remote')=1)))",
+                params![op,artifact.id,parse_agent_id(&artifact.agent)?,artifact.generation,artifact.identity,remote.is_some()],
+                |r|r.get::<_,bool>(0))) {
+                return Err(Error::new(ErrorCode::IdentityChanged,"Branch retirement authority changed"));
+            }
+            let archive=format!("refs/eliot/archive/{}",git.branch);
+            let head=format!("refs/heads/{}",git.branch);
+            for (kind,reference,target) in [("archive_ref",&archive,None),("remote_branch",&head,remote)] {
+                if kind=="remote_branch" && target.is_none() {continue;}
+                let id=ref_id(op,&format!("{}:{reference}",git.common));
+                record_git_tx(tx,&id,&id,json!({"kind":kind,"op_id":op,"state":"planned",
+                    "agent":artifact.agent,"gen":artifact.generation,"branch":artifact,"due_at":now.saturating_add(60_000),
+                    "preserve":target.is_none() && !creating,
+                    "repo":git.repo,"common":git.common,"reference":reference,"oid":artifact.identity,
+                    "remote":target.map(|t|t.0),"endpoint_digest":target.map(|t|core::task_revision_digest(t.1.as_bytes()))}))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn record_retirement_refs(
+        &mut self,
+        workspace: &core::WorkspacePreparation,
+        op: &str,
+        refs: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            for (reference,oid) in refs {
+                let id=ref_id(op,&reference);
+                record_git_tx(tx,&id,&id,json!({"kind":"archive_ref","state":"planned","op_id":op,
+                    "agent":workspace.agent,"gen":workspace.target_generation,"workspace":workspace.worktree_path,
+                    "repo":workspace.repo_path,"common":workspace.repo_common_dir,"reference":reference,"oid":oid}))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+// Workspace deletion and publication are separate authorities. A generation
+// alone never proves that its writer or handoff has finished.
+const RELEASED_GIT: &str = "FROM artifacts a WHERE a.agent IS NULL AND json_valid(a.body)
+    AND a.cleanup_state IN ('planned','live','removing','retained')
+    AND json_extract(a.body,'$.reference') IS NOT NULL
+    AND CASE
+      WHEN json_type(a.body,'$.branch')='object' THEN
+        a.cleanup_state<>'planned' OR json_extract(a.body,'$.kind')='archive_ref'
+      WHEN json_extract(a.body,'$.kind') IN ('remote_branch','pull_request') THEN
+        a.cleanup_state<>'planned' AND EXISTS (
+          SELECT 1 FROM tasks t WHERE t.id=json_extract(a.body,'$.task')
+            AND (a.generation<t.gen OR t.status IN ('done','cancelled'))
+            AND (a.cleanup_state='removing' OR t.held_reason IS NOT 'blocked:owner_stop'))
+        AND (json_extract(a.body,'$.kind')='pull_request' OR NOT EXISTS (
+          SELECT 1 FROM artifacts p WHERE p.agent IS NULL AND json_valid(p.body) AND p.generation=a.generation
+            AND p.cleanup_state IN ('planned','live','removing','retained')
+            AND json_extract(p.body,'$.task')=json_extract(a.body,'$.task')
+            AND json_extract(p.body,'$.reference')=json_extract(a.body,'$.reference')
+            AND json_extract(p.body,'$.kind')='pull_request'))
+      WHEN json_extract(a.body,'$.workspace') IS NOT NULL THEN NOT EXISTS (
+        SELECT 1 FROM workspaces w WHERE w.worktree_path=json_extract(a.body,'$.workspace') AND w.phase<>'removed')
+      WHEN json_extract(a.body,'$.kind')='archive_ref' THEN EXISTS (
+        SELECT 1 FROM integration_steps s WHERE s.id=json_extract(a.body,'$.op_id') AND s.kind='cleanup'
+          AND s.state='done' AND s.outcome='ok')
+      WHEN json_extract(a.body,'$.kind')='cloud_ref' THEN EXISTS (
+        SELECT 1 FROM tasks t WHERE t.id=json_extract(a.body,'$.task') AND t.status IN ('done','cancelled')
+          AND NOT EXISTS (SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.state IN ('planned','sending','unknown')))
+      ELSE 0 END";
+
+impl Store {
+    /// A crash can leave the local ref transaction committed and its apply
+    /// receipt open. Only the exact frozen branch/plan pair can release it.
+    pub fn confirm_branch_retirement(
+        &mut self,
+        row: &GitResource,
+        artifact: &ArtifactView,
+    ) -> Result<()> {
+        self.require_cleanup_attempt_idle(artifact)?;
+        let (principal, request): (String, String) = db!(self.connection.query_row(
+            "SELECT p.principal,json_extract(p.body,'$.apply_request') FROM cleanup_plans p
+             JOIN artifacts b ON b.id=?2 AND b.cleanup_state='unknown'
+             WHERE p.apply_id=?1 AND json_extract(b.body,'$.identity')=?3",
+            params![row.op_id, artifact.id, row.oid],
+            |r| Ok((r.get(0)?, r.get(1)?))
+        ));
+        let CleanupJobReceipt::Apply(mut response) =
+            self.cleanup_job_receipt(&principal, &row.op_id)?
+        else {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Branch cleanup receipt changed",
+            ));
+        };
+        let item = response
+            .items
+            .iter_mut()
+            .find(|i| i.artifact_id == artifact.id && i.outcome == "unknown")
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "No pending branch retirement"))?;
+        item.outcome = "removed".into();
+        item.reason = None;
+        let outcome = item.clone();
+        self.settle_cleanup_item(
+            &principal,
+            &decode_typed_json(&request)?,
+            &mut response,
+            artifact,
+            &outcome,
+        )
+    }
+
+    pub fn git_resource_deadline(&self) -> Result<Option<i64>> {
+        let mut stmt = db!(self.connection.prepare_cached(&format!(
+            "SELECT MIN(COALESCE(json_extract(a.body,'$.due_at'),0)) {RELEASED_GIT}"
+        )));
+        Ok(db!(stmt.query_row([], |r| r.get(0))))
+    }
+
+    pub fn due_git_resource(&self, now: i64) -> Result<Option<GitResource>> {
+        let mut stmt = db!(self.connection.prepare_cached(&format!(
+            "SELECT json_set(a.body,'$.id',a.id) {RELEASED_GIT}
+               AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
+             ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT 1"
+        )));
+        let raw: Option<String> = db!(stmt.query_row([now], |r| r.get(0)).optional());
+        raw.map(|s| {
+            serde_json::from_str(&s)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Invalid Git resource"))
+        })
+        .transpose()
+    }
+
+    pub fn bind_git_sender(
+        &mut self,
+        op: &str,
+        armed: bool,
+        process: Option<&core::ProcessIdentity>,
+    ) -> Result<()> {
+        self.task_write(|tx|{
+            let changed=db!(tx.execute(
+                "UPDATE artifacts SET body=json_set(body,'$.armed',json(?2),'$.process',json(?3))
+                 WHERE agent IS NULL AND json_valid(body) AND cleanup_state='removing' AND json_extract(body,'$.removal')=?1
+                   AND json_extract(body,'$.armed')=?4 AND (?3='null' OR json_extract(body,'$.process') IS NULL)",
+                params![op,encode_json(&armed)?,encode_json(&process)?,!armed || process.is_some()]));
+            if changed!=1 {return Err(Error::new(ErrorCode::IdentityChanged,"Git sender custody changed"));}
+            Ok(())
+        })
+    }
+
+    pub(crate) fn begin_git_removal_tx(
+        tx: &Connection,
+        row: &GitResource,
+        op: &str,
+        boot: &str,
+    ) -> Result<()> {
+        let changed = db!(tx.execute(
+            &format!(
+                "UPDATE artifacts SET body=json_set(body,'$.state','removing','$.removal',?4,
+                        '$.boot',?5,'$.armed',json('false'),'$.process',NULL)
+                 WHERE id IN (SELECT a.id {RELEASED_GIT} AND a.id=?1 AND a.cleanup_state=?2
+                  AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=json_extract(a.body,'$.task')
+                    AND t.held_reason='blocked:owner_stop')
+                  AND json_extract(a.body,'$.oid')=?3)"
+            ),
+            params![row.id, row.state, row.oid, op, boot]
+        ));
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Git resource owner changed",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn settle_git_removal(
+        &mut self,
+        row: &GitResource,
+        wait: Option<&OwnerWait>,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.task_write(|tx| {
+            let changed=db!(tx.execute(
+                "UPDATE artifacts SET body=json_set(body,'$.state',CASE WHEN ?2 IS NULL THEN 'removed'
+                    WHEN json_extract(body,'$.armed') THEN 'removing'
+                    WHEN cleanup_state='planned' AND json_type(body,'$.branch')='object' THEN 'planned'
+                    ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2))
+                WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?4
+                  AND (cleanup_state=?5 OR cleanup_state='removing')",
+                params![row.id,wait.map(encode_json).transpose()?,wait.and_then(|w|w.next_at_ms),row.oid,row.state]
+            ));
+            if changed==0 {return Ok(None);}
+            // One wait per creating operation, even for a whole reflog.
+            let pending:Option<String>=db!(tx.query_row(
+                "SELECT json_extract(body,'$.wait') FROM artifacts
+                 WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1 AND json_type(body,'$.wait')='object'
+                   AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
+                [&row.op_id],|r|r.get(0)).optional());
+            crate::coordination::sync_owner_wait_tx(tx,
+                &format!("git:retention:{}",core::task_revision_digest(row.op_id.as_bytes())),
+                pending.as_deref().map(decode_typed_json).transpose()?.as_ref(),now)?;
+            wait.is_none().then(||crate::insert_daemon_event(tx,now,
+                if row.task.is_some() {"task.artifact_removed"} else {"artifact.removed"},"cleanup",None,None,
+                json!({"artifact_id":row.id,"op_id":row.op_id,"task_id":row.task}))).transpose()
+        })
+    }
+}
+
 pub(crate) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
@@ -1179,6 +1578,15 @@ impl Store {
         outcome: &CleanupItemOutcome,
     ) -> Result<()> {
         update_cleanup_receipt(tx, principal, request, response)?;
+        if artifact.kind == ArtifactKind::Branch && outcome.outcome != "unknown" {
+            // Release both follow-ups with the local receipt. Their authority
+            // survives pruning of the original branch tombstone.
+            db!(tx.execute("UPDATE artifacts SET body=json_set(body,'$.state',
+                    CASE WHEN json_extract(body,'$.preserve') THEN 'removed' ELSE ?3 END,'$.due_at',0)
+                WHERE agent IS NULL AND cleanup_state='planned' AND json_extract(body,'$.branch.id')=?1
+                  AND json_extract(body,'$.op_id')=?2",
+                params![artifact.id, request.id, if outcome.outcome=="removed" {"live"} else {"removed"}]));
+        }
         if artifact.kind != ArtifactKind::Worktree || outcome.outcome == "removed" {
             let mut updated = artifact.clone();
             updated.state = match outcome.outcome.as_str() {
@@ -1478,4 +1886,38 @@ fn count_stranded_consumed_plans_tx(tx: &Transaction<'_>) -> Result<i64> {
         |row| row.get(0),
     )
     .map_err(sql_error!())
+}
+
+const WORKTREE_DUE: &str =
+    "FROM artifacts a JOIN workspaces w ON w.agent=a.agent AND w.worktree_path=a.path
+    WHERE a.cleanup_rank=1 AND a.cleanup_state IN ('registered','unknown')
+      AND w.phase IN ('ready','unknown')";
+
+impl Store {
+    pub fn worktree_observation_deadline(&self) -> Result<Option<i64>> {
+        let mut stmt = db!(self.connection.prepare_cached(&format!(
+            "SELECT MIN(COALESCE(json_extract(a.body,'$.due_at'),0)) {WORKTREE_DUE}"
+        )));
+        Ok(db!(stmt.query_row([], |r| r.get(0))))
+    }
+
+    /// Advance the selected page together. A stale Agent generation never
+    /// substitutes for the live workspace binding checked at dispatch.
+    pub fn take_due_worktrees(&mut self, now: i64) -> Result<Vec<ArtifactView>> {
+        self.task_write(|tx| {
+            let mut stmt = db!(tx.prepare_cached(&format!(
+                "UPDATE artifacts SET body=json_set(body,'$.due_at',?2)
+                 WHERE id IN (SELECT a.id {WORKTREE_DUE}
+                   AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
+                   ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT 64)
+                 RETURNING body"
+            )));
+            let mut rows = db!(stmt.query(params![now, now.saturating_add(15_000)]));
+            let mut artifacts = Vec::new();
+            while let Some(row) = db!(rows.next()) {
+                artifacts.push(decode_typed_json(&db!(row.get::<_, String>(0)))?);
+            }
+            Ok(artifacts)
+        })
+    }
 }

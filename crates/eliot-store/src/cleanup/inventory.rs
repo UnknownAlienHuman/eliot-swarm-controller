@@ -517,7 +517,7 @@ impl Store {
             let remaining = CLEANUP_INVENTORY_SCAN - scanned;
             let sql = manual_sql.as_deref().unwrap_or(
                 "SELECT body, seq, agent, generation, NULL FROM artifacts
-                     WHERE seq > ?1 AND seq <= ?2
+                     WHERE agent IS NOT NULL AND seq > ?1 AND seq <= ?2
                        AND CASE
                          WHEN NOT json_valid(body) THEN 0
                          WHEN ?4 AND json_extract(body,'$.kind')='native_session' THEN 0

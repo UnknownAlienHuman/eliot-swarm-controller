@@ -1,4 +1,4 @@
-//! Performs and reads back released Workspace and superseded publication cleanup.
+//! Performs and reads back released Workspace cleanup.
 
 use super::*;
 use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
@@ -7,11 +7,6 @@ use crate::scripts::process::run_integration_process_with_input;
 use eliot_core::api::is_git_oid;
 use eliot_core::{Event, workspace_path_key};
 use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
-
-enum RemoteCleanup {
-    PrClosed(u64),
-    Branch(Option<String>),
-}
 
 struct TaskRemovalPreflight {
     card: Option<(Directory, Vec<u8>)>,
@@ -77,39 +72,6 @@ impl WorkspaceManager {
         // Read the committed journal entry and its Runtime, WIP and custody
         // together. Effect admission rechecks the live step under the writer.
         let step = self.cleanup_step(id).await?;
-        if step.effect == Effect::RemoveRemoteBranch {
-            let result = self.drive_remote_cleanup(&step, shutdown).await;
-            let events = match result {
-                Ok(RemoteCleanup::PrClosed(number)) => {
-                    self.inner
-                        .store
-                        .confirm_cleanup_pr_closed(&step.id, number)
-                        .await?;
-                    Vec::new()
-                }
-                Ok(RemoteCleanup::Branch(tip)) => {
-                    let events = self
-                        .inner
-                        .store
-                        .settle_remote_cleanup(&step.id, tip.as_deref())
-                        .await?;
-                    task_publication::cleanup(&self.inner.data_root, &step.id);
-                    events
-                }
-                Err(error) => {
-                    let reason = match error.code {
-                        ErrorCode::SourceIntegrity | ErrorCode::NotAllowed => "remote_unverified",
-                        _ => "remote_unreadable",
-                    };
-                    self.inner
-                        .store
-                        .defer_task_cleanup(&step.id, reason)
-                        .await?
-                }
-            };
-            self.inner.bus.publish(&events);
-            return Ok(true);
-        }
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
         let settlement = match result {
@@ -134,100 +96,6 @@ impl WorkspaceManager {
         events.extend(settlement);
         self.inner.bus.publish(&events);
         Ok(true)
-    }
-
-    async fn drive_remote_cleanup(
-        &self,
-        step: &TaskCleanupStep,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<RemoteCleanup> {
-        let gh = self
-            .inner
-            .store
-            .read(|reader| reader.verify_remote_cleanup(step))?;
-        let scope = &step.workspace.scope;
-        let head = step.remote_head()?;
-        let short = head
-            .strip_prefix("refs/heads/")
-            .ok_or_else(identity_changed)?;
-        let remote = step.remote.as_ref().ok_or_else(identity_changed)?;
-        let policy = Arc::new(SecretPolicy::default());
-        let mut expected = step
-            .tip
-            .as_deref()
-            .filter(|oid| is_git_oid(oid))
-            .ok_or_else(identity_changed)?;
-        if step.reconciling {
-            require_closed_sender(step)?;
-            if step.closing_pr().is_some() {
-                return confirm_closed_pr(step, &gh, &policy, shutdown).await;
-            }
-        }
-        let mut git = task_publication::PublicationGit::open_cleanup(
-            &self.inner.data_root,
-            &step.id,
-            remote,
-            shutdown.clone(),
-        )
-        .await?;
-        if step.reconciling {
-            return Ok(RemoteCleanup::Branch(git.branch_tip(head).await?));
-        }
-        let tip = git.branch_tip(head).await?;
-        if let Some(oid) = tip.as_deref() {
-            if !self
-                .inner
-                .store
-                .read(|reader| reader.remote_cleanup_tip_matches(step, oid))?
-            {
-                return Ok(RemoteCleanup::Branch(tip));
-            }
-            expected = oid;
-        }
-        let pr = task_publication::read_cleanup_pr(
-            &gh,
-            remote,
-            short,
-            expected,
-            None,
-            &policy,
-            shutdown.clone(),
-        )
-        .await?;
-        if pr.is_none() && tip.is_none() {
-            return Ok(RemoteCleanup::Branch(None));
-        }
-        git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
-            .await?;
-        let boot = boot_id()?;
-        if *shutdown.borrow() {
-            return Err(unknown_effect());
-        }
-        self.inner
-            .store
-            .begin_remote_cleanup(&step.id, expected, pr, &boot)
-            .await?;
-        let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
-        let Some(number) = pr else {
-            let _ = git
-                .delete_branch(scope, head, expected, lease, policy)
-                .await;
-            require_closed_sender(&self.cleanup_step(step.id.clone()).await?)?;
-            return Ok(RemoteCleanup::Branch(git.branch_tip(head).await?));
-        };
-        let _ = task_publication::close_cleanup_pr(
-            &gh,
-            number,
-            &remote.canonical_checkout,
-            &policy,
-            shutdown.clone(),
-            lease,
-        )
-        .await;
-        let sent = self.cleanup_step(step.id.clone()).await?;
-        require_closed_sender(&sent)?;
-        // The journal froze the exact PR and its head before the send.
-        confirm_closed_pr(&sent, &gh, &policy, shutdown).await
     }
 
     async fn drive_task_cleanup(
@@ -305,7 +173,6 @@ impl WorkspaceManager {
         };
         let branch_tip = step.branch_tip(&tip);
         let mutation = match step.effect {
-            Effect::RemoveRemoteBranch => return Err(identity_changed()),
             Effect::Archive if refs.archive.as_deref() == Some(&tip) => None,
             Effect::Archive if refs.archive.is_some() => {
                 return Err(problem(
@@ -403,7 +270,13 @@ impl WorkspaceManager {
         let admission = self
             .inner
             .store
-            .begin_task_cleanup_effect(&step.id, step.effect, &tip, &boot, update_accepted)
+            .begin_task_cleanup_effect(
+                &step.id,
+                step.effect,
+                (&tip, git.workspace.detached_cleanup(), mutation.is_some()),
+                &boot,
+                update_accepted,
+            )
             .await?;
         events.extend(admission.events);
         if !admission.value {
@@ -1009,7 +882,6 @@ impl TaskCleanupGit {
         let refs = self.refs(deadline).await?;
         let branch_tip = step.branch_tip(tip);
         match step.effect {
-            Effect::RemoveRemoteBranch => Err(identity_changed()),
             Effect::Archive
                 if refs.archive.is_none()
                     && refs.branch.as_deref() == Some(branch_tip)
@@ -1048,28 +920,6 @@ impl TaskCleanupGit {
             }
         }
     }
-}
-
-async fn confirm_closed_pr(
-    step: &TaskCleanupStep,
-    gh: &eliot_core::api::ProjectGitHubCliView,
-    policy: &Arc<SecretPolicy>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<RemoteCleanup> {
-    let number = step.closing_pr().ok_or_else(identity_changed)?;
-    let remote = step.remote.as_ref().ok_or_else(identity_changed)?;
-    let head = step
-        .remote_head()?
-        .strip_prefix("refs/heads/")
-        .ok_or_else(identity_changed)?;
-    let expected = step.tip.as_deref().ok_or_else(identity_changed)?;
-    if task_publication::read_cleanup_pr(gh, remote, head, expected, Some(number), policy, shutdown)
-        .await?
-        .is_some()
-    {
-        return Err(unknown_effect());
-    }
-    Ok(RemoteCleanup::PrClosed(number))
 }
 
 fn require_closed_sender(step: &TaskCleanupStep) -> Result<()> {

@@ -52,7 +52,7 @@ pub(super) async fn run(
         run_harness_check_maintenance(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_historical_turn_reconciliation(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_cleanup_inventory_discovery(router.clone(), Arc::clone(&policy), shutdown.clone()),
-        run_missing_worktree_reconciliation(router, policy, shutdown),
+        run_command_evidence_reconciliation(router, policy, shutdown),
     )?;
     Ok(())
 }
@@ -260,15 +260,13 @@ async fn run_power_hold(
     }
 }
 
-async fn run_missing_worktree_reconciliation(
+async fn run_command_evidence_reconciliation(
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut after = None;
-    let mut in_flight = None;
     let mut evidence_after: Option<String> = None;
     loop {
         tokio::select! {
@@ -278,9 +276,6 @@ async fn run_missing_worktree_reconciliation(
                     Err(error) => logging::record(
                         &policy, "daemon.command_evidence_reconciliation_failed", &[], Some(&error),
                     ),
-                }
-                if let Err(error) = router.reconcile_missing_worktrees(&mut after, &mut in_flight).await {
-                    logging::record(&policy, "daemon.missing_worktree_reconciliation_failed", &[], Some(&error));
                 }
             }
             changed = shutdown.changed() => {

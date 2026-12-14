@@ -1782,6 +1782,19 @@ impl WorkspaceManager {
             {
                 Ok(true) => {}
                 Ok(false) => {
+                    let reference = format!("refs/eliot/archive/{}", preparation.requested_branch);
+                    if let Err(error) = self
+                        .inner
+                        .store
+                        .record_retirement_refs(
+                            preparation,
+                            &command.id,
+                            [(reference, launch_tip.clone())].to_vec(),
+                        )
+                        .await
+                    {
+                        return removal_preflight_error(&error, "archive_ref");
+                    }
                     let archive = match git
                         .prepare_early_reclaim_archive(preparation, &launch_tip, deadline)
                         .await
@@ -1834,6 +1847,7 @@ impl WorkspaceManager {
                 command: retire,
                 input,
                 commits,
+                new_refs,
             } = match git
                 .prepare_retirement(preparation, expected_tip, deadline)
                 .await
@@ -1841,6 +1855,14 @@ impl WorkspaceManager {
                 Ok(retirement) => retirement,
                 Err(error) => return removal_preflight_error(&error, "retirement_refs"),
             };
+            if let Err(error) = self
+                .inner
+                .store
+                .record_retirement_refs(preparation, &command.id, new_refs)
+                .await
+            {
+                return removal_preflight_error(&error, "retirement_refs");
+            }
             let result = self
                 .run_owned(
                     slot,

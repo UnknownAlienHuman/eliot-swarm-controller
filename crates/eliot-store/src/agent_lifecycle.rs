@@ -959,7 +959,7 @@ pub(crate) fn default_list_custody_agents(connection: &Connection) -> Result<Vec
     let mut statement = connection
         .prepare(
             "SELECT DISTINCT agent FROM artifacts INDEXED BY artifacts_unknown_agent
-             WHERE json_extract(body,'$.state')='unknown'",
+             WHERE json_valid(body) AND json_extract(body,'$.state')='unknown' AND agent IS NOT NULL",
         )
         .map_err(sql_error!())?;
     let rows = statement

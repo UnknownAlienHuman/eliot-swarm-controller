@@ -131,21 +131,27 @@ impl WorkspaceManager {
                 ));
             }
         } else {
-            let created = git
-                .workspace_command(root, &["update-ref", &reference, oid, ""], deadline)
+            self.inner
+                .store
+                .reserve_cloud_pin(scope, input, &reference, oid)
                 .await?;
-            if created.code != 0
-                && read_task_result_ref(&git, root, &reference)
-                    .await?
-                    .as_deref()
-                    != Some(oid)
-            {
+            let created = git
+                .workspace_command(
+                    root,
+                    &["update-ref", "--no-deref", &reference, oid, ""],
+                    deadline,
+                )
+                .await;
+            let pinned = read_task_result_ref(&git, root, &reference).await?;
+            if pinned.as_deref() != Some(oid) {
+                created?;
                 return Err(problem(
                     ErrorCode::Conflict,
-                    "Cloud result ref could not be safely pinned",
+                    "Cloud result ref did not read back at the requested OID",
                 ));
             }
         }
+        self.inner.store.confirm_cloud_pin(scope, oid).await?;
         let tree_ref = format!("{oid}^{{tree}}");
         let tree_output = git
             .workspace_command(root, &["rev-parse", "--verify", &tree_ref], deadline)

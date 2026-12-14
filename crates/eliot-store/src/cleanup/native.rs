@@ -361,7 +361,7 @@ pub(crate) fn workspace_has_unknown_native_session(
                 a.workspace,p.workspace
          FROM (
              SELECT agent,body FROM artifacts INDEXED BY artifacts_unknown_agent
-             WHERE json_extract(body,'$.state')='unknown'
+             WHERE json_valid(body) AND json_extract(body,'$.state')='unknown'
                AND json_extract(body,'$.kind')='native_session'
              UNION ALL
              SELECT agent,body FROM artifacts WHERE id IN ({PENDING_NATIVE_ONLY})

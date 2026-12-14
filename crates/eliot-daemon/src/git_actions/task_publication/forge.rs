@@ -327,6 +327,7 @@ async fn list_task_prs(
 pub(crate) async fn read_task_pr(
     gh: &ProjectGitHubCliView,
     intent: &eliot_store::TaskPrIntent,
+    before_send: bool,
     workspace: &str,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
@@ -349,47 +350,44 @@ pub(crate) async fn read_task_pr(
             "GitHub PR readback is not paginated JSON",
         )
     })?;
-    let mut match_receipt = None;
-    let mut prior_receipt = None;
-    let mut conflict = false;
+    let mut found = None;
+    let mut closed_history = false;
     for page in pages {
         let rows = page.as_array().ok_or_else(|| {
             Error::new(ErrorCode::SourceIntegrity, "GitHub PR page is not an array")
         })?;
-        for row in rows {
-            if !task_pr_row_has_refs(row, intent) {
+        for row in rows.iter().filter(|row| task_pr_row_has_refs(row, intent)) {
+            // A closed predecessor cannot compete with the one open binding.
+            // Closed history alone still does not authorize a new create.
+            if before_send && row["state"] == "closed" {
+                closed_history = true;
                 continue;
             }
-            let mut receipt = match task_pr_receipt(row, intent.repository_id) {
-                Ok(Some(receipt)) => receipt,
-                Err(_) => {
-                    conflict = true;
-                    continue;
-                }
-                Ok(None) => {
-                    conflict = true;
-                    continue;
-                }
+            let Ok(Some(mut receipt)) = task_pr_receipt(row, intent.repository_id) else {
+                return Ok(TaskPrRead::Conflict);
             };
-            if receipt.head_oid != intent.head_oid
+            if found.is_some()
+                || receipt.head_oid != intent.head_oid
                 || intent.previous.as_ref().is_some_and(|previous| {
                     receipt.id != previous.id || receipt.number != previous.number
                 })
             {
-                conflict = true;
-                continue;
+                return Ok(TaskPrRead::Conflict);
             }
-            let current = receipt.operation_marker == intent.operation_marker
-                && receipt.candidate_digest == intent.candidate_digest;
             let title = row.get("title").and_then(Value::as_str);
-            let body = row.get("body").and_then(Value::as_str);
+            let body = match row.get("body") {
+                Some(Value::Null) => Some(""),
+                value => value.and_then(Value::as_str),
+            };
+            let digest = title
+                .zip(body)
+                .map(|(title, body)| task_pr_text_digest(title, body));
             let prior = intent.previous.as_ref().is_some_and(|previous| {
-                receipt.operation_marker == previous.operation_marker
+                !previous.operation_marker.is_empty()
+                    && receipt.operation_marker == previous.operation_marker
                     && receipt.candidate_digest == previous.candidate_digest
                     && match &previous.text_digest {
-                        Some(digest) => title.zip(body).is_some_and(|(title, body)| {
-                            task_pr_text_digest(title, body) == *digest
-                        }),
+                        Some(expected) => digest.as_ref() == Some(expected),
                         None => {
                             body == Some(
                                 task_pr_body(
@@ -402,11 +400,31 @@ pub(crate) async fn read_task_pr(
                         }
                     }
             });
-            if current {
-                let exact_text = intent.text.as_ref().is_none_or(|text| {
-                    title == Some(text.title.as_str())
-                        && body
-                            == Some(
+            let current = receipt.operation_marker == intent.operation_marker
+                && receipt.candidate_digest == intent.candidate_digest;
+            found = Some(if before_send && !prior {
+                if row["state"] != "open" || digest.is_none() {
+                    return Ok(TaskPrRead::Conflict);
+                }
+                // No mutation was sent. Retain only recognized publication
+                // metadata, never arbitrary user text from a marker.
+                if Ulid::from_string(&receipt.operation_marker).is_err()
+                    || receipt.candidate_digest.len() != 64
+                    || !receipt
+                        .candidate_digest
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                {
+                    receipt.operation_marker.clear();
+                    receipt.candidate_digest.clear();
+                }
+                receipt.text_digest = digest;
+                TaskPrRead::Adopt(receipt)
+            } else if current {
+                if let Some(text) = &intent.text {
+                    if title != Some(text.title.as_str())
+                        || body
+                            != Some(
                                 task_pr_body(
                                     &intent.operation_marker,
                                     &intent.candidate_digest,
@@ -414,40 +432,24 @@ pub(crate) async fn read_task_pr(
                                 )
                                 .as_str(),
                             )
-                });
-                if match_receipt.is_some() || !exact_text {
-                    conflict = true;
-                } else {
-                    if intent.text.is_some() {
-                        receipt.text_digest = title
-                            .zip(body)
-                            .map(|(title, body)| task_pr_text_digest(title, body));
+                    {
+                        return Ok(TaskPrRead::Conflict);
                     }
-                    match_receipt = Some(receipt);
+                    receipt.text_digest = digest;
                 }
-                continue;
-            }
-            if prior && row.get("state").and_then(Value::as_str) == Some("open") {
-                if prior_receipt.is_some() {
-                    conflict = true;
-                } else {
-                    prior_receipt = Some(receipt);
-                }
+                TaskPrRead::Match(receipt)
+            } else if prior && row["state"] == "open" {
+                TaskPrRead::Prior
             } else {
-                conflict = true;
-            }
+                return Ok(TaskPrRead::Conflict);
+            });
         }
     }
-    if conflict || (match_receipt.is_some() && prior_receipt.is_some()) {
-        return Ok(TaskPrRead::Conflict);
-    }
-    if let Some(receipt) = match_receipt {
-        return Ok(TaskPrRead::Match(receipt));
-    }
-    if prior_receipt.is_some() {
-        return Ok(TaskPrRead::Prior);
-    }
-    Ok(TaskPrRead::Absent)
+    Ok(found.unwrap_or(if closed_history {
+        TaskPrRead::Conflict
+    } else {
+        TaskPrRead::Absent
+    }))
 }
 
 pub(crate) async fn read_cleanup_pr(
@@ -455,7 +457,7 @@ pub(crate) async fn read_cleanup_pr(
     remote: &FrozenGitFetch,
     head: &str,
     expected: &str,
-    closing: Option<u64>,
+    closing: Option<(u64, u64)>,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
 ) -> Result<Option<u64>> {
@@ -473,6 +475,7 @@ pub(crate) async fn read_cleanup_pr(
     )
     .await?;
     if gh.base_ref != "main"
+        || closing.is_some_and(|(_, repo)| repo != repository_id)
         || remote
             .hardened
             .as_ref()
@@ -500,7 +503,7 @@ pub(crate) async fn read_cleanup_pr(
             .filter(|n| *n > 0)
             .ok_or_else(invalid)
     };
-    if let Some(number) = closing {
+    if let Some((number, _)) = closing {
         let path = format!("repos/{}/pulls/{number}", gh.repository);
         let args = [
             "api",
@@ -723,9 +726,9 @@ fn task_pr_receipt(row: &Value, repository_id: u64) -> Result<Option<eliot_store
     if id == 0 || number == 0 {
         return Ok(None);
     }
-    let Some((operation_marker, candidate_digest)) = task_pr_marker(row)? else {
-        return Ok(None);
-    };
+    // Empty fields express an unmarked native PR. They cannot match a
+    // journaled mutation's nonempty operation and Candidate digest.
+    let (operation_marker, candidate_digest) = task_pr_marker(row)?.unwrap_or_default();
     Ok(Some(eliot_store::TaskPrReceipt {
         repository_id,
         id,

@@ -13,7 +13,7 @@ impl Store {
             .prepare_cached(&format!(
                 "SELECT art.agent,art.rowid,art.id FROM artifacts art INDEXED BY artifacts_unknown_agent
              JOIN agents a ON a.id=art.agent AND a.generation>=art.generation
-             WHERE json_extract(art.body,'$.state')='unknown'
+             WHERE json_valid(art.body) AND json_extract(art.body,'$.state')='unknown'
                AND json_extract(art.body,'$.kind')='native_session'
                AND a.state IN ('failed','lost','stopped')
                AND (art.agent,art.rowid)>(?1,?2)

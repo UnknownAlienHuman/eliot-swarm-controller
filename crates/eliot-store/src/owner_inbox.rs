@@ -241,6 +241,7 @@ pub(crate) fn project_item(
             || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")
             || subject.starts_with("git-integration:")
+            || subject.starts_with("git:retention:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
     {
@@ -644,7 +645,7 @@ fn project_supervisor_waits(
                 OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
-                OR thread GLOB 'store-writer:*'
+                OR thread GLOB 'store-writer:*' OR thread GLOB 'git:retention:*'
                 -- An older daemon can finish cleanup without closing this Envelope.
                 OR (thread GLOB 'git-integration:*' AND EXISTS (
                     SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
@@ -2468,7 +2469,7 @@ fn project_probe_recovery_artifacts(
                 a.updated_at
          FROM artifacts art INDEXED BY artifacts_unknown_agent
          JOIN agents a ON a.id = art.agent
-         WHERE json_extract(art.body, '$.state') = 'unknown'
+         WHERE json_valid(art.body) AND json_extract(art.body, '$.state') = 'unknown'
            AND a.chat = 1 AND a.parent IS NULL AND a.observe_only = 0 AND a.project = ''
            AND a.state IN ('stopped', 'failed', 'lost')
            AND json_extract(a.profile_snapshot, '$._provider_probe') = 1",

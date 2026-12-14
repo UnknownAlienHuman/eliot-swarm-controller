@@ -51,11 +51,9 @@ macro_rules! task_workspace_cleanups {
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
           AND NOT (s.state='cancelled' AND s.outcome IS 'restart_clean_authority_invalid')
-          AND (s.state IN ('planned','sending','unknown')
-               OR json_extract(s.admissions,'$.effect') IS NOT 'remove_remote_branch')
+          AND json_extract(s.admissions,'$.effect') IS NOT 'remove_remote_branch'
         ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
     WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
-      AND json_extract(j.admissions,'$.effect') IS NOT 'remove_remote_branch'
       AND (", released_task_workspace!(), " OR EXISTS (
         SELECT 1 FROM integration_steps retained
         WHERE retained.id=j.id AND retained.kind='cleanup'
@@ -109,13 +107,7 @@ macro_rules! task_workspace_cleanups {
               AND pending.kind IN ('start','stop','readback','revision_changed')
               AND pending.state IN ('planned','sending','unknown'))
       ))
-      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
-    UNION ALL
-    SELECT json_extract(input,'$.scope'),task_id,id,state,rev,
-           CASE WHEN state='planned' AND outcome IS NULL THEN updated_at ELSE updated_at+30000 END
-    FROM integration_steps
-    WHERE kind='cleanup' AND state IN ('planned','sending','unknown')
-      AND json_extract(admissions,'$.effect')='remove_remote_branch'")
+      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))")
     };
 }
 

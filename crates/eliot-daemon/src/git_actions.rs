@@ -2313,8 +2313,6 @@ pub(crate) enum CleanupTransportOp {
     ListSymrefHead,
     /// List the remote branch head, if it still exists.
     ListHeads,
-    /// Delete the remote branch.
-    PushDelete,
 }
 
 /// Run one cleanup network operation through the same isolated transport as
@@ -2414,16 +2412,6 @@ pub(crate) async fn run_cleanup_transport(
             argv.push(
                 branch_arg
                     .ok_or_else(|| Error::new(ErrorCode::Invalid, "cleanup list needs a branch"))?,
-            );
-        }
-        CleanupTransportOp::PushDelete => {
-            argv.push(OsString::from("push"));
-            argv.push(endpoint_arg);
-            argv.push(OsString::from("--delete"));
-            argv.push(
-                branch_arg.ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "cleanup delete needs a branch")
-                })?,
             );
         }
     }

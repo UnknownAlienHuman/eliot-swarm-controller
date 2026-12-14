@@ -108,6 +108,7 @@ pub(crate) struct WorktreeRetirement {
     pub(crate) command: Command,
     pub(crate) input: String,
     pub(crate) commits: BTreeSet<String>,
+    pub(crate) new_refs: Vec<(String, String)>,
 }
 
 impl WorkspaceGit {
@@ -287,6 +288,10 @@ impl WorkspaceGit {
         Ok(WorktreeRetirement {
             command,
             input,
+            new_refs: commits
+                .difference(&verified)
+                .map(|oid| (format!("{RETIREMENT_REF_PREFIX}{oid}"), oid.clone()))
+                .collect(),
             commits,
         })
     }

@@ -56,7 +56,11 @@ pub(crate) async fn pin_local_branch_tip(
 /// Atomically create or verify the local archive ref and CAS-delete the
 /// branch ref. Checkout guards and the plan's pinned local tip are checked
 /// immediately before each transaction.
-pub(crate) async fn delete_local_branch(git: &CleanupGitBinding, expected_tip: &str) -> Result<()> {
+pub(crate) async fn delete_local_branch(
+    git: &CleanupGitBinding,
+    expected_tip: &str,
+    reserve: impl AsyncFnOnce(bool) -> Result<()>,
+) -> Result<()> {
     if !valid_cleanup_branch(&git.branch) {
         return Err(Error::new(
             ErrorCode::InvalidBranch,
@@ -103,6 +107,7 @@ pub(crate) async fn delete_local_branch(git: &CleanupGitBinding, expected_tip: &
         Some(_) => {}
     }
     ensure_branch_detached(&probe, repo, common, &git.branch, deadline).await?;
+    reserve(archive_tip.is_none()).await?;
     let archive = match archive_tip {
         Some(_) => format!("verify {archive_ref} {expected_tip}"),
         None => format!("create {archive_ref} {expected_tip}"),
@@ -146,6 +151,92 @@ pub(crate) async fn delete_local_branch(git: &CleanupGitBinding, expected_tip: &
     Err(unknown())
 }
 
+/// An archive is often the only surviving copy of a pre-squash commit.
+/// Verify independent reachability and both tips in the same ref transaction.
+pub(crate) async fn retire_pin(
+    row: &eliot_store::GitResource,
+    authorize: impl AsyncFnOnce() -> Result<()>,
+) -> Result<()> {
+    let reference = &row.reference;
+    let oid = &row.oid;
+    if !valid_cleanup_branch(reference)
+        || !eliot_core::api::is_git_oid(oid)
+        || ![
+            "refs/eliot/archive/",
+            "refs/eliot/retired/commits/",
+            "refs/swarm/archive/",
+            "refs/swarm/cloud/",
+        ]
+        .iter()
+        .any(|prefix| reference.starts_with(prefix))
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidBranch,
+            "Unrecognized retained ref",
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let probe = crate::git_monitor::GitProbe::new()?;
+    let common = Path::new(&row.common);
+    let read = |name| cleanup_ref_oid(&probe, &row.repo, common, name, deadline);
+    let Some(observed) = read(reference).await? else {
+        // Only a committed removal can explain absence. Losing an archive
+        // before dispatch may mean losing the only copy of an unmerged tip.
+        return if row.removal.is_some() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::BranchAbsent,
+                "Retained Git pin disappeared before retirement",
+            ))
+        };
+    };
+    if observed != *oid {
+        return Err(Error::new(ErrorCode::IdentityChanged, "Retained ref moved"));
+    }
+    let keep = || {
+        Error::new(
+            ErrorCode::MergeProofUnavailable,
+            "Commit is not proven reachable from local main",
+        )
+    };
+    let main = read("refs/heads/main").await?.ok_or_else(keep)?;
+    if probe
+        .workspace_command_bound(
+            Path::new(&row.repo),
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                oid,
+                &main,
+            ],
+            GitBinding {
+                git_dir: common,
+                common_dir: common,
+            },
+            deadline,
+        )
+        .await?
+        .code
+        != 0
+    {
+        return Err(keep());
+    }
+    authorize().await?;
+    let transaction = format!(
+        "start\noption no-deref\nverify refs/heads/main {main}\noption no-deref\ndelete {reference} {oid}\nprepare\ncommit\n"
+    );
+    run_branch_ref_transaction(&probe, &row.repo, common, &transaction, deadline).await?;
+    if read(reference).await?.is_some() {
+        return Err(Error::new(
+            ErrorCode::BranchDeleteRefused,
+            "Retained ref still present",
+        ));
+    }
+    Ok(())
+}
+
 async fn ensure_branch_detached(
     probe: &crate::git_monitor::GitProbe,
     repo: &str,
@@ -186,6 +277,28 @@ async fn ensure_branch_detached(
         return Err(Error::new(
             ErrorCode::BranchCheckedOut,
             "branch is checked out in a live worktree",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn confirm_retirement(git: &CleanupGitBinding, oid: &str) -> Result<()> {
+    let probe = crate::git_monitor::GitProbe::new()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let common = Path::new(&git.common);
+    let branch = format!("refs/heads/{}", git.branch);
+    let archive = format!("refs/eliot/archive/{}", git.branch);
+    if cleanup_ref_oid(&probe, &git.repo, common, &branch, deadline)
+        .await?
+        .is_some()
+        || cleanup_ref_oid(&probe, &git.repo, common, &archive, deadline)
+            .await?
+            .as_deref()
+            != Some(oid)
+    {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "Local branch retirement is not confirmed",
         ));
     }
     Ok(())

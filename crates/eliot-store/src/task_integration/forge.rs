@@ -195,6 +195,7 @@ impl Store {
             let queue_ticket = db!(tx.query_row("SELECT queue_ticket FROM tasks WHERE id=?1", [task], |row| row.get(0)));
             let admission = ForgeAdmission { forge: intent.clone(), queue_ticket, pr_receipt: None, evidence: std::mem::take(policy) };
             send_forge_tx(tx,params![id, encode_json(&admission)?, sender_boot, now])?;
+            record_forge_resource_tx(tx, &step, intent, "planned", None)?;
             sync_task_wait_tx(tx, task, Some("integration_forge_readback"), now)
         })
     }
@@ -208,6 +209,49 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| settle_forge(tx, &read_step(tx, id)?, outcome, now))
     }
+}
+
+fn record_forge_resource_tx(
+    tx: &Connection,
+    step: &TaskIntegrationStep,
+    intent: &TaskForgeIntent,
+    state: &str,
+    pr_number: Option<u64>,
+) -> Result<()> {
+    let (kind, head, pr) = match intent {
+        TaskForgeIntent::Branch { head_ref, .. } => ("remote_branch", head_ref.clone(), None),
+        TaskForgeIntent::PullRequest { intent, .. } => (
+            "pull_request",
+            format!("refs/heads/{}", intent.head_ref),
+            pr_number.or_else(|| intent.previous.as_ref().map(|receipt| receipt.number)),
+        ),
+    };
+    let id = format!("git:{kind}:{}", step.id);
+    let owner = if head == format!("refs/heads/{}", owned_head(&step.candidate.author)?)
+        || head == format!("refs/heads/swarm/{}", step.candidate.author.task)
+    {
+        &step.candidate.author
+    } else {
+        &step.branch_source()?.author
+    };
+    let repository_id = match intent {
+        TaskForgeIntent::PullRequest { intent, .. } => Some(intent.repository_id),
+        _ => None,
+    };
+    let body = json!({
+        "kind": kind,
+        "state": state,
+        "op_id": step.id,
+        "task": owner.task,
+        "gen": owner.r#gen,
+        "reference": head,
+        "repository_id": repository_id,
+        "repo": step.transport.canonical_checkout,
+        "common": step.transport.common_dir,
+        "oid": outgoing_on(step)?,
+        "pr": pr,
+    });
+    crate::cleanup::record_git_tx(tx, &id, &id, body)
 }
 
 pub(super) fn publication_policy(
@@ -329,11 +373,9 @@ fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGit
 // its own PR. Deletion can finish later.
 fn verify_prior_pr_closed(conn: &Connection, scope: &CommandScope) -> Result<()> {
     if db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen<?2
-           AND kind='cleanup' AND state IN ('planned','sending','unknown')
-           AND json_extract(admissions,'$.effect')='remove_remote_branch'
-           AND json_extract(admissions,'$.closed_pr') IS NULL
-           AND (state='planned' OR json_extract(admissions,'$.closing_pr') IS NOT NULL))",
+        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE agent IS NULL AND json_valid(body) AND generation<?2
+           AND json_extract(body,'$.task')=?1 AND json_extract(body,'$.kind')='pull_request'
+           AND cleanup_state IN ('live','removing','retained'))",
         params![scope.task, scope.r#gen],
         |row| row.get::<_, bool>(0)
     )) {
@@ -641,15 +683,16 @@ fn settle_ci_verdict(
     )
 }
 
-fn pr_receipt_matches(receipt: &TaskPrReceipt, intent: &TaskPrIntent) -> bool {
+fn pr_receipt_matches(receipt: &TaskPrReceipt, intent: &TaskPrIntent, adopting: bool) -> bool {
     receipt.id > 0
         && receipt.number > 0
         && receipt.repository_id == intent.repository_id
         && receipt.head_ref == intent.head_ref
         && receipt.head_oid == intent.head_oid
         && receipt.base_ref == intent.base_ref
-        && receipt.operation_marker == intent.operation_marker
-        && receipt.candidate_digest == intent.candidate_digest
+        && (adopting
+            || (receipt.operation_marker == intent.operation_marker
+                && receipt.candidate_digest == intent.candidate_digest))
         && intent.text.as_ref().is_none_or(|_| {
             receipt
                 .text_digest
@@ -756,6 +799,7 @@ fn settle_forge(
     .as_deref()
     .map(decode_step)
     .transpose()?;
+    let adopting = matches!(outcome, PrAdopted(_));
     let (journal_state, name, observed, event_kind) = match (&outcome, step.forge.as_ref()) {
         (BranchPublished(oid), Some(TaskForgeIntent::Branch { .. }))
             if core::api::is_git_oid(oid) =>
@@ -767,13 +811,20 @@ fn settle_forge(
                 "task.branch_published",
             )
         }
-        (PrPublished(receipt), Some(TaskForgeIntent::PullRequest { intent, .. }))
-            if (step.pr_sender_leased || !step.sender_started)
-                && !step.sender_armed
-                && step.sender_process.is_none()
-                && pr_receipt_matches(receipt, intent) =>
+        (
+            PrPublished(receipt) | PrAdopted(receipt),
+            Some(TaskForgeIntent::PullRequest { intent, .. }),
+        ) if (!step.sender_started || (!adopting && step.pr_sender_leased))
+            && !step.sender_armed
+            && step.sender_process.is_none()
+            && pr_receipt_matches(receipt, intent, adopting) =>
         {
             if let Some(admission) = admission.as_mut() {
+                if adopting {
+                    admission
+                        .evidence
+                        .insert("pr_action".into(), json!(PrAction::Adopt));
+                }
                 admission.pr_receipt = Some(receipt.clone());
             }
             (
@@ -823,6 +874,14 @@ fn settle_forge(
             now
         ],
     )?;
+    if let Some(intent) = step.forge.as_ref() {
+        let (resource_state, pr_number) = match (&outcome, name) {
+            (PrPublished(receipt) | PrAdopted(receipt), _) => ("live", Some(receipt.number)),
+            (_, "published") => ("live", None),
+            _ => ("removed", None),
+        };
+        record_forge_resource_tx(tx, step, intent, resource_state, pr_number)?;
+    }
     let mut state = state;
     if state.status == TaskStatus::Held {
         state = reduce_task_execution(
@@ -908,7 +967,7 @@ fn settle_forge(
         if !retry
             && !step.sender_armed
             && step.sender_process.is_none()
-            && (kind != "pr" || step.pr_sender_leased)
+            && (kind != "pr" || step.pr_sender_leased || adopting)
         {
             successor = Some(next_id);
         }

@@ -1013,8 +1013,6 @@ mod writer {
             settle_integration_check(id: &str, run: &TaskCheckRun, outcome: TaskCheckOutcome;) -> (Vec<Event>, bool);
             hold_unsent_publication(id: &str, reason: &str, error: &Error;) -> Vec<Event>;
             wait_for_integration_origin(id: &str, reason: &str;) -> Vec<Event>;
-            confirm_cleanup_pr_closed(id: &str, number: u64;) -> ();
-            begin_remote_cleanup(id: &str, oid: &str, pr: Option<u64>, boot: &str;) -> ();
             release_interrupted_harness_checks(now: i64) -> Vec<String>;
             record_known_artifact(artifact: ArtifactView) -> ();
             admit_live_task_mail(attached: &CommandScope, delivery: &str;) -> Option<(TaskTurnAdmission, TaskTurnAction)>;
@@ -1069,8 +1067,10 @@ mod writer {
             begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest; job: bool) -> ReservedCleanup;
             begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, scan: &SecretScanKey, sender_boot: &str;) -> ();
             begin_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> bool;
-            begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: &str, boot: &str; update_accepted: bool) -> Change<bool>;
+            begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str; update_accepted: bool) -> Change<bool>;
             begin_task_stop(scope: &CommandScope;) -> Option<CommandState>;
+            begin_git_removal(row: &GitResource, op: &str, boot: &str) -> ();
+            bind_git_sender(op: &str, armed: bool, process: Option<&ProcessIdentity>) -> ();
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
             bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
@@ -1088,6 +1088,8 @@ mod writer {
             commit_rule_coordination(prepared: PreparedRuleCoordination<'_>, limits: MailLimits;) -> RuleCoordinationDispatch;
             confirm_revoked_task_workspace(stop: &CommandScope, workspace_process: Option<&ProcessIdentity>, present: bool;) -> ();
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
+            confirm_branch_retirement(row: &GitResource, artifact: &ArtifactView) -> ();
+            confirm_cloud_pin(scope: &CommandScope, oid: &str) -> ();
             continue_task_retained_route(refused: &CommandScope, qualification: &RouteQualificationBinding;) -> Vec<Event>;
             decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
             decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
@@ -1148,6 +1150,7 @@ mod writer {
             #[expect(clippy::too_many_arguments, reason = "One SQL operation binds all seven frozen remote result inputs")]
             record_remote_task_result(binding: &TaskRemoteImportBinding, base: &str, tree: &str, commit: &str, detector_fingerprint: &str, verification_rejection: Option<&str>, scan_key: &SecretScanKey;) -> Change<bool>;
             record_retired_native_store(artifact: ArtifactView, expected: &Agent) -> ();
+            record_retirement_refs(workspace: &WorkspacePreparation, op: &str, refs: Vec<(String, String)>) -> ();
             record_startup_native_session(command_id: &str, artifact: ArtifactView) -> ();
             record_task_detector_after_exit(scope: &CommandScope, original: &CommandScope, exited: &ProcessIdentity, steer: &TaskDetectorSteer, turn_id: &str;) -> Vec<Event>;
             record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;
@@ -1173,6 +1176,8 @@ mod writer {
             reserve_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, expected: &[Agent], plan: &CleanupPlan;) -> Option<AgentDeleteAttempt>;
             reserve_child_cleanup_ids(child: &str, generation: i64) -> ChildCleanupJob;
             reserve_integration_custody(record: &IntegrationCustody) -> ();
+            reserve_branch_retirement(op: &str, artifact: &ArtifactView, creating: bool, remote: Option<(&str, &str)>;) -> ();
+            reserve_cloud_pin(scope: &CommandScope, input: &WorkspacePreparationInput, reference: &str, oid: &str) -> ();
             retain_cleanup_plan(principal: &str, plan: &CleanupPlan;) -> ();
             retain_cleanup_plan_page(principal: &str, plan: &CleanupPlan, listing: Option<&str>;) -> ();
             retain_launch_source_snapshot(id: &str, candidate: &serde_json::Value) -> serde_json::Value;
@@ -1184,11 +1189,11 @@ mod writer {
             set_git_source_status(agent: &str, generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome) -> ();
+            settle_git_removal(row: &GitResource, wait: Option<&OwnerWait>;) -> Option<Event>;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;
             settle_journal_turn(agent: &str, generation: i64, command: Option<&str>, expected_task_ref: &str, completed_at: i64) -> bool;
             settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>;) -> Vec<Event>;
-            settle_remote_cleanup(id: &str, observed: Option<&str>;) -> Vec<Event>;
             settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>, scan: Option<&SecretScanKey>;) -> Vec<Event>;
             settle_task_cleanup_effect(id: &str, applied: bool;) -> Vec<Event>;
             settle_task_detector_steer(steer: &TaskDetectorSteer, outcome: TaskDispatchState, turn_id: Option<&str>;) -> Vec<Event>;
@@ -1209,6 +1214,7 @@ mod writer {
             sync_task_dispatch_wait(task: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool;) -> ();
             sync_update_stop_wait(stop: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
+            take_due_worktrees(;) -> Vec<ArtifactView>;
             wait_for_publication_preflight(task: &str, attempted: Option<(&TaskPublicationCandidate, i64)>, ticket: Option<i64>, reason: &str, error: &Error;) -> Option<Vec<Event>>;
         }
     }

@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = DROP_PROJECT_CHECKS_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = SCOPED_ARTIFACT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -115,6 +115,7 @@ const OWNER_DECISION_BATCHES_VERSION: i64 = 217;
 const UNSENT_PUBLICATION_RETRY_VERSION: i64 = 218;
 const TASK_AUTH_WAIT_VERSION: i64 = 219;
 const DROP_PROJECT_CHECKS_VERSION: i64 = 220;
+const SCOPED_ARTIFACT_VERSION: i64 = 221;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -715,6 +716,34 @@ impl Store {
                              WHERE json_extract(value,'$.item.kind')='project_check');
              DROP TABLE project_check_obligations;",
         );
+        // Readers have no Agent row. Rebuild for SQLite versions before
+        // 3.53, retaining rowids used by reconciliation and listing cursors.
+        migrate!(SCOPED_ARTIFACT_VERSION =>
+            &format!(
+                "CREATE TABLE artifacts_scoped (
+                     id TEXT PRIMARY KEY,
+                     agent INTEGER REFERENCES agents(id),
+                     generation INTEGER NOT NULL,
+                     path TEXT NOT NULL UNIQUE,
+                     body TEXT NOT NULL,
+                     seq INTEGER NOT NULL DEFAULT 0,
+                     custody_namespace TEXT
+                 );
+                 INSERT INTO artifacts_scoped(rowid,id,agent,generation,path,body,seq,custody_namespace)
+                     SELECT rowid,id,agent,generation,path,body,seq,custody_namespace FROM artifacts;
+                 DROP TABLE artifacts;
+                 ALTER TABLE artifacts_scoped RENAME TO artifacts;
+                 CREATE INDEX artifacts_owner ON artifacts(agent,generation);
+                 CREATE INDEX artifacts_unknown_agent ON artifacts(agent)
+                     WHERE json_valid(body) AND json_extract(body,'$.state')='unknown';
+                 CREATE INDEX artifacts_ledger_state ON artifacts(json_extract(body,'$.state'))
+                     WHERE json_valid(body);
+                 {}
+                 {}",
+                after_146::ARTIFACT_LISTING_SQL,
+                after_146::ARTIFACT_CORRUPT_SQL,
+            )
+        );
         Ok(())
     }
 
@@ -829,6 +858,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         tx.execute_batch(sql).map_err(sql_error!())?;
+        if version == Some(SCOPED_ARTIFACT_VERSION) {
+            crate::cleanup::backfill_task_remote_resources_tx(&tx)?;
+            crate::task_integration::retire_legacy_remote_steps_tx(&tx)?;
+        }
         if let Some(version) = version {
             tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",

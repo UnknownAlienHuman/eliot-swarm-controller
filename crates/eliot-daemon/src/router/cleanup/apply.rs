@@ -1,4 +1,5 @@
 use super::*;
+use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::rpc_latency::StoreChecks as _;
 use crate::workspace_git::branch_retirement::delete_local_branch;
 
@@ -82,6 +83,283 @@ pub(super) fn cleanup_operation_failed(code: &str) -> bool {
 }
 
 impl Router {
+    pub(crate) async fn reconcile_git_resources(&self) -> Result<()> {
+        let Some(row) = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.due_git_resource(now_ms()))?
+        else {
+            return Ok(());
+        };
+        let result = if let Some(branch) = &row.branch
+            && row.state == "planned"
+        {
+            let git = branch
+                .git
+                .as_ref()
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing branch binding"))?;
+            match crate::workspace_git::branch_retirement::confirm_retirement(git, &row.oid).await {
+                Ok(()) => match self
+                    .inner
+                    .store
+                    .confirm_branch_retirement(&row, branch)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            }
+        } else {
+            self.remove_git_resource(&row).await
+        };
+        let now = now_ms();
+        let wait = result.err().map(|error| OwnerWait {
+            reason: format!(
+                "{} {} retained ({})",
+                row.kind,
+                row.reference,
+                error.code.as_str()
+            ),
+            next_step: match error.code {
+                ErrorCode::BranchAbsent => {
+                    "Recheck for the missing pin at its recorded OID before authorizing cleanup."
+                }
+                ErrorCode::MergeProofUnavailable => {
+                    "Recheck whether the retained commit is reachable from main."
+                }
+                ErrorCode::IdentityChanged => {
+                    "Recheck the published head and endpoint. Preserve foreign tips."
+                }
+                _ => "Recheck the frozen Git resource and its owner before removal.",
+            }
+            .into(),
+            next_at_ms: Some(now.saturating_add(
+                if matches!(
+                    error.code,
+                    ErrorCode::MergeProofUnavailable | ErrorCode::NotAllowed
+                ) {
+                    3_600_000
+                } else {
+                    60_000
+                },
+            )),
+            owner_action: None,
+        });
+        if let Some(event) = self
+            .inner
+            .store
+            .settle_git_removal(&row, wait.as_ref())
+            .await?
+        {
+            self.publish_locked(&[event]);
+        }
+        Ok(())
+    }
+
+    async fn remove_git_resource(&self, row: &eliot_store::GitResource) -> Result<()> {
+        use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
+        let id = ulid::Ulid::generate().to_string();
+        let boot = boot_id()?;
+        let root = &self.inner.data_root;
+        let authorize = async || {
+            self.check_cleanup_worker_shutdown()?;
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
+                || (row.remote.is_none()
+                    && crate::config::load_automation_config(root)?.auto_cleanup_policy()
+                        != AutomaticCleanupPolicy::Enabled)
+            {
+                return Err(Error::new(ErrorCode::NotAllowed, "Resource removal paused"));
+            }
+            self.inner.store.begin_git_removal(row, &id, &boot).await
+        };
+        if !matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
+            return crate::workspace_git::branch_retirement::retire_pin(row, authorize).await;
+        }
+        let changed = || {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "Remote publication identity changed",
+            )
+        };
+        if let Some(old) = &row.removal {
+            if !sender_closed(
+                old,
+                row.boot.as_deref().ok_or_else(changed)?,
+                row.armed,
+                row.process.as_ref(),
+            )? {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Previous Git sender is still active",
+                ));
+            }
+            task_publication::cleanup(root, old);
+        }
+        let (scope, frozen, github) = if let Some(remote) = &row.remote {
+            (None, self.agent_cleanup_transport(row, remote).await?, None)
+        } else {
+            let (scope, frozen, github) = self
+                .inner
+                .store
+                .read(|snapshot| snapshot.publication_removal(row))?;
+            (Some(scope), frozen, github)
+        };
+        let head = row
+            .reference
+            .strip_prefix("refs/heads/")
+            .ok_or_else(changed)?;
+        let policy = Arc::new(eliot_core::SecretPolicy::default());
+        let (_hold, shutdown) = tokio::sync::watch::channel(false);
+        let mut git = PublicationGit::open_cleanup(root, &id, &frozen, shutdown.clone()).await?;
+        let mut sending = false;
+        let result = async {
+            let observed = git.remote_tip(&row.reference).await?;
+            if observed.as_ref().is_some_and(|oid| oid != &row.oid) {
+                return Err(changed());
+            }
+            let closing = row.pr.zip(row.repository_id);
+            if row.kind == "pull_request" && closing.is_none() {
+                return Err(changed());
+            }
+            let read_pr = async || {
+                let gh = github.as_ref().ok_or_else(changed)?;
+                task_publication::read_cleanup_pr(
+                    gh,
+                    &frozen,
+                    head,
+                    &row.oid,
+                    closing,
+                    &policy,
+                    shutdown.clone(),
+                )
+                .await
+            };
+            if github.is_some() {
+                match (row.pr, read_pr().await?) {
+                    (Some(_), None) => return Ok(()),
+                    (expected, found) if expected != found => return Err(changed()),
+                    _ => {}
+                }
+            }
+            if row.pr.is_none() && observed.is_none() {
+                return Ok(());
+            }
+            if let Some(remote) = &row.remote {
+                let (protected, _) = crate::git_actions::containment::branch_default(
+                    root,
+                    &row.repo,
+                    remote,
+                    &frozen.endpoint,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await?;
+                if protected == head {
+                    return Err(Error::new(ErrorCode::NotAllowed, "Protected remote branch"));
+                }
+            } else {
+                git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
+                    .await?;
+            }
+            authorize().await?;
+            sending = true;
+            let lease = IntegrationLease::for_resource(&self.inner.store, &id);
+            let absent = if let Some(number) = row.pr {
+                let gh = github.as_ref().ok_or_else(changed)?;
+                task_publication::close_cleanup_pr(
+                    gh,
+                    number,
+                    &frozen.canonical_checkout,
+                    &policy,
+                    shutdown.clone(),
+                    lease,
+                )
+                .await?;
+                sending = false;
+                read_pr().await?.is_none()
+            } else {
+                let reply = git
+                    .delete_branch(
+                        scope.as_ref(),
+                        &row.reference,
+                        &row.oid,
+                        lease,
+                        policy.clone(),
+                    )
+                    .await?;
+                if reply == PushReply::Unsettled {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Git sender custody is unsettled",
+                    ));
+                }
+                sending = false;
+                git.remote_tip(&row.reference).await?.is_none()
+            };
+            if !absent {
+                return Err(Error::new(
+                    ErrorCode::RemoteCheckFailed,
+                    "Publication removal not confirmed",
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        if !sending {
+            task_publication::cleanup(root, &id);
+        }
+        result
+    }
+
+    async fn agent_cleanup_transport(
+        &self,
+        row: &eliot_store::GitResource,
+        remote: &str,
+    ) -> Result<FrozenGitFetch> {
+        let changed = || {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "Remote branch or endpoint moved",
+            )
+        };
+        let artifact = row.branch.as_ref().ok_or_else(changed)?;
+        let branch = artifact.git.as_ref().ok_or_else(changed)?;
+        if row.reference != format!("refs/heads/{}", branch.branch)
+            || artifact.identity != row.oid
+            || row.common != branch.common
+            || row.repo != branch.repo
+        {
+            return Err(changed());
+        }
+        let endpoint = crate::git_actions::containment::branch_remote_url(
+            &crate::git_monitor::GitProbe::new()?,
+            Path::new(&row.common),
+            remote,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await?;
+        if row.endpoint_digest.as_ref()
+            != Some(&eliot_core::task_revision_digest(endpoint.as_bytes()))
+        {
+            return Err(changed());
+        }
+        Ok(FrozenGitFetch {
+            repository: artifact.project.clone(),
+            registration_revision: 0,
+            canonical_checkout: row.repo.clone(),
+            common_dir: row.common.clone(),
+            remote: remote.to_owned(),
+            endpoint,
+            source_ref: row.reference.clone(),
+            advertised_oid: row.oid.clone(),
+            tracking_ref: format!("refs/remotes/{remote}/{}", branch.branch),
+            expected_old_oid: Some(row.oid.clone()),
+            timeout_ms: 60_000,
+            credential_helper: None,
+            hardened: None,
+        })
+    }
+
     pub(super) async fn apply_cleanup_artifacts(
         &self,
         name: &str,
@@ -253,10 +531,7 @@ impl Router {
                             self.inner.secrets.lock_recover().iter().cloned().collect();
                         eliot_core::SecretPolicy::new(secrets).redact_bounded(&error.message, 512)
                     }),
-                    outcome: if matches!(error.code.as_str(), "unknown" | "remote_delete_failed") {
-                        // A failed remote deletion lands here only after the
-                        // local branch is already gone: the item is partial,
-                        // never a clean skip, and never replayed.
+                    outcome: if error.code == ErrorCode::Unknown {
                         "unknown"
                     } else if cleanup_operation_failed(error.code.as_str()) {
                         "failed"
@@ -273,6 +548,9 @@ impl Router {
             let mut store = self.inner.store.admission().await;
             let settled =
                 store.settle_cleanup_item(name, request, response, &item.artifact, &outcome);
+            if item.artifact.kind == ArtifactKind::Branch {
+                self.signal_progress();
+            }
             if let Err(error) = settled {
                 response.items[index] = previous;
                 response.bytes_reclaimed -= outcome.bytes_reclaimed;
@@ -349,19 +627,21 @@ impl Router {
                 ));
             }
             self.check_cleanup_worker_shutdown()?;
-            delete_local_branch(git, &artifact.identity).await?;
-            if let Some(classification) = remote_classification {
-                Self::delete_remote_branch(
-                    &self.inner.data_root,
-                    git,
-                    &classification.remote,
-                    &classification.url,
-                )
-                .await
-                .map_err(|error| {
-                    Error::new(ErrorCode::RemoteDeleteFailed, (*error.message).clone())
-                })?;
-            }
+            delete_local_branch(git, &artifact.identity, async |creating| {
+                self.inner
+                    .store
+                    .reserve_branch_retirement(
+                        &request.id,
+                        artifact,
+                        creating,
+                        remote_classification
+                            .as_ref()
+                            .filter(|c| c.present)
+                            .map(|c| (c.remote.as_str(), c.url.as_str())),
+                    )
+                    .await
+            })
+            .await?;
             return Ok(CleanupRemoval::Removed(0));
         }
         if artifact.kind == ArtifactKind::NativeSession {

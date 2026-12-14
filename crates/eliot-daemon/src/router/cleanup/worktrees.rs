@@ -5,7 +5,7 @@ use crate::git_actions::containment::{
 };
 use crate::platform::script_file::measurement::disk_directory_bytes;
 use crate::rpc_latency::StoreChecks as _;
-use crate::workspace_git::branch_retirement::{pin_local_branch_tip, valid_cleanup_branch};
+use crate::workspace_git::branch_retirement::pin_local_branch_tip;
 
 pub(super) const EARLY_RECLAIM: &str = "merged_into_remote_default";
 
@@ -362,28 +362,22 @@ impl Router {
 
     /// Reconcile disappearance independently of the retention cleanup policy.
     /// The ordinary removal command binds generation and rechecks absence.
-    pub(crate) async fn reconcile_missing_worktrees(
-        &self,
-        after: &mut Option<String>,
-        in_flight: &mut Option<String>,
-    ) -> Result<()> {
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Ok(());
-        }
-        let (workspaces, _, more) = {
-            let store = self.inner.store.readers().snapshot()?;
-            if let Some(id) = in_flight.as_deref()
-                && store.get_command(id)?.is_some_and(|command| {
-                    !command.state.is_terminal() && command.state != CommandState::Unknown
-                })
-            {
+    pub(crate) async fn reconcile_missing_worktrees(&self) -> Result<()> {
+        let artifacts = self.inner.store.take_due_worktrees().await?;
+        for artifact in artifacts {
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
-            *in_flight = None;
-            store.list_managed_workspaces(after.as_deref(), 64)?
-        };
-        for workspace in workspaces {
-            *after = Some(workspace.agent.clone());
+            let Some(workspace) = self
+                .inner
+                .store
+                .read(|snapshot| snapshot.get_workspace(&artifact.agent))?
+            else {
+                continue;
+            };
+            if check_worktree_binding(&artifact, &workspace).is_err() {
+                continue;
+            }
             if workspace.phase == WorkspacePhase::Unknown {
                 let command = match workspace.outcome.as_ref() {
                     Some(marker)
@@ -410,7 +404,8 @@ impl Router {
                 }
                 continue;
             }
-            if workspace.phase != WorkspacePhase::Ready
+            if artifact.state != "registered"
+                || workspace.phase != WorkspacePhase::Ready
                 || !matches!(
                     crate::workspace_git::observe_worktree_absence(Path::new(
                         &workspace.worktree_path
@@ -453,13 +448,8 @@ impl Router {
                     Err(error) => return Err(error),
                 }
             };
-            *in_flight = Some(admission.command.id.clone());
             self.schedule_admission(&admission);
             self.signal_progress();
-            return Ok(());
-        }
-        if !more {
-            *after = None;
         }
         Ok(())
     }
@@ -840,89 +830,6 @@ impl Router {
             ));
         }
         pin_local_branch_tip(&git.repo, Path::new(&git.common), &git.branch, deadline).await
-    }
-
-    /// Owner-only remote deletion after the local branch is already gone. The
-    /// push runs through the isolated transport and the remote branch is
-    /// verified absent before and after the push.
-    pub(super) async fn delete_remote_branch(
-        data_root: &Path,
-        git: &CleanupGitBinding,
-        remote: &str,
-        url: &str,
-    ) -> Result<()> {
-        use crate::git_actions::{CleanupTransportOp, run_cleanup_transport};
-        if !valid_cleanup_branch(&git.branch) {
-            return Err(Error::new(
-                ErrorCode::InvalidBranch,
-                "branch name is not admissible",
-            ));
-        }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        if Self::remote_branch_present(data_root, git, remote, url, deadline).await? {
-            let push = run_cleanup_transport(
-                data_root,
-                &git.repo,
-                remote,
-                url,
-                Some(&git.branch),
-                CleanupTransportOp::PushDelete,
-                deadline,
-            )
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::RemoteDeleteFailed,
-                    format!("remote branch deletion is unavailable: {}", error.message),
-                )
-            })?;
-            if push.interrupted || !push.quiescent || push.exit_code != Some(0) {
-                return Err(Error::new(
-                    ErrorCode::RemoteDeleteFailed,
-                    "remote branch deletion did not complete",
-                ));
-            }
-        }
-        if Self::remote_branch_present(data_root, git, remote, url, deadline).await? {
-            return Err(Error::new(
-                ErrorCode::RemoteDeleteFailed,
-                "remote branch is still present after deletion",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn remote_branch_present(
-        data_root: &Path,
-        git: &CleanupGitBinding,
-        remote: &str,
-        url: &str,
-        deadline: Instant,
-    ) -> Result<bool> {
-        use crate::git_actions::{CleanupTransportOp, run_cleanup_transport};
-        let heads = run_cleanup_transport(
-            data_root,
-            &git.repo,
-            remote,
-            url,
-            Some(&git.branch),
-            CleanupTransportOp::ListHeads,
-            deadline,
-        )
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::RemoteCheckFailed,
-                "branch remote check is unavailable",
-            )
-        })?;
-        if heads.interrupted || !heads.quiescent || heads.exit_code != Some(0) {
-            return Err(Error::new(
-                ErrorCode::RemoteCheckFailed,
-                "branch remote check did not complete",
-            ));
-        }
-        Ok(!heads.stdout.is_empty())
     }
 }
 

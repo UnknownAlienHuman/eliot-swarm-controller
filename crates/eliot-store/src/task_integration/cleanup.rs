@@ -16,21 +16,12 @@ pub enum TaskCleanupEffect {
     Archive,
     RemoveWorktree,
     RemoveBranch,
-    RemoveRemoteBranch,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CleanupAdmission {
     effect: TaskCleanupEffect,
     workflow_rev: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    head_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    branch_step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    closing_pr: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    closed_pr: Option<u64>,
     // A late snapshot supplements the frozen archive. Never rewrite a Stop
     // receipt or move the archive ref to cover changes found at removal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,7 +52,6 @@ pub struct TaskCleanupStep {
     pub archive_tip: Option<String>,
     pub tip: Option<String>,
     pub effect: TaskCleanupEffect,
-    pub remote: Option<FrozenGitFetch>,
     pub reconciling: bool,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
@@ -71,17 +61,6 @@ pub struct TaskCleanupStep {
 }
 
 impl TaskCleanupStep {
-    pub fn remote_head(&self) -> Result<&str> {
-        self.admission
-            .head_ref
-            .as_deref()
-            .ok_or_else(cleanup_integrity)
-    }
-
-    pub fn closing_pr(&self) -> Option<u64> {
-        self.admission.closing_pr
-    }
-
     /// The Stop WIP is a child of the checked-out tip. A later removal
     /// snapshot never changes either side of this original archive binding.
     pub fn branch_tip<'a>(&'a self, archive_tip: &'a str) -> &'a str {
@@ -232,10 +211,6 @@ impl Store {
             let admission = CleanupAdmission {
                 effect: TaskCleanupEffect::Archive,
                 workflow_rev: None,
-                head_ref: None,
-                branch_step: None,
-                closing_pr: None,
-                closed_pr: None,
                 removal_wip,
                 gate: None,
                 restart_clean_release,
@@ -293,7 +268,7 @@ impl Store {
         &mut self,
         id: &str,
         effect: TaskCleanupEffect,
-        tip: &str,
+        (tip, detached, creating): (&str, Option<&str>, bool),
         boot: &str,
         now: i64,
         update_accepted: bool,
@@ -306,14 +281,24 @@ impl Store {
             if step.reconciling || step.effect != effect {
                 return Ok(Change::without_events(false));
             }
-            if effect == TaskCleanupEffect::RemoveRemoteBranch {
-                return Err(cleanup_integrity());
-            }
             if !update_accepted
                 && !released_workspace_on(tx, &step.workspace.scope, step.task_rev)?
                 && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
             {
                 let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
+                return Ok(Change {
+                    value: false,
+                    events,
+                });
+            }
+            // A conflict leaves the source branch intact for porting. Retire
+            // the local ref only after no successor Attempt needs it: an
+            // unresolved conflict failure at this generation, or a merge
+            // test still in flight, keeps the branch for the next executor.
+            if effect == TaskCleanupEffect::RemoveBranch
+                && successor_branch_need_on(tx, &step.workspace.scope)?
+            {
+                let events = wait_cleanup_tx(tx, &step, "successor_branch", now, false)?;
                 return Ok(Change {
                     value: false,
                     events,
@@ -371,6 +356,29 @@ impl Store {
                     return Err(cleanup_integrity());
                 }
                 step.admission.workflow_rev = Some(rev);
+            } else if creating {
+                let input = step
+                    .workspace
+                    .preparation
+                    .as_ref()
+                    .ok_or_else(cleanup_integrity)?;
+                let scope = &step.workspace.scope;
+                crate::cleanup::reserve_task_ref_tx(tx, id, scope, input, &step.archive_ref, tip)?;
+                if let Some(head) = detached {
+                    if !is_git_oid(head)
+                        || step.workspace.attempt.role != core::AttemptRole::Reviewer
+                    {
+                        return Err(cleanup_integrity());
+                    }
+                    crate::cleanup::reserve_task_ref_tx(
+                        tx,
+                        id,
+                        scope,
+                        input,
+                        &format!("{}-detached", step.archive_ref),
+                        head,
+                    )?;
+                }
             }
             begin_cleanup_tx(
                 tx,
@@ -476,7 +484,6 @@ impl Store {
                         "task.workspace_removed",
                     )
                 }
-                TaskCleanupEffect::RemoveRemoteBranch => return Err(cleanup_integrity()),
             };
             step.admission.effect = effect;
             step.admission.workflow_rev = None;
@@ -485,110 +492,7 @@ impl Store {
                 params![id, state, encode_json(&step.admission)?, tip, now],
             )?;
             super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
-            if state == "done" && step.workspace.attempt.role == core::AttemptRole::Executor {
-                plan_remote_cleanup_tx(tx, &scope.task)?;
-            }
             Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
-        })
-    }
-
-    pub fn verify_remote_cleanup(&self, step: &TaskCleanupStep) -> Result<ProjectGitHubCliView> {
-        self.ensure_committed_reads()?;
-        if !step.reconciling {
-            require_remote_cleanup(&self.connection, step)?;
-        }
-        let remote = step.remote.as_ref().ok_or_else(cleanup_integrity)?;
-        verify_publication_target(&self.connection, &step.workspace.project_id, remote)?
-            .github_cli
-            .ok_or_else(cleanup_integrity)
-    }
-
-    /// A rebuild can replace the candidate commit without ever pushing it.
-    /// Only unjournaled heads may match an earlier input on the same origin.
-    pub fn remote_cleanup_tip_matches(&self, step: &TaskCleanupStep, oid: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        cleanup_tip_matches(&self.connection, step, oid)
-    }
-
-    pub fn begin_remote_cleanup(
-        &mut self,
-        id: &str,
-        oid: &str,
-        pr: Option<u64>,
-        boot: &str,
-        now: i64,
-    ) -> Result<()> {
-        self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            let mut step = read_cleanup(tx, id)?;
-            if step.reconciling
-                || !is_git_oid(oid)
-                || (pr.is_some() && step.admission.closed_pr.is_some())
-                || !cleanup_tip_matches(tx, &step, oid)?
-            {
-                return Err(cleanup_integrity());
-            }
-            require_remote_cleanup(tx, &step)?;
-            step.admission.closing_pr = pr;
-            begin_cleanup_tx(
-                tx,
-                params![id, oid, encode_json(&step.admission)?, boot, now],
-            )
-        })
-    }
-
-    /// Called only after sender exit and GET by the frozen PR number.
-    pub fn confirm_cleanup_pr_closed(&mut self, id: &str, number: u64, now: i64) -> Result<()> {
-        self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            let mut step = read_cleanup(tx, id)?;
-            if !step.reconciling || step.admission.closing_pr.take() != Some(number) {
-                return Err(cleanup_integrity());
-            }
-            step.admission.closed_pr = Some(number);
-            advance_cleanup_tx(
-                tx,
-                params![id, "planned", encode_json(&step.admission)?, step.tip, now],
-            )
-        })
-    }
-
-    pub fn settle_remote_cleanup(
-        &mut self,
-        id: &str,
-        observed: Option<&str>,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            let step = read_cleanup(tx, id)?;
-            if step.effect != TaskCleanupEffect::RemoveRemoteBranch
-                || step.closing_pr().is_some()
-                || observed.is_some_and(|oid| !is_git_oid(oid))
-            {
-                return Err(cleanup_integrity());
-            }
-            if observed.is_some() && observed == step.tip.as_deref() {
-                return wait_cleanup_tx(tx, &step, "remote_unconfirmed", now, false);
-            }
-            let (state, outcome) = if observed.is_some() {
-                ("cancelled", "remote_tip_changed")
-            } else {
-                ("done", "remote_absent")
-            };
-            complete_remote_cleanup_tx(tx, params![id, state, outcome, observed, now])?;
-            // Legacy and generation heads can share a single Workspace slot.
-            plan_remote_cleanup_tx(tx, &step.workspace.scope.task)?;
-            super::super::coordination::sync_owner_wait_tx(
-                tx,
-                &wait_key(&step.workspace.scope),
-                None,
-                now,
-            )?;
-            if observed.is_some() {
-                return cleanup_wait_event(tx, id, &step.workspace.scope, outcome, now);
-            }
-            Ok(Vec::new())
         })
     }
 
@@ -599,7 +503,7 @@ impl Store {
             // no effect, so it needs no Runtime, WIP or quiescence projection.
             let row = db!(tx
                 .query_row(
-                    "SELECT s.input,s.admissions,s.state,i.scope_json
+                    "SELECT s.input,s.state,i.scope_json
                  FROM integration_steps s
                  LEFT JOIN task_attempts a ON a.task_id=s.task_id AND a.gen=s.gen
                    AND a.attempt_id=json_extract(s.input,'$.scope.attempt_id')
@@ -616,12 +520,11 @@ impl Store {
                     |row| Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?
+                        row.get::<_, Option<String>>(2)?
                     )),
                 )
                 .optional());
-            let Some((input, admission, state, start)) = row else {
+            let Some((input, state, start)) = row else {
                 return Ok(Vec::new());
             };
             let CleanupInput { scope } = decode_step(&input)?;
@@ -629,89 +532,9 @@ impl Store {
             if decode_step::<CommandScope>(&start.ok_or_else(cleanup_integrity)?)? != scope {
                 return Err(cleanup_integrity());
             }
-            let admission: CleanupAdmission = decode_step(&admission)?;
-            let reconciling = state != "planned";
-            if admission.effect == TaskCleanupEffect::RemoveRemoteBranch
-                && !reconciling
-                && reason == "remote_unverified"
-            {
-                defer_cleanup_tx(tx, params![id, reason, now])?;
-                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&scope), None, now)?;
-                return cleanup_wait_event(tx, id, &scope, reason, now);
-            }
-            record_cleanup_wait_tx(tx, id, &scope, reconciling, reason, now, false)
+            record_cleanup_wait_tx(tx, id, &scope, state != "planned", reason, now, false)
         })
     }
-}
-
-fn cleanup_tip_matches(conn: &Connection, step: &TaskCleanupStep, oid: &str) -> Result<bool> {
-    let scope = &step.workspace.scope;
-    let head = step.remote_head()?;
-    let generation = format!(
-        "refs/heads/{}",
-        scope.workspace_branch(core::AttemptRole::Executor)
-    );
-    let legacy = format!("refs/heads/swarm/{}", scope.task);
-    if (head != generation && head != legacy)
-        || (step.admission.closed_pr.is_some() && step.tip.as_deref() != Some(oid))
-    {
-        return Ok(false);
-    }
-    Ok(db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_steps c
-         JOIN integration_steps b ON b.id=json_extract(c.admissions,'$.branch_step')
-         WHERE c.id=?1 AND b.common_dir=c.common_dir AND b.transport=c.transport
-           AND ((b.task_id=c.task_id AND b.gen=c.gen AND json_extract(b.input,'$.author.attempt_id')=?2)
-             OR (b.kind='push_branch' AND ?3=?5 AND b.new_oid=json_extract(b.input,'$.train.members[#-1].squash.commit')
-               AND json_extract(b.input,'$.train.members[#-1].candidate.author.task')=c.task_id
-               AND json_extract(b.input,'$.train.members[#-1].candidate.author.gen')=c.gen
-               AND json_extract(b.input,'$.train.members[#-1].candidate.author.attempt_id')=?2))
-           AND ((b.kind='push_branch' AND b.state='done' AND b.outcome='published'
-             AND json_extract(b.admissions,'$.forge.head_ref')=?3 AND b.new_oid=?4
-             AND (b.sender_started=1 OR json_extract(b.admissions,'$.forge.old_oid')=b.new_oid)
-             AND b.sender_armed=0 AND b.sender_process IS NULL
-             AND b.observed_oid=b.new_oid)
-           OR (b.kind IN ('merge_test','push_main') AND ?3=?5 AND EXISTS (
-             SELECT 1 FROM integration_steps s WHERE s.task_id=b.task_id AND s.gen=b.gen
-               AND s.kind IN ('merge_test','push_main') AND s.common_dir=b.common_dir
-               AND json_extract(s.input,'$.author.attempt_id')=?2
-               AND json_extract(s.transport,'$.endpoint')=json_extract(b.transport,'$.endpoint')
-               AND json_extract(s.input,'$.commit')=?4))))",
-        params![step.id, scope.attempt_id, head, oid, generation],
-        |row| row.get::<_, bool>(0)
-    )))
-}
-
-fn require_remote_cleanup(conn: &Connection, step: &TaskCleanupStep) -> Result<()> {
-    let scope = &step.workspace.scope;
-    let remote = step.remote.as_ref().ok_or_else(cleanup_integrity)?;
-    let (rev, workflow) = accepted_task_workflow(conn)?;
-    if step.effect != TaskCleanupEffect::RemoveRemoteBranch
-        || step.workspace.attempt.role != core::AttemptRole::Executor
-        || step.admission.workflow_rev != Some(rev)
-        || (workflow.gate.cleanup != "auto" && step.workspace.state != "removed")
-        || !cleanup_tip_matches(
-            conn,
-            step,
-            step.tip.as_deref().ok_or_else(cleanup_integrity)?,
-        )?
-        || !db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN integration_steps c ON c.task_id=t.id
-             WHERE c.id=?1 AND t.id=?2 AND c.gen=?3 AND t.project_id=?4
-               AND (c.gen<t.gen OR (t.status='done' AND t.merged_oid IS NOT NULL)))",
-            params![step.id, scope.task, scope.r#gen, step.workspace.project_id],
-            |r| r.get::<_, bool>(0),
-        ))
-    {
-        return Err(cleanup_integrity());
-    }
-    let publication = verify_publication_target(conn, &step.workspace.project_id, remote)?;
-    if publication.task_publication != TaskPublicationMode::PullRequest
-        || publication.github_cli.is_none()
-    {
-        return Err(cleanup_integrity());
-    }
-    Ok(())
 }
 
 pub(crate) fn task_cleanup_gate_on(
@@ -857,13 +680,12 @@ fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
 
 fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
     let row = db!(conn.query_row(
-        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,transport
+        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
          FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
         [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get::<_, String>(9)?)),
+            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
     ).optional());
-    let Some((input, admission, state, tip, boot, armed, process, rev, common, transport)) = row
-    else {
+    let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
         return Ok(None);
     };
     let input: CleanupInput = decode_step(&input)?;
@@ -888,7 +710,6 @@ fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanup
         archive_tip,
         tip,
         effect: admission.effect,
-        remote: decode_step(&transport)?,
         reconciling: state != "planned",
         sender_boot: boot,
         sender_armed: armed,
@@ -911,9 +732,6 @@ pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Res
         return Err(cleanup_integrity());
     }
     let step = read_cleanup(conn, id)?;
-    if step.effect == TaskCleanupEffect::RemoveRemoteBranch {
-        return require_remote_cleanup(conn, &step);
-    }
     require_cleanup_workspace_tx(conn, &step, false)?;
     require_cleanup_writers_closed(conn, &step)?;
     if step.effect != TaskCleanupEffect::Archive {
@@ -1004,6 +822,29 @@ fn released_workspace_on(conn: &Connection, scope: &CommandScope, task_rev: i64)
     )));
     Ok(db!(query.query_row(
         params![scope.task, scope.r#gen, scope.attempt_id, task_rev],
+        |row| row.get(0),
+    )))
+}
+
+/// A successor executor ports an unresolved conflict from this
+/// generation's branch (`local_rework_instructions` reads the local ref).
+/// The need ends at a terminal Task, once a later generation records its
+/// own failed merge test, or when the failure is no longer at the Task rev
+/// a successor would read. An unfinished merge test keeps the branch: its
+/// conflict outcome would recreate the same need after deletion.
+fn successor_branch_need_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status NOT IN ('done','cancelled'))
+           AND (EXISTS(SELECT 1 FROM integration_steps f JOIN tasks t ON t.id=f.task_id
+                       WHERE f.task_id=?1 AND f.rev=t.rev AND f.kind='merge_test'
+                         AND f.state='failed' AND f.outcome='conflict' AND f.gen=?2
+                         AND NOT EXISTS(SELECT 1 FROM integration_steps s
+                                        WHERE s.task_id=?1 AND s.kind='merge_test'
+                                          AND s.state='failed' AND s.gen>?2 AND s.rev=t.rev))
+                OR EXISTS(SELECT 1 FROM integration_steps p JOIN tasks t ON t.id=p.task_id
+                          WHERE p.task_id=?1 AND p.rev=t.rev AND p.kind='merge_test'
+                            AND p.state IN ('planned','sending','unknown') AND p.gen=?2))",
+        params![scope.task, scope.r#gen],
         |row| row.get(0),
     )))
 }
@@ -1126,14 +967,6 @@ fn record_cleanup_wait_tx(
         mark_cleanup_wait_tx(tx, params![id, reason, now])?;
     }
     let (next_step, owner_action) = match reason {
-        "remote_unconfirmed" | "remote_unreadable" => (
-            "Swarm will check the PR or branch again before taking any further action.",
-            None,
-        ),
-        "remote_unverified" => (
-            "Swarm preserved the remote publication because it could not verify cleanup authority.",
-            None,
-        ),
         "gate" => (
             "Swarm will preserve the archive and recheck branch retirement policy.",
             Some("Approve branch removal or reject it to keep the archived branch."),
@@ -1144,6 +977,10 @@ fn record_cleanup_wait_tx(
         ),
         "effect_absent" => (
             "Swarm will plan a fresh cleanup after confirming Workspace custody.",
+            None,
+        ),
+        "successor_branch" => (
+            "Swarm will retire the branch once no successor Attempt needs it for a conflict port.",
             None,
         ),
         "update_acceptance" => (
@@ -1199,4 +1036,84 @@ fn cleanup_integrity() -> Error {
         ErrorCode::SourceIntegrity,
         "Cleanup IntegrationStep does not match its retained Workspace",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn branch_need_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks(id,rev,status);
+             INSERT INTO tasks VALUES ('T',2,'running');
+             CREATE TABLE integration_steps(task_id,rev,kind,state,outcome,gen);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn scope(generation: i64) -> CommandScope {
+        CommandScope {
+            task: "T".into(),
+            rev: 2,
+            r#gen: generation,
+            attempt_id: "attempt".into(),
+            op_id: "start".into(),
+        }
+    }
+
+    fn merge_test(db: &Connection, generation: i64, state: &str, outcome: Option<&str>, rev: i64) {
+        db.execute(
+            "INSERT INTO integration_steps VALUES ('T',?1,'merge_test',?2,?3,?4)",
+            params![rev, state, outcome, generation],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unresolved_conflict_keeps_the_source_branch() {
+        let db = branch_need_db();
+        merge_test(&db, 1, "failed", Some("conflict"), 2);
+        assert!(successor_branch_need_on(&db, &scope(1)).unwrap());
+    }
+
+    #[test]
+    fn later_failed_merge_test_releases_the_source_branch() {
+        let db = branch_need_db();
+        merge_test(&db, 1, "failed", Some("conflict"), 2);
+        merge_test(&db, 2, "failed", Some("conflict"), 2);
+        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
+        assert!(successor_branch_need_on(&db, &scope(2)).unwrap());
+    }
+
+    #[test]
+    fn terminal_task_releases_the_source_branch() {
+        let db = branch_need_db();
+        merge_test(&db, 1, "failed", Some("conflict"), 2);
+        db.execute("UPDATE tasks SET status='done' WHERE id='T'", [])
+            .unwrap();
+        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
+    }
+
+    #[test]
+    fn unfinished_merge_test_keeps_the_source_branch() {
+        let db = branch_need_db();
+        merge_test(&db, 1, "sending", None, 2);
+        assert!(successor_branch_need_on(&db, &scope(1)).unwrap());
+    }
+
+    #[test]
+    fn non_conflict_failure_needs_no_branch() {
+        let db = branch_need_db();
+        merge_test(&db, 1, "failed", Some("rejected"), 2);
+        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
+    }
+
+    #[test]
+    fn superseded_rev_failure_needs_no_branch() {
+        let db = branch_need_db();
+        merge_test(&db, 1, "failed", Some("conflict"), 1);
+        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
+    }
 }

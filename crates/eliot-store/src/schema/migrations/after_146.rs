@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) const ARTIFACT_LISTING_SQL: &str = "ALTER TABLE artifacts ADD COLUMN cleanup_rank INTEGER AS (
+        CASE WHEN json_valid(body) THEN CASE json_extract(body,'$.kind')
+            WHEN 'worktree' THEN 1
+            WHEN 'branch' THEN 2
+            WHEN 'native_session' THEN 2
+            ELSE 0
+        END END
+     ) VIRTUAL;
+     ALTER TABLE artifacts ADD COLUMN cleanup_state TEXT AS (
+        CASE WHEN json_valid(body) THEN json_extract(body,'$.state') END
+     ) VIRTUAL;
+     ALTER TABLE artifacts ADD COLUMN cleanup_project TEXT AS (
+        CASE WHEN json_valid(body) THEN json_extract(body,'$.project') END
+     ) VIRTUAL;
+     ALTER TABLE artifacts ADD COLUMN cleanup_created INTEGER AS (
+        CASE WHEN json_valid(body) THEN json_extract(body,'$.created_at') END
+     ) VIRTUAL;
+     CREATE INDEX artifacts_cleanup_listing ON artifacts(cleanup_rank,seq)
+        WHERE cleanup_state IN ('registered','unknown');
+     CREATE INDEX artifacts_cleanup_project ON artifacts(cleanup_project,cleanup_rank,seq)
+        WHERE cleanup_state IN ('registered','unknown');
+     CREATE INDEX artifacts_cleanup_older ON artifacts(cleanup_rank,cleanup_created,seq)
+        WHERE cleanup_state IN ('registered','unknown');
+     CREATE INDEX artifacts_cleanup_project_older ON artifacts(cleanup_project,cleanup_rank,cleanup_created,seq)
+        WHERE cleanup_state IN ('registered','unknown');
+     CREATE INDEX artifacts_seq ON artifacts(seq);";
+
+pub(super) const ARTIFACT_CORRUPT_SQL: &str =
+    "CREATE INDEX artifacts_cleanup_corrupt ON artifacts(seq)
+        WHERE NOT json_valid(body);";
+
 impl Store {
     pub(super) fn migrate_after_146(&mut self, current: i64) -> Result<()> {
         for (version, sql) in [
@@ -1130,40 +1161,8 @@ impl Store {
                  UPDATE event_compaction_coverage SET kind='task.plan_replayed'
                  WHERE kind IS NULL;",
             ),
-            (
-                CLEANUP_LISTING_INDEX_VERSION,
-                "ALTER TABLE artifacts ADD COLUMN cleanup_rank INTEGER AS (
-                    CASE WHEN json_valid(body) THEN CASE json_extract(body,'$.kind')
-                        WHEN 'worktree' THEN 1
-                        WHEN 'branch' THEN 2
-                        WHEN 'native_session' THEN 2
-                        ELSE 0
-                    END END
-                 ) VIRTUAL;
-                 ALTER TABLE artifacts ADD COLUMN cleanup_state TEXT AS (
-                    CASE WHEN json_valid(body) THEN json_extract(body,'$.state') END
-                 ) VIRTUAL;
-                 ALTER TABLE artifacts ADD COLUMN cleanup_project TEXT AS (
-                    CASE WHEN json_valid(body) THEN json_extract(body,'$.project') END
-                 ) VIRTUAL;
-                 ALTER TABLE artifacts ADD COLUMN cleanup_created INTEGER AS (
-                    CASE WHEN json_valid(body) THEN json_extract(body,'$.created_at') END
-                 ) VIRTUAL;
-                 CREATE INDEX artifacts_cleanup_listing ON artifacts(cleanup_rank,seq)
-                    WHERE cleanup_state IN ('registered','unknown');
-                 CREATE INDEX artifacts_cleanup_project ON artifacts(cleanup_project,cleanup_rank,seq)
-                    WHERE cleanup_state IN ('registered','unknown');
-                 CREATE INDEX artifacts_cleanup_older ON artifacts(cleanup_rank,cleanup_created,seq)
-                    WHERE cleanup_state IN ('registered','unknown');
-                 CREATE INDEX artifacts_cleanup_project_older ON artifacts(cleanup_project,cleanup_rank,cleanup_created,seq)
-                    WHERE cleanup_state IN ('registered','unknown');
-                 CREATE INDEX artifacts_seq ON artifacts(seq);",
-            ),
-            (
-                CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION,
-                "CREATE INDEX artifacts_cleanup_corrupt ON artifacts(seq)
-                    WHERE NOT json_valid(body);",
-            ),
+            (CLEANUP_LISTING_INDEX_VERSION, ARTIFACT_LISTING_SQL),
+            (CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION, ARTIFACT_CORRUPT_SQL),
         ] {
             if current < version {
                 self.migrate_sql(sql, Some(version))?;

@@ -270,11 +270,18 @@ struct CapturedOutput {
     check_stderr: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum IntegrationOwner {
+    Command,
+    Task,
+    Resource,
+}
+
 #[derive(Clone)]
 pub(crate) struct IntegrationLease {
     store: crate::rpc_latency::StoreHandle,
     command_id: String,
-    task_step: bool,
+    owner: IntegrationOwner,
     #[cfg(windows)]
     scratch_id: String,
 }
@@ -287,7 +294,7 @@ impl IntegrationLease {
         Self {
             store: Arc::clone(store),
             command_id: record.command_id.clone(),
-            task_step: false,
+            owner: IntegrationOwner::Command,
             #[cfg(windows)]
             scratch_id: record.scratch_id.clone(),
         }
@@ -297,9 +304,16 @@ impl IntegrationLease {
         Self {
             store: Arc::clone(store),
             command_id: id.to_owned(),
-            task_step: true,
+            owner: IntegrationOwner::Task,
             #[cfg(windows)]
             scratch_id: id.to_owned(),
+        }
+    }
+
+    pub(crate) fn for_resource(store: &crate::rpc_latency::StoreHandle, id: &str) -> Self {
+        Self {
+            owner: IntegrationOwner::Resource,
+            ..Self::for_task_step(store, id)
         }
     }
 
@@ -312,12 +326,18 @@ impl IntegrationLease {
         command: tokio::process::Command,
     ) -> std::result::Result<OwnedChild, AgentSpawnError> {
         // An existing arm marker may describe an earlier, unproven spawn.
-        let armed = if self.task_step {
-            self.store
-                .arm_task_integration_sender(&self.command_id)
-                .await
-        } else {
-            self.store.arm_integration_process(&self.command_id).await
+        let armed = match self.owner {
+            IntegrationOwner::Task => {
+                self.store
+                    .arm_task_integration_sender(&self.command_id)
+                    .await
+            }
+            IntegrationOwner::Command => self.store.arm_integration_process(&self.command_id).await,
+            IntegrationOwner::Resource => {
+                self.store
+                    .bind_git_sender(&self.command_id, true, None)
+                    .await
+            }
         };
         armed.map_err(AgentSpawnError::Uncertain)?;
         #[cfg(windows)]
@@ -338,24 +358,40 @@ impl IntegrationLease {
         &self,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
-        if self.task_step {
-            self.store
-                .record_task_integration_sender(&self.command_id, process)
-                .await
-        } else {
-            self.store
-                .record_integration_process(&self.command_id, process)
-                .await
+        match self.owner {
+            IntegrationOwner::Task => {
+                self.store
+                    .record_task_integration_sender(&self.command_id, process)
+                    .await
+            }
+            IntegrationOwner::Command => {
+                self.store
+                    .record_integration_process(&self.command_id, process)
+                    .await
+            }
+            IntegrationOwner::Resource => {
+                self.store
+                    .bind_git_sender(&self.command_id, true, Some(process))
+                    .await
+            }
         }
     }
 
     pub(crate) async fn process_closed(&self) -> eliot_core::Result<()> {
-        if self.task_step {
-            self.store
-                .close_task_integration_sender(&self.command_id)
-                .await
-        } else {
-            self.store.clear_integration_process(&self.command_id).await
+        match self.owner {
+            IntegrationOwner::Task => {
+                self.store
+                    .close_task_integration_sender(&self.command_id)
+                    .await
+            }
+            IntegrationOwner::Command => {
+                self.store.clear_integration_process(&self.command_id).await
+            }
+            IntegrationOwner::Resource => {
+                self.store
+                    .bind_git_sender(&self.command_id, false, None)
+                    .await
+            }
         }
     }
 

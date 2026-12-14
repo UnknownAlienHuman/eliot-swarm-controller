@@ -3048,7 +3048,7 @@ async fn cleanup_stand_external_git_with_policy(
             admin_identity: String::new(),
             planned_tip: Some(tip.clone()),
         };
-        match Box::pin(delete_local_branch(&binding, &tip)).await {
+        match Box::pin(delete_local_branch(&binding, &tip, async |_| Ok(()))).await {
             Ok(()) => {
                 registration.settled_external_branches.push(branch_key);
                 write_stand_registration(registry, registry_file, registration)?;

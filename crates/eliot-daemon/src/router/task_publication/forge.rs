@@ -612,25 +612,19 @@ impl Router {
         let preflight = task_publication::read_task_pr(
             &gh,
             &intent,
+            true,
             &step.transport.canonical_checkout,
             &policy,
             shutdown.clone(),
         )
         .await;
-        let preflight = match preflight {
-            Ok(value) => value,
-            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        use task_publication::TaskPrRead;
+        let adopted = match (preflight, &intent.previous) {
+            (Ok(TaskPrRead::Adopt(receipt)), _) => Some(receipt),
+            (Ok(TaskPrRead::Prior), Some(_)) | (Ok(TaskPrRead::Absent), None) => None,
+            (Ok(_), _) => return self.settle_forge(step, TaskForgeOutcome::Conflict).await,
+            (Err(_), _) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         };
-        if matches!(preflight, task_publication::TaskPrRead::Match(_))
-            || matches!(preflight, task_publication::TaskPrRead::Conflict)
-            || matches!(
-                (&preflight, &intent.previous),
-                (task_publication::TaskPrRead::Prior, None)
-                    | (task_publication::TaskPrRead::Absent, Some(_))
-            )
-        {
-            return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
-        }
         let forge_intent = TaskForgeIntent::PullRequest {
             github: gh.clone(),
             intent: Box::new(intent.clone()),
@@ -646,6 +640,11 @@ impl Router {
                 .defer_unsent_publication(step, error, &shutdown)
                 .await
                 .map(|()| PublicationProgress::Idle);
+        }
+        if let Some(receipt) = adopted {
+            return self
+                .settle_forge(step, TaskForgeOutcome::PrAdopted(receipt))
+                .await;
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let _ = task_publication::send_task_pr(
@@ -672,12 +671,16 @@ impl Router {
         let read = task_publication::read_task_pr(
             gh,
             intent,
+            !current.sender_started && !current.sender_armed && current.sender_process.is_none(),
             &step.transport.canonical_checkout,
             &policy,
             shutdown,
         )
         .await;
         let outcome = match read {
+            Ok(task_publication::TaskPrRead::Adopt(receipt)) => {
+                TaskForgeOutcome::PrAdopted(receipt)
+            }
             Ok(task_publication::TaskPrRead::Match(receipt)) => {
                 if self.confirm_pr_sender_closed(&current).await? {
                     TaskForgeOutcome::PrPublished(receipt)

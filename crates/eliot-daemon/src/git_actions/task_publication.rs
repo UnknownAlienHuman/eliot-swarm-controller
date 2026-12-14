@@ -35,7 +35,6 @@ use std::{
 };
 
 const MAIN: &str = "refs/heads/main";
-const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 #[cfg(any(windows, target_os = "linux"))]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
@@ -395,14 +394,13 @@ pub(crate) async fn fetch_cloud_result_branch(
     if valid_ref.code != 0 {
         return Err(not_allowed("Cloud result branch or OID is invalid"));
     }
-    // Each observation owns its private view and readback namespace, so an
-    // earlier attempt cannot satisfy or interfere with this fetch.
+    // Each observation owns its private view, so an earlier attempt cannot
+    // satisfy or interfere with this fetch.
     let id = Ulid::generate().to_string();
     // Keep the frozen policy binding on main. Hardened repository policy is
-    // main-only, while the private readback itself may fetch the exact agent
+    // main-only, while the private transport may fetch the exact agent
     // branch with the same repository-scoped read credential.
     let frozen = freeze_origin(registration, expected_oid).await?;
-    let readback = format!("refs/eliot/cloud-readback/{}", Ulid::generate());
     frozen.validate()?;
     let deadline = operation_deadline(frozen.timeout_ms)?;
     let git =
@@ -415,9 +413,7 @@ pub(crate) async fn fetch_cloud_result_branch(
                 return Err(error);
             }
         };
-    let (tip, quiescent) = git
-        .fetch_ref_tip_until(&full_ref, &readback, deadline)
-        .await;
+    let (tip, quiescent) = git.fetch_ref_tip_until(&full_ref, deadline).await;
     if quiescent {
         cleanup(root, &id);
     }
@@ -503,7 +499,7 @@ pub(crate) async fn fetch_workspace_base(
     shutdown: watch::Receiver<bool>,
 ) -> Result<String> {
     // The repository's existing OID selects the object format for the transport.
-    // The Workspace base comes from the private fetch readback.
+    // The Workspace base comes from the private transport's FETCH_HEAD.
     let transport = freeze_origin(registration, local_oid).await?;
     let deadline = operation_deadline(transport.timeout_ms)?;
     let id = Ulid::generate().to_string();
@@ -518,7 +514,7 @@ pub(crate) async fn fetch_workspace_base(
             return Err(error);
         }
     };
-    let (tip, quiescent) = git.fetch_ref_tip_until(MAIN, READBACK_REF, deadline).await;
+    let (tip, quiescent) = git.fetch_ref_tip_until(MAIN, deadline).await;
     if quiescent {
         cleanup(root, &id);
     }
@@ -537,6 +533,7 @@ pub(crate) struct PublicationGit {
 pub(crate) enum PushReply {
     LeaseLost,
     AccessDenied,
+    Unsettled,
     Other,
 }
 
@@ -1000,7 +997,7 @@ impl PublicationGit {
         self.remote_tip(full_ref).await
     }
 
-    async fn remote_tip(&self, full_ref: &str) -> Result<Option<String>> {
+    pub(crate) async fn remote_tip(&self, full_ref: &str) -> Result<Option<String>> {
         let output = self
             .require_success(&["ls-remote", "--heads", "--refs", PRIVATE_REMOTE, full_ref])
             .await?;
@@ -1077,45 +1074,49 @@ impl PublicationGit {
 
     pub(crate) async fn fetch_tip(&self) -> Result<String> {
         let deadline = operation_deadline(PUBLICATION_TIMEOUT_MS)?;
-        self.fetch_ref_tip_until(MAIN, READBACK_REF, deadline)
+        self.fetch_ref_tip_until(MAIN, deadline)
             .await
             .0
             .map_err(origin_read_error)
     }
 
     async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
-        let readback = branch_readback_ref(full_ref)?;
+        validate_publication_branch_ref(full_ref)?;
         let deadline = operation_deadline(PUBLICATION_TIMEOUT_MS)?;
-        self.fetch_ref_tip_until(full_ref, &readback, deadline)
-            .await
-            .0
+        self.fetch_ref_tip_until(full_ref, deadline).await.0
     }
 
     async fn fetch_ref_tip_until(
         &self,
         full_ref: &str,
-        readback_ref: &str,
         deadline: Instant,
     ) -> (Result<String>, bool) {
-        let refspec = format!("+{full_ref}:{readback_ref}");
+        // `GIT_DIR` and `GIT_COMMON_DIR` bind both fetch and readback to this
+        // transport's private view, never to the registered checkout's Git dir.
+        // A successful fetch replaces this view's FETCH_HEAD before it is read.
         let fetched = self
             .run_until(
                 &[
                     "fetch",
                     "--quiet",
                     "--no-tags",
-                    "--no-write-fetch-head",
                     "--no-recurse-submodules",
                     PRIVATE_REMOTE,
-                    &refspec,
+                    full_ref,
                 ],
                 deadline,
             )
             .await;
         let quiescent = fetched.as_ref().is_ok_and(|result| result.quiescent);
-        let tip = fetched
-            .and_then(successful)
-            .and_then(|_| read_private_ref(&self.view, readback_ref));
+        let tip = fetched.and_then(successful).and_then(|_| {
+            let path = self.view.join("FETCH_HEAD");
+            let line = one_line(&read_private_file(&path, eliot_core::MAX_STDERR_BYTES)?)?;
+            line.split_once('\t')
+                .map(|(oid, _)| oid)
+                .filter(|oid| is_git_oid(oid))
+                .map(str::to_owned)
+                .ok_or_else(|| unavailable("Invalid private Git fetch readback"))
+        });
         (tip, quiescent)
     }
 
@@ -1161,21 +1162,29 @@ impl PublicationGit {
 
     pub(crate) async fn delete_branch(
         &mut self,
-        scope: &eliot_core::CommandScope,
+        scope: Option<&eliot_core::CommandScope>,
         full_ref: &str,
         expected: &str,
         lease: IntegrationLease,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
         // Only cleanup can retire a journaled pre-generation publication.
-        if full_ref != format!("refs/heads/swarm/{}", scope.task) {
-            validate_publication_branch_ref_for_task(scope, full_ref)?;
-        } else {
-            validate_publication_branch_ref(full_ref)?;
+        if let Some(scope) = scope {
+            if full_ref != format!("refs/heads/swarm/{}", scope.task) {
+                validate_publication_branch_ref_for_task(scope, full_ref)?;
+            } else {
+                validate_publication_branch_ref(full_ref)?;
+            }
+        } else if self.process.hardened.is_some()
+            || !full_ref
+                .strip_prefix("refs/heads/")
+                .is_some_and(valid_cleanup_branch)
+        {
+            return Err(not_allowed("Remote branch ownership is not established"));
         }
         if !is_git_oid(expected) {
             return Err(not_allowed(
-                "Task branch deletion requires its published Git object ID",
+                "Branch deletion requires its frozen Git object ID",
             ));
         }
         self.push_ref(full_ref, Some(expected), "", lease, policy)
@@ -1236,7 +1245,9 @@ impl PublicationGit {
                         )
                 })
             });
-        Ok(if lease_lost {
+        Ok(if !result.quiescent {
+            PushReply::Unsettled
+        } else if lease_lost {
             PushReply::LeaseLost
         } else if result.quiescent && !result.interrupted && result.access_denied {
             PushReply::AccessDenied
@@ -1358,11 +1369,6 @@ fn validate_publication_branch_ref_for_task(
     Ok(())
 }
 
-fn branch_readback_ref(full_ref: &str) -> Result<String> {
-    let task = validate_publication_branch_ref(full_ref)?;
-    Ok(format!("refs/eliot/readback/swarm/{task}"))
-}
-
 #[expect(
     clippy::disallowed_types,
     reason = "The publication port transfers its frozen Git command to the integration process owner."
@@ -1468,6 +1474,7 @@ const TASK_PR_TIMEOUT: Duration = Duration::from_secs(60);
 const TASK_PR_API_VERSION: &str = "X-GitHub-Api-Version: 2026-03-10";
 
 pub(crate) enum TaskPrRead {
+    Adopt(eliot_store::TaskPrReceipt),
     Match(eliot_store::TaskPrReceipt),
     Absent,
     Prior,
