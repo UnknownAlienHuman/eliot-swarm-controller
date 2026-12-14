@@ -13,8 +13,12 @@
 - Task launch adds `--chat-recording`, so the same native session can be resumed after stop or a daemon restart. An ordinary chat keeps the owner's recording setting.
 - MCP. Session setup offers the scoped `eliot-swarm` stdio entry. `mcp = "minimal"` adds `--allowed-mcp-server-names` for `eliot-swarm` and each allow-list name; `inherit` adds nothing.
 - Selectors. `model` values pass verbatim as Qwen Code advertises them (for example `qwen4-local(openai)`): a Qwen model is a provider, protocol and base URL, so no suffix is parsed. Effort is the `reasoning_effort` option; a value the selected model does not advertise is refused before any write. `mode` is one of `plan`, `default`, `auto-edit`, `auto`, `yolo`; `auto` is Qwen Code's own classifier, not `auto-edit`.
-- Model catalogue: `qwen/status/workspace/providers` in a bounded reader process, without a session.
+- Model catalogue: `qwen/status/workspace/providers` in a bounded read-only process, without a session.
 - Owner rules are delivered as the first input. Steer, hooks, native delete and quota readback are not declared: the shared driver answers agent-to-client requests other than permission with `-32601`, which Qwen Code treats as unsupported.
+
+## Runtime evidence
+
+On 2026-12-14 a private Windows stand ran Qwen Code 0.30.0 (bundled by Qwen Code Desktop) on a local Basalt model `qwen4-local(openai)` with image input on. Agent: send, a Shell tool call, approve and deny of file writes, an `eliot-swarm` MCP call, configure of effort and model with readback (an unadvertised effort was refused before any write), an image read through the file tool, interrupt confirmed by the `cancelled` prompt reply, stop and resume of the same native session, and a daemon kill during a turn: the Runtime was adopted and the same turn completed without a second prompt. Task: the executor wrote and committed a file and submitted `task.done` through `eliot-swarm` MCP under `mcp = "minimal"`; a Qwen reviewer recorded its verdict. Two launch facts came from these runs: Node does not resolve a Windows verbatim (`\?\`) working directory, and does not start without `SystemRoot`.
 
 ## Not yet in this adapter
 

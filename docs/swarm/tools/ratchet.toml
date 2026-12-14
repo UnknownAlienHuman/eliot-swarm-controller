@@ -23,6 +23,7 @@ allowed_violations = []
 "plugins/copilot/src" = 0
 "plugins/muse/src" = 5
 "plugins/opencode/src" = 2
+"plugins/qwen-code/src" = 0
 
 [store_owners]
 max_legacy_writer_pairs = 0
@@ -47,3 +48,4 @@ spec = "docs/swarm/implementation/automata.md"
 "plugins/copilot/src" = []
 "plugins/muse/src" = [["capabilities","events","host","native","quota"]]
 "plugins/opencode/src" = [["events","host"],["local_provider","native"]]
+"plugins/qwen-code/src" = []
