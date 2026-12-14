@@ -2274,8 +2274,10 @@ impl Router {
         Ok(change.value)
     }
 
-    // Keep the Store guard from the final qualification check through the
-    // synchronous claim transaction. All external discovery runs before it.
+    // Qualification reads are advisory snapshots; the synchronous claim
+    // transaction rechecks the exact fence. All external discovery runs
+    // before it, and the commit uses a fresh admission so unrelated
+    // writes cannot invalidate the proposal.
     async fn task_claim_input(
         &self,
         task: &TaskClaimCandidate,
@@ -2351,20 +2353,22 @@ impl Router {
                                 });
                                 continue;
                             };
-                            let store = self.inner.store.admission().await;
-                            if !store.task_route_is_qualified(&binding, &qualification)? {
-                                route_errors.push(self.task_claim_route_error(
-                                    route.id,
-                                    &Error::new(
-                                        ErrorCode::ProfileError,
-                                        "Task route is stale or unqualified",
-                                    ),
-                                ));
-                                continue;
-                            }
-                            if let Some(blocker) = store.task_route_blocker(&binding)? {
-                                route_errors.push(blocker);
-                                continue;
+                            {
+                                let store = self.inner.store.admission().await;
+                                if !store.task_route_is_qualified(&binding, &qualification)? {
+                                    route_errors.push(self.task_claim_route_error(
+                                        route.id,
+                                        &Error::new(
+                                            ErrorCode::ProfileError,
+                                            "Task route is stale or unqualified",
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                                if let Some(blocker) = store.task_route_blocker(&binding)? {
+                                    route_errors.push(blocker);
+                                    continue;
+                                }
                             }
                             if role == AttemptRole::Executor {
                                 // A stale executable or failed live probe may still
@@ -2378,7 +2382,10 @@ impl Router {
                             }
                             input.route_binding = Some(binding);
                             input.qualification_binding = Some(qualification);
-                            return Ok((input, store));
+                            // The qualification reads above are advisory: the claim
+                            // transaction rechecks the exact fence, so commit on a
+                            // fresh admission that unrelated writes cannot invalidate.
+                            return Ok((input, self.inner.store.admission().await));
                         }
                         Err(error) => {
                             route_errors.push(self.task_claim_route_error(route.id, &error));

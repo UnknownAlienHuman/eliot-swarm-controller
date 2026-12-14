@@ -684,6 +684,19 @@ mod writer {
             $s.observed.set(None);
             $s.change(|store| store.record_task_control_notice($message, $now))
         }};
+        // The Store rechecks the exact claim fence in its own transaction:
+        // Task revision and status, prior Attempt custody and Gate authority,
+        // the accepted route and qualification, Holds and account capacity.
+        // An unrelated write, including a no-op writer invocation, must not
+        // invalidate that proposal; a stale one still cannot admit.
+        ($s:ident, claim_task, $input:ident, $now:ident) => {{
+            $s.observed.set(None);
+            $s.change(|store| store.claim_task($input, $now))
+        }};
+        ($s:ident, reconcile_task_replacement, $input:ident, $now:ident) => {{
+            $s.observed.set(None);
+            $s.change(|store| store.reconcile_task_replacement($input, $now))
+        }};
         ($s:ident, $name:ident, $items:ident, $now:ident; group) => {{
             let count = $items.len();
             $s.change(|store| Ok(store.$name($items, $now)))
@@ -769,6 +782,10 @@ mod writer {
                 input: &TaskClaimInput,
                 now: i64,
             ) -> Result<Change<TaskManagerStartResponse>> {
+                // As with claim_task: the Store rechecks revision, authority,
+                // route, qualification, Holds and capacity in its transaction,
+                // so an unrelated write must not invalidate this proposal.
+                self.observed.set(None);
                 match caller {
                     Some(caller) => self.authorized(caller, |store, name| {
                         store.admit_task_manager(Some(name), request, input, now)
@@ -1266,6 +1283,8 @@ mod writer {
     // reference to the writable connection can escape a statement. A read pins
     // a committed projection until the next mutation. If a competing statement
     // changes the Store, refuse the stale decision before starting SQL.
+    // Statements whose transaction rechecks its exact inputs reset this fence
+    // instead, so an unrelated write never invalidates their proposal.
     type ManagerPolicy = Arc<eliot_core::Result<Vec<eliot_core::RemoteManagerGrant>>>;
 
     pub(crate) struct StoreAdmission<'a> {
