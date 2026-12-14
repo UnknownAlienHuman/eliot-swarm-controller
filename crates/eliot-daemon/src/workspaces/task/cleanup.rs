@@ -94,7 +94,7 @@ impl WorkspaceManager {
         }
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
-        events.extend(match result {
+        let settlement = match result {
             Ok(Some(applied)) => self.inner.store.lock().await.settle_task_cleanup_effect(
                 &step.id,
                 applied,
@@ -112,7 +112,8 @@ impl WorkspaceManager {
                     .await
                     .defer_task_cleanup(&step.id, reason, now_ms())?
             }
-        });
+        };
+        events.extend(settlement);
         self.inner.bus.publish(&events);
         Ok(true)
     }
@@ -152,22 +153,19 @@ impl WorkspaceManager {
             let policy = Arc::new(SecretPolicy::default());
             git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
                 .await?;
-            if *shutdown.borrow()
-                || !self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .begin_task_cleanup_effect(
-                        &step.id,
-                        step.effect,
-                        expected,
-                        &boot_id()?,
-                        now_ms(),
-                        false,
-                    )?
-                    .value
-            {
+            let boot = boot_id()?;
+            if *shutdown.borrow() {
+                return Err(unknown_effect());
+            }
+            let admission = self.inner.store.lock().await.begin_task_cleanup_effect(
+                &step.id,
+                step.effect,
+                expected,
+                &boot,
+                now_ms(),
+                false,
+            )?;
+            if !admission.value {
                 return Err(unknown_effect());
             }
             let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
@@ -298,11 +296,12 @@ impl WorkspaceManager {
         let update_accepted =
             crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
                 .unwrap_or(false);
+        let boot = boot_id()?;
         let admission = self.inner.store.lock().await.begin_task_cleanup_effect(
             &step.id,
             step.effect,
             &tip,
-            &boot_id()?,
+            &boot,
             now_ms(),
             update_accepted,
         )?;
@@ -315,8 +314,11 @@ impl WorkspaceManager {
             let refs = git.refs(deadline).await?;
             git.require_archive(&refs, &tip, deadline).await?;
             if let Some((parent, bytes)) = preflight.card {
-                let mut store = self.inner.store.lock().await;
-                store.require_task_cleanup_effect(&step.id)?;
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .require_task_cleanup_effect(&step.id)?;
                 parent.remove_file("task.md", &bytes)?;
             }
             #[cfg(windows)]

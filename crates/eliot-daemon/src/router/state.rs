@@ -112,10 +112,7 @@ impl Router {
         &self,
         read: impl FnOnce(&eliot_store::Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let readers = Arc::clone(&self.inner.projection_readers);
-        tokio::task::spawn_blocking(move || readers.read(read))
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "Store snapshot reader failed"))?
+        crate::common::read_snapshot(&self.inner.projection_readers, read).await
     }
 
     /// Build the Router with the Owner settings captured at daemon startup.
@@ -145,9 +142,14 @@ impl Router {
             monitoring.clone(),
             Arc::clone(&acl_notices),
         );
+        let projection_readers = Arc::new(
+            eliot_store::ProjectionReaders::new(data_root.join("eliot.db"))
+                .with_hierarchy_limits(config.limits),
+        );
         let plugin_host = PluginHost::new(
             PluginHostOptions::new(
                 data_root.clone(),
+                Arc::clone(&projection_readers),
                 owner_token.clone(),
                 stand_store_root.clone(),
                 agent_mcp_url,
@@ -163,10 +165,7 @@ impl Router {
         let catalog_cache = Mutex::new(catalog::CatalogCache::new(&data_root));
         let router = Self {
             inner: Arc::new(RouterInner {
-                projection_readers: Arc::new(
-                    eliot_store::ProjectionReaders::new(data_root.join("eliot.db"))
-                        .with_hierarchy_limits(config.limits),
-                ),
+                projection_readers,
                 fleet_observations: Mutex::default(),
                 rpc_latencies: Default::default(),
                 update_boot: Default::default(),

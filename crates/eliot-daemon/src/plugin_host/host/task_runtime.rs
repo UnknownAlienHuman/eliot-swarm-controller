@@ -1806,15 +1806,24 @@ impl PluginHost {
         runtime: Option<&CommandScope>,
         exited: &ProcessIdentity,
     ) -> Result<()> {
-        let (target, missing) = {
-            let store = self.state.store.lock().await;
-            match store.prove_task_stop_turn(scope) {
-                Ok(()) => return Ok(()),
+        let stop = scope.clone();
+        let original = runtime.cloned();
+        let process = exited.clone();
+        let readback =
+            crate::common::read_snapshot(&self.state.projection_readers, move |store| match store
+                .prove_task_stop_turn(&stop)
+            {
+                Ok(()) => Ok(None),
                 Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
-                    (store.task_terminal_readback(scope, runtime, exited)?, error)
+                    let target =
+                        store.task_terminal_readback(&stop, original.as_ref(), &process)?;
+                    Ok(Some((target, error)))
                 }
-                Err(error) => return Err(error),
-            }
+                Err(error) => Err(error),
+            })
+            .await?;
+        let Some((target, missing)) = readback else {
+            return Ok(());
         };
         let target = target.ok_or_else(|| missing.clone())?;
         let outcome = match self.task_turn_evidence(&target, None).await {
@@ -1835,13 +1844,13 @@ impl PluginHost {
         if outcome.is_none() && runtime.is_none() {
             return Err(missing);
         }
-        if let Some(event) = self
+        let event = self
             .state
             .store
             .lock()
             .await
-            .record_task_terminal_after_exit(scope, exited, &target, outcome, now_ms())?
-        {
+            .record_task_terminal_after_exit(scope, exited, &target, outcome, now_ms())?;
+        if let Some(event) = event {
             self.state.bus.publish(&[event]);
         }
         Ok(())

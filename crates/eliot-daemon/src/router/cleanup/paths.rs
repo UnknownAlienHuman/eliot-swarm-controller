@@ -414,28 +414,35 @@ impl Router {
             return Ok(Some(ErrorCode::OwnerReviewRequired));
         }
         let cargo_cache = is_cargo_target_artifact(artifact);
-        let (agent, ended_at) = {
-            let store = self.inner.store.lock().await;
-            let Some(agent) = store.get_agent(&artifact.agent)? else {
-                return Ok(Some(ErrorCode::AgentMissing));
-            };
-            if agent.generation != artifact.generation && !artifact.is_owned_cleanup_child() {
-                return Ok(Some(ErrorCode::StaleGeneration));
-            }
-            if !(agent.state.is_terminal()
-                || (cargo_cache && agent.archived && agent.state == AgentState::Idle))
-            {
-                return Ok(Some(ErrorCode::AgentNotTerminal));
-            }
-            if artifact.kind == ArtifactKind::Worktree && agent.parent.is_some() {
-                return Ok(Some(ErrorCode::ChildCompletionOnly));
-            }
-            let ended_at = if cargo_cache {
-                None
-            } else {
-                Some(store.terminal_agent_end_time(&agent)?)
-            };
-            (agent, ended_at)
+        let candidate = artifact.clone();
+        let eligibility = self
+            .read_snapshot(move |store| {
+                let artifact = &candidate;
+                let Some(agent) = store.get_agent(&artifact.agent)? else {
+                    return Ok(Err(ErrorCode::AgentMissing));
+                };
+                if agent.generation != artifact.generation && !artifact.is_owned_cleanup_child() {
+                    return Ok(Err(ErrorCode::StaleGeneration));
+                }
+                if !(agent.state.is_terminal()
+                    || (cargo_cache && agent.archived && agent.state == AgentState::Idle))
+                {
+                    return Ok(Err(ErrorCode::AgentNotTerminal));
+                }
+                if artifact.kind == ArtifactKind::Worktree && agent.parent.is_some() {
+                    return Ok(Err(ErrorCode::ChildCompletionOnly));
+                }
+                let ended_at = if cargo_cache {
+                    None
+                } else {
+                    Some(store.terminal_agent_end_time(&agent)?)
+                };
+                Ok(Ok((agent, ended_at)))
+            })
+            .await?;
+        let (agent, ended_at) = match eligibility {
+            Ok(facts) => facts,
+            Err(reason) => return Ok(Some(reason)),
         };
         // An explicit expiry only extends retention; it never shortens it.
         if let Some(expires_at) = artifact.expires_at
@@ -459,12 +466,10 @@ impl Router {
             {
                 return Ok(Some(ErrorCode::OwnershipRootUnverified));
             }
+            let root = artifact.clone();
             if self
-                .inner
-                .store
-                .lock()
-                .await
-                .cleanup_root_has_descendants(artifact)?
+                .read_snapshot(move |store| store.cleanup_root_has_descendants(&root))
+                .await?
             {
                 return Ok(Some(ErrorCode::ArtifactRootHasDescendants));
             }

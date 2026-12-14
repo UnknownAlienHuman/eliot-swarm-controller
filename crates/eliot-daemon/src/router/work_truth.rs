@@ -36,12 +36,10 @@ pub(crate) async fn run_work_truth(
             deferred.clear();
             retry_at = Instant::now() + Duration::from_secs(2);
         }
+        let deferred_snapshot = deferred.clone();
         let page = router
-            .inner
-            .store
-            .lock()
-            .await
-            .work_truth_events(&deferred)?;
+            .read_snapshot(move |store| store.work_truth_events(&deferred_snapshot))
+            .await?;
         if !page.is_empty() {
             for event in page {
                 if *shutdown.borrow() {

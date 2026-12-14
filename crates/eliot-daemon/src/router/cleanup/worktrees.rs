@@ -274,10 +274,10 @@ impl Router {
         artifact: &ArtifactView,
         expected_tip: &str,
     ) -> Result<()> {
-        let preparation = {
-            let store = self.inner.store.lock().await;
-            store.workspace_removal_eligibility(&artifact.agent, now_ms())?
-        };
+        let agent = artifact.agent.clone();
+        let preparation = self
+            .read_snapshot(move |store| store.workspace_removal_eligibility(&agent, now_ms()))
+            .await?;
         check_worktree_artifact(artifact, &preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
@@ -298,18 +298,21 @@ impl Router {
         artifact: &ArtifactView,
         expected_tip: &str,
     ) -> Result<()> {
-        let preparation = {
-            let store = self.inner.store.lock().await;
-            if !store.get_agent(&artifact.agent)?.is_some_and(|agent| {
-                agent.generation == artifact.generation && agent.state == AgentState::Stopped
-            }) {
-                return Err(Error::new(
-                    ErrorCode::RetentionAge,
-                    "early reclaim requires a stopped Agent generation",
-                ));
-            }
-            store.workspace_removal_eligibility(&artifact.agent, now_ms())?
-        };
+        let owner = artifact.agent.clone();
+        let generation = artifact.generation;
+        let preparation = self
+            .read_snapshot(move |store| {
+                if !store.get_agent(&owner)?.is_some_and(|agent| {
+                    agent.generation == generation && agent.state == AgentState::Stopped
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::RetentionAge,
+                        "early reclaim requires a stopped Agent generation",
+                    ));
+                }
+                store.workspace_removal_eligibility(&owner, now_ms())
+            })
+            .await?;
         check_worktree_artifact(artifact, &preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
@@ -331,17 +334,20 @@ impl Router {
     ) -> Result<Option<String>> {
         self.require_cleanup_ownership(artifact).await?;
         crate::workspaces::require_worktree_removal_support()?;
-        let preparation = {
-            let store = self.inner.store.lock().await;
-            let preparation = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
-            if !store.cleanup_agent_quiescent(artifact)? {
-                return Err(Error::new(
-                    ErrorCode::AgentNotQuiescent,
-                    "workspace owner is not quiescent",
-                ));
-            }
-            preparation
-        };
+        let candidate = artifact.clone();
+        let preparation = self
+            .read_snapshot(move |store| {
+                let preparation =
+                    store.workspace_removal_eligibility(&candidate.agent, now_ms())?;
+                if !store.cleanup_agent_quiescent(&candidate)? {
+                    return Err(Error::new(
+                        ErrorCode::AgentNotQuiescent,
+                        "workspace owner is not quiescent",
+                    ));
+                }
+                Ok(preparation)
+            })
+            .await?;
         if observe_missing
             && crate::workspace_git::observe_worktree_absence(Path::new(&artifact.path))?.is_some()
         {

@@ -328,7 +328,7 @@ impl Store {
                     cancel_invalid_cleanup_tx(tx, params![id, now])?;
                     super::super::coordination::sync_owner_wait_tx(
                         tx,
-                        &wait_key(&step),
+                        &wait_key(scope),
                         None,
                         now,
                     )?;
@@ -348,7 +348,7 @@ impl Store {
                     settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
                 }
                 close_invalid_cleanup_tx(tx, params![id, tip, now])?;
-                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
                 return Ok(vec![integration_event(
                     tx,
                     &scope.task,
@@ -387,7 +387,7 @@ impl Store {
                 tx,
                 params![id, state, encode_json(&step.admission)?, tip, now],
             )?;
-            super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+            super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
             if state == "done" && step.workspace.attempt.role == core::AttemptRole::Executor {
                 plan_remote_cleanup(tx, &step, workflow_rev)?;
             }
@@ -429,9 +429,14 @@ impl Store {
                 ("done", "remote_absent")
             };
             complete_remote_cleanup_tx(tx, params![id, state, outcome, observed, now])?;
-            super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+            super::super::coordination::sync_owner_wait_tx(
+                tx,
+                &wait_key(&step.workspace.scope),
+                None,
+                now,
+            )?;
             if observed.is_some() {
-                return cleanup_wait_event(tx, &step, outcome, now);
+                return cleanup_wait_event(tx, id, &step.workspace.scope, outcome, now);
             }
             Ok(Vec::new())
         })
@@ -439,18 +444,52 @@ impl Store {
 
     pub fn defer_task_cleanup(&mut self, id: &str, reason: &str, now: i64) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let Some(step) = read_active_cleanup(tx, id)? else {
+            // Planning froze the original start in the immutable cleanup input.
+            // Recheck that exact receipt and Workspace by key. A wait authorizes
+            // no effect, so it needs no Runtime, WIP or quiescence projection.
+            let row = db!(tx
+                .query_row(
+                    "SELECT s.input,s.admissions,s.state,i.scope_json
+                 FROM integration_steps s
+                 LEFT JOIN task_attempts a ON a.task_id=s.task_id AND a.gen=s.gen
+                   AND a.attempt_id=json_extract(s.input,'$.scope.attempt_id')
+                 LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
+                   AND c.attempt_id=a.attempt_id
+                 LEFT JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL
+                   AND w.repo_common_dir=s.common_dir AND w.target_generation=c.gen
+                 LEFT JOIN task_runtime_intents i ON i.op_id=json_extract(s.input,'$.scope.op_id')
+                   AND w.id IS NOT NULL AND i.kind='start' AND i.task_id=c.task_id
+                   AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.rev<=a.authorized_rev
+                   AND i.rev=json_extract(s.input,'$.scope.rev')
+                 WHERE s.id=?1 AND s.kind='cleanup' AND s.state IN ('planned','sending','unknown')",
+                    [id],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?
+                    )),
+                )
+                .optional());
+            let Some((input, admission, state, start)) = row else {
                 return Ok(Vec::new());
             };
-            if step.effect == TaskCleanupEffect::RemoveRemoteBranch
-                && !step.reconciling
+            let CleanupInput { scope } = decode_step(&input)?;
+            scope.validate()?;
+            if decode_step::<CommandScope>(&start.ok_or_else(cleanup_integrity)?)? != scope {
+                return Err(cleanup_integrity());
+            }
+            let admission: CleanupAdmission = decode_step(&admission)?;
+            let reconciling = state != "planned";
+            if admission.effect == TaskCleanupEffect::RemoveRemoteBranch
+                && !reconciling
                 && reason == "remote_unverified"
             {
                 defer_cleanup_tx(tx, params![id, reason, now])?;
-                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
-                return cleanup_wait_event(tx, &step, reason, now);
+                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&scope), None, now)?;
+                return cleanup_wait_event(tx, id, &scope, reason, now);
             }
-            wait_cleanup_tx(tx, &step, reason, now, false)
+            record_cleanup_wait_tx(tx, id, &scope, reconciling, reason, now, false)
         })
     }
 }
@@ -575,7 +614,12 @@ pub(super) fn decide_cleanup_gate_tx(
         tx,
         params![id, state, outcome, encode_json(&step.admission)?, now],
     )?;
-    super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+    super::super::coordination::sync_owner_wait_tx(
+        tx,
+        &wait_key(&step.workspace.scope),
+        None,
+        now,
+    )?;
     Ok(true)
 }
 
@@ -799,12 +843,7 @@ fn cancel_unstarted_cleanup_tx(
     now: i64,
 ) -> Result<()> {
     invalidate_cleanup_tx(tx, params![id, now])?;
-    super::super::coordination::sync_owner_wait_tx(
-        tx,
-        &format!("task-cleanup:{}", scope.attempt_id),
-        None,
-        now,
-    )?;
+    super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
     Ok(())
 }
 
@@ -830,8 +869,8 @@ fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) 
     Ok(())
 }
 
-fn wait_key(step: &TaskCleanupStep) -> String {
-    format!("task-cleanup:{}", step.workspace.scope.attempt_id)
+fn wait_key(scope: &CommandScope) -> String {
+    format!("task-cleanup:{}", scope.attempt_id)
 }
 
 fn sync_cleanup_update_wait_tx(
@@ -840,7 +879,7 @@ fn sync_cleanup_update_wait_tx(
     now: i64,
     blocked: bool,
 ) -> Result<()> {
-    let key = format!("task-cleanup:{}", scope.attempt_id);
+    let key = wait_key(scope);
     let reason: Option<String> = db!(tx
         .query_row(
             "SELECT json_extract(text,'$.reason') FROM messages
@@ -874,13 +913,33 @@ fn wait_cleanup_tx(
     now: i64,
     absent: bool,
 ) -> Result<Vec<Event>> {
+    record_cleanup_wait_tx(
+        tx,
+        &step.id,
+        &step.workspace.scope,
+        step.reconciling,
+        reason,
+        now,
+        absent,
+    )
+}
+
+fn record_cleanup_wait_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    scope: &CommandScope,
+    reconciling: bool,
+    reason: &str,
+    now: i64,
+    absent: bool,
+) -> Result<Vec<Event>> {
     let previous: Option<String> = db!(tx.query_row(
         "SELECT outcome FROM integration_steps WHERE id=?1",
-        [&step.id],
+        [id],
         |row| row.get(0),
     ));
     if !absent {
-        mark_cleanup_wait_tx(tx, params![step.id, reason, now])?;
+        mark_cleanup_wait_tx(tx, params![id, reason, now])?;
     }
     let (next_step, owner_action) = match reason {
         "remote_unconfirmed" | "remote_unreadable" => (
@@ -909,7 +968,7 @@ fn wait_cleanup_tx(
                 "If this wait persists, inspect the update health decision and retained rollback backup.",
             ),
         ),
-        _ if step.reconciling => (
+        _ if reconciling => (
             "Swarm will read the Workspace and refs again before authorizing any further effect.",
             None,
         ),
@@ -920,7 +979,7 @@ fn wait_cleanup_tx(
     };
     super::super::coordination::sync_owner_wait_tx(
         tx,
-        &wait_key(step),
+        &wait_key(scope),
         Some(&OwnerWait {
             reason: format!("task_cleanup_{reason}"),
             next_step: next_step.to_owned(),
@@ -932,22 +991,22 @@ fn wait_cleanup_tx(
     if !absent && previous.as_deref() == Some(reason) {
         return Ok(Vec::new());
     }
-    cleanup_wait_event(tx, step, reason, now)
+    cleanup_wait_event(tx, id, scope, reason, now)
 }
 
 fn cleanup_wait_event(
     tx: &Transaction<'_>,
-    step: &TaskCleanupStep,
+    id: &str,
+    scope: &CommandScope,
     reason: &str,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let scope = &step.workspace.scope;
     Ok(vec![insert_task_event(
         tx,
         now,
         "task.workspace_cleanup_wait",
         &scope.task,
-        json!({"task_id":scope.task,"step_id":step.id,"workspace_id":scope.attempt_id,"reason":reason}),
+        json!({"task_id":scope.task,"step_id":id,"workspace_id":scope.attempt_id,"reason":reason}),
     )?])
 }
 

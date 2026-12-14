@@ -190,68 +190,85 @@ impl Router {
         reactions_enabled: bool,
     ) -> Result<HashMap<RecoveryKey, ProviderRecovery>> {
         let now = now_ms();
-        let (tasks, candidates, mut holds) = {
+        // Keep COMMIT and ordered bus publication together, but yield the
+        // writer between independent transactions, including each sweep page.
+        {
             let mut store = self.inner.store.lock().await;
             let events = store.release_expired_provider_holds(now, 64)?;
             self.publish_locked(&events);
+            drop(store);
             if !events.is_empty() {
                 self.signal_progress();
                 self.signal_launch_arbitration();
             }
+        }
+        {
+            let mut store = self.inner.store.lock().await;
             let paused = store.pause_unresolved_launch_probes(now)?;
             self.publish_locked(&paused);
+            drop(store);
             if !paused.is_empty() {
                 self.signal_progress();
             }
-            for (harness, capabilities) in HarnessCapabilities::declarations() {
-                if capabilities.retired_text_quota_holds {
-                    let cleared = store.clear_retired_text_quota_holds(harness, now)?;
-                    self.publish_locked(&cleared);
-                    if !cleared.is_empty() {
-                        self.signal_progress();
-                        self.signal_launch_arbitration();
-                    }
-                }
-            }
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Ok(HashMap::new());
-            }
-            let mut after = None;
-            loop {
-                let page = store.maintain_task_provider_holds(now, after)?;
-                self.publish_locked(&page.events);
-                if !page.events.is_empty() {
+        }
+        for (harness, capabilities) in HarnessCapabilities::declarations() {
+            if capabilities.retired_text_quota_holds {
+                let mut store = self.inner.store.lock().await;
+                let cleared = store.clear_retired_text_quota_holds(harness, now)?;
+                self.publish_locked(&cleared);
+                drop(store);
+                if !cleared.is_empty() {
                     self.signal_progress();
                     self.signal_launch_arbitration();
                 }
-                after = page.value;
-                if after.is_none() {
-                    break;
-                }
-                drop(store);
-                store = self.inner.store.lock().await;
-                if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                    return Ok(HashMap::new());
-                }
+            }
+        }
+        let mut after = None;
+        loop {
+            let mut store = self.inner.store.lock().await;
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Ok(HashMap::new());
+            }
+            let page = store.maintain_task_provider_holds(now, after)?;
+            self.publish_locked(&page.events);
+            drop(store);
+            if !page.events.is_empty() {
+                self.signal_progress();
+                self.signal_launch_arbitration();
+            }
+            after = page.value;
+            if after.is_none() {
+                break;
+            }
+        }
+        {
+            let mut store = self.inner.store.lock().await;
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Ok(HashMap::new());
             }
             let recovery = store.prepare_provider_hold_recovery(now)?;
             self.publish_locked(&recovery);
+            drop(store);
             if !recovery.is_empty() {
                 self.signal_progress();
             }
-            let tasks = store.due_provider_tasks(now)?;
-            let candidates = if reactions_enabled {
-                store.due_provider_probes(now)?
-            } else {
-                Vec::new()
-            };
-            let scopes = candidates
-                .iter()
-                .map(|candidate| candidate.scope.clone())
-                .collect::<Vec<_>>();
-            let holds = store.provider_holds_for_scopes(&scopes)?;
-            (tasks, candidates, holds)
-        };
+        }
+        let (tasks, candidates, mut holds) = self
+            .read_snapshot(move |store| {
+                let tasks = store.due_provider_tasks(now)?;
+                let candidates = if reactions_enabled {
+                    store.due_provider_probes(now)?
+                } else {
+                    Vec::new()
+                };
+                let scopes = candidates
+                    .iter()
+                    .map(|candidate| candidate.scope.clone())
+                    .collect::<Vec<_>>();
+                let holds = store.provider_holds_for_scopes(&scopes)?;
+                Ok((tasks, candidates, holds))
+            })
+            .await?;
 
         let mut due = HashMap::<_, ProviderRecovery>::new();
         for (task, scope) in tasks {

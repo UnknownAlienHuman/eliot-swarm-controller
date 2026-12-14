@@ -4,6 +4,7 @@ pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
 
 pub(crate) struct PluginHostOptions {
     data_root: PathBuf,
+    projection_readers: Arc<eliot_store::ProjectionReaders>,
     owner_token: String,
     stand_store_root: Option<PathBuf>,
     agent_mcp_url: Option<String>,
@@ -12,12 +13,14 @@ pub(crate) struct PluginHostOptions {
 impl PluginHostOptions {
     pub(crate) fn new(
         data_root: PathBuf,
+        projection_readers: Arc<eliot_store::ProjectionReaders>,
         owner_token: String,
         stand_store_root: Option<PathBuf>,
         agent_mcp_url: Option<String>,
     ) -> Self {
         Self {
             data_root,
+            projection_readers,
             owner_token,
             stand_store_root,
             agent_mcp_url,
@@ -200,6 +203,7 @@ pub(super) struct HostState {
     pub(super) agent_mcp_url: Option<String>,
     pub(super) owner_token: String,
     pub(super) store: StoreHandle,
+    pub(super) projection_readers: Arc<eliot_store::ProjectionReaders>,
     pub(super) tool_batches: source_intake::ReadyToolBatches,
     pub(super) bus: Bus,
     pub(super) monitoring: Monitoring,
@@ -302,6 +306,7 @@ impl PluginHost {
     ) -> Self {
         let PluginHostOptions {
             data_root,
+            projection_readers,
             owner_token,
             stand_store_root,
             agent_mcp_url,
@@ -310,6 +315,7 @@ impl PluginHost {
             state: Arc::new(HostState {
                 acl_notices,
                 data_root,
+                projection_readers,
                 stand_store_root,
                 agent_mcp_url,
                 owner_token,
