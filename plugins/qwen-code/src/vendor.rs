@@ -66,11 +66,20 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
                 "Qwen Code cli-entry.js beside the pinned runtime is unavailable",
             )
         })?;
-        let environment = eliot_plugin::acp::env::reader_environment(&snapshot)?;
+        let profile = eliot_plugin::acp::env::reader_environment(&snapshot)?.variables;
+        let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        let mut environment: Vec<_> = crate::install::platform_environment()
+            .into_iter()
+            .filter(|(name, _)| !profile.iter().any(|(key, _)| same(key, name)))
+            .collect();
+        environment.extend(profile);
         let replies = eliot_plugin::acp::probe::exchange(
             program.as_os_str(),
             &[entry.into_os_string(), "--acp".into()],
-            &environment.variables,
+            &environment,
             &std::env::temp_dir(),
             &[("qwen/status/workspace/providers", json!({}))],
             Instant::now() + MODELS_TIMEOUT,

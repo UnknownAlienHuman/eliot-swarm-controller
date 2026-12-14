@@ -45,6 +45,15 @@ const ACP_PROBE_ENVIRONMENT: &[&str] = &[
     "WINDIR",
 ];
 
+/// The platform environment a read-only Qwen Code child needs (Node needs
+/// `SystemRoot` on Windows), taken from this process.
+pub(crate) fn platform_environment() -> Vec<(OsString, OsString)> {
+    ACP_PROBE_ENVIRONMENT
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
+        .collect()
+}
+
 /// The Qwen Code install declaration read by shared install code.
 pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
