@@ -62,10 +62,15 @@ pub fn declaration() -> HarnessCapabilities {
                 let path = std::path::Path::new(cmd);
                 let stem = path.file_stem().and_then(|stem| stem.to_str());
                 let extension = path.extension().and_then(|extension| extension.to_str());
-                (stem.is_some_and(|stem| stem.eq_ignore_ascii_case("qwen"))
-                    || extension.is_some_and(|extension| extension.eq_ignore_ascii_case("js")))
-                .then_some(
-                    "must name the JavaScript runtime (node or bun) that runs Qwen Code's cli-entry.js, not the qwen shim or the script",
+                if stem.is_some_and(|stem| stem.eq_ignore_ascii_case("qwen"))
+                    || extension.is_some_and(|extension| extension.eq_ignore_ascii_case("js"))
+                {
+                    return Some(
+                        "must name the JavaScript runtime (node or bun) that runs Qwen Code's cli-entry.js, not the qwen shim or the script",
+                    );
+                }
+                crate::install::entry_for(path).is_none().then_some(
+                    "must name the runtime inside a Qwen Code install (<root>/node/node or <root>/bun/bun beside <root>/lib/cli-entry.js); a shared runtime cannot name one Qwen Code package",
                 )
             }),
             native_subagents_policy: Some(NativeSubagentsPolicy::allow_by_default()),

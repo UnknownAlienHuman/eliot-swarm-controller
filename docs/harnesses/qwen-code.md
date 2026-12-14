@@ -10,7 +10,7 @@ Subject: `(qwen-home:<QWEN_HOME or ~/.qwen>, exact ACP sessionId)`.
 <runtime> <root>/lib/cli-entry.js --acp [--chat-recording] [--allowed-mcp-server-names <name> ...]
 ```
 
-`<runtime>` is the profile `cmd`: the `node` or `bun` executable of the Qwen Code install. Qwen Code Desktop bundles the standalone layout under `%LOCALAPPDATA%\Qwen Code Desktop\runtime\qwen-code`. On Windows the entry script starts one more runtime child; both stay in the Runtime's process family.
+`<runtime>` is the profile `cmd`: the `node` or `bun` executable inside a Qwen Code install (`<root>/node/node.exe`). The entry is always `<root>/lib/cli-entry.js` of that same install; a shared `node` (npm install) is refused. Qwen Code Desktop bundles the standalone layout under `%LOCALAPPDATA%\Qwen Code Desktop\runtime\qwen-code`. On Windows the entry script starts one more runtime child; both stay in the Runtime's process family.
 
 ## Profile
 
