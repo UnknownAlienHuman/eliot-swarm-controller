@@ -1323,14 +1323,12 @@ impl Session {
                 .await
                 .map_err(send_preparation_error)?;
             }
-            let association = state
-                .prepare(
-                    op_id.to_owned(),
-                    turn.clone(),
-                    manual_compaction_requested,
-                    opened_at,
-                )
-                .map_err(send_preparation_error)?;
+            let association = state.prepare(
+                op_id.to_owned(),
+                turn.clone(),
+                manual_compaction_requested,
+                opened_at,
+            )?;
             state.attach_context(op_id, context.to_vec())?;
             // Transfer the fence before I/O. A slow event commit must not
             // hold the send RPC open or drop a still-live native call.

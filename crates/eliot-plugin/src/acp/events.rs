@@ -1201,8 +1201,7 @@ impl State {
         }
     }
 
-    /// Register correlation before the write. This local turn id is never
-    /// sent to AGY or presented as a vendor-supplied id.
+    /// Register correlation before the native write. The turn id stays local.
     pub fn prepare(
         &mut self,
         command: String,
@@ -1210,29 +1209,23 @@ impl State {
         manual_compaction_requested: bool,
         opened_at: u64,
     ) -> Result<oneshot::Receiver<Result<()>>> {
-        if self.source_unknown || self.failure.is_some() {
+        let refusal = if self.source_unknown || self.failure.is_some() {
+            Some("stream is unresolved")
+        } else if self.native_stop.is_observed() || self.unknown_native_turn.is_some() {
+            Some("native turn is unresolved")
+        } else if self.stopping || self.stopped {
+            Some("session is stopping")
+        } else if self.pending.is_some() {
+            Some("has one outstanding input")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
             return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} stream is unresolved", super::vendor::label()),
-            ));
-        }
-        if self.native_stop.is_observed() || self.unknown_native_turn.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} native turn is unresolved", super::vendor::label()),
-            ));
-        }
-        if self.stopping || self.stopped {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                format!("{} session is stopping", super::vendor::label()),
-            ));
-        }
-        if self.pending.is_some() {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                format!("{} has one outstanding input", super::vendor::label()),
-            ));
+                ErrorCode::NativeNotDispatched,
+                format!("{} {reason}", super::vendor::label()),
+            )
+            .with_where(super::vendor::site("send.prepare")));
         }
         let (reply, result) = oneshot::channel();
         self.pending = Some(Pending {

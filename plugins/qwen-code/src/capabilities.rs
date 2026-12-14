@@ -1,12 +1,12 @@
 //! Qwen Code native adapter capability declaration.
 
 use eliot_core::api::harness::{
-    AdhocPermissions, LegacyPreWriteRefusal, NativeAccessBounds, NativeRoute, ProfileCapabilities,
-    ProfileEnvironment, ProfileFieldDeclaration,
+    AdhocPermissions, NativeAccessBounds, NativeRoute, ProfileCapabilities, ProfileEnvironment,
+    ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, TaskRouteCapability};
-use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
+use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::adhoc_launch;
 use serde_json::Value;
 
@@ -22,13 +22,7 @@ pub fn declaration() -> HarnessCapabilities {
         // Qwen Code compacts through native `/compress` prompt text; ACP has
         // no compaction method.
         compact: false,
-        legacy_pre_write_refusals: &[
-            LegacyPreWriteRefusal::StaleTurn(
-                CommandVerb::Interrupt,
-                eliot_plugin::acp::vendor::CANCEL_TURN_REFUSAL,
-            ),
-            LegacyPreWriteRefusal::SendStreamUnresolved("Qwen Code stream is unresolved"),
-        ],
+        legacy_pre_write_refusals: &[],
         oversized_frame_prefixes: &[
             "Qwen Code stream ended on an oversized frame (frame_oversized ",
             "Qwen Code stream contained an invalid frame (frame_oversized ",
