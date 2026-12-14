@@ -25,7 +25,7 @@ pub(in crate::router) struct AutomaticCleanupState {
     pub(super) cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     #[cfg(windows)]
     pub(super) cache_pressure: Option<tokio::sync::watch::Receiver<()>>,
-    runtime_retention_after: Option<String>,
+    runtime_retention: crate::update_backup::RuntimeRetention,
     terminal_scratch_done: HashSet<(String, i64)>,
     terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
 }
@@ -758,69 +758,33 @@ impl Router {
             return Ok(());
         }
         let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
-        let mut after = self
-            .inner
-            .automatic_cleanup
-            .lock_recover()
-            .runtime_retention_after
-            .take();
+        let mut retention = std::mem::take(
+            &mut self
+                .inner
+                .automatic_cleanup
+                .lock_recover()
+                .runtime_retention,
+        );
         let root = self.inner.data_root.clone();
         let store = self.inner.store.clone();
         let policy = self.secret_policy_snapshot();
-        let (after, observation, result) = tokio::task::spawn_blocking(move || {
-            let mut observation = crate::update_backup::RuntimeRetentionObservation::default();
+        let (retention, result) = tokio::task::spawn_blocking(move || {
             let result = crate::update_backup::sweep_runtime_retention(
                 &root,
                 &store,
-                &mut after,
-                &mut observation,
+                &mut retention,
                 retention_ms,
                 &policy,
             );
-            (after, observation, result)
+            (retention, result)
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Runtime retention sweep stopped"))?;
         self.inner
             .automatic_cleanup
             .lock_recover()
-            .runtime_retention_after = after;
-        if let Err(error) = result {
-            // The selected journal and validated temp binding are only known
-            // inside the sweep. Early setup failures still reach the caller.
-            let valid_id = |id: &str| {
-                eliot_core::validate_command_id(id).is_ok()
-                    && id.trim() == id
-                    && !id.chars().any(char::is_control)
-            };
-            let mut ids = Vec::new();
-            if let Some(journal) = observation.journal.as_deref() {
-                ids.push(("runtime_journal", journal));
-            }
-            match observation.target.as_ref() {
-                Some(eliot_core::ExecutionScope::TaskAttempt {
-                    task_id,
-                    attempt_id,
-                    ..
-                }) if valid_id(task_id) && valid_id(attempt_id) => {
-                    ids.push(("task_id", task_id.as_str()));
-                    ids.push(("attempt", attempt_id.as_str()));
-                }
-                Some(eliot_core::ExecutionScope::AgentGeneration { agent_id, .. })
-                    if eliot_core::parse_agent_id(agent_id).is_ok() =>
-                {
-                    ids.push(("agent", agent_id.as_str()));
-                }
-                _ => {}
-            }
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "daemon.runtime_retention_failed",
-                &ids,
-                Some(&error),
-            );
-        }
-        Ok(())
+            .runtime_retention = retention;
+        result
     }
 
     async fn sweep_automatic_cleanup(&self, after: &mut Option<String>) -> Result<bool> {

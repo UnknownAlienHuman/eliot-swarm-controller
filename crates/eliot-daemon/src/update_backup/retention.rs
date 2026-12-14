@@ -140,20 +140,19 @@ struct RetirementReceipt {
 }
 
 #[derive(Default)]
-pub(crate) struct RuntimeRetentionObservation {
-    pub(crate) journal: Option<String>,
-    pub(crate) target: Option<ExecutionScope>,
+pub(crate) struct RuntimeRetention {
+    after: Option<String>,
+    #[cfg(windows)]
+    deferred: BTreeMap<String, Instant>,
 }
 
 pub(crate) fn sweep_runtime_retention(
     root: &Path,
     store: &StoreHandle,
-    after: &mut Option<String>,
-    observation: &mut RuntimeRetentionObservation,
+    retention: &mut RuntimeRetention,
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
 ) -> Result<()> {
-    *observation = RuntimeRetentionObservation::default();
     let plugins = root.join("plugins");
     if !plugins
         .try_exists()
@@ -164,9 +163,9 @@ pub(crate) fn sweep_runtime_retention(
     let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
     // Discovery only selects candidates. Recheck custody under a fresh transition
     // lock for each unit, leaving the operator free between removals.
-    let entries = retention_entries(&plugins, after.as_deref())?;
-    let result = if let Some((name, last_part)) = entries.journal {
-        let result = settle_journal_retention(
+    let entries = retention_entries(&plugins, retention.after.as_deref())?;
+    if let Some((name, last_part)) = entries.journal {
+        if let Err(error) = settle_journal_retention(
             root,
             &plugins,
             &name,
@@ -174,58 +173,145 @@ pub(crate) fn sweep_runtime_retention(
             store,
             retention_ms,
             policy,
-        );
-        if matches!(&result, Err(error) if error.code == ErrorCode::OperatorBusy) {
-            return Ok(());
+        ) {
+            if error.code == ErrorCode::OperatorBusy {
+                return Ok(());
+            }
+            crate::logging::record(
+                policy,
+                "daemon.runtime_retention_failed",
+                &[("runtime_journal", &name)],
+                Some(&error),
+            );
         }
-        *after = Some(name);
-        result
+        retention.after = Some(name);
     } else {
-        *after = None;
-        Ok(())
-    };
-    observation.journal.clone_from(after);
+        retention.after = None;
+    }
     #[cfg(windows)]
-    {
-        // A refused record must not strand unrelated scratch. Report the first
-        // failure with its own binding and retry surviving records next pass.
-        let mut failure = None;
-        for name in entries.temps {
-            let parent =
-                std::sync::Arc::new(crate::platform::script_file::Directory::open(&plugins)?);
-            let mut target = None;
-            if let Err(error) = settle_runtime_temp(root, &parent, &name, store, &mut target) {
-                if error.code == ErrorCode::OperatorBusy {
-                    break;
-                }
-                if failure.is_none() {
-                    observation.journal = Some(name);
-                    observation.target = target;
-                    failure = Some(error);
-                }
+    sweep_runtime_temps(
+        root,
+        &plugins,
+        store,
+        entries.temps,
+        &mut retention.deferred,
+        policy,
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sweep_runtime_temps(
+    root: &Path,
+    plugins: &Path,
+    store: &StoreHandle,
+    mut temps: BTreeSet<String>,
+    deferred: &mut BTreeMap<String, Instant>,
+    policy: &eliot_core::SecretPolicy,
+) {
+    // Event wakes can come faster than the periodic sweep. Visit fresh records
+    // first and retry each surviving failure at most once per minute.
+    let mut retries = Vec::new();
+    deferred.retain(|name, failed_at| {
+        if !temps.remove(name) {
+            return false;
+        }
+        if failed_at.elapsed() >= Duration::from_secs(60) {
+            retries.push(name.clone());
+        }
+        true
+    });
+    for name in temps.into_iter().chain(retries) {
+        let mut observed = None;
+        match settle_runtime_temp(root, plugins, &name, store, &mut observed) {
+            Ok(()) => {
+                deferred.remove(&name);
+            }
+            Err(error) if error.code == ErrorCode::OperatorBusy => break,
+            Err(error) => {
+                let repeated = deferred.insert(name.clone(), Instant::now()).is_some();
+                report_temp_failure(store, policy, &name, observed.as_ref(), &error, repeated);
             }
         }
-        if let Some(error) = failure {
-            return Err(error);
+    }
+}
+
+#[cfg(windows)]
+fn report_temp_failure(
+    store: &StoreHandle,
+    policy: &eliot_core::SecretPolicy,
+    name: &str,
+    record: Option<&RuntimeTemp>,
+    error: &Error,
+    repeated: bool,
+) {
+    let valid_id = |id: &str| {
+        eliot_core::validate_command_id(id).is_ok()
+            && id.trim() == id
+            && !id.chars().any(char::is_control)
+    };
+    let mut ids = vec![("runtime_journal", name)];
+    let path = record.map(|record| format!("plugins/{}", record.directory));
+    if let Some(path) = &path {
+        ids.push(("path", path));
+    }
+    match record.map(|record| &record.binding.scope) {
+        Some(ExecutionScope::TaskAttempt {
+            task_id,
+            attempt_id,
+            ..
+        }) if valid_id(task_id) && valid_id(attempt_id) => {
+            ids.push(("task_id", task_id));
+            ids.push(("attempt", attempt_id));
+        }
+        Some(ExecutionScope::AgentGeneration { agent_id, .. })
+            if eliot_core::parse_agent_id(agent_id).is_ok() =>
+        {
+            ids.push(("agent", agent_id));
+        }
+        _ => {}
+    }
+    let log = |error| {
+        crate::logging::record(policy, "daemon.runtime_retention_failed", &ids, Some(error))
+    };
+    log(error);
+    if repeated {
+        let marker = format!("{name}{TEMP_RECORD_SUFFIX}");
+        let path = path.as_deref().unwrap_or(&marker);
+        let wait = OwnerWait {
+            reason: policy.redact_bounded(
+                &format!("Runtime cleanup deferred for {path}. {}", error.message),
+                1024,
+            ),
+            next_step:
+                "The next eligible cleanup sweep will recheck custody and retry automatically."
+                    .to_owned(),
+            next_at_ms: None,
+            owner_action: None,
+        };
+        if let Err(error) = retention_writer(store).and_then(|mut writer| {
+            writer.sync_runtime_retention_wait(&marker, Some(&wait), now_ms())
+        }) {
+            log(&error);
         }
     }
-    result
 }
 
 #[cfg(windows)]
 fn settle_runtime_temp(
     root: &Path,
-    parent: &std::sync::Arc<crate::platform::script_file::Directory>,
+    plugins: &Path,
     name: &str,
     store: &StoreHandle,
-    target: &mut Option<ExecutionScope>,
+    observed: &mut Option<RuntimeTemp>,
 ) -> Result<()> {
     // Stop even a run of refused preflights when an update is draining.
     drop(lock_retention(root)?);
-    let Some((record, bytes)) = read_runtime_temp(parent, name)? else {
+    let parent = std::sync::Arc::new(crate::platform::script_file::Directory::open(plugins)?);
+    let Some((record, bytes)) = read_runtime_temp(&parent, name)? else {
         return Ok(());
     };
-    *target = Some(record.binding.scope.clone());
+    let record = observed.insert(record);
     {
         let writer = match retention_writer(store) {
             Ok(writer) => writer,
@@ -250,14 +336,22 @@ fn settle_runtime_temp(
     };
     let _operator = lock_retention(root)?;
     if !runtime_temp_is_closed(&writer, &record.binding, name)?
-        || !read_runtime_temp(parent, name)?.is_some_and(|(_, current)| current == bytes)
+        || !read_runtime_temp(&parent, name)?.is_some_and(|(_, current)| current == bytes)
     {
         return Ok(());
     }
     drop(writer);
     // A crash after removal leaves a retryable, byte-checked marker.
     remove()?;
-    parent.remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)
+    // Do not wait under the operator lock. Leave the marker discoverable
+    // until any scratch notice (distinct from the journal wait) is closed.
+    let marker = format!("{name}{TEMP_RECORD_SUFFIX}");
+    let Ok(mut writer) = store.try_lock() else {
+        return Ok(());
+    };
+    writer.sync_runtime_retention_wait(&marker, None, now_ms())?;
+    drop(writer);
+    parent.remove_file(&marker, &bytes)
 }
 
 #[cfg(windows)]
@@ -357,7 +451,7 @@ fn retention_writer(store: &StoreHandle) -> Result<StoreGuard<'_>> {
 struct RetentionEntries {
     journal: Option<(String, Option<u64>)>,
     #[cfg(windows)]
-    temps: Vec<String>,
+    temps: BTreeSet<String>,
 }
 
 fn retention_entries(plugins: &Path, after: Option<&str>) -> Result<RetentionEntries> {
@@ -374,7 +468,7 @@ fn retention_entries(plugins: &Path, after: Option<&str>) -> Result<RetentionEnt
         if let Some(base) = name.strip_suffix(TEMP_RECORD_SUFFIX)
             && runtime_journal_name(base)
         {
-            selected.temps.push(base.to_owned());
+            selected.temps.insert(base.to_owned());
             continue;
         }
         let (base, part) = if let Some(base) = name.strip_suffix(RETIREMENT_SUFFIX)
