@@ -134,12 +134,12 @@ impl Router {
             {
                 break;
             }
-            let prose = self
-                .inner
-                .store
-                .lock()
-                .await
-                .train_squash_inputs(&candidate)?;
+            let (candidate, prose) = self
+                .read_snapshot(move |store| {
+                    let prose = store.train_squash_inputs(&candidate)?;
+                    Ok((candidate, prose))
+                })
+                .await?;
             if !self.member_in_scope(git, &candidate, &rebuilt).await? {
                 break;
             }
@@ -175,12 +175,13 @@ impl Router {
         candidate: &TaskPublicationCandidate,
         rebuilt: &IntegrationRebuildInput,
     ) -> Result<bool> {
-        let task = &candidate.author.task;
-        let (definition, frozen_check_inputs) = {
-            let store = self.inner.store.lock().await;
-            let (_, definition) = store.task_definition(task)?;
-            (definition, store.task_launch_check_inputs(task)?)
-        };
+        let task = candidate.author.task.clone();
+        let (definition, frozen_check_inputs) = self
+            .read_snapshot(move |store| {
+                let (_, definition) = store.task_definition(&task)?;
+                Ok((definition, store.task_launch_check_inputs(&task)?))
+            })
+            .await?;
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
             .find(|project| project.id == definition.project_id)
@@ -284,9 +285,19 @@ impl Router {
             }
             rebuild
         };
-        let prepared = {
+        let id = step.id.clone();
+        let Some(input) = self
+            .read_snapshot(move |store| store.prepare_integration_rebuild(&id, rebuild, members))
+            .await?
+        else {
+            return Ok(PublicationProgress::Idle);
+        };
+        {
             let mut store = self.inner.store.lock().await;
-            let events = store.record_integration_rebuild(&step.id, rebuild, members, now_ms())?;
+            if publication_stopping(&shutdown) {
+                return Ok(PublicationProgress::Idle);
+            }
+            let events = store.record_integration_rebuild(input, now_ms())?;
             self.publish_locked(&events);
             if publication_stopping(&shutdown)
                 || !events.iter().any(|event| {
@@ -299,19 +310,18 @@ impl Router {
             {
                 return Ok(PublicationProgress::Idle);
             }
-            let prepared = store.integration_step(&step.id)?;
-            if prepared.id != step.id
-                || prepared.phase != IntegrationPhase::MergeTestSending
-                || prepared.candidate.author != step.candidate.author
-                || prepared.transport != step.transport
-                || prepared.origin_wait_expired
-                || prepared.access_unknown
-                || prepared.rebuild.is_none()
-            {
-                return Ok(PublicationProgress::Idle);
-            }
-            prepared
-        };
+        }
+        let prepared = self.publication_step(step.id.clone()).await?;
+        if prepared.id != step.id
+            || prepared.phase != IntegrationPhase::MergeTestSending
+            || prepared.candidate.author != step.candidate.author
+            || prepared.transport != step.transport
+            || prepared.origin_wait_expired
+            || prepared.access_unknown
+            || prepared.rebuild.is_none()
+        {
+            return Ok(PublicationProgress::Idle);
+        }
         self.drive_rebuild_checks(&prepared, shutdown).await
     }
 
@@ -323,13 +333,16 @@ impl Router {
         let Some(rebuild) = &step.rebuild else {
             return Ok(PublicationProgress::Idle);
         };
-        let (ticket, mut work) = {
-            let store = self.inner.store.lock().await;
-            (
-                store.integration_rebuild_ticket(step)?,
-                store.integration_check_work(&step.id)?,
-            )
-        };
+        let id = step.id.clone();
+        let (ticket, mut work) = self
+            .read_snapshot(move |store| {
+                let current = store.integration_step(&id)?;
+                Ok((
+                    store.integration_rebuild_ticket(&current)?,
+                    store.integration_check_work(&current)?,
+                ))
+            })
+            .await?;
         // Finish the checked tree here, but yield the slot before another run.
         loop {
             if publication_stopping(&shutdown) {
@@ -344,11 +357,9 @@ impl Router {
                 };
                 (run, outcome)
             } else {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .begin_integration_preparation(&step.id, now_ms())?;
+                let id = step.id.clone();
+                self.read_snapshot(move |store| store.verify_integration_rebuild(&id))
+                    .await?;
                 let Some(scan) = self
                     .scan_integration_range(
                         step,
@@ -466,8 +477,17 @@ impl Router {
             if !passed || publication_stopping(&shutdown) {
                 break;
             }
-            let current = match store.integration_step(&step.id) {
-                Ok(current) => current,
+            drop(store);
+            let id = step.id.clone();
+            let (current, next_work) = match self
+                .read_snapshot(move |store| {
+                    let current = store.integration_step(&id)?;
+                    let work = store.integration_check_work(&current)?;
+                    Ok((current, work))
+                })
+                .await
+            {
+                Ok(pair) => pair,
                 Err(error)
                     if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) =>
                 {
@@ -485,7 +505,7 @@ impl Router {
             {
                 break;
             }
-            work = store.integration_check_work(&current.id)?;
+            work = next_work;
             match &work {
                 TaskCheckStep::Empty => {}
                 TaskCheckStep::Run(next) if !next.running => {
