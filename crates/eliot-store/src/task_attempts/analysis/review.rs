@@ -70,7 +70,7 @@ impl Store {
                     tx, now, "x.user.notify", &scope.task,
                     json!({
                         "title":"Review assigned to the same model",
-                        "message":"A different model is unavailable. Swarm will run the reviewer in a fresh session.",
+                        "message":"Swarm will run the reviewer in a fresh session using the author's model.",
                         "task_id":scope.task,"attempt_id":scope.attempt_id,"independence":independence,
                     }),
                 )?);

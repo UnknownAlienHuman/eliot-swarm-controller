@@ -464,7 +464,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "review_verdict" => (
-            "Swarm will use the assigned reviewer's Verdict or revoke an expired assignment and retry within the review limit.",
+            "Swarm will request a missing verdict once, then reassign the review if the reviewer still does not report.",
             None,
         ),
         "review_route" => (
