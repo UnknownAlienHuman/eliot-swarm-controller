@@ -244,9 +244,10 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
         || item.reason == super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
         // Capacity has already been checked by the journal that fenced the source.
         || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
-        // Committed incidents, handoff waits and disk holds establish the wait.
+        // A committed incident or custody wait needs no second liveness sample.
         || ((super::coordination::is_daemon_incident_subject(&item.subject)
             || item.subject.starts_with("handoff:agent:")
+            || item.subject.starts_with("git-integration:")
             || item.subject.starts_with("disk-reserve:"))
             && item.envelope.is_some())
         || confirmed.get(&item.subject).is_some_and(|state| {

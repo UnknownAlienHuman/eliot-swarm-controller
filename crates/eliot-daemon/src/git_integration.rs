@@ -1045,22 +1045,18 @@ pub(crate) async fn execute(
             Some("git_integrate_scratch_unavailable"),
         ),
     };
-    let retained = store.lock().await.integration_custody(command_id);
-    let cleaned = match retained {
-        Ok(Some(record)) => reconcile(store, data_root, &record).await,
-        Ok(None) => Ok(()),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = cleaned {
-        crate::logging::record(
+    match reconcile(store, data_root, command_id, &secret_policy).await {
+        Ok(true) => return settled,
+        Ok(false) => {}
+        Err(error) => crate::logging::record(
             &secret_policy,
-            "git.integrate.cleanup_pending",
+            "git.integrate.cleanup_store_failed",
             &[("command", command_id)],
             Some(&error),
-        );
-        settled.state = CommandState::Unknown;
-        settled.outcome.cleanup_pending = true;
+        ),
     }
+    settled.state = CommandState::Unknown;
+    settled.outcome.cleanup_pending = true;
     settled
 }
 

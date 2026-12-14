@@ -91,53 +91,29 @@ impl Router {
 
     pub(crate) async fn reconcile_git_integrations(&self, common_dir: Option<&str>) -> Result<()> {
         let _guard = self.inner.integration_cleanup.lock().await;
-        let records = self
+        let commands = self
             .inner
             .store
             .lock()
             .await
-            .recoverable_integration_custody(common_dir)?;
+            .recoverable_integration_commands(common_dir)?;
         let policy = self.secret_policy_snapshot();
-        for record in records {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                match crate::git_integration::reconcile(
-                    &self.inner.store,
-                    &self.inner.data_root,
-                    &record,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        self.signal_progress();
-                        crate::logging::record(
-                            &policy,
-                            "git.integrate.cleanup_recovered",
-                            &[("command", &record.command_id)],
-                            None,
-                        );
-                        break;
-                    }
-                    Err(error)
-                        if error.code == ErrorCode::Busy
-                            && tokio::time::Instant::now() < deadline =>
-                    {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "Daemon integration cleanup polls exact process custody with a bounded delay"
-                        )]
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    Err(error) => {
-                        crate::logging::record(
-                            &policy,
-                            "git.integrate.cleanup_pending",
-                            &[("command", &record.command_id)],
-                            Some(&error),
-                        );
-                        break;
-                    }
-                }
+        for id in commands {
+            if crate::git_integration::reconcile(
+                &self.inner.store,
+                &self.inner.data_root,
+                &id,
+                &policy,
+            )
+            .await?
+            {
+                self.signal_progress();
+                crate::logging::record(
+                    &policy,
+                    "git.integrate.cleanup_recovered",
+                    &[("command", &id)],
+                    None,
+                );
             }
         }
         Ok(())

@@ -190,13 +190,31 @@ fn verify_registration_link(scratch: &Scratch) -> Result<()> {
     Ok(())
 }
 
-/// Remove only this checkout and its unique Git registration. A repository-wide
-/// prune could discard another checkout whose disk is temporarily unavailable.
+/// Read custody once per wake. False means the owner can inspect the retained wait.
 pub(crate) async fn reconcile(
     store: &crate::rpc_latency::StoreHandle,
     data_root: &Path,
-    record: &IntegrationCustody,
-) -> Result<()> {
+    command_id: &str,
+    policy: &eliot_core::SecretPolicy,
+) -> Result<bool> {
+    let retained = store.lock().await.integration_custody(command_id);
+    let cleanup = match retained {
+        Ok(Some(record)) => cleanup_scratch(data_root, &record).await,
+        Ok(None) => return Ok(true),
+        Err(error) => Err(error),
+    };
+    let cause = cleanup.err().map(|error| error.sanitized(policy));
+    store.lock().await.settle_integration_cleanup(
+        command_id,
+        cause.as_ref(),
+        crate::common::now_ms(),
+    )?;
+    Ok(cause.is_none())
+}
+
+/// Remove only this checkout and its unique Git registration. A repository-wide
+/// prune could discard another checkout whose disk is temporarily unavailable.
+async fn cleanup_scratch(data_root: &Path, record: &IntegrationCustody) -> Result<()> {
     let scratch = Scratch::paths(data_root, record)?;
     if !process_closed(record)? {
         return Err(Error::new(
@@ -244,7 +262,5 @@ pub(crate) async fn reconcile(
     if worktree_registered(&git, Path::new(&checkout), &scratch.worktree).await? {
         return Err(unavailable("integration worktree registration remains"));
     }
-    let mut store = store.lock().await;
-    store.clear_integration_process(&record.command_id)?;
-    store.complete_integration_cleanup(&record.command_id)
+    Ok(())
 }

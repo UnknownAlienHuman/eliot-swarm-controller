@@ -240,6 +240,7 @@ pub(crate) fn project_item(
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")
+            || subject.starts_with("git-integration:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
     {
@@ -642,7 +643,11 @@ fn project_supervisor_waits(
                 OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
-                OR thread GLOB 'store-writer:*')
+                OR thread GLOB 'store-writer:*'
+                -- An older daemon can finish cleanup without closing this Envelope.
+                OR (thread GLOB 'git-integration:*' AND EXISTS (
+                    SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
+                      AND j.command_id=substr(messages.thread,length('git-integration:')+1))))
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error!())?;
@@ -656,6 +661,13 @@ fn project_supervisor_waits(
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            ["git-integration", ..] => {
+                let id = &subject["git-integration:".len()..];
+                (
+                    false,
+                    vec![action("inspect", "command.get", json!({"id": id}))],
+                )
+            }
             ["handoff", "agent", agent_id, generation] => {
                 let generation = generation.parse::<i64>().map_err(|_| {
                     crate::Error::new(ErrorCode::Corrupt, "Handoff wait generation is invalid")
