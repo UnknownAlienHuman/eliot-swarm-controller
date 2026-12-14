@@ -5971,7 +5971,7 @@ edits = [
 ]
 
 [[entry]]
-path = "plugins/codex/src/events/mod.rs"
+path = "plugins/codex/src/events/"
 fate = "keep"
 stage = 6
 target = "plugins/codex.md"
@@ -5979,12 +5979,21 @@ take = "Preserve bounded native fact handling. Route refusal and warning evidenc
 why = "reuse-map: флаг выводится из отсутствия работы и решает failover в Store; перенос в демон при смене протокола (этап 6)"
 src = "checked"
 edits = [
-  { stage = 6, what = "Keep native event correlation, bounded warning evidence and structured effect classification for the Runtime journal.", refs = ["plugins/codex/src/events/mod.rs:2", "plugins/codex/src/events/mod.rs:2269", "plugins/codex/src/events/mod.rs:3143"] },
+  { stage = 6, what = "Keep native event correlation, bounded warning evidence and structured effect classification for the Runtime journal.", symbols = ["EventProcessor", "process_notification", "task_native_fact"] },
   { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
-  { stage = 3, what = "Reuse the real native notification parsing and exact thread/turn checks from the Agent event actor for the Task source; retain existing Agent event settlement.", refs = ["plugins/codex/src/events/mod.rs:626", "plugins/codex/src/events/mod.rs:1848", "plugins/codex/src/events/mod.rs:2182", "plugins/codex/src/events/mod.rs:2199"] },
-  { stage = 12, what = "Move the shared Agent and Task child model reader with its bounded exact-turn rollout verification.", symbols = ["crate::observe::read_turn_model"] },
-  { stage = 12, what = "P8a: feed corrected generic-429 classification into live terminal and Task fact paths; carry a shared normalized ambiguity code through existing attach_native_error, retain uncertain effects and suppress false provider_request_refused_before_work evidence, without another retry owner.", refs = ["plugins/codex/src/events/mod.rs:2034-2036"], symbols = ["note_native_error", "turn_has_work_or_uncertain_effects"] },
+  { stage = 3, what = "Reuse the real native notification parsing and exact thread/turn checks from the Agent event actor for the Task source; retain existing Agent event settlement.", symbols = ["validate_thread_and_turn", "settle_readback", "complete_turn"] },
+  { stage = 12, what = "Move the shared Agent and Task child model reader with its bounded exact-turn rollout verification.", symbols = ["crate::native::turn_model::read_turn_model"] },
+  { stage = 12, what = "P8a: feed corrected generic-429 classification into live terminal and Task fact paths; carry a shared normalized ambiguity code through existing attach_native_error, retain uncertain effects and suppress false provider_request_refused_before_work evidence, without another retry owner.", symbols = ["note_native_error", "turn_has_work_or_uncertain_effects"] },
 ]
+
+[[entry]]
+path = "plugins/codex/src/events/mod.rs"
+fate = "keep"
+stage = 6
+target = "plugins/codex.md"
+take = "Keep the Codex event module declarations and re-exports."
+why = "Agent and Task callers share the existing events API."
+src = "checked"
 
 [[entry]]
 path = "plugins/codex/src/events/task_child_usage.rs"
