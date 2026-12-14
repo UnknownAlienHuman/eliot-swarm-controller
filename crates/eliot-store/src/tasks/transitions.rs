@@ -1034,6 +1034,17 @@ pub(crate) fn set_integration_task_result_tx(
     Ok(())
 }
 
+pub(crate) fn settle_held_integration_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    if !held_publication_settled_tx(tx, task)? {
+        return Ok(None);
+    }
+    settle_deferred_integration_controls_tx(tx, task, false, now)
+}
+
 /// Apply one retained integration control after its journal has settled.
 /// The caller must have already marked a published Task done and recorded its
 /// merged OID; this helper never rolls that fact back.
@@ -1043,10 +1054,10 @@ pub(crate) fn settle_deferred_integration_controls_tx(
     published: bool,
     now: i64,
 ) -> Result<Option<Event>> {
-    let (pending_raw, mut pending_edit): (String, Option<String>) = db!(tx.query_row(
-        "SELECT pending,pending_edit_id FROM tasks WHERE id=?1",
+    let (pending_raw, mut pending_edit, paused): (String, Option<String>, bool) = db!(tx.query_row(
+        "SELECT pending,pending_edit_id,held_reason IS 'blocked:owner_stop' FROM tasks WHERE id=?1",
         [task],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ));
     let pending: Vec<Value> = decode(&pending_raw)?;
     let cancel = pending
@@ -1063,7 +1074,7 @@ pub(crate) fn settle_deferred_integration_controls_tx(
         }
         pending_edit = None;
     }
-    let stop = pending.iter().any(is_owner_stop);
+    let stop = paused || pending.iter().any(is_owner_stop);
     let mut rejected_edit = None;
     if cancel.is_none()
         && let Some(edit_id) = pending_edit.as_deref()
@@ -1173,7 +1184,7 @@ pub(crate) fn settle_deferred_integration_controls_tx(
             suppress_pending_edit_receipt_tx(tx, edit_id, TaskStatus::Cancelled)?;
         }
         db!(tx.execute(
-            "UPDATE tasks SET status='cancelled',held_reason=NULL,queue_ticket=0,pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
+            "UPDATE tasks SET status='cancelled',held_reason=NULL,held_reason_before=NULL,prev_status=NULL,queue_ticket=0,pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
             params![task, now],
         ));
         sync_task_wait_tx(tx, task, None, now)?;
@@ -1271,31 +1282,13 @@ fn suppress_pending_edit_receipt_tx(
     edit_id: &str,
     status: TaskStatus,
 ) -> Result<()> {
-    let raw: String = db!(tx.query_row(
-        "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
-        [edit_id],
-        |row| row.get(0),
-    ));
-    let wrapper: Value = decode(&raw)?;
-    let mut response = wrapper.get("response").cloned().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Pending Task edit wrapper is invalid",
-        )
-    })?;
-    let task = response["task_id"]
-        .as_str()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Pending Task edit response has no Task",
-            )
-        })?
-        .to_owned();
-    response["edit_disposition"] = json!(eliot_core::api::TaskEditDisposition::SuppressedByCancel);
-    response["status"] = json!(status);
-    response["held_reason"] = Value::Null;
-    finish_task_edit_receipt_tx(tx, edit_id, &task, &response, false)
+    let mut response = task_edit_receipt_on(tx, edit_id)?
+        .and_then(|r| r.response)
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing pending edit receipt"))?;
+    response.edit_disposition = Some(core::api::TaskEditDisposition::SuppressedByCancel);
+    response.status = status;
+    response.held_reason = None;
+    finish_task_edit_receipt_tx(tx, edit_id, &response.task_id, &response, false)
 }
 
 pub(crate) fn record_review_decision_tx(

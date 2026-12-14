@@ -7156,6 +7156,7 @@ pub(super) fn decide_dependency_gate_tx(
     decision: &TaskGateDecisionRequest,
     fence: Option<&super::tasks::DelegatedTaskFence>,
     now: i64,
+    events: &mut Vec<Event>,
 ) -> Result<bool> {
     let task = &decision.task_id;
     let Some(gate) =
@@ -7225,9 +7226,15 @@ pub(super) fn decide_dependency_gate_tx(
             edit_disposition: Some(core::api::TaskEditDisposition::Rejected),
         }
     } else {
-        if super::tasks::task_has_open_integration_tx(tx, task)? {
+        if owner_control::integration_owns_control(
+            tx,
+            task,
+            summary.status,
+            summary.held_reason.as_deref(),
+        )? {
             validate_deferred_task_edit_on(tx, &edit, &summary)?;
             super::tasks::approve_deferred_dependency_edit_tx(tx, task, edit_id, now)?;
+            events.extend(super::tasks::settle_held_integration_tx(tx, task, now)?);
             return Ok(true);
         }
         let (mut receipt, _gate_events) = apply_task_edit_tx(tx, &edit, summary, now)?;
@@ -8152,7 +8159,12 @@ impl Store {
                 } else {
                     task_summary(tx, &request.task_id)?
                 };
-                let integrating = super::tasks::task_has_open_integration_tx(tx, &task.task_id)?;
+                let integrating = owner_control::integration_owns_control(
+                    tx,
+                    &task.task_id,
+                    task.status,
+                    task.held_reason.as_deref(),
+                )?;
                 let dependency_policy = if principal == "owner" && replay_gate != Some(false) {
                     let (revision, workflow) = super::tasks::accepted_task_workflow(tx)?;
                     (workflow.gate.dependency == "owner"
@@ -9013,92 +9025,18 @@ impl Store {
                     "Task revision changed before cancellation",
                 ));
             }
-            if super::tasks::task_has_open_integration_tx(tx, &request.task_id)? {
-                if super::tasks::task_pending_kind_tx(tx, &request.task_id, "cancel")? {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task cancellation is already pending",
-                    ));
-                }
-                let summary = super::tasks::task_summary(tx, &request.task_id)?;
-                super::tasks::append_task_pending_tx(
-                    tx,
-                    &request.task_id,
-                    &json!({"kind":"cancel","id":request.id,"reason":request.reason}),
-                    now,
-                )?;
-                let value = TaskMutationResponse {
-                    id: request.id.clone(),
-                    task_id: request.task_id.clone(),
-                    rev: summary.rev,
-                    status: summary.status,
-                    held_reason: summary.held_reason,
-                    plan_ready: summary.plan_ready,
-                    edit_disposition: None,
-                };
-                super::tasks::insert_task_admission_tx(
-                    tx,
-                    &request.id,
-                    receipt_principal,
-                    "task.cancel",
-                    &digest,
-                    &request.task_id,
-                    &value,
-                    now,
-                )?;
-                let event = insert_task_event(
-                    tx,
-                    now,
-                    "task.cancel_pending",
-                    &request.task_id,
-                    json!({"task_id":request.task_id,"cancel_id":request.id}),
-                )?;
-                super::tasks::record_task_control_tx(
-                    tx,
-                    control,
-                    principal,
-                    "task.cancel",
-                    &digest,
-                    payload,
-                    policy,
-                    &value,
-                    std::slice::from_ref(&event),
-                    now,
-                    None,
-                    None,
-                )?;
-                let events = std::iter::once(event)
-                    .chain(audit(&value, true)?)
-                    .collect();
-                return Ok(Change { value, events });
+            let task = &request.task_id;
+            let mut events = owner_control::cancel_tx(tx, &state, &request.id, &request.reason, now)?;
+            let summary = task_summary(tx, task)?;
+            if summary.status == TaskStatus::Cancelled {
+                db!(tx.execute("DELETE FROM task_adoption_pending WHERE task_id=?1", [task]));
             }
-            let transition = reduce_task_execution(
-                &state,
-                &TaskExecutionEvent::Cancel {
-                    expected_rev: request.expected_rev,
-                    stop_op_id: request.id.clone(),
-                },
-            )?;
-            let mut events = if transition.state != state {
-                persist_task_execution_transition_tx(tx, &transition, None, now)?
-            } else {
-                Vec::new()
-            };
-            if transition.state.status == TaskStatus::Cancelled {
-                // A cancelled adoption never binds: release its pending session.
-                tx.execute(
-                    "DELETE FROM task_adoption_pending WHERE task_id=?1",
-                    [&request.task_id],
-                )
-                .map_err(sql_error!())?;
-            }
-            let summary = super::tasks::task_summary(tx, &request.task_id)?;
             let value = TaskMutationResponse {
                 id: request.id.clone(),
-                task_id: request.task_id.clone(),
-                rev: transition.state.rev,
-                status: transition.state.status,
-                held_reason: transition.state.held_reason.clone(),
+                task_id: task.clone(),
+                rev: summary.rev,
+                status: summary.status,
+                held_reason: summary.held_reason,
                 plan_ready: summary.plan_ready,
                 edit_disposition: None,
             };
@@ -9126,7 +9064,7 @@ impl Store {
                 None,
                 None,
             )?;
-            events.extend(audit(&value, false)?);
+            events.extend(audit(&value, value.status != TaskStatus::Cancelled)?);
             Ok(Change { value, events })
         })
     }

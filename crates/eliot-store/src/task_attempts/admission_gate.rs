@@ -144,7 +144,7 @@ impl Store {
                 let cleanup = !delegated && Self::decide_cleanup_task_gate_tx(tx, request, now)?;
                 if !cleanup
                     && !decide_verdict_gate_tx(tx, request, now, &mut events)?
-                    && !decide_dependency_gate_tx(tx, request, fence.as_ref(), now)?
+                    && !decide_dependency_gate_tx(tx, request, fence.as_ref(), now, &mut events)?
                     && (delegated
                         || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events, replaying)?
                             && !Self::decide_merge_task_gate_tx(tx, request, now)?)

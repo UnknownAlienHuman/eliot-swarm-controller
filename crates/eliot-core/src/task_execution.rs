@@ -499,6 +499,18 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
+    /// Legacy failures allow Owner controls without enabling configuration retries.
+    pub fn terminal_publication_hold(reason: &str) -> bool {
+        Self::publication_verdict(reason)
+            || matches!(
+                reason,
+                "integration_unexpected"
+                    | "integration_failed"
+                    | "integration_forge_failed"
+                    | "integration_ci_deadline"
+            )
+    }
+
     /// Configuration verdicts wait for a change to their publication inputs.
     /// Unknown effects keep their exclusive reconciliation path.
     pub fn publication_verdict(reason: &str) -> bool {
@@ -1023,6 +1035,7 @@ lifecycle_rules! {
         CLAIM: [Ready] "claim" ["admitted"] => Some(TaskStatus::Claimed);
         EDIT_READY: [Ready] "edit" ["ready_edit"] => None;
         EDIT_ACTIVE: [Claimed,Running] "edit" ["active_edit"] => None;
+        EDIT_INTEGRATION: [Held,Integrating] "edit" ["integration_owned"] => None;
         EDIT_HELD_AGGREGATE: [Held] "edit" ["held_aggregate"] => None;
         EDIT_HELD_RESUME: [Held] "edit" ["held_resume"] => Some(TaskStatus::Running);
         EDIT_HELD_READY: [Held] "edit" ["held_ready"] => Some(TaskStatus::Ready);
@@ -1095,6 +1108,7 @@ lifecycle_rules! {
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
+        CANCEL_INTEGRATION: [Held,Integrating] "cancel" ["integration_owned"] => None;
         OWNER_STOP_ACTIVE: [Ready,Claimed,Running,Checking,Review,Queued] "owner_stop" ["direct_pause"] => Some(TaskStatus::Held), "blocked:owner_stop";
         OWNER_STOP_HELD: [Held] "owner_stop" ["pause_over_hold"] => None, "blocked:owner_stop";
         OWNER_RESUME_HELD: [Held] "owner_resume" ["restore_hold"] => None;
@@ -1179,6 +1193,16 @@ pub fn reduce_task_execution(
     let mut state = current.clone();
     let mut intents = Vec::new();
     let mut facts = Vec::new();
+    let hold = current
+        .held_reason
+        .as_deref()
+        .filter(|_| current.status == TaskStatus::Held);
+    let publication = hold.is_some_and(TaskExecutionState::terminal_publication_hold);
+    let defer = |rev| {
+        rev == current.rev
+            && (current.status == TaskStatus::Integrating
+                || hold.is_some_and(|reason| reason.starts_with("integration_")))
+    };
     match event {
         TaskExecutionEvent::PublicationRecheck { author } => {
             let drained = |attempt: &TaskAttempt| {
@@ -1205,12 +1229,7 @@ pub fn reduce_task_execution(
             state.current_attempt = Some(author.clone());
         }
         TaskExecutionEvent::PublicationInputsChanged => {
-            if state.status != TaskStatus::Held
-                || !state
-                    .held_reason
-                    .as_deref()
-                    .is_some_and(TaskExecutionState::publication_verdict)
-            {
+            if !hold.is_some_and(TaskExecutionState::publication_verdict) {
                 return Err(invalid_transition(
                     "Task has no terminal publication verdict",
                 ));
@@ -1233,10 +1252,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::MergeGateRejected { resume }
         | TaskExecutionEvent::IntegrationChecksRejected { resume } => {
             let eligible = match event {
-                TaskExecutionEvent::MergeGateRejected { .. } => {
-                    state.status == TaskStatus::Held
-                        && state.held_reason.as_deref() == Some("gate:merge")
-                }
+                TaskExecutionEvent::MergeGateRejected { .. } => hold == Some("gate:merge"),
                 _ => state.status == TaskStatus::Integrating,
             };
             if !eligible {
@@ -1280,8 +1296,7 @@ pub fn reduce_task_execution(
             state.held_reason = None;
         }
         TaskExecutionEvent::IntegrationSettled { outcome } => {
-            let reconciling = state.status == TaskStatus::Held
-                && state.held_reason.as_deref() == Some("integration_unknown");
+            let reconciling = hold == Some("integration_unknown");
             if !reconciling && state.status != TaskStatus::Integrating {
                 return Err(invalid_transition(
                     "Task has no publication step to reconcile",
@@ -1703,6 +1718,9 @@ pub fn reduce_task_execution(
             let scope = stop_scope(attempt, start_op_id.clone())?;
             state.current_attempt = Some(attempt.clone());
             intents.push(TaskExecutionIntent::Start { scope });
+        }
+        TaskExecutionEvent::Edit { expected_rev, .. } if defer(*expected_rev) => {
+            EDIT_INTEGRATION.apply_task(&mut state)?;
         }
         TaskExecutionEvent::Edit {
             expected_rev,
@@ -2506,6 +2524,10 @@ pub fn reduce_task_execution(
                 .into(),
             });
         }
+        TaskExecutionEvent::Cancel { expected_rev, .. } if defer(*expected_rev) && !publication => {
+            CANCEL_INTEGRATION.apply_task(&mut state)?;
+            state.pending_cancel = true;
+        }
         TaskExecutionEvent::Cancel {
             expected_rev,
             stop_op_id,
@@ -2517,27 +2539,10 @@ pub fn reduce_task_execution(
                     "cancel revision or Task status is stale",
                 ));
             }
-            if state.status == TaskStatus::Integrating
-                || (CANCEL_HELD.applies(state.status)
-                    && state.held_reason.as_deref().is_some_and(|reason| {
-                        reason.starts_with("integration_")
-                            && !TaskExecutionState::publication_verdict(reason)
-                    }))
-            {
-                return Err(Error::new(
-                    ErrorCode::TransitionNotAllowed,
-                    "Cancellation during integration requires pending control settlement",
-                ));
-            }
-            let closed_park = state.status == TaskStatus::Held
-                && matches!(
-                    state.held_reason.as_deref(),
-                    Some("provider" | "blocked:owner_stop")
-                );
-            if CANCEL_HELD.applies(state.status) {
-                CANCEL_HELD.apply_task(&mut state)?;
-            } else {
-                CANCEL.apply_task(&mut state)?;
+            let closed_park = matches!(hold, Some("provider" | "blocked:owner_stop"));
+            match state.status {
+                TaskStatus::Held => CANCEL_HELD.apply_task(&mut state)?,
+                _ => CANCEL.apply_task(&mut state)?,
             }
             state.pending_cancel = false;
             if let Some(attempt) = state.current_attempt.as_mut() {
@@ -2545,9 +2550,8 @@ pub fn reduce_task_execution(
                     ATTEMPT_CANCEL_PARKED.apply(&mut attempt.status)?;
                 } else if ATTEMPT_STOP.applies(attempt.status) {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
-                    let scope = stop_scope(attempt, stop_op_id.clone())?;
                     intents.push(TaskExecutionIntent::Stop {
-                        scope,
+                        scope: stop_scope(attempt, stop_op_id.clone())?,
                         reason: "cancel".to_owned(),
                     });
                 }
@@ -2592,10 +2596,6 @@ pub fn reduce_task_execution(
             resume,
         } => {
             let executor_wait = state.executor_blocked();
-            let publication = state
-                .held_reason
-                .as_deref()
-                .is_some_and(TaskExecutionState::publication_verdict);
             if *expected_rev != state.rev
                 || (publication
                     && !matches!(

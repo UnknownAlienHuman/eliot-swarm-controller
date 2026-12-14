@@ -103,19 +103,6 @@ pub(crate) fn validate_task_edit_on(
             "Only ready, claimed, running, or held Tasks can be edited here",
         ));
     }
-    let integration_owned: bool = db!(tx.query_row(
-        "SELECT COALESCE(held_reason GLOB 'integration_*',0)
-             OR (COALESCE(held_reason,'')='blocked:owner_stop' AND COALESCE(held_reason_before GLOB 'integration_*',0))
-         FROM tasks WHERE id=?1",
-        [&task.task_id],
-        |row| row.get(0),
-    ));
-    if integration_owned {
-        return Err(Error::new(
-            ErrorCode::TransitionNotAllowed,
-            "Task edit must wait for integration custody to be reconciled.",
-        ));
-    }
     if request.definition.mode != task.mode {
         return Err(Error::invalid_field(
             "definition.mode",
@@ -217,6 +204,22 @@ pub(super) fn retire_dependency_gate_tx(
         },
     )?;
     sync_dependency_gate_closed_tx(tx, task, now)
+}
+
+/// Preflight may fail before creating a Step. An open Step (including a
+/// shared train send) always retains ownership until reconciliation.
+pub(crate) fn held_publication_settled_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
+    let reason: Option<String> = db!(tx.query_row(
+        "SELECT CASE WHEN status='held' THEN
+            CASE WHEN held_reason='blocked:owner_stop' THEN held_reason_before ELSE held_reason END
+         END FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    ));
+    Ok(reason
+        .as_deref()
+        .is_some_and(core::TaskExecutionState::terminal_publication_hold)
+        && !task_has_open_integration_tx(tx, task)?)
 }
 
 pub(crate) fn task_has_open_integration_tx(conn: &Connection, task: &str) -> Result<bool> {

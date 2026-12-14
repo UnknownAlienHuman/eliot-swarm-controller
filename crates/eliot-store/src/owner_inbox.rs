@@ -501,7 +501,7 @@ fn project_task_controls(
         || (task
             .held_reason
             .as_deref()
-            .is_some_and(eliot_core::TaskExecutionState::publication_verdict)
+            .is_some_and(eliot_core::TaskExecutionState::terminal_publication_hold)
             && !task_has_open_integration_tx(db, task_id)?);
     if resumable || pause_pending {
         if !resumable || !super::tasks::task_infra_custody_open_on(db, task_id)? {
@@ -517,15 +517,10 @@ fn project_task_controls(
         cancel["reason"] = Value::Null;
         choices.push(action("cancel_task", "task.cancel", cancel));
     }
-    let integration_held: bool = db.query_row(
-        "SELECT COALESCE(held_reason GLOB 'integration_*',0)
-             OR (COALESCE(held_reason,'')='blocked:owner_stop' AND COALESCE(held_reason_before GLOB 'integration_*',0))
-         FROM tasks WHERE id=?1", [task_id], |row| row.get(0),
-    ).map_err(sql_error!())?;
     let edit_now = matches!(
         task.status,
         TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
-    ) && !integration_held;
+    );
     if (edit_now || task_has_open_integration_tx(db, task_id)?)
         && task_pending_edit_id_tx(db, task_id)?.is_none()
     {

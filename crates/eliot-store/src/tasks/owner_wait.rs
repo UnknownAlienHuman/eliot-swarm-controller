@@ -201,7 +201,7 @@ pub(crate) fn task_owner_wait_on(
         );
         return Ok(wait);
     }
-    if eliot_core::TaskExecutionState::publication_verdict(reason) {
+    if eliot_core::TaskExecutionState::terminal_publication_hold(reason) {
         return Ok(wait);
     } else if reason == "infra:cloud_import" {
         wait.next_at_ms = db!(conn
@@ -250,7 +250,9 @@ pub(crate) fn task_owner_wait_on(
             InfraRetryKind::Integration => "Swarm will reset the exhausted auxiliary series after sender custody closes. Origin reconciliation continues on the recorded step.",
             InfraRetryKind::Launch | InfraRetryKind::Checking => return Ok(wait),
         }.to_owned();
-        wait.owner_action = Some(infra_fixed_owner_action(task, retry.rev));
+        if !reason.starts_with("integration_") {
+            wait.owner_action = Some(infra_fixed_owner_action(task, retry.rev));
+        }
     }
     let result_evidence = match reason {
         "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,

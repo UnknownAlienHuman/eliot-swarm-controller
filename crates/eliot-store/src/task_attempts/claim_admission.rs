@@ -1118,12 +1118,12 @@ pub(super) fn cancel_quiescent_plan_child_tx(
     if state.status == TaskStatus::Done {
         return Ok(Vec::new());
     }
-    let transition = reduce_task_execution(
-        &state,
-        &TaskExecutionEvent::Cancel {
-            expected_rev: state.rev,
-            stop_op_id: plan_id.to_owned(),
-        },
-    )?;
-    persist_task_execution_transition_tx(tx, &transition, None, now)
+    let events = owner_control::cancel_tx(tx, &state, plan_id, "Removed from parent plan", now)?;
+    if task_summary(tx, child)?.status != TaskStatus::Cancelled {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Child publication is still unresolved",
+        ));
+    }
+    Ok(events)
 }

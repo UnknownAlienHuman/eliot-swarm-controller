@@ -734,7 +734,7 @@ fn replay_delegated_task<T: serde::de::DeserializeOwned>(
     ))
 }
 
-fn replay_bound_with<T>(
+pub(super) fn replay_bound_with<T>(
     conn: &Connection,
     id: &str,
     principal: &str,

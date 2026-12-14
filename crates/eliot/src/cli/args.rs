@@ -1117,13 +1117,13 @@ pub(crate) enum TaskCommand {
         #[command(flatten)]
         fields: TaskFieldEdits,
     },
-    /// Cancel a Task at the expected revision.
+    /// Cancel a Task at the specified revision or the revision just read.
     Cancel {
         #[arg(long)]
         task_id: String,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-        expected_rev: i64,
-        #[arg(long)]
+        expected_rev: Option<i64>,
+        #[arg(long, default_value = "Cancelled via swarm task cancel")]
         reason: String,
     },
     /// Pause a Task at the expected revision.

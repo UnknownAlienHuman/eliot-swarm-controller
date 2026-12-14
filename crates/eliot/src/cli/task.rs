@@ -227,6 +227,27 @@ fn definition_for_project(
     decode_definition(value)
 }
 
+async fn current_task(
+    data_dir: &Path,
+    task_id: &str,
+) -> Result<eliot_core::api::TaskSummary, Failure> {
+    let request = TaskGetRequest {
+        task_id: task_id.to_owned(),
+        section: "task.md".to_owned(),
+        rev: None,
+        content_digest: None,
+        offset: None,
+    };
+    request.validate().map_err(Failure::for_read)?;
+    let response: TaskGetResponse = super::support::call_typed(data_dir, "task.get", &request)
+        .await
+        .map_err(Failure::for_read)?;
+    request
+        .validate_response(&response)
+        .map_err(Failure::invalid_response)?;
+    Ok(response.task)
+}
+
 async fn edit_definition(
     path: Option<PathBuf>,
     json: Option<String>,
@@ -238,20 +259,7 @@ async fn edit_definition(
         .as_object()
         .is_some_and(|object| object.contains_key("project_id"));
     if !project_is_present {
-        let request = TaskGetRequest {
-            task_id: task_id.to_owned(),
-            section: "task.md".to_owned(),
-            rev: None,
-            content_digest: None,
-            offset: None,
-        };
-        request.validate().map_err(Failure::for_read)?;
-        let response: TaskGetResponse = super::support::call_typed(data_dir, "task.get", &request)
-            .await
-            .map_err(Failure::for_read)?;
-        request
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
+        let task = current_task(data_dir, task_id).await?;
         let object = value.as_object_mut().ok_or_else(|| {
             Failure::new(
                 2,
@@ -260,7 +268,7 @@ async fn edit_definition(
         })?;
         object.insert(
             "project_id".to_owned(),
-            serde_json::Value::String(response.task.project_id),
+            serde_json::Value::String(task.project_id),
         );
     }
     decode_definition(value)
@@ -432,6 +440,10 @@ async fn run_command(
             expected_rev,
             reason,
         } => {
+            let expected_rev = match expected_rev {
+                Some(rev) => rev,
+                None => current_task(&data_dir, &task_id).await?.rev,
+            };
             let request = TaskCancelRequest {
                 id: mutation_id(supplied_id)?,
                 task_id,

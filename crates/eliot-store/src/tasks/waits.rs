@@ -373,6 +373,12 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will retry reading origin/main and hold the Task at its integration deadline if the read still fails. Only this repository's publication queue is waiting.",
             None,
         ),
+        reason if eliot_core::TaskExecutionState::terminal_publication_hold(reason) => (
+            "Publication stopped before the change reached main.",
+            Some(
+                "Inspect the integration events. Use swarm task resume to retry publication or swarm task cancel to cancel the Task.",
+            ),
+        ),
         "gate" => (
             "The saved report waits for its Owner acceptance gate. Report approval becomes available in Stage 4.",
             None,

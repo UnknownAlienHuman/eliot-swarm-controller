@@ -692,12 +692,7 @@ fn compare(
                 .and_then(|label| label.get(1))
                 .map_or(guard, |value| value.as_str());
             for from in states(cell(&row, "Из")) {
-                if (!implemented.contains(&(entity, from, event)) && label.is_none())
-                    || (entity == "Task"
-                        && from == "held"
-                        && matches!(event, "cancel" | "edit")
-                        && guard == "integration_owned")
-                {
+                if !implemented.contains(&(entity, from, event)) && label.is_none() {
                     future += 1;
                     continue;
                 }

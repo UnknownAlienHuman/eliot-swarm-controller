@@ -197,7 +197,7 @@ impl<'a> TaskAdmission<'a> {
             None => task_control_context(tx, principal, method, &payload)?,
         };
         let TaskAdmissionOutcome {
-            response: value,
+            response: mut value,
             task_id,
             mut receipt,
             event_kind,
@@ -267,6 +267,23 @@ impl<'a> TaskAdmission<'a> {
             record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
         }
         events.push(event);
+        // Settlement reads the retained edit body. Return its final receipt
+        // when admission and settlement share this transaction.
+        if event_kind == "task.edit_pending"
+            && receipt.get("gate").is_none()
+            && let Some(applied) = settle_held_integration_tx(tx, &task_id, now)?
+        {
+            events.push(applied);
+            value = replay_bound_with(
+                tx,
+                id,
+                receipt_principal,
+                method,
+                &digest,
+                serde_json::from_value,
+            )?
+            .ok_or_else(|| control_error("Missing settled edit receipt"))?;
+        }
         if let Some((fence, scope)) = verified_delegation {
             let outcome =
                 json!({"task_id": &task_id, "event": event_kind, "status": receipt.get("status")});

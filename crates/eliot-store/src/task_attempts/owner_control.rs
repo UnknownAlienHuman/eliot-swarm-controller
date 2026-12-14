@@ -137,6 +137,79 @@ fn current_control_state(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<T
     Ok(state)
 }
 
+pub(super) fn integration_owns_control(
+    tx: &Transaction<'_>,
+    task: &str,
+    status: TaskStatus,
+    reason: Option<&str>,
+) -> Result<bool> {
+    if status == TaskStatus::Integrating || task_has_open_integration_tx(tx, task)? {
+        return Ok(true);
+    }
+    if status != TaskStatus::Held {
+        return Ok(false);
+    }
+    let integration = |hold: &str| hold.starts_with("integration_");
+    Ok(reason.is_some_and(integration)
+        || reason == Some(OWNER_PAUSE)
+            && previous_hold(tx, task)?
+                .1
+                .as_deref()
+                .is_some_and(integration))
+}
+
+pub(super) fn cancel_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let task = &state.task_id;
+    if integration_owns_control(tx, task, state.status, state.held_reason.as_deref())? {
+        if crate::tasks::task_pending_kind_tx(tx, task, "cancel")? {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task cancellation is already pending",
+            ));
+        }
+        append_task_pending_tx(
+            tx,
+            task,
+            &json!({"kind":"cancel","id":id,"reason":reason}),
+            now,
+        )?;
+        if !crate::tasks::held_publication_settled_tx(tx, task)? {
+            return Ok(vec![insert_task_event(
+                tx,
+                now,
+                "task.cancel_pending",
+                task,
+                json!({"task_id":task,"cancel_id":id}),
+            )?]);
+        }
+        // Preserve the ordinary cancellation event and stop intents for
+        // immediately applied controls, including exact control-log replay.
+        if crate::tasks::task_pending_kind_tx(tx, task, "edit")? {
+            return Ok(crate::tasks::settle_deferred_integration_controls_tx(
+                tx, task, false, now,
+            )?
+            .into_iter()
+            .collect());
+        }
+        update_task_pending_tx(tx, task, &[], now)?;
+        write_previous_hold_tx(tx, task, None, None)?;
+    }
+    let transition = reduce_task_execution(
+        state,
+        &TaskExecutionEvent::Cancel {
+            expected_rev: state.rev,
+            stop_op_id: id.to_owned(),
+        },
+    )?;
+    persist_task_execution_transition_tx(tx, &transition, None, now)
+}
+
 fn stop_tx(
     tx: &Transaction<'_>,
     request: &TaskStopRequest,
@@ -238,7 +311,7 @@ fn resume_tx(
     if state
         .held_reason
         .as_deref()
-        .is_some_and(TaskExecutionState::publication_verdict)
+        .is_some_and(TaskExecutionState::terminal_publication_hold)
     {
         if task_has_open_integration_tx(tx, task)? || task_infra_custody_open_on(tx, task)? {
             return Err(Error::new(
