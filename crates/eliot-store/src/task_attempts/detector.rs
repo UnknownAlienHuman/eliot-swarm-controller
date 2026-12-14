@@ -1150,6 +1150,7 @@ pub(super) struct ReviewReportFailure {
 
 /// A refused request stops on its original turn. A delivered request stops
 /// on the follow-up turn in the same Runtime. Neither receipt alone is a miss.
+/// A resolved diagnosis consumes only the exact Attempts in its packet.
 pub(super) fn review_report_failures_on(
     conn: &Connection,
     subject: &core::api::TaskVerdictSubject,
@@ -1173,6 +1174,13 @@ pub(super) fn review_report_failures_on(
            AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
            AND ((s.state='refused' AND terminal.source_seq=o.source_seq)
              OR (s.state='applied' AND terminal.source_seq>o.source_seq))
+           AND a.attempt_id NOT IN (
+             SELECT attempt.value FROM task_analysis_subjects d,
+               json_each(d.evidence,'$.stop.failures') failure,
+               json_each(failure.value,'$.attempts') attempt
+             WHERE d.task_id=?1 AND d.rev=?2 AND d.gen=?3 AND d.closed_at IS NOT NULL
+               AND d.verdict IS NOT NULL AND json_extract(d.evidence,'$.stop.reason')='missing_report'
+               AND attempt.type='text')
          ORDER BY a.n DESC"
     ));
     let mut rows = db!(statement.query(params![

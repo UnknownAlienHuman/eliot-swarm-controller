@@ -187,10 +187,17 @@ pub(super) fn admit_independent_attempt_tx(
     } else {
         (AttemptRole::Analyst, Vec::new())
     };
+    // Only the current drained reviewer can anchor a new analysis. A
+    // different intervening outcome must not leave an otherwise usable
+    // route waiting for a profile change.
+    let stopped = state.current_attempt.as_ref().and_then(|previous| {
+        failures
+            .iter()
+            .find(|failure| failure.stop.attempt_id == previous.id)
+    });
     let mut selected = None;
     let mut retry = None;
     let mut repeats = Vec::new();
-    let mut delivered = false;
     let mut candidate_count = 0usize;
     let mut held_count = 0usize;
     let mut held_scope = None;
@@ -245,10 +252,13 @@ pub(super) fn admit_independent_attempt_tx(
             selected = Some(choice);
             break;
         };
-        if let Some((_, earlier)) = history.find(|(_, prior)| {
-            prior.outcome == latest.outcome && prior.stop.attempt_id != latest.stop.attempt_id
-        }) {
-            delivered |= latest.outcome == TaskDispatchState::Applied;
+        // Refused proves no send. The underlying causes can differ, so
+        // recurrence is evidence for the analyst, never a route ban.
+        if stopped.is_some()
+            && let Some((_, earlier)) = history.find(|(_, prior)| {
+                prior.outcome == latest.outcome && prior.stop.attempt_id != latest.stop.attempt_id
+            })
+        {
             repeats.push(json!({
                 "route": choice.binding.route_id, "request": latest.outcome,
                 "attempts": [earlier.stop.attempt_id, latest.stop.attempt_id],
@@ -266,11 +276,8 @@ pub(super) fn admit_independent_attempt_tx(
             provider_holds::activate_task_route_hold_wait_tx(tx, &scope, now)?;
         }
         if let Some(review) = review {
-            if delivered
-                && let Some(previous) = &state.current_attempt
-                && let Some(failure) = failures
-                    .iter()
-                    .find(|failure| failure.stop.attempt_id == previous.id)
+            if !repeats.is_empty()
+                && let Some(failure) = stopped
             {
                 let events = review::diagnose_missing_verdict_tx(
                     tx,
@@ -285,9 +292,7 @@ pub(super) fn admit_independent_attempt_tx(
                     events,
                 });
             }
-            let reason = if !repeats.is_empty() {
-                "review_report_delivery"
-            } else if workflow.review.independence == "require" {
+            let reason = if workflow.review.independence == "require" {
                 "review_independent_route"
             } else {
                 "review_route"

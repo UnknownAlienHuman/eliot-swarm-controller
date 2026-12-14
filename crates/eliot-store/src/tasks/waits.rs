@@ -467,10 +467,6 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will request a missing verdict once, then check other eligible review paths after the reviewer stops.",
             None,
         ),
-        "review_report_delivery" => (
-            "Verdict requests repeatedly failed on every available reviewer path. Swarm will retry when a different qualified route, changed capability or new review subject is available.",
-            None,
-        ),
         "review_route" => (
             "Swarm will retry reviewer admission when a qualified route has capacity.",
             None,

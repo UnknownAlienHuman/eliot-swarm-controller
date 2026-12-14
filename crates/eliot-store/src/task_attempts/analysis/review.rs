@@ -120,8 +120,8 @@ impl Store {
     }
 }
 
-/// A delivered follow-up without a verdict needs diagnosis. Keep the
-/// reviewed result and its author, without recording a rejection or a new Stop intent.
+/// Preserve the delivery evidence for diagnosis without inferring a
+/// persistent cause, recording a rejection or sending another Stop.
 pub(super) fn diagnose_missing_verdict_tx(
     tx: &Transaction<'_>,
     state: &TaskExecutionState,
@@ -137,7 +137,7 @@ pub(super) fn diagnose_missing_verdict_tx(
         &state.task_id,
         json!({"scope":scope,"role":AttemptRole::Reviewer,"reason":"missing_report","action":"analysis",
                "subject":review.subject,"failures":repeats,
-               "detail":"Eligible reviewers repeatedly failed to return a verdict."}),
+               "detail":"Review stalled. Refused requests were unsent and may have unrelated transient causes. Diagnose delivery and reviewer readiness before deciding how to continue."}),
     )?;
     let transition = reduce_task_execution(
         state,
