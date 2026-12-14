@@ -503,6 +503,7 @@ async fn run_retention(
         // Epoch failures are already logged inside; the next wake retries.
         run_epochs(
             &store,
+            router.projection_readers(),
             &data_root,
             &config.retention,
             &policy,

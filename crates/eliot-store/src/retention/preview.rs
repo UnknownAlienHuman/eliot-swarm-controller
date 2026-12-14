@@ -381,7 +381,9 @@ fn commands(
         .map_err(sql_error!())?;
     while let Some(root) = roots.next().map_err(sql_error!())? {
         let root: String = root.get(0).map_err(sql_error!())?;
-        if let Some(members) = bounded_command_set(db, &root, has_first_owner_message)? {
+        if let Some(members) =
+            bounded_command_set(db, &root, has_first_owner_message, MAX_SET_MEMBERS)?
+        {
             if let Some(reason) = command_set_protection(&members, cutoff) {
                 *kept.entry(reason.to_owned()).or_insert(0) += members.len() as i64;
             } else {
