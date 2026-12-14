@@ -987,117 +987,6 @@ fn batch_ack(ack: eliot_core::BatchAck, digest: [u8; 32]) -> Result<Value> {
     Ok(value)
 }
 
-async fn completion_capture(
-    state: &std::sync::Weak<HostState>,
-    store: &StoreHandle,
-    batch: &SourceBatch,
-    until: Instant,
-) -> (Option<eliot_store::CompletionWorktreeCapture>, Option<bool>) {
-    if batch.source != "stream"
-        || !batch
-            .events
-            .iter()
-            .any(|event| event.kind == "turn.completed")
-    {
-        return (None, None);
-    }
-    let Some(host) = state.upgrade() else {
-        return (None, None);
-    };
-    // Both lookups and Git capture leave the native lifecycle commit its own budget.
-    let capture_until = until - RPC_GRACE;
-    let (agent, registered) = {
-        let Ok(store) = timeout_at(capture_until, store.lock()).await else {
-            return (None, None);
-        };
-        let Some(agent) = store
-            .get_agent(&batch.agent_id)
-            .ok()
-            .flatten()
-            .filter(|agent| agent.generation == batch.generation)
-        else {
-            return (None, None);
-        };
-        let registered = if agent.project.is_empty() {
-            Some(false)
-        } else {
-            store
-                .get_project_registration("owner", &agent.project)
-                .ok()
-                .map(|registration| registration.is_some())
-        };
-        (agent, registered)
-    };
-    let Some(turn_id) = agent.active_turn.as_deref() else {
-        return (None, None);
-    };
-    if !batch.events.iter().any(|event| {
-        event.kind == "turn.completed"
-            && event.data.get("turn_id").and_then(Value::as_str) == Some(turn_id)
-    }) {
-        return (None, None);
-    }
-
-    let project_check = if agent.parent.is_some() || agent.policy_opt_out_reason.is_some() {
-        None
-    } else {
-        match registered {
-            Some(false) => Some(false),
-            Some(true) => crate::config::load_project_registration_config(&host.data_root)
-                .ok()
-                .and_then(|projects| {
-                    projects
-                        .into_iter()
-                        .find(|project| project.id == agent.project)
-                })
-                .map(|project| {
-                    project
-                        .policy
-                        .as_ref()
-                        .and_then(|policy| policy.check.as_ref())
-                        .is_some()
-                }),
-            None => None,
-        }
-    };
-    let capture = match project_check {
-        Some(true) => match (
-            GitProbe::new(),
-            agent.workspace.as_deref(),
-            agent.base_oid.as_deref(),
-        ) {
-            (Ok(probe), Some(workspace), Some(base_oid)) => {
-                if crate::logging::is_debug() {
-                    crate::logging::record_debug(
-                        &SecretPolicy::new(host.secrets.lock_recover().iter()),
-                        "project.worktree.capture",
-                        &[("agent", &agent.id), ("turn_id", turn_id)],
-                        &[],
-                    );
-                }
-                match timeout_at(
-                    capture_until,
-                    probe.capture_worktree(workspace, base_oid, now_ms()),
-                )
-                .await
-                {
-                    Ok(Ok(capture)) => Some(capture),
-                    _ => None,
-                }
-            }
-            _ => None,
-        },
-        Some(false) | None => None,
-    };
-    let capture = capture.map(|capture| eliot_store::CompletionWorktreeCapture {
-        base: capture.base,
-        fingerprint: capture.fingerprint,
-        files: capture.files,
-        lines: capture.lines,
-    });
-    (capture, project_check)
-}
-
 async fn put_usage_sample(
     store: &StoreHandle,
     monitoring: &Monitoring,
@@ -1238,11 +1127,6 @@ async fn put_events(
                 && event.data["turn_id"] == refusal.turn_id
         })
     });
-    let (completion_worktree, project_check) = if !is_child {
-        completion_capture(intake.host, store, ready, until).await
-    } else {
-        (None, None)
-    };
     let batch_id = ready.batch_id.clone();
     let event_kinds = ready
         .events
@@ -1380,12 +1264,7 @@ async fn put_events(
                             now,
                         )
                     } else {
-                        store.put_batch_with_completion_capture(
-                            batch,
-                            completion_worktree,
-                            project_check,
-                            now,
-                        )
+                        store.put_batch(batch, now)
                     };
                     let store_elapsed = started.elapsed();
                     if let Ok(commit) = &result {

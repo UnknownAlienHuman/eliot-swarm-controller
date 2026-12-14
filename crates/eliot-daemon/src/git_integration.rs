@@ -11,7 +11,7 @@ use crate::{
     scripts::process::{
         CheckProcessLease, CheckProcessOwner, LocalProcessEnvironment, ProcessFailure,
         ProcessLease, ProcessOutcome,
-        retained::{CheckEnvironment, CheckOutcome, run_retained_check},
+        retained::{CheckOutcome, run_retained_check},
         run_owned_process,
     },
     workspace_git::WorkspaceGit,
@@ -559,9 +559,7 @@ async fn run_policy_check(
         .as_millis()
         .min(i64::MAX as u128) as i64;
     if remaining_ms < 1_000 {
-        return Ok(CheckOutcome::Unknown(
-            "git.integrate total deadline elapsed".to_owned(),
-        ));
+        return Ok(CheckOutcome::Unknown);
     }
     run_retained_check(
         argv,
@@ -569,14 +567,8 @@ async fn run_policy_check(
         configured_timeout_ms.min(remaining_ms),
         Arc::clone(run.policy),
         run.cancellation.clone(),
-        CheckEnvironment {
-            task_base: Some(base_oid),
-            // `local_process_command` clears ambient variables, so leaving this
-            // unset selects the native project checker's worktree-local target/project-check.
-            // The integration lease owns and removes the containing scratch root.
-            artifact_root: None,
-        },
-        Some((index, run.lease.clone())),
+        base_oid,
+        (index, run.lease.clone()),
     )
     .await
 }
@@ -659,7 +651,7 @@ async fn isolate_failed_branches(
                     Ok(CheckOutcome::Failed { .. }) => {
                         result.failed.push(pin.branch.clone());
                     }
-                    Ok(CheckOutcome::Unknown(_)) => {
+                    Ok(CheckOutcome::Unknown) => {
                         return Err("git_integrate_isolation_check_unknown");
                     }
                     Err(_) => result.unknown.push(pin.branch.clone()),
@@ -1225,7 +1217,7 @@ async fn execute_in_scratch(
             });
             return execution(frozen, state, result, Some(code));
         }
-        Ok(CheckOutcome::Unknown(_)) | Err(_) => {
+        Ok(CheckOutcome::Unknown) | Err(_) => {
             return execution(
                 frozen,
                 CommandState::Unknown,

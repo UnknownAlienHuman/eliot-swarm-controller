@@ -525,13 +525,10 @@ impl Router {
                 }
                 None => None,
             };
-            let goal = match store
+            let goal = store
                 .goal_get(agent, "eliot")?
                 .filter(|goal| goal.generation == generation)
-            {
-                Some(goal) => Some(goal.definition),
-                None => store.launch_goal_definition(agent, generation)?,
-            };
+                .map(|goal| goal.definition);
             (row, command, goal)
         };
         let Some(command) = command else {

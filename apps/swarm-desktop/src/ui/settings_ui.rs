@@ -379,7 +379,6 @@ pub(super) enum PolicyEdit {
     /// Remove one entry of a list.
     Remove(model::PolicyList, usize),
     Deadline(String),
-    AtTurnEnd(bool),
     RetrySafe(bool),
     Rounds(String),
     CostAmount(String),
@@ -1334,7 +1333,6 @@ impl DesktopApp {
                             }
                         }
                         PolicyEdit::Deadline(text) => fields.deadline_s = text,
-                        PolicyEdit::AtTurnEnd(on) => fields.at_turn_end = on,
                         PolicyEdit::RetrySafe(on) => fields.retry_safe = on,
                         PolicyEdit::Rounds(text) => fields.max_rounds = text,
                         PolicyEdit::CostAmount(text) => fields.cost_amount = text,

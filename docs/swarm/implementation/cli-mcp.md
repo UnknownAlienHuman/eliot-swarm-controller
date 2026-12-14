@@ -16,7 +16,7 @@
 
 **Статус.** Целевой контракт этапа 1; количество методов прежнего кода не является требованием нового API. [STATUS.md](../STATUS.md) хранит границы проверенного.
 
-Донор: `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `crates/eliot-client/src/startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. CLI на базе `8e3502d5`: `crates/eliot/src/cli/args.rs:37–64,583–645` (clap, flags, exit codes, текстовый ввод), `support.rs:259–295,346–375,423–521` (id, submit, wait, вывод), `waits.rs:184–245`, `reads.rs:1383–1552` (bounded read retry и watch), `update.rs:835–840` (служебный код 130), `crates/eliot/src/main.rs:16–26,79–180,269–278` (порядок старта, выбор runtime и ошибки). Identity/env: `crates/eliot-daemon/src/daemon.rs:2700–2825` (проверки роли и owner fallback), `config.rs:3239` (резервные имена env), `scripts.rs:251` и `plugin_host/host.rs:4016` (очистка роли и запрет fallback). Пределы: `crates/eliot-daemon/src/daemon.rs:42` (локальный RPC 4 МиБ), `crates/eliot-core/src/diagnostics.rs:58` (diagnostics 16 КиБ), `crates/eliot-core/src/limits.rs:5–12` (другие transport/text budgets). Детали выноса и вызывающие — [code-map.toml](../code-map.toml). Stage 7 source anchors: committed wait projection at `crates/eliot-store/src/owner_inbox.rs:2855`, and scoped detector steer at `crates/eliot-daemon/src/router/command/task_execution.rs:497`. Canonical CLI forms quoted here because bare `save`, `remove`, `close` and `models` collide with old-code guard symbols: `swarm settings save <FILE>` persists daemon settings from a bounded JSON file; `swarm worktree remove <AGENT>` deletes a terminal Agent's clean worktree while retaining its branch; `swarm goal round close --round <KEY> <AGENT>` replays an exact retained custody-close receipt; `swarm models` reads a harness native model catalogue through its own read-only method.
+Донор: `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `crates/eliot-client/src/startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. CLI на базе `8e3502d5`: `crates/eliot/src/cli/args.rs:37–64,583–645` (clap, flags, exit codes, текстовый ввод), `support.rs:259–295,346–375,423–521` (id, submit, wait, вывод), `waits.rs:184–245`, `reads.rs:1383–1552` (bounded read retry и watch), `update.rs:835–840` (служебный код 130), `crates/eliot/src/main.rs:16–26,79–180,269–278` (порядок старта, выбор runtime и ошибки). Identity/env: `crates/eliot-daemon/src/daemon.rs:2700–2825` (проверки роли и owner fallback), `config.rs:3239` (резервные имена env), `scripts.rs:251` и `plugin_host/host.rs:4016` (очистка роли и запрет fallback). Пределы: `crates/eliot-daemon/src/daemon.rs:42` (локальный RPC 4 МиБ), `crates/eliot-core/src/diagnostics.rs:58` (diagnostics 16 КиБ), `crates/eliot-core/src/limits.rs:5–12` (другие transport/text budgets). Детали выноса и вызывающие — [code-map.toml](../code-map.toml). Stage 7 source anchors: committed wait projection at `crates/eliot-store/src/owner_inbox.rs:2855`, and scoped detector steer at `crates/eliot-daemon/src/router/command/task_execution.rs:497`. Canonical CLI forms quoted here because bare `save`, `remove`, `close` and `models` collide with old-code guard symbols: `swarm settings save <FILE>` persists daemon settings from a bounded JSON file; `swarm worktree remove <AGENT>` deletes a terminal Agent's clean worktree while retaining its branch; `swarm models` reads a harness native model catalogue through its own read-only method. Agent Goal history: `crates/eliot-core/src/api/discovery.rs:1059`, `apps/swarm-desktop/src/ui/goal_ui.rs:372,424`. Legacy check readback: `crates/eliot-store/src/owner_inbox.rs:825`.
 
 ## Запись реестра
 
@@ -270,7 +270,9 @@ Fluent opens individual Task decisions in the same Task detail from the Project 
 
 `owner.decide.bulk` accepts an ordered batch of up to 100 explicit `decisions` with a distinct retained ID for each exact item reference, choice and input. The encoded decisions share the 16 KiB bound used by recommended item refs. Fluent reports each acceptance, refusal or missing proof, then refreshes the committed views. Reconnect readback uses the original batch and decision IDs with `readback: true` and only reads retained receipts. An absent receipt leaves the outcome unknown.
 
-For an interrupted ordinary Agent Project check, `owner.decide` with `mark_reviewed` dismisses the exact reviewed Inbox revision using the existing snooze receipt. The recorded check stays unknown. The decision authorizes neither a replay of the original check nor a later check of the same fingerprint in that Agent generation.
+The only Agent Goal method is the Owner read `goal.get`. Desktop uses it for history. The new Task dialog saves a launch draft. Changes to a managed Task use `task.edit` with its current revision.
+
+Ordinary Agent edits and completed turns do not run project checks. A retained check from an older release can still appear in the Owner Inbox with an unknown outcome. `owner.decide` with `mark_reviewed` dismisses that exact Inbox revision using the existing snooze receipt. The outcome remains unknown and no check runs.
 
 Owner cancel/stop/resume используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Для подтверждённого локального secret-scan hold `task.resume` или `task.infra_fixed` успешный ответ с `status=held` подтверждает допуск повторной проверки, а не восстановление. `task.resume` возвращает `pending=true`; тот же ID команды не создаёт ещё одну проверку. Для чтения результата см. текущий Task/CheckRun. Универсального wire-метода task.unblock сейчас нет; восстановление конкретных причин описано в [task-controller.md](task-controller.md). Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
@@ -367,16 +369,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm project transfer --revision <REVISION> <PROJECT> commit <INTENT> [DESTINATION]` — atomically move the assignment to the exact destination generation.
 - `swarm project transfer --revision <REVISION> <PROJECT> cancel <INTENT>` — cancel the intent and lift the source drain fence.
 
-**goal**
-- `swarm goal retirement-status` — read the durable retirement gate for the legacy Agent Goal driver.
-- `swarm goal set <AGENT>` — replay an accepted legacy Agent Goal set; new work uses task create.
-- `swarm goal show <AGENT>` — show the Goal definition, counters, budgets and limits.
-- `swarm goal pause <AGENT>` — replay an exact retained pause receipt; fresh mutations are retired.
-- `swarm goal clear <AGENT>` — replay an exact retained clear receipt; fresh mutations are retired.
-- `swarm goal resume <AGENT>` — replay an exact retained resume receipt; fresh mutations are retired.
-- `swarm goal round [AGENT]` — replay an exact retained round receipt; fresh mutations are retired.
-- goal round custody receipts: see the block Donor note for the canonical form.
-
 **task**
 - `swarm task done [text]` — record successful completion for the authenticated Task Attempt.
 - `swarm task note [text]` — record a note for the authenticated Task Attempt.
@@ -453,8 +445,8 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **hierarchy**
 - `swarm reparent --parent <MANAGER> --generation <GENERATION> --parent-generation <PARENT_GENERATION> [AGENT]` — move one Agent subtree, or all children, to another manager (Owner only).
-- `swarm handoff --to <TO> --generation <GENERATION> --to-generation <TO_GENERATION> --task-command <TASK_COMMAND> <FROM> [COMMANDS]...` — transfer task inputs, claims, paused Goal and children to an existing Agent.
-- `swarm switch --generation <GENERATION> <FROM> [COMMANDS]...` — launch a new session and hand off task inputs, claims, Goal and children (Owner, or a manager Agent in its controlled scope).
+- `swarm handoff --to <TO> --generation <GENERATION> --to-generation <TO_GENERATION> --task-command <TASK_COMMAND> <FROM> [COMMANDS]...` — transfer task inputs, claims and children to an existing Agent.
+- `swarm switch --generation <GENERATION> <FROM> [COMMANDS]...` — launch a new session and hand off task inputs, claims and children (Owner, or a manager Agent in its controlled scope).
 
 **diagnosis**
 - `swarm why <TARGET>` — explain why and where a command, Agent or turn failed (owner only).

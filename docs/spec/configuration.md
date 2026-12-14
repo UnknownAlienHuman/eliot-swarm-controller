@@ -1135,22 +1135,15 @@ profiles and implemented actions. Missing or empty allowlists deny all.
 project: `worktree` (the default for registered projects) prepares one standard
 worktree per top-level launch without any flag, while `shared` keeps sharing
 the registered checkout as before. Any other value is invalid.
-`format` remains an optional explicit argv array (1–32 nonempty arguments, at most
-4 KiB each); the daemon never parses it through a shell. The canonical Project policy lives in `[projects.ID.policy]`.
+The canonical Project policy lives in `[projects.ID.policy]`.
 `policy.check.argv` is the explicit check argv with 1–32 nonempty arguments
 and at most 4 KiB per argument. `policy.check.deadline_ms` sets the bounded
-deadline. Managed launches uniquely match the check command against the
-accepted workflow and freeze any shorter policy deadline, check input globs,
-and approved timeout retry flag with the Task's required check. If the Task path cannot preserve a
-supplied route, checkout, or legacy Goal override, admission returns an
-explicit refusal.
-
-The independent edit-debounced Project worker can run the registered formatter
-and fast check after a Git-confirmed change. The fast check uses 60 seconds
-when no deadline is configured. `policy.check.at_turn_end` reserves the
-check for managed work instead of this edit-debounced path. An Owner may give
-a nonblank `no_policy` reason to launch with a Project policy exception.
-Its reason remains visible in Agent and Project readback.
+deadline. Managed launches uniquely match the check command against the accepted Task
+workflow and freeze any shorter policy deadline, check input globs, and
+approved timeout retry flag with the Task's required check. Admission refuses
+launch options that cannot be mapped to the Task. A policy opt-out reason
+remains visible in Agent and Project readback. Older configurations may retain
+`policy.check.at_turn_end`. This field no longer schedules a check.
 
 The settings API reads and saves this same canonical policy with the other project
 settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` values are accepted

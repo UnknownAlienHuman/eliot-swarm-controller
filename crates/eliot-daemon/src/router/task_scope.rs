@@ -4,7 +4,7 @@ use eliot_core::api::{claim_glob_matches_normalized, normalize_claim_glob, trunc
 
 /// Most paths one scope finding names; the rest are counted.
 const LISTED_PATHS: usize = 20;
-/// Room a scope finding keeps in the 4 KiB Goal observation.
+/// Bound the list of protected check inputs in a Task finding.
 const FINDING_BYTES: usize = 1536;
 /// A Task continuation can carry a larger path list alongside its frozen scope.
 const TASK_SCOPE_PATH_BYTES: usize = 8 * 1024;
@@ -75,7 +75,7 @@ pub(super) fn task_result_finding(
 }
 
 /// Changed paths that are the check's own inputs.
-pub(super) fn finding(title: &str, paths: &[&str]) -> String {
+fn finding(title: &str, paths: &[&str]) -> String {
     bounded_path_finding(title, paths, LISTED_PATHS, FINDING_BYTES)
 }
 
@@ -98,7 +98,7 @@ fn bounded_path_finding(title: &str, paths: &[&str], path_limit: usize, budget: 
 }
 
 /// The finding first, then as much of the check observation as fits.
-pub(super) fn with_finding(finding: &str, observation: Option<&str>, bound: usize) -> String {
+fn with_finding(finding: &str, observation: Option<&str>, bound: usize) -> String {
     match observation {
         Some(observation) => {
             let room = bound.saturating_sub(finding.len() + 2);
@@ -108,7 +108,6 @@ pub(super) fn with_finding(finding: &str, observation: Option<&str>, bound: usiz
     }
 }
 
-/// The scope line a continuation repeats so the limit survives every round.
 fn normalized(globs: &[String]) -> Vec<String> {
     globs
         .iter()

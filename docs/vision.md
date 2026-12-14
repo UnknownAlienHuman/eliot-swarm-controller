@@ -52,15 +52,15 @@ stronger model, a failure, or the Owner's choice. Moving work between models is 
 ordinary path, not a special recovery feature. See
 [Work truth lives in Git and the file system](architecture.md#work-truth-lives-in-git-and-the-file-system).
 
-On 2026-11-26 the owner set how a Goal must behave:
+The owner described the original Goal design on 2026-11-26.
 
 > «Если Goal падает, он должен уходить на аудит и передаваться дальше в работу!!! […] В интерфейсе должна быть возможность ставить Goal вручную прямо в чате. Первое сообщение и/или Goal должны передаваться агенту постоянно, например после сжатия контекста. Если Goal не задан, им может стать первое сообщение.»
 
-A Goal that fails is audited and handed back to work, not abandoned. The Owner sets
-a Goal by hand in the chat. The Goal, or the first message when no Goal is set,
-reaches the Agent again after every context compaction. See
-[Goal audit and continuation](spec/automation.md#goal-audit-and-continuation) and
-[Default Goal objective](spec/automation.md#default-goal-objective).
+The owner subsequently moved managed work to [Tasks](swarm/implementation/task-controller.md).
+A managed launch creates a Task whose controller owns checks, review and continuation.
+An existing Agent chat can display [historical Goals](spec/automation.md#historical-agent-goals)
+or the [first linked input](spec/automation.md#default-goal-objective). Editing files
+or ending a chat turn does not start checks.
 
 ## What Eliot is
 
@@ -92,8 +92,8 @@ vendor-owned. Eliot is not another coding harness.
 | R2 | Headless launch with an explicit profile or routing role, plus model/permissions/workspace. | 2 | L2 Codex, L6 adapters |
 | R3 | Explicit OpenCodex or compatible proxy route; adopted/managed ownership. | 3 | L3 |
 | R4 | Real-time native/process/Git/fs monitoring with honest freshness/gaps. | 4 | L2–L3; hooks only where needed |
-| R5 | Uniform send/steer/inject/interrupt/stop/resume/request/configuration/Goal controls; unsupported semantics reject. | 5 | incremental L2–L6 |
-| R6 | Explicit and automated commands; independent native/Eliot Goals. | 6 | L4 |
+| R5 | Uniform send, steer, inject, interrupt, stop, resume, request and configuration controls. | 5 | incremental L2–L6 |
+| R6 | Explicit and automated commands, managed Task goals and read-only Agent history. | 6 | [Task controller](swarm/implementation/task-controller.md) |
 | R7 | Event rules, timers/cron, scripts and useful actions. | 7 | L4 |
 | R8 | One command language and event bus; caller never translates vendor terms. | 8 | L1 |
 | R9 | Indexed logical fleet and hierarchical children, configurable fanout guards rather than arbitrary architecture limits. | 9 | L1, L5, L7 |
@@ -134,7 +134,7 @@ The complete selected local product must demonstrate on the owner's Windows mach
    weaker operation.
 3. A manager launches workers, sends/waits/steers and collects results through Eliot.
    Two Agents exchange mail, CAS a variable and identify a working area with `who`.
-4. Rules/timers/scripts and bounded Goals operate unattended without replaying uncertain
+4. Managed Tasks and triggers operate unattended without replaying uncertain
    prompts/pushes/setup. Crash recovery exposes unknown outcomes until exact settlement.
 5. Retention and representative 10,000-Agent load remain bounded and responsive;
    Windows force-stop verifies its owned Job, and Unix reports its actual weaker custody.

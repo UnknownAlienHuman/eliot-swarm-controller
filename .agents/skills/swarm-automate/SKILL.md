@@ -5,7 +5,7 @@ description: Automate work in Eliot Swarm - durable Tasks with checks and review
 
 # Automate with Eliot Swarm
 
-Managed work is a **Task**. A Task has Attempts; each Attempt runs on a **route**, which is a harness, model and account. The project **workflow** sets the checks, review, merge and gates for those Attempts. **Triggers** create Tasks or messages on a schedule or on events. The legacy Agent Goal driver is retired: `swarm goal` only replays old receipts. Contracts: `docs/swarm/implementation/task-controller.md`, `routing.md`, `config.md`.
+Managed work is a **Task**. A Task has Attempts; each Attempt runs on a **route**, which is a harness, model and account. The project **workflow** sets the checks, review, merge and gates for those Attempts. **Triggers** create Tasks or messages on a schedule or on events. Desktop can still display historical Agent Goals. Contracts: `docs/swarm/implementation/task-controller.md`, `routing.md`, `config.md`.
 
 Routes, workflow and trigger definitions are Owner-managed TOML. Their edit loop is:
 

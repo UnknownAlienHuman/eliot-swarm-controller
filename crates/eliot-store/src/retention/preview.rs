@@ -95,7 +95,6 @@ impl Store {
                 named_params! {
                     ":write_cutoff": cutoff,
                     ":write_limit": ALL_ROWS,
-                    ":running_goal": crate::goals::goal_round_running_outcome_json()?,
                     ":plan_cutoff": plan_cutoff,
                     ":plan_limit": ALL_ROWS,
                 },

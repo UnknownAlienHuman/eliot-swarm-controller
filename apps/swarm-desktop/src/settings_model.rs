@@ -218,9 +218,8 @@ pub struct PolicyFields {
     /// line: the daemon runs it without a shell).
     pub argv: Vec<String>,
     /// The check deadline in seconds (`check.deadline_ms` / 1000); empty
-    /// uses the Goal check default.
+    /// uses the project check default.
     pub deadline_s: String,
-    pub at_turn_end: bool,
     /// `check.check_timeout_retry_safe`: the check is safe to repeat after
     /// a timeout.
     pub retry_safe: bool,
@@ -380,10 +379,6 @@ pub fn policy_fields(draft: &Value, id: &str) -> PolicyFields {
             .and_then(Value::as_i64)
             .map(|ms| format_fixed(ms, 3))
             .unwrap_or_default(),
-        at_turn_end: check
-            .and_then(|check| check.get("at_turn_end"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
         retry_safe: check
             .and_then(|check| check.get("check_timeout_retry_safe"))
             .and_then(Value::as_bool)
@@ -426,11 +421,7 @@ pub fn set_policy(draft: &mut Value, id: &str, fields: &PolicyFields) -> Result<
         _ => Map::new(),
     };
     let argv = entries(&fields.argv);
-    if argv.is_empty()
-        && fields.deadline_s.trim().is_empty()
-        && !fields.at_turn_end
-        && !fields.retry_safe
-    {
+    if argv.is_empty() && fields.deadline_s.trim().is_empty() && !fields.retry_safe {
         policy.remove("check");
     } else {
         let mut check = match policy.get("check") {
@@ -446,15 +437,10 @@ pub fn set_policy(draft: &mut Value, id: &str, fields: &PolicyFields) -> Result<
                 json!(parse_fixed(&fields.deadline_s, 3, "The deadline")?),
             );
         }
-        for (key, on) in [
-            ("at_turn_end", fields.at_turn_end),
-            ("check_timeout_retry_safe", fields.retry_safe),
-        ] {
-            if on {
-                check.insert(key.to_owned(), json!(true));
-            } else {
-                check.remove(key);
-            }
+        if fields.retry_safe {
+            check.insert("check_timeout_retry_safe".to_owned(), json!(true));
+        } else {
+            check.remove("check_timeout_retry_safe");
         }
         policy.insert("check".to_owned(), Value::Object(check));
     }

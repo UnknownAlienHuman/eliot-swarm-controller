@@ -815,8 +815,10 @@ fn project_unknown_project_checks(
 ) -> eliot_core::Result<()> {
     let mut statement = projection_query(
         db,
-        "SELECT completion_seq, agent, generation, turn_id, fingerprint, settled_at
-         FROM project_check_obligations WHERE state='settled' AND outcome='unknown'",
+        "SELECT completion_seq, agent, generation, turn_id, fingerprint,
+                COALESCE(settled_at, created_at)
+         FROM project_check_obligations
+         WHERE (state='checker_started' OR (state='settled' AND outcome='unknown'))",
         "completion_seq=?1",
         bindings,
     )?;
@@ -828,7 +830,7 @@ fn project_unknown_project_checks(
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
+                row.get::<_, i64>(5)?,
             ))
         })
         .map_err(sql_error!())?;

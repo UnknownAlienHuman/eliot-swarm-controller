@@ -1,4 +1,4 @@
-//! Typed Eliot-mode Goal definitions, reads and explicit rounds.
+//! Managed launch definitions and historical Agent Goal reads.
 //!
 //! Native Goal mode parses but is refused with `unsupported`: the installed
 //! harness plugins expose no Goal protocol. A money budget (`max_cost`) is
@@ -6,15 +6,12 @@
 
 use super::reads::{validate_bounded_text, validate_identifier};
 use crate::ErrorCode;
-use crate::{Error, Result, api::coordination::normalize_claim_glob, limits::MAX_TEXT_BYTES};
+use crate::{Error, Result, api::coordination::normalize_claim_glob};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Longest retained check-output snippet in a Goal view.
 pub const MAX_GOAL_OBSERVATION_BYTES: usize = 4 * 1024;
-pub const CHECK_SPAWN_RETRYABLE: &str = "check_spawn_retryable";
-pub const UNSUCCESSFUL_TURN_NO_WORK: &str = "unsuccessful_turn_no_work";
-pub const UNSUCCESSFUL_TURN_WORK_UNVERIFIED: &str = "unsuccessful_turn_work_unverified";
 /// Longest Goal objective text.
 pub const MAX_GOAL_TEXT_BYTES: usize = 64 * 1024;
 /// Longest single check argv element or cwd.
@@ -84,7 +81,7 @@ crate::wire_enum! {
     parse_error: Internal, "invalid stored goal status",
 }
 
-/// Frozen Goal inputs. Any change advances the Goal revision.
+/// Inputs shared by managed Task admission and historical Agent Goal views.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalDefinition {
@@ -103,21 +100,16 @@ pub struct GoalDefinition {
     pub max_rounds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_without_progress: Option<i64>,
-    /// Optional cadence in milliseconds. A cadenced Goal rounds on anchored
-    /// time slots instead of idle events; without one rounds name idle seqs.
+    /// Legacy round cadence in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadence_ms: Option<i64>,
-    /// Paths the Goal's work may change: project-relative globs (`/`, `*`,
-    /// `**`, `?`) under the workspace's Git root. With it Swarm records the
-    /// starting point at `set` and blocks the Goal on any change outside.
+    /// Allowed paths as project-relative globs under the workspace's Git root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<String>,
     /// When a launch narrows its project policy, paths must match both scope sets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy_scope: Vec<String>,
-    /// The check's own inputs, as the same globs. A passing check after one
-    /// of them changed is not accepted as completion: the Goal blocks for a
-    /// separate review. Workspace files named by the check argv are added.
+    /// Protected check inputs, expressed as project-relative globs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_inputs: Vec<String>,
     /// Retained legacy cost cap in the native unit. Cost is accounting only.
@@ -292,20 +284,6 @@ impl GoalDefinition {
         }
         Ok(())
     }
-
-    /// Automatic `on_idle` driving needs a bound: a Goal without a cadence
-    /// is driven on every idle event, so it must set `max_turns` or
-    /// `max_rounds`. Cadenced Goals round only on explicit slots and need
-    /// none. Checked at `set`, never on stored views.
-    pub fn require_auto_bound(&self) -> Result<()> {
-        if self.cadence_ms.is_none() && self.max_turns.is_none() && self.max_rounds.is_none() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal without a cadence drives automatically on idle and needs max_turns or max_rounds",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,9 +301,7 @@ pub struct GoalCounters {
     pub last_exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_output_digest: Option<String>,
-    /// Workspace fingerprint read right after the last failed check; the next
-    /// round compares its pre-check read with it, so the check's own writes
-    /// are never progress. Absent without a Git binding or after a failed read.
+    /// Workspace fingerprint recorded after the last failed check, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,8 +396,7 @@ pub enum GoalScopeCheckResolution {
     },
 }
 
-/// Starting point Swarm records at `set` for a Goal with `scope` or
-/// `check_inputs`. Paths are relative to the Git root `root`.
+/// Historical baseline for a scoped Agent Goal. Paths are relative to the Git root.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalScopeBase {
     pub root: String,
@@ -465,10 +440,8 @@ pub struct GoalScopeStart {
 }
 
 crate::wire_enum! {
-    /// Durable single-flight marker for one round: `running` while its check
-    /// runs, `unknown` when the round ended without a commit (check unknown,
-    /// interference, crash). An unknown marker burns its round key: the next
-    /// round needs a new idle key.
+    /// Older daemons can report a running check. With the driver retired,
+    /// an unresolved round has an unknown outcome.
     #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum GoalMarkerState {
         Running => "running",
@@ -535,8 +508,7 @@ pub struct GoalView {
     pub cost_baseline_observed_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round_key: Option<String>,
-    /// Live in-flight round if any, else the latest unknown marker of this
-    /// generation. Absent when no round is unresolved.
+    /// Latest unresolved round for this generation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_marker: Option<GoalRoundMarker>,
     pub updated_at: i64,
@@ -598,47 +570,8 @@ impl GoalView {
     }
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalSetRequest {
-    pub id: String,
-    pub agent: String,
-    #[serde(default = "default_mode")]
-    pub mode: GoalMode,
-    pub definition: GoalDefinition,
-}
-
 fn default_mode() -> GoalMode {
     GoalMode::Eliot
-}
-
-impl GoalSetRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal set id must be nonempty")?;
-        validate_identifier(&self.agent, "goal agent must be nonempty")?;
-        self.definition.validate()?;
-        // Native mode is refused as unsupported either way; only Eliot
-        // Goals drive automatically and need the bound.
-        if self.mode == GoalMode::Eliot {
-            self.definition.require_auto_bound()?;
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &GoalView) -> Result<()> {
-        if self.validate().is_err()
-            || response.agent != self.agent
-            || response.mode != self.mode
-            || response.definition != self.definition
-            || response.validate().is_err()
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "goal.set response does not match the requested goal",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,65 +580,6 @@ pub struct GoalGetRequest {
     pub agent: String,
     #[serde(default = "default_mode")]
     pub mode: GoalMode,
-}
-
-/// Empty request for the Owner-only readback that checks whether the retired
-/// Agent Goal driver has no remaining durable launch, round, custody, or
-/// continuation work.
-#[derive(
-    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
-)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRetirementStatusRequest {}
-
-impl GoalRetirementStatusRequest {
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &GoalRetirementStatus) -> Result<()> {
-        let clear = response.legacy_launch_intents_without_plain == 0
-            && response.frozen_goal_launch_commands == 0
-            && response.live_goals == 0
-            && response.pending_goal_rounds == 0
-            && response.unknown_goal_round_records == 0
-            && response.unsettled_goal_markers == 0
-            && response.goal_continuation_commands == 0
-            && response.pending_goal_audit_cycles == 0
-            && response.audit_eligible_goals == 0
-            && response.goal_audit_commands == 0
-            && response.goal_auditor_custody == 0
-            && response.unknown_goal_states == 0
-            && response.missing_goal_commands == 0;
-        if response.drained != clear {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "goal retirement status has an inconsistent drained flag",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Counts of durable Goal work that must be absent before retiring the old
-/// Goal driver. Any nonzero count, or unknown evidence, keeps `drained` false.
-#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRetirementStatus {
-    pub drained: bool,
-    pub legacy_launch_intents_without_plain: u64,
-    pub frozen_goal_launch_commands: u64,
-    pub live_goals: u64,
-    pub pending_goal_rounds: u64,
-    pub unknown_goal_round_records: u64,
-    pub unsettled_goal_markers: u64,
-    pub goal_continuation_commands: u64,
-    pub pending_goal_audit_cycles: u64,
-    pub audit_eligible_goals: u64,
-    pub goal_audit_commands: u64,
-    pub goal_auditor_custody: u64,
-    pub unknown_goal_states: u64,
-    pub missing_goal_commands: u64,
 }
 
 impl GoalGetRequest {
@@ -730,385 +604,4 @@ impl GoalGetRequest {
         }
         Ok(())
     }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalPauseRequest {
-    pub id: String,
-    pub agent: String,
-    #[serde(default = "default_mode")]
-    pub mode: GoalMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl GoalPauseRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal pause id must be nonempty")?;
-        validate_identifier(&self.agent, "goal agent must be nonempty")?;
-        if let Some(reason) = &self.reason
-            && (reason.trim().is_empty() || reason.len() > MAX_GOAL_OBSERVATION_BYTES)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal pause reason must be nonempty and at most 4 KiB",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &GoalView) -> Result<()> {
-        if self.validate().is_err()
-            || response.agent != self.agent
-            || response.mode != self.mode
-            || response.validate().is_err()
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "goal.pause response does not match the requested goal",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalClearRequest {
-    pub id: String,
-    pub agent: String,
-    #[serde(default = "default_mode")]
-    pub mode: GoalMode,
-}
-
-impl GoalClearRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal clear id must be nonempty")?;
-        validate_identifier(&self.agent, "goal agent must be nonempty")
-    }
-
-    pub fn validate_response(&self, response: &GoalView) -> Result<()> {
-        if self.validate().is_err()
-            || response.agent != self.agent
-            || response.mode != self.mode
-            || response.validate().is_err()
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "goal.clear response does not match the requested goal",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalResumeRequest {
-    pub id: String,
-    pub agent: String,
-    #[serde(default = "default_mode")]
-    pub mode: GoalMode,
-}
-
-impl GoalResumeRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal resume id must be nonempty")?;
-        validate_identifier(&self.agent, "goal agent must be nonempty")
-    }
-
-    pub fn validate_response(&self, response: &GoalView) -> Result<()> {
-        if self.validate().is_err()
-            || response.agent != self.agent
-            || response.mode != self.mode
-            || response.validate().is_err()
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "goal.resume response does not match the requested goal",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRoundCloseRequest {
-    pub id: String,
-    pub agent: String,
-    /// A burned Eliot-mode key in the form `idle:SEQ` or `slot:N`.
-    pub round: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<i64>,
-}
-
-impl GoalRoundCloseRequest {
-    pub fn round_key(&self) -> Result<(&str, i64)> {
-        if let Some((kind, number)) = self.round.split_once(':')
-            && matches!(kind, "idle" | "slot")
-            && let Ok(number) = number.parse::<i64>()
-            && number >= i64::from(kind == "slot")
-            && self.round == format!("{kind}:{number}")
-        {
-            return Ok((kind, number));
-        }
-        Err(Error::new(
-            ErrorCode::Invalid,
-            "round must be idle:SEQ or slot:N",
-        ))
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.agent, "goal agent must be nonempty")?;
-        self.round_key()?;
-        if self.id.is_empty()
-            || self.generation.is_some_and(|n| n < 1)
-            || self.revision.is_some_and(|n| n < 1)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid Goal round close binding",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &GoalRoundCloseResponse) -> Result<()> {
-        if !crate::ids::is_canonical_ulid(&response.id)
-            || response.agent != self.agent
-            || response.round != self.round
-            || response.generation < 1
-            || response.revision < 1
-            || self.generation.is_some_and(|n| n != response.generation)
-            || self.revision.is_some_and(|n| n != response.revision)
-            || response.event_seq < 1
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Goal round close receipt does not match the request",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalRoundCloseResponse {
-    /// The original assertion id, including when read back through a fresh request id.
-    pub id: String,
-    pub agent: String,
-    pub round: String,
-    pub generation: i64,
-    pub revision: i64,
-    pub event_seq: i64,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRoundRequest {
-    pub id: String,
-    pub agent: String,
-    #[serde(default = "default_mode")]
-    pub mode: GoalMode,
-    /// Idle-event key. Exactly one of the two key forms is present; the
-    /// form must match the Goal (slots for cadenced Goals, idle seqs else).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_seq: Option<i64>,
-    /// Anchored cadence slot index (first slot is 1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<i64>,
-}
-
-impl GoalRoundRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal round id must be nonempty")?;
-        validate_identifier(&self.agent, "goal agent must be nonempty")?;
-        match (self.idle_seq, self.slot) {
-            (Some(idle_seq), None) => {
-                if idle_seq < 0 {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "goal round idle_seq must be nonnegative",
-                    ));
-                }
-            }
-            (None, Some(slot)) => {
-                if slot < 1 {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "goal round slot must be at least 1",
-                    ));
-                }
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "goal round needs exactly one of idle_seq, slot",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &GoalRoundResponse) -> Result<()> {
-        if self.validate().is_err()
-            || response.id != self.id
-            || response.view.agent != self.agent
-            || response.view.mode != self.mode
-            || response.view.validate().is_err()
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "goal.round response does not match the requested goal",
-            ));
-        }
-        match response.outcome {
-            GoalRoundOutcome::Continued => {
-                if response
-                    .command_id
-                    .as_deref()
-                    .is_none_or(|id| id.trim().is_empty() || id == self.id)
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "goal.round continuation does not match the requested mutation",
-                    ));
-                }
-                let Some(continuation) = &response.continuation else {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "goal.round continuation omits its admitted command",
-                    ));
-                };
-                if Some(continuation.command_id.as_str()) != response.command_id.as_deref()
-                    || continuation.agent.as_deref() != Some(self.agent.as_str())
-                    || continuation.generation != Some(response.view.generation)
-                    || continuation.linked_command.is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "goal.round continuation does not match the requested mutation",
-                    ));
-                }
-                if response.reason.is_some() {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "continued goal.round response must not carry a block reason",
-                    ));
-                }
-            }
-            GoalRoundOutcome::Blocked | GoalRoundOutcome::Retryable => {
-                if response
-                    .reason
-                    .as_ref()
-                    .is_none_or(|reason| reason.trim().is_empty())
-                    || response.command_id.is_some()
-                    || response.continuation.is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "blocked or retryable goal.round response must carry only a reason",
-                    ));
-                }
-                if response.outcome == GoalRoundOutcome::Retryable
-                    && (response.view.status != GoalStatus::Active
-                        || !matches!(
-                            response.reason.as_deref(),
-                            Some(
-                                CHECK_SPAWN_RETRYABLE
-                                    | UNSUCCESSFUL_TURN_NO_WORK
-                                    | UNSUCCESSFUL_TURN_WORK_UNVERIFIED
-                            )
-                        ))
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "retryable goal.round response requires an active Goal and a recognized retry reason",
-                    ));
-                }
-            }
-            GoalRoundOutcome::Completed => {
-                if response.reason.is_some()
-                    || response.command_id.is_some()
-                    || response.continuation.is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "completed goal.round response must not carry a continuation",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalRoundOutcome {
-    Completed,
-    Blocked,
-    Continued,
-    Retryable,
-}
-
-/// Data of a retained `goal.round` event. The enclosing event binds the
-/// Agent and generation. Observations remain in the owner-only Goal view.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRoundEvent {
-    pub id: String,
-    pub mode: GoalMode,
-    pub revision: i64,
-    pub round_key: String,
-    pub outcome: GoalRoundEventOutcome,
-    pub reason: Option<String>,
-    pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_timeout_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_timeout_ms: Option<i64>,
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalRoundEventOutcome {
-    Completed,
-    Blocked,
-    Continued,
-    Retryable,
-    Unknown,
-}
-
-impl From<GoalRoundOutcome> for GoalRoundEventOutcome {
-    fn from(outcome: GoalRoundOutcome) -> Self {
-        match outcome {
-            GoalRoundOutcome::Completed => Self::Completed,
-            GoalRoundOutcome::Blocked => Self::Blocked,
-            GoalRoundOutcome::Continued => Self::Continued,
-            GoalRoundOutcome::Retryable => Self::Retryable,
-        }
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRoundResponse {
-    /// The original round mutation id, separate from its optional SEND id.
-    pub id: String,
-    pub outcome: GoalRoundOutcome,
-    /// Blocked or retryable only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Continued only; the distinct SEND id frozen when the round was claimed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_id: Option<String>,
-    pub view: GoalView,
-    /// Continued only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuation: Option<crate::api::CommandSubmitResponse>,
 }

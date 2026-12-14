@@ -668,8 +668,8 @@ Owner-text caller checks for the Store command writer
 - [Rule catch-up and timer run](../../crates/eliot-daemon/src/router/rules.rs)
   check the incoming keys and values. [Coordination
   requests](../../crates/eliot-daemon/src/router/coordination.rs) do the same
-  for their own typed write paths. Goal definitions are stored by their
-  [Goal API](../../crates/eliot-daemon/src/router/goals.rs).
+  for their own typed write paths. [Managed launches](../../crates/eliot-daemon/src/router/goals/launch.rs)
+  resolve explicit and inherited Goal inputs before Task admission.
 
 A source permits at most one unacknowledged batch. Keep later input in a bounded spool.
 
@@ -920,21 +920,8 @@ commit each changed snapshot when accepted, bound to the exact
 Agent generation with the adapter plus native signal name as `source`.
 When a priced adapter commits the cumulative observation for a confirmed
 turn boundary, it includes `boundary_turn_id` on the `session.usage` event.
-The Store validates the retained turn and native session before using this
-observation to establish a pending Goal cost baseline. A bound observation
-must carry a native timestamp at or after the turn's recorded start; the
-observation may be recorded after the terminal commits. If it arrives before
-the terminal, Store retains the exact accepted
-snapshot in the pending Goal JSON while the turn is running, without advancing
-the Goal revision. The verified `turn.completed` transaction then settles the
-baseline from that retained snapshot. If usage arrives after completion, Store
-resolves it in the usage transaction. Both orders require the exact Agent
-generation, native reference, boundary turn, recorded start timestamp, cost
-unit and nonempty source; an absent observation timestamp is not inferred from
-Store time. The retained snapshot remains the captured boundary even if a later
-session snapshot supersedes it. The Store keeps that observation time and the
-confirmed completion time. Usage remains session-scoped. An unresolved or
-unknown completion does not settle the pending baseline or imply zero spend.
+Usage remains session-scoped. A historical Agent Goal may display its
+recorded cost baseline. New usage reports do not modify that Goal.
 Cumulative usage replaces
 its prior scope value rather than being summed. OpenCode attributes its final assistant
 message's native token usage to the bound turn's terminal event at message scope; a
@@ -1035,8 +1022,7 @@ until the matching `turn.started` commits its input association.
 When a terminal supplies positive evidence that the harness still has work that
 will drive a follow-up, the adapter sets `turn.completed.data.native_followup_pending`
 to `true`. `tool.background_ended` may carry the same field with the remaining
-session state. An explicit false clears the hold. The Goal's idle gate bounds
-each hold from the committed terminal and reevaluates at the next native lifecycle.
+session state. An explicit false clears the recorded pending flag.
 
 `turn.completed.data.native_error` optionally summarizes an available native error as
 `{message,truncated}`. Redact known secrets with `SecretPolicy` before bounding its

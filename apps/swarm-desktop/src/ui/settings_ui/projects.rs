@@ -369,7 +369,7 @@ impl DesktopApp {
     }
 
     /// The open project's launch policy (`[projects.ID.policy]`): the
-    /// check and Goal defaults Swarm applies to every Agent launched here,
+    /// check and limits for managed launches,
     /// saved together with Save on the read revision (Validate asks the
     /// store without saving), the store's message when it refuses, and how
     /// many of the last day's launches took the policy, with the newest
@@ -449,7 +449,7 @@ impl DesktopApp {
             .children((
                 controls::section_heading(
                     "Launch policy",
-                    "The check and limits Swarm applies to every Agent launched in this project.",
+                    "Managed Tasks use these checks and limits. Ordinary chats run no automatic checks.",
                     None,
                 ),
                 field_row(
@@ -469,16 +469,6 @@ impl DesktopApp {
                         .automation_name(format!("Policy check deadline of {name}"))
                         .on_text_changed(crate::views::text_edits(context.callback(|text| edit(PolicyEdit::Deadline(text)))))
                         .into(),
-                ),
-                field_row(
-                    "When",
-                    CheckBox::new()
-                        .is_checked(fields.at_turn_end)
-                        .automation_name(format!("Run the policy check at turn end in {name}"))
-                        .on_is_checked_changed(crate::views::check_changes(
-                            context.callback(|on: bool| edit(PolicyEdit::AtTurnEnd(on))),
-                        ))
-                        .content(controls::body("Run the check when a turn ends")).into(),
                 ),
                 field_row(
                     "Timeout retry",

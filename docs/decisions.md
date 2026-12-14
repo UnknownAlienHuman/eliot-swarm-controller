@@ -12,10 +12,10 @@ owning specs; do not reproduce them in every page. Existing IDs remain stable fo
 | D-03 | Start with per-Agent plugins. Shared services come only with demonstrated session/environment/stop isolation. | [Plugin protocol](spec/plugin-protocol.md) |
 | D-04 | One SQLite WAL database, one writer, ordinary numbered migrations. | No database server, schema hashes or event-sourcing framework. |
 | D-05 | Persist bounded facts; stream deltas/stats ephemerally. | Native transcripts retain full output. |
-| D-06 | No Task/Issue/review/acceptance engine; actions are ordinary commands. | [Automation](spec/automation.md#actions-are-commands) |
+| ~~D-06~~ superseded | Managed work uses Tasks. | [Task controller](swarm/implementation/task-controller.md) |
 | D-07 | Current-user IPC plus automatically supplied scoped identity. | Missing managed credentials must not accidentally become owner; not hostile-same-user isolation. [API](spec/api.md#transport-and-principal-identity) |
 | D-08 | Agent control is self/tree/project; project rules remain project-scoped. | No policy editions or authority handover platform. |
-| D-09 | At most one native and one Eliot Goal, independent. | Native autonomy plus explicit bounded continuation. |
+| ~~D-09~~ superseded | A managed Goal is admitted as a Task. Existing Agent Goals are read-only. | [Managed launches](swarm/implementation/task-controller.md) |
 | D-10 | Rule edits keep current and at most one retiring definition at high-water H. | Do not reinterpret backlog or add an activation hierarchy. [Automation](spec/automation.md#event-cursor-and-compact-definition-handoff) |
 | D-11 | `who` combines Git, current Agent edits and advisory claims. | Git does not identify every writer of uncommitted shared bytes. |
 | ~~D-12~~ отменено v2.6 | Claims are advisory, never file locks. | Unrestricted native shells are not sandboxed by Eliot. |
@@ -25,7 +25,7 @@ owning specs; do not reproduce them in every page. Existing IDs remain stable fo
 | D-16 | Docs in English; original owner statement remains verbatim Russian. | Later explicit owner clarifications can change delivery order without rewriting the historical quote. |
 | D-17 | Report versions; negotiate actual available fields/capabilities. | Version equality alone is not semantic compatibility. |
 | ~~D-18~~ отменено v2.6 | Early stdio sessions are owned; service continuity is a later concrete feature. | No detached ambiguous process lifetime. |
-| D-19 | On-idle Eliot Goal waits for an active native Goal. | Avoid two accidental continuation loops. |
+| ~~D-19~~ superseded | Agent idle events do not drive Goal rounds. | [Historical Agent Goals](spec/automation.md#historical-agent-goals) |
 | D-20 | Ready controls bypass future queued sends, not unknown-input fences. | Exact interrupt/reply/readback remains available while uncertain turn-producing work is held. |
 | ~~D-21~~ отменено v2.6 | Named profile/account/proxy capacity and holds survive restart. | No second probe or overbooking behind an uncertain launch. |
 | D-22 | One stable Agent and one monotonic generation fence. | Old messages/handles cannot change replacement work; no binding-revision hierarchy. [Core](spec/core.md#generation-fence) |

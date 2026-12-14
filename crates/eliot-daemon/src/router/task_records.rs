@@ -1577,7 +1577,7 @@ impl Router {
                 .await?;
         }
         if verification_rejection.is_none() {
-            verification_rejection = super::goal_scope::task_result_finding(
+            verification_rejection = super::task_scope::task_result_finding(
                 &pinned.paths,
                 &definition.scope,
                 project.policy.as_ref(),
@@ -1742,7 +1742,7 @@ impl Router {
             })?;
         let verification_rejection = newer_main
             .or_else(|| {
-                super::goal_scope::task_result_finding(
+                super::task_scope::task_result_finding(
                     &workspace.paths,
                     &definition.scope,
                     project.policy.as_ref(),

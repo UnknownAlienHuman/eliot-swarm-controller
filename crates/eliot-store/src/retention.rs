@@ -1024,17 +1024,6 @@ fn event_prune_end(
         end = pinned - 1;
         blocker = Some("source");
     }
-    let first_project_check: Option<i64> = tx
-        .query_row(
-            "SELECT MIN(completion_seq) FROM project_check_obligations WHERE state != 'settled'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if let Some(pinned) = first_project_check.filter(|pinned| *pinned - 1 < end) {
-        end = pinned - 1;
-        blocker = Some("project_check_obligation");
-    }
     // Older read-only Stores may not have a Task done cursor yet.
     let has_task_checks: bool = db!(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='check_runs' AND type='table')",
@@ -1364,7 +1353,7 @@ pub(super) fn prune_write_select(
                        THEN json_extract(writes.result,'$.deliveries[0].delivery_id') END)
                ))
                AND NOT (method = 'goal.round'
-                        AND json_extract(result, '$.outcome') IS json_extract(:running_goal, '$'))
+                        AND json_extract(result, '$.outcome') IS 'Running')
                AND NOT (method = 'agent.delete'
                         AND json_extract(result,'$.__eliot_agent_delete.state') IS 'pending')
                AND NOT (method = 'cleanup.apply' AND (
@@ -1432,8 +1421,7 @@ mod legacy_restore_receipt_tests {
             db.prepare(&sql)
                 .unwrap()
                 .query_map(
-                    rusqlite::named_params! {":write_cutoff": 1, ":write_limit": 10,
-                    ":running_goal": goals::goal_round_running_outcome_json().unwrap()},
+                    rusqlite::named_params! {":write_cutoff": 1, ":write_limit": 10},
                     |row| row.get::<_, String>(0),
                 )
                 .unwrap()

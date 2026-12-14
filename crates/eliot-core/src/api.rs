@@ -160,17 +160,13 @@ pub use update_health::{
 };
 
 pub use goals::{
-    CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource,
-    GoalCheckDeadlineStatus, GoalClearRequest, GoalCostLimit, GoalCounters, GoalDefinition,
-    GoalEscalation, GoalGetRequest, GoalMarkerState, GoalMode, GoalPauseRequest, GoalResumeRequest,
-    GoalRetirementStatus, GoalRetirementStatusRequest, GoalRoundCloseRequest,
-    GoalRoundCloseResponse, GoalRoundEvent, GoalRoundEventOutcome, GoalRoundMarker,
-    GoalRoundOutcome, GoalRoundRequest, GoalRoundResponse, GoalScopeBase, GoalScopeCheckFile,
-    GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart, GoalSetRequest, GoalStatus,
-    GoalView, MAX_GOAL_CADENCE_MS, MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS,
-    MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_LIMIT,
-    MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_GLOBS, MAX_GOAL_TEXT_BYTES, MIN_GOAL_CADENCE_MS,
-    MIN_GOAL_CHECK_TIMEOUT_MS, UNSUCCESSFUL_TURN_NO_WORK, UNSUCCESSFUL_TURN_WORK_UNVERIFIED,
+    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource, GoalCheckDeadlineStatus, GoalCostLimit,
+    GoalCounters, GoalDefinition, GoalEscalation, GoalGetRequest, GoalMarkerState, GoalMode,
+    GoalRoundMarker, GoalScopeBase, GoalScopeCheckFile, GoalScopeCheckIdentity,
+    GoalScopeCheckResolution, GoalScopeStart, GoalStatus, GoalView, MAX_GOAL_CADENCE_MS,
+    MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS, MAX_GOAL_CHECK_DEADLINE_STATUS,
+    MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_LIMIT, MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_GLOBS,
+    MAX_GOAL_TEXT_BYTES, MIN_GOAL_CADENCE_MS, MIN_GOAL_CHECK_TIMEOUT_MS,
 };
 pub use handoff::{
     CommandCancelRequest, CommandCancelResponse, HandoffRequest, HandoffResponse,

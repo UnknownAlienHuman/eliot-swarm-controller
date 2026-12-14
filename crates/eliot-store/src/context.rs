@@ -28,7 +28,6 @@ const CONTEXT_ITEMS_ARG: &str = "context_items";
 
 const MAX_CONTEXT_QUERY_ROWS: usize = 32;
 const MAX_CONTEXT_QUERY_BYTES: usize = MAX_FRAME_BYTES;
-const PROJECT_CHECK_PRINCIPAL: &str = "project_check";
 const OUTSIDE_WORKTREE_NOTE_KIND: &str = "outside_worktree";
 
 pub(super) const UNDISPATCHED_SWARM_NOTE_SQL: &str = undispatched_swarm_note_sql!();
@@ -282,110 +281,6 @@ impl Store {
 
     pub fn render_injection(&self, command: &Command, text: &str) -> Result<String> {
         render_injection(&self.connection, command, text)
-    }
-
-    /// Replace one unclaimed project diagnostic. The live Agent row chooses
-    /// the consumer in the transaction that admits the context.
-    pub fn project_check_context(
-        &mut self,
-        target: &str,
-        generation: i64,
-        failure: Option<String>,
-        fast_check: Option<(i64, i32)>,
-        now: i64,
-    ) -> Result<Change<Option<String>>> {
-        self.ensure_writer_healthy()?;
-        let result = self.project_check_context_inner(target, generation, failure, fast_check, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn project_check_context_inner(
-        &mut self,
-        target: &str,
-        generation: i64,
-        failure: Option<String>,
-        fast_check: Option<(i64, i32)>,
-        now: i64,
-    ) -> Result<Change<Option<String>>> {
-        let agent_num = parse_agent_id(target)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let mut events = Vec::new();
-        let mut value = None;
-        if let Some(agent) = load_agent_by_num(&tx, agent_num)?
-            && agent.generation == generation
-            && !agent.is_terminal()
-        {
-            if let Some((edit_seq, exit_code)) = fast_check {
-                events.push(insert_daemon_event(
-                    &tx,
-                    now,
-                    "project.check.finished",
-                    "project",
-                    Some(agent_num),
-                    Some(generation),
-                    json!({"edit_seq": edit_seq, "exit_code": exit_code}),
-                )?);
-            }
-            let previous: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM commands INDEXED BY commands_target
-                     WHERE target = ?1 AND generation = ?2 AND principal = ?3
-                       AND verb = 'inject' AND state IN ('accepted', 'queued') LIMIT 1",
-                    params![agent_num, generation, PROJECT_CHECK_PRINCIPAL],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            if let Some(id) = previous {
-                let command = load_command_record(&tx, &id)?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "project check context disappeared",
-                    )
-                })?;
-                settle_pending_context_refusal(
-                    &tx,
-                    &command,
-                    agent_num,
-                    generation,
-                    ("project_check_superseded", None),
-                    now,
-                    &mut events,
-                )?;
-            }
-            if let Some(text) = failure {
-                let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "inject");
-                request.target = Some(target.to_owned());
-                request.expected_generation = Some(generation);
-                request.args = serde_json::to_value(InjectArgs {
-                    text,
-                    point: InjectPoint::Soonest,
-                    expires_at_ms: agent
-                        .active_turn
-                        .as_ref()
-                        .map(|_| now.saturating_add(600_000)),
-                })
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "project check context could not be encoded",
-                    )
-                })?;
-                let digest = canonical::digest(&admission::command_semantic_payload(
-                    &request,
-                    request.args.clone(),
-                )?)?;
-                let event = admit_tx(&tx, PROJECT_CHECK_PRINCIPAL, &request, &digest, now, None)?;
-                value = (event.data["application_point"] == "active_turn").then_some(request.id);
-                events.push(event);
-            }
-        }
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(Change { value, events })
     }
 
     /// Reserve a fact note once for the captured turn. Lifecycle notes without

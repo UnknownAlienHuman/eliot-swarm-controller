@@ -363,7 +363,7 @@ An open call can become a background task after a successful terminal. It is dec
 `tool.started`. Its later native completion commits `tool.background_ended` for
 the original turn. Swarm does not add a second wake for its process tree.
 A successful terminal with a tracked background call reports
-`native_followup_pending`, so an Eliot Goal waits for the native follow-up.
+`native_followup_pending` to record the pending native follow-up.
 Each background completion reports whether tracked tasks remain. Failed,
 cancelled and unconfirmed turns close their open calls with unknown tool outcomes.
 

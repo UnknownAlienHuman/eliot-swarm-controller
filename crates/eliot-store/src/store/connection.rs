@@ -276,9 +276,6 @@ pub struct Store {
     pub(crate) retention_processes_cursor: Option<(i64, i64)>,
     /// Keyset cursor for bounded scans of legacy unread advisory mail.
     pub(crate) retention_attention_advisory_cursor: Option<(i64, i64)>,
-    /// Opaque owner of this handle's Goal round markers. A `running` marker
-    /// from another holder is a crashed round: it reads as `unknown`.
-    pub(crate) goal_holder: String,
     pub(crate) hierarchy_limits: core::api::HierarchyLimits,
     pub(crate) startup_recovery: Option<capacity::StartupRecovery>,
     pub(crate) capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
@@ -355,7 +352,6 @@ impl Store {
             retention_commands_cursor: None,
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
-            goal_holder: String::new(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
             capacity_policy: None,
@@ -465,7 +461,6 @@ impl Store {
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
             git_observed_at: BTreeMap::new(),
-            goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
             capacity_policy: None,

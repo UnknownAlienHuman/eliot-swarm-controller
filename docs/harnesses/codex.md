@@ -455,16 +455,6 @@ required. Keep the model choice in the profile, outside core types and tests.
 For scheduled Tasks and event-triggered Tasks or messages, use the
 [accepted trigger configuration](../swarm/implementation/config.md#триггеры-расписание-и-события).
 
-### Bounded Eliot-mode Goal
-
-```powershell
-& $swarm --data-dir $dataDir goal set $agent --text "Make the changed package build." --max-rounds 5 --check cargo build --locked -p eliot-daemon --all-targets
-```
-
-The daemon rounds automatically on the next idle event. Use a check that exits 0
-exactly when the goal holds and says why it failed: both its stdout and stderr
-reach the next continuation. Verify with `goal show $agent`.
-
 ## Identity, transport and ownership
 
 Native subject is `(canonical Codex store/account scope, exact thread id)`. The native
@@ -838,8 +828,7 @@ OpenCodex is added as a named provider route in L3, initially attached to an own
 service. Do not edit owner global Codex config. Keep client/admin credentials separate
 and report only routing facts that native/readback or a real request demonstrates.
 
-Add native Goals with L4 automation, exact native children with L5 hierarchy, and
-other native controls only when selected. Hook lifecycle
+Managed work uses Swarm Tasks. Hook lifecycle
 must not duplicate the already-authoritative stream. Unknown request types receive a
 typed error, never an invented default reply.
 

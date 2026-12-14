@@ -214,7 +214,6 @@ pub(crate) struct PatchRead {
     pub root: PathBuf,
     pub base: Option<String>,
     pub head: Option<String>,
-    /// The worktree fingerprint from the same status/content snapshot, when requested.
     pub diff: String,
     pub untracked: Vec<String>,
     /// False when the diff exceeded the read bound and was left out.
@@ -226,10 +225,6 @@ pub(crate) struct ScopeState {
     pub root: PathBuf,
     pub head: Option<String>,
     pub changed: BTreeSet<String>,
-}
-
-pub(crate) struct WorkObservation {
-    pub(crate) fingerprint: Result<String>,
 }
 
 struct Status {
@@ -1067,32 +1062,6 @@ impl GitProbe {
         Ok(())
     }
 
-    /// Take a fresh, stable Git snapshot and derive the shared event facts.
-    pub(crate) async fn capture_worktree(
-        &self,
-        workspace: &str,
-        base_oid: &str,
-        now: i64,
-    ) -> Result<WorktreeCapture> {
-        if !is_git_oid(base_oid) {
-            return Err(unavailable("workspace base is unavailable"));
-        }
-        let snapshot = self
-            .probe(workspace, None, Some(base_oid), &[], now)
-            .await?;
-        let capture = worktree_capture_from_snapshot(&snapshot)?;
-        if self.work_fingerprint(workspace).await? != capture.fingerprint {
-            return Err(unavailable("workspace changed during completion capture"));
-        }
-        Ok(capture)
-    }
-    /// A Goal's no-progress fingerprint, read now: HEAD and the monitor's
-    /// content `dirty_digest` over the dirty set. A read past the monitor's
-    /// caps or of a workspace that is not an exact Git root fails.
-    pub(crate) async fn work_fingerprint(&self, workspace: &str) -> Result<String> {
-        self.work_observation(workspace).await?.fingerprint
-    }
-
     /// Capture the Task detector's F component from the bounded Git pipeline.
     ///
     /// The digest includes only the HEAD tree identity and the dirty-content
@@ -1146,20 +1115,6 @@ impl GitProbe {
             ));
         }
         Ok(Some(work_fingerprint_from_parts(Some(tree), &dirty_digest)))
-    }
-
-    /// A failed content digest leaves the successful status facts available.
-    pub(crate) async fn work_observation(&self, workspace: &str) -> Result<WorkObservation> {
-        let root = canonical_root(workspace)?;
-        let deadline = Instant::now() + PROBE_TIME;
-        let overrides = self.safe_overrides(&root, deadline).await?;
-        self.require_exact_root(&root, &overrides, deadline).await?;
-        let (status, dirty_result) = self
-            .bounded_status_dirty(&root, &overrides, deadline, false)
-            .await?;
-        let fingerprint = dirty_result
-            .map(|dirty_digest| work_fingerprint_from_parts(status.head.as_deref(), &dirty_digest));
-        Ok(WorkObservation { fingerprint })
     }
 
     async fn bounded_status_dirty(
@@ -2723,19 +2678,6 @@ fn require_git_success(code: i32, message: &str) -> Result<()> {
     Ok(())
 }
 
-/// A fingerprint failure that must stay pending and retried instead of
-/// refused: the content walk ran out of time, or a status capture hit the
-/// shared observation deadline. Genuine read failures stay refused.
-pub(crate) fn is_fingerprint_deadline_exceeded(error: &Error) -> bool {
-    error.code == ErrorCode::Unavailable
-        && matches!(
-            error.message.as_str(),
-            "workspace content digest: deadline_elapsed"
-                | "Git observation deadline elapsed"
-                | "Git observation timed out"
-        )
-}
-
 fn dirty_worktree_digest(
     root: &Path,
     dirty: &[GitPathStatus],
@@ -2889,64 +2831,6 @@ fn hash_dirty_entry(hasher: &mut Sha256, entry: &GitPathStatus) {
     if let Some(original) = &entry.original_path {
         hash_digest_part(hasher, original.as_bytes());
     }
-}
-
-pub(crate) fn work_fingerprint_from_snapshot(snapshot: &GitSnapshot) -> Result<String> {
-    let dirty_digest = snapshot
-        .work
-        .as_ref()
-        .and_then(|work| work.dirty_digest.as_deref())
-        .ok_or_else(|| unavailable("workspace dirty fingerprint is unavailable"))?;
-    Ok(work_fingerprint_from_parts(
-        snapshot.head.as_deref(),
-        dirty_digest,
-    ))
-}
-
-/// Worktree identity and bounded diff size for one complete probe against its
-/// frozen base. Missing Git coverage is an error, never a zero-sized change.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorktreeCapture {
-    pub base: String,
-    pub fingerprint: String,
-    pub files: u64,
-    pub lines: u64,
-}
-
-pub(crate) fn worktree_capture_from_snapshot(snapshot: &GitSnapshot) -> Result<WorktreeCapture> {
-    if !snapshot.complete
-        || !snapshot.base_complete
-        || snapshot
-            .base_oid
-            .as_deref()
-            .is_none_or(|base| !is_git_oid(base))
-    {
-        return Err(unavailable(
-            "workspace change size is not complete against its base",
-        ));
-    }
-    let work = snapshot
-        .work
-        .as_ref()
-        .filter(|work| work.available)
-        .ok_or_else(|| unavailable("workspace change size is unavailable"))?;
-    let (Some(files), Some(insertions), Some(deletions)) =
-        (work.files_changed, work.insertions, work.deletions)
-    else {
-        return Err(unavailable("workspace change size is incomplete"));
-    };
-    let lines = insertions
-        .checked_add(deletions)
-        .ok_or_else(|| unavailable("workspace change size exceeds its counter bound"))?;
-    Ok(WorktreeCapture {
-        base: snapshot
-            .base_oid
-            .clone()
-            .ok_or_else(|| unavailable("workspace base is unavailable"))?,
-        fingerprint: work_fingerprint_from_snapshot(snapshot)?,
-        files,
-        lines,
-    })
 }
 
 fn work_fingerprint_from_parts(head: Option<&str>, dirty_digest: &str) -> String {

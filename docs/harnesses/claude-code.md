@@ -276,7 +276,7 @@ and an exact native result can resolve the outcome.
 | answer | unsupported: the AskUserQuestion shape on the installed CLI is unverified |
 | compact | idle session writes native `/compact`, tracks its echo/terminal in memory without starting a turn, and waits for a fresh exact `compact_boundary`; applied only with the boundary receipt, no boundary before the deadline stays unknown, mid-turn or concurrent compact refuses with the existing error |
 | configure | Live model selector through the streaming `set_model` control request ([Agent SDK configuration](https://code.claude.com/docs/en/agent-sdk/configuration#change-configuration-mid-session)). Active turns, pending input and native background continuation refuse before the setter. The plugin checks live permission mode before and after the setter. In `auto`, a matching catalogue entry must advertise auto support. If the list omits the selector, the native setter decides and the result carries the catalogue diagnostic. A successful configure commits the accepted selector for subsequent turns and resume. The serving model and its verification come from the next bound, main-thread assistant record (`message.completed` or `turn.model_observed`). A correlated validation refusal includes its reason. Lost or ambiguous replies stay unknown. Effort is launch-only (`--effort`). |
-| goal | no native goal mechanism; goal selection stays in Eliot |
+| goal | Managed work uses Swarm Tasks. The adapter has no Goal controls. |
 
 Busy stop first sends the native `interrupt` control once for its captured exact
 active turn and waits up to the core stop interrupt bound. The exact

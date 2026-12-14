@@ -524,12 +524,8 @@ receipt defined by the [Store migrations](../../crates/eliot-store/src/schema.rs
 The writer checks both command/write namespaces. Later linked inputs, selectors and
 rule actions have bounded derived ids. No general receipt/floor framework.
 
-Legacy Agent Goal writes retain their original binding in `writes`. Exact
-retries read the original response or sanitized error. A Goal round reply
-retains both its original mutation ID and any distinct continuation command
-ID. The Task controller admits new managed work. See [Goal
-readback](automation.md#historical-agent-goals) and the
-[Goal request and response types](../../crates/eliot-core/src/api/goals.rs).
+The Task controller admits managed work. Desktop history can read retained
+Agent Goal records through `goal.get`.
 
 ## Methods
 
@@ -576,9 +572,7 @@ readback](automation.md#historical-agent-goals) and the
 | `chat.group` | Owner-only revisioned grouping from one exact retained turn using ordered literal rules. See [Chat organization](#chat-organization). |
 | `project.discover` | owner-only opened Git checkout registration through the settings writer; non-Git paths return no project |
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
-| `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
-| `goal.retirement_status` | Owner read of the Store evidence that permits retirement of the legacy Agent Goal driver. |
-| `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
+| `goal.get` | Desktop history read of retained historical Agent Goal records. |
 | `provider.holds/clear_hold` | owner-only provider hold readback and constrained correction |
 | `events.bounds/read/subscribe` | journal bounds, persisted replay and bounded live delivery |
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |
@@ -852,7 +846,7 @@ event and context response.
 | Command, turn and result queries | [reads.rs](../../crates/eliot-core/src/api/reads.rs) |
 | Command and turn owner resolution | [resolutions.rs](../../crates/eliot-core/src/api/resolutions.rs) |
 | Command submission and shutdown | [mutations.rs](../../crates/eliot-core/src/api/mutations.rs) and [Core `SubmitCommand`](../../crates/eliot-core/src/lib.rs) |
-| Goal definitions, views and rounds | [goals.rs](../../crates/eliot-core/src/api/goals.rs) |
+| Managed launch parameters and read-only Agent Goal history | [goals.rs](../../crates/eliot-core/src/api/goals.rs) |
 | Discovery/history queries and pages | [native_requests.rs](../../crates/eliot-core/src/api/native_requests.rs), [native_pages.rs](../../crates/eliot-core/src/api/native_pages.rs) |
 | Mail, variable, claim and `who` requests, deliveries and pages | [coordination.rs](../../crates/eliot-core/src/api/coordination.rs) |
 | Event queries, filters and pages | [api.rs](../../crates/eliot-core/src/api.rs) |
@@ -933,7 +927,7 @@ Owner Stop requested after the failure supersedes it. The Stop must prove
 owned exit and reader drain for the same generation. The item shows the exact
 latest failure and its receipt. The Owner can still inspect an Agent and
 its latest failed Resume through `agent.get`, and inspect each exact command
-receipt. Open requests and ordinary Goal items require a current subject.
+receipt. Open requests require a current subject.
 Work-at-risk and unknown outcomes have their own items. The
 [handoff contract](coordination.md#agent-switch-implemented) governs when a
 handoff has an independent decision in the inbox.
@@ -1063,7 +1057,7 @@ An unregistered worker runs under the same supervision, logs a registration miss
 and reports `registration_missing: true` alongside its runtime health. The
 status view holds up to 32 worker rows. `starting` means spawned but not yet past the
 task startup boundary; `running` means alive after that boundary and does not prove
-rule/timer/goal delivery; `stopped` means the task exited without error (including
+delivery of scheduled work. `stopped` means the task exited without error (including
 shutdown); `failed` carries a bounded code and a redacted failure summary.
 The summary remains visible on recovery, and `restart_count` counts restarts
 scheduled during this daemon run.
@@ -1563,7 +1557,7 @@ same ID. Previously accepted Agent launches retain their exact receipts.
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
 override individual defaults, while other principals may only tighten an applied
 policy. `args.no_policy` is a nonblank reason of at most 256 bytes without control
-or invisible format characters. It skips both the policy Goal and the fast check and
+or invisible format characters. It skips inherited project policy and
 records `project.policy.opted_out` with the reason. Private chats have no registered
 execution project or policy. A same-project switch retains the opt-out reason.
 Ordinary launch arguments reach direct and queued admission. Executable check
@@ -2028,8 +2022,8 @@ carries the current provider hold as a `provider_hold` step (origin `provider`)
 when the Store marks it as the wait reason for the active turn, and any
 automatic-restart fence as a `restart` step (origin `swarm`) with the exact
 `swarm resume` retry; neither step shadows a classified command, turn or loss
-origin. A blocked goal outranks the generic command and turn fallbacks as the
-reason.
+origin. A retained blocked Goal can explain an older Agent's status when more
+specific command and turn evidence is unavailable.
 For a queued SEND, `swarm why COMMAND_ID` reports the retained command or turn
 that closes its send gate, including an unknown compaction's command ID and
 verb. The corresponding Owner inbox item identifies the queued inputs waiting
@@ -2084,14 +2078,8 @@ When the reply exceeds the encoded event budget, the retained suffix starts
 with `[... truncated ...]`. Status, exact command/turn binding and any
 structured provider restriction remain authoritative. `Turn.final_text = None`
 means the public final text is unavailable. Full native text remains private history.
-`turn.completed` can carry `data.worktree` when the Agent's project has a configured
-policy check. The data includes the SHA-256
-`fingerprint`, the exact `base` commit, changed `files`, and changed `lines`
-(insertions plus deletions).
-Unavailable worktree observations do not supply a fingerprint or change totals.
-The event carries the check requirement as `data.project_check` (`required` or `off`),
-not the check result; a passing check arrives as the separate
-`project.worktree.check.passed` fact bound to the same worktree and author turn.
+Ordinary Agent turn completions do not request project checks. Managed check
+results belong to the Task's CheckRun records.
 `Turn.usage = None` means native token usage is unavailable. A present usage
 carries nullable token members with `scope`/`message_id` attribution when the harness
 reports it; null attribution means the native scope is unknown. Message scope is never
@@ -2238,7 +2226,7 @@ while the turn keeps its native outcome. An uncertain direct-RPC steer still mas
 
 Transport/inbox admission is not send applied. Bind input to an exact native turn, then
 track its result independently. Unassociated dispatched/unknown input blocks later
-send/configure/Goal continuation; active/unknown turn blocks next turn; unknown transition
+sends and configuration changes. An active or unknown turn blocks the next turn. An unknown transition
 blocks further takeover. Exact stop/interrupt/request replies/readback remain available.
 
 The one active-turn exception is a [self-started native turn](core.md#self-started-native-turns)
@@ -2266,7 +2254,7 @@ sees the rejection and can resend with `send`. It settles `unknown` only if a cl
 write outcome is unconfirmed, without replaying or moving to `next_input`.
 
 A dispatched or unknown `configure` also holds the settings lane: do not dispatch a
-later configure, new input or native/Eliot Goal start/resume until its exact outcome and
+later configure or new input until its exact outcome and
 effective settings are read back or explicitly resolved. Timeout does not release this
 hold, even when the observed Agent state is idle. Admission order decides both
 directions of the lane: an earlier-admitted send passes a later configure, and
@@ -2570,8 +2558,8 @@ workspace/worktree/base overrides still use normal launch validation. The route
 preserves A's project authorization scope for handoff. The new Agent records the
 registration resolved from its workspace. No launch prompt or parent override is accepted.
 
-Switching into a different Project with a Goal check returns `unsupported`
-before the source Stop.
+Switching into a different Project with a check requirement returns
+`unsupported` before the source Stop.
 Create a Task in that Project for checked work.
 
 A switch reusing its source's preset carries each frozen launch override into
@@ -2652,14 +2640,14 @@ to a single server wait.
 
 Each visible settled child Agent result (`succeeded`, `failed` or `interrupted`) also carries
 the shared bounded `ChildRunFacts` DTO: generation-attributed edit paths and their
-timestamps, workspace line counts, recent commit ids, the exact-generation last Goal
-check exit code/time, and whether any workspace change is outside the Agent's active
+timestamps, workspace line counts, recent commit IDs, any historical Goal check
+exit code and time for that generation, and whether a change is outside the Agent's active
 claims. The CLI carries these fields through the same `WaitEntryResult`. Facts are
 collected only for child waits and after the final wait snapshot, once per Agent
 generation, so long polls do not repeat Git reads. Shared workspace Git paths, line
 counts and commits remain unobserved; they are attached only when that workspace has
 exactly one non-terminal Agent binding and it is the target generation. On shared
-workspaces, only generation-attributed edit hints and the Goal check are reported;
+workspaces, only generation-attributed edit hints are reported;
 an edit hint outside an active claim may set `outside_claims` to `true`, while no
 mismatch does not prove `false`. No active claims leaves `outside_claims` unobserved.
 Missing/stale targets and partial Git, history or claim evidence also remain
@@ -2731,7 +2719,7 @@ Capture generation at call start. `turn --after-command ID` follows that input's
 association/result; the retained turn row keeps its starting SEND command binding after
 the `turn.started` event ages out. Without an id, capture the current turn or the first
 after the call high-water. `idle` requires no open input/turn/transition or unresolved settings gate.
-`stopped` means terminal; `goal` captures its revision. Replacement returns
+`stopped` means terminal. Replacement returns
 `stale_generation`; timeout never cancels admitted work. Several native inputs may
 legitimately share one turn result.
 
@@ -3851,7 +3839,7 @@ The legacy `--agent` options for `usage`, `heavy`, mail show/ack, and
 claim set/list/release remain accepted. Command resolution accepts legacy
 `--as applied|failed` alongside the canonical `--status` form.
 The default presentation is concise human-readable output for status, Agent,
-command, project, Goal and timer details, rule/timer lists, daemon update, Store
+command, project and timer details, rule/timer lists, daemon update, Store
 compaction and stop settlement. `--json` keeps each command's existing response
 shape and prints it as compact JSON. `result` starts with the newest retained
 final answer and includes its turn status. Scripts and agents parsing `show`
@@ -3930,11 +3918,6 @@ swarm project list | show ID | overview [--project P] [--after C]
 swarm project assignment get PROJECT | usage PROJECT [--epoch E] [--after A] | release PROJECT --epoch E
 swarm project budget PROJECT --revision REV [...] | transfer PROJECT --revision REV (begin|launch|commit|cancel) ...
 swarm triggers get | edit FILE | --inline TOML --expected-rev REV | folder-intake TRIGGER --expected-rev REV [--include BRIEF]
-swarm goal set A --text TEXT [--check CMD [ARGS...]] [--mode eliot|native] [--check-cwd PATH] [--check-timeout-ms MS] [--check-timeout-retry-safe] [--max-turns N] [--max-rounds N] [--max-without-progress N] [--cadence-ms MS] [--scope GLOB]... [--check-input GLOB]... [--max-cost AMOUNT --cost-unit UNIT] [--escalate-model M] [--escalate-effort E] [--escalate-reason TEXT]
-swarm goal show|pause|clear|resume A [--mode eliot|native] [--reason R]
-swarm goal round [A] (--idle-seq SEQ | --slot N) [--mode eliot|native]
-swarm goal round close A --round KEY [--generation N] [--revision N]
-swarm goal retirement-status
 swarm discover --profile P [--harness H] [--scope S] [--after C] [--archived] [--limit N]
 swarm attach --profile P --harness H --scope S --ref R [--project LABEL]
 swarm history A [--generation N] --view subject|turns|items [--source native|rollout] [--turn-id ID] [--after C] [--limit N]
@@ -3964,7 +3947,7 @@ The CLI does not expose `fork`, `background`, `plugin-test` or `hook` yet.
 `cmd cancel` implements only undispatched handoff-input withdrawal. `cmd show`,
 `cmd children`, `cmd resolve`, and `turn resolve` are available; `turn show`
 remains unavailable. `swarm wait` implements only the frozen `--all`/`--any` set form
-above; single-target `--for turn|idle|stopped|goal` forms remain future (`agent.wait`).
+above.
 Command and turn resolution use `--status`. A completed command maps to the
 stored `applied` outcome.
 

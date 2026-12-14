@@ -48,61 +48,35 @@ fleet-wide and longer-running qualification remains in L7.
 
 ## Agent automation quality (2026-11-20)
 
-Swarm takes the mechanical part of managing Agents: delivering the needed
-facts, bounding actions, waiting, checking result and change scope, stopping
-blind repeats and accounting cost. Agents keep the engineering work. Each item
-extends an existing owner (Goal, assignment, handoff, routing, usage); no task
-engine, second scheduler or critic loop.
+The entries below describe earlier milestones. The [Task controller](swarm/implementation/task-controller.md)
+now owns managed work. Ordinary Agent edits and turn completions do not
+trigger formatting, checks, review or continuation.
 
-- [x] **A1 Useful check feedback.** A Goal check's stdout and stderr both reach
-      the bounded observation and continuation, each labelled with its own
-      completeness; the continuation marks it as diagnostic data and never asks
-      for a rerun to read the log. The no-progress digest covers both streams
-      and counts only fully captured output; exit and unknown are unchanged.
+- [x] **A1 Check feedback.** The former Agent Goal driver recorded bounded
+      diagnostics. Managed checks now record results against the Task's CheckRun.
 - [x] **A2 Exact brief and required sources.** The launch/send brief carries the
       result, required reading, write area, explicit limits and the check; named
       sources are delivered with path and version or their absence is explicit;
       the Git task record preserves the original input and ordered Owner
       corrections across continuation. Briefs expose omitted inputs and reserve
       the mandatory task and source budget before a switch dispatches.
-- [x] **A3 Change scope and checker trust.** A Goal's `scope` and
-      `check_inputs` get a starting point at `set`, or after workspace setup
-      and before first input when installed by launch; each round the daemon,
-      outside the writable checkout, compares the change with it. A change
-      outside `scope` blocks without a check or continuation; a pass after a
-      check input changed, or with the change set unverified, blocks for a
-      separate review instead of completing.
-- [x] **A4 Assignment owns completion.** A brief-queue assignment declares one
-      turn or Goal-owned work before dispatch; Goal-owned work retires on the
-      Goal's terminal state, not on the first `turn.completed`.
-- [x] **A5 Honest no-progress.** The Goal fingerprint is a fresh read of the
-      round's workspace before the check: HEAD plus the Git monitor's content
-      `dirty_digest`; a failed or capped read never extends the no-progress
-      streak.
+- [x] **A3–A5 Scope, completion and progress.** The original Agent Goal
+      implementation was retired. Task verification checks the proposed result
+      against the frozen scope and protected check inputs. The Task controller
+      owns completion and progress decisions.
 - [x] **A6 Short handoff state.** The handoff brief carries Git, file-system
       and Store facts with the bound task, current limits and ordered Owner
       corrections. The successor continues from those facts and the files on disk.
-- [x] **A7 Goal cost budget.** `max_cost` budgets the native session cost
-      since the latest snapshot selected at `set` or a launch-zero baseline
-      in its verbatim unit;
-      incomplete, stale, mixed-unit, reset or decreasing data is
-      `cost_unverified` and blocks, never zero.
-- [x] **A8 Bounded escalation.** The second identical Goal failure in a row
-      gets one diagnosis continuation; an identical failure after it applies
-      the Goal's one Owner-authorized `escalation` (a model/effort `configure`
-      with its reason, admitted before the continuation); never a model ladder,
-      wider rights or a replayed unknown.
+- [x] **A7–A8 Cost and escalation.** Historical Agent Goals retain the cost
+      observations and escalation history recorded by the former driver.
 - [x] **A9 Flow control and review digest.** A manager's epoch-bound
       `project budget --pause` holds every new admission in its assignment
       scope until `--resume`; `agent.patch_digest` (files, packages, new
       dependencies, public interface, checker/lint changes, new suppressions)
       focuses the independent review.
-- [x] **A10 Goal audit and continuation (Owner decision 2026-11-26).** A blocked
-      Goal (`round_budget`, `turn_limit`, `no_progress`, `escalation_refused`)
-      gets a read-only audit turn on the `[routing]` role `audit`, then a handoff
-      in the same worktree with the audit text and a fresh budget, up to
-      `policy.budget.max_audits` cycles. Scope findings stay Owner stops.
-      Windows private stand 2026-11-26, Owner principal. Haiku `a4` blocked as
+- [x] **A10 Historical Goal audit (2026-11-26).** This private-stand
+      evidence predates the migration to Task review and analysis.
+      On Windows with the Owner principal, Haiku `a4` blocked as
       `round_budget` with `max_rounds=1` (event 193). OpenCode `a5` used
       `opencode/deepseek-v4.1-flash-free` with verified read-only permissions.
       Haiku `a7` took over in the same worktree (event 381) at revision 3 with
@@ -115,14 +89,12 @@ engine, second scheduler or critic loop.
       `Permission denied: external_directory` (event 255). An Owner pause
       admitted STOP for the auditor, and the STOP applied. Swarm SHA-256
       `62792d61b3a5e21c8f326210b34259736b4499bf8a90d9c782314d558079dda8`.
-      End-to-end continuation on this proof binary remains pending. The
+      Continuation qualification on that binary was incomplete. The
       OpenCode free provider reached quota, and the OpenRouter free route
       returned HTTP 429 during a fresh audit and its permitted provider probe.
-- [x] **A11 Default Goal objective (Owner decision 2026-11-26).** With no
-      policy or explicit Goal, the first linked input becomes the Goal
-      objective, carried in the task card and shown in the chat. The private
-      stand's `swarm show a2` identified its first input about the Quartz label
-      as the default Goal objective.
+- [x] **A11 Default objective (2026-11-26).** An ordinary chat can display
+      the first linked input as its objective without starting managed work.
+      The private stand's `swarm show a2` identified the Quartz label input.
 - [ ] **A12 Task card after every compaction.** Extends the checked
       "Worktree notes and task cards" item (manual compaction on OpenCode and
       Antigravity): the task card (brief, branch, Goal or first input) reaches
@@ -162,32 +134,24 @@ engine, second scheduler or critic loop.
       `fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa`
       and OpenCode
       `f3da11bf51ace25b86f52e20368d415451d200d6b48101d9f4e5d721b1d2020e`.
-- [x] **Project formatting and checks (#833, #811).** Swarm applies the project
-      formatter in the managed worktree and delivers a failed fast check in the
-      same OpenCode turn. The routing role installs the bounded project Goal.
-- [x] **Project launch policy (#868).** The registered project's defaults reach
-      ordinary launches, assigned managers, their children and timer launches.
-      A failed Goal check continues the Agent's work. Explicit opt-outs retain
-      their reason and appear in the project's 24-hour adoption count.
+- [x] **Project checks and launch policy (#833, #811, #868).** Automatic
+      formatting and checks on ordinary Agent edits were retired. An explicit
+      or inherited managed Goal goes through Task admission. Project policy
+      opt-outs retain their reason and appear in the project's adoption counts.
 - [x] **Swarm autonomy (#883).** Owner CLI and MCP report windowed Store counts
       with source coverage. A private Claude Haiku and OpenCode run contributed
       native and Swarm facts. The report read an upgraded Store with 600,000 events.
       The Owner inbox shows decisions waiting over 24 hours from the existing
-      projection. Turn-end reminders recognize fast project-check receipts and
-      exact completed native checks.
-      The age filter narrows the Owner inbox before paging. Checked review has
-      a recipe installer, the Owner can configure quota reserves per profile,
-      and Windows permission guards recognize executable
-      basenames and quoted paths.
+      projection. The age filter narrows the Owner inbox before paging.
+      Windows permission guards recognize executable basenames and quoted paths.
 - [x] **Child completion wakes by default (#883).** A new `child.run`
       returns its exact result if ready and registers the existing completion
       wake while the child is pending. A fresh self-registered completion can
       wake an eligible idle parent during the ordinary mail cooldown.
       Explicit bounded waits remain available.
-- [x] **Store-derived deadlines and attention (#873).** Three Claude Haiku
-      checks raised the project deadline. OpenCode's timed-out check passed on
-      one retry in the same Goal round. Doctor showed learned native and Git
-      quiet-gap thresholds, a cold-pair fallback, and explicit deadline priority.
+- [x] **Historical deadline observations (#873).** The pre-retirement run
+      recorded an OpenCode retry and learned quiet-gap thresholds. Current
+      Task checks use their accepted workflow and frozen policy deadline.
 - [x] **File wake (#833).** OpenCode arms a file condition, ends its turn and
       receives one follow-up when the file appears in its worktree.
 - [x] **Background-process wake (#879, #881, #883).** Claude Haiku started a
@@ -428,22 +392,14 @@ No second executor, workflow graph or acceptance engine.
       are connected through the recipes in [automation](spec/automation.md).
       Bounded `command.children` readback for retained expansions is connected
       through the same Router/CLI, and that target API is advertised.
-- [x] **L4.3 Goals/requests.** Eliot continuation/checks with turn and
-      no-progress limits run through explicit idle rounds, automatic `on_idle`
-      driving and explicit cadence slot rounds; cadence goals are manual-only
-      (no auto-fire) and the read-only workspace fingerprint feeds
-      no-progress while incomplete observations never prove it. Native mode
-      and cost limits stay unsupported as specified in
-      [automation](spec/automation.md). No check runs under the Store lock.
-      Neither a failed check nor a missing terminal fact authorizes replay.
-- [x] **L4.4 Recipes.** One timer, one event action and one bounded Goal using Codex.
-      No second harness is necessary to demonstrate these behaviors.
+- [x] **L4.3–L4.4 Historical automation.** The Agent Goal driver and its
+      recipes were retired. Desktop reads retained records through `goal.get`.
+      Use [Tasks](swarm/implementation/task-controller.md) for managed work.
 - [x] **L4.5 Rule editing and outcome branches.** Create, edit, enable, disable and
       delete rule files through the Owner API and CLI. A failed Run can launch a
       task, and its successful terminal turn can emit a notification.
-- [x] **L4.6 Worktree review and keyed rules (#874, #875).** A configured review
-      uses a passed project check and the author fingerprint, then inserts the
-      review for the manager. Script events drive rules with bounded keys and limits.
+- [x] **L4.6 Worktree review (#874, #875).** The earlier review recipe
+      was retired. Task review uses a frozen candidate and recorded checks.
 
 **Result:** the first harness can work unattended under explicit limits. Hook support
 is added only for a native decision not expressible by the already-working stream.
@@ -474,7 +430,7 @@ Read [coordination](spec/coordination.md). Use two Codex Agents initially.
       tree stop, old-manager rejection and individual return moves qualified on
       2026-11-15. [Handoff](spec/coordination.md#handoff) also designs task/Agent switch.
 - [x] **H2 Task handoff.** Atomic transfer to an existing Agent: selected queued SENDs,
-      bounded brief first, claims, paused Goal and children through ordinary commands.
+      bounded brief first, claims and children through ordinary commands.
       Failed/unknown brief holds successors for explicit Owner recovery, never resend.
       Qualified 2026-11-15: Codex Sol A to Antigravity Argon B, ordinary brief then
       transferred task, no-effect original cancellation, exact claim expiry preserved,
@@ -621,8 +577,7 @@ the connected product. Keep results in the PR/CI, not a permanent audit/readines
 - [x] Roll forward Claude managed MCP registration (#384, #385). A private
       11DFDFD5 run on Claude Code 2.1.330 and Haiku 5.5 wrote a version-1 project
       variable through MCP with the Agent as the Store-recorded writer.
-- [x] Unrunnable Goal checks settle with a typed reason and retained round events
-      expose check outcomes (#802).
+- [x] Historical round events retain earlier checker outcomes (#802).
 - [x] Daemon logs attribute errors and count command storms. `swarm status` and
       the startup log identify the executable directory, commit and hash (#806).
 - [x] Automatic stand artifact registration and expiry, and cleanup of stand-created
@@ -769,24 +724,19 @@ templates and compatibility layers are outside current work.
       reading position kept when an older page is built above, the
       history's boundary named at its top; §10.1 the decision panel for
       approvals (each grant its own button), questions (native radio
-      buttons, a numbered sequence), unknown outcomes (last read, Check
-      again, the technical ID under Details) and Goal blocked (reason,
-      budget used, the daemon's actions), read from `owner.inbox` by the
-      daemon's counts after the history loads, so a restart rebuilds the
+      buttons, a numbered sequence) and unknown outcomes (last read,
+      Check again, the technical ID under Details). The panel reads
+      `owner.inbox` after the history loads, so a restart rebuilds the
       Resolve card; a turn's end typed on its part, not told by its label.
     - [ ] **M2c Menus, Goal dialog, model picker, context.** §7.4 task and
       project menus dispatch by each action's stable MenuItem key, in the
       table's groups, with an often-needed action that cannot run now
       disabled with its reason and no unsupported feature shown; the
       header's "…" is the same task menu (Goal is the header's own
-      button). §18.1 one Goal ContentDialog from the header's Goal, the
-      open chat's composer (Owner decision 2026-11-26: a Goal by hand in the
-      chat; with none set, the first message shows as the objective; the
-      header shows audit cycles), the task menu's Goal… and Details › Goal…:
-      text, the check argv and
-      round/turn limits in their source units, Save/Pause/Resume/Clear by
-      the goal's status over the existing `goal.*` calls, errors in the
-      dialog, Save named and never the Enter default. §8.3 the model
+      button). §18.1 the open chat's Goal dialog shows the retained
+      objective, check and limits read-only. When no Goal is recorded,
+      the first message can supply the displayed objective. Only the
+      new Task launch dialog saves a Goal draft. §8.3 the model
       picker within the flyout's content width (no sideways scroll), rows
       with name, provider, effort and their own Ready/Quota unknown/On hold
       label, the current model's ID and effort ComboBox, Manage models in

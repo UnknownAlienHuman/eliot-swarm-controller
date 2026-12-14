@@ -431,9 +431,8 @@ Agent termination or custody release schedules a bounded cache-only pass
 through the same guarded plan and apply lane. The periodic sweep covers missed
 events and held candidates. A completed turn leaves the live Agent's cache intact.
 Historical roots remain eligible after the Agent has ended and all its
-generations' custody and outcomes have settled. A running or unknown Goal
-round keeps the cache because a Goal checker can hold the artifact root
-independently of the Agent process. Stand cleanup also checks the
+generations' custody and outcomes have settled. Retained running or unknown
+Goal markers still prevent cache removal. Stand cleanup also checks the
 stand's own custody and retains internal managed worktrees pending guarded removal.
 Automatic stand removal requires a clean scratch repository with one empty
 commit across its refs and retained reflogs. Incomplete Git inspection keeps
@@ -1096,8 +1095,8 @@ generation-attributed edit paths and stays incomplete rather than attributing th
 whole workspace diff to one Agent.
 
 On Windows, advisory matching and overlap use case-folded spelling, and path
-comparison accepts Windows separators. Goal scope keeps its existing matching
-rules. Git reads patch paths with rename detection disabled, so both the removed
+comparison accepts Windows separators. Task scope uses normalized project-relative
+globs. Git reads patch paths with rename detection disabled, so both the removed
 and the added path take part in the scope comparison.
 
 ```sql
@@ -1234,8 +1233,8 @@ request. The CLI serializes those `WaitEntryResult` fields. Fact collection runs
 only after the final child-wait snapshot, once per exact Agent turn, so polling
 does not repeat Git reads. `changed_files` comes from a complete owned workspace
 view or generation-bound `agent.edits` rows (up to 8 paths of at most 128 bytes, with `truncated` for
-omitted or overlong paths). The exact-generation Goal `eliot` check includes its
-exit code and check time.
+omitted or overlong paths). A retained `last_goal_check` contains the historical
+exit code and time from that exact generation. Collecting facts runs no check.
 
 Workspace-wide Git line counts, observed commit ids and paths are reported only when the
 target child generation is the sole non-terminal Agent bound to that workspace;
@@ -1644,7 +1643,7 @@ same Store transaction, with the latter attached to its successor SEND. Dispatch
 unknown inputs are not part of this set and are never replayed.
 
 Before external preparation the Store checks A's exact generation and readiness,
-any named task and selected SENDs, transferable Goal, and controlled child
+any named task and selected SENDs, and controlled child
 limits for the prospective root. The parent freezes the launch and handoff IDs
 after these checks pass. The worker rechecks the source checkout identity and stop
 proof when admitting the ordinary promptless launch and its parent link. H2 validates the complete
@@ -1697,7 +1696,7 @@ The inbox omits an applied handoff notice after the source is archived or
 the linked source turn settles. It also omits the notice once the recorded
 successor ended cleanly: the successor ran at least one turn, every
 successor turn completed, no successor command still needs an outcome, and
-no successor Goal is active or blocked. Linked unknown commands and turns
+no retained successor Goal is marked active or blocked. Linked unknown commands and turns
 keep their own items; uncertain effects are never settled by omitting the
 notice. It shows the exact linked unknown command
 or turn once. An uncertain handoff with no recorded task binding stays
@@ -1706,17 +1705,17 @@ as above. A failed or interrupted turn with
 possible partial effects can still need review.
 
 A session-loss wait records its unfinished turn when known. It closes on
-exact settlement when no other turn, queued input or active Goal still
+exact settlement when no other turn, queued input or retained active Goal still
 needs that generation. A first-generation launch that failed before spawn,
 with no turns, input other than SENDs cancelled by that launch failure, or
-active or blocked Goal, also leaves no session-loss handoff decision.
+retained active or blocked Goal, also leaves no session-loss handoff decision.
 
 [Automatic handoff](configuration.md#automatic-handoff-918) reserves this same operation.
 An opt-in [provider switch](configuration.md#routing-policy-s3) reserves the same
 operation in the exact failed turn's transaction. It rechecks the source again
 at successor launch admission and H2 transfer. The first H2 SEND carries the
 original task text after a confirmed pre-work refusal. Ordinary readiness,
-workspace, authority, claims, Goal and successor delivery rules still apply.
+workspace, authority, claims and successor delivery rules still apply.
 Rejected means preparation/admission refused; Failed means a known launch or
 handoff refusal; Unknown retains an uncertain launch or interrupted orchestration.
 

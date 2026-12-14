@@ -143,10 +143,9 @@ Rules-file enablement comes from the rule file. Assignment enablement comes from
 the settings key below. The daemon alone sets `paused_reason` (the backlog policy below).
 
 Required keys are `id`, `on`, `do`; optional keys are `enabled`, `limit`, `catch_up`,
-`allow_self` and `review`. `catch_up` configures timer-slot recovery; committed-history catch-up is an
-explicit owner request described below. `review = true` marks an independent-review
-rule and requires a launch with `include_patch_digest = true`. Unknown keys and duplicate ids are errors. A
-project rule cannot widen project, command, credential or route authority.
+`allow_self`. `catch_up` configures timer-slot recovery. Committed-history catch-up is an
+explicit owner request described below. Unknown keys and duplicate IDs are errors.
+A project rule cannot widen project, command, credential or route authority.
 
 ## Project registration and rule authority
 
@@ -156,22 +155,10 @@ and supported actions. Missing or empty allowlists deny all. `project list` and
 `project show ID` are owner-only readbacks of the canonical registration; there is no
 project-registration mutation command in this increment.
 
-A project may declare optional `format` and `policy.check.argv` arrays. The daemon debounces committed `file.changed` hints and
-dirty `git.changed` snapshots per exact Agent generation; the latter also covers
-adapters without native file hints. Each event is fenced to the Agent's owned,
-registered worktree. A post-run fingerprint suppresses follow-up hints and snapshots
-for the same content, including reports the check writes. Once edits settle, the daemon runs the formatter
-in that Agent's verified worktree, then runs the fast check in the same minimal
-script/process environment. Events in the same debounce window coalesce. Only a
-definite nonzero exit is delivered. The live turn is selected when the diagnostic
-is admitted. Claude, OpenCode and Antigravity receive it at their existing
-exact-turn hook point. Codex and Muse receive it through active-turn inject/steer.
-When the Agent is idle, the latest failure replaces its unclaimed project-check
-context and waits for the next input. A passing check clears unclaimed failures.
-The fast path uses the registered Project check. `policy.check.at_turn_end = true`
-reserves the check for managed work and disables the edit-debounced check.
-Successful fast checks stay silent. Unknown outcomes fence further fast checks
-for the affected Agent generation until that generation ends.
+Managed Task workflows may require the registered `policy.check.argv`. The Task
+controller runs that check against its frozen worktree and workflow, records the
+result, and uses it for publication. Ordinary Agent edits and completed turns
+do not start automatic project checks.
 
 A launch with an inherited or explicit Goal uses Task admission. Swarm refuses
 an unsupported mapping before Agent launch, including when an older caller
@@ -180,10 +167,9 @@ workflow check. The [Task controller](../swarm/implementation/task-controller.md
 owns execution, continuation, and publication.
 
 An Owner may grant a Project policy opt-out with a nonblank `no_policy` reason.
-The exception skips the inherited Goal and the fast Project check. An explicit
-Goal still goes through Task admission. A same-Project switch can carry the
-source Agent's exact exception. Store records `project.policy.opted_out` and
-the reason appears in Agent and Project readback.
+The opt-out skips an inherited Goal and its project policy check. An explicit
+Goal still goes through Task admission. Store records `project.policy.opted_out`
+and the reason appears in Agent and Project readback.
 
 Load project rules only from the registered canonical checkout's `.eliot/rules/*.toml`,
 never from an Agent worktree. Their principal is `project:ID`. Router authorization and
@@ -507,8 +493,7 @@ project event-rule `run` during live
 evaluation and explicit history catch-up. Event `mail.send` and `var.set` are literal
 targetless coordination actions, with an opt-in [framed mail note](#framed-rule-mail)
 for event-derived text. Event `inject` normally binds its Agent and turn
-from the captured event. The [linked launch result](#worktree-review-recipe) form
-resolves its manager from the originating launch. Event-rule `resume` is available in live evaluation
+from the captured event. Event-rule `resume` is available in live evaluation
 and finite `rule.catch_up`; both use the captured event binding and ordinary command admission.
 The global event-rule `run` contract below uses owner-global approval and the shared frozen
 execution path. Other full L4.2 action requirements remain cumulative. SEND uses the
@@ -566,72 +551,11 @@ daemon scrubs credential environment variables from Run, so an authenticated
 `gh` in the Run account supplies credentials there. Tokens stay in memory and
 out of rule settings, argv, watch state and event payloads.
 
-### Worktree review recipe
+### Task review
 
-Run `swarm rule install-review --project ID --author PROFILE --workspace PATH`
-to install the historical `review-after-turn.toml` recipe
-through the existing rule save API. To replace an existing file, supply its
-`--expected-revision` from `swarm rule read`. Approve launch, initial send and
-inject in the project registration. Approve reviewer profiles with native read-only
-permissions. The Owner explicitly installs the recipe because it launches a reviewer
-and delivers its result.
-An assigned project reserves launches for its current team. To review from a separate
-checkout in that case, install an Owner rule, constrain the author's project in the
-trigger, and give the reviewer an unassigned checkout. Project-installed review
-launches inherit that project's policy. An Owner rule can specify `no_policy`.
-
-The launch rule matches a passed project check for the author turn, selects the
-recorded change size, and admits at most one review per fingerprint, up to two per
-Agent per trailing day and at least two hours apart. A project without a configured
-check can use the recipe's alternate successful `turn.completed` trigger.
-For a successful required-check completion, Store commits one durable review
-obligation with that exact completion. The obligation binds Agent, generation,
-turn, completion sequence and captured worktree fingerprint; it pins the source
-event until the obligation settles. Worker startup recovers only obligations
-whose checker has not started. Claiming the checker is durable before execution,
-so a restart after that point settles the attempt as unknown and never reruns it.
-An unavailable or changed worktree settles without a pass. A later completion
-does not replace an earlier obligation; each receipt remains bound to its own
-completion and fingerprint. Recovery defers a no-rule decision until the initial
-Owner and project rule inventories have loaded successfully; a temporary rule
-read failure leaves the obligation pending.
-`require_worktree = true` rechecks the exact captured Agent generation, workspace
-and fingerprint before live admission and dispatch. This launch form requires live
-event processing. The binding is to the observed tree
-at those points. A reviewer reads the author's worktree, which can change during review.
-
-For rules with `review = true`, Swarm reads the latest native
-model observation, or the retained effective model, for the exact successful
-author turn and selects the first eligible named
-profile in lexical order. Project rules select only from the current registration's
-approved profiles. A `role` restricts selection to its ordered candidates. An
-explicit `profile` (the installer's optional `--reviewer`) pins a single candidate.
-An Owner rule has no project allowlist, so pin it with `profile` or restrict it
-with `role`; with neither, selection takes the lexically first eligible profile.
-The reviewer must differ in catalogue provider and model family, based on the
-case-insensitive model name stem. Profiles with setup or without a concrete model
-are skipped. The normal launch path freezes the profile and rechecks independence
-before admission. Missing author evidence or no eligible reviewer records a
-refusal without launching a reviewer.
-
-The recipe sets `review = true` and `include_patch_digest = true`. The daemon builds the existing
-`agent.patch_digest` summary under the rule's Owner or project authority, using the
-trigger's exact Agent generation, workspace, base and worktree fingerprint. If that
-snapshot is no longer current or cannot be bound, the rule does not launch. A digest
-whose own Git read is incomplete keeps its `complete` and `truncated` markers. The bounded
-summary is appended to the reviewer launch text (at most 12 KiB, within the ordinary
-64 KiB launch-text limit). The launch rechecks the fingerprint at dispatch.
-
-A second rule uses `inject` with `from_launch` set to the initiating rule ID.
-Swarm follows the linked initial SEND in that rule's namespace. It submits the
-complete retained final text and the original author turn via `soonest`, using
-the [shared insertion frame](#inject-context-at-the-safe-point). The daemon's
-worktree fingerprint and delivery recheck state appear before the fenced review.
-The optional `to` selects a local Agent explicitly. Otherwise Swarm uses the
-author's parent, or the assigned local project manager for a top-level author.
-Swarm rechecks the recipient and launch binding at admission. The normal insertion
-size, generation and context-point bounds apply. The manager interprets the review
-and decides what to do.
+The [Task controller](../swarm/implementation/task-controller.md) submits a frozen
+candidate for review after its required checks pass. Ordinary Agent completions
+do not launch reviewers or enqueue project checks.
 
 ### Folder briefs
 
@@ -744,12 +668,6 @@ role. Neither accepts templates. Both may be omitted to use the routing default.
 `text` is optional; for event rules,
 its value is rendered once from the captured event context and frozen into the launch
 command. Timer launch uses the same action shape, but its optional text must be literal.
-An event launch with `require_worktree = true` and review text can set
-`include_patch_digest = true` on `turn.completed` or `project.worktree.check.passed`.
-Project rules can attach a digest for an author from their registered project.
-The digest uses the triggering worktree fingerprint, and the launch follows the
-existing live-only worktree guard. Only `review = true` selects an independent
-reviewer; a digest-only rule follows the normal project or Owner submission path.
 Optional `goal` is a partial Goal object and `no_policy` is a nonblank, one-line reason
 of at most 256 bytes with no control characters. Both are literal and map to the
 ordinary launch's `args.goal` and `args.no_policy`; `goal` fields override policy
@@ -905,27 +823,13 @@ use the redacted basename and a hash.
 Swarm deduplicates worktree notes by captured Agent, generation, turn and path.
 Up to four edit notes can be admitted for a turn.
 The note worker logs individual fact errors and advances its persisted cursor
-after processing each event. A task card summarizes the retained task brief, branch and Goal in
-at most 700 bytes. With no Goal set, it names the first linked input as the objective
-([Default Goal objective](#default-goal-objective)). Swarm adds it after native
+after processing each event. A task card summarizes the retained task brief,
+branch and Task objective in at most 700 bytes. When no Task objective is set,
+it uses the first linked input as the objective. Swarm adds it after native
 compaction (manual or automatic, on every harness that reports one), resume, switch or
 handoff, at most once per turn. On an idle generation it waits for the next real input,
 which can be the first linked input. See [context notes](coordination.md#context-notes)
 for the lifecycle and attention behavior of the deferred note.
-
-A completed fast project check records a daemon event in the `project` family
-with kind `project.check.finished`, its triggering edit sequence and exit code.
-Fact counters use later confirmed check, command or Git evidence where
-available. Without a confirming fact, correction remains unverified.
-
-Successful turn-end checks create durable completion obligations before the
-event is acknowledged. The daemon claims an obligation before running its
-checker only after acquiring the workspace permit. Shutdown while waiting for
-that permit leaves the obligation `not_started`; no durable claim has been made.
-Uncertain results settle as unknown without replay. Unknown outcomes appear in the Owner inbox as
-`project_check_outcome_unknown`, bound to the retained completion event. A
-rejected rule or project-registration read does not settle an obligation as
-stale; inventory readiness returns only after a successful reload.
 
 For [#881 item 2](https://github.com/UnknownAlienHuman/eliot-swarm-controller/issues/881),
 the next-input move at turn end substitutes for a Claude Stop hook. Pending
@@ -1005,17 +909,6 @@ script output. The `script_exit_failed` cause selects an observed nonzero exit.
 A launch with text uses its linked initial SEND, which carries the launch rule's
 cause. `turn.unknown` records an uncertain terminal with `data.outcome = "unknown"`
 and the SEND ID when Store can prove that binding.
-
-Swarm captures worktree facts for an enabled owner or project rule that uses them
-and matches the author's configured subject. `data.worktree` carries the exact base
-commit, fingerprint, changed files and changed lines when the Git observation is
-complete. Lines count additions and deletions, including nonignored untracked text.
-Match `data.project_check = "off"` to use a successful completion in a project without
-a configured check. When a configured check applies, the completion carries
-`data.project_check = "required"`. Match the separate `project.worktree.check.passed`
-fact, which binds the same author turn and worktree after a confirmed passing check.
-A successful check whose observed fingerprint changed emits
-`project.worktree.check.refused` with `reason = "fingerprint_changed"`.
 
 To launch a fixer when a project check exits unsuccessfully, put the timer and follow-up
 definitions in the registered project's rule directory. In this example the project
@@ -1602,7 +1495,7 @@ The script runs with the selected worktree as its working directory for this
 event. Its JSON stdin provides the ordinary display spelling of the directory
 in `subject.workspace`. A successful script can report a failed project check as a
 SEND record. A nonzero script exit records a failed Run and discards stdout actions.
-Goal checks and Run scripts share the [platform environment baseline](configuration.md#environment-and-secrets),
+Task checks and Run scripts share the [platform environment baseline](configuration.md#environment-and-secrets),
 including PATH for tools such as `git` and `python`.
 
 ## Approvals and hooks
@@ -1646,30 +1539,20 @@ The existing prohibition on `on.hook` and `hook.decide` applies.
 ## Historical Agent Goals
 
 New managed work runs through the [Task controller](../swarm/implementation/task-controller.md).
-Swarm retains historical Agent Goal definitions, counters, round outcomes and
-custody markers. The original ID and payload read back an accepted Goal
-operation. Fresh Agent Goal mutations return `unsupported`.
-
-Startup checks the settled Store for legacy launch intents, Goal-owned work
-and unsettled custody before enabling dispatch. The Owner can see the same
-counts with `swarm goal retirement-status`. Use a release with the legacy
-driver to settle remaining work and keep the original operation IDs.
-
-### Goal audit and continuation
-
-Task analysis and the Task handoff govern new managed work. Retained Agent
-audit and continuation evidence stays readable through the original records.
+Desktop history may read retained Agent Goal records through `goal.get`.
+There are no Agent Goal mutation or execution methods.
 
 ### Default Goal objective
 
-An ordinary Agent may display its first linked input as its objective. It
-carries no check or automatic rounds.
+When an ordinary Agent has no explicit objective, its task card uses the first
+linked input as the displayed objective. This fallback does not create a Task,
+check, or automatic round.
 
 ## Durable tables
 
 The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
 `rule_state`, `timers`, `goals` and `goal_markers` schemas. They persist
-revision-bound rule traversal and scheduling, and retain historical Agent Goal round records.
+revision-bound rule traversal and scheduling and retain historical Goal records.
 
 Historical `goal_markers` record the exact generation, revision, round key,
 and retained checker custody. A closed `unknown` marker supports historical
@@ -1695,7 +1578,6 @@ cause-depth and rate limits.
 
 For a matching event, `rule.skipped` records `self_cause` or `cause_depth` with its
 trigger sequence. A guardrail skip on an existing `rule.*` event emits no new marker,
-so skip events cannot reproduce themselves. Use a bounded Goal to repeat a project
-check after turns until it passes.
+so skip events cannot reproduce themselves.
 Draining or paused automation admits no new firings. Every action uses normal router
 checks. These are execution limits, not a task approval process.

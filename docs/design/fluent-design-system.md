@@ -85,7 +85,7 @@
 | Chat | Беседа без исполнения в зарегистрированном проекте | Расположение в Projects может быть только организационной привязкой. |
 | Agent / Worker | Управляемый Swarm исполнитель; worker подчинён manager | Native subagents отмечать `Observed`: набор допустимых действий у них иной. |
 | Turn | Один ход агента | Отличать Stop turn от Stop Agent. |
-| Goal | Проверяемая цель Swarm с бюджетом | Не смешивать с планом, который показывает harness. |
+| Goal | Цель управляемой Task или историческая запись Agent | В существующем чате доступна только для чтения. |
 | Inbox | Решения и внимание владельца | Это не агентская почта. Mail остаётся отдельной деталью координации. |
 | Hand off | Передача работы другой модели/сессии | Worktree, получатель и результат передачи видны явно. |
 | Unknown outcome | Действие могло выполниться, но результат не подтверждён | Не заменять словами Failed или Retry. |
@@ -95,7 +95,7 @@
 | Уровень | Действия | Размещение |
 |---|---|---|
 | Постоянно | Открыть задачу, читать, Send/Steer/Stop turn, принять запрос | Sidebar, беседа, composer/decision panel. |
-| Часто | Выбрать проект/модель, поставить Goal, посмотреть Changes и workers, открыть Inbox | Первый уровень шапки, composer, native flyout. |
+| Часто | Выбрать проект/модель, задать цель новой Task, посмотреть Changes и workers, открыть Inbox | Первый уровень шапки, composer, native flyout. |
 | Иногда | Hand off, назначить manager, правила и cleanup | Контекстное меню, страница проекта, соответствующий диалог. |
 | Редко | Proxy, retention, TOML, raw IDs, диагностика | Settings / Advanced / Details. |
 
@@ -380,7 +380,7 @@ Composer Home содержит prompt, attachments, Project, Workspace, Model/Ef
 | Model | Auto по routing role либо выбранный preset/model. Выбранное значение видно до старта. |
 | Effort | Только реально поддерживаемые уровни выбранной модели; не универсальные Low/High для всех harness. |
 | Access | Ask / Auto / Full в терминах текущих пресетов; объяснять итоговый режим, не подменять его более слабой операцией. |
-| Goal | Goal, с которым стартует задача: Goal политики проекта (`[projects.ID.policy]`, «Goal · 3 rounds») с полями владельца поверх него, без политики — «Goal». Открывает тот же диалог Goal; в `args.goal` уходят только изменённые поля. Политика правится только в Settings › Projects, диалог ссылается туда. |
+| Goal | Диалог запуска новой Task показывает значения из `[projects.ID.policy]` и изменения владельца. Save goal сохраняет черновик. При запуске в `args.goal` уходят только изменённые поля. Политика редактируется в Settings › Projects. |
 | Start task | Один admitted launch с устойчивым ID; состояние Starting/Queued и последующий переход. |
 | More start actions | Queue it, Attach existing session. Skip project policy — отдельное редкое действие с обязательной причиной, когда подключён существующий backend opt-out. |
 
@@ -410,7 +410,7 @@ Native flyout с search, Recent, Favorites и группами harness/provider.
 
 ### 9.1. Анатомия экрана
 
-Шапка: название задачи, project/branch, читаемый статус. Справа — Goal, Changes, Agents, Details и More; при нехватке ширины второстепенное уходит в More. Goal всегда в шапке: без цели кнопка называется «Goal», с целью показывает её состояние («Goal · round 1 of 4», «Goal met», «Goal paused», «Goal · audit 1 of 2») и открывает тот же диалог. Пока цель не прочитана (или чтение не удалось), кнопка так и говорит («Goal · not read yet», «Goal · not readable»), а диалог читает цель сам или называет причину; неизвестное состояние не выдаётся за «целей нет» и не скрывается. В открытом чате Goal ставится вручную и из composer («+» → Goal) тем же диалогом. Без заданной цели целью служит первое сообщение; диалог показывает его как текущую цель, и владелец может заменить её своей. Changes, Agents, Details (и Terminal, пока он открыт) — toggle-кнопки, нажатые, пока открыт их раздел; подсказка каждой команды — одна строка о том, что она делает, с сочетанием клавиш. Path, PID, generation и session ID не занимают шапку.
+Шапка: название задачи, project/branch, читаемый статус. Справа — Goal, Changes, Agents, Details и More; при нехватке ширины второстепенное уходит в More. В открытом чате Goal показывает сохранённую цель Agent и её последнее известное состояние. Диалог доступен только для чтения. При отсутствии записи шапка может показать первое сообщение как цель чата. Во время загрузки и при ошибке чтения шапка показывает состояние запроса. Задать цель управляемой работы можно при создании Task. Changes, Agents, Details (и Terminal, пока он открыт) — toggle-кнопки, нажатые, пока открыт их раздел; подсказка каждой команды — одна строка о том, что она делает, с сочетанием клавиш. Path, PID, generation и session ID не занимают шапку.
 
 Основная колонка состоит из сообщений владельца, журналов отдельных turns, ответов агента и редких событий жизненного цикла. Composer закреплён внизу Main, а не внутри прокручиваемой истории. Вокруг длинной беседы нет постоянно открытых карточек usage, ресурсов и координации.
 
@@ -497,7 +497,7 @@ Context — небольшой текст `Context 54%` при известно�
 
 ### 10.2. Страница Inbox
 
-Шапка: Inbox, количество актуальных items, фильтр project и Refresh. Основное содержание — компактные группы вопросов/approvals, неизвестных исходов, provider holds/auth, failed/lost Agents, blocked Goals, ожидающих запусков, handoff/manager transfer и работы, требующей внимания. Категории берутся из реального payload, не из набора придуманных эвристик.
+Шапка: Inbox, количество актуальных items, фильтр project и Refresh. Основное содержание — компактные группы вопросов/approvals, неизвестных исходов, provider holds/auth, failed/lost Agents, ожидающих запусков, handoff/manager transfer и работы, требующей внимания. Категории берутся из реального payload, не из набора придуманных эвристик.
 
 Строка: значок типа, короткая причина, task/project, возраст, recommended action. Развёрнутый item показывает основания, альтернативы и Open task. Рекомендация должна исходить из daemon; frontend не вычисляет собственный «уровень риска».
 
@@ -549,7 +549,7 @@ Scoped tree показывает manager, children и наблюдаемые nat
 |---|---|
 | Summary | Project, workspace, branch, profile/model, state, started/last activity; Copy paths/IDs отдельно. |
 | Task | Доступный prompt/brief preview и связанные данные: newest task record прогона через `binding.list`, затем его `manifest` и первая страница `task.md` на той же Git revision; coverage из manifest. Browser всех records и `source:N` не построен; не подменять Task record реконструкцией из transcript. [C31], [C32], [C41] |
-| Goal | Текущие Goal get/set/status UI; шапка и диалог Goal показывают default objective (A11, `default_goal_objective`), шапка, Resolve card и Inbox — audit cycles (A10, `audit_history`); task card after compaction (A12) остаётся требованием roadmap. [C36], [C37] |
+| Goal | Шапка и диалог читают историческую цель через `goal.get`. При отсутствии записи можно показать первое сообщение. Проверки и ревью новой работы принадлежат Task. [C36], [C37] |
 | Work | Git base/head, worktree ownership, claims и интеграция. Claims — `claim.list`. |
 | Mail | Read-only просмотр адресованной агенту координации и доставки; явная Send note/Broadcast action. Просмотр владельцем не подтверждает чтение от имени агента. |
 | What went wrong | Последние релевантные failure/refusal/unknown facts, recovery action и Copy details. Один и тот же сбой не размножается в три красных карточки. |
@@ -580,7 +580,7 @@ Task detail читает историю Attempt, квитанции источн
 | Worktrees | Путь, branch/base, owner, состояние работы/cleanup; Open folder, Open task, maintenance flow. |
 | Who works where | Git paths и claims с источником/свежестью. Common workspace и unattributed changes обозначаются явно. |
 | Automations | Применимые rules/timers/assignments; переход в общий редактор с project filter. |
-| Policy | Короткое summary checks/formatter/access/publishing; Edit project settings ведёт к единственному редактору. |
+| Policy | Краткая сводка проверок Task, доступа и публикации. Edit project settings открывает единственный редактор. |
 
 Для sidebar использовать `chat.organization`: он уже возвращает group headers, manager assignment, team totals/capacity и transfer; строки задач подгружаются страницами. Общая численность и загруженная часть различаются. Не выполнять `agent.get` для каждой строки ради счётчика и не опрашивать каждый Git worktree при раскрытии sidebar. `project.overview` существует для подробного чтения; его наличие не требует дублировать все сведения на главном экране. [R5], [C14]
 
@@ -659,7 +659,7 @@ Settings заменяет обычную навигацию на список к
 | Models & presets | Presets, model catalogue, effort, visibility, favorites/recent, provider availability | Только native capabilities; модель и preset различаются. |
 | Routing | Roles, ordered candidates, failover, reserve/holds по действующему контракту | Порядок явный, Up/Down доступны клавиатурой; drag-only редактор запрещён. |
 | Owner rules | Owner instruction paths / defaults, чтение и переход к поддерживаемому editor | Не обещать изменение внутреннего vendor system prompt. |
-| Projects | Регистрации, paths, checks/formatter, policy, permissions, publish/integrate configuration | Project Check имеет один редактор и действительный command/timeout/budget. |
+| Projects | Регистрации, paths, проверки Task, policy, permissions, publish/integrate configuration | Редактор задаёт команду и лимиты управляемой проверки. Обычные чаты не запускают проверку при правках или завершении хода. |
 | Worktrees & cleanup | Root/placement settings, retention по поддерживаемым полям, plan/apply, исключения и результат | Удаление проходит через backend plan, не файловые операции desktop. |
 | Attention | Существующие no-progress/no-code/children/turn/other thresholds и соответствующие enabled policies | Подпись содержит единицу, scope и смысл zero/default из схемы. |
 | Capacity внутри Project / Usage | Global/project/manager limits, reservations/priorities и применимые quotas по действующему владельцу поля | Отдельной Settings page сейчас нет; не создавать её ради дублирования. Не приравнивать capacity slots к provider token quota. |
@@ -766,7 +766,7 @@ Native ContentDialog используется для короткого реше
 | Continue in project | Destination manager/workspace и результат дальнейшего исполнения; отдельная команда. |
 | Hand off / Switch | Source, destination model/profile, transfer brief/message choices, workspace; затем progress/readback. |
 | Reparent | Действительный parent, кандидат и последствия иерархии; отказ при неподходящем состоянии/цикле. |
-| Goal | Текст цели, реальный check, budget/round limits в исходных единицах; Save/Pause/Resume/Clear по allowed actions. |
+| Goal | В открытом чате показывать сохранённый текст, команду проверки и лимиты только для чтения, с кнопкой Close. Save goal сохраняет параметры запуска новой Task. |
 | Stop/Delete/Cleanup | Конкретный объект/scope и действительные последствия; primary action не default Enter. |
 | Config conflict | Что изменилось, сохранить локальный draft/Copy, Reload current; не молчаливый overwrite. |
 
@@ -913,7 +913,7 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Функция | Что подтверждено | Задание Fluent |
 |---|---|---|
 | Home, launch, queue, attach session | Backend и текущие UI paths | Сохранить, оформить, закрыть states/draft/admission. |
-| Skip project policy | Backend `args.no_policy`; desktop opt-out не подключён | Редкое явное действие, reason до 256 UTF-8 bytes по validation. Объяснить пропуск project Goal **и** fast check. |
+| Skip project policy | Backend `args.no_policy`; desktop opt-out не подключён | Редкое явное действие, reason до 256 UTF-8 bytes по validation. Объяснить пропуск унаследованной политики проекта. |
 | Projects/Chats, grouping, counts | `chat.organization` и sidebar path | Использовать готовую projection, paging и revision-bound organization changes. |
 | Continue chat in project | Текущий main содержит workflow под активным manager | Не смешивать с placement-only Attach. |
 | Send/Steer/interrupt/resume/stop | Backend и UI | Сохранить точные bindings, показать fallback interruption → Agent stopped. |
@@ -925,7 +925,7 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Project manager/transfer | Backend и UI | Assignment conflict, progress, successor и recovery. |
 | Fleet/resources/diagnostics | Backend и monitor UI | Сохранить freshness/coverage, bounded reads и понятные колонки. |
 | Native subagents | Observe-only evidence для поддерживаемых harness | Отдельный тип строки, без недоступных Agent controls. |
-| Goals | Backend, Goal dialog/status, Goal новой задачи, default objective и audit history (A10, A11); task card after compaction (A12) — roadmap work | Не считать A12 реализованным по наличию Goal UI; сохранять актуальные actions/status без выдуманной истории. [C36], [C37] |
+| Goals | Диалог новой Task задаёт параметры запуска. В существующем чате доступны история Agent и первое сообщение. | Показывать ошибки чтения и сохранённые сведения о прошлых проверках. Изменение цели Task выполняется через `task.edit`. [C36], [C37] |
 | Task record browser | Backend `binding.list`/`binding.get`; Details › Task читает newest record прогона (manifest и первая страница `task.md` на одной revision); browser всех records не построен | Подключать только pinned, bounded reader с manifest/source coverage; не восстанавливать записи из ленты. [C31], [C32], [C41] |
 | Mail | Backend queue/read/delivery/ack и client helpers | Details/team communication; owner просмотр не agent ack. Отдельный mail client не требуется. |
 | Claims | `claim.set/list/release` есть; Details › Work показывает claims Agent через `claim.list` | Read-only coordination view по API при необходимости; Git attribution и claims подписывать отдельно. |
@@ -1104,7 +1104,7 @@ Build gates брать из актуального `AGENTS.md`: scoped `cargo fm
 | Назначение и границы | [Vision], [R1], [Architecture], [R2], [README], [R9] | Rust/native harness, daemon ownership, Memory/Cloud boundaries. |
 | Правила работы | [AGENTS], [R3], [Roadmap], [R10] | Worktree, donor sources, build gates, единственный status list. |
 | API / настройки | [API], [R5], [Configuration], [R4], [Client], [C8], [Config client], [C16] | Реальные operations/DTO, revision, bounds и outcomes. |
-| Координация / автоматизация | [Coordination], [R6], [Automation], [R7] | Manager, workers, mail/claims/vars, handoff, rules/timers/goals. |
+| Координация / автоматизация | [Coordination], [R6], [Automation], [R7] | Manager, workers, mail/claims/vars, handoff, Tasks и триггеры. |
 | Мониторинг | [Monitoring], [R8] | Источники, coverage, costs, resources и freshness. |
 | Stack / theme | [Cargo], [C1], [Resources], [C5], [Theme], [C18], [Flyout bridge], [C6] | Что действительно Material и что является нужным native glue. |
 | Беседа / ввод | [Chat model], [C3], [Renderer], [C4], [Chat UI], [C2], [Composer], [C23], [Shortcuts], [C7] | Bounds/cache, turn bindings, focus/IME/scroll behavior. |
@@ -1165,8 +1165,8 @@ Build gates брать из актуального `AGENTS.md`: scoped `cargo fm
 [C33]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/crates/eliot-core/src/api/checkpoint.rs
 [C34]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/crates/eliot/src/cli/checkpoint.rs
 [C35]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/apps/swarm-desktop/src/flyout.rs
-[C36]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/apps/swarm-desktop/src/ui/goal_ui.rs
-[C37]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/apps/swarm-desktop/src/ui/chat_ui/header.rs
+[C36]: ../../apps/swarm-desktop/src/ui/goal_ui.rs#L372
+[C37]: ../../apps/swarm-desktop/src/ui/chat_ui/header.rs#L266
 [C39]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/apps/swarm-desktop/src/ui/menu_ui.rs
 [C40]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/apps/swarm-desktop/src/settings.rs
 [C41]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/e2a7b96f1f81713db3fceb3f66634191fc7bc638/apps/swarm-desktop/src/client.rs

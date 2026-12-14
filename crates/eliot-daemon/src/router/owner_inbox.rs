@@ -184,9 +184,6 @@ impl Router {
                         | "task.resume"
                         | "provider.clear_hold"
                         | "artifact.reconcile"
-                        | "goal.resume"
-                        | "goal.clear"
-                        | "goal.round"
                 ) =>
             {
                 registered.map(|entry| DispatchTarget::Registered(entry.handler))

@@ -124,8 +124,6 @@ pub(crate) enum CliCommand {
     Provider(ProviderArgs),
     /// Read owner-registered project authority.
     Project(ProjectArgs),
-    /// Set, read or drive one Agent's Eliot-mode Goal.
-    Goal(GoalArgs),
     /// Discover one page of native sessions through an explicit profile.
     Discover(DiscoverArgs),
     /// List installed harness executables with versions. Starts no model
@@ -231,9 +229,9 @@ pub(crate) enum CliCommand {
     Digest(DigestArgs),
     /// Move one Agent subtree, or all children, to another manager (Owner only).
     Reparent(ReparentArgs),
-    /// Transfer task inputs, claims, paused Goal and children to an existing Agent.
+    /// Transfer task inputs, claims and children to an existing Agent.
     Handoff(HandoffArgs),
-    /// Launch a new session and hand off task inputs, claims, Goal and children.
+    /// Launch a new session and hand off task inputs, claims and children.
     ///
     /// Who: Owner, or a manager Agent for another worker in its controlled scope.
     /// Accepts: an existing source Agent at its exact --generation, with transferable
@@ -544,12 +542,6 @@ pub(crate) struct ProviderArgs {
 pub(crate) struct ProjectArgs {
     #[command(subcommand)]
     pub(crate) command: ProjectCommand,
-}
-
-#[derive(Args)]
-pub(crate) struct GoalArgs {
-    #[command(subcommand)]
-    pub(crate) command: GoalCommand,
 }
 
 #[derive(Args)]
@@ -2247,157 +2239,6 @@ pub(crate) struct ProviderClearHoldArgs {
     pub(crate) corrective_evidence: String,
     #[arg(long, value_name = "ID")]
     pub(crate) expected_probe_command: Option<String>,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GoalCommand {
-    /// Read the durable retirement gate for the legacy Agent Goal driver.
-    RetirementStatus,
-    /// Replay an accepted legacy Agent Goal set. Use `task create` for new managed work.
-    Set(Box<GoalSetArgs>),
-    /// Show the Goal definition, counters, budgets and limits.
-    Show(GoalShowArgs),
-    /// Replay an exact retained pause receipt; fresh Agent Goal mutations are retired.
-    Pause(GoalPauseArgs),
-    /// Replay an exact retained clear receipt; fresh Agent Goal mutations are retired.
-    Clear(GoalClearArgs),
-    /// Replay an exact retained resume receipt; fresh Agent Goal mutations are retired.
-    Resume(GoalResumeArgs),
-    /// Replay an exact retained round receipt; fresh Agent Goal mutations are retired.
-    Round(GoalRoundArgs),
-}
-
-#[derive(Args)]
-#[command(group(
-    clap::ArgGroup::new("goal_text")
-        .required(true)
-        .multiple(false)
-        .args(["text", "positional_text", "text_file"])
-))]
-pub(crate) struct GoalSetArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: String,
-    #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
-    pub(crate) mode: String,
-    #[arg(long, value_name = "TEXT", group = "goal_text")]
-    pub(crate) text: Option<String>,
-    #[arg(value_name = "TEXT", group = "goal_text")]
-    pub(crate) positional_text: Option<String>,
-    #[arg(long = "text-file", value_name = "PATH", group = "goal_text")]
-    pub(crate) text_file: Option<PathBuf>,
-    /// Explicit check argv; pass last since it consumes the remaining arguments.
-    #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "ARG")]
-    pub(crate) check: Vec<String>,
-    #[arg(long, value_name = "PATH")]
-    pub(crate) check_cwd: Option<String>,
-    #[arg(long, value_name = "MS")]
-    pub(crate) check_timeout_ms: Option<i64>,
-    /// Owner approval for one 10-minute retry after owned process closure is proven.
-    #[arg(long)]
-    pub(crate) check_timeout_retry_safe: bool,
-    #[arg(long, value_name = "N")]
-    pub(crate) max_turns: Option<i64>,
-    #[arg(long, value_name = "N")]
-    pub(crate) max_rounds: Option<i64>,
-    #[arg(long, value_name = "N")]
-    pub(crate) max_without_progress: Option<i64>,
-    /// Cadence in milliseconds; a cadenced Goal rounds on anchored
-    /// time slots instead of idle events.
-    #[arg(long, value_name = "MS")]
-    pub(crate) cadence_ms: Option<i64>,
-    /// Path glob the Goal's work may change (repeatable); any other change
-    /// blocks the Goal.
-    #[arg(long = "scope", value_name = "GLOB")]
-    pub(crate) scope: Vec<String>,
-    /// Check input glob (repeatable); a passing check after one changed
-    /// blocks the Goal for review instead of completing it.
-    #[arg(long = "check-input", value_name = "GLOB")]
-    pub(crate) check_inputs: Vec<String>,
-    /// Money budget over native session cost since the baseline snapshot, for
-    /// example 0.25; needs --cost-unit.
-    #[arg(long, value_name = "AMOUNT", requires = "cost_unit")]
-    pub(crate) max_cost: Option<String>,
-    /// The native cost unit of --max-cost, verbatim (Claude reports
-    /// usd_estimate).
-    #[arg(long, value_name = "UNIT", requires = "max_cost")]
-    pub(crate) cost_unit: Option<String>,
-    /// Model for the Goal's one escalation, applied when the same failure
-    /// repeats after the diagnosis step; needs --escalate-reason.
-    #[arg(long, value_name = "MODEL", requires = "escalate_reason")]
-    pub(crate) escalate_model: Option<String>,
-    /// Effort for the Goal's one escalation; needs --escalate-reason.
-    #[arg(long, value_name = "EFFORT", requires = "escalate_reason")]
-    pub(crate) escalate_effort: Option<String>,
-    /// The Owner's reason for the escalation, shown to the Agent.
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) escalate_reason: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct GoalShowArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: String,
-    #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
-    pub(crate) mode: String,
-}
-
-#[derive(Args)]
-pub(crate) struct GoalPauseArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: String,
-    #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
-    pub(crate) mode: String,
-    #[arg(long, value_name = "REASON")]
-    pub(crate) reason: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct GoalClearArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: String,
-    #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
-    pub(crate) mode: String,
-}
-
-#[derive(Args)]
-pub(crate) struct GoalResumeArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: String,
-    #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
-    pub(crate) mode: String,
-}
-
-#[derive(Args)]
-#[command(args_conflicts_with_subcommands = true)]
-pub(crate) struct GoalRoundArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: Option<String>,
-    #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
-    pub(crate) mode: String,
-    #[arg(long, value_name = "SEQ", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) idle_seq: Option<i64>,
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) slot: Option<i64>,
-    #[command(subcommand)]
-    pub(crate) action: Option<GoalRoundAction>,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GoalRoundAction {
-    /// Replay an exact retained custody-close receipt; fresh Agent Goal mutations are retired.
-    Close(GoalRoundCloseArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct GoalRoundCloseArgs {
-    #[arg(value_name = "AGENT")]
-    pub(crate) agent: String,
-    #[arg(long, value_name = "KEY")]
-    pub(crate) round: String,
-    #[arg(long, value_name = "N")]
-    pub(crate) generation: Option<i64>,
-    #[arg(long, value_name = "N")]
-    pub(crate) revision: Option<i64>,
 }
 
 #[derive(Subcommand)]

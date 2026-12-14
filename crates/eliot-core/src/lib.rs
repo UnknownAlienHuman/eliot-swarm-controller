@@ -2960,10 +2960,7 @@ impl Error {
         Self::new(ErrorCode::Invalid, "invalid parameters").with_field_schema(field, expected)
     }
 
-    /// Mutation-id format rejection shared by Store admission and the Router
-    /// `goal.round` pre-check. It names `params.id` with the ULID format and
-    /// the MCP omission rule, so a fresh agent learns the retry contract
-    /// instead of hand-minting ids.
+    /// Explain the ULID format and the MCP omission rule for mutation IDs.
     pub fn invalid_mutation_id() -> Self {
         let mut error = Self::invalid_field(
             "params.id",

@@ -27,7 +27,7 @@
 
 **Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Порог shared progress detector закреплён контрактом runtime.md, другие пороги детектора и размер порций требуют измерения; польза ролей измеряется по принятому результату.
 
-Донор: FIFO — `crates/eliot-store/src/task_integration/queue.rs:30`, `crates/eliot-store/src/task_attempts/owner_control.rs:214`, `crates/eliot-store/src/tasks.rs:4514`, `crates/eliot-store/src/task_integration/train.rs:248`. `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `crates/eliot-daemon/src/git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
+Донор: FIFO — `crates/eliot-store/src/task_integration/queue.rs:30`, `crates/eliot-store/src/task_attempts/owner_control.rs:214`, `crates/eliot-store/src/tasks.rs:4514`, `crates/eliot-store/src/task_integration/train.rs:248`. `crates/eliot-daemon/src/router/goals.rs`, `task_scope.rs`, `crates/eliot-daemon/src/git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
 Stage 8 callback and committed continuation evidence — [existing false-done continuation at task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398), [counter writer at tasks.rs:4367](../../../crates/eliot-store/src/tasks.rs#L4367), [task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398).
 
 ---
@@ -78,20 +78,11 @@ checkout, named worktree, base and Goal policy overrides require an exact
 Task mapping before admission. A queued Goal waits in the Task scheduler, and
 the original intent reads back the Task ID. Plain launches keep Agent
 admission. A queued plain launch stays plain if Project policy changes while
-it waits. Previously accepted launches and rounds keep their existing IDs,
+it waits. Previously accepted launches keep their existing IDs,
 execution path and receipts.
 
-`goal.get` reads historical Agent Goals. Goal mutations and checks read back
-their accepted receipts with the original ID and payload. New managed work
-uses Task admission and the Task controller.
-
-Before enabling dispatch, startup verifies that the settled Store has drained
-legacy launch intents, live Goals, Goal rounds and their process custody,
-continuation commands, and audit cycles. The auditor's frozen profile
-identifies its pending Stops and custody even after Goal Clear removes the
-audit cycle. `swarm goal retirement-status` reads the same Store counts.
-A blocked startup reports the outstanding categories and leaves the previous
-release available to settle them under their original IDs.
+Desktop history may read retained historical Agent Goals through `goal.get`.
+All managed work is admitted and executed through the Task controller.
 
 The ProjectAssignment launch owns a manager lease for the project team. For
 managed planning, create an aggregate Task and call `task.manager.start`
@@ -101,9 +92,9 @@ choose a plain manager with an explicit policy opt-out. Exact retries of
 previously accepted manager launches return the original assignment receipt.
 
 Agent switch and Project transfer continue ordinary Agent work. An Agent
-switch into a different Project with a Goal check returns `unsupported`
-before dispatching the source Stop. Create a Task in the destination Project
-for checked work.
+switch into a different Project with an unsupported check mapping returns
+`unsupported` before dispatching the source Stop. Create a Task in the
+destination Project for checked work.
 
 Control journal compatibility version 2 accepts bound launch controls. A managed
 launch can bind the registered checkout, Git common directory, approved qualified

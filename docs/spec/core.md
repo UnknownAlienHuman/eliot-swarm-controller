@@ -35,7 +35,7 @@ takeover target current + 1. Exact reconnect to the same live ownership may pres
 Every changing command stores expected and target generation.
 
 Before native I/O, one dispatch transaction advances the fence, revokes old plugin/source
-identity and token, stales old queued work, releases claims, pauses Goals and commits
+identity and token, stales old queued work, releases claims and commits
 target source ownership. When the target supports its own environment, create its one
 random token in this transaction, before native tools can run.
 
@@ -68,7 +68,7 @@ Commands store this directly; other writes use the API's small `writes` table. O
 writer checks both namespaces. A compound write may share its receipt ID with the
 command it admits. Agent deletion preserves that receipt and records a tombstone only
 for a command ID without a receipt. Derived ids identify linked inputs, selector
-children, rule actions and Goal rounds. Internal IDs retain their owning operation's
+children and rule actions. Internal IDs retain their owning operation's
 existing validation and replay rules.
 
 ### Memory physical calls
@@ -203,7 +203,7 @@ arguments. Swarm derives those choices from retained facts. Snooze
 suppression ends on the next event for that subject.
 
 Core's pure `mover(object)` liveness classification covers every non-terminal
-Agent state, command, Goal, hold, launch intent, harness
+Agent state, command, hold, launch intent, harness
 request and timer. It reports `Moving` with the expected mover and deadline,
 `Asked` with the matching Owner inbox item, `Long` when a live item exceeds its
 kind-specific state-duration threshold, or `Stuck` with a reason when neither
@@ -230,8 +230,8 @@ note as the new generation's first input. Roots resume before their children.
 Descendants wait for restart-affected ancestors to resume. A completed Owner
 Stop or a failed or rejected restart Resume ends automatic attempts for that
 generation.
-Eligibility requires exact custody closure and settled commands, requests,
-and Goal rounds for the prior generation. Idle continuation uses retained
+Eligibility requires exact custody closure, settled commands and requests,
+and no unresolved legacy Goal custody for the prior generation. Idle continuation uses retained
 `owned_exit_before_restart` evidence or a restart loss that captured the
 generation idle with no active turn ID. The Store rechecks closure and
 settled work before admitting a promptless Resume with no linked SEND.
@@ -243,7 +243,7 @@ must match the newest retained turn of the same native subject. An intervening
 native turn without matching Store evidence blocks Resume, including a turn
 started across the planned restart input cutoff. The Owner inbox names the
 diagnostic and the generation-bound Switch path after unknown work is settled.
-Unresolved commands, turns, requests, Goal rounds, Owner Stops, or restart-
+Unresolved commands, turns, requests, legacy custody, Owner Stops, or restart-
 affected ancestors continue to fence admission. The exact turn interrupted by
 the restart may remain unknown. The new generation keeps the native subject
 and its retained settings. The note names the interrupted turn and asks the
@@ -259,7 +259,7 @@ that can dispatch during the stop. Resume of the terminal generation is fenced b
 a `dispatched` stop, and by an `unknown` stop until that generation's owned exit
 and reader drain are proven; after that proof Resume may open the next generation
 while the stop stays `unknown` and is never reissued. Terminal settlement cancels undispatched work,
-revokes token/own identity, releases claims and pauses Goals atomically.
+revokes token/own identity and releases claims atomically.
 
 The handoff brief gate preserves withheld successor SENDs across automatic native loss
 and restart until Owner resolution or cancellation; explicit lifecycle cancellation
@@ -411,7 +411,7 @@ the session (#907, #916). The adapter reports `turn.started` with `native_trigge
 and no `command_id`. The id identifies that native run in this generation. The
 trigger names the positive native start signal.
 The Agent is `busy`, and the turn is an ordinary `turns` row with no starting command, so
-results, usage, Goal turn counts, checks and background wakes read it like any other
+results, usage and background wakes read it like any other
 turn. No command is invented. Facts of this turn omit `command_id`, and Store accepts
 that only for the exact running turn that has a trigger and no bound send.
 
@@ -599,7 +599,6 @@ retry a lost acknowledgement and must report a gap/reconcile current state inste
 | resume | reopen the retained native subject as a new generation; new text only when explicitly supplied |
 | approve / deny / answer | exact pending request |
 | configure | report now/next_tool/next_turn/next_session application |
-| goal.* | native/Eliot goal, added with automation |
 | cancel | withdraw undispatched work |
 | compact / fork / background | only supported native mechanisms |
 
@@ -773,9 +772,9 @@ Selector children remain independent. No second run/action journal is introduced
 
 Queued future sends are FIFO but do not block current-turn control/request replies.
 An unresolved dispatched/unknown input without exact turn association blocks later
-send/configure/Goal continuation. Active/unknown turn blocks the next turn; unknown
-transition blocks another takeover. A dispatched/unknown configure holds later configure,
-new input and native/Eliot Goal start/resume until exact settings/outcome readback or
+sends and configuration changes. An active or unknown turn blocks the next turn.
+An unknown transition blocks another takeover. An unresolved configure holds later
+configuration changes and new input until exact settings and outcome readback or
 explicit resolution. These gates are predicates over command/turn rows, not separate
 queues or tables. Stop/interrupt/readback and valid exact request replies remain available.
 
@@ -1230,15 +1229,11 @@ A pass deletes at most 128 commands and 128 writes. A command set larger than
 128 is kept intact. Retain command bindings/results in `commands` and other mutation bindings/results
 in `writes` for at least the supported retry window plus the allowed clock-skew
 margin. Cleanup must not make an accepted id look new or replay an external effect.
-An unresolved Running Goal-round reservation remains pinned in `writes` beyond
-the age cutoff: the existing round commit/error paths still need that row to
-finalize and release their marker after proven cleanup. The owning stored DTO is
-in [Store Goals](../../crates/eliot-store/src/goals.rs). Exclude these pins before
-selecting the bounded deletion page, so eligible expired replies behind them can
-still be pruned. Finished/Failed round replies use the ordinary age/retry floors;
-an unproven-custody marker independently retains single-flight even if its expired
-Failed reply is pruned. This does not extend retention of completed replies or
-change absent-id age validation.
+[Receipt retention](../../crates/eliot-store/src/retention.rs#L1355) still pins
+legacy round reservations with a stored `Running` outcome. Age cannot establish
+the outcome of an interrupted check. The deletion query excludes these pins
+before paging. Completed receipts use the usual retention window. The historical
+read path does not execute or replay a round.
 Once a complete expansion is gone, `command.children` returns `history_gap`.
 
 The sweep prunes delivered completion digests seven days after `delivered_at`

@@ -1056,30 +1056,9 @@ macro_rules! swarm_methods {
             ProviderClearHold: "provider.clear_hold", $crate::api::ProviderClearHoldRequest => $crate::api::ProviderClearHoldResponse,
                 true, [Owner], false, 30, direct provider_clear_hold(request, principal),
                 checked, "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
-            GoalSet: "goal.set", $crate::api::GoalSetRequest => $crate::api::GoalView,
-                true, [Owner], false, 30, direct goal_set(request, principal),
-                checked, "Replay an accepted Agent Goal set with its original ID and definition. Use task.create or task.edit for managed work.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
-            GoalRetirementStatus: "goal.retirement_status", $crate::api::GoalRetirementStatusRequest => $crate::api::GoalRetirementStatus,
-                false, [Owner], false, 30, direct goal_retirement_status(request, principal),
-                checked, "Read the durable Agent Goal retirement gate; unknown or pending evidence keeps it undrained.", {};
-            GoalPause: "goal.pause", $crate::api::GoalPauseRequest => $crate::api::GoalView,
-                true, [Owner], false, 30, direct goal_pause(request, principal),
-                checked, "Replay an exact retained Owner pause receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};
-            GoalClear: "goal.clear", $crate::api::GoalClearRequest => $crate::api::GoalView,
-                true, [Owner], false, 30, direct goal_clear(request, principal),
-                checked, "Replay an exact retained Owner clear receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
-            GoalResume: "goal.resume", $crate::api::GoalResumeRequest => $crate::api::GoalView,
-                true, [Owner], false, 30, direct goal_resume(request, principal),
-                checked, "Replay an exact retained Owner resume receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
-            GoalRound: "goal.round", $crate::api::GoalRoundRequest => $crate::api::GoalRoundResponse,
-                true, [Owner], false, 30, direct goal_round(request, principal),
-                "Replay an exact retained Owner Goal round receipt; fresh Agent Goal rounds are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};
-            GoalRoundClose: "goal.round.close", $crate::api::GoalRoundCloseRequest => $crate::api::GoalRoundCloseResponse,
-                true, [Owner], false, 30, direct goal_round_close(request, principal),
-                "Replay an exact retained Owner Goal round-close receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","round":"idle:1"};
             MailSend: "mail.send", $crate::api::MailSendRequest => $crate::api::MailSendResponse,
                 true, [Owner, Agent, Attempt, RemoteManager], true, 30, direct mail_send(request, principal),
                 checked, "Queue Agent mail or send Task peer mail to task:<id> on a contract:<name> thread.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};

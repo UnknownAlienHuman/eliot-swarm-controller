@@ -292,28 +292,6 @@ impl ReadyToolBatch {
     }
 }
 
-/// Daemon-derived worktree facts attached only after the native source batch
-/// digest has been checked and the exact active turn is identified.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompletionWorktreeCapture {
-    pub base: String,
-    pub fingerprint: String,
-    pub files: u64,
-    pub lines: u64,
-}
-
-impl CompletionWorktreeCapture {
-    fn validate(&self) -> Result<()> {
-        if !is_git_oid(&self.base) || !core::is_lowercase_hex(&self.fingerprint, 64) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "completion worktree capture is invalid",
-            ));
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn provider_response_route_event_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
@@ -1877,7 +1855,7 @@ impl Store {
     /// command/turn facts, source cursor, and last-batch acknowledgement.
     pub fn put_batch(&mut self, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit> {
         self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, None, None, None, now);
+        let result = self.put_batch_inner(batch, None, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1923,7 +1901,7 @@ impl Store {
             for batch in batches {
                 tx.execute_batch("SAVEPOINT ready_tool_batch")
                     .map_err(sql_error!(@ "SAVEPOINT ready_tool_batch"))?;
-                let outcome = Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, now)
+                let outcome = Self::put_batch_tx(&tx, batch.into_batch(), None, now)
                     .map_err(source_batch_error);
                 if let Err(error) = &outcome {
                     if error.is_persistence_failure() {
@@ -1947,19 +1925,6 @@ impl Store {
         }
     }
 
-    pub fn put_batch_with_completion_capture(
-        &mut self,
-        batch: PreparedSourceBatch,
-        worktree: Option<CompletionWorktreeCapture>,
-        project_check: Option<bool>,
-        now: i64,
-    ) -> Result<BatchCommit> {
-        self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, None, worktree, project_check, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     pub fn put_native_child_batch(
         &mut self,
         producer: &str,
@@ -1968,13 +1933,7 @@ impl Store {
         now: i64,
     ) -> Result<BatchCommit> {
         self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(
-            batch,
-            Some((producer, producer_generation)),
-            None,
-            None,
-            now,
-        );
+        let result = self.put_batch_inner(batch, Some((producer, producer_generation)), now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1983,22 +1942,13 @@ impl Store {
         &mut self,
         batch: PreparedSourceBatch,
         native_producer: Option<(&str, i64)>,
-        completion_worktree: Option<CompletionWorktreeCapture>,
-        project_check: Option<bool>,
         now: i64,
     ) -> Result<BatchCommit> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| source_batch_error(sql_error!(error, "BEGIN IMMEDIATE")))?;
-        let result = Self::put_batch_tx(
-            &tx,
-            batch,
-            native_producer,
-            completion_worktree,
-            project_check,
-            now,
-        );
+        let result = Self::put_batch_tx(&tx, batch, native_producer, now);
         match result {
             Ok(commit) => {
                 commit_source_batch(tx, &self.write_faulted)?;
@@ -2012,8 +1962,6 @@ impl Store {
         tx: &Transaction<'_>,
         prepared: PreparedSourceBatch,
         native_producer: Option<(&str, i64)>,
-        completion_worktree: Option<CompletionWorktreeCapture>,
-        project_check: Option<bool>,
         now: i64,
     ) -> Result<BatchCommit> {
         let PreparedSourceBatch {
@@ -2022,17 +1970,6 @@ impl Store {
             replay_policy,
         } = prepared;
         let observed = native_producer.is_some();
-        if let Some(worktree) = completion_worktree.as_ref() {
-            worktree.validate()?;
-        }
-        if (completion_worktree.is_some() || project_check.is_some())
-            && (observed || batch.source != "stream")
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "completion worktree capture requires the native stream source",
-            ));
-        }
         require_nonempty(&batch.batch_id, "batch_id")?;
         require_nonempty(&batch.source, "source")?;
         // Stamp the committing batch identity into a warning singleton up
@@ -2496,50 +2433,6 @@ impl Store {
                 event.data["native_wake_cancel"] = json!(cancellation);
                 enriched = Some(event);
             }
-            if !observed
-                && batch.source == "stream"
-                && source_event.kind == "turn.completed"
-                && projection.active_turn.as_deref()
-                    == source_event.data.get("turn_id").and_then(Value::as_str)
-                && (completion_worktree.is_some() || project_check.is_some())
-            {
-                let mut event = published.as_ref().clone();
-                if let Some(data) = event.data.as_object_mut() {
-                    if let Some(worktree) = completion_worktree.as_ref() {
-                        data.insert(
-                            "worktree".to_owned(),
-                            json!({
-                                "base": &worktree.base,
-                                "fingerprint": &worktree.fingerprint,
-                                "files": worktree.files,
-                                "lines": worktree.lines,
-                            }),
-                        );
-                    }
-                    if let Some(required) = project_check {
-                        data.insert(
-                            "project_check".to_owned(),
-                            json!(if required { "required" } else { "off" }),
-                        );
-                    }
-
-                    core::limits::bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
-                }
-                let mut data_bytes = encode_json(&event.data)?.len();
-                if data_bytes > MAX_EVENT_BYTES {
-                    if let Some(data) = event.data.as_object_mut() {
-                        data.remove("worktree");
-                    }
-                    core::limits::bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
-                    data_bytes = encode_json(&event.data)?.len();
-                }
-                if data_bytes > MAX_EVENT_BYTES
-                    && let Some(data) = event.data.as_object_mut()
-                {
-                    data.remove("project_check");
-                }
-                enriched = Some(event);
-            }
             if is_workflow_child(published) {
                 let parent = if let Some((session, turn)) = workflow_child_parent(published) {
                     projection.native_ref.as_deref() == Some(session.as_str())
@@ -2665,26 +2558,6 @@ impl Store {
                     scope,
                     reference,
                 )?;
-            }
-            if native_event.kind == "turn.completed"
-                && native_event.data["outcome"] == "success"
-                && native_event.data["project_check"] == "required"
-                && let (Some(turn_id), Some(fingerprint)) = (
-                    native_event.data["turn_id"].as_str(),
-                    native_event.data["worktree"]["fingerprint"].as_str(),
-                )
-            {
-                db!(launch_result::insert_project_check_obligation_tx(
-                    tx,
-                    launch_result::NewProjectCheckObligation {
-                        completion_seq: stored.seq,
-                        agent: agent_num,
-                        generation: batch.generation,
-                        turn_id,
-                        fingerprint,
-                        created_at: now,
-                    },
-                ));
             }
             let (effects, hold_events) = persist_effects(
                 tx,

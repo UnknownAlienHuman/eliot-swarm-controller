@@ -142,10 +142,10 @@ non-admission refusal or proof that no input was written.
 | launch/send | Explicit models use `serve --model <id>`, then `session/start` inherits that route. `turn/start` sends input after readiness. |
 | steer/interrupt | steer is turn/steer with the exact expected turn. Interrupt is turn/cancel with the captured turn. An empty Owner binding allows idle confirmation only under the [shared control policy](../spec/plugin-protocol.md#host-requests). The native queue is retained |
 | inject | exact supported steer or explicit next-send prepend, mechanism reported; active_turn uses the actual turn/steer mechanism with the exact expected turn (`muse.turn/steer`), other points unsupported here |
-| stop/resume | interrupt the captured busy turn and await native terminal evidence within the core bound, then clear/pause native Goal as necessary and close owned host; missing evidence retains an unknown turn; resume exact session without old input |
+| stop/resume | interrupt the captured busy turn and await native terminal evidence within the core bound, then close the owned host; missing evidence retains an unknown turn; resume exact session without old input |
 | approve/deny/answer | exact session/child request id and offered choice/requirement; public details are the shared ApprovalRequest/QuestionRequest, answers are the universal answers map |
 | configure | `session/setModel` carries the catalogue's provider and profile between turns. Its exact acknowledgment and `session/read` prove selector admission before the overlay commits. Effort travels in per-turn `reasoningEffort` in `turn/start`. An effort-only revision keeps the last selector. |
-| goal | native set/edit/pause/resume/clear where installed schema supports them |
+| goal | Swarm exposes no Agent Goal mutation. Managed launches use Task admission. |
 | compact | Idle `session/compact` on the latest completed native turn. Swarm waits for the committed manual compaction item before reporting the command applied. |
 | fork/background | native-only, advertised after implementation |
 

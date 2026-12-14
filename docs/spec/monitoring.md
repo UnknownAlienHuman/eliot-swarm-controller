@@ -878,15 +878,11 @@ or Unix.
 
 ### Read-only progress fingerprint
 
-Goal progress uses:
-
-```text
-HEAD + sorted(dirty/untracked path, type, size, content hash)
-```
-
-Only already-dirty/untracked, nonignored, nonscratch paths are read. Symlink target text
-is hashed without following it. File/byte caps return `unavailable`; incomplete data
-never counts as no progress. No temporary index, `git add`, `write-tree` or object write.
+The [Task turn fingerprint](../../crates/eliot-daemon/src/git_monitor.rs)
+uses the HEAD tree and the digest of dirty and untracked content. Capture
+checks that the tree and digest remain stable. An unavailable or incomplete
+capture cannot establish a lack of progress. Ordinary chat turns do not
+trigger project checks.
 
 ## Work recorded in Git
 
@@ -1003,9 +999,8 @@ provider handoff policy. The model mismatch hold requires a separate
 successful provider response naming a different model.
 
 A hold is `Held` or `Probing`. It blocks new provider-backed launch/send/steer work in
-that scope, including queued dispatch. Future Goal work that admits provider-backed
-commands uses the same gate. A launch with linked input must reject before either effect;
-resume without new text, readback, request replies, interrupt and stop remain available.
+that scope, including queued dispatch. A launch with linked input must reject before either effect.
+Resume without new text, readback, request replies, interrupt and stop remain available.
 Resume with text is a linked send and remains gated. Steer remains bound to its exact
 active turn and generation.
 
@@ -1014,7 +1009,7 @@ Muse also records a `model_mismatch` hold from the exact, controlled
 hold with the observation, including when native cancellation is still
 unconfirmed. The scope `model:<profile>` is independent of the account
 or quota hold. It refuses launch, send, steer, resume with or without
-input, restart continuation, Goal rounds and probes for that profile.
+input, restart continuation and probes for that profile.
 The hold has no timer or probe budget. One Owner inbox item tracks it
 until the Owner clears it or launch, send, steer or resume preparation
 observes a changed installed Muse build or native settings file. A hold
@@ -1221,8 +1216,8 @@ A no-code-progress notice uses
 the elapsed time since the recorded code progress basis.
 At most one incident and one
 recovery notice are ever sent per incident, so an unchanged unread set cannot
-generate further wakes. Binding an advisory attention event never starts a Goal
-or reoffers mail; automatic idle/Goal/mail nudges ignore the attention kind.
+generate further wakes. An advisory attention event does not reoffer mail
+or start work.
 Sweeps include idle/stopped managers with current native registrations;
 the candidate lookup checks registration existence without traversing child turns.
 Child capture visits at most `NATIVE_CHILD_ATTENTION_PAGE_SIZE` registrations
@@ -1375,7 +1370,7 @@ and native current state, one key at a time:
 - `service:<name>`: adopted/managed service state;
 - `provider:<scope>`: hold/probe state;
 - `git:<worktree>`: rebuild current facts;
-- rule/timer/Goal/mail keys: their owning projections.
+- rule, timer and mail keys: their owning projections.
 
 Dispatched effects become unknown until verb-specific readback. No reconcile pass blindly
 repeats a native or external write.
@@ -1438,7 +1433,7 @@ page shows no line.
 
 ## Views
 
-The daemon uses the same supervisor for long-lived rule, Goal, retention,
+The daemon supervises the Task controller, Task publication, retention,
 process monitoring, Git, attention, mail reoffer and completion digest workers.
 Each worker restarts independently after an unexpected failure. Retry delays
 increase from 250 ms to at most 30 s. `swarm status` exposes worker health,
@@ -1461,17 +1456,14 @@ capability/orphans, provider hold, workspace phase, requested/effective route an
 Git/edit facts. A stale or unknown value is shown explicitly, never hidden or converted
 to zero.
 
-An Agent diagnosis includes its retained Eliot Goal status, pause or block reason,
-generation binding when it differs from the current Agent, and any running or unknown
-round marker. A blocked check includes its bounded observation and can explain the
-diagnosis of an otherwise idle Agent.
+An Agent diagnosis can include a historical Goal's last status, pause or block
+reason, generation binding and bounded check observation. If a legacy round
+has no proven outcome, history reports it as unknown. No check is scheduled.
 
-`daemon.status.health` and the `swarm status` health line report
-Goals without progress, active repeat windows, and repeated-failure inbox items.
-Goals without progress include blocked Goals, Goals paused at the completion
-deferral limit, and active Goals confirmed stuck. Both inbox item counts exclude
-snoozed rows. The in-memory window count includes unexpired windows that have
-observed at least one failure or refusal, including windows below the alert threshold.
+`daemon.status.health` reports active repeat windows and repeated-failure
+inbox items. The inbox count excludes snoozed rows. The in-memory window
+count includes unexpired windows that observed at least one failure or
+refusal, including windows below the alert threshold.
 
 The standard log records `daemon.command_storm` once when an authenticated
 principal/method pair accumulates at least 32 refused submissions in its ten-second
@@ -1490,12 +1482,6 @@ maintenance shutdown. Authenticated RPC methods other than
 failure code and operation, validation field when available, and normalized redacted
 cause. Those windows count failures and log `daemon.rpc_storm` with the cause.
 
-The same counter records a repeated Goal failure at the third matching failure
-in a minute. Goal failures match by Agent generation, Goal definition including
-the resolved check, failure class, and code. Changing check output or blocking on
-the round budget leaves the cause unchanged. Replaying a retained Goal round
-reuses the original outcome without increasing the count.
-
 The first qualifying repeat opens one current Owner inbox item per cause and commits
 one daemon attention notification in the same transaction. Matching failures refresh
 the occurrence and later qualifying windows update its diagnostic. A snooze holds for
@@ -1504,9 +1490,8 @@ when the limit is reached. Dropped causes at any of these limits share one addit
 overflow item, notification, and `daemon.repeat_failure_overflow` log record per
 occurrence. The overflow item clears after one minute without another overflow.
 A cause resolves after a minute without a matching failure
-or 20 seconds without a matching storm refusal. A Goal alert also resolves when its
-Goal completes, is replaced, paused, or cleared, or its Agent generation ends.
-A recurrence must meet the repeat threshold to open a new item and notification.
+or 20 seconds without a matching storm refusal. A recurrence must meet the repeat
+threshold to open a new item and notification.
 
 When the Router commits a third rejection of the same command verb for the same
 Agent within one minute, it records `daemon.repeated_command_rejected` and uses
@@ -1664,7 +1649,7 @@ the ordinary revision-bound actions and cursor.
 | --- | --- |
 | Project policy | Retained Swarm Agent creation, project policy applied flag and explicit opt-out reason from admission (#868). |
 | Steers | Retained steer commands classified by caller and automation cause. |
-| Checks | Captured shell invocations and recorded Swarm Goal or fast project check runs. `checks.counts.goal_rounds` reports completed, blocked, and unknown round outcomes from retained daemon `goal.round` events, including outcomes without a checker exit. Continued and retryable rounds do not contribute to those counts. Goal round coverage uses its own event bound and retention evidence. |
+| Checks | Captured shell invocations and retained historical check events. For managed verification, read the Task’s CheckRun records. |
 | Waits | Captured shell invocations matching wait commands. `waits.counts.idle_queue` counts interactive launch intents enqueued in the window, with total wait milliseconds from enqueue to admission, or to the window end for intents still queued. This measures time waiting for an Agent to be admitted. Timer waits and rejected intents lack a retained wait interval and are excluded. Receipt and command retention can leave gaps. |
 | Swarm fact notes | Deliveries, moves and cancellations of retained fact notes, with counts and confirmed corrections by kind. |
 | Owner backlog | All current decision subjects, including snoozed revisions, with per-kind counts and ages from each source row's recorded transition time. |
@@ -1678,12 +1663,6 @@ The attention worker samples liveness on startup and every three minutes (#871).
 An unchanged Stuck candidate becomes reportable after two consecutive sweeps.
 Swarm logs `daemon.liveness_stuck` once per episode and exposes the current
 subject in the Owner inbox. Each command has at most one current command item.
-An active Goal with a running turn on its bound Agent generation waits for that
-turn when the Goal has no unresolved round and an owned process is running or
-an open native source is healthy or slow. A stale or failed source alone
-supplies no execution evidence for the Agent or Goal. The active turn's wait
-is independent of the Goal cadence. A start with neither a dispatcher nor
-running custody still qualifies for Stuck after confirmation.
 The `swarm status` liveness summary includes the number of confirmed commands
 without a dispatcher and the oldest command's ID and age, including snoozed
 items (#929, #883).
@@ -1722,13 +1701,8 @@ command admission rechecks the inbox subject revision before admitting Stop;
 Stop uses the existing native and process-custody path. Other direct Agent
 Stuck cases offer `agent.get` only.
 
-For a stuck active Goal (`active_goal_without_round_or_timer`, #871, #904),
-`owner.inbox` offers a ready `goal.round` (`round`) recommendation alongside
-`goal.get` (`inspect`) only when Store proves the current Goal is active and
-the Agent is cleanly idle with an unconsumed idle key or due cadence slot.
-Otherwise `recommended` remains absent and inspection stays available. Other
-Stuck kinds expose only their existing readback choice when no safe corrective
-action is available. The selected action is bound into the item's revision;
+Other Stuck kinds expose only their existing readback choice when no safe
+corrective action is available. The selected action is bound into the item's revision;
 `owner.decide` reprojects that exact subject and revision before admitting it.
 Snooze hides the current inbox revision until its subject changes. The sweep
 prunes snoozes for subjects that no longer project.
@@ -1749,9 +1723,8 @@ It unwraps command strings passed via `bash -lc`, `sh -c`, `powershell -Command`
 and `pwsh -c`. Counts are based on the captured invocation text. Conditional
 segments can be counted even when the shell skips them.
 
-Swarm checks count Goal exits and `project.check.finished` fast-check facts with
-a proven direct exit. Before this release the fast-check worker did not retain
-these facts. Swarm context injections use the timestamp of `command.applied`. Service mail
+Swarm checks count Task check outcomes with a proven direct exit. Swarm context
+injections use the timestamp of `command.applied`. Service mail
 counts once per durable delivery. Normalized input sums uncached input and cache
 reads. Average context uses one measured first-call input sample per retained
 completed turn when available. Later calls lack a comparable retained sample.

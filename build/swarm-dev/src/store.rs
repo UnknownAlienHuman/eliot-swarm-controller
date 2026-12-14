@@ -57,6 +57,7 @@ fn without_writer(table: &str) -> Option<&'static str> {
         | "timers"
         | "repeat_failure_alerts"
         | "goal_check_history"
+        | "project_check_obligations"
         | "schema_migrations" => Some("src/schema.rs"),
         "assignment_legacy_floors" => Some("src/assignment.rs"),
         "store_identity" => Some("src/capacity.rs"),

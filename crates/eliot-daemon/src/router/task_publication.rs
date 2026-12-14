@@ -851,7 +851,7 @@ impl Router {
             }
         } else {
             let paths = git.changed_paths(&step.candidate.base, new_oid).await?;
-            if super::goal_scope::task_result_finding(
+            if super::task_scope::task_result_finding(
                 &paths,
                 &definition.scope,
                 project.policy.as_ref(),

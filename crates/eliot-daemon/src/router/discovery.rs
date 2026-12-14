@@ -369,7 +369,7 @@ impl Router {
         if method.name.starts_with("var.") {
             unsupported.push("tree variable scopes are unsupported.".to_owned());
         }
-        if method.name.starts_with("goal.") {
+        if method.name == "goal.get" {
             unsupported.push("native Goal mode is unsupported.".to_owned());
         }
         let mut example = (method.example)();
@@ -772,7 +772,7 @@ fn method_limits(name: &str) -> &'static str {
             "Owner anywhere, or a manager for a worker in its controlled scope, choosing a profile or role in the worker's worktree with authority equal or narrower. Exact source generation; at most 64 selected plain SENDs. Reserve child IDs before launch preparation. Choose profile, role or ad-hoc harness/model/effort/auth/cmd. No launch prompt. launch.project continues a chat in a registered project: B runs in the target standard worktree while retaining A's authorization scope, and B's organization link records continued_from. Exact session readiness precedes atomic H2 handoff. Failure retains created B; stop separately. Same-ID replay never launches again. Finish an untransferred ready B with ordinary swarm.handoff."
         }
         "swarm.handoff" => {
-            "Owner anywhere, or a manager between two workers (never itself) in its own controlled scope for caller-issued inputs only. Distinct existing Agents in the same project; exact generations and retained task SEND required. At most 64 selected plain accepted/queued SENDs and configured selector bound. A quiescent, B cleanly idle. Owner transfers all live claims, a quiescent Goal (paused), and all children atomically; Agent handoffs never move children, claims or Goals. Brief first; failed/unknown brief holds successors queued until resolution or cancellation. No native resend on retry."
+            "Owner anywhere, or a manager between two workers (never itself) in its own controlled scope for caller-issued inputs only. Distinct existing Agents in the same project; exact generations and retained task SEND required. At most 64 selected plain accepted/queued SENDs and configured selector bound. A quiescent, B cleanly idle. Owner transfers live claims and children atomically. Agent handoffs leave both in place. Historical Goals remain with the source Agent. Brief first; failed/unknown brief holds successors queued until resolution or cancellation. No native resend on retry."
         }
         "command.cancel" => {
             "Owner withdraws accepted/queued SEND children of swarm.handoff; a manager cancels a SEND it issued itself while accepted/queued in its controlled scope (handoff child, ordinary SEND or own selector SEND child). Dispatched or unknown inputs cannot be cancelled. Retry the same id and command_id."
@@ -799,14 +799,12 @@ fn method_limits(name: &str) -> &'static str {
             "Metadata/history only; native support and view availability are capability-dependent. History views are subject, turns or items. No Agent is created; hook callbacks are private plugin traffic."
         }
         "command.submit" => {
-            "args is the verb-specific DTO object. Inspect agent.get for the exact target generation's native capabilities; unsupported operations reject. Turn/request-sensitive operations require exact bindings. CLI wait is client-side, not an agent.wait method. Agent child launch (verb launch with parent): omit profile_snapshot (the daemon freezes it from the named profile); omit profile to reuse the parent snapshot verbatim or name an approved child_profiles entry (same harness allows its own model and effort with inherited native authority); workspace identifies the parent source checkout (a different workspace rejects); launch creates a separate managed worktree in the same repository, with an optional branch name; explicit base requires worktree and is limited to the parent branch history; parent defaults to self; project/control/capacity inherited. The Owner may override project Goal defaults individually. Other callers may only tighten an inherited policy. Executable check overrides and escalation require the Owner. args.no_policy records a reason and skips both the policy Goal and the fast check."
+            "args is the verb-specific DTO object. Inspect agent.get for the exact target generation's native capabilities; unsupported operations reject. Turn/request-sensitive operations require exact bindings. CLI wait is client-side, not an agent.wait method. Agent child launch (verb launch with parent): omit profile_snapshot (the daemon freezes it from the named profile); omit profile to reuse the parent snapshot verbatim or name an approved child_profiles entry (same harness allows its own model and effort with inherited native authority); workspace identifies the parent source checkout (a different workspace rejects); launch creates a separate managed worktree in the same repository, with an optional branch name; explicit base requires worktree and is limited to the parent branch history; parent defaults to self; project/control/capacity inherited. The Owner may override project Goal defaults individually. Other callers may only tighten an inherited policy. Executable check overrides and escalation require the Owner. args.no_policy records a reason and skips inherited project policy. Explicit Goals still use Task admission."
         }
         "events.read" | "events.subscribe" => {
             "At most 1000 events per page and the encoded event-page byte budget; subscribe waits at most 30000 ms. Agent events remain self-scoped. History gaps do not authorize replay."
         }
-        "goal.set" | "goal.round" => {
-            "Eliot mode only. Automatic idle driving requires max_turns or max_rounds unless a cadence is set. A round names exactly one idle_seq or slot; unknown effects are not replayed."
-        }
+        "goal.get" => "Read historical Agent Goals in Eliot mode. Managed work uses Tasks.",
         "claim.set" | "claim.list" | "claim.release" | "who" => {
             "Advisory attribution only; claims grant no write authority. Owner must select the subject Agent for claim writes; Agents act as self. Results retain configured claim/attribution bounds."
         }

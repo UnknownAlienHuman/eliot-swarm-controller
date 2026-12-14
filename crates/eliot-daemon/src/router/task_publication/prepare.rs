@@ -94,7 +94,7 @@ impl Router {
                 )
             })?;
         let paths = git.rebuilt_paths(rebuilt).await?;
-        Ok(super::super::goal_scope::task_result_finding(
+        Ok(super::super::task_scope::task_result_finding(
             &paths,
             &definition.scope,
             project.policy.as_ref(),

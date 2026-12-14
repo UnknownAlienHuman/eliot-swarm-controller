@@ -534,7 +534,6 @@ pub(crate) fn delete_expired_writes(
         rusqlite::named_params! {
             ":write_cutoff": batch.cutoff,
             ":write_limit": batch.limit,
-            ":running_goal": goals::goal_round_running_outcome_json()?,
         },
     )
     .map_err(sql_error!())

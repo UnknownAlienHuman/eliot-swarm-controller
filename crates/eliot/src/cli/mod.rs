@@ -30,8 +30,8 @@ mod update;
 mod waits;
 
 use self::args::{
-    AuthCommand, CliCommand, DaemonArgs, GoalArgs, GoalCommand, LsArgs, MsgArgs, MsgCommand,
-    PageArgs, ProjectArgs, ProjectCommand, StandAction,
+    AuthCommand, CliCommand, DaemonArgs, LsArgs, MsgArgs, MsgCommand, PageArgs, ProjectArgs,
+    ProjectCommand, StandAction,
 };
 use self::support::Failure;
 pub(crate) use daemon::run_daemon;
@@ -83,12 +83,6 @@ pub(crate) fn prepare_input(command: &mut CliCommand) -> Result<(), Failure> {
                 text, text_file, ..
             },
         }) => (text, text_file.take()),
-        CliCommand::Goal(GoalArgs {
-            command: GoalCommand::Set(args),
-        }) => {
-            args.text = args.text.take().or_else(|| args.positional_text.take());
-            (&mut args.text, args.text_file.take())
-        }
         _ => return Ok(()),
     };
     *text = load_text(text.take(), file.as_deref())?;
@@ -229,7 +223,6 @@ pub(crate) fn dispatch(
             Box::pin(rules::run_provider(args, data_dir, json_output, id))
         }
         CliCommand::Project(args) => Box::pin(rules::run_project(args, data_dir, json_output, id)),
-        CliCommand::Goal(args) => Box::pin(rules::run_goal(args, data_dir, json_output, id)),
         CliCommand::Discover(args) => Box::pin(agents::run_discover(args, data_dir, json_output)),
         CliCommand::Harnesses => Box::pin(agents::run_harnesses(data_dir, json_output)),
         CliCommand::Models(args) => Box::pin(agents::run_models(args, data_dir, json_output)),

@@ -23,7 +23,6 @@ mod agent_custody;
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
-mod launch_result;
 mod online_backup;
 use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
@@ -170,9 +169,7 @@ mod retention;
 mod schema;
 mod source_batches;
 mod source_state;
-pub use source_batches::{
-    CLOSED_SOURCE_BATCH_LOCATION, CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch,
-};
+pub use source_batches::{CLOSED_SOURCE_BATCH_LOCATION, PreparedSourceBatch, ReadyToolBatch};
 mod source_handoff;
 mod source_install;
 mod switch;

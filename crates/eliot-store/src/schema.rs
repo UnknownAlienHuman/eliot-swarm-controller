@@ -3036,18 +3036,13 @@ impl Store {
                     admission::FIRST_OWNER_MESSAGE_PREDICATE
                 ),
             ),
-            // The inbox reads only live goals; without this the projection
-            // scans the whole goal history including settled rows. The reason
-            // literal must match the one the projection interpolates.
+            // Preserve the legacy Goal index for older readers.
             (
                 OWNER_INBOX_GOAL_STATUS_VERSION,
-                &format!(
-                    "CREATE INDEX owner_inbox_goal_status ON goals(agent, mode, generation, revision)
+                "CREATE INDEX owner_inbox_goal_status ON goals(agent, mode, generation, revision)
                      WHERE json_extract(state,'$.status') IN ('active','blocked')
                         OR (json_extract(state,'$.status') = 'paused'
-                            AND json_extract(state,'$.paused_reason') = '{reason}');",
-                    reason = crate::goals::COMPLETION_DEFERRAL_LIMIT_REASON
-                ),
+                            AND json_extract(state,'$.paused_reason') = 'unsuccessful_turn_deferral_limit');",
             ),
             (
                 EVENT_PRUNE_COVERAGE_VERSION,

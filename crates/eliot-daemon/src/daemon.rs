@@ -573,58 +573,6 @@ async fn initialize_runtime(
         }
         return Err(Error::new(error.code, message));
     }
-    let retirement = store.goal_retirement_status()?;
-    if !retirement.drained {
-        let counts = [
-            (
-                "legacy_launch_intents_without_plain",
-                retirement.legacy_launch_intents_without_plain,
-            ),
-            (
-                "frozen_goal_launch_commands",
-                retirement.frozen_goal_launch_commands,
-            ),
-            ("live_goals", retirement.live_goals),
-            ("pending_goal_rounds", retirement.pending_goal_rounds),
-            (
-                "unknown_goal_round_records",
-                retirement.unknown_goal_round_records,
-            ),
-            ("unsettled_goal_markers", retirement.unsettled_goal_markers),
-            (
-                "goal_continuation_commands",
-                retirement.goal_continuation_commands,
-            ),
-            (
-                "pending_goal_audit_cycles",
-                retirement.pending_goal_audit_cycles,
-            ),
-            ("audit_eligible_goals", retirement.audit_eligible_goals),
-            ("goal_audit_commands", retirement.goal_audit_commands),
-            ("goal_auditor_custody", retirement.goal_auditor_custody),
-            ("unknown_goal_states", retirement.unknown_goal_states),
-            ("missing_goal_commands", retirement.missing_goal_commands),
-        ];
-        let details = counts
-            .iter()
-            .map(|(name, count)| format!("{name}={count}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        logging::record(
-            &policy,
-            "daemon.goal_retirement_blocked",
-            &[],
-            Some(&Error::new(
-                ErrorCode::BadState,
-                format!("legacy Agent Goal work remains: {details}"),
-            )),
-        );
-        return Err(Error::new(
-            ErrorCode::BadState,
-            format!("daemon startup blocked by legacy Agent Goal work: {details}"),
-        ));
-    }
-    logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
     store.require_legacy_journal_drained()?;
     let converted =
         crate::work_truth::legacy_agent_journal_conversion(data_dir.path(), true).await?;
@@ -1026,16 +974,6 @@ async fn spawn_workers(
         worker_reporter.clone(),
         worker_stop.subscribe(),
         mail_factory,
-    ));
-    let project_check_router = router.clone();
-    let project_check_factory = move |shutdown: watch::Receiver<bool>| {
-        crate::router::run_project_checks(project_check_router.clone(), shutdown)
-    };
-    workers.spawn(crate::daemon::workers::supervise(
-        "project_checks",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        project_check_factory,
     ));
     let wake_router = router.clone();
     let wake_reporter = worker_reporter.clone();

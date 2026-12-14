@@ -11,7 +11,6 @@ use std::{sync::Arc, time::Duration};
 pub(super) const WORKER_NAMES: &[&str] = &[
     "project_operations",
     "trigger_scheduler",
-    "project_checks",
     "maintenance",
     "monitor",
     "git_sampler",
