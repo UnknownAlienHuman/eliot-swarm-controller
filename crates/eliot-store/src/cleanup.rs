@@ -38,22 +38,51 @@ const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
 
+// Store receipts encode the outcome as a literal JSON string. Normalize
+// whitespace and keep escaped ASCII or malformed input for the exact JSON
+// check below. SQLite maintains this subset even for older writers.
+macro_rules! pending_cleanup_filter {
+    () => {
+        r#"method='cleanup.apply' AND CASE WHEN json_valid(result)
+            THEN instr(json_extract(result,'$.items'),'"outcome":"unknown"')>0
+              OR instr(result,'\u00')>0
+            ELSE 1 END"#
+    };
+}
+
+pub(crate) const PENDING_CLEANUP_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS pending_cleanup_applies ON writes(method,id) WHERE ",
+    pending_cleanup_filter!()
+);
+
+// Start with unresolved receipts, then seek the consumed plan by apply_id.
+const PENDING_CLEANUP_ITEMS: &str = concat!(
+    "FROM writes w INDEXED BY pending_cleanup_applies
+     CROSS JOIN cleanup_plans p ON p.apply_id=w.id
+     CROSS JOIN json_each(w.result,'$.items') r WHERE ",
+    pending_cleanup_filter!(),
+    " AND json_extract(r.value,'$.outcome')='unknown'"
+);
+
 // Registered descendants have their own unknown rows. For a native-only
 // descendant, the still-open receipt is the only durable source of work once
 // the root is removed. Seek these roots by ID, never scan all tombstones.
-const PENDING_NATIVE_ONLY: &str = "
-    SELECT a.id FROM cleanup_plans p
-    CROSS JOIN writes w ON w.id=p.apply_id AND w.method='cleanup.apply'
+const PENDING_NATIVE_ONLY: &str = concat!(
+    "SELECT a.id FROM writes w
+    CROSS JOIN cleanup_plans p ON p.apply_id=w.id
     CROSS JOIN json_each(w.result,'$.items') r
     CROSS JOIN artifacts a ON a.id=json_extract(r.value,'$.artifact_id')
-    WHERE json_extract(r.value,'$.outcome')='unknown'
+    WHERE ",
+    pending_cleanup_filter!(),
+    " AND json_extract(r.value,'$.outcome')='unknown'
       AND a.cleanup_state='removed' AND json_extract(a.body,'$.kind')='native_session'
       AND EXISTS (
         SELECT 1 FROM json_each(r.value,'$.native_cascade') c
         WHERE json_extract(c.value,'$.artifact') IS NULL
           AND NOT EXISTS (SELECT 1 FROM json_each(r.value,'$.native_effects') e
                           WHERE e.value=json_extract(c.value,'$.native_ref'))
-      )";
+      )"
+);
 
 pub(super) fn pending_native_only_agents(connection: &Connection) -> Result<HashSet<i64>> {
     connection

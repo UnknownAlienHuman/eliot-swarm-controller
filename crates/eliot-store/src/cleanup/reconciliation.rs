@@ -90,13 +90,11 @@ impl Store {
                 )?);
         }
         if artifact.kind == ArtifactKind::NativeSession && self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cleanup_plans p JOIN writes w ON w.id=p.apply_id
-               CROSS JOIN json_each(w.result,'$.items') r
-               WHERE w.method='cleanup.apply' AND json_extract(r.value,'$.outcome')='unknown'
+            &format!("SELECT EXISTS(SELECT 1 {PENDING_CLEANUP_ITEMS}
                  AND (json_extract(r.value,'$.artifact_id')=?1 OR EXISTS(
                     SELECT 1 FROM json_each(p.body,'$.items') i, json_each(i.value,'$.native_cascade') c
                     WHERE json_extract(i.value,'$.artifact.id')=json_extract(r.value,'$.artifact_id')
-                      AND json_extract(c.value,'$.artifact.id')=?1)))",
+                      AND json_extract(c.value,'$.artifact.id')=?1)))"),
             [&artifact.id],|r| r.get::<_,bool>(0)
         ).map_err(sql_error!())? {
             return Ok(false);

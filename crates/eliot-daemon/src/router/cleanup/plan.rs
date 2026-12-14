@@ -604,11 +604,11 @@ impl Router {
             if candidate.artifact.kind == ArtifactKind::NativeSession
                 && matches!(candidate.artifact.state.as_str(), "unknown" | "removed")
                 && let Some((author, request, outcome)) = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .pending_native_cleanup(&candidate.artifact.id)?
+                    .read_snapshot({
+                        let id = candidate.artifact.id.clone();
+                        move |store| store.pending_native_cleanup(&id)
+                    })
+                    .await?
                 && (principal == "owner" || principal == author)
             {
                 candidate.native_cascade = outcome.native_cascade.map(|mut children| {

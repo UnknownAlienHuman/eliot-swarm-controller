@@ -469,6 +469,10 @@ impl Store {
             delegated_task_fence: None,
         };
         store.migrate(before_migration)?;
+        store
+            .connection
+            .execute_batch(cleanup::PENDING_CLEANUP_INDEX)
+            .map_err(sql_error!())?;
         // The project-only index orders peers by rowid for FIFO head reads.
         // The older (project, id) index orders by caller-supplied ID instead.
         store

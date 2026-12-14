@@ -119,16 +119,15 @@ impl Store {
         &self,
         id: &str,
     ) -> Result<Option<(String, CleanupApplyRequest, CleanupItemOutcome)>> {
+        self.ensure_committed_reads()?;
         let row: Option<(String,String,String)> = self.connection.query_row(
-            "SELECT p.principal,json_extract(p.body,'$.apply_request'),r.value
-             FROM cleanup_plans p JOIN writes w ON w.id=p.apply_id AND w.method='cleanup.apply'
-             CROSS JOIN json_each(w.result,'$.items') r
-             WHERE json_type(p.body,'$.apply_request')='object'
-               AND json_extract(r.value,'$.outcome')='unknown'
+            &format!("SELECT p.principal,json_extract(p.body,'$.apply_request'),r.value
+             {PENDING_CLEANUP_ITEMS}
+               AND json_type(p.body,'$.apply_request')='object'
                AND json_type(r.value,'$.native_cascade')='array'
                AND (json_extract(r.value,'$.artifact_id')=?1 OR EXISTS(
                   SELECT 1 FROM json_each(r.value,'$.native_cascade') c WHERE json_extract(c.value,'$.artifact.id')=?1))
-             LIMIT 1",
+             LIMIT 1"),
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional().map_err(sql_error!())?;
         row.map(|(principal, request, item)| {
