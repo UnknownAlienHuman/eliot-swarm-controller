@@ -202,24 +202,7 @@ pub(crate) fn task_owner_wait_on(
         return Ok(wait);
     }
     if eliot_core::TaskExecutionState::publication_verdict(reason) {
-        let summary = task_summary(conn, task)?;
-        if summary.held_reason.as_deref() == Some(reason) {
-            if Store::pending_publication_recheck_on(conn, task)?.is_some() {
-                wait.owner_action = None;
-                wait.next_step = "Swarm will recheck publication automatically against the current workflow and target.".into();
-                return Ok(wait);
-            }
-            let action = wait.owner_action.take().unwrap_or_default();
-            wait.owner_action = Some(format!(
-                "{action} After correction run `swarm task resume --task-id {task} --expected-rev {}` to recheck the Candidate. If its result or evidence is missing, resume returns the Task to an executor.",
-                summary.rev
-            ));
-            wait.next_step = if reason == "integration_unexpected" {
-                "Only this Task is held. Resume revalidates publication before any send."
-            } else {
-                "Swarm retries admission automatically when the workflow or publication settings change."
-            }.into();
-        }
+        return Ok(wait);
     } else if reason == "infra:cloud_import" {
         wait.next_at_ms = db!(conn
             .query_row(
@@ -249,7 +232,10 @@ pub(crate) fn task_owner_wait_on(
             wait.owner_action = None;
             wait.next_step = match retry.kind {
                 InfraRetryKind::Checking => "Swarm will retry the outstanding checks on the same frozen result after prior custody closes.",
-                InfraRetryKind::Integration => "Publication was not sent. Swarm will recheck custody and queue the saved candidate for fresh publication checks.",
+                InfraRetryKind::Integration => {
+                    wait.next_step = "Publication was not sent. Swarm will retry with fresh checks after custody closes, or request a new result if evidence is missing.".into();
+                    return Ok(wait);
+                }
                 _ => "Swarm will recheck admission for one bounded launch after prior custody closes.",
             }.to_owned();
         }
@@ -269,14 +255,6 @@ pub(crate) fn task_owner_wait_on(
     let result_evidence = match reason {
         "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,
         "analysis" => task_result_wait_on(conn, task, "task.checks_red", "task.false_done")?,
-        "integration_unexpected" => db!(conn.query_row(
-            "SELECT t.rev,json_extract(e.data,'$.detail') FROM tasks t
-             JOIN integration_steps s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-             JOIN events e ON e.kind='task.step_unexpected' AND json_extract(e.data,'$.step_id')=s.id
-             WHERE t.id=?1 AND s.state='failed' AND s.outcome='unexpected' AND s.updated_at=t.updated_at
-               AND json_type(e.data,'$.detail')='text' ORDER BY e.seq DESC LIMIT 1",
-            [task], |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional()),
         _ => None,
     };
     if let Some((rev, mut detail)) = result_evidence {

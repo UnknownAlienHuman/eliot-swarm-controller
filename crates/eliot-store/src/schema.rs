@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = ACCOUNT_ADMISSION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_VERDICT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -104,6 +104,7 @@ const PUBLICATION_GATE_VERSION: i64 = 211;
 const LEGACY_PROJECT_CHECK_EVIDENCE_VERSION: i64 = 212;
 const PUBLICATION_REGISTRATION_VERSION: i64 = 213;
 const ACCOUNT_ADMISSION_VERSION: i64 = 214;
+const PUBLICATION_VERDICT_VERSION: i64 = 215;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -586,6 +587,61 @@ impl Store {
              DROP TABLE IF EXISTS arbitration_cursor;
              DROP TABLE IF EXISTS manager_budgets;",
         );
+        if current < PUBLICATION_VERDICT_VERSION {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            let now = db!(tx.query_row("SELECT unixepoch()*1000", [], |row| row.get(0)));
+            db!(tx.execute_batch(
+                "ALTER TABLE tasks ADD COLUMN verdict_workflow_rev INTEGER;
+                 ALTER TABLE tasks ADD COLUMN verdict_publication_rev INTEGER;
+                 UPDATE tasks AS t SET (verdict_workflow_rev,verdict_publication_rev)=(
+                    SELECT json_extract(data,'$.workflow_rev'),json_extract(data,'$.publication_rev')
+                    FROM events WHERE kind='task.publication_blocked'
+                      AND json_extract(data,'$.task_id')=t.id AND json_extract(data,'$.rev')=t.rev
+                      AND json_extract(data,'$.gen')=t.gen
+                      AND json_extract(data,'$.reason')=CASE WHEN t.held_reason='blocked:owner_stop'
+                          THEN t.held_reason_before ELSE t.held_reason END
+                    ORDER BY seq DESC LIMIT 1)
+                 WHERE status='held';
+                 DROP INDEX events_publication_blocked;"
+            ));
+            Self::migrate_interrupted_rebuilds_tx(&tx, now)?;
+            let retries = {
+                let mut stmt = db!(tx.prepare(
+                    "UPDATE tasks SET
+                       held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN 'infra' ELSE held_reason_before END,
+                       held_reason=CASE WHEN held_reason='blocked:owner_stop' THEN held_reason ELSE 'infra' END,
+                       updated_at=?1
+                     WHERE status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
+                        THEN held_reason_before ELSE held_reason END) IN
+                        ('integration_unexpected','integration_forge_failed','integration_ci_deadline','integration_failed')
+                     RETURNING id,rev,held_reason"
+                ));
+                let rows = db!(stmt.query_map([now], |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?
+                ))));
+                db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+            };
+            for (task, rev, reason) in retries {
+                task_attempts::schedule_local_retry_tx(
+                    &tx,
+                    &task,
+                    rev,
+                    tasks::InfraRetryKind::Integration,
+                    now,
+                )?;
+                tasks::sync_task_wait_tx(&tx, &task, Some(&reason), now)?;
+            }
+            db!(tx.execute_batch("DROP INDEX integration_steps_recoverable"));
+            db!(tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [PUBLICATION_VERDICT_VERSION]
+            ));
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
         Ok(())
     }
 

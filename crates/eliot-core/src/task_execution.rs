@@ -499,19 +499,16 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
-    /// Only terminal, pre-main verdicts can be readmitted by the Owner.
+    /// Configuration verdicts wait for a change to their publication inputs.
     /// Unknown effects keep their exclusive reconciliation path.
     pub fn publication_verdict(reason: &str) -> bool {
         matches!(
             reason,
-            "integration_unexpected"
-                | "integration_preflight"
+            "integration_preflight"
                 | "integration_target_configuration"
                 | "integration_ci_configuration"
                 | "integration_ci_hardened"
-                | "integration_ci_deadline"
                 | "integration_forge_conflict"
-                | "integration_forge_failed"
                 | "integration_hardened_target"
                 | "integration_hardened_forge_steps"
                 | "integration_hardened_credential"
@@ -833,7 +830,6 @@ pub enum IntegrationTaskOutcome {
     Published,
     LeaseLost,
     Unknown,
-    Unexpected,
     NotSent,
     RetryExhausted,
 }
@@ -1094,7 +1090,6 @@ lifecycle_rules! {
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
         INTEGRATION_CHECKS_RECOVERED: [Held] "rebuild_check_recovered" ["settled_check_custody"] => Some(TaskStatus::Integrating);
-        INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
         INTEGRATION_RETRY_EXHAUSTED: [Integrating,Held] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
@@ -1333,12 +1328,6 @@ pub fn reduce_task_execution(
                 }
                 (IntegrationTaskOutcome::Unknown, false) => {
                     INTEGRATION_UNKNOWN.apply_task(&mut state)?
-                }
-                (IntegrationTaskOutcome::Unexpected, false) => {
-                    INTEGRATION_UNEXPECTED.apply_task(&mut state)?
-                }
-                (IntegrationTaskOutcome::Unexpected, true) => {
-                    state.held_reason = Some("integration_unexpected".to_owned());
                 }
                 (IntegrationTaskOutcome::RetryExhausted, _) => {
                     INTEGRATION_RETRY_EXHAUSTED.apply_task(&mut state)?

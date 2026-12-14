@@ -1,42 +1,24 @@
-//! Terminal verdicts for a queued Candidate or a provably unsent Step.
+//! Publication admission for a queued Candidate or a provably unsent Step.
 use super::*;
 
-const CHANGED_INPUTS: &str = "SELECT t.id,e.seq FROM tasks t
-             JOIN events e ON e.seq=(
-                SELECT seq FROM events WHERE kind='task.publication_blocked'
-                 AND json_extract(data,'$.task_id')=t.id ORDER BY seq DESC LIMIT 1)
-             JOIN project_registrations p ON p.id=t.project_id
-             WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
-               AND t.held_reason=json_extract(e.data,'$.reason')
-               AND t.rev=json_extract(e.data,'$.rev') AND t.gen=json_extract(e.data,'$.gen')
-               AND ((t.held_reason IN ('integration_preflight','integration_target_configuration')
-                     AND json_type(e.data,'$.publication_rev') IS NULL)
-                 OR COALESCE(json_extract(e.data,'$.publication_rev'),json_extract(e.data,'$.registration_rev'))
-                    IS NOT COALESCE(p.publication_since,p.revision)
-                 OR json_extract(e.data,'$.workflow_rev') IS NOT
-                    (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'))";
-
 impl Store {
-    /// Reopen a rebuild that an older release held after resolving the
-    /// interrupted local check. An edited, superseded or occupied subject stays held.
-    pub fn recover_held_rebuilds(&mut self, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
+    /// Restore settled local checks once. Any stale rebuild falls through to
+    /// the migration's ordinary unsent retry without retaining partial changes.
+    pub(crate) fn migrate_interrupted_rebuilds_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
         let candidates = {
-            let mut statement = db!(self.connection.prepare_cached(
+            let mut statement = db!(tx.prepare(
                 "SELECT s.id,t.id,c.id FROM integration_steps s JOIN tasks t ON t.id=s.task_id
                  JOIN json_each(s.admissions,'$.check_runs') r
                  JOIN check_runs c ON c.id=r.value AND c.task_id=t.id AND c.rev=t.rev AND c.gen=t.gen
                  WHERE s.kind='merge_test' AND s.state='failed' AND s.outcome='unexpected'
                    AND t.status='held' AND t.held_reason='integration_unexpected'
+                   AND s.sender_started=0 AND s.sender_armed=0 AND s.sender_process IS NULL
                    AND s.rev=t.rev AND s.gen=t.gen AND s.updated_at=t.updated_at
                    AND c.detector_fingerprint='integration' AND c.status='error' AND c.reason=?1
                    AND json_extract(c.local_receipt,'$.cleanup_pending')=0
                    AND json_extract(c.local_receipt,'$.completed.Error')=?1
                    AND NOT EXISTS (SELECT 1 FROM integration_steps newer
                        WHERE newer.task_id=s.task_id AND newer.rev=s.rev AND newer.gen=s.gen AND newer.id>s.id)
-                   AND NOT EXISTS (SELECT 1 FROM integration_steps active WHERE active.common_dir=s.common_dir
-                       AND active.kind<>'cleanup' AND active.state IN ('planned','sending','unknown')
-                       AND NOT (active.kind='push_main' AND active.state='planned' AND active.outcome IS 'gate_wait'))
                  ORDER BY s.updated_at,s.id",
             ));
             let rows = db!(
@@ -50,9 +32,9 @@ impl Store {
             );
             db!(rows.collect::<rusqlite::Result<Vec<_>>>())
         };
-        let mut events = Vec::new();
         for (id, task, interrupted) in candidates {
-            let recovered = self.task_write(|tx| {
+            db!(tx.execute_batch("SAVEPOINT rebuild"));
+            let recovered = (|| -> Result<()> {
                 let state = load_task_execution_state_on(tx, &task)?;
                 let active = db!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM integration_steps active, integration_steps original
@@ -61,104 +43,58 @@ impl Store {
                        AND NOT (active.kind='push_main' AND active.state='planned' AND active.outcome IS 'gate_wait'))",
                     [&id], |row| row.get::<_, bool>(0),
                 ));
-                if active || integration_control_pending(tx, &task)? {
-                    return Ok(None);
+                if active
+                    || state.status != TaskStatus::Held
+                    || integration_control_pending(tx, &task)?
+                {
+                    return Ok(());
                 }
-                let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
+                let transition =
+                    reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
                 apply_task_execution_state_tx(tx, &transition.state, now)?;
                 reopen_rebuild_tx(tx, &id)?;
                 let mut step = read_step(tx, &id)?;
                 // Entering Held cleared the ticket. Restore a train's frozen
                 // head before verifying its prefix, or give a solo retry the
                 // recovery event's ticket below.
-                if let Some(head) = step.candidate.train.as_ref().and_then(|t| t.members.first()) {
+                if let Some(head) = step
+                    .candidate
+                    .train
+                    .as_ref()
+                    .and_then(|t| t.members.first())
+                {
                     set_publication_result_tx(tx, &task, head.ticket, None)?;
                 }
                 verify_admission(tx, &step.candidate, &step.transport)?;
-                restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, &interrupted)?;
+                restore_unsent_rebuild_checks_tx(
+                    tx,
+                    &rebuild_scope(&step),
+                    &step.rebuild_checks,
+                    &interrupted,
+                )?;
                 let event = retry_rebuild_check(tx, &mut step, &interrupted, now)?
                     .ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))?;
                 if step.candidate.train.is_none() {
                     set_publication_result_tx(tx, &task, event.seq, None)?;
                 }
-                Ok(Some(event))
-            });
-            match recovered {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) => {}
-                Err(error)
-                    if matches!(
-                        error.code,
-                        ErrorCode::StaleSubject
-                            | ErrorCode::NotAllowed
-                            | ErrorCode::NotFound
-                            | ErrorCode::Unsupported
-                    ) => {}
-                Err(error) => return Err(error),
+                Ok(())
+            })();
+            if let Err(error) = recovered {
+                if !matches!(
+                    error.code,
+                    ErrorCode::StaleSubject
+                        | ErrorCode::NotAllowed
+                        | ErrorCode::NotFound
+                        | ErrorCode::Unsupported
+                        | ErrorCode::SourceIntegrity
+                ) {
+                    return Err(error);
+                }
+                db!(tx.execute_batch("ROLLBACK TO rebuild"));
             }
+            db!(tx.execute_batch("RELEASE rebuild"));
         }
-        Ok(events)
-    }
-
-    /// Legacy preflight verdicts recorded the registration at failure, which
-    /// could already be newer than the attempted admission. Retry once.
-    pub fn changed_publication_inputs(&self) -> Result<Vec<(String, i64)>> {
-        self.ensure_committed_reads()?;
-        let mut statement = db!(self
-            .connection
-            .prepare_cached(&format!("{CHANGED_INPUTS} ORDER BY e.seq")));
-        let rows = db!(statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))));
-        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
-    }
-
-    pub(crate) fn pending_publication_recheck_on(
-        conn: &Connection,
-        task: &str,
-    ) -> Result<Option<i64>> {
-        Ok(db!(conn
-            .query_row(&format!("{CHANGED_INPUTS} AND t.id=?1"), [task], |row| row
-                .get(1))
-            .optional()))
-    }
-
-    pub fn recheck_publication_inputs(
-        &mut self,
-        task: &str,
-        seq: i64,
-        now: i64,
-    ) -> Result<Option<Event>> {
-        self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            if Self::pending_publication_recheck_on(tx, task)? != Some(seq)
-                || integration_control_pending(tx, task)?
-                || crate::tasks::task_has_open_integration_tx(tx, task)?
-                || crate::tasks::task_infra_custody_open_on(tx, task)?
-            {
-                return Ok(None);
-            }
-            let state = load_task_execution_state_on(tx, task)?;
-            if Self::publication_resume_target_on(tx, &state)? != TaskStatus::Queued {
-                // Record the inputs just checked so this Task does not retry
-                // the same missing evidence on every scheduler pass.
-                let reason = state
-                    .held_reason
-                    .as_deref()
-                    .ok_or_else(|| stale("Missing publication hold"))?;
-                return blocked_event_tx(tx, &state, None, reason, now).map(Some);
-            }
-            let transition =
-                reduce_task_execution(&state, &TaskExecutionEvent::PublicationInputsChanged)?;
-            apply_task_execution_state_tx(tx, &transition.state, now)?;
-            let event = insert_task_event(
-                tx,
-                now,
-                "task.publication_requeued",
-                task,
-                json!({"task_id":task,"verdict_seq":seq}),
-            )?;
-            set_publication_result_tx(tx, task, event.seq, None)?;
-            Ok(Some(event))
-        })
+        Ok(())
     }
 
     pub fn hold_unsent_publication(
@@ -198,9 +134,6 @@ impl Store {
                 return Ok(Vec::new());
             }
             if let Ok(step) = read_step(tx,id) {
-                if matches!(reason, "integration_workflow_changed" | "integration_registration_changed") {
-                    return requalify_tx(tx, id, "queued", now);
-                }
                 if matches!(reason, "integration_target_access" | "integration_origin_unreadable") {
                     sync_task_wait_tx(tx, &task, Some(reason), now)?;
                     return Ok(Vec::new());
@@ -213,7 +146,8 @@ impl Store {
             if integration_control_pending(tx, &task)? {
                 events.extend(settle_deferred_integration_controls_tx(tx, &task, false, now)?);
             } else {
-                events.push(block_task_tx(tx, &task, Some(id), "integration_unexpected", now)?);
+                settlement::apply_publication_outcome_tx(tx, &load_task_execution_state_on(tx, &task)?, IntegrationTaskOutcome::RetryExhausted, now)?;
+                events.push(integration_event(tx, &task, id, "task.step_unexpected", now)?);
             }
             Ok(events)
         })
@@ -246,20 +180,17 @@ impl Store {
                     if integration_control_pending(tx, task)? {
                         return Ok(Some(Vec::new()));
                     }
-                    if reason == "integration_workflow_changed"
-                        || crate::projects::publication_revision(
-                            tx,
-                            &task_summary(tx, task)?.project_id,
-                        )?
-                        .is_some_and(|since| attempted_rev < since)
+                    let (revision, workflow) = accepted_task_workflow(tx)?;
+                    if current.workflow_rev < revision {
+                        let event = recheck_workflow_tx(tx, &current, revision, &workflow, now)?;
+                        return Ok(Some(vec![event]));
+                    }
+                    if crate::projects::publication_revision(
+                        tx,
+                        &task_summary(tx, task)?.project_id,
+                    )?
+                    .is_some_and(|since| attempted_rev < since)
                     {
-                        let (revision, workflow) = accepted_task_workflow(tx)?;
-                        if current.workflow_rev < revision {
-                            let event =
-                                recheck_workflow_tx(tx, &current, revision, &workflow, now)?;
-                            return Ok(Some(vec![event]));
-                        }
-                        // Re-freeze only the target. Keep the checks and ticket.
                         return Ok(Some(Vec::new()));
                     }
                 }
@@ -276,6 +207,44 @@ impl Store {
             Ok(Some(vec![block_task_tx(tx, task, None, reason, now)?]))
         })
     }
+}
+
+pub(super) fn readmit_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    if integration_control_pending(tx, task)?
+        || crate::tasks::task_has_open_integration_tx(tx, task)?
+        || crate::tasks::task_infra_custody_open_on(tx, task)?
+    {
+        return Ok(());
+    }
+    let state = load_task_execution_state_on(tx, task)?;
+    if Store::publication_resume_target_on(tx, &state)? != TaskStatus::Queued {
+        crate::tasks::record_publication_inputs_tx(tx, task)?;
+        return Ok(());
+    }
+    let transition = reduce_task_execution(&state, &TaskExecutionEvent::PublicationInputsChanged)?;
+    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    let event = insert_task_event(
+        tx,
+        now,
+        "task.publication_requeued",
+        task,
+        json!({"task_id":task}),
+    )?;
+    set_publication_result_tx(tx, task, event.seq, None)?;
+    events.push(event);
+    let candidate = current_candidate(tx, task)?;
+    let (revision, workflow) = accepted_task_workflow(tx)?;
+    if candidate.workflow_rev < revision {
+        events.push(recheck_workflow_tx(
+            tx, &candidate, revision, &workflow, now,
+        )?);
+    }
+    Ok(())
 }
 
 fn recheck_workflow_tx(
@@ -361,32 +330,9 @@ pub(super) fn block_task_tx(
             reason: reason.to_owned(),
         },
     )?;
-    // The wait projection reads this verdict's input revisions.
-    let event = blocked_event_tx(tx, &state, step, reason, now)?;
     apply_task_execution_state_tx(tx, &transition.state, now)?;
-    Ok(event)
-}
-
-fn blocked_event_tx(
-    tx: &Transaction<'_>,
-    state: &eliot_core::TaskExecutionState,
-    step: Option<&str>,
-    reason: &str,
-    now: i64,
-) -> Result<Event> {
-    let task = &state.task_id;
-    let (workflow_rev, registration_rev, candidate_workflow_rev, publication_rev) = db!(tx.query_row(
-        "SELECT (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'),
-            p.revision,json_extract(t.result,'$.workflow_rev'),COALESCE(p.publication_since,p.revision)
-         FROM tasks t LEFT JOIN project_registrations p ON p.id=t.project_id WHERE t.id=?1",
-        [task],
-        |row| Ok((
-            row.get::<_, Option<i64>>(0)?,
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-            row.get::<_, Option<i64>>(3)?
-        ))
-    ));
+    let (workflow_rev, registration_rev, candidate_workflow_rev, publication_rev) =
+        crate::tasks::record_publication_inputs_tx(tx, task)?;
     insert_task_event(
         tx,
         now,
@@ -438,8 +384,11 @@ pub(super) fn hold_publication_tx(
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
         return Ok(Vec::new());
     }
-    if crate::projects::publication_revision(tx, &summary.project_id)?
-        .is_some_and(|since| step.transport.registration_revision < since)
+    // A changed FIFO prefix also invalidates a train with the same workflow.
+    if reason == "integration_workflow_changed"
+        || step.candidate.workflow_rev < accepted_task_workflow(tx)?.0
+        || crate::projects::publication_revision(tx, &summary.project_id)?
+            .is_some_and(|since| step.transport.registration_revision < since)
     {
         return requalify_tx(tx, &step.id, "queued", now);
     }
@@ -460,6 +409,22 @@ pub(super) fn hold_publication_tx(
         params![step.id, "failed", reason, Option::<String>::None, now],
     )?;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-    events.push(block_task_tx(tx, task, Some(&step.id), reason, now)?);
+    if reason == "integration_ci_deadline" {
+        settlement::apply_publication_outcome_tx(
+            tx,
+            &load_task_execution_state_on(tx, task)?,
+            IntegrationTaskOutcome::RetryExhausted,
+            now,
+        )?;
+        events.push(integration_event(
+            tx,
+            task,
+            &step.id,
+            "task.integration_ci_deadline",
+            now,
+        )?);
+    } else {
+        events.push(block_task_tx(tx, task, Some(&step.id), reason, now)?);
+    }
     Ok(events)
 }

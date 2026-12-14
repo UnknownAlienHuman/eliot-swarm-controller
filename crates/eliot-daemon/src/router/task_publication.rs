@@ -301,23 +301,14 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             self.publish_locked(&store.requalify_invalidated_merge_gate(&step, now_ms())?);
         }
-        let changed = self.inner.store.lock().await.changed_publication_inputs()?;
-        for (task, seq) in changed {
-            if publication_stopping(shutdown) {
-                return Ok(());
-            }
-            let mut store = self.inner.store.lock().await;
-            if let Some(event) = store.recheck_publication_inputs(&task, seq, now_ms())? {
-                self.publish_locked(&[event]);
-            }
-        }
         let work = {
             let mut store = self.inner.store.lock().await;
             let now = now_ms();
             self.publish_locked(&store.release_expired_integration_review_reservations(now)?);
             store.activate_approved_merge_gates(None)?;
-            self.publish_locked(&store.recover_held_rebuilds(now)?);
-            store.task_publication_work(now)?
+            let (work, events) = store.task_publication_work(now)?;
+            self.publish_locked(&events);
+            work
         };
         for item in work {
             if publication_stopping(shutdown) {
@@ -983,13 +974,6 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let events = if remote {
             store.wait_for_integration_origin(&step.id, reason, now_ms())?
-        } else if matches!(
-            location,
-            Some("publication.admission.workflow" | "publication.admission.registration")
-        ) {
-            // Retire the unsent step. The queued head will refresh stale
-            // evidence or rebuild just the eligible prefix if membership changed.
-            store.requalify_unpublished_integration(&step.id, "queued", now_ms())?
         } else {
             store.hold_unsent_publication(&step.id, reason, now_ms())?
         };
@@ -1099,7 +1083,6 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
 fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
         Some("publication.admission.workflow") => "integration_workflow_changed",
-        Some("publication.admission.registration") => "integration_registration_changed",
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
         }
@@ -1117,7 +1100,8 @@ fn publication_wait_reason(error: &Error) -> &'static str {
         // A successful remote read with no advertised main is a definite
         // target error. Only a failed read has publication.origin.read.
         Some(
-            "publication.target.ref"
+            "publication.admission.registration"
+            | "publication.target.ref"
             | "publication.target.registration"
             | "publication.target.configuration"
             | "publication.target.helper",

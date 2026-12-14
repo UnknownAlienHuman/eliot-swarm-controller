@@ -537,15 +537,17 @@ fn recover_task_infra_tx(
         saved.as_deref(),
     ) {
         (Some(InfraRetryKind::Integration), _) => {
-            if crate::tasks::task_has_open_integration_tx(tx, task)?
-                || Store::publication_resume_target_on(tx, &state)? != TaskStatus::Queued
-            {
+            if crate::tasks::task_has_open_integration_tx(tx, task)? {
                 return Err(Error::new(
                     ErrorCode::StaleSubject,
-                    "Publication retry requires the current candidate and closed sender custody",
+                    "Publication custody is open",
                 ));
             }
-            TaskStatus::Queued
+            let target = Store::publication_resume_target_on(tx, &state)?;
+            if target == TaskStatus::Ready {
+                crate::tasks::set_integration_task_result_tx(tx, task, None)?;
+            }
+            target
         }
         (Some(InfraRetryKind::Launch), _) => TaskStatus::Ready,
         (Some(InfraRetryKind::Checking), _) if !current_check => {

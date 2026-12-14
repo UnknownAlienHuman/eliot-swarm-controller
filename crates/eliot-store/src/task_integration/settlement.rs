@@ -153,7 +153,7 @@ pub(super) fn settle_integration_tx(
             "failed",
             "unexpected",
             "task.step_unexpected",
-            IntegrationTaskOutcome::Unexpected,
+            IntegrationTaskOutcome::RetryExhausted,
         ),
         Conflict | Red | Rejected => {
             let reason = match outcome {

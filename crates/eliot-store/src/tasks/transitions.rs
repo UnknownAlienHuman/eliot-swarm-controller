@@ -422,7 +422,7 @@ pub(crate) fn replace_legacy_wait_tx(
             held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN ?2 ELSE held_reason_before END,
             provider_wait_scope=?3,updated_at=?4
          WHERE id=?1 AND status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
-           THEN held_reason_before ELSE held_reason END) IN ('auth_required','integration_failed')
+           THEN held_reason_before ELSE held_reason END)='auth_required'
          RETURNING held_reason",
         params![task, reason, scope, now],
         |row| row.get(0)
@@ -980,6 +980,24 @@ pub(crate) fn set_executor_replacement_authority_tx(
         params![task,authority],
     ));
     Ok(())
+}
+
+type PublicationInputs = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+pub(crate) fn record_publication_inputs_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+) -> Result<PublicationInputs> {
+    Ok(db!(tx.query_row(
+        "UPDATE tasks SET
+            verdict_workflow_rev=(SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'),
+            verdict_publication_rev=(SELECT COALESCE(publication_since,revision)
+                FROM project_registrations WHERE id=tasks.project_id)
+         WHERE id=?1 RETURNING verdict_workflow_rev,
+            (SELECT revision FROM project_registrations WHERE id=tasks.project_id),
+            json_extract(result,'$.workflow_rev'),verdict_publication_rev",
+        [task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    )))
 }
 
 pub(crate) fn set_publication_result_tx(

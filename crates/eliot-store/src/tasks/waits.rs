@@ -51,7 +51,7 @@ pub(crate) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
 // An unsent publication has closed its step. Auxiliary restart recovery
 // instead needs the original step to remain open for reconciliation.
 pub(crate) const TASK_INTEGRATION_RETRY_READY: &str = "CASE WHEN t.held_reason='infra' THEN
-    t.result IS NOT NULL AND NOT EXISTS(SELECT 1 FROM integration_steps s
+    NOT EXISTS(SELECT 1 FROM integration_steps s
       WHERE s.task_id=t.id AND s.kind<>'cleanup' AND s.state IN ('sending','unknown','planned'))
     ELSE EXISTS(
     SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
@@ -236,6 +236,9 @@ pub(crate) fn sync_timed_task_wait_tx(
     crate::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
 }
 
+const PUBLICATION_RECHECK: &str =
+    "Swarm will recheck the saved candidate when the workflow or publication settings change.";
+
 pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
     let (next_step, owner_action) = match reason {
         "queued" => (
@@ -251,13 +254,13 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "integration_preflight" => (
-            "Swarm will recheck the frozen Candidate, its admissions and the registered publication target.",
+            PUBLICATION_RECHECK,
             Some(
                 "Inspect the frozen Candidate, check and review evidence, and approved origin endpoint.",
             ),
         ),
         "integration_target_configuration" => (
-            "Swarm will requalify publication against the registered Git endpoint, ref and approved helper.",
+            PUBLICATION_RECHECK,
             Some(
                 "Check the Project registration, approved publication origin, main ref and selected Git credential helper.",
             ),
@@ -279,45 +282,45 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             ),
         ),
         "integration_hardened_forge_steps" => (
-            "Swarm will recheck the project publication policy.",
+            PUBLICATION_RECHECK,
             Some("Select main-only Task publication for the hardened route."),
         ),
         "integration_hardened_target" => (
-            "Swarm will check the selected hardened publication registration again.",
+            PUBLICATION_RECHECK,
             Some("Set the approved origin to the configured github.com repository and main ref."),
         ),
         "integration_hardened_credential" => (
-            "Swarm will recheck credential identity and repository scope.",
+            PUBLICATION_RECHECK,
             Some("Restore the approved GitHub credential, App JWT or installation permissions."),
         ),
         "integration_hardened_scope" => (
-            "Swarm will recheck the user and credential's repository write authorization.",
+            PUBLICATION_RECHECK,
             Some(
                 "Use an approved credential with a verifiable repository write scope, or select a scoped App installation.",
             ),
         ),
         "integration_hardened_os" | "integration_hardened_network" => (
-            "This host has no verified implementation of the requested isolation.",
+            PUBLICATION_RECHECK,
             Some("Select a publication deployment with evidence for the requested isolation."),
         ),
         "integration_hardened_merge" => (
-            "The selected direct sender is waiting for a compatible branch policy.",
+            PUBLICATION_RECHECK,
             Some("Select a target where the expected-old direct update is allowed."),
         ),
         "integration_hardened_policy" => (
-            "Swarm will retry reading the applicable GitHub protections.",
+            PUBLICATION_RECHECK,
             Some(
                 "Restore complete ruleset and bypass read access and verify the protections on main.",
             ),
         ),
         "integration_hardened_visibility" => (
-            "Swarm will retry reading the applicable ruleset bypass actors.",
+            PUBLICATION_RECHECK,
             Some(
                 "Use an approved policy reader with write access to every applicable ruleset so GitHub returns the actor lists.",
             ),
         ),
         "integration_hardened_bypass" => (
-            "An applicable ruleset permits bypass. Swarm will recheck the policy.",
+            PUBLICATION_RECHECK,
             Some("Choose a target with no bypass actors under the supported hardened policy."),
         ),
         "integration_preparing" => (
@@ -333,7 +336,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "integration_forge_conflict" => (
-            "Swarm will recheck GitHub for the exact recorded pull request identity and operation marker.",
+            PUBLICATION_RECHECK,
             Some(
                 "Inspect the pull request on the owned head and restore the expected publication binding.",
             ),
@@ -342,20 +345,14 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will retry a bounded read of the recorded branch or pull request.",
             Some("Restore access for the approved Git or GitHub credential source."),
         ),
-        "integration_forge_failed" => (
-            "This publication step stopped before main. Swarm will wait for the Task to be readmitted.",
-            Some(
-                "Check the recorded owned branch lease and publication events before readmitting the change.",
-            ),
-        ),
         "integration_ci_configuration" => (
-            "Swarm will recheck the approved publication and CI policy on the next tick.",
+            PUBLICATION_RECHECK,
             Some(
                 "Configure the approved GitHub repository and enable owned branch publication for this project.",
             ),
         ),
         "integration_ci_hardened" => (
-            "Swarm will recheck the approved publication route and CI policy on the next tick.",
+            PUBLICATION_RECHECK,
             Some(
                 "Select a publication route that supports external CI before enabling this policy.",
             ),
@@ -372,19 +369,9 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will check for new CI evidence on the same published OID.",
             None,
         ),
-        "integration_ci_deadline" => (
-            "The CI deadline expired for this outgoing OID. This publication step is closed.",
-            Some("Inspect the required CI checks and rerun them on the published OID."),
-        ),
         "integration_origin_unreadable" => (
             "Swarm will retry reading origin/main and hold the Task at its integration deadline if the read still fails. Only this repository's publication queue is waiting.",
             None,
-        ),
-        "integration_unexpected" => (
-            "Publication preparation could not verify the required evidence for the journaled step.",
-            Some(
-                "Inspect the Task integration events and restore the recorded Git inputs or required CheckRun evidence before readmitting publication.",
-            ),
         ),
         "gate" => (
             "The saved report waits for its Owner acceptance gate. Report approval becomes available in Stage 4.",

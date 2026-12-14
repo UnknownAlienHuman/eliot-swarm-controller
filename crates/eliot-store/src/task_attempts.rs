@@ -6446,9 +6446,7 @@ pub(super) fn recover_legacy_waits_tx(
 ) -> Result<()> {
     let waits = {
         let mut statement = db!(tx.prepare(
-            "SELECT t.id,CASE WHEN t.held_reason='blocked:owner_stop'
-                 THEN t.held_reason_before ELSE t.held_reason END AS legacy,
-                 a.route_binding_json,COALESCE((
+            "SELECT t.id,a.route_binding_json,COALESCE((
                      SELECT MAX(i.updated_at) FROM task_runtime_intents i
                      WHERE i.attempt_id=a.attempt_id AND i.task_id=t.id AND i.gen=t.gen
                        AND i.rev=t.rev AND i.kind='start' AND i.state='refused'
@@ -6458,35 +6456,18 @@ pub(super) fn recover_legacy_waits_tx(
                AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                AND ((a.status='lost' AND a.native_work='confirmed_absent')
                  OR (a.status='parked' AND a.native_work='observed'))
-             WHERE t.status='held' AND legacy IN ('auth_required','integration_failed')"
+             WHERE t.status='held' AND (CASE WHEN t.held_reason='blocked:owner_stop'
+               THEN t.held_reason_before ELSE t.held_reason END)='auth_required'"
         ));
         let rows = db!(statement.query_map([], |row| Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
         ))));
         db!(rows.collect::<rusqlite::Result<Vec<_>>>())
     };
-    for (task, legacy, raw, refused_at) in waits {
-        let (reason, scope) = if legacy == "integration_failed" {
-            let state = load_task_execution_state_on(tx, &task)?;
-            if !tasks::task_has_open_integration_tx(tx, &task)?
-                && Store::publication_resume_target_on(tx, &state)? == TaskStatus::Queued
-            {
-                schedule_local_retry_tx(
-                    tx,
-                    &task,
-                    state.rev,
-                    tasks::InfraRetryKind::Integration,
-                    now,
-                )?;
-                ("infra", None)
-            } else {
-                // Preserve the Owner's publication recovery when evidence is incomplete.
-                ("integration_unexpected", None)
-            }
-        } else if let Some((route, refused_at)) = raw
+    for (task, raw, refused_at) in waits {
+        let (reason, scope) = if let Some((route, refused_at)) = raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<AcceptedRouteBinding>(s).ok())
             .zip(refused_at)

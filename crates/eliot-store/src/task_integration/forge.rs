@@ -832,23 +832,13 @@ fn settle_forge(
             successor = Some(next_id);
         }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
-    } else if name == "not_sent" {
+    } else {
         settlement::apply_publication_outcome_tx(
             tx,
             &state,
             IntegrationTaskOutcome::RetryExhausted,
             now,
         )?;
-    } else {
-        // The forge outcome is terminal. Persist the same reason for the
-        // Task, its Owner action and automatic input-change readmission.
-        events.push(block_task_tx(
-            tx,
-            task,
-            Some(&step.id),
-            "integration_forge_failed",
-            now,
-        )?);
     }
     Ok((events, successor))
 }

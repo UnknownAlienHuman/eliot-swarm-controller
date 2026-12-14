@@ -27,7 +27,10 @@ macro_rules! publication_queue_heads {
 }
 
 impl Store {
-    pub fn task_publication_work(&self, now: i64) -> Result<Vec<TaskPublicationWork>> {
+    pub fn task_publication_work(
+        &mut self,
+        now: i64,
+    ) -> Result<(Vec<TaskPublicationWork>, Vec<Event>)> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{}, work AS (
@@ -37,6 +40,13 @@ impl Store {
                    AND (outcome IS NOT 'remote_unreadable' OR state='unknown' OR updated_at<=?1)
                  UNION ALL
                  SELECT common_dir,task_id,project_id FROM queued_publications
+                 UNION ALL
+                 SELECT NULL,t.id,t.held_reason FROM tasks t
+                 JOIN project_registrations p ON p.id=t.project_id
+                 WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
+                   AND (t.verdict_publication_rev IS NOT COALESCE(p.publication_since,p.revision)
+                     OR t.verdict_workflow_rev IS NOT
+                        (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'))
              )
              SELECT common_dir,operation_id,project_id FROM work
              ORDER BY common_dir,operation_id",
@@ -45,23 +55,40 @@ impl Store {
         let rows = db!(statement.query_map(
             [now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS)],
             |row| Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(2)?
             ))
         ));
-        rows.map(|row| {
-            let (common_dir, id, project_id) = row.map_err(sql_error!())?;
-            match project_id {
-                Some(project_id) => Ok(TaskPublicationWork::Candidate {
+        let mut work = Vec::new();
+        let mut changed = Vec::new();
+        for row in rows {
+            let (dir, id, project) = db!(row);
+            match (dir, project) {
+                (Some(common_dir), Some(project_id)) => work.push(TaskPublicationWork::Candidate {
                     task_id: id,
                     project_id,
                     common_dir,
                 }),
-                None => Ok(TaskPublicationWork::Step { id, common_dir }),
+                (Some(common_dir), None) => work.push(TaskPublicationWork::Step { id, common_dir }),
+                (None, Some(reason)) if core::TaskExecutionState::publication_verdict(&reason) => {
+                    changed.push(id)
+                }
+                _ => {}
             }
-        })
-        .collect()
+        }
+        drop(statement);
+        let mut events = Vec::new();
+        if !changed.is_empty() {
+            self.ensure_task_control_durable()?;
+            self.task_write(|tx| {
+                for task in changed {
+                    readmit_tx(tx, &task, now, &mut events)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok((work, events))
     }
 
     /// A committed hint can wake only its exact ready FIFO head. Report its
@@ -769,7 +796,6 @@ pub(super) fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPub
 
 impl Store {
     /// Both automatic and Owner readmission use the same frozen evidence.
-    /// Only an explicit resume may request a replacement result from an executor.
     pub(crate) fn publication_resume_target_on(
         conn: &Connection,
         state: &eliot_core::TaskExecutionState,
