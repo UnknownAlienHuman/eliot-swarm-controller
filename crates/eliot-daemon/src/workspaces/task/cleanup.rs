@@ -1,4 +1,4 @@
-//! Performs and reads back Workspace and superseded publication cleanup.
+//! Performs and reads back released Workspace and superseded publication cleanup.
 
 use super::*;
 use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
@@ -270,12 +270,34 @@ impl WorkspaceManager {
             .await?;
         let mut preparation = input;
         preparation.phase = WorkspacePhase::Removing;
-        let git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
+        let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
+        let deadline = Instant::now() + GIT_TIME;
+        let refs = git.refs(deadline).await?;
+        // A reviewer can check out the candidate detached. Archive both tips
+        // atomically, keeping the launch branch as the journal's original OID.
+        if workspace.attempt.role == eliot_core::AttemptRole::Reviewer
+            && workspace.wip.is_none()
+            && step.removal_wip().is_none()
+            && step.effect != Effect::RemoveBranch
+        {
+            let detached = if step.effect == Effect::Archive && refs.archive.is_none() {
+                git.workspace
+                    .reviewer_head(&git.preparation, deadline)
+                    .await?
+            } else {
+                refs.detached.clone()
+            };
+            if let Some(head) = detached {
+                if refs.branch.as_deref() != Some(&git.preparation.base_oid) {
+                    return Err(identity_changed());
+                }
+                git.workspace.pin_detached_cleanup(head);
+            }
+        }
         if step.reconciling {
             return git.reconcile(self, step).await.map(Some);
         }
 
-        let deadline = Instant::now() + GIT_TIME;
         let tip = match step.tip.as_ref() {
             Some(tip) => tip.clone(),
             None => {
@@ -289,7 +311,6 @@ impl WorkspaceManager {
             }
         };
         let branch_tip = step.branch_tip(&tip);
-        let refs = git.refs(deadline).await?;
         let mutation = match step.effect {
             Effect::RemoveRemoteBranch => return Err(identity_changed()),
             Effect::Archive if refs.archive.as_deref() == Some(&tip) => None,
@@ -305,8 +326,14 @@ impl WorkspaceManager {
                 {
                     return Err(identity_changed());
                 }
+                let detached = git
+                    .workspace
+                    .detached_cleanup()
+                    .map_or_else(String::new, |head| {
+                        format!("option no-deref\ncreate {}-detached {head}\n", git.archive)
+                    });
                 Some(format!(
-                    "start\noption no-deref\nverify {} {branch_tip}\noption no-deref\ncreate {} {tip}\nprepare\ncommit\n",
+                    "start\noption no-deref\nverify {} {branch_tip}\noption no-deref\ncreate {} {tip}\n{detached}prepare\ncommit\n",
                     git.branch, git.archive
                 ))
             }
@@ -346,7 +373,11 @@ impl WorkspaceManager {
                 .await
             {
                 Ok(preflight) => Some(preflight),
-                Err(error) if error.code == ErrorCode::Dirty && step.can_capture_removal_wip() => {
+                Err(error)
+                    if error.code == ErrorCode::Dirty
+                        && step.can_capture_removal_wip()
+                        && git.workspace.detached_cleanup().is_none() =>
+                {
                     let Some(wip) = self.prepare_workspace_wip(workspace, shutdown).await? else {
                         return Err(error);
                     };
@@ -480,7 +511,11 @@ impl WorkspaceManager {
             } else {
                 let command = git
                     .workspace
-                    .prepare_remove(&git.preparation, branch_tip, deadline)
+                    .prepare_remove(
+                        &git.preparation,
+                        git.workspace.detached_cleanup().unwrap_or(branch_tip),
+                        deadline,
+                    )
                     .await?;
                 git.require_archive(&git.refs(deadline).await?, &tip, deadline)
                     .await?;
@@ -556,6 +591,7 @@ impl WorkspaceManager {
 struct CleanupRefs {
     branch: Option<String>,
     archive: Option<String>,
+    detached: Option<String>,
 }
 
 struct TaskCleanupGit {
@@ -586,6 +622,7 @@ impl TaskCleanupGit {
     }
 
     async fn refs(&self, deadline: Instant) -> Result<CleanupRefs> {
+        let detached = format!("{}-detached", self.archive);
         let bytes = self
             .read_git(
                 &[
@@ -593,6 +630,7 @@ impl TaskCleanupGit {
                     "--format=%(refname)%00%(objectname)%00%(symref)",
                     &self.branch,
                     &self.archive,
+                    &detached,
                 ],
                 deadline,
             )
@@ -600,6 +638,7 @@ impl TaskCleanupGit {
         let mut refs = CleanupRefs {
             branch: None,
             archive: None,
+            detached: None,
         };
         for line in bytes.split(|byte| *byte == b'\n') {
             let mut fields = line
@@ -609,6 +648,7 @@ impl TaskCleanupGit {
             let slot = match fields.next() {
                 Some(name) if name == self.branch.as_bytes() => &mut refs.branch,
                 Some(name) if name == self.archive.as_bytes() => &mut refs.archive,
+                Some(name) if name == detached.as_bytes() => &mut refs.detached,
                 _ => continue,
             };
             let oid = fields
@@ -809,7 +849,13 @@ impl TaskCleanupGit {
 
     async fn retained_tip(&self) -> Result<String> {
         match self.workspace.inspect_retained(&self.preparation).await {
-            WorkspaceCreationOutcome::Verified { head, .. } => Ok(head),
+            WorkspaceCreationOutcome::Verified { head, .. } => {
+                if self.workspace.detached_cleanup().is_some() {
+                    Ok(self.preparation.base_oid.clone())
+                } else {
+                    Ok(head)
+                }
+            }
             WorkspaceCreationOutcome::Unknown { code, message, .. }
                 if code == ErrorCode::Unavailable.as_str() =>
             {
@@ -825,7 +871,12 @@ impl TaskCleanupGit {
         tip: &str,
         deadline: Instant,
     ) -> Result<()> {
-        if refs.archive.as_deref() != Some(tip) {
+        if refs.archive.as_deref() != Some(tip)
+            || self
+                .workspace
+                .detached_cleanup()
+                .is_some_and(|head| refs.detached.as_deref() != Some(head))
+        {
             return Err(problem(
                 ErrorCode::ArchiveCollision,
                 "Task archive ref no longer preserves the frozen tip",
@@ -891,7 +942,7 @@ impl TaskCleanupGit {
             .task_removal_candidates(
                 &self.preparation,
                 &[".swarm/task.md".to_owned()],
-                Some(tip),
+                Some(self.workspace.detached_cleanup().unwrap_or(tip)),
                 covered.as_ref(),
                 deadline,
             )
@@ -967,7 +1018,7 @@ impl TaskCleanupGit {
             .filter(|tip| is_git_oid(tip))
             .ok_or_else(identity_changed)?;
         require_closed_sender(step)?;
-        let deadline = Instant::now() + CLEANUP_TIME;
+        let deadline = Instant::now() + GIT_TIME;
         let refs = self.refs(deadline).await?;
         let branch_tip = step.branch_tip(tip);
         match step.effect {

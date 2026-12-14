@@ -1,5 +1,32 @@
 use super::*;
 
+// Use the same evidence fence in controller discovery and at the writer.
+// Claim advances gen before Start reads its predecessor. Keep the last
+// executor until a later executor actually has a ready checkout.
+macro_rules! released_task_workspace {
+    () => {
+        "((t.status IN ('done','cancelled') OR
+            (c.gen<t.gen AND (a.role<>'executor' OR EXISTS (
+                SELECT 1 FROM task_attempts newer
+                JOIN task_attempt_custody nc USING(task_id,gen,attempt_id)
+                JOIN workspaces nw ON nw.id=nc.workspace_id
+                WHERE newer.task_id=c.task_id AND newer.gen>c.gen AND newer.gen<=t.gen
+                  AND newer.role='executor' AND nw.phase='ready'
+                  AND nw.agent IS NULL AND nw.target_generation=newer.gen))))
+          AND NOT EXISTS (SELECT 1 FROM integration_steps pending
+            WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.kind<>'cleanup'
+              AND pending.state IN ('planned','sending','unknown'))
+          AND NOT EXISTS (SELECT 1 FROM check_runs r
+            WHERE r.task_id=c.task_id AND r.gen=c.gen AND r.attempt_id=c.attempt_id
+              AND r.status IN ('queued','running'))
+          AND NOT EXISTS (SELECT 1 FROM task_analysis_subjects s
+            WHERE s.task_id=c.task_id AND s.closed_at IS NULL
+              AND c.attempt_id IN (s.executor_attempt_id,s.analyst_attempt_id)))"
+    };
+}
+
+pub(crate) const RELEASED_TASK_WORKSPACE: &str = released_task_workspace!();
+
 // Discovery finds the original Start in Runtime history. Admission binds
 // that exact receipt by key and rechecks the same live cleanup predicates.
 macro_rules! task_workspace_cleanups {
@@ -7,7 +34,14 @@ macro_rules! task_workspace_cleanups {
         concat!("
     SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
            CASE WHEN j.id IS NULL THEN c.updated_at
-                WHEN j.state='planned' AND j.outcome IS NULL THEN j.updated_at
+                WHEN j.state='planned' AND (
+                    j.outcome IS NULL
+                    OR (j.outcome='gate' AND (c.gen<t.gen OR
+                        json_extract(j.admissions,'$.effect')='remove_worktree'))
+                    OR (j.outcome='update_acceptance' AND ", released_task_workspace!(), ")
+                ) THEN j.updated_at
+                WHEN j.state='planned' AND j.outcome='agent_not_quiescent'
+                     AND c.updated_at>j.updated_at THEN c.updated_at
                 ELSE j.updated_at+30000 END AS deadline
     FROM task_custody_with_workspace c
     JOIN tasks t ON t.id=c.task_id
@@ -16,12 +50,13 @@ macro_rules! task_workspace_cleanups {
     LEFT JOIN integration_steps j ON j.id=(
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
+          AND NOT (s.state='cancelled' AND s.outcome IS 'restart_clean_authority_invalid')
           AND (s.state IN ('planned','sending','unknown')
                OR json_extract(s.admissions,'$.effect') IS NOT 'remove_remote_branch')
         ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
     WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
       AND json_extract(j.admissions,'$.effect') IS NOT 'remove_remote_branch'
-      AND (t.status IN ('done','cancelled') OR EXISTS (
+      AND (", released_task_workspace!(), " OR EXISTS (
         SELECT 1 FROM integration_steps retained
         WHERE retained.id=j.id AND retained.kind='cleanup'
           AND retained.state IN ('planned','sending','unknown','failed')

@@ -383,7 +383,8 @@ pub(crate) fn task_cleanup_workspace_on(
     conn: &Connection,
     scope: &CommandScope,
 ) -> Result<(TaskWorkspaceCustody, Option<String>, bool)> {
-    let custody = read_workspace(conn, scope)?;
+    let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
+    let custody = intent.workspace.ok_or_else(stale_workspace)?;
     if custody.scope != *scope {
         return Err(stale_workspace());
     }
@@ -391,23 +392,15 @@ pub(crate) fn task_cleanup_workspace_on(
             "SELECT c.workspace_archive_oid, EXISTS (
                  SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id
-                   AND i.state IN ('sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
+                   AND i.state IN ('planned','sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
              FROM task_custody_with_workspace c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
             params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
-    let terminal_status = matches!(
-        custody.attempt.status,
-        AttemptStatus::Stopped | AttemptStatus::Parked
-    ) || (custody.attempt.status == AttemptStatus::Lost
-        && custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
-        && matches!(
-            custody.stop_proof.as_ref(),
-            Some(TaskStopProof::ConfirmedAbsent { .. })
-        ));
     let quiescent = custody.ready
         && custody.state == "ready"
-        && custody.stop_proof.is_some()
-        && terminal_status
+        && (custody.attempt.status != AttemptStatus::Lost
+            || custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+        && workspace_writer_stopped(&custody, intent.process_identity.as_ref())
         && !unresolved
         && !super::super::check_runs::local_scan_custody_open_on(conn, scope)?;
     Ok((custody, archive, quiescent))
@@ -533,21 +526,8 @@ fn workspace_predecessor(
     }
     let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
     let workspace = source.workspace.ok_or_else(unproven)?;
-    let stopped = match (&workspace.stop_proof, &source.process_identity) {
-        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
-            identity == recorded
-        }
-        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
-        // A refused launch with no process or native work can reach Lost
-        // directly, without a separate stop intent and stop receipt.
-        (None, None) => {
-            source.attempt.status == AttemptStatus::Lost
-                && source.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
-        }
-        _ => false,
-    };
     if has_open_effect
-        || !stopped
+        || !workspace_writer_stopped(&workspace, source.process_identity.as_ref())
         || !workspace.ready
         || workspace.state != "ready"
         || workspace.scope != prior
@@ -555,10 +535,6 @@ fn workspace_predecessor(
         || prior.r#gen != generation
         || workspace.project_id != start.project_id
         || workspace.attempt.role != AttemptRole::Executor
-        || !matches!(
-            workspace.attempt.status,
-            AttemptStatus::Stopped | AttemptStatus::Parked | AttemptStatus::Lost
-        )
     {
         return Err(unproven());
     }
@@ -570,6 +546,31 @@ fn workspace_predecessor(
         return Ok(None);
     }
     Ok(Some(workspace))
+}
+
+fn workspace_writer_stopped(
+    workspace: &TaskWorkspaceCustody,
+    process: Option<&ProcessIdentity>,
+) -> bool {
+    let status = workspace.attempt.status;
+    if !matches!(
+        status,
+        AttemptStatus::Stopped | AttemptStatus::Parked | AttemptStatus::Lost
+    ) {
+        return false;
+    }
+    match (&workspace.stop_proof, process) {
+        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
+            identity == recorded
+        }
+        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
+        // A refused launch can reach Lost without a separate Stop receipt.
+        (None, None) => {
+            status == AttemptStatus::Lost
+                && workspace.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+        }
+        _ => false,
+    }
 }
 
 fn planned_workspace_intent(

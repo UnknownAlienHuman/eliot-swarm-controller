@@ -1,8 +1,8 @@
-//! Terminal Workspace effects use the integration journal without a publication ticket.
+//! Released Workspace effects use the integration journal without a publication ticket.
 
 use super::*;
 use crate::task_attempts::{
-    TASK_WORKSPACE_CLEANUP_FOR_START, TASK_WORKSPACE_CLEANUPS,
+    RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUP_FOR_START, TASK_WORKSPACE_CLEANUPS,
     TaskRestartCleanReleaseAuthorization, task_cleanup_workspace_on,
 };
 use crate::workspace::settle_task_cleanup_workspace_tx;
@@ -161,8 +161,11 @@ impl Store {
             if scope != *candidate {
                 return Err(cleanup_integrity());
             }
-            let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
-            if !terminal && !update_accepted {
+            // Only restart-clean can release a predecessor before handoff.
+            // Ordinary cleanup no longer depends on the candidate daemon once
+            // the Task ends or a successor owns a ready checkout.
+            let released = released_workspace_on(tx, &scope, rev)?;
+            if !released && !update_accepted && !cleanup_task_terminal_on(tx, &scope, rev)? {
                 sync_cleanup_update_wait_tx(tx, &scope, now, true)?;
                 return Ok(None);
             }
@@ -198,7 +201,7 @@ impl Store {
             };
             let restart_clean_release = if let Some(authorization) = inherited_authorization {
                 Some(authorization)
-            } else if terminal {
+            } else if released {
                 None
             } else {
                 crate::task_attempts::task_restart_clean_release_authorization_on(tx, &scope, rev)?
@@ -301,6 +304,7 @@ impl Store {
                 return Err(cleanup_integrity());
             }
             if !update_accepted
+                && !released_workspace_on(tx, &step.workspace.scope, step.task_rev)?
                 && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
             {
                 let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
@@ -320,18 +324,10 @@ impl Store {
                     return Err(cleanup_integrity());
                 }
                 let (rev, workflow) = accepted_task_workflow(tx)?;
-                let restart_clean_release = match step.admission.restart_clean_release.as_ref() {
-                    Some(authorization) => {
-                        crate::task_attempts::task_restart_clean_release_authorization_valid_on(
-                            tx,
-                            &step.workspace.scope,
-                            authorization,
-                        )?
-                    }
-                    None => false,
-                };
+                let automatic = automatic_local_cleanup(tx, &step)?;
                 if let Some(gate) = step.admission.gate.take() {
                     if workflow.gate.cleanup == "owner"
+                        && (!automatic || gate.view.state == TaskGateState::Approved)
                         && cleanup_gate_matches(tx, &step, &gate, rev)?
                     {
                         step.admission.gate = Some(gate);
@@ -344,10 +340,7 @@ impl Store {
                         )?);
                     }
                 }
-                if workflow.gate.cleanup == "owner"
-                    && !restart_clean_release
-                    && !cleanup_approved(&step)
-                {
+                if workflow.gate.cleanup == "owner" && !automatic && !cleanup_approved(&step) {
                     if step.admission.gate.is_none() {
                         let gate = open_cleanup_gate(tx, &step, rev)?;
                         events.push(crate::tasks::task_gate_event(
@@ -914,19 +907,9 @@ pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Res
     require_cleanup_writers_closed(conn, &step)?;
     if step.effect != TaskCleanupEffect::Archive {
         let (rev, workflow) = accepted_task_workflow(conn)?;
-        let restart_clean_release = match step.admission.restart_clean_release.as_ref() {
-            Some(authorization) => {
-                crate::task_attempts::task_restart_clean_release_authorization_valid_on(
-                    conn,
-                    &step.workspace.scope,
-                    authorization,
-                )?
-            }
-            None => false,
-        };
         let authorized = match workflow.gate.cleanup.as_str() {
             "auto" => step.admission.gate.is_none(),
-            "owner" if restart_clean_release => true,
+            "owner" if automatic_local_cleanup(conn, &step)? => true,
             "owner" => match &step.admission.gate {
                 Some(gate) if cleanup_approved(&step) => {
                     cleanup_gate_matches(conn, &step, gate, rev)?
@@ -943,6 +926,18 @@ pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Res
         }
     }
     Ok(())
+}
+
+// The archive already pins the work. An explicit Owner gate still governs
+// retirement of the final branch, independently of the checkout's lifetime.
+fn automatic_local_cleanup(conn: &Connection, step: &TaskCleanupStep) -> Result<bool> {
+    let scope = &step.workspace.scope;
+    Ok(step.effect == TaskCleanupEffect::RemoveWorktree
+        || db!(conn.query_row(
+            "SELECT gen>?2 FROM tasks WHERE id=?1",
+            params![scope.task, scope.r#gen],
+            |row| row.get::<_, bool>(0),
+        )))
 }
 
 fn require_cleanup_workspace_tx(
@@ -975,7 +970,7 @@ fn cleanup_task_eligible_on(
     task_rev: i64,
     restart_clean_release: Option<&TaskRestartCleanReleaseAuthorization>,
 ) -> Result<bool> {
-    if cleanup_task_terminal_on(conn, scope, task_rev)? {
+    if released_workspace_on(conn, scope, task_rev)? {
         return Ok(true);
     }
     let Some(authorization) = restart_clean_release else {
@@ -986,6 +981,20 @@ fn cleanup_task_eligible_on(
         scope,
         authorization,
     )
+}
+
+fn released_workspace_on(conn: &Connection, scope: &CommandScope, task_rev: i64) -> Result<bool> {
+    let mut query = db!(conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM task_attempt_custody c
+         JOIN tasks t ON t.id=c.task_id
+         JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
+         WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
+           AND (t.rev=?4 OR (t.rev>?4 AND c.gen<t.gen)) AND {RELEASED_TASK_WORKSPACE})"
+    )));
+    Ok(db!(query.query_row(
+        params![scope.task, scope.r#gen, scope.attempt_id, task_rev],
+        |row| row.get(0),
+    )))
 }
 
 fn cleanup_task_terminal_on(
@@ -1115,8 +1124,8 @@ fn record_cleanup_wait_tx(
             None,
         ),
         "gate" => (
-            "Swarm will preserve the archive and recheck the cleanup policy and Workspace custody.",
-            Some("Approve Workspace removal or reject it to keep the archived Workspace."),
+            "Swarm will preserve the archive and recheck branch retirement policy.",
+            Some("Approve branch removal or reject it to keep the archived branch."),
         ),
         "dirty_workspace" => (
             "Swarm will recheck the archived Workspace.",

@@ -15,6 +15,9 @@ pub(super) const METADATA_BYTES: u64 = 64 * 1024;
 #[derive(Clone)]
 pub(crate) struct WorkspaceGit {
     pub(super) git: GitProbe,
+    // Only the Task cleanup owner may substitute an archived, detached
+    // reviewer HEAD for the launch branch in strict checkout verification.
+    detached_cleanup: Option<String>,
 }
 
 pub(crate) struct Repository {
@@ -81,7 +84,32 @@ impl WorkspaceGit {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             git: GitProbe::new()?,
+            detached_cleanup: None,
         })
+    }
+
+    pub(crate) async fn reviewer_head(
+        &self,
+        preparation: &WorkspacePreparation,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
+        let subject = self
+            .subject_inner(preparation, Some(deadline), true)
+            .await?;
+        if subject.branch.is_some() {
+            return Ok(None);
+        }
+        self.confirm_subject_mode(preparation, &subject, Some(deadline), true)
+            .await?;
+        Ok(Some(subject.head))
+    }
+
+    pub(crate) fn pin_detached_cleanup(&mut self, head: String) {
+        self.detached_cleanup = Some(head);
+    }
+
+    pub(crate) fn detached_cleanup(&self) -> Option<&str> {
+        self.detached_cleanup.as_deref()
     }
 
     /// Read the exact canonical checkout and repository common-directory identity.
@@ -255,7 +283,10 @@ impl WorkspaceGit {
                 "workspace registration is absent or partial",
             )
         })?;
-        if matches.next().is_some() || entry.incomplete || (entry.detached && !allow_branch_drift) {
+        if matches.next().is_some()
+            || entry.incomplete
+            || (!allow_branch_drift && entry.detached != self.detached_cleanup.is_some())
+        {
             return Err(problem(
                 ErrorCode::SourceIntegrity,
                 "workspace registration is duplicate, locked, prunable, or incomplete",
@@ -353,7 +384,11 @@ impl WorkspaceGit {
             ));
         }
         let full_ref = branch_ref(&preparation.requested_branch);
-        if !allow_branch_drift && branch.as_deref() != Some(full_ref.as_str()) {
+        let matches = match &self.detached_cleanup {
+            Some(expected) => branch.is_none() && head == *expected,
+            None => branch.as_deref() == Some(full_ref.as_str()),
+        };
+        if !allow_branch_drift && !matches {
             return Err(problem(
                 ErrorCode::IdentityChanged,
                 &format!(
