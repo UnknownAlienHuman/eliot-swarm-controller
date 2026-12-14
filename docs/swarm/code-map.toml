@@ -1335,14 +1335,88 @@ path = "crates/eliot-core/src/lib.rs"
 fate = "keep"
 stage = 1
 target = "core.md"
+take = "Wire private core modules and retain crate-root exports."
+why = "Consumers keep the same public paths across module splits."
+src = "checked"
+edits = [
+  { stage = 12, what = "Drop crate-root Run re-exports with the last executor consumer. Use normal Task or Envelope admission for supported trigger actions.", refs = ["crates/eliot-core/src/lib.rs:9"], symbols = ["api::FrozenScriptContext", "api::FrozenScriptInterpreter", "api::FrozenScriptRun", "api::RunDefinitionArgs", "api::ScriptActionRecord", "api::ScriptCommandContext", "api::ScriptCustody", "api::ScriptDirectExit", "api::ScriptInputContext", "api::ScriptInterpreter", "api::ScriptProcessResult", "api::ScriptRuleContext", "api::ScriptRunApplied", "api::ScriptTimerContext", "api::ScriptTimerInvocation", "api::bound_script_outcome_stderr"] },
+  { stage = 7, what = "Retire growth-only exports while keeping native usage and process diagnostics.", refs = ["crates/eliot-core/src/lib.rs:140", "crates/eliot-core/src/lib.rs:183"] },
+]
+
+[[entry]]
+path = "crates/eliot-core/src/provider_scope.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Provider scope validation and retained Hold validation."
+why = "Admission checks provider names while retained Hold keys stay opaque for readback."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/workspace.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Workspace preparation, checkout outcomes, Git snapshots and edit hints."
+why = "Workspace callers exchange these records without performing Git operations in Core."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/process.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Process identity, state and samples."
+why = "Process observations share the same platform-specific identity comparison."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/agent.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Agent state, commands, journal events and turns."
+why = "Store and runtime share the Agent projection and command vocabulary."
+src = "checked"
+edits = [
+  { stage = 2, what = "Keep the Agent command envelope for remaining callers. Add the separate Task runtime command and receipt identity used by Store and the daemon dispatcher.", refs = ["crates/eliot-core/src/agent.rs:645"], symbols = ["SubmitCommand"] },
+]
+
+[[entry]]
+path = "crates/eliot-core/src/usage.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Turn counters, session totals, cost and context window tracking."
+why = "Adapters and Store share the same token accounting rules."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/source.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Native events, source batches, acknowledgements and gaps."
+why = "Producers and consumers agree on batch digests and stream boundaries."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/error.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
 take = "Define the stable ErrorCode vocabulary, preserve the error DTO, and decode only bounded unknown wire codes."
 why = "Core owns error construction and the shared wire representation without I/O."
 src = "checked"
-edits = [
-  { stage = 2, what = "Keep the Agent command envelope for remaining callers. Add the separate Task runtime command and receipt identity used by Store and the daemon dispatcher.", refs = ["crates/eliot-core/src/lib.rs:1464"], symbols = ["SubmitCommand"] },
-  { stage = 12, what = "Drop crate-root Run re-exports with the last executor consumer. Use normal Task or Envelope admission for supported trigger actions.", refs = ["crates/eliot-core/src/lib.rs:9"], symbols = ["api::FrozenScriptContext", "api::FrozenScriptInterpreter", "api::FrozenScriptRun", "api::RunDefinitionArgs", "api::ScriptActionRecord", "api::ScriptCommandContext", "api::ScriptCustody", "api::ScriptDirectExit", "api::ScriptInputContext", "api::ScriptInterpreter", "api::ScriptProcessResult", "api::ScriptRuleContext", "api::ScriptRunApplied", "api::ScriptTimerContext", "api::ScriptTimerInvocation", "api::bound_script_outcome_stderr"] },
-  { stage = 7, what = "Retire growth-only exports while keeping native usage and process diagnostics.", refs = ["crates/eliot-core/src/lib.rs:108", "crates/eliot-core/src/lib.rs:109"] },
-]
+
+[[entry]]
+path = "crates/eliot-core/src/reducer.rs"
+fate = "keep"
+stage = 1
+target = "core.md"
+take = "Reduce native events into the next Agent state and Store effects."
+why = "Store commits the projection and effects together after pure reduction."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/limits.rs"

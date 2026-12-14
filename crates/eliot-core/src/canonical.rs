@@ -4,6 +4,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
+pub(super) fn empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
 /// Stable, non-cryptographic FNV-1a over UTF-8 bytes, used in persisted scopes.
 pub fn fnv1a64(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
