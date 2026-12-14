@@ -371,7 +371,7 @@ impl Store {
             .map_err(sql_error!())?;
         Ok(count == 1)
     }
-    /// Page exact daemon-owned roots of ended Agents, including past generations.
+    /// Page past generations independently of the current Agent's reservation.
     pub fn cleanup_owned_roots_page(&self, after: i64) -> Result<Vec<(i64, ArtifactView)>> {
         const PAGE: i64 = 64;
         self.ensure_committed_reads()?;
@@ -379,8 +379,8 @@ impl Store {
             .connection
             .prepare_cached(
                 "SELECT ar.seq,ar.body FROM artifacts ar JOIN agents a ON a.id=ar.agent
-             WHERE ar.seq>?1 AND a.capacity_generation IS NULL
-               AND (a.state IN ('stopped','failed') OR (a.archived=1 AND a.state IN ('idle','lost')))
+             WHERE ar.seq>?1 AND (ar.generation<a.generation OR (a.capacity_generation IS NULL
+               AND (a.state IN ('stopped','failed') OR (a.archived=1 AND a.state IN ('idle','lost')))))
                AND json_extract(ar.body,'$.state')='ownership_root'
                AND json_extract(ar.body,'$.purpose')='Swarm artifact root'
              ORDER BY ar.seq LIMIT ?2",
@@ -592,7 +592,51 @@ impl Store {
         Ok(None)
     }
 
+    /// Scratch lives inside the generation root. Reader files live inside the
+    /// plugin instance. Neither directory follows a resumed chat or workspace.
+    fn retired_generation_artifact(agent: &Agent, artifact: &ArtifactView) -> bool {
+        artifact.generation < agent.generation
+            && match artifact.kind {
+                ArtifactKind::Build | ArtifactKind::Temp => true,
+                ArtifactKind::Other => matches!(
+                    artifact.purpose.as_str(),
+                    "Swarm plugin instance directory" | "Swarm artifact root"
+                ),
+                _ => false,
+            }
+    }
+
+    /// Age a retired generation from its own last closure, never from activity
+    /// on the successor. Eligibility still requires the separate custody proof.
+    pub fn cleanup_retired_generation_at(
+        &self,
+        agent: &Agent,
+        artifact: &ArtifactView,
+    ) -> Result<Option<i64>> {
+        if !Self::retired_generation_artifact(agent, artifact) {
+            return Ok(None);
+        }
+        let ended_at: Option<i64> = self.connection.query_row(
+            "SELECT MAX(ts) FROM (
+                SELECT updated_at AS ts FROM source_state WHERE agent=?1 AND generation=?2 AND state='closed'
+                UNION ALL SELECT proven_at FROM owned_exits WHERE agent=?1 AND generation=?2
+                UNION ALL SELECT ts FROM events WHERE agent=?1 AND generation=?2 AND kind='capacity.released'
+             )",
+            params![parse_agent_id(&agent.id)?, artifact.generation], |row| row.get(0),
+        ).map_err(sql_error!())?;
+        ended_at.map(Some).ok_or_else(|| {
+            Error::new(
+                ErrorCode::CustodyUnproven,
+                "generation has no closure record",
+            )
+        })
+    }
+
     pub fn cleanup_agent_quiescent(&self, artifact: &ArtifactView) -> Result<bool> {
+        Ok(self.cleanup_agent_hold(artifact)?.is_none())
+    }
+
+    pub fn cleanup_agent_hold(&self, artifact: &ArtifactView) -> Result<Option<String>> {
         if artifact.kind == ArtifactKind::DataDir
             && artifact.purpose == core::api::SWARM_RETIRED_OPENCODE_STORE_PURPOSE
         {
@@ -604,35 +648,43 @@ impl Store {
                         "agent_not_quiescent" | "native_scope_unverified" | "not_found"
                     ) =>
                 {
-                    return Ok(false);
+                    return Ok(Some(error.code.as_str().to_owned()));
                 }
                 Err(error) => return Err(error),
             };
-            return Ok(agent.generation == artifact.generation
-                && agent.project == artifact.project
-                && artifact.state == "registered"
-                && self.artifact_registered_here(artifact)?);
+            return Ok((agent.generation != artifact.generation
+                || agent.project != artifact.project
+                || artifact.state != "registered"
+                || !self.artifact_registered_here(artifact)?)
+            .then(|| "native_scope_unverified".to_owned()));
         }
         let Some(agent) = self.get_agent(&artifact.agent)? else {
-            return Ok(false);
+            return Ok(Some("agent_missing".to_owned()));
         };
+        if Self::retired_generation_artifact(&agent, artifact) {
+            if !self.has_retired_runtime_custody(&agent.id, artifact.generation)? {
+                return Ok(Some("custody_unproven".to_owned()));
+            }
+            if !self.workspace_start_temp_quiescent(&agent.id, artifact.generation)? {
+                return Ok(Some("workspace_process_active".to_owned()));
+            }
+            return Ok(
+                open_task_attempt_holds_path(&self.connection, &artifact.path)?
+                    .then(|| "open_task_attempt".to_owned()),
+            );
+        }
         if (artifact.kind == ArtifactKind::Worktree || artifact.purpose == "Swarm chat directory")
             && workspace_has_unknown_native_session(&self.connection, &agent, &artifact.path)?
         {
-            return Ok(false);
+            return Ok(Some("native_session_unknown".to_owned()));
         }
-        let probe = agent.is_automatic_provider_probe();
         let owned_child = self.contains_owned_cleanup_child(artifact)?;
         let archived_idle_cargo = owned_child
             && agent.archived
             && agent.state == AgentState::Idle
             && artifact.kind == ArtifactKind::Build;
-        // The workspace row is the live custody binding for a managed
-        // worktree: resume, restart-resume and switch advance the agent
-        // generation (and re-bind the workspace) without rolling the
-        // creation-time artifact fence forward. A fence from an older
-        // generation of the same agent and path is stale metadata, not a
-        // live generation the owner must still resolve.
+        // Resume and switch rebind the workspace while its artifact keeps
+        // the creation generation. The live workspace row owns that path.
         let workspace_bound = artifact.kind == ArtifactKind::Worktree
             && workspace::load_workspace_by_path(&self.connection, &artifact.path)?.is_some_and(
                 |workspace| {
@@ -647,102 +699,74 @@ impl Store {
         // Ended trees quiesce for cleanup without archive; the residue rule
         // below replaces unknown/dispatched gating with queued-input, live
         // process, and open-attempt checks. Live agents keep the strict rule.
-        let ended_tree = cleanup_terminal(agent.state) || agent.state == AgentState::Lost;
+        let ended_tree = agent.state.is_terminal();
         if artifact.generation > agent.generation
             || (agent.generation != artifact.generation
                 && !owned_child
                 && !workspace_bound
                 && !self.native_history_matches(&agent, artifact)?)
-            || !(ended_tree || archived_idle_cargo)
         {
-            return Ok(false);
+            return Ok(Some("stale_generation".to_owned()));
+        }
+        if !ended_tree && !archived_idle_cargo {
+            return Ok(Some("agent_not_terminal".to_owned()));
         }
         let agent_num = parse_agent_id(&agent.id)?;
         if owned_child {
-            let held: bool = self
-                .connection
-                .query_row(
-                    "SELECT capacity_generation IS NOT NULL OR EXISTS (
-                   SELECT 1 FROM processes INDEXED BY processes_live_owner
-                   WHERE state IN ('running','unknown') AND
-                     (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
-                 ) OR EXISTS (
-                    SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown')
-                 )
-                 FROM agents WHERE id=?1",
-                    [agent_num],
-                    |r| r.get(0),
-                )
-                .map_err(sql_error!())?;
-            if held || has_unknown_gate(&self.connection, agent_num)? {
-                return Ok(false);
+            let hold: Option<String> = self.connection.query_row(
+                "SELECT CASE
+                   WHEN capacity_generation IS NOT NULL THEN 'capacity_held'
+                   WHEN EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner
+                      WHERE state IN ('running','unknown') AND
+                      (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*'))
+                      THEN 'unproven_process'
+                   WHEN EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
+                      THEN 'unsettled_goal' END FROM agents WHERE id=?1",
+                [agent_num], |row| row.get(0),
+            ).map_err(sql_error!())?;
+            if hold.is_some() {
+                return Ok(hold);
+            }
+            if has_unknown_gate(&self.connection, agent_num)? {
+                return Ok(Some("unknown_gate".to_owned()));
             }
         }
         if artifact.purpose == "Swarm chat directory" {
             let Some(workspace) = agent.workspace.as_deref() else {
-                return Ok(false);
+                return Ok(Some("workspace_missing".to_owned()));
             };
             if !agent.chat || !self.artifact_workspace_exclusive(workspace)? {
-                return Ok(false);
+                return Ok(Some("workspace_not_exclusive".to_owned()));
             }
         }
-        if ended_tree {
-            return self.cleanup_ended_tree_residue_clear(artifact, &agent, agent_num);
+        if !ended_tree {
+            // Only archived idle Cargo reaches here, after the all-generation process check.
+            return self.connection.query_row(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
+                     AND source NOT IN ('daemon','os','git','workspace_process')) THEN 'open_source'
+                 WHEN EXISTS(SELECT 1 FROM commands WHERE target=?1
+                     AND state IN ('accepted','queued','dispatched','unknown')
+                     AND NOT (?2 AND state='unknown' AND (verb IN ('launch','stop') OR (verb='send' AND probe=1))))
+                     THEN 'unresolved_command' END",
+                params![agent_num, agent.is_automatic_provider_probe()], |row| row.get(0),
+            ).map_err(sql_error!());
         }
-        if artifact.kind == ArtifactKind::Worktree && has_unknown_gate(&self.connection, agent_num)?
-        {
-            return Ok(false);
+        // Dispatched and unknown residue on an ended tree stays in the ledger for audit.
+        let hold: Option<String> = self.connection.query_row(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM commands WHERE target=?1
+                 AND (generation>=?2 OR generation IS NULL) AND state IN ('accepted','queued')) THEN 'queued_input'
+             WHEN EXISTS(SELECT 1 FROM processes WHERE owner IN (?3,?4) AND state='running')
+                 THEN 'process_custody_live' END",
+            params![agent_num, agent.generation, format!("agent:{}#{}", agent.id, agent.generation),
+                    format!("workspace:{}#{}", agent.id, agent.generation)], |row| row.get(0),
+        ).map_err(sql_error!())?;
+        if hold.is_some() {
+            return Ok(hold);
         }
-        let sources: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open' AND source NOT IN ('daemon','os','git','workspace_process'))",[parse_agent_id(&agent.id)?],|r|r.get(0)).map_err(sql_error!())?;
-        let pending: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1
-             AND state IN ('accepted','queued','dispatched','unknown')
-             AND NOT (?2 AND state='unknown' AND (verb IN ('launch','stop') OR (verb='send' AND probe=1))))",
-            params![parse_agent_id(&agent.id)?,probe], |r|r.get(0)).map_err(sql_error!())?;
-        let live_process: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE owner IN (?1,?2) AND state != 'exited')",params![format!("agent:{}#{}",agent.id,agent.generation),format!("workspace:{}#{}",agent.id,agent.generation)],|r|r.get(0)).map_err(sql_error!())?;
-        Ok(!sources && !pending && !live_process)
-    }
-
-    /// Residue rule for ended agent trees: quiescent unless queued input, a
-    /// live process, or an open Task Attempt holds the artifact path.
-    /// Dispatched and unknown residue on a dead agent stays in the ledger
-    /// for audit; worktree dirt is still kept by preflight and apply
-    /// rechecks, and live agents never reach this path.
-    fn cleanup_ended_tree_residue_clear(
-        &self,
-        artifact: &ArtifactView,
-        agent: &Agent,
-        agent_num: i64,
-    ) -> Result<bool> {
-        let queued_input: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND (generation>=?2 OR generation IS NULL) AND state IN ('accepted','queued'))",
-                params![agent_num, agent.generation],
-                |r| r.get(0),
-            )
-            .map_err(sql_error!())?;
-        if queued_input {
-            return Ok(false);
-        }
-        let live_running: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM processes WHERE owner IN (?1,?2) AND state='running')",
-                params![
-                    format!("agent:{}#{}", agent.id, agent.generation),
-                    format!("workspace:{}#{}", agent.id, agent.generation)
-                ],
-                |r| r.get(0),
-            )
-            .map_err(sql_error!())?;
-        if live_running {
-            return Ok(false);
-        }
-        Ok(!open_task_attempt_holds_path(
-            &self.connection,
-            &artifact.path,
-        )?)
+        Ok(
+            open_task_attempt_holds_path(&self.connection, &artifact.path)?
+                .then(|| "open_task_attempt".to_owned()),
+        )
     }
 
     /// An offline writable stand must also have settled its internal custody.

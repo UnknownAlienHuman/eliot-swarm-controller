@@ -456,21 +456,12 @@ impl Router {
         call_deadline: Instant,
     ) -> Result<CleanupCandidate> {
         let auto_cleanup = auto_cleanup_after_ms.is_some();
-        let mut candidate = CleanupCandidate {
-            native_cascade: None,
-            stopped_retirement: None,
-            artifact,
-            bytes: None,
-            verdict: "keep".to_owned(),
-            reason: "agent_not_quiescent".to_owned(),
-            detail: None,
-        };
+        let mut candidate = cleanup_candidate(artifact);
         let ownership_root = auto_cleanup
             && candidate.artifact.kind == ArtifactKind::Other
             && candidate.artifact.state == "ownership_root"
             && candidate.artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE;
         if candidate.artifact.state != "registered" && !ownership_root {
-            candidate.reason = candidate.artifact.state.clone();
             return Ok(candidate);
         }
         if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
@@ -590,17 +581,8 @@ impl Router {
         deadline: Instant,
         principal: &str,
     ) -> Result<CleanupCandidate> {
-        let mut candidate = CleanupCandidate {
-            native_cascade: None,
-            stopped_retirement: None,
-            artifact,
-            bytes: None,
-            verdict: "keep".to_owned(),
-            reason: "agent_not_quiescent".to_owned(),
-            detail: None,
-        };
+        let mut candidate = cleanup_candidate(artifact);
         if candidate.artifact.state != "registered" {
-            candidate.reason.clone_from(&candidate.artifact.state);
             if candidate.artifact.kind == ArtifactKind::NativeSession
                 && matches!(candidate.artifact.state.as_str(), "unknown" | "removed")
                 && let Some((author, request, outcome)) = self
@@ -725,11 +707,16 @@ impl Router {
                 }
                 .to_owned();
             }
-            let quiescent = store.cleanup_agent_quiescent(&candidate.artifact)?;
-            if !quiescent && store.cleanup_has_retained_unknown_turn(&candidate.artifact)? {
-                candidate.reason = "retained_unknown_turn".to_owned();
+            if let Some(reason) = store.cleanup_agent_hold(&candidate.artifact)? {
+                candidate.reason =
+                    if store.cleanup_has_retained_unknown_turn(&candidate.artifact)? {
+                        "retained_unknown_turn".to_owned()
+                    } else {
+                        reason
+                    };
+                return Ok(false);
             }
-            Ok(quiescent)
+            Ok(true)
         })();
         match eligible {
             Err(error) if bulk && !store.is_write_faulted() => {
@@ -849,6 +836,18 @@ fn merge_cleanup_page(
         kept_shown += 1;
     }
     (items, safe_shown, kept_shown)
+}
+
+fn cleanup_candidate(artifact: ArtifactView) -> CleanupCandidate {
+    CleanupCandidate {
+        reason: artifact.state.clone(),
+        artifact,
+        verdict: "keep".to_owned(),
+        bytes: None,
+        native_cascade: None,
+        stopped_retirement: None,
+        detail: None,
+    }
 }
 
 pub(super) fn cleanup_plan_refusal(candidate: &mut CleanupCandidate, bulk: bool, error: Error) {

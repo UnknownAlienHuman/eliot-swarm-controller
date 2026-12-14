@@ -151,7 +151,7 @@ impl Router {
         Ok(canonical)
     }
 
-    fn selected_agent_artifact_root(&self, agent: &Agent) -> Result<PathBuf> {
+    fn selected_agent_artifact_root(&self, artifact: &ArtifactView) -> Result<PathBuf> {
         let config = crate::config::load_daemon_config(&self.inner.data_root)?;
         let parent = config
             .artifact_roots
@@ -160,7 +160,7 @@ impl Router {
             .unwrap_or_else(|| self.inner.data_root.join("artifacts"));
         let parent = std::fs::canonicalize(parent)
             .map_err(|_| Error::new(ErrorCode::NotAllowed, "selected artifact root unavailable"))?;
-        std::fs::canonicalize(parent.join(format!("{}-{}", agent.id, agent.generation)))
+        std::fs::canonicalize(parent.join(format!("{}-{}", artifact.agent, artifact.generation)))
             .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))
     }
 
@@ -177,7 +177,9 @@ impl Router {
         allow_fenced_root: bool,
     ) -> Result<PathBuf> {
         if artifact.purpose == SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
-            || (is_stand_artifact(artifact) && artifact.generation != agent.generation)
+            || (artifact.generation < agent.generation
+                && (is_stand_artifact(artifact)
+                    || matches!(artifact.kind, ArtifactKind::Build | ArtifactKind::Temp)))
         {
             return self.checked_owned_cleanup_child(artifact).await;
         }
@@ -210,7 +212,7 @@ impl Router {
             || artifact.state != "ownership_root"
             || artifact.purpose != SWARM_ARTIFACT_ROOT_PURPOSE
             || artifact.agent != agent.id
-            || artifact.generation != agent.generation
+            || artifact.generation > agent.generation
         {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -238,7 +240,7 @@ impl Router {
         }
         if current.state == "ownership_root" {
             let owned = store
-                .agent_artifact_root(&agent.id, agent.generation)?
+                .agent_artifact_root(&agent.id, artifact.generation)?
                 .ok_or_else(|| {
                     Error::new(ErrorCode::NotAllowed, "Agent artifact root is not owned")
                 })?;
@@ -263,7 +265,7 @@ impl Router {
         directory_identity(source)?;
         let path = std::fs::canonicalize(source)
             .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))?;
-        if path != self.selected_agent_artifact_root(agent)?
+        if path != self.selected_agent_artifact_root(artifact)?
             || crate::platform::script_file::directory_identity(&path)? != artifact.identity
         {
             return Err(Error::new(
@@ -280,7 +282,7 @@ impl Router {
         agent: &Agent,
         artifact: &ArtifactView,
     ) -> Result<PathBuf> {
-        if artifact.agent != agent.id || artifact.generation != agent.generation {
+        if artifact.agent != agent.id || artifact.generation > agent.generation {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
                 "plugin artifact generation changed",
@@ -314,7 +316,7 @@ impl Router {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "plugin instance name is invalid"))?;
-        let prefix = format!("{}-g{}-", agent.id, agent.generation);
+        let prefix = format!("{}-g{}-", agent.id, artifact.generation);
         let suffix = name.strip_prefix(&prefix).ok_or_else(|| {
             Error::new(
                 ErrorCode::NotAllowed,
@@ -341,7 +343,10 @@ impl Router {
         artifact: &ArtifactView,
         allow_fenced_root: bool,
     ) -> Result<bool> {
-        if artifact.is_owned_cleanup_child() {
+        if artifact.is_owned_cleanup_child()
+            || (artifact.generation < agent.generation
+                && matches!(artifact.kind, ArtifactKind::Build | ArtifactKind::Temp))
+        {
             return self
                 .checked_owned_cleanup_child(artifact)
                 .await
@@ -375,7 +380,7 @@ impl Router {
                 if artifact.agent != agent.id || artifact.generation != agent.generation {
                     return Ok(false);
                 }
-                let selected_root = self.selected_agent_artifact_root(agent)?;
+                let selected_root = self.selected_agent_artifact_root(artifact)?;
                 let owned = self
                     .inner
                     .store
@@ -421,6 +426,9 @@ impl Router {
                 let Some(agent) = store.get_agent(&artifact.agent)? else {
                     return Ok(Err(ErrorCode::AgentMissing));
                 };
+                if let Some(ended_at) = store.cleanup_retired_generation_at(&agent, artifact)? {
+                    return Ok(Ok((agent, (!cargo_cache).then_some(ended_at))));
+                }
                 if agent.generation != artifact.generation && !artifact.is_owned_cleanup_child() {
                     return Ok(Err(ErrorCode::StaleGeneration));
                 }

@@ -360,10 +360,10 @@ fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Resul
     } = &binding.scope
     {
         use eliot_core::CommandState;
-        if !store
-            .get_agent(agent_id)?
-            .is_some_and(|agent| agent.state.is_terminal())
-            || !store.workspace_start_temp_quiescent(agent_id, *generation)?
+        if !store.get_agent(agent_id)?.is_some_and(|agent| {
+            agent.generation > *generation
+                || (agent.generation == *generation && agent.state.is_terminal())
+        }) || !store.workspace_start_temp_quiescent(agent_id, *generation)?
         {
             return Ok(false);
         }
