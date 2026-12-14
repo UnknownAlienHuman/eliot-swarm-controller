@@ -673,10 +673,18 @@ impl PluginHost {
         profile: Value,
         environment: Value,
         workspace: Option<String>,
+        source: String,
         deadline: Instant,
     ) -> Result<ModelCatalogue> {
-        self.read_models(profile, environment, workspace, deadline, false)
-            .await
+        self.read_models(
+            profile,
+            environment,
+            workspace,
+            Some(source),
+            deadline,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn qualify_cyber_access_program(
@@ -685,7 +693,7 @@ impl PluginHost {
         environment: Value,
         deadline: Instant,
     ) -> Result<()> {
-        self.read_models(profile, environment, None, deadline, true)
+        self.read_models(profile, environment, None, None, deadline, true)
             .await?;
         Ok(())
     }
@@ -754,6 +762,7 @@ impl PluginHost {
         profile: Value,
         environment: Value,
         workspace: Option<String>,
+        source: Option<String>,
         deadline: Instant,
         qualify_cyber_access_program: bool,
     ) -> Result<ModelCatalogue> {
@@ -776,9 +785,9 @@ impl PluginHost {
             qualify_cyber_access_program,
         };
         require_read_time(deadline)?;
-        let registration = self.register_metadata_reader()?;
+        let registration = self.register_reader(None, source.map(|key| format!("models:{key}")))?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
-            host.read_model_catalogue(request, stop_rx).await
+            host.read_model_catalogue(request, deadline, stop_rx).await
         })
         .await
         .map_err(|_| {
@@ -864,7 +873,7 @@ impl PluginHost {
             .map_or("quota.read", |readback| readback.method)
             .to_owned();
         let opened = self
-            .open_quota_reader(&harness, &profile, &environment, deadline)
+            .open_catalogue_reader("quota-read", &harness, &profile, &environment, deadline)
             .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
@@ -909,7 +918,7 @@ impl PluginHost {
         };
         // Bound the native RPCs, not the opener or close: once a process
         // exists the reader still owns its cleanup and verified quota source.
-        let result = bounded_quota_rpc(deadline, &mut stop, read).await;
+        let result = bounded_reader_rpc("quota.read", deadline, &mut stop, read).await;
         let result = result.map_err(|error| {
             let message = error.message.clone();
             if message.contains(&checked) {
@@ -1038,6 +1047,7 @@ impl PluginHost {
     async fn read_model_catalogue(
         &self,
         mut request: ModelListParams,
+        deadline: Instant,
         stop: watch::Receiver<Option<Instant>>,
     ) -> MetadataRead<ModelCatalogue> {
         // OpenCode's two CLI operations must never share a reader lifetime:
@@ -1049,13 +1059,15 @@ impl PluginHost {
                 .separate_variant_reader
         });
         let mut catalogue = self
-            .read_model_catalogue_part(request.clone(), stop.clone())
+            .read_model_catalogue_part(request.clone(), deadline, stop.clone())
             .await;
         if !separate_variant_reader || catalogue.result.is_err() || !catalogue.cleanup.confirmed() {
             return catalogue;
         }
         request.part = ModelListPart::Variants;
-        let metadata = self.read_model_catalogue_part(request, stop).await;
+        let metadata = self
+            .read_model_catalogue_part(request, deadline, stop)
+            .await;
         // A missing optional inventory can degrade only after proven cleanup.
         // In particular a cancelled read or unknown family cannot become success.
         if !metadata.cleanup.confirmed()
@@ -1078,6 +1090,7 @@ impl PluginHost {
     async fn read_model_catalogue_part(
         &self,
         request: ModelListParams,
+        deadline: Instant,
         mut stop: watch::Receiver<Option<Instant>>,
     ) -> MetadataRead<ModelCatalogue> {
         if stop.borrow().is_some() {
@@ -1089,6 +1102,9 @@ impl PluginHost {
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
+        if let Err(error) = require_read_time(deadline) {
+            return failed_metadata_open(error, ReaderCleanup::Confirmed, "model.list");
+        }
         let profile = &request.profile;
         let environment = request.target_environment.as_ref().unwrap_or(&Value::Null);
         let Some(harness) = profile["harness"].as_str() else {
@@ -1099,15 +1115,7 @@ impl PluginHost {
         };
         let harness = harness.to_owned();
         let opened = self
-            .open_reader_with_cleanup(
-                &AgentKey {
-                    id: "model-list".to_owned(),
-                    generation: 0,
-                },
-                &harness,
-                profile,
-                environment,
-            )
+            .open_catalogue_reader("model-list", &harness, profile, environment, deadline)
             .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
@@ -1131,10 +1139,7 @@ impl PluginHost {
             reject_reserved_metadata(&value, &metadata_secrets, "model.list")?;
             ModelCatalogue::decode(value, None)
         };
-        let result = tokio::select! {
-            result = read => result,
-            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "model.list was cancelled")),
-        };
+        let result = bounded_reader_rpc("model.list", deadline, &mut stop, read).await;
         self.close_metadata_reader(reader, &stop, result, "model.list")
             .await
     }
@@ -1206,7 +1211,7 @@ impl PluginHost {
         launch_slot: Option<OwnedSemaphorePermit>,
         key: Option<String>,
     ) -> Result<ReaderRegistration> {
-        // Only matching presence and quota keys contend. Other reads are unique.
+        // Only matching presence, quota and model keys contend. Other reads are unique.
         let id = key.unwrap_or_else(|| Ulid::generate().to_string());
         let (stop_tx, stop_rx) = watch::channel(None);
         let mut readers = self.state.readers.lock_recover();
@@ -1633,18 +1638,19 @@ fn require_read_time(deadline: Instant) -> Result<()> {
         .ok_or_else(crate::adhoc::discovery_timeout)
 }
 
-async fn bounded_quota_rpc(
+async fn bounded_reader_rpc<T>(
+    operation: &str,
     deadline: Instant,
     stop: &mut watch::Receiver<Option<Instant>>,
-    read: impl Future<Output = Result<Value>>,
-) -> Result<Value> {
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let read = async {
         require_read_time(deadline)?;
         read.await
     };
     tokio::select! {
         biased;
-        _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
+        _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, format!("{operation} was cancelled"))),
         _ = tokio::time::sleep_until(deadline) => Err(crate::adhoc::discovery_timeout()),
         result = read => require_read_time(deadline).and(result),
     }
@@ -1802,7 +1808,7 @@ mod quota_deadline_tests {
     async fn native_quota_deadline_preserves_expiry_cancellation_and_timely_results() {
         let (cancel, mut stop) = watch::channel(None);
         let expired = Instant::now() - Duration::from_millis(1);
-        let refusal = bounded_quota_rpc(expired, &mut stop, async {
+        let refusal = bounded_reader_rpc::<Value>("quota.read", expired, &mut stop, async {
             panic!("expired quota read was polled");
         })
         .await
@@ -1810,7 +1816,7 @@ mod quota_deadline_tests {
         assert_eq!(refusal.code, ErrorCode::Timeout);
 
         let deadline = Instant::now() + Duration::from_millis(10);
-        let stalled = bounded_quota_rpc(deadline, &mut stop, pending())
+        let stalled = bounded_reader_rpc::<Value>("quota.read", deadline, &mut stop, pending())
             .await
             .unwrap_err();
         assert_eq!(stalled.code, ErrorCode::Timeout);
@@ -1818,13 +1824,13 @@ mod quota_deadline_tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let reply = json!({"fixture":true});
         assert_eq!(
-            bounded_quota_rpc(deadline, &mut stop, ready(Ok(reply.clone())))
+            bounded_reader_rpc("quota.read", deadline, &mut stop, ready(Ok(reply.clone())))
                 .await
                 .unwrap(),
             reply
         );
         cancel.send_replace(Some(deadline));
-        let cancelled = bounded_quota_rpc(deadline, &mut stop, async {
+        let cancelled = bounded_reader_rpc::<Value>("quota.read", deadline, &mut stop, async {
             panic!("cancelled quota read was polled");
         })
         .await

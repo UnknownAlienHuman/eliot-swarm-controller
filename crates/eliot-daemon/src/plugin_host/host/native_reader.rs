@@ -78,7 +78,7 @@ impl ReaderOpen {
 #[derive(Clone, Copy)]
 enum ReaderPurpose {
     Metadata,
-    AccountQuota { deadline: Instant },
+    Catalogue { deadline: Instant },
     TaskTurn,
     ExternalDiscovery,
 }
@@ -95,15 +95,16 @@ impl PluginHost {
             .await
     }
 
-    pub(super) async fn open_quota_reader(
+    pub(super) async fn open_catalogue_reader(
         &self,
+        id: &str,
         harness: &str,
         profile: &Value,
         environment: &Value,
         deadline: Instant,
     ) -> ReaderOpen {
         let key = AgentKey {
-            id: "quota-read".to_owned(),
+            id: id.to_owned(),
             generation: 0,
         };
         self.open_reader_with_policy(
@@ -111,7 +112,7 @@ impl PluginHost {
             harness,
             profile,
             environment,
-            ReaderPurpose::AccountQuota { deadline },
+            ReaderPurpose::Catalogue { deadline },
         )
         .await
     }
@@ -181,13 +182,8 @@ impl PluginHost {
         }
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
-        let quota_deadline = match purpose {
-            ReaderPurpose::AccountQuota { deadline } => Some(deadline),
-            _ => None,
-        };
-        // Account quota has no Agent artifact root. Its synthetic key is
-        // not an Agent ID; no Store lookup can supply managed scratch.
-        let scratch = if quota_deadline.is_some() {
+        // Model and quota readers use synthetic keys with no Agent artifact root.
+        let scratch = if matches!(purpose, ReaderPurpose::Catalogue { .. }) {
             None
         } else {
             self.ensure_agent_scratch(&key.id, key.generation)
@@ -201,7 +197,9 @@ impl PluginHost {
                 return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
             }
         };
-        if quota_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if let ReaderPurpose::Catalogue { deadline } = purpose
+            && Instant::now() >= deadline
+        {
             remove_empty_instance_dir(&instance_dir);
             return ReaderOpen::failed(crate::adhoc::discovery_timeout(), ReaderCleanup::Confirmed);
         }

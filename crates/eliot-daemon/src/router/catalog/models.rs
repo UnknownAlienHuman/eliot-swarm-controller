@@ -393,7 +393,7 @@ impl Router {
             let scope = scope.clone();
             let credential = credential.clone();
             let route_pinned = cache_key.scope.pinned_route;
-            let read = move |read_deadline: Instant| async move {
+            let read = move |read_deadline: Instant, reader_key| async move {
                 let source = if workspace.is_some() {
                     "workspace"
                 } else {
@@ -406,7 +406,13 @@ impl Router {
                     None,
                 );
                 let raw = host
-                    .models(profile, route.environment, workspace, read_deadline.into())
+                    .models(
+                        profile,
+                        route.environment,
+                        workspace,
+                        reader_key,
+                        read_deadline.into(),
+                    )
                     .await?;
                 let mut response = native_models_response(&harness, &cmd, scope, credential, raw)?;
                 if source == "workspace" {
@@ -442,7 +448,7 @@ impl Router {
         key: ModelsCacheKey,
         wait_deadline: Instant,
         mode: ModelReadMode,
-        read: impl FnOnce(Instant) -> F,
+        read: impl FnOnce(Instant, String) -> F,
     ) -> Result<HarnessModelsResponse>
     where
         F: Future<Output = Result<HarnessModelsResponse>> + Send + 'static,
@@ -494,6 +500,11 @@ impl Router {
                             "model catalogue refresh capacity exhausted",
                         ));
                     }
+                    // A late close can outlive the cache entry. Let the host recheck
+                    // that exact reader before admitting another for the same key.
+                    let reader_key = serde_json::to_string(&key).map_err(|_| {
+                        Error::new(ErrorCode::Internal, "cannot encode model reader key")
+                    })?;
                     let (publish, result) = watch::channel(None);
                     cache.model_reads.insert(
                         key.clone(),
@@ -503,7 +514,8 @@ impl Router {
                         },
                     );
                     let router = self.clone();
-                    let read = read(Instant::now() + crate::adhoc::DISCOVERY_BUDGET);
+                    let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+                    let read = read(deadline, reader_key);
                     // Own the read through native cleanup even if any caller drops
                     // its wait. The plugin host still tracks it for daemon shutdown.
                     tokio::spawn(async move {
@@ -523,10 +535,12 @@ impl Router {
                             publish.send_replace(Some(Err(catalog_source_changed())));
                             return;
                         }
+                        cache.model_reads.remove(&key);
                         if let Ok(response) = &result {
                             cache.insert_models(key.clone(), response.clone());
-                            cache.model_reads.remove(&key);
-                        } else if let Err(error) = &result {
+                        } else if let Err(error) = &result
+                            && !crate::adhoc::caller_discovery_timed_out(error, deadline)
+                        {
                             cache.model_reads.insert(
                                 key,
                                 ModelRead {
@@ -751,7 +765,7 @@ impl ModelRead {
     }
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq, serde::Serialize)]
 pub(super) struct ModelsCacheKey {
     scope: ModelSourceIdentity,
     executable: crate::adhoc::VersionKey,
