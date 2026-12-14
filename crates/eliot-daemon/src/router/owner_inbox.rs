@@ -2,9 +2,7 @@ use super::{
     DispatchTarget, Principal, Router, SubmissionContext, registered_method, require_owner,
 };
 use super::{RpcParams, RpcReply};
-use crate::rpc_latency::command_submissions::{
-    OWNER_DECISION, OwnerDecisionBinding, check_binding,
-};
+use crate::rpc_latency::command_submissions::{OWNER_DECISION, OwnerDecisionBinding};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
@@ -196,20 +194,18 @@ impl Router {
                 "owner inbox produced an unsupported action",
             )
         })?;
+        let binding = OwnerDecisionBinding {
+            item: request.item,
+            action_id: id,
+        };
+        if read_only {
+            let check = binding.clone();
+            self.read_snapshot(move |store| check.check(store)).await?;
+        }
         let result = OWNER_DECISION
             .scope(
-                OwnerDecisionBinding {
-                    item: request.item,
-                    action_id: id,
-                },
-                async {
-                    if read_only {
-                        let store = self.inner.store.lock().await;
-                        check_binding(&store)?;
-                    }
-                    self.dispatch(target, &action.args, principal, context)
-                        .await
-                },
+                binding,
+                self.dispatch(target, &action.args, principal, context),
             )
             .await?;
         decision_reply(false, Some(result))
@@ -232,15 +228,23 @@ impl Router {
     }
 
     pub(super) async fn verify_work_commit(&self, params: &Value) -> Result<Value> {
+        use std::ops::ControlFlow::{Break, Continue};
+
         let request: WorkCommitRequest = serde_json::from_value(params.clone())
             .map_err(|_| Error::new(ErrorCode::Invalid, "invalid work commit choice"))?;
         let item = OWNER_DECISION.with(|binding| binding.item.clone());
-        let work = {
-            let store = self.inner.store.lock().await;
-            if let Some(receipt) = store.work_commit_receipt(&request)? {
-                return Ok(receipt);
-            }
-            store.missing_work(&request, &item, super::now_ms())?
+        let (request, item, work) = match self
+            .read_snapshot(move |store| {
+                if let Some(receipt) = store.work_commit_receipt(&request)? {
+                    return Ok(Break(receipt));
+                }
+                let work = store.missing_work(&request, &item, super::now_ms())?;
+                Ok(Continue((request, item, work)))
+            })
+            .await?
+        {
+            Continue(work) => work,
+            Break(receipt) => return Ok(receipt),
         };
         crate::git_monitor::GitProbe::check_work_commit_request(&request)?;
         let (_, common) = crate::workspace_git::WorkspaceGit::new()?

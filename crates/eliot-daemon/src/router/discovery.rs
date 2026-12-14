@@ -757,7 +757,7 @@ fn method_limits(name: &str) -> &'static str {
             "Owner only. Use the displayed kind, subject and revision with an offered choice, recommended, or snooze. Arguments fill only the chosen action's input fields."
         }
         "owner.decide.bulk" => {
-            "Owner only. Bind 1 to 100 ordered decisions or recommended item refs. Readback by batch ID resumes missing decisions with their original IDs and revisions. Changed items are skipped visibly."
+            "Owner only. Bind 1 to 100 ordered decisions or recommended item refs. The daemon resumes interrupted batches with the original IDs and revisions. Read back by batch ID to see results, including skipped items."
         }
         "chat.attach" | "chat.detach" | "chat.tag" => {
             "Owner only. Placement and tags only; execution scope is untouched. At most 16 Agents per call. Retry the same id for the retained readback."

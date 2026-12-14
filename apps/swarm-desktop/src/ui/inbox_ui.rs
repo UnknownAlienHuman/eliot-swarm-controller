@@ -18,8 +18,7 @@ use super::*;
 use crate::feed::DecisionReceipt;
 use eliot_core::api::{
     OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse,
-    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxResponse, OwnerPendingBatch,
-    ProfileCommandIssue,
+    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxResponse, ProfileCommandIssue,
     auth_login::{AuthLoginResponse, AuthLoginStatus},
 };
 
@@ -74,7 +73,6 @@ pub(super) enum InboxMsg {
         BatchOperation,
         Box<MutationResult<OwnerBulkDecideResponse>>,
     ),
-    PendingDiscovered(Fallible<Option<OwnerPendingBatch>>),
     ApproveSelectedTasks,
     /// A choice from an item's menu: its cursor and revision, a unit
     /// separator, the choice.
@@ -189,10 +187,6 @@ pub(super) struct InboxState {
     after: Option<String>,
     page_read: feed::Refresh,
     sidebar_read: feed::Refresh,
-    pending_read: feed::Refresh,
-    pending_discovery_failed: bool,
-    restoring: Option<String>,
-    restored_results: Vec<String>,
     /// One mutation id per item revision and choice, kept after an
     /// uncertain outcome so choosing it again retries the same decision.
     ledger: MutationLedger,
@@ -234,7 +228,7 @@ impl InboxState {
     }
 
     pub(super) fn decision_summary(&self, task: Option<&str>) -> Option<String> {
-        let mut summaries: Vec<String> = self
+        let summaries: Vec<String> = self
             .batches
             .values()
             .rev()
@@ -243,9 +237,6 @@ impl InboxState {
             .filter(|batch| batch.task.as_deref() == task && !batch.outcomes.is_empty())
             .map(DecisionBatch::summary)
             .collect();
-        if task.is_none() {
-            summaries.extend(self.restored_results.iter().cloned());
-        }
         (!summaries.is_empty()).then(|| summaries.join("\n\n"))
     }
 
@@ -785,7 +776,6 @@ impl DesktopApp {
             InboxMsg::BatchFinished(id, operation, result) => {
                 self.finish_decision_batch(&id, operation, *result, context)
             }
-            InboxMsg::PendingDiscovered(read) => self.finish_pending_discovery(read, context),
             InboxMsg::MenuPicked(key) => {
                 let Some((item_key, choice)) = key.split_once('\u{1f}') else {
                     return;
@@ -956,11 +946,7 @@ impl DesktopApp {
             return;
         }
         let mut request = batch.request.clone();
-        // Discovered choices are display-only. For a local submission the full
-        // original request also covers loss before the binding was committed.
-        if request.readback {
-            request.decisions.clear();
-        }
+        // The original request also covers loss before the binding committed.
         request.readback = matches!(operation, BatchOperation::Read);
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(client::owner_decide_bulk(&data_dir, &request));
@@ -972,69 +958,7 @@ impl DesktopApp {
         });
     }
 
-    pub(super) fn discover_pending_decisions(&mut self, context: &ComponentContext<Self>) {
-        if self.inbox.pending_read.begin() {
-            self.read_pending_page(None, context);
-        }
-    }
-
-    fn read_pending_page(&mut self, after: Option<String>, context: &ComponentContext<Self>) {
-        let Ok(data_dir) = self.data_dir.clone() else {
-            return;
-        };
-        self.spawn_read(context, move || {
-            let result = client::block_on(client::owner_pending_decisions(&data_dir, after))
-                .map(|page| page.batch)
-                .map_err(|error| error.user_message());
-            ShellMsg::Inbox(InboxMsg::PendingDiscovered(result))
-        });
-    }
-
-    fn finish_pending_discovery(
-        &mut self,
-        read: Fallible<Option<OwnerPendingBatch>>,
-        context: &ComponentContext<Self>,
-    ) {
-        self.inbox.pending_discovery_failed = read.is_err();
-        match read {
-            Ok(Some(batch)) => {
-                let id = batch.id;
-                if self.inbox.batches.contains_key(&id) {
-                    self.read_pending_page(Some(id), context);
-                    return;
-                }
-                // Advance the cursor after this readback. One RPC at a time
-                // keeps restart work bounded regardless of the batch count.
-                self.inbox.restoring = Some(id.clone());
-                self.inbox.batches.insert(
-                    id.clone(),
-                    DecisionBatch {
-                        request: OwnerBulkDecideRequest {
-                            id: id.clone(),
-                            items: Vec::new(),
-                            decisions: batch.decisions,
-                            readback: true,
-                        },
-                        outcomes: HashMap::new(),
-                        read: feed::Refresh::default(),
-                        task: None,
-                    },
-                );
-                self.send_decision_batch(&id, BatchOperation::Read, context);
-                return;
-            }
-            Err(error) => self.set_status(format!("Pending decisions could not be read. {error}")),
-            Ok(None) => {}
-        }
-        if self.inbox.pending_read.finish() {
-            self.discover_pending_decisions(context);
-        }
-    }
-
     pub(super) fn read_pending_decisions(&mut self, context: &ComponentContext<Self>) {
-        if self.inbox.pending_discovery_failed {
-            self.discover_pending_decisions(context);
-        }
         let ids: Vec<_> = self.inbox.batches.keys().cloned().collect();
         for id in ids {
             self.send_decision_batch(&id, BatchOperation::Read, context);
@@ -1069,20 +993,13 @@ impl DesktopApp {
             }
         }
         if !batch.pending() {
-            if batch.request.readback {
-                self.inbox.restored_results.push(batch.summary());
-                self.inbox.batches.remove(id);
-            } else if batch.task.is_some() {
+            if batch.task.is_some() {
                 self.inbox.last_task = self.inbox.batches.remove(id);
             } else {
                 self.inbox.last_bulk = self.inbox.batches.remove(id);
             }
         } else if again {
             self.send_decision_batch(id, BatchOperation::Read, context);
-        }
-        if self.inbox.restoring.as_deref() == Some(id) {
-            let after = self.inbox.restoring.take();
-            self.read_pending_page(after, context);
         }
         if !matches!(operation, BatchOperation::Read) || result.is_ok() {
             if self.main == Main::Inbox {

@@ -517,7 +517,6 @@ impl DesktopApp {
                     // The picker opens on a read catalogue (the daemon caches it).
                     self.load_catalog(context);
                     self.load_projects(context);
-                    self.discover_pending_decisions(context);
                     if first_connection {
                         self.watch_list(LIST_REFRESH_MS, context);
                     } else {

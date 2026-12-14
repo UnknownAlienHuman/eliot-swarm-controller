@@ -9,8 +9,7 @@ use eliot_core::{
     api::{
         CommandSubmitResponse, OwnerBulkDecideRequest, OwnerBulkDecideResponse,
         OwnerBulkDecisionApplied, OwnerBulkDecisionFailed, OwnerBulkDecisionSkipped,
-        OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef, OwnerPendingDecisionsRequest,
-        OwnerPendingDecisionsResponse,
+        OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef,
     },
 };
 use serde_json::json;
@@ -18,34 +17,12 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 impl Router {
-    pub(super) async fn owner_decide_pending(
-        &self,
-        params: RpcParams<'_, OwnerPendingDecisionsRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<OwnerPendingDecisionsResponse>> {
-        require_owner(principal)?;
-        let request: OwnerPendingDecisionsRequest = params.decode()?;
-        if let Some(after) = &request.after {
-            eliot_core::parse_mutation_id(after)?;
-        }
-        let batch = self
-            .inner
-            .store
-            .lock()
-            .await
-            .pending_owner_decision_batch(request.after.as_deref())?;
-        RpcReply::encode_internal(
-            OwnerPendingDecisionsResponse { batch },
-            "invalid pending batch",
-        )
-    }
-
     pub(super) async fn owner_decide_bulk(
         &self,
-        params: RpcParams<'_, eliot_core::api::OwnerBulkDecideRequest>,
+        params: RpcParams<'_, OwnerBulkDecideRequest>,
         principal: &Principal,
         context: SubmissionContext<'_>,
-    ) -> Result<RpcReply<eliot_core::api::OwnerBulkDecideResponse>> {
+    ) -> Result<RpcReply<OwnerBulkDecideResponse>> {
         require_owner(principal)?;
         if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
@@ -57,11 +34,11 @@ impl Router {
         request.validate()?;
 
         let (decisions, expired) = if request.decisions.is_empty() && request.items.is_empty() {
-            let store = self.inner.store.lock().await;
-            (
-                store.owner_decision_batch(&request.id, super::now_ms())?,
-                false,
-            )
+            let id = request.id.clone();
+            let bound = self
+                .read_snapshot(move |store| store.owner_decision_batch(&id, super::now_ms()))
+                .await?;
+            (bound, false)
         } else {
             let (payload, submitted) = if request.items.is_empty() {
                 (json!({"decisions": &request.decisions}), request.decisions)
@@ -98,18 +75,21 @@ impl Router {
             }
         };
         let mut result = OwnerBulkDecideResponse::default();
+        let mut retry = false;
         for decision in decisions {
             let item = decision.item.clone();
             let mutation_id = decision.id.clone();
+            let read = decision.clone();
             let receipt = self
-                .inner
-                .store
-                .lock()
-                .await
-                .read_owner_decision(&decision, super::now_ms());
+                .read_snapshot(move |store| store.read_owner_decision(&read, super::now_ms()))
+                .await;
             let retained = matches!(receipt, Ok(Some(_)));
             let response = match receipt {
-                Err(error) => Err(error),
+                Err(error) => {
+                    // A busy snapshot has said nothing about this decision.
+                    retry |= error.code == ErrorCode::Busy;
+                    Err(error)
+                }
                 Ok(Some(value)) => Ok(value),
                 Ok(None) if expired => Err(Error::new(ErrorCode::IdExpired, "Batch ID expired.")),
                 Ok(None) => {
@@ -122,6 +102,19 @@ impl Router {
                         .map(RpcReply::into_value)
                 }
             };
+            // A transient failure before admission still needs a pass. Once
+            // admitted, even an unknown outcome belongs to the inner operation.
+            retry |= response.as_ref().is_err_and(|error| {
+                matches!(
+                    error.code,
+                    ErrorCode::Unavailable
+                        | ErrorCode::Internal
+                        | ErrorCode::PlatformIo
+                        | ErrorCode::Timeout
+                        | ErrorCode::Unknown
+                        | ErrorCode::DaemonUpdateInProgress
+                )
+            });
             match response {
                 Ok(value) => match serde_json::from_value::<OwnerDecideResponse>(value) {
                     Ok(response) => {
@@ -245,18 +238,12 @@ impl Router {
                 Err(error) => result.failed.push(failed_error(item, mutation_id, error)),
             }
         }
-        if !expired
-            && !result.applied.iter().any(|entry| entry.pending)
-            && !result
-                .failed
-                .iter()
-                .any(|entry| entry.uncertain && entry.code != "id_expired")
-        {
+        if !expired && !retry {
             self.inner
                 .store
                 .lock()
                 .await
-                .finish_owner_decision_batch(&request.id)?;
+                .retire_owner_batch(&request.id)?;
         }
         RpcReply::encode_internal(result, "owner decision batch could not be encoded")
     }

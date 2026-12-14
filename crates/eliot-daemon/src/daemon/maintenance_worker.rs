@@ -430,6 +430,7 @@ async fn run_retention(
     );
     git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery = tokio::task::JoinSet::<Result<()>>::new();
+    let mut boot = true;
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
     // the configured cadence for subsequent passes.
     loop {
@@ -468,6 +469,15 @@ async fn run_retention(
         if recovery.is_empty() {
             let router = router.clone();
             let shutdown = shutdown.clone();
+            // Boot runs its own pass after accepted command recovery.
+            if !boot {
+                let router = router.clone();
+                recovery.spawn(async move {
+                    router.recover_owner_batches().await;
+                    Ok(())
+                });
+            }
+            boot = false;
             recovery.spawn(async move {
                 tokio::try_join!(
                     router.reconcile_native_sessions(&shutdown),

@@ -1009,6 +1009,13 @@ async fn spawn_workers(
     // Owned by supervision; its abort-on-drop runs before the IPC listener
     // closes because the struct declares this field ahead of the listener.
     let mut capacity_recheck = JoinSet::new();
+    let owner_router = router.clone();
+    let mut owner_ready = restart_ready.subscribe();
+    capacity_recheck.spawn(async move {
+        if owner_ready.wait_for(|ready| *ready).await.is_ok() {
+            owner_router.recover_owner_batches().await;
+        }
+    });
     // Finish boot evidence before retrying retained generations so each
     // pass sees durable outcomes.
     let update_attempt = attempt.map(str::to_owned);

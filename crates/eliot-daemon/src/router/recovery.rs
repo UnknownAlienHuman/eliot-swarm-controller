@@ -184,6 +184,51 @@ impl Router {
             .await
     }
 
+    /// Walk each unfinished ID once per pass. A failed batch stays recoverable
+    /// without preventing later batches from making progress.
+    pub(crate) async fn recover_owner_batches(&self) {
+        let mut after = String::new();
+        loop {
+            let id = match self
+                .read_snapshot(move |store| store.next_owner_batch(&after))
+                .await
+            {
+                Ok(Some(id)) => id,
+                Ok(None) => break,
+                Err(error) => {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.owner_batch_scan_failed",
+                        &[],
+                        Some(&error),
+                    );
+                    break;
+                }
+            };
+            let _write = self.inner.restart_writes.read().await;
+            if !self.background_admission_open() {
+                break;
+            }
+            let request = json!({"id": id, "readback": true});
+            if let Err(error) = self
+                .owner_decide_bulk(
+                    RpcParams::new(&request),
+                    &Principal::Owner,
+                    SubmissionContext::default(),
+                )
+                .await
+            {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.owner_batch_recovery_failed",
+                    &[("batch", &id)],
+                    Some(&error),
+                );
+            }
+            after = id;
+        }
+    }
+
     pub(crate) async fn recover_boot_commands(
         &self,
         update_attempt: Option<&str>,

@@ -585,6 +585,12 @@ callers = [
 ]
 
 [[table]]
+name = "owner_decision_batches"
+owner = "src/owner_decisions.rs"
+legacy_writers = []
+callers = ["src/router/owner_inbox_bulk.rs", "src/router/recovery.rs"]
+
+[[table]]
 name = "owner_inbox_snoozes"
 owner = "src/owner_decisions.rs"
 legacy_writers = []

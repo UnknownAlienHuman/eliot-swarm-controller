@@ -8,7 +8,7 @@ use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
 use eliot_core::api::{
     CommandWithoutDispatcherStatus, OwnerAction, OwnerDecideRequest, OwnerInboxItem,
-    OwnerInboxItemRef, OwnerInboxKind, OwnerPendingBatch, SwarmLiveness,
+    OwnerInboxItemRef, OwnerInboxKind, SwarmLiveness,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,13 @@ use std::{
 };
 
 const METHOD: &str = "owner.decide";
-const BATCH_METHOD: &str = "owner.decide.bulk";
+pub(crate) const BATCH_METHOD: &str = "owner.decide.bulk";
+
+/// Only a new receipt creates work. Replaying a completed batch cannot reopen it.
+pub(crate) fn enqueue_batch_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+    db!(tx.execute("INSERT INTO owner_decision_batches(id) VALUES (?1)", [id]));
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct BatchBinding {
@@ -670,6 +676,30 @@ impl Store {
         super::tasks::owner_task_receipt(&self.connection, id, action)
     }
 
+    /// Import old markers exactly once. The table and its initial contents
+    /// commit together, so a later open cannot resurrect retired work.
+    pub(crate) fn initialize_owner_batches(&mut self) -> Result<()> {
+        let tx = db!(self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate));
+        if !db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner_decision_batches')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )) {
+            db!(tx.execute_batch(
+                "CREATE TABLE owner_decision_batches (
+                     id TEXT PRIMARY KEY REFERENCES writes(id) ON DELETE CASCADE
+                 ) WITHOUT ROWID;
+                 INSERT INTO owner_decision_batches(id)
+                     SELECT id FROM writes WHERE principal='owner' AND method='owner.decide.bulk'
+                     AND json_extract(result,'$.pending')=1 AND json_type(result,'$.decisions')='array';
+                 DROP INDEX IF EXISTS pending_owner_batches;"
+            ));
+        }
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     /// Bind before dispatch, including on a full retry that never reached us.
     /// The original wire payload remains the digest input for recommended refs.
     pub fn bind_owner_decision_batch(
@@ -679,12 +709,8 @@ impl Store {
         decisions: &[OwnerDecideRequest],
         now: i64,
     ) -> Result<Vec<OwnerDecideRequest>> {
-        let binding = json!({"decisions":decisions, "pending":true});
+        let binding = json!({"decisions":decisions});
         let write = self.record_write(id, "owner", BATCH_METHOD, payload, &binding, now)?;
-        if write.result["bound"] == true {
-            self.upgrade_owner_batch(id, &binding)?;
-            return batch_decisions(binding);
-        }
         batch_decisions(write.result)
     }
 
@@ -700,36 +726,29 @@ impl Store {
         if principal != "owner" || method != BATCH_METHOD {
             return Err(decision_id_conflict());
         }
-        let value = decode_json(&result)?;
-        if value["bound"] == true {
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "legacy batch needs its original choices",
-            ));
-        }
-        batch_decisions(value)
+        batch_decisions(decode_json(&result)?)
     }
 
-    /// One bounded page. Do not send the Owner's inputs back to the desktop.
-    pub fn pending_owner_decision_batch(
-        &self,
-        after: Option<&str>,
-    ) -> Result<Option<OwnerPendingBatch>> {
+    pub fn next_owner_batch(&self, after: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
-        let row: Option<(String, String)> = self.connection.query_row(
-            "SELECT id,result FROM writes WHERE principal='owner' AND method='owner.decide.bulk'
-             AND json_extract(result,'$.pending')=1 AND id>?1 ORDER BY id LIMIT 1",
-            [after.unwrap_or_default()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(sql_error!())?;
-        row.map(|(id, result)| {
-            let mut decisions = batch_decisions(decode_json(&result)?)?;
-            for decision in &mut decisions {
-                decision.args = None;
-            }
-            Ok(OwnerPendingBatch { id, decisions })
-        })
-        .transpose()
+        self.connection
+            .query_row(
+                "SELECT id FROM owner_decision_batches WHERE id>?1 ORDER BY id LIMIT 1",
+                [after],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+
+    pub fn retire_owner_batch(&mut self, id: &str) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let result = self
+            .connection
+            .execute("DELETE FROM owner_decision_batches WHERE id=?1", [id])
+            .map_err(sql_error!());
+        self.fault_on_persistence_error(&result);
+        result.map(|_| ())
     }
 
     /// Follow retained authority before checking age. None permits an automatic

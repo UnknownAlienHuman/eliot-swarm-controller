@@ -374,24 +374,6 @@ fn validate_batch_size(items: &impl Serialize) -> Result<()> {
 }
 
 #[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OwnerPendingDecisionsRequest {
-    pub after: Option<String>,
-}
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-pub struct OwnerPendingDecisionsResponse {
-    pub batch: Option<OwnerPendingBatch>,
-}
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-pub struct OwnerPendingBatch {
-    pub id: String,
-    /// Display only. The daemon keeps the original arguments for readback by ID.
-    pub decisions: Vec<OwnerDecideRequest>,
-}
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
 pub struct OwnerBulkDecisionApplied {
     pub item: OwnerInboxItemRef,
     pub mutation_id: String,

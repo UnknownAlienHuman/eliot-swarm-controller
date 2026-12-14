@@ -29,39 +29,6 @@ pub struct RestartSources<'a> {
 }
 
 impl Store {
-    /// An older daemon reserved only the digest. The caller has just verified
-    /// the original payload with record_write under the same writer lock.
-    pub(crate) fn upgrade_owner_batch(&mut self, id: &str, binding: &Value) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = self
-            .connection
-            .execute(
-                "UPDATE writes SET result=?2 WHERE id=?1 AND principal='owner'
-             AND method='owner.decide.bulk' AND json_extract(result,'$.bound')=1",
-                params![id, encode_json(binding)?],
-            )
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result.map(|_| ())
-    }
-
-    /// Only remove the discovery marker. Exact readback retains the original
-    /// ordered decisions and digest for the lifetime of the reservation.
-    pub fn finish_owner_decision_batch(&mut self, id: &str) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = self
-            .connection
-            .execute(
-                "UPDATE writes SET result=json_remove(result,'$.pending')
-             WHERE id=?1 AND principal='owner' AND method='owner.decide.bulk'
-             AND json_extract(result,'$.pending')=1",
-                [id],
-            )
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result.map(|_| ())
-    }
-
     /// Persist an idempotent non-command write. L1 uses this for daemon shutdown;
     /// command admission remains in the commands table.
     pub fn record_write(
@@ -261,6 +228,9 @@ impl Store {
         }
         validate_external_call_id(&tx, id, now)?;
         insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)?;
+        if principal == "owner" && method == crate::owner_decisions::BATCH_METHOD {
+            crate::owner_decisions::enqueue_batch_tx(&tx, id)?;
+        }
         let committed = if seal {
             tx.pragma_update(None, "query_only", true)
                 .map_err(sql_error!())
