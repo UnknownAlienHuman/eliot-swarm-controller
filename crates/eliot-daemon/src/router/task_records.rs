@@ -9,8 +9,9 @@ use eliot_core::api::{
     TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
     TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
     TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
-    TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
+    TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest, TaskStopStatus,
+    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    task_plan_section,
 };
 use eliot_store::{
     LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork,
@@ -19,6 +20,22 @@ use eliot_store::{
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 mod secret_scan;
+
+// A reply may reflect prompt settlement, but a timeout never settles an
+// operation. The controller keeps custody and the original receipt on lag.
+async fn await_task_control(
+    mut events: tokio::sync::broadcast::Receiver<eliot_core::Event>,
+    settled: impl Fn(&eliot_core::Event) -> bool,
+) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Ok(event) = events.recv().await {
+            if settled(&event) {
+                break;
+            }
+        }
+    })
+    .await;
+}
 
 enum TaskSecretScan {
     Passed(SecretScanKey),
@@ -797,11 +814,67 @@ impl Router {
         params: RpcParams<'_, TaskStopRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskControlResponse>> {
+        let events = self.inner.bus.subscribe();
         let response = self
             .inner
             .store
             .commit_task_stop(params.decode()?, self.task_control_context(principal))
             .await?;
+        if response.held_reason.as_deref() != Some("blocked:owner_stop") {
+            return task_reply(response);
+        }
+        // A repeated pause can retain an earlier Stop. Follow its actual
+        // identity even while it is in flight or deferred for readback.
+        let stop = {
+            let store = self.inner.store.lock().await;
+            let Some(stop) = store.task_current_stop(&response.task_id)? else {
+                return task_reply(response);
+            };
+            if stop.proof_at_ms.is_some()
+                || !store.retained_owner_pause_for_stop(&stop.scope, response.rev)?
+                || !store
+                    .task_runtime_intent(&stop.scope)?
+                    .is_some_and(|intent| {
+                        intent.attempt.role == eliot_core::AttemptRole::Executor
+                            && intent.process_identity.is_some()
+                    })
+            {
+                return task_reply(response);
+            }
+            match store.prove_task_stop_turn(&stop.scope) {
+                Ok(()) => stop,
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                    return task_reply(response);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let op = stop.scope.op_id.as_str();
+        if matches!(
+            stop.status,
+            TaskStopStatus::Planned | TaskStopStatus::Sending
+        ) {
+            await_task_control(events, |event| {
+                (event.kind == "task.stop_confirmed" && event.data["scope"]["op_id"] == op)
+                    || (event.kind == "task.stop_unknown" && event.data["operation_id"] == op)
+            })
+            .await;
+        }
+        // Notifications only wake this read. On lag, timeout or an Unknown
+        // receipt, never report an idle pause as closed without Store proof.
+        let store = self.inner.store.lock().await;
+        if !store
+            .task_current_stop(&response.task_id)?
+            .is_some_and(|current| current.scope == stop.scope && current.proof_at_ms.is_some())
+        {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                format!(
+                    "Task pause {} is committed. Swarm is still verifying custody for {op}. Retry stop with the same ID before resuming.",
+                    response.id
+                ),
+            ));
+        }
         task_reply(response)
     }
 
@@ -894,6 +967,7 @@ impl Router {
         admit: impl FnOnce(&mut Store, &SecretPolicy) -> Result<eliot_store::Change<TaskTurnAdmission>>,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let policy = self.secret_policy_snapshot();
+        let events = self.inner.bus.subscribe();
         let change = {
             let (mut store, _admission) = self.lock_after_task_controls(false).await?;
             let change = admit(&mut store, &policy)?;
@@ -931,6 +1005,17 @@ impl Router {
                 ],
                 Some(&error),
             );
+        }
+        // The committed steer wakes the normal input dispatcher. Return its
+        // new turn when available, leaving delayed/unknown effects to readback.
+        if !change.events.is_empty() && change.value.receipt.state == TaskTurnControlState::Queued {
+            let scope = &change.value.receipt.scope;
+            await_task_control(events, |event| {
+                event.kind == "task.detector_steer"
+                    && event.data["scope"]["attempt_id"] == scope.attempt_id
+                    && event.data["scope"]["rev"] == scope.rev
+            })
+            .await;
         }
         self.read_task_turn_control(move |_| Ok(change.value))
             .await

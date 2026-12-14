@@ -287,9 +287,12 @@ impl Store {
             )?];
             // An older daemon may have committed the terminal without
             // requesting a report. Reconcile it when adopting its session.
-            if let Some(turn) = intent.turn_id.as_deref() {
-                events.extend(detector::settle_observed_report_tx(tx, start, turn, now)?);
-            }
+            events.extend(detector::recover_report_tx(
+                tx,
+                start,
+                intent.turn_id.as_deref(),
+                now,
+            )?);
             Ok(Change {
                 value: true,
                 events,

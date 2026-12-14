@@ -12,6 +12,7 @@ pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
 const MISSING_REPORT_STOP: &str = "missing-report-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
+const OWNER_STEER: &str = "owner-steer-";
 
 pub(super) fn task_detector_steer_dispatch_sql() -> String {
     format!(
@@ -70,6 +71,8 @@ impl TaskDetectorSteer {
             "Your turn ended without a review verdict. Submit task.verdict now with kind=review, the exact assigned subject, accept or reject, and your evidence."
         } else if self.op_id.starts_with(EXECUTOR_REQUEST) {
             "Your turn ended without a Task result. Submit task.done with your result now, or task.blocked with the specific blocker."
+        } else if self.op_id.starts_with(OWNER_STEER) {
+            "Continue the Task using the Owner's correction in this input."
         } else {
             "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria."
         }
@@ -298,7 +301,8 @@ impl Store {
         let sql = format!(
             "SELECT s.scope,s.op_id,o.native_turn_id,s.state,i.scope_json
              FROM ({}) s JOIN task_counter_observations o ON o.source_seq=s.source_seq
-             LEFT JOIN task_runtime_intents i ON i.op_id=o.runtime_id AND i.kind='start'
+             JOIN task_runtime_intents input ON input.op_id=json_extract(s.scope,'$.op_id')
+             LEFT JOIN task_runtime_intents i ON i.op_id=COALESCE(input.source_runtime_id,input.op_id) AND i.kind='start'
                AND i.attempt_id=s.attempt_id
              WHERE s.task_id=?1 AND s.deadline<=?2
              ORDER BY s.source_seq LIMIT 1",
@@ -343,11 +347,10 @@ impl Store {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
             let current = state.current_attempt.as_ref().filter(|attempt| {
-                matches!(
-                    (state.status, attempt.role),
-                    (TaskStatus::Running, AttemptRole::Executor)
-                        | (TaskStatus::Review, AttemptRole::Reviewer)
-                ) && state.rev == steer.scope.rev
+                attempt.role.matches_task(state.status, state.held_reason.as_deref())
+                    && (matches!(attempt.role, AttemptRole::Executor | AttemptRole::Reviewer)
+                        || steer.op_id.starts_with(OWNER_STEER))
+                    && state.rev == steer.scope.rev
                     && attempt.status == AttemptStatus::Running
                     && steer.scope.validate_for(attempt).is_ok()
             });
@@ -358,7 +361,10 @@ impl Store {
                  JOIN task_attempt_custody c ON c.attempt_id=s.attempt_id
                  WHERE s.op_id=?1 AND s.scope=?2 AND c.turn_id=o.native_turn_id
                    AND c.turn_id=?3 AND c.turn_start_state='applied'
-                   AND c.stop_proof_json IS NULL AND o.runtime_id=?4)",
+                   AND c.stop_proof_json IS NULL AND EXISTS (
+                     SELECT 1 FROM task_runtime_intents i WHERE i.scope_json=s.scope
+                       AND i.op_id=json_extract(s.scope,'$.op_id')
+                       AND COALESCE(i.source_runtime_id,i.op_id)=?4))",
                 params![steer.op_id, scope_json, steer.previous_turn_id,
                     task_source_runtime_on(tx, &steer.scope)?.map(|runtime| runtime.op_id)],
                 |row| row.get(0),
@@ -535,7 +541,9 @@ fn task_detector_readback_after_exit_on(
          JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
               AND a.attempt_id=t.current_attempt_id
          WHERE s.task_id=?1 AND s.attempt_id=?3
-           AND o.gen=?2 AND o.runtime_id=?4 AND o.rev=t.rev
+           AND o.gen=?2 AND o.rev=t.rev AND EXISTS (
+             SELECT 1 FROM task_runtime_intents i WHERE i.op_id=json_extract(s.scope,'$.op_id')
+               AND COALESCE(i.source_runtime_id,i.op_id)=?4)
            AND s.state IN ('sending','unknown')
            AND c.turn_id=o.native_turn_id AND c.turn_start_state='applied'
            AND t.gen=?2 AND t.current_attempt_id=?3
@@ -1009,6 +1017,82 @@ fn plan_steer_tx(
     Ok(())
 }
 
+/// A promptless restart keeps the native turn, but the next input must use
+/// the open start (or its acknowledged edit), never the retired process.
+fn current_input_scope_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+) -> Result<Option<CommandScope>> {
+    let encoded: Option<String> = db!(conn
+        .query_row(
+            "SELECT i.scope_json FROM task_runtime_intents i
+         JOIN tasks t ON t.id=i.task_id AND t.current_attempt_id=i.attempt_id
+           AND t.gen=i.gen AND t.rev=i.rev
+         WHERE i.attempt_id=?1 AND i.state='applied'
+           AND ((i.kind='start' AND i.op_id=?2 AND i.source_state='open')
+             OR (i.kind='revision_changed' AND i.source_runtime_id=?2))
+         ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+            params![runtime.attempt_id, runtime.op_id],
+            |row| row.get(0),
+        )
+        .optional());
+    encoded
+        .as_deref()
+        .map(runtime::decode_runtime_json)
+        .transpose()
+}
+
+/// Freeze the correction together with the next input. A planned report
+/// request for this terminal already provides that input and will carry it.
+pub(super) fn plan_idle_steer_tx(
+    tx: &Transaction<'_>,
+    runtime: &CommandScope,
+    turn: &str,
+    now: i64,
+) -> Result<()> {
+    let unavailable = || Error::new(ErrorCode::StaleTurn, "No authorized next Task input");
+    let scope = current_input_scope_on(tx, runtime)?.ok_or_else(unavailable)?;
+    let (seq, state): (i64, Option<String>) = db!(tx
+        .query_row(
+            "SELECT o.source_seq,s.state FROM task_counter_observations o
+         LEFT JOIN task_detector_steers s ON s.source_seq=o.source_seq
+         WHERE o.attempt_id=?1 AND o.rev=?2 AND o.native_turn_id=?3
+         ORDER BY o.source_seq DESC LIMIT 1",
+            params![scope.attempt_id, scope.rev, turn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())
+    .ok_or_else(unavailable)?;
+    match state.as_deref() {
+        Some("planned") => Ok(()),
+        None => plan_steer_tx(tx, &scope, &format!("{OWNER_STEER}{seq}"), seq, now),
+        _ => Err(unavailable()),
+    }
+}
+
+pub(super) fn recover_report_tx(
+    tx: &Transaction<'_>,
+    start: &CommandScope,
+    turn: Option<&str>,
+    now: i64,
+) -> Result<Vec<Event>> {
+    if let Some(turn) = turn
+        && task_source_runtime_on(tx, start)?.as_ref() == Some(start)
+        && let Some(scope) = current_input_scope_on(tx, start)?
+    {
+        // A crash before dispatch can leave a planned steer on the old start.
+        // Never move a dispatched operation away from its original journal.
+        db!(tx.execute(
+            "UPDATE task_detector_steers SET scope=?1 WHERE attempt_id=?2 AND state='planned'
+             AND source_seq IN (SELECT source_seq FROM task_counter_observations
+                 WHERE attempt_id=?2 AND native_turn_id=?3 AND rev=?4)",
+            params![encode_json(&scope)?, scope.attempt_id, turn, scope.rev],
+        ));
+        return settle_observed_report_tx(tx, &scope, turn, now);
+    }
+    Ok(Vec::new())
+}
+
 /// Whichever commits last (native terminal or input receipt) owns the decision.
 /// The same outbox row fences replay and identifies a refused report request.
 pub(super) fn settle_observed_report_tx(
@@ -1020,24 +1104,26 @@ pub(super) fn settle_observed_report_tx(
     let Some(runtime) = task_source_runtime_on(tx, scope)? else {
         return Ok(Vec::new());
     };
-    let terminal: Option<i64> = db!(tx
+    let terminal: Option<(i64, String)> = db!(tx
         .query_row(
-            "SELECT o.source_seq FROM task_counter_observations o
+            "SELECT o.source_seq,o.runtime_id FROM task_counter_observations o
          JOIN events e ON e.seq=o.source_seq
          JOIN task_attempt_custody c ON c.attempt_id=o.attempt_id
-         WHERE o.attempt_id=?1 AND o.runtime_id=?2 AND o.native_turn_id=?3
+         WHERE o.attempt_id=?1 AND o.native_turn_id=?3
+           AND (o.runtime_id=?2 OR (?5 AND c.native_ref IS NOT NULL AND c.native_scope IS NOT NULL))
            AND o.rev=?4 AND e.kind='turn.completed' AND e.source='runtime' AND e.family='turn'
            AND e.current=1 AND json_extract(e.data,'$.outcome')='success'
            AND c.turn_id=?3 AND c.turn_start_state='applied' AND c.stop_proof_json IS NULL
            AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=?1
              AND s.state IN ('planned','sending','unknown'))
            AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=?1
-             AND i.kind IN ('revision_changed','stop') AND i.state IN ('planned','sending','unknown'))",
-            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev],
-            |row| row.get(0),
+             AND i.kind IN ('revision_changed','stop') AND i.state IN ('planned','sending','unknown'))
+         ORDER BY o.source_seq DESC LIMIT 1",
+            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev, scope == &runtime],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional());
-    let Some(source_seq) = terminal else {
+    let Some((source_seq, observed_runtime)) = terminal else {
         return Ok(Vec::new());
     };
     let state = load_task_execution_state_on(tx, &scope.task)?;
@@ -1057,7 +1143,7 @@ pub(super) fn settle_observed_report_tx(
             }
             (
                 EXECUTOR_REQUEST,
-                turn_blocker_on(tx, scope, &runtime.op_id, turn_id, source_seq)?,
+                turn_blocker_on(tx, scope, &observed_runtime, turn_id, source_seq)?,
             )
         }
         _ => return Ok(Vec::new()),
@@ -1087,13 +1173,15 @@ pub(super) fn settle_observed_report_tx(
             park_op_id: format!("result-park-{seq}"),
         }
     } else {
+        // An explicit idle steer can occupy this terminal's unique outbox
+        // slot. A proven refusal must settle it, not insert a second row.
         let prior: Option<TaskDispatchState> = db!(tx
             .query_row(
                 "SELECT s.state FROM task_counter_observations o
                  JOIN task_detector_steers s ON s.source_seq=o.source_seq
-                 WHERE o.attempt_id=?1 AND o.runtime_id=?2 AND o.rev=?3
-                   AND s.op_id=(?4 || o.source_seq)",
-                params![scope.attempt_id, runtime.op_id, scope.rev, prefix],
+                 WHERE o.attempt_id=?1 AND o.rev=?2
+                   AND (s.op_id=(?3 || o.source_seq) OR o.source_seq=?4)",
+                params![scope.attempt_id, scope.rev, prefix, source_seq],
                 |row| read_task_enum(row, 0),
             )
             .optional());

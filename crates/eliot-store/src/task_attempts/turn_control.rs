@@ -67,13 +67,9 @@ fn prepare_turn_control(
 ) -> Result<TaskTurnAdmission> {
     require_current_task_scope_on(tx, &scope)?;
     let runtime = task_source_runtime_on(tx, &scope)?.ok_or_else(no_live_turn)?;
-    let (turn_id, identity, finished): (String, String, bool) = db!(tx
+    let (turn_id, identity): (String, String) = db!(tx
         .query_row(
-            "SELECT c.turn_id,c.process_identity_json,
-           EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?4
-              AND e.task_id=c.task_id AND e.task_gen=c.gen AND e.attempt_id=c.attempt_id
-              AND e.source='runtime' AND e.kind='turn.completed'
-              AND json_extract(e.data,'$.turn_id')=c.turn_id)
+            "SELECT c.turn_id,c.process_identity_json
          FROM task_attempt_custody c JOIN task_attempts a ON a.attempt_id=c.attempt_id
          WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
            AND a.status='running' AND c.turn_start_state='applied'
@@ -83,11 +79,12 @@ fn prepare_turn_control(
            AND NOT EXISTS(SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
               AND r.kind='revision_changed' AND r.state IN ('planned','sending','unknown'))
         ",
-            params![scope.task, scope.r#gen, scope.attempt_id, runtime.op_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional())
     .ok_or_else(no_live_turn)?;
+    let finished = task_terminal_outcome(tx, &scope, &runtime.op_id, &turn_id)?.is_some();
     let interrupt = matches!(action, TaskTurnAction::Interrupt);
     if finished && interrupt {
         return Err(no_live_turn());
@@ -188,6 +185,7 @@ impl Store {
             TaskTurnAction::Steer {
                 text: request.text.clone(),
             },
+            now,
         )
     }
 
@@ -212,6 +210,7 @@ impl Store {
             admission,
             request.scope(),
             TaskTurnAction::Interrupt,
+            now,
         )
     }
 
@@ -221,6 +220,7 @@ impl Store {
         admission: TaskAdmission<'_>,
         scope: CommandScope,
         action: TaskTurnAction,
+        now: i64,
     ) -> Result<Change<TaskTurnAdmission>> {
         if principal != "owner" {
             return Err(Error::new(
@@ -251,6 +251,12 @@ impl Store {
                         &response.runtime,
                         &response.receipt.scope,
                         digest,
+                    )?;
+                    detector::plan_idle_steer_tx(
+                        tx,
+                        &response.runtime,
+                        &response.receipt.turn_id,
+                        now,
                     )?;
                 }
                 let retained = TaskTurnAdmission {
