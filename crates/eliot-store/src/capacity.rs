@@ -1500,9 +1500,12 @@ pub(super) fn require_account_room(
     if room {
         return Ok(());
     }
-    Err(core::AdmissionRefusal::Capacity.error(format!(
-        "configured capacity bound account:{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
-    )).with_wait_account(account))
+    Err(core::AdmissionRefusal::account_capacity(
+        account,
+        format!(
+            "configured capacity bound account:{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
+        ),
+    ))
 }
 
 /// A retained generation can also report capacity_unavailable. Only the

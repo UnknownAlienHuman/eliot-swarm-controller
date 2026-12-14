@@ -2182,6 +2182,14 @@ impl AdmissionRefusal {
             .with_origin(origin, evidence)
     }
 
+    /// Only a full Account can defer a launch. Other capacity refusals
+    /// (such as a retained generation) carry no Account identity.
+    pub fn account_capacity(account: &str, message: impl Into<String>) -> Error {
+        let mut error = Self::Capacity.error(message);
+        error.local.get_or_insert_default().wait_account = Some(account.into());
+        error
+    }
+
     /// Mark a typed refusal at the router's admission preflight call site,
     /// which calls this only after proving no command was admitted for the
     /// request. Any other error passes through unmarked.
@@ -2812,7 +2820,7 @@ pub struct Error {
         skip_serializing_if = "Option::is_none"
     )]
     pub ntstatus: Option<Box<str>>,
-    /// Private, in-process only: set solely by [`AdmissionRefusal::error`] at
+    /// Private, in-process only: set solely by [`AdmissionRefusal::at_preflight`] at
     /// the preflight call site. Never serialized, deserialized or settable by
     /// value, so a later error with the same code/where/origin never counts.
     #[serde(skip)]
@@ -2935,11 +2943,6 @@ impl Error {
             local: None,
             persistence_failure: false,
         }
-    }
-
-    pub fn with_wait_account(mut self, account: &str) -> Self {
-        self.local.get_or_insert_with(Default::default).wait_account = Some(account.into());
-        self
     }
 
     /// Only a local Account capacity check can supply a launch wait.
