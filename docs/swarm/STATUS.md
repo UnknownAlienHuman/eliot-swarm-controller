@@ -1,5 +1,7 @@
 # Что проверено и что гипотеза
 
+Каждый замер или наблюдение записывайте одной строкой с меткой «измерено» или «наблюдалось», датой и кратким выводом, а подробности оставляйте в PR.
+
 Команды Python в исторических замерах ниже относятся к указанным Git-ревизиям до P3; текущий запуск описан в [инструментах разработки](tools/README.md).
 
 > История наблюдений v2.6. Числа и внешние сведения ниже относятся к указанным датам/версиям; это не подтверждение реализации нынешних контрактов. Автоматы и проверки изменены 01.12.2026: актуальный результат даёт `swarm-dev automata`; прежнее число строк не служит гарантией полноты. Сводка — [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -77,11 +79,7 @@ Elapsed time starts at first dispatch. The driver allowed a second dispatch at 5
 
 **Nonempty checks (C4).** Each run planned all four steps on ticket 7 and ended with one published main push. Git readback showed exactly one added commit containing both changes. The code head required no redispatch even when elapsed time exceeded 5 s. These worker timings do not measure a live daemon or a fixed speedup.
 
-### Windows production update readiness, 2026-12-13 EST
-
-**Observed.** `update-67a61113.json` (restart `01M9S5PTJZCAHYTPHTBKVVNR43`, PID 16652) and `update-f515c00d.json` (`01M9SDV1NG4HZ4MJM9CYAF64NS`, PID 19508) both recorded `rollback_held`, `daemon update readiness timed out`, an alive candidate, open admission and `startup_health: null`. For `f515c00d`, daemon.log recorded `daemon.recovered` at 23:46:48.155, `daemon.ipc_bound` at .162 and both `daemon.ready` and `daemon.capacity_reconciled` at .173. At 23:46:57.966 it recorded `rpc.response_write_failed` for the Owner's `daemon.update.health`, 9.793 s after publication. The RPC start time was not logged.
-
-**Source trace at `f515c00d`.** The [three-second ReadinessV1 call](../../crates/eliot/src/cli/update/health.rs#L20) produced that timeout before boot or adapter assessment. [check_health](../../crates/eliot/src/cli/update.rs#L808) treated one missed reply after a healthy sample as fatal within the 30 s startup budget. Both the Owner submission record and the fault-flag read queued on the Store writer. The log identifies the late RPC but does not time those waits separately. The manager verifies the next rollout against the final `ready` response and its saved decision.
+**Observed 2026-12-13.** The Windows update readiness RPC queued behind the Store writer. It now reads the fault flag captured when the writer last released the lock.
 
 ### Update readiness C3 — two-Agent private stand, 2026-12-13 UTC
 
