@@ -255,8 +255,16 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let result_evidence = match reason {
-        "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,
-        "analysis" => task_result_wait_on(conn, task, "task.checks_red", "task.false_done")?,
+        "infra" => task_result_wait_on(
+            conn,
+            task,
+            &[
+                "task.result_rejected",
+                "task.result_unavailable",
+                "task.check_infra",
+            ],
+        )?,
+        "analysis" => task_result_wait_on(conn, task, &["task.checks_red", "task.false_done"])?,
         _ => None,
     };
     if let Some((rev, mut detail)) = result_evidence {

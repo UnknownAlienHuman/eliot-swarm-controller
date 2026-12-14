@@ -152,7 +152,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `result_change` | агент: swarm task done для kind = change | running |
 | `result_no_change` | агент: swarm task done --no-change с обоснованием | running |
 | `result_report` | агент: swarm task done для kind = report | running |
-| `result_unavailable` | task controller could not capture or read the submitted result or its verification inputs | running |
+| `result_rejected` | Контроллер подтвердил несовпадение идентичности Workspace или другую постоянную ошибку проверки входных данных | running |
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `report_missing` | The same-session report request ended without a result or was proven undeliverable | running, review |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
@@ -212,6 +212,8 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 
 ### Переходы Task
 
+Если результат или данные для проверки временно недоступны, Task остаётся в running. Контроллер сохраняет исходный `task.done_submitted` без изменения `done_seq` и без park. После короткой задержки worker возвращает Task в очередь. Повторное чтение, в том числе после перезапуска, использует прежние scope и op ID. Для локального чтения Git признаком зависания служит непрерывный период без прироста CPU и I/O подтверждённого семейства процессов. Пропуск наблюдения сбрасывает этот период. Подтверждённое нарушение scope, новая история main или no-change вне frozen base проходят через `checks_red` после park. Источник и проверка — [карта кода](../code-map.toml) и `swarm-dev ratchet` для структуры переходов.
+
 If the OS reports a missing or invalid executable before an initial check starts, the first refusal enters infrastructure recovery. Admission consumes the Checking retry deadline and retries the frozen check after custody closes. Only consecutive pre-spawn refusals on that same check and subject, with neither receipt recording a process, return the finding to the parked executor or its successor without increasing false_done. Leaving Checking retires the consumed retry in the settlement transaction. Permission denial and generic spawn failures remain infrastructure errors. Uncertain outcomes require readback. See the [CheckRun source references](../code-map.toml).
 
 В guards используются три вычисляемых условия, без дополнительных сущностей или автоматов:
@@ -246,6 +248,7 @@ P7a1 убирает нынешний glob admission между независи�
 | running | `result_no_change` | kind = change; сохранены неизменяемый payload и замороженный base\_oid | checking | — | записать Task.result {kind=no\_change, base\_oid, tree, payload\_digest, evidence\_ref} и check intents с тем же subject\_key; Candidate не создавать; исполнить весь configured required set на base\_oid |
 | running | `result_report` | kind = report; review = true <!-- reducer: review_required --> | review | — | ReviewSubject report с digest сохранённого payload; Candidate не создаётся |
 | running | `result_report` | kind = report; review = false <!-- reducer: review_disabled --> | held(gate:accept_review) | — | Persist the digest-bound acceptance Gate and park the executor. TaskWait opens the saved report and offers approval or rejection after Runtime custody settles. |
+| running | `result_rejected` | Постоянная ошибка чтения результата, включая `IdentityChanged` <!-- reducer: permanent_observation_error --> | held(infra) | — | После сверки scope, запроса и seq закрыть подачу, записать код и очищенное описание ошибки для владельца и запросить park в одной транзакции. |
 | running | `cloud_input` | Current executor's exact provider session is waiting for input <!-- reducer: waiting_for_owner --> | held(blocked:owner) | — | Open the normal Task wait in the observation transaction. Keep the Attempt and its account slot reserved. |
 | held | `cloud_input` | The matching session is active again or has exact terminal evidence, and the Task is still held for that session's input <!-- reducer: exact_readback --> | running | — | Close the input wait. Terminal evidence also closes the Attempt and proceeds through the normal cloud result path. |
 | running, held | `cloud_import` | Current terminal receipt and clean scan for a change <!-- reducer: import_ready --> | checking | — | Candidate and check intents on the pinned OID |
@@ -263,7 +266,6 @@ P7a1 убирает нынешний glob admission между независи�
 | checking | `checks_green` | Required checks passed and review is disabled with nonempty checks or an exact Verdict carries across the workflow edit <!-- reducer: review_disabled --> | queued | — | Keep the existing queue_ticket or assign the green Event sequence on first entry. |
 | checking | `check_infra` | CheckRun.error_retries < 2 после этого | = | — | новый CheckRun; повтор на том же subject\_key для change или no\_change |
 | checking | `check_infra` | CheckRun.error_retries >= 2 после этого | held(infra) | — | Stop infra; владелец получает уведомление |
-| running | `result_unavailable` | The frozen result or its verification inputs cannot be captured or read <!-- reducer: unreadable_subject --> | held(infra) | — | Preserve the observation and request park. A captured scope violation, newer main history or a no-change result off its frozen base settles through `checks_red` after park (see the result-settlement entry in the [code map](../code-map.toml)). |
 | running | `continue_false_done` | Park proved and a spent Attempt retains its native session <!-- reducer: resumable --> | = | — | Resume that Attempt with the finding for the missing committed diff or report content. |
 | running | `continue_false_done` | No resumable session and attempts remain <!-- reducer: no_session --> | ready | — | Recheck admission for a fresh Attempt. |
 | running | `report_missing` | Executor did not report after one request <!-- reducer: executor_reassignment --> | ready | — | Record missing_report and stop the executor. Recheck writer custody before the next claim. |

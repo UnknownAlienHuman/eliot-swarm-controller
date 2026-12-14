@@ -32,8 +32,6 @@ pub(crate) use watch::checkout_git_dirs;
 pub(crate) use watch::linked_watch_admin;
 pub(crate) use watch::watch_checkout;
 
-/// Shared Git command budget for a project readback.
-const ORIGIN_READ_TIME: Duration = Duration::from_secs(3);
 const MAX_CHECKOUTS: usize = 1_000;
 const CHECKOUT_READBACK_BYTES: usize = 900 * 1024;
 const MAX_UNVERIFIED_PROJECT_READS: u8 = 3;
@@ -145,7 +143,6 @@ impl ProjectReadCache {
                 .push(registration);
         }
 
-        let deadline = Instant::now() + ORIGIN_READ_TIME;
         let git = OnceLock::new();
         stream::iter(groups)
             .for_each_concurrent(4, |(common, group)| {
@@ -189,7 +186,7 @@ impl ProjectReadCache {
                         .collect();
                     let (origin, checkouts, request_failure) =
                         match git.get_or_init(WorkspaceGit::new) {
-                            Ok(git) => git.read_project_for_request(&common, paths, deadline).await,
+                            Ok(git) => git.read_project_for_request(&common, paths).await,
                             Err(error) => (None, Vec::new(), Some(error.clone())),
                         };
                     match request_failure {
@@ -931,34 +928,15 @@ impl WorkspaceGit {
         &self,
         common: &str,
         paths: Vec<String>,
-        deadline: Instant,
     ) -> (Option<String>, Vec<ProjectCheckoutView>, Option<Error>) {
-        match tokio::time::timeout_at(deadline, self.read_project(common, paths, None, deadline))
-            .await
-        {
-            Ok((origin, checkouts, complete)) => {
-                if !complete {
-                    (
-                        origin,
-                        checkouts,
-                        Some(problem(
-                            ErrorCode::Unavailable,
-                            "live project Git read could not verify the complete checkout inventory",
-                        )),
-                    )
-                } else {
-                    (origin, checkouts, None)
-                }
-            }
-            Err(_) => (
-                None,
-                Vec::new(),
-                Some(problem(
-                    ErrorCode::Unavailable,
-                    "live project Git read exceeded its deadline",
-                )),
-            ),
-        }
+        let (origin, checkouts, complete) = self.read_project(common, paths, None).await;
+        let failure = (!complete).then(|| {
+            problem(
+                ErrorCode::Unavailable,
+                "live project Git read could not verify the complete checkout inventory",
+            )
+        });
+        (origin, checkouts, failure)
     }
 
     async fn observe_project(
@@ -1061,13 +1039,11 @@ impl WorkspaceGit {
         }
         let stamps = stamps
             .map_err(|_| problem(ErrorCode::Internal, "project checkout stamp task failed"))??;
-        let deadline = Instant::now() + ORIGIN_READ_TIME;
         let (origin, mut checkouts, complete) = self
             .read_project(
                 common,
                 watch.registrations.clone(),
                 Some(&watch.checkout_roots),
-                deadline,
             )
             .await;
         if !is_current() {
@@ -1106,10 +1082,9 @@ impl WorkspaceGit {
         common_dir: &str,
         registration_keys: Vec<String>,
         watched: Option<&HashSet<String>>,
-        deadline: Instant,
     ) -> (Option<String>, Vec<ProjectCheckoutView>, bool) {
         let (origin, (checkouts, complete)) =
-            tokio::join!(self.project_origin(common_dir, deadline), async {
+            tokio::join!(self.project_origin(common_dir), async {
                 let Ok(common) = canonical_root(common_dir) else {
                     return (Vec::new(), false);
                 };
@@ -1129,7 +1104,7 @@ impl WorkspaceGit {
                                 .collect::<Vec<_>>()
                         }
                     }),
-                    self.project_entries(&common, deadline),
+                    self.project_entries(&common),
                 );
                 let mut complete = repositories.is_ok() && inventory.is_ok();
                 let inventory = inventory.unwrap_or_default();
@@ -1163,7 +1138,7 @@ impl WorkspaceGit {
                                 .copied()
                                 .flatten()
                         });
-                        self.checkout_readback(repo, entry.cloned(), deadline)
+                        self.checkout_readback(repo, entry.cloned())
                     })
                     .buffered(8)
                     .filter_map(std::future::ready)
@@ -1177,23 +1152,14 @@ impl WorkspaceGit {
                 });
                 (checkouts, complete)
             });
-        let complete = complete && origin.is_ok() && Instant::now() < deadline;
+        let complete = complete && origin.is_ok();
         (origin.ok().flatten(), checkouts, complete)
     }
 
-    async fn project_entries(
-        &self,
-        common: &Path,
-        deadline: Instant,
-    ) -> Result<Vec<WorktreeEntry>> {
+    async fn project_entries(&self, common: &Path) -> Result<Vec<WorktreeEntry>> {
         let output = self
             .git
-            .project_git_metadata(
-                common,
-                &["worktree", "list", "--porcelain", "-z"],
-                None,
-                deadline,
-            )
+            .project_git_metadata(common, &["worktree", "list", "--porcelain", "-z"], None)
             .await?;
         if output.code != 0 {
             return Err(problem(
@@ -1208,7 +1174,6 @@ impl WorkspaceGit {
         &self,
         repo: Repository,
         entry: Option<WorktreeEntry>,
-        deadline: Instant,
     ) -> Option<ProjectCheckoutView> {
         let (repo, branch) = tokio::task::spawn_blocking(move || {
             let head = repo.git_dir.join("HEAD");
@@ -1238,7 +1203,6 @@ impl WorkspaceGit {
                         &repo.root,
                         &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
                         Some(binding),
-                        deadline,
                     )
                     .await
                     .ok()?;

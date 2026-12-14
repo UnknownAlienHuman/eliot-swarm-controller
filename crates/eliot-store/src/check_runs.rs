@@ -115,7 +115,10 @@ pub enum TaskDoneObservation {
     MissingChange(String),
     MissingReport,
     Report,
-    Unavailable(String),
+    Rejected {
+        code: ErrorCode,
+        detail: String,
+    },
 }
 
 #[derive(Clone)]
@@ -881,6 +884,7 @@ impl Store {
             let task = task_summary(tx, &scope.task)?;
             let mut result = None;
             let mut rejected = false;
+            let mut failure_code = None;
             let (disposition, event_kind, detail) = match observation {
                 TaskDoneObservation::Change { base, tree, commit, detector_fingerprint, verification_rejection } if task.kind == TaskKind::Change => {
                     if let Some(rework) = task_integration_rework_on(tx, scope)?
@@ -963,8 +967,9 @@ impl Store {
                     result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
                 }
-                TaskDoneObservation::Unavailable(detail) => {
-                    (TaskResultTransition::Unavailable, "task.result_unavailable", Some(detail))
+                TaskDoneObservation::Rejected { code, detail } => {
+                    failure_code = Some(code);
+                    (TaskResultTransition::Rejected, "task.result_rejected", Some(detail))
                 }
                 _ => return Err(Error::new(ErrorCode::SourceIntegrity, "Observed Task result does not match its kind")),
             };
@@ -974,9 +979,12 @@ impl Store {
                 park_op_id: format!("result-park-{}", scope.op_id),
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
-            let data = json!({
+            let mut data = json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"verification_rejected":rejected,"false_done":transition.state.false_done,
             });
+            if let Some(code) = failure_code {
+                data["code"] = json!(code.as_str());
+            }
             let event = insert_task_event(tx, now, event_kind, &scope.task, data)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {

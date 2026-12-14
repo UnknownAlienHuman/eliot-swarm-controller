@@ -170,7 +170,7 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         deadline: Instant,
     ) -> Result<(PathBuf, String, BTreeSet<String>)> {
-        let subject = self.subject(preparation, deadline).await?;
+        let subject = self.subject(preparation, Some(deadline)).await?;
         let mut state = self.git.scope_state(&preparation.worktree_path).await?;
         if state.root != subject.target.root || state.head.as_ref() != Some(&subject.head) {
             return Err(problem(
@@ -193,7 +193,7 @@ impl WorkspaceGit {
                     .any(|(dir, _)| path.starts_with(dir))
             });
         }
-        self.confirm_subject(preparation, &subject, deadline)
+        self.confirm_subject(preparation, &subject, Some(deadline))
             .await?;
         Ok((state.root, subject.head, state.changed))
     }
@@ -241,7 +241,7 @@ impl WorkspaceGit {
         tagged_caches: bool,
         deadline: Instant,
     ) -> Result<(String, TaskRemovalCandidates)> {
-        let subject = self.subject(preparation, deadline).await?;
+        let subject = self.subject(preparation, Some(deadline)).await?;
         if expected_tip.is_some_and(|tip| tip != subject.head) {
             return Err(problem(
                 ErrorCode::IdentityChanged,
@@ -252,13 +252,13 @@ impl WorkspaceGit {
         if scratch.is_empty() {
             self.require_tracked_or_covered(&subject, covered, &[], deadline)
                 .await?;
-            if self.has_extra_files(root, deadline, false).await? {
+            if self.has_extra_files(root, Some(deadline), false).await? {
                 return Err(problem(
                     ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
                 ));
             }
-            self.confirm_subject(preparation, &subject, deadline)
+            self.confirm_subject(preparation, &subject, Some(deadline))
                 .await?;
             return Ok((
                 subject.head,
@@ -310,7 +310,7 @@ impl WorkspaceGit {
         self.require_tracked_or_covered(&subject, covered, &cache_roots, deadline)
             .await?;
         if other.is_empty() && ignored.is_empty() {
-            self.confirm_subject(preparation, &subject, deadline)
+            self.confirm_subject(preparation, &subject, Some(deadline))
                 .await?;
             return Ok((
                 subject.head,
@@ -422,7 +422,7 @@ impl WorkspaceGit {
                 "scratch/index coverage changed during preflight",
             ));
         }
-        self.confirm_subject(preparation, &subject, deadline)
+        self.confirm_subject(preparation, &subject, Some(deadline))
             .await?;
         Ok((
             subject.head,
@@ -442,7 +442,7 @@ impl WorkspaceGit {
         deadline: Instant,
     ) -> Result<()> {
         match covered {
-            None => self.require_tracked_clean(subject, deadline).await,
+            None => self.require_tracked_clean(subject, Some(deadline)).await,
             Some(coverage) => {
                 self.require_tracked_covered_by_wip(subject, coverage, Some(cache_roots), deadline)
                     .await
@@ -470,24 +470,26 @@ impl WorkspaceGit {
         expected_tip: Option<&str>,
         deadline: Instant,
     ) -> Result<TerminalCleanup> {
-        let subject = self.subject_inner(preparation, deadline, true).await?;
+        let subject = self
+            .subject_inner(preparation, Some(deadline), true)
+            .await?;
         if expected_tip.is_some_and(|tip| tip != subject.head) {
             return Err(problem(
                 ErrorCode::IdentityChanged,
                 "worktree tip moved since the cleanup plan",
             ));
         }
-        self.require_tracked_clean(&subject, deadline).await?;
+        self.require_tracked_clean(&subject, Some(deadline)).await?;
         let mut untracked_args = UNTRACKED_ARGS.to_vec();
         untracked_args.extend(["--directory", "--no-empty-directory"]);
         let untracked = !self
-            .read(&subject.target.root, &untracked_args, deadline)
+            .read(&subject.target.root, &untracked_args, Some(deadline))
             .await?
             .is_empty();
         let mut ignored_args = IGNORED_ARGS.to_vec();
         ignored_args.extend(["--directory", "--no-empty-directory"]);
         let ignored = !self
-            .read(&subject.target.root, &ignored_args, deadline)
+            .read(&subject.target.root, &ignored_args, Some(deadline))
             .await?
             .is_empty();
         #[cfg(windows)]
@@ -507,7 +509,7 @@ impl WorkspaceGit {
             .branch_oid(
                 &subject.source.root,
                 &preparation.requested_branch,
-                deadline,
+                Some(deadline),
             )
             .await?
             .ok_or_else(|| {
@@ -516,7 +518,7 @@ impl WorkspaceGit {
                     "recorded launch branch is missing; cannot certify its removal receipt",
                 )
             })?;
-        self.confirm_subject_mode(preparation, &subject, deadline, true)
+        self.confirm_subject_mode(preparation, &subject, Some(deadline), true)
             .await?;
         Ok(TerminalCleanup {
             subject,
@@ -660,7 +662,7 @@ impl WorkspaceGit {
             .copied()
             .chain(excluded.iter().map(String::as_str))
             .collect();
-        if !self.read(root, &args, deadline).await?.is_empty() {
+        if !self.read(root, &args, Some(deadline)).await?.is_empty() {
             return Err(terminal_untracked());
         }
         // Adding an exclude pattern would classify more paths as ignored.
@@ -711,7 +713,7 @@ impl WorkspaceGit {
                         tree,
                         "--",
                     ],
-                    deadline,
+                    Some(deadline),
                 )
                 .await?;
             if paths.is_empty() {
@@ -843,7 +845,9 @@ impl WorkspaceGit {
         binding: &WorktreeScratchBinding,
         deadline: Instant,
     ) -> Result<ScratchReclaimScan> {
-        let subject = self.subject_inner(preparation, deadline, true).await?;
+        let subject = self
+            .subject_inner(preparation, Some(deadline), true)
+            .await?;
         let root = &subject.target.root;
         let mut directories = BTreeSet::new();
         for name in scratch {
@@ -911,7 +915,7 @@ impl WorkspaceGit {
         scan: &ScratchReclaimScan,
         deadline: Instant,
     ) -> Result<()> {
-        self.confirm_subject_mode(preparation, &scan.subject, deadline, true)
+        self.confirm_subject_mode(preparation, &scan.subject, Some(deadline), true)
             .await?;
         scan.git.confirm()
     }
@@ -929,7 +933,11 @@ impl WorkspaceGit {
         )
     }
 
-    async fn require_tracked_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+    async fn require_tracked_clean(
+        &self,
+        subject: &Subject,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         let path = path_text(&subject.target.root)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -941,9 +949,13 @@ impl WorkspaceGit {
                     "scratch observation clock is unavailable",
                 )
             })?;
-        let snapshot = timeout_at(deadline, self.git.probe_cleanup(&path, &subject.head, now))
-            .await
-            .map_err(|_| problem(ErrorCode::Unavailable, "scratch Git coverage timed out"))??;
+        let probe = self.git.probe_cleanup(&path, &subject.head, now);
+        let snapshot = match deadline {
+            Some(at) => timeout_at(at, probe)
+                .await
+                .map_err(|_| problem(ErrorCode::Unavailable, "scratch Git coverage timed out"))??,
+            None => probe.await?,
+        };
         if !snapshot.complete
             || snapshot.head.as_deref() != Some(subject.head.as_str())
             || snapshot.branch.as_deref()
@@ -992,13 +1004,14 @@ impl WorkspaceGit {
     }
 
     pub(super) async fn require_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
-        self.require_workspace_clean(subject, deadline, false).await
+        self.require_workspace_clean(subject, Some(deadline), false)
+            .await
     }
 
     pub(super) async fn require_workspace_clean(
         &self,
         subject: &Subject,
-        deadline: Instant,
+        deadline: Option<Instant>,
         resume: bool,
     ) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
@@ -1014,7 +1027,12 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn has_extra_files(&self, root: &Path, deadline: Instant, resume: bool) -> Result<bool> {
+    async fn has_extra_files(
+        &self,
+        root: &Path,
+        deadline: Option<Instant>,
+        resume: bool,
+    ) -> Result<bool> {
         for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
             // Only presence matters. An ignored build directory does not need
             // a path record for every file to keep the checkout.

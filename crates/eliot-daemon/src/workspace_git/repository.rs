@@ -1,4 +1,4 @@
-//! Repository and worktree identity, registration, and bounded Git reads.
+//! Repository and worktree identity, registration, and Git reads.
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, reject_links};
 use eliot_core::api::is_git_oid;
@@ -7,11 +7,9 @@ use std::{
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 use tokio::time::Instant;
 
-pub(super) const READ_TIME: Duration = Duration::from_secs(15);
 pub(super) const METADATA_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone)]
@@ -54,7 +52,7 @@ pub(super) fn verify_source_common_dir(
         &canonical_root(&preparation.repo_common_dir)?,
     ) {
         return Err(problem(
-            ErrorCode::SourceIntegrity,
+            ErrorCode::IdentityChanged,
             "source repository common directory differs from the frozen identity",
         ));
     }
@@ -87,31 +85,22 @@ impl WorkspaceGit {
     }
 
     /// Read the exact canonical checkout and repository common-directory identity.
-    /// This is a bounded, read-only Git preflight and performs no Store work.
+    /// This read-only Git preflight performs no Store work.
     pub(crate) async fn repository_identity(&self, path: &str) -> Result<(String, String)> {
-        self.repository(path, Instant::now() + READ_TIME)
-            .await?
-            .checkout_and_common()
+        self.repository(path, None).await?.checkout_and_common()
     }
 
     /// The repository name of `common_dir`'s `origin` remote
-    /// ([`eliot_core::api::repository_name_from_url`]): one bounded
+    /// ([`eliot_core::api::repository_name_from_url`]): one
     /// `git config --get remote.origin.url` run in the common directory with
     /// the probe's sanitized environment (no inherited `GIT_*`). `None`
     /// without an origin, for a missing directory, or when Git cannot read
     /// it. The URL itself, which may embed credentials, never leaves here.
-    pub(crate) async fn origin_name(&self, common_dir: &str, deadline: Instant) -> Option<String> {
-        self.project_origin(common_dir, deadline)
-            .await
-            .ok()
-            .flatten()
+    pub(crate) async fn origin_name(&self, common_dir: &str) -> Option<String> {
+        self.project_origin(common_dir).await.ok().flatten()
     }
 
-    pub(super) async fn project_origin(
-        &self,
-        common_dir: &str,
-        deadline: Instant,
-    ) -> Result<Option<String>> {
+    pub(super) async fn project_origin(&self, common_dir: &str) -> Result<Option<String>> {
         let root = canonical_root(common_dir)?;
         let output = self
             .git
@@ -128,7 +117,6 @@ impl WorkspaceGit {
                     git_dir: &root,
                     common_dir: &root,
                 }),
-                deadline,
             )
             .await?;
         match output.code {
@@ -151,7 +139,6 @@ impl WorkspaceGit {
         path: &str,
     ) -> Result<(String, String, bool)> {
         let requested = canonical_root(path)?;
-        let deadline = Instant::now() + READ_TIME;
         let bytes = self
             .read(
                 &requested,
@@ -162,7 +149,7 @@ impl WorkspaceGit {
                     "--absolute-git-dir",
                     "--git-common-dir",
                 ],
-                deadline,
+                None,
             )
             .await?;
         let (top, git_dir, common_dir) = identity_lines(&bytes)?;
@@ -181,7 +168,7 @@ impl WorkspaceGit {
     pub(super) async fn source(
         &self,
         preparation: &WorkspacePreparation,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Repository> {
         if !is_git_oid(&preparation.base_oid) {
             return Err(problem(
@@ -195,15 +182,19 @@ impl WorkspaceGit {
     }
 
     /// Observe one canonical layout of an exact checkout, without mutating it.
-    pub(crate) async fn repository(&self, path: &str, deadline: Instant) -> Result<Repository> {
-        self.workspace_repository(path, true, deadline).await
+    pub(crate) async fn repository(
+        &self,
+        path: &str,
+        deadline: impl Into<Option<Instant>>,
+    ) -> Result<Repository> {
+        self.workspace_repository(path, true, deadline.into()).await
     }
 
     pub(super) async fn workspace_repository(
         &self,
         path: &str,
         require_root: bool,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Repository> {
         let workspace = canonical_root(path)?;
         // Use one metadata-only rev-parse for toplevel, git dir and common dir.
@@ -230,7 +221,7 @@ impl WorkspaceGit {
             || !Path::new(workspace_key.as_ref()).starts_with(Path::new(root_key.as_ref()))
         {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 "workspace path is not the exact repository root",
             ));
         }
@@ -244,7 +235,7 @@ impl WorkspaceGit {
     pub(super) async fn subject(
         &self,
         preparation: &WorkspacePreparation,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Subject> {
         self.subject_inner(preparation, deadline, false).await
     }
@@ -252,7 +243,7 @@ impl WorkspaceGit {
     pub(super) async fn subject_inner(
         &self,
         preparation: &WorkspacePreparation,
-        deadline: Instant,
+        deadline: Option<Instant>,
         allow_branch_drift: bool,
     ) -> Result<Subject> {
         let (source, target_path) = self.checkout_paths(preparation, deadline).await?;
@@ -281,13 +272,13 @@ impl WorkspaceGit {
             .await?;
         if entry.head.as_deref() != Some(subject.head.as_str()) {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 "workspace HEAD or registration head disagree",
             ));
         }
         if entry.branch != subject.branch || entry.detached != subject.branch.is_none() {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 &format!(
                     "registered branch '{}' differs from observed HEAD branch '{}'",
                     entry.branch.as_deref().unwrap_or("<detached>"),
@@ -301,7 +292,7 @@ impl WorkspaceGit {
     pub(super) async fn checkout_paths(
         &self,
         preparation: &WorkspacePreparation,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(Repository, PathBuf)> {
         let source = self.source(preparation, deadline).await?;
         let target_path = destination_path(&preparation.worktree_path)?;
@@ -314,7 +305,7 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         source: Repository,
         target_path: &Path,
-        deadline: Instant,
+        deadline: Option<Instant>,
         allow_branch_drift: bool,
     ) -> Result<Subject> {
         let target = self.repository(&path_text(target_path)?, deadline).await?;
@@ -323,14 +314,14 @@ impl WorkspaceGit {
             || target.git_dir.parent() != Some(registry_root.as_path())
         {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 "workspace is not linked to the frozen source repository",
             ));
         }
         let back_pointer = metadata_line(&target.git_dir.join("gitdir"))?;
         if destination_path(&back_pointer)? != target.root.join(".git") {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 "workspace Git registration is not reciprocal",
             ));
         }
@@ -340,7 +331,7 @@ impl WorkspaceGit {
             .await?;
         let branch = match symbolic.code {
             0 => Some(line(&symbolic.stdout)?),
-            1 if allow_branch_drift && symbolic.stdout.is_empty() => None,
+            1 if symbolic.stdout.is_empty() => None,
             _ => {
                 return Err(problem(
                     ErrorCode::Unavailable,
@@ -364,7 +355,7 @@ impl WorkspaceGit {
         let full_ref = branch_ref(&preparation.requested_branch);
         if !allow_branch_drift && branch.as_deref() != Some(full_ref.as_str()) {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 &format!(
                     "workspace branch differs: original '{}' and observed '{}' at {}; preserve the current work and switch back to '{}' before retrying",
                     preparation.requested_branch,
@@ -389,7 +380,7 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         before: &Subject,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<()> {
         self.confirm_subject_mode(preparation, before, deadline, false)
             .await
@@ -399,7 +390,7 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         before: &Subject,
-        deadline: Instant,
+        deadline: Option<Instant>,
         allow_branch_drift: bool,
     ) -> Result<()> {
         let after = self
@@ -414,19 +405,14 @@ impl WorkspaceGit {
             || before.head != after.head
         {
             return Err(problem(
-                ErrorCode::SourceIntegrity,
+                ErrorCode::IdentityChanged,
                 "workspace identity changed during readback",
             ));
         }
         Ok(())
     }
 
-    pub(super) async fn validate_branch(
-        &self,
-        root: &Path,
-        branch: &str,
-        deadline: Instant,
-    ) -> Result<()> {
+    pub(super) async fn validate_branch(&self, root: &Path, branch: &str) -> Result<()> {
         if branch.is_empty() || branch == "HEAD" || branch.starts_with('-') || branch.contains('\0')
         {
             return Err(problem(
@@ -437,7 +423,7 @@ impl WorkspaceGit {
         let full_ref = branch_ref(branch);
         let output = self
             .git
-            .workspace_command(root, &["check-ref-format", &full_ref], deadline)
+            .workspace_command(root, &["check-ref-format", &full_ref], None)
             .await?;
         if output.code != 0 {
             return Err(problem(
@@ -452,7 +438,7 @@ impl WorkspaceGit {
         &self,
         root: &Path,
         branch: &str,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Option<String>> {
         let full_ref = branch_ref(branch);
         let output = self
@@ -491,7 +477,7 @@ impl WorkspaceGit {
     pub(super) async fn entries(
         &self,
         root: &Path,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Vec<WorktreeEntry>> {
         let bytes = self
             .read(root, &["worktree", "list", "--porcelain", "-z"], deadline)
@@ -569,7 +555,7 @@ impl WorkspaceGit {
         &self,
         root: &Path,
         args: &[&str],
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Vec<u8>> {
         let output = self.git.workspace_command(root, args, deadline).await?;
         if output.code != 0 {
@@ -585,7 +571,7 @@ impl WorkspaceGit {
         &self,
         root: &Path,
         args: &[&str],
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<String> {
         let bytes = self.read(root, args, deadline).await?;
         line(&bytes)

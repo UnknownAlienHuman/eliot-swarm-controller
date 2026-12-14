@@ -399,13 +399,11 @@ pub(super) async fn project_logical_name(
         }
     }
     // Else the repository name of the `origin` remote.
-    if let (Some(git), Some(common)) = (git.as_ref(), common_dir.as_deref()) {
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
-        if let Some(origin) = git.origin_name(common, deadline).await
-            && !origin.trim().is_empty()
-        {
-            return Ok(origin);
-        }
+    if let (Some(git), Some(common)) = (git.as_ref(), common_dir.as_deref())
+        && let Some(origin) = git.origin_name(common).await
+        && !origin.trim().is_empty()
+    {
+        return Ok(origin);
     }
     // Else the main checkout's folder: registration IDs (including
     // configured ones) never name the directory.

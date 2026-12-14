@@ -35,7 +35,6 @@ impl GitProbe {
             git_dir: root,
             common_dir: root,
         };
-        let deadline = Instant::now() + PROBE_TIME;
         let commit_selector = format!("{}^{{commit}}", request.commit);
         let commit = self
             .project_git_metadata(
@@ -47,7 +46,6 @@ impl GitProbe {
                     &commit_selector,
                 ],
                 Some(binding),
-                deadline,
             )
             .await?;
         if commit.code != 0
@@ -65,7 +63,6 @@ impl GitProbe {
                 root,
                 &["show-ref", "--verify", "--hash", &request.retained_ref],
                 Some(binding),
-                deadline,
             )
             .await?;
         let tip = std::str::from_utf8(&tip.stdout)
@@ -78,7 +75,6 @@ impl GitProbe {
                 root,
                 &["merge-base", "--is-ancestor", &request.commit, tip],
                 Some(binding),
-                deadline,
             )
             .await?;
         if ancestor.code != 0 {
@@ -95,7 +91,6 @@ impl GitProbe {
                         root,
                         &["merge-base", "--is-ancestor", &work.head, &request.commit],
                         Some(binding),
-                        deadline,
                     )
                     .await?
                     .code
@@ -106,16 +101,14 @@ impl GitProbe {
                 "deletion proof requires a commit strictly descended from the observed HEAD",
             ));
         }
-        let overrides = self
-            .safe_overrides_for(root, deadline, Some(binding))
-            .await?;
+        let overrides = self.safe_overrides_for(root, None, Some(binding)).await?;
         let mut args = vec!["ls-tree", "-z", "--full-tree", &request.commit, "--"];
         for entry in &work.dirty {
             git_path(&entry.path)?;
             args.push(&entry.path);
         }
         let tree = self
-            .run_scoped(root, &args, &overrides, &[], deadline, Some(binding))
+            .run_scoped(root, &args, &overrides, &[], None, Some(binding))
             .await?;
         if tree.code != 0 {
             return Err(unavailable("could not read commit paths"));
@@ -151,7 +144,7 @@ impl GitProbe {
             // proof reproduces digests the fingerprint no longer caps.
             let command =
                 self.build_command(root, &["cat-file", "blob", oid], &overrides, Some(binding))?;
-            let (code, file) = Self::capture_git(command, &[], deadline, |stdout| async move {
+            let (code, file) = Self::capture_git(command, &[], None, |stdout| async move {
                 let mut reader = stdout;
                 let mut file_hasher = Sha256::new();
                 let mut chunk = vec![0_u8; DIGEST_CHUNK_BYTES];

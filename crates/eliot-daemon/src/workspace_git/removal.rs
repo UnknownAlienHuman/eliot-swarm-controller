@@ -4,8 +4,8 @@
 use super::cleanup::TerminalCleanupCaches;
 use super::cleanup::WipCoverage;
 use super::repository::{
-    READ_TIME, Repository, Subject, WorkspaceGit, absent, branch_ref, destination_path,
-    git_path_matches, path_text, problem, separate_target, verify_source_common_dir,
+    Repository, Subject, WorkspaceGit, absent, branch_ref, destination_path, git_path_matches,
+    path_text, problem, separate_target, verify_source_common_dir,
 };
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
 use crate::platform::script_file::Directory;
@@ -209,7 +209,9 @@ impl WorkspaceGit {
         expected_tip: &str,
         deadline: Instant,
     ) -> Result<WorktreeRetirement> {
-        let subject = self.subject_inner(preparation, deadline, true).await?;
+        let subject = self
+            .subject_inner(preparation, Some(deadline), true)
+            .await?;
         let commits = Self::retirement_commits(&subject, expected_tip)?;
         let refs: Vec<_> = commits
             .iter()
@@ -296,7 +298,9 @@ impl WorkspaceGit {
         commits: &BTreeSet<String>,
         deadline: Instant,
     ) -> Result<()> {
-        let subject = self.subject_inner(preparation, deadline, true).await?;
+        let subject = self
+            .subject_inner(preparation, Some(deadline), true)
+            .await?;
         if Self::retirement_commits(&subject, expected_tip)? != *commits {
             return Err(problem(
                 ErrorCode::IdentityChanged,
@@ -364,7 +368,7 @@ impl WorkspaceGit {
                     "refs/bisect/",
                     "refs/rewritten/",
                 ],
-                deadline,
+                Some(deadline),
             )
             .await?;
         if !private_refs.is_empty() {
@@ -379,7 +383,7 @@ impl WorkspaceGit {
             subject.branch.clone(),
         )
         .await?;
-        self.confirm_subject_mode(preparation, subject, deadline, true)
+        self.confirm_subject_mode(preparation, subject, Some(deadline), true)
             .await
     }
 
@@ -393,7 +397,9 @@ impl WorkspaceGit {
     where
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let subject = self.subject_inner(preparation, deadline, true).await?;
+        let subject = self
+            .subject_inner(preparation, Some(deadline), true)
+            .await?;
         if subject.head != expected_tip {
             return Err(problem(
                 ErrorCode::IdentityChanged,
@@ -401,7 +407,7 @@ impl WorkspaceGit {
             ));
         }
         prove(self.git.clone(), subject.source.common_dir.clone()).await?;
-        self.confirm_subject_mode(preparation, &subject, deadline, true)
+        self.confirm_subject_mode(preparation, &subject, Some(deadline), true)
             .await
     }
 
@@ -411,7 +417,7 @@ impl WorkspaceGit {
         expected_tip: &str,
         deadline: Instant,
     ) -> Result<bool> {
-        let source = self.source(preparation, deadline).await?;
+        let source = self.source(preparation, Some(deadline)).await?;
         let archive_ref = format!("refs/eliot/archive/{}", preparation.requested_branch);
         let output = self
             .git
@@ -463,7 +469,7 @@ impl WorkspaceGit {
         expected_tip: &str,
         deadline: Instant,
     ) -> Result<Command> {
-        let source = self.source(preparation, deadline).await?;
+        let source = self.source(preparation, Some(deadline)).await?;
         let archive_ref = format!("refs/eliot/archive/{}", preparation.requested_branch);
         self.git
             .prepare_workspace_command(
@@ -492,7 +498,7 @@ impl WorkspaceGit {
         expected_tip: &str,
         deadline: Instant,
     ) -> Result<()> {
-        let source = self.source(preparation, deadline).await?;
+        let source = self.source(preparation, Some(deadline)).await?;
         let candidate = branch_ref(&preparation.requested_branch);
         let unproven = || {
             problem(
@@ -524,12 +530,16 @@ impl WorkspaceGit {
                     "--end-of-options",
                     base,
                 ],
-                deadline,
+                Some(deadline),
             )
             .await
         } else {
-            self.read_line(&source.root, &["symbolic-ref", "--quiet", "HEAD"], deadline)
-                .await
+            self.read_line(
+                &source.root,
+                &["symbolic-ref", "--quiet", "HEAD"],
+                Some(deadline),
+            )
+            .await
         }
         .map_err(|_| unproven())?;
         if base_name == candidate
@@ -543,7 +553,7 @@ impl WorkspaceGit {
             self.read_line(
                 &source.root,
                 &["rev-parse", "--verify", "--end-of-options", reference],
-                deadline,
+                Some(deadline),
             )
             .await
         };
@@ -595,10 +605,11 @@ impl WorkspaceGit {
                 "missing worktree path changed during observation",
             ));
         }
-        let (source, missing_source_parent) = self.removal_source(preparation, deadline).await?;
+        let (source, missing_source_parent) =
+            self.removal_source(preparation, Some(deadline)).await?;
         separate_target(&source, &target)?;
         let branch_tip = self
-            .branch_oid(&source.root, &preparation.requested_branch, deadline)
+            .branch_oid(&source.root, &preparation.requested_branch, Some(deadline))
             .await?;
         if expected_tip.is_some_and(|tip| branch_tip.as_deref() != Some(tip)) {
             return Err(problem(
@@ -606,8 +617,8 @@ impl WorkspaceGit {
                 "missing worktree branch tip moved since the plan",
             ));
         }
-        confirm_worktree_absence_after_grace(path, &parent, deadline).await?;
-        let entries = self.entries(&source.root, deadline).await?;
+        confirm_worktree_absence_after_grace(path, &parent, Some(deadline)).await?;
+        let entries = self.entries(&source.root, Some(deadline)).await?;
         let mut matches = entries
             .iter()
             .filter(|entry| git_path_matches(&entry.path, &target));
@@ -693,7 +704,7 @@ impl WorkspaceGit {
         covered: Option<&WipCoverage<'_>>,
         deadline: Instant,
     ) -> Result<Command> {
-        let subject = self.subject(preparation, deadline).await?;
+        let subject = self.subject(preparation, Some(deadline)).await?;
         if subject.head != verified_tip {
             return Err(problem(
                 ErrorCode::IdentityChanged,
@@ -709,7 +720,7 @@ impl WorkspaceGit {
                     .await?;
             }
         }
-        self.confirm_subject(preparation, &subject, deadline)
+        self.confirm_subject(preparation, &subject, Some(deadline))
             .await?;
         self.prepare_remove_command(&subject, covered.is_some(), deadline)
             .await
@@ -773,12 +784,7 @@ impl WorkspaceGit {
                 "the managed worktree directory exists",
             ));
         };
-        confirm_worktree_absence_after_grace(
-            path,
-            &parent,
-            Instant::now() + READ_TIME + ABSENCE_GRACE,
-        )
-        .await?;
+        confirm_worktree_absence_after_grace(path, &parent, None).await?;
         let outcome = self
             .inspect_removed(preparation, RemovalBranch::Absent)
             .await?;
@@ -793,21 +799,18 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         expected_tip: Option<&str>,
     ) -> Result<Option<eliot_store::RemovalEvidence>> {
-        let deadline = Instant::now() + READ_TIME + ABSENCE_GRACE;
         let path = Path::new(&preparation.worktree_path);
         if let Some(parent) = observe_worktree_absence(path)? {
-            confirm_worktree_absence_after_grace(path, &parent, deadline).await?;
+            confirm_worktree_absence_after_grace(path, &parent, None).await?;
             let outcome = self
                 .inspect_removed(preparation, RemovalBranch::Observed(expected_tip))
                 .await?;
             confirm_worktree_absence(path, &parent)?;
             return Ok(Some(eliot_store::RemovalEvidence::Absent(outcome)));
         }
-        let repository = self
-            .repository(&preparation.worktree_path, deadline)
-            .await?;
+        let repository = self.repository(&preparation.worktree_path, None).await?;
         verify_source_common_dir(&repository, preparation)?;
-        let entries = self.entries(&repository.root, deadline).await?;
+        let entries = self.entries(&repository.root, None).await?;
         let mut matches = entries
             .iter()
             .filter(|entry| git_path_matches(&entry.path, path));
@@ -826,8 +829,7 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         branch: RemovalBranch<'_>,
     ) -> Result<WorkspaceRemovalOutcome> {
-        let deadline = Instant::now() + READ_TIME;
-        let (source, missing_source_parent) = self.removal_source(preparation, deadline).await?;
+        let (source, missing_source_parent) = self.removal_source(preparation, None).await?;
         let target = destination_path(&preparation.worktree_path)?;
         separate_target(&source, &target)?;
         let Some(parent) = observe_worktree_absence(&target)? else {
@@ -837,7 +839,7 @@ impl WorkspaceGit {
             ));
         };
         if self
-            .entries(&source.root, deadline)
+            .entries(&source.root, None)
             .await?
             .iter()
             .any(|entry| git_path_matches(&entry.path, &target))
@@ -848,7 +850,7 @@ impl WorkspaceGit {
             ));
         }
         let branch_tip = self
-            .branch_oid(&source.root, &preparation.requested_branch, deadline)
+            .branch_oid(&source.root, &preparation.requested_branch, None)
             .await?;
         let branch_matches = match branch {
             RemovalBranch::Retained => branch_tip.is_some(),
@@ -889,7 +891,7 @@ impl WorkspaceGit {
     async fn removal_source(
         &self,
         preparation: &WorkspacePreparation,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(Repository, Option<Directory>)> {
         if !is_git_oid(&preparation.base_oid) {
             return Err(problem(
@@ -925,9 +927,13 @@ impl WorkspaceGit {
 async fn confirm_worktree_absence_after_grace(
     path: &Path,
     parent: &Directory,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<()> {
-    wait_for_absence_grace(deadline).await?;
+    if let Some(deadline) = deadline {
+        wait_for_absence_grace(deadline).await?;
+    } else {
+        sleep_until(Instant::now() + ABSENCE_GRACE).await;
+    }
     confirm_worktree_absence(path, parent)
 }
 

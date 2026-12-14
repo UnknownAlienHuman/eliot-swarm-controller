@@ -60,7 +60,7 @@ pub enum TaskResultTransition {
     MissingReport,
     Report,
     ReportOwnerGate,
-    Unavailable,
+    Rejected,
     Blocked {
         blocker: TaskBlocker,
         repeated: bool,
@@ -84,7 +84,7 @@ impl TaskResultTransition {
             Self::Change | Self::NoChange => RESULT_CHANGE,
             Self::Report => RESULT_REPORT_REVIEW,
             Self::ReportOwnerGate => RESULT_REPORT_GATE,
-            Self::Unavailable => RESULT_UNAVAILABLE,
+            Self::Rejected => RESULT_REJECTED,
             Self::Blocked {
                 blocker: TaskBlocker::Cant,
                 repeated: true,

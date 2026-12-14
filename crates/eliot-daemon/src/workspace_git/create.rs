@@ -1,8 +1,8 @@
 //! Freeze, prepare, verify, and roll back worktree creation.
 
 use super::repository::{
-    READ_TIME, Repository, Subject, WorkspaceGit, absent, branch_ref, destination_path,
-    git_path_matches, line, path_text, problem, require_absent, separate_target,
+    Repository, Subject, WorkspaceGit, absent, branch_ref, destination_path, git_path_matches,
+    line, path_text, problem, require_absent, separate_target,
 };
 use crate::git_monitor::{GitBinding, git_path_argument};
 use eliot_core::api::{is_git_oid, validate_integration_branch};
@@ -17,7 +17,6 @@ use std::path::Path;
     reason = "Workspace Git prepares native commands for authorized worktree effects."
 )]
 use tokio::process::Command;
-use tokio::time::Instant;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FrozenWorkspaceGit {
@@ -38,15 +37,14 @@ impl WorkspaceGit {
         target: &str,
         require_parent_ancestry: bool,
     ) -> Result<FrozenWorkspaceGit> {
-        let deadline = Instant::now() + READ_TIME;
         let source_is_parent_workspace = require_parent_ancestry && base_repo_path.is_none();
         let source = self
-            .workspace_repository(repo_path, !source_is_parent_workspace, deadline)
+            .workspace_repository(repo_path, !source_is_parent_workspace, None)
             .await?;
         let base_source = match base_repo_path {
             Some(path) => {
                 let base = self
-                    .workspace_repository(path, !require_parent_ancestry, deadline)
+                    .workspace_repository(path, !require_parent_ancestry, None)
                     .await?;
                 if !git_path_matches(&base.common_dir, &source.common_dir) {
                     return Err(problem(
@@ -61,23 +59,19 @@ impl WorkspaceGit {
         if require_parent_ancestry {
             validate_integration_branch(branch)?;
         }
-        self.validate_branch(&source.root, branch, deadline).await?;
-        self.require_branch_namespace_free(&source.root, branch, deadline)
+        self.validate_branch(&source.root, branch).await?;
+        self.require_branch_namespace_free(&source.root, branch)
             .await?;
         let destination = destination_path(target)?;
         separate_target(&source, &destination)?;
         require_absent(&destination)?;
-        if self
-            .branch_oid(&source.root, branch, deadline)
-            .await?
-            .is_some()
-        {
+        if self.branch_oid(&source.root, branch, None).await?.is_some() {
             return Err(problem(
                 ErrorCode::AlreadyExists,
                 "workspace branch must be unused",
             ));
         }
-        let entries = self.entries(&source.root, deadline).await?;
+        let entries = self.entries(&source.root, None).await?;
         let full_ref = branch_ref(branch);
         if entries.iter().any(|entry| {
             entry.path == destination || entry.branch.as_deref() == Some(full_ref.as_str())
@@ -89,13 +83,13 @@ impl WorkspaceGit {
         }
         let base_root = base_source.as_ref().map_or(&source.root, |repo| &repo.root);
         let base_oid = if require_parent_ancestry {
-            self.child_base_oid(base_root, base_ref, deadline).await?
+            self.child_base_oid(base_root, base_ref).await?
         } else {
-            self.worktree_commit(base_root, base_ref.unwrap_or("HEAD"), deadline)
+            self.worktree_commit(base_root, base_ref.unwrap_or("HEAD"))
                 .await?
         };
         let verified = self
-            .workspace_repository(repo_path, !source_is_parent_workspace, deadline)
+            .workspace_repository(repo_path, !source_is_parent_workspace, None)
             .await?;
         if !source.same_identity(&verified) {
             return Err(problem(
@@ -105,7 +99,7 @@ impl WorkspaceGit {
         }
         if let (Some(base), Some(base_path)) = (base_source.as_ref(), base_repo_path) {
             let verified_base = self
-                .workspace_repository(base_path, !require_parent_ancestry, deadline)
+                .workspace_repository(base_path, !require_parent_ancestry, None)
                 .await?;
             if !base.same_identity(&verified_base) {
                 return Err(problem(
@@ -123,12 +117,7 @@ impl WorkspaceGit {
         })
     }
 
-    async fn worktree_commit(
-        &self,
-        root: &Path,
-        reference: &str,
-        deadline: Instant,
-    ) -> Result<String> {
+    async fn worktree_commit(&self, root: &Path, reference: &str) -> Result<String> {
         if reference.is_empty() || reference.contains('\0') {
             return Err(problem(
                 ErrorCode::Invalid,
@@ -140,7 +129,7 @@ impl WorkspaceGit {
             .read_line(
                 root,
                 &["rev-parse", "--verify", "--end-of-options", &commit],
-                deadline,
+                None,
             )
             .await?;
         if !is_git_oid(&base_oid) {
@@ -152,15 +141,10 @@ impl WorkspaceGit {
         Ok(base_oid)
     }
 
-    async fn child_base_oid(
-        &self,
-        root: &Path,
-        base_ref: Option<&str>,
-        deadline: Instant,
-    ) -> Result<String> {
+    async fn child_base_oid(&self, root: &Path, base_ref: Option<&str>) -> Result<String> {
         let head = self
             .git
-            .workspace_command(root, &["symbolic-ref", "--quiet", "HEAD"], deadline)
+            .workspace_command(root, &["symbolic-ref", "--quiet", "HEAD"], None)
             .await?;
         if head.code == 1 {
             return Err(problem(
@@ -181,21 +165,17 @@ impl WorkspaceGit {
                 "parent workspace HEAD must name a local branch",
             ));
         }
-        let tip = self.worktree_commit(root, &branch, deadline).await?;
+        let tip = self.worktree_commit(root, &branch).await?;
         let Some(reference) = base_ref else {
             return Ok(tip);
         };
-        let base = self.worktree_commit(root, reference, deadline).await?;
+        let base = self.worktree_commit(root, reference).await?;
         if base == tip {
             return Ok(base);
         }
         let ancestry = self
             .git
-            .workspace_command(
-                root,
-                &["merge-base", "--is-ancestor", &base, &tip],
-                deadline,
-            )
+            .workspace_command(root, &["merge-base", "--is-ancestor", &base, &tip], None)
             .await?;
         match ancestry.code {
             0 => Ok(base),
@@ -214,12 +194,7 @@ impl WorkspaceGit {
     /// existing branch `atlas/a1` blocks `atlas/a1/work` (Git cannot create
     /// a ref under an existing ref), and an existing `atlas/a1/work` blocks
     /// a new `atlas/a1`. The conflict is refused before admission.
-    async fn require_branch_namespace_free(
-        &self,
-        root: &Path,
-        branch: &str,
-        deadline: Instant,
-    ) -> Result<()> {
+    async fn require_branch_namespace_free(&self, root: &Path, branch: &str) -> Result<()> {
         let mut prefix = String::new();
         for component in branch.split('/') {
             if !prefix.is_empty() {
@@ -229,7 +204,7 @@ impl WorkspaceGit {
             if prefix.len() == branch.len() {
                 break;
             }
-            if self.branch_oid(root, &prefix, deadline).await?.is_some() {
+            if self.branch_oid(root, &prefix, None).await?.is_some() {
                 return Err(problem(
                     ErrorCode::AlreadyExists,
                     "workspace branch conflicts with an existing branch",
@@ -242,7 +217,7 @@ impl WorkspaceGit {
             .workspace_command(
                 root,
                 &["for-each-ref", "--format=%(refname)", &pattern],
-                deadline,
+                None,
             )
             .await?;
         if output.code != 0 {
@@ -276,9 +251,8 @@ impl WorkspaceGit {
                 "workspace create requires its creating marker",
             ));
         }
-        let deadline = Instant::now() + READ_TIME;
-        let source = self.source(preparation, deadline).await?;
-        self.validate_branch(&source.root, &preparation.requested_branch, deadline)
+        let source = self.source(preparation, None).await?;
+        self.validate_branch(&source.root, &preparation.requested_branch)
             .await?;
         let target = destination_path(&preparation.worktree_path)?;
         separate_target(&source, &target)?;
@@ -286,7 +260,7 @@ impl WorkspaceGit {
         #[cfg(windows)]
         create_private_worktree_parents(&target)?;
         if self
-            .branch_oid(&source.root, &preparation.requested_branch, deadline)
+            .branch_oid(&source.root, &preparation.requested_branch, None)
             .await?
             .is_some()
         {
@@ -297,7 +271,7 @@ impl WorkspaceGit {
         }
         let full_ref = branch_ref(&preparation.requested_branch);
         if self
-            .entries(&source.root, deadline)
+            .entries(&source.root, None)
             .await?
             .iter()
             .any(|entry| entry.path == target || entry.branch.as_deref() == Some(full_ref.as_str()))
@@ -312,7 +286,7 @@ impl WorkspaceGit {
             .read_line(
                 &source.root,
                 &["rev-parse", "--verify", "--end-of-options", &commit],
-                deadline,
+                None,
             )
             .await?;
         if actual != preparation.base_oid {
@@ -348,7 +322,7 @@ impl WorkspaceGit {
                     git_dir: &source.git_dir,
                     common_dir: &source.common_dir,
                 },
-                deadline,
+                None,
             )
             .await?;
         command.env("GIT_COMMITTER_NAME", creation_committer(preparation));
@@ -366,19 +340,14 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<Command>> {
-        let deadline = Instant::now() + READ_TIME;
-        let source = self.source(preparation, deadline).await?;
+        let source = self.source(preparation, None).await?;
         let target = destination_path(&preparation.worktree_path)?;
         separate_target(&source, &target)?;
         let branch = branch_ref(&preparation.requested_branch);
         if !absent(&target)?
-            || self
-                .entries(&source.root, deadline)
-                .await?
-                .iter()
-                .any(|entry| {
-                    entry.path == target || entry.branch.as_deref() == Some(branch.as_str())
-                })
+            || self.entries(&source.root, None).await?.iter().any(|entry| {
+                entry.path == target || entry.branch.as_deref() == Some(branch.as_str())
+            })
         {
             return Err(problem(
                 ErrorCode::SourceIntegrity,
@@ -386,7 +355,7 @@ impl WorkspaceGit {
             ));
         }
         let Some(branch_tip) = self
-            .branch_oid(&source.root, &preparation.requested_branch, deadline)
+            .branch_oid(&source.root, &preparation.requested_branch, None)
             .await?
         else {
             return Ok(None);
@@ -397,10 +366,7 @@ impl WorkspaceGit {
                 "remaining branch tip differs from the frozen base; preserving the branch",
             ));
         }
-        if !self
-            .creation_branch_is_owned(preparation, &source, deadline)
-            .await?
-        {
+        if !self.creation_branch_is_owned(preparation, &source).await? {
             return Err(problem(
                 ErrorCode::WorkspaceBranchPreserved,
                 "remaining branch does not match the launch's creation marker; preserving it",
@@ -420,7 +386,7 @@ impl WorkspaceGit {
                     git_dir: &source.git_dir,
                     common_dir: &source.common_dir,
                 },
-                deadline,
+                None,
             )
             .await
             .map(Some)
@@ -437,8 +403,7 @@ impl WorkspaceGit {
         if absent(&destination_path(&preparation.worktree_path)?)? {
             return Ok(None);
         }
-        let deadline = Instant::now() + READ_TIME;
-        let subject = self.subject(preparation, deadline).await?;
+        let subject = self.subject(preparation, None).await?;
         if subject.head != preparation.base_oid {
             return Err(problem(
                 ErrorCode::WorkspaceCommits,
@@ -446,7 +411,7 @@ impl WorkspaceGit {
             ));
         }
         if !self
-            .creation_branch_is_owned(preparation, &subject.source, deadline)
+            .creation_branch_is_owned(preparation, &subject.source)
             .await?
         {
             return Err(problem(
@@ -454,9 +419,8 @@ impl WorkspaceGit {
                 "worktree branch does not match the launch's creation marker; preserving it",
             ));
         }
-        self.require_created_clean(&subject, deadline).await?;
-        self.confirm_subject(preparation, &subject, deadline)
-            .await?;
+        self.require_created_clean(&subject).await?;
+        self.confirm_subject(preparation, &subject, None).await?;
         let target = git_path_argument(&subject.target.root)?;
         self.git
             .prepare_workspace_command_with_config_roots(
@@ -467,7 +431,7 @@ impl WorkspaceGit {
                     common_dir: &subject.source.common_dir,
                 },
                 &[&subject.target.root],
-                deadline,
+                None,
             )
             .await
             .map(Some)
@@ -477,10 +441,9 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         source: &Repository,
-        deadline: Instant,
     ) -> Result<bool> {
         if self
-            .branch_oid(&source.root, &preparation.requested_branch, deadline)
+            .branch_oid(&source.root, &preparation.requested_branch, None)
             .await?
             .as_deref()
             != Some(preparation.base_oid.as_str())
@@ -492,7 +455,7 @@ impl WorkspaceGit {
             .read_line(
                 &source.root,
                 &["reflog", "show", "-n", "1", "--format=%gn;%ge;%H", &branch],
-                deadline,
+                None,
             )
             .await?;
         let expected = format!(
@@ -521,16 +484,14 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
     ) -> WorkspaceCreationOutcome {
         let readback = async {
-            let deadline = Instant::now() + READ_TIME;
             // A registry scan visits every sibling worktree. Bracket one full
             // registration check with two reads of this checkout's identity.
             // Creation and removal still check registration on both sides of IO.
-            let (source, path) = self.checkout_paths(preparation, deadline).await?;
+            let (source, path) = self.checkout_paths(preparation, None).await?;
             let subject = self
-                .linked_checkout(preparation, source, &path, deadline, false)
+                .linked_checkout(preparation, source, &path, None, false)
                 .await?;
-            self.confirm_subject(preparation, &subject, deadline)
-                .await?;
+            self.confirm_subject(preparation, &subject, None).await?;
             Ok::<_, Error>(WorkspaceCreationOutcome::Verified {
                 repo_path: path_text(&subject.source.root)?,
                 repo_common_dir: path_text(&subject.source.common_dir)?,
@@ -549,18 +510,17 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<bool> {
-        let deadline = Instant::now() + READ_TIME;
-        let source = self.source(preparation, deadline).await?;
+        let source = self.source(preparation, None).await?;
         let target = destination_path(&preparation.worktree_path)?;
         separate_target(&source, &target)?;
         let branch = branch_ref(&preparation.requested_branch);
-        let entries = self.entries(&source.root, deadline).await?;
+        let entries = self.entries(&source.root, None).await?;
         Ok(!entries
             .iter()
             .any(|entry| entry.path == target || entry.branch.as_deref() == Some(branch.as_str()))
             && absent(&target)?
             && self
-                .branch_oid(&source.root, &preparation.requested_branch, deadline)
+                .branch_oid(&source.root, &preparation.requested_branch, None)
                 .await?
                 .is_none())
     }
@@ -569,7 +529,6 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<WorkspaceCreationOutcome> {
-        let deadline = Instant::now() + READ_TIME;
         if self.creation_is_absent(preparation).await? {
             return Ok(WorkspaceCreationOutcome::Failed {
                 code: "not_created".to_owned(),
@@ -581,16 +540,15 @@ impl WorkspaceGit {
                 ),
             });
         }
-        let subject = self.subject(preparation, deadline).await?;
+        let subject = self.subject(preparation, None).await?;
         if subject.head != preparation.base_oid {
             return Err(problem(
                 ErrorCode::SourceIntegrity,
                 "created workspace HEAD differs from the frozen base",
             ));
         }
-        self.require_created_clean(&subject, deadline).await?;
-        self.confirm_subject(preparation, &subject, deadline)
-            .await?;
+        self.require_created_clean(&subject).await?;
+        self.confirm_subject(preparation, &subject, None).await?;
         Ok(WorkspaceCreationOutcome::Verified {
             repo_path: path_text(&subject.source.root)?,
             repo_common_dir: path_text(&subject.source.common_dir)?,
@@ -602,7 +560,7 @@ impl WorkspaceGit {
         })
     }
 
-    async fn require_created_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+    async fn require_created_clean(&self, subject: &Subject) -> Result<()> {
         let status = self
             .read(
                 &subject.target.root,
@@ -614,7 +572,7 @@ impl WorkspaceGit {
                     "--ignore-submodules=none",
                     "-z",
                 ],
-                deadline,
+                None,
             )
             .await?;
         if !status.is_empty() {

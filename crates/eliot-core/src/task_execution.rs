@@ -1086,7 +1086,7 @@ lifecycle_rules! {
         RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
         RESULT_REPORT_GATE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Held), "gate:accept_review";
-        RESULT_UNAVAILABLE: [Running] "result_unavailable" ["unreadable_subject"] => Some(TaskStatus::Held), "infra";
+        RESULT_REJECTED: [Running] "result_rejected" ["permanent_observation_error"] => Some(TaskStatus::Held), "infra";
         CHECK_GREEN_QUEUE: [Checking] "checks_green" ["review_disabled"] => Some(TaskStatus::Queued);
         CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);

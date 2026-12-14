@@ -297,9 +297,13 @@ impl WorkspaceManager {
         let (commit, _) = verified_checkout(&readback)?;
         let git = GitProbe::new()?;
         let state = git.scope_state(&input.worktree_path).await?;
-        if state.head.as_deref() != Some(commit)
-            || require_clean && state.changed.iter().any(|path| path != ".swarm/task.md")
-        {
+        if state.head.as_deref() != Some(commit) {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task Workspace HEAD changed during result observation",
+            ));
+        }
+        if require_clean && state.changed.iter().any(|path| path != ".swarm/task.md") {
             return Err(problem(
                 ErrorCode::Conflict,
                 "Task check requires its frozen commit and a clean Workspace",
@@ -307,11 +311,7 @@ impl WorkspaceManager {
         }
         let tree_ref = format!("{commit}^{{tree}}");
         let tree = git
-            .workspace_command(
-                &state.root,
-                &["rev-parse", "--verify", &tree_ref],
-                Instant::now() + CLEANUP_TIME,
-            )
+            .workspace_command(&state.root, &["rev-parse", "--verify", &tree_ref], None)
             .await?;
         let tree_oid = std::str::from_utf8(&tree.stdout).unwrap_or_default().trim();
         if tree.code != 0 || !eliot_core::api::is_git_oid(tree_oid) {
@@ -334,7 +334,7 @@ impl WorkspaceManager {
                     .workspace_command(
                         &state.root,
                         &["merge-base", "--is-ancestor", &input.base_oid, commit],
-                        Instant::now() + CLEANUP_TIME,
+                        None,
                     )
                     .await?;
                 match ancestry.code {
@@ -359,12 +359,14 @@ impl WorkspaceManager {
         };
         // A replacement can carry a copy of the original .git pointer.
         #[cfg(windows)]
-        let creation_identity = self
-            .inner
-            .store
-            .lock()
-            .await
-            .worktree_cache_identity(&scope.execution_scope(), &input.worktree_path)?;
+        let creation_identity = {
+            let execution_scope = scope.execution_scope();
+            let worktree_path = input.worktree_path.clone();
+            crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
+                store.worktree_cache_identity(&execution_scope, &worktree_path)
+            })
+            .await?
+        };
         #[cfg(windows)]
         if let Some(expected) = creation_identity
             && crate::workspace_git::worktree_directory_identity(&preparation)? != expected
@@ -395,11 +397,7 @@ impl WorkspaceManager {
         let git = GitProbe::new()?;
         let probe = async |reference: &str| {
             let main = git
-                .workspace_command(
-                    root,
-                    &["rev-parse", "--verify", reference],
-                    Instant::now() + CLEANUP_TIME,
-                )
+                .workspace_command(root, &["rev-parse", "--verify", reference], None)
                 .await?;
             if main.code != 0 {
                 return Ok(None);
@@ -412,11 +410,7 @@ impl WorkspaceManager {
                 ));
             }
             let common = git
-                .workspace_command(
-                    root,
-                    &["merge-base", commit, main],
-                    Instant::now() + CLEANUP_TIME,
-                )
+                .workspace_command(root, &["merge-base", commit, main], None)
                 .await?;
             if common.code == 1 {
                 return Ok(None);
@@ -443,7 +437,7 @@ impl WorkspaceManager {
                 .workspace_command(
                     root,
                     &["merge-base", "--is-ancestor", base_oid, common],
-                    Instant::now() + CLEANUP_TIME,
+                    None,
                 )
                 .await?;
             match newer.code {
@@ -1267,7 +1261,6 @@ async fn newer_main_history(
     // immutable tips, never over moving main refs.
     const PAGE: usize = 8192;
     let limit = format!("--max-count={PAGE}");
-    let deadline = Instant::now() + GIT_TIME;
     let mut history = String::new();
     let mut count = 0;
     loop {
@@ -1287,7 +1280,7 @@ async fn newer_main_history(
             args.extend([limit.as_str(), skip.as_str()]);
             args.extend(tips.iter().map(String::as_str));
             args.extend(["--not", base, "--"]);
-            if let Ok(output) = git.workspace_command(root, &args, deadline).await
+            if let Ok(output) = git.workspace_command(root, &args, None).await
                 && output.code == 0
                 && let Ok(text) = String::from_utf8(output.stdout)
                 && (count > 0 || !text.is_empty())

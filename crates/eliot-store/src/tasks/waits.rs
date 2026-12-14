@@ -532,17 +532,17 @@ pub(super) const LEGACY_SCOPE_FINDING: &str = "Task result changes paths outside
 pub(super) fn task_result_wait_on(
     conn: &Connection,
     task: &str,
-    first: &str,
-    second: &str,
+    kinds: &[&str],
 ) -> Result<Option<(i64, String)>> {
     Ok(db!(conn
         .query_row(
             "SELECT json_extract(submitted.data,'$.scope.rev'),
+                COALESCE(json_extract(e.data,'$.code') || ': ', '') ||
                 COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason'))
          FROM tasks t JOIN events submitted ON submitted.seq=t.done_seq
          JOIN events e ON e.seq>submitted.seq
          WHERE t.id=?1 AND submitted.kind='task.done_submitted' AND submitted.source='daemon'
-           AND e.source='daemon' AND e.kind IN (?2,?3)
+           AND e.source='daemon' AND e.kind IN (SELECT value FROM json_each(?2))
            AND json_extract(e.data,'$.scope.task')=t.id
            AND json_extract(e.data,'$.scope.gen')=t.gen
            AND json_extract(e.data,'$.scope')=json_extract(submitted.data,'$.scope')
@@ -554,7 +554,7 @@ pub(super) fn task_result_wait_on(
            )
            AND COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason')) IS NOT NULL
          ORDER BY e.seq DESC LIMIT 1",
-            params![task, first, second],
+            params![task, json!(kinds).to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()))
@@ -578,13 +578,7 @@ pub(crate) fn legacy_task_scope_repaired_on(
     task: &str,
     scope: &[String],
 ) -> Result<bool> {
-    let Some((rev, detail)) = task_result_wait_on(
-        conn,
-        task,
-        "task.result_unavailable",
-        "task.result_unavailable",
-    )?
-    else {
+    let Some((rev, detail)) = task_result_wait_on(conn, task, &["task.result_unavailable"])? else {
         return Ok(false);
     };
     // Only the complete, pre-fix scope finding can release this legacy hold.

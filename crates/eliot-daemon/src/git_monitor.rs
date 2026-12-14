@@ -43,7 +43,6 @@ const WORK_MAX_COMMITS_AHEAD: u64 = 10_000;
 /// content digests take no count or size cap: every dirty path is hashed,
 /// so large workspaces stay verifiable instead of refusing their check.
 const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
-const PROBE_TIME: Duration = Duration::from_secs(15);
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
 const INDEX_ARGS: &[&str] = &["ls-files", "--stage", "-v", "-z"];
 const NUL_LISTING_RECORDS: usize = 100_000;
@@ -110,12 +109,6 @@ enum Gitlinks<'a> {
     Reject,
     RequireUnpopulated(&'a Path),
     NamesOnly,
-}
-
-fn read_deadline(deadline: Instant) -> Instant {
-    deadline
-        .checked_sub(Duration::from_secs(2))
-        .unwrap_or(deadline)
 }
 
 fn sorted_unique_paths(paths: Vec<String>) -> Vec<String> {
@@ -329,9 +322,8 @@ impl GitProbe {
         let root_text = root
             .to_str()
             .ok_or_else(|| unavailable("workspace is not UTF-8"))?;
-        let deadline = Instant::now() + PROBE_TIME;
-        let overrides = self.safe_overrides(root, deadline).await?;
-        self.require_exact_root(root, &overrides, deadline).await?;
+        let overrides = self.safe_overrides(root, None).await?;
+        self.require_exact_root(root, &overrides, None).await?;
 
         let gitlinks = if for_cleanup {
             Gitlinks::RequireUnpopulated(root)
@@ -345,10 +337,10 @@ impl GitProbe {
             "--untracked-files=all"
         });
         let (index_digest, index) = self
-            .index_snapshot(root, &overrides, deadline, gitlinks)
+            .index_snapshot(root, &overrides, None, gitlinks)
             .await?;
         let (status, status_digest) = self
-            .status_snapshot(root, &status_args, &overrides, deadline)
+            .status_snapshot(root, &status_args, &overrides, None)
             .await?;
 
         let mut edited = BTreeSet::new();
@@ -359,9 +351,6 @@ impl GitProbe {
             .then(|| crate::platform::script_file::Directory::open(root).ok())
             .flatten();
         for path in edited_paths {
-            if Instant::now() >= deadline {
-                return Err(unavailable("Git observation deadline elapsed"));
-            }
             #[cfg(windows)]
             let path = if let Some(anchor) = &hint_root
                 && let Some(relative) = anchor.canonical_edit_hint(path)?
@@ -401,7 +390,7 @@ impl GitProbe {
                     &["check-ignore", "--stdin", "-z"],
                     &overrides,
                     &input,
-                    deadline,
+                    None,
                 )
                 .await?;
             if !matches!(output.code, 0 | 1) {
@@ -416,7 +405,7 @@ impl GitProbe {
             attribute_paths.extend(dirty.original_path.iter().cloned());
         }
         let filter_affected = self
-            .filter_attributes(root, &overrides, attribute_paths, deadline)
+            .filter_attributes(root, &overrides, attribute_paths)
             .await?;
         // Disabling executable conversions can differ from the owner's normal
         // comparison. Publish bounded raw status as partial, never normal-Git
@@ -451,21 +440,14 @@ impl GitProbe {
         }
 
         let (commits, history_complete, history_gap, next_history) = self
-            .history(
-                root,
-                baseline,
-                status.head.as_deref(),
-                &overrides,
-                deadline,
-                cursor,
-            )
+            .history(root, baseline, status.head.as_deref(), &overrides, cursor)
             .await?;
         let (committed_paths, base_complete, work) = if for_cleanup {
             // Cleanup only consumes tracked cleanliness and checkout identity.
             (Vec::new(), false, None)
         } else {
             let (paths, base_complete) = self
-                .committed_paths(root, base_oid, status.head.as_deref(), &overrides, deadline)
+                .committed_paths(root, base_oid, status.head.as_deref(), &overrides)
                 .await?;
             let work = self
                 .work_probe(
@@ -475,7 +457,6 @@ impl GitProbe {
                     &status,
                     complete,
                     &overrides,
-                    deadline,
                 )
                 .await?;
             (paths, base_complete, Some(work))
@@ -483,10 +464,10 @@ impl GitProbe {
         // Do not clear attribution from a poll that crossed a checkout/index/status
         // change. The history commands themselves use immutable object IDs.
         let (final_index_digest, _) = self
-            .index_snapshot(root, &overrides, deadline, gitlinks)
+            .index_snapshot(root, &overrides, None, gitlinks)
             .await?;
         let (_, final_status_digest) = self
-            .status_snapshot(root, &status_args, &overrides, deadline)
+            .status_snapshot(root, &status_args, &overrides, None)
             .await?;
         if index_digest != final_index_digest || status_digest != final_status_digest {
             return Err(unavailable("Git worktree changed during observation"));
@@ -525,7 +506,7 @@ impl GitProbe {
         &self,
         root: &Path,
         overrides: &[(String, String)],
-        deadline: Instant,
+        deadline: Option<Instant>,
         gitlinks: Gitlinks<'_>,
     ) -> Result<([u8; 32], BTreeMap<String, bool>)> {
         let command = self.build_command(root, INDEX_ARGS, overrides, None)?;
@@ -543,7 +524,7 @@ impl GitProbe {
         deadline: Instant,
     ) -> Result<BTreeSet<String>> {
         let (_, index) = self
-            .index_snapshot(root, &[], deadline, Gitlinks::NamesOnly)
+            .index_snapshot(root, &[], Some(deadline), Gitlinks::NamesOnly)
             .await?;
         Ok(index.into_keys().collect())
     }
@@ -553,7 +534,6 @@ impl GitProbe {
         root: &Path,
         overrides: &[(String, String)],
         paths: BTreeSet<String>,
-        deadline: Instant,
     ) -> Result<BTreeSet<String>> {
         let mut affected = BTreeSet::new();
         let mut input = Vec::new();
@@ -561,9 +541,7 @@ impl GitProbe {
         let args = ["check-attr", "--stdin", "-z", "filter"];
         for path in paths {
             if !input.is_empty() && input.len() + path.len() + 1 > ATTRIBUTE_BATCH_BYTES {
-                let output = self
-                    .checked(root, &args, overrides, &input, deadline)
-                    .await?;
+                let output = self.checked(root, &args, overrides, &input, None).await?;
                 affected.extend(parse_filter_attributes(&output, &batch)?);
                 batch.clear();
                 input.clear();
@@ -573,9 +551,7 @@ impl GitProbe {
             batch.insert(path);
         }
         if !input.is_empty() {
-            let output = self
-                .checked(root, &args, overrides, &input, deadline)
-                .await?;
+            let output = self.checked(root, &args, overrides, &input, None).await?;
             affected.extend(parse_filter_attributes(&output, &batch)?);
         }
         Ok(affected)
@@ -584,7 +560,7 @@ impl GitProbe {
     async fn safe_overrides(
         &self,
         root: &Path,
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Vec<(String, String)>> {
         self.safe_overrides_for(root, deadline, None).await
     }
@@ -592,7 +568,7 @@ impl GitProbe {
     async fn safe_overrides_for(
         &self,
         root: &Path,
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
         binding: Option<GitBinding<'_>>,
     ) -> Result<Vec<(String, String)>> {
         // Read keys only: filter/alias command values may contain credentials.
@@ -654,7 +630,6 @@ impl GitProbe {
         baseline: Option<&GitBaseline>,
         head: Option<&str>,
         overrides: &[(String, String)],
-        deadline: Instant,
         cursor: Option<&GitHistoryCursor>,
     ) -> Result<(Vec<GitCommit>, bool, bool, Option<GitHistoryCursor>)> {
         let Some(baseline) = baseline else {
@@ -680,7 +655,7 @@ impl GitProbe {
                     &["merge-base", "--is-ancestor", previous, head],
                     overrides,
                     &[],
-                    deadline,
+                    None,
                 )
                 .await?;
             match ancestor.code {
@@ -719,7 +694,7 @@ impl GitProbe {
                 ],
                 overrides,
                 &[],
-                deadline,
+                None,
             )
             .await?;
         let ids = nul_records(&output)?;
@@ -728,20 +703,9 @@ impl GitProbe {
         }
         let mut complete = ids.len() <= HISTORY_COMMITS;
         let mut commits = Vec::new();
-        let history_deadline = read_deadline(deadline);
         for oid in ids.into_iter().take(HISTORY_COMMITS) {
-            if Instant::now() >= history_deadline {
-                complete = false;
-                break;
-            }
             let paths = match self
-                .checked(
-                    root,
-                    &diff_tree_name_only_args(oid),
-                    overrides,
-                    &[],
-                    history_deadline,
-                )
+                .checked(root, &diff_tree_name_only_args(oid), overrides, &[], None)
                 .await
             {
                 Ok(paths) => parse_paths(&paths)?,
@@ -772,7 +736,6 @@ impl GitProbe {
         base: Option<&str>,
         head: Option<&str>,
         overrides: &[(String, String)],
-        deadline: Instant,
     ) -> Result<(Vec<String>, bool)> {
         let (Some(base), Some(head)) = (base, head) else {
             return Ok((Vec::new(), false));
@@ -785,7 +748,6 @@ impl GitProbe {
         if head == base {
             return Ok((Vec::new(), true));
         }
-        let read_deadline = read_deadline(deadline);
         let output = match self
             .run(
                 root,
@@ -802,7 +764,7 @@ impl GitProbe {
                 ],
                 overrides,
                 &[],
-                read_deadline,
+                None,
             )
             .await
         {
@@ -814,10 +776,6 @@ impl GitProbe {
         Ok((sorted_unique_paths(paths), true))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The operation's distinct inputs remain explicit at its established call boundary."
-    )]
     async fn work_probe(
         &self,
         root: &Path,
@@ -826,7 +784,6 @@ impl GitProbe {
         status: &Status,
         complete: bool,
         overrides: &[(String, String)],
-        deadline: Instant,
     ) -> Result<GitWorkProbe> {
         let dirty = status.dirty.as_slice();
         let has_dirty = !dirty.is_empty();
@@ -845,7 +802,7 @@ impl GitProbe {
         if !complete {
             return Ok(unavailable_work("partial_status", None, has_dirty));
         }
-        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index, deadline);
+        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index);
         let dirty_digest = dirty_result.as_ref().ok().map(|(digest, _)| digest.clone());
         let Some(base) = base else {
             return Ok(unavailable_work("no_base_oid", dirty_digest, has_dirty));
@@ -873,7 +830,6 @@ impl GitProbe {
                 has_changes: false,
             });
         }
-        let read_deadline = read_deadline(deadline);
         let commits_ahead = if head == base {
             0_u64
         } else {
@@ -894,7 +850,7 @@ impl GitProbe {
                     ],
                     overrides,
                     &[],
-                    read_deadline,
+                    None,
                 )
                 .await
             {
@@ -930,7 +886,7 @@ impl GitProbe {
                         &["merge-base", "--is-ancestor", base, head],
                         overrides,
                         &[],
-                        read_deadline,
+                        None,
                     )
                     .await
                 {
@@ -969,7 +925,7 @@ impl GitProbe {
                 ],
                 overrides,
                 &[],
-                read_deadline,
+                None,
             )
             .await
         {
@@ -1040,7 +996,7 @@ impl GitProbe {
         &self,
         root: &Path,
         overrides: &[(String, String)],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<()> {
         let top = self
             .checked(
@@ -1057,7 +1013,10 @@ impl GitProbe {
             .strip_suffix('\n')
             .ok_or_else(|| unavailable("Git root omitted its terminator"))?;
         if canonical_root(top)? != root {
-            return Err(unavailable("workspace must be the exact Git worktree root"));
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "workspace must be the exact Git worktree root",
+            ));
         }
         Ok(())
     }
@@ -1076,12 +1035,9 @@ impl GitProbe {
             .to_str()
             .ok_or_else(|| unavailable("workspace is not UTF-8"))?;
         let root = canonical_root(workspace)?;
-        let deadline = Instant::now() + PROBE_TIME;
-        let overrides = self.safe_overrides(&root, deadline).await?;
-        self.require_exact_root(&root, &overrides, deadline).await?;
-        let (status, dirty_result) = self
-            .bounded_status_dirty(&root, &overrides, deadline, true)
-            .await?;
+        let overrides = self.safe_overrides(&root, None).await?;
+        self.require_exact_root(&root, &overrides, None).await?;
+        let (status, dirty_result) = self.bounded_status_dirty(&root, &overrides, true).await?;
         let dirty_digest = dirty_result?;
         let Some(head) = status.head.as_deref() else {
             return Ok(None);
@@ -1092,7 +1048,7 @@ impl GitProbe {
                 &["rev-parse", "--verify", "--end-of-options", "HEAD^{tree}"],
                 &overrides,
                 &[],
-                deadline,
+                None,
             )
             .await?;
         let tree = std::str::from_utf8(&tree)
@@ -1102,9 +1058,8 @@ impl GitProbe {
         if !is_git_oid(tree) {
             return Err(unavailable("Git HEAD tree is malformed"));
         }
-        let (final_status, final_dirty_result) = self
-            .bounded_status_dirty(&root, &overrides, deadline, true)
-            .await?;
+        let (final_status, final_dirty_result) =
+            self.bounded_status_dirty(&root, &overrides, true).await?;
         let final_dirty_digest = final_dirty_result?;
         if final_status.head.as_deref() != Some(head)
             || final_status.dirty != status.dirty
@@ -1121,16 +1076,10 @@ impl GitProbe {
         &self,
         root: &Path,
         overrides: &[(String, String)],
-        deadline: Instant,
         skip_task_card: bool,
     ) -> Result<(Status, Result<String>)> {
         let (status, _) = self
-            .status_snapshot(
-                root,
-                &status_args("--untracked-files=all"),
-                overrides,
-                deadline,
-            )
+            .status_snapshot(root, &status_args("--untracked-files=all"), overrides, None)
             .await?;
         let dirty: Vec<_> = status
             .dirty
@@ -1140,7 +1089,7 @@ impl GitProbe {
             })
             .cloned()
             .collect();
-        let dirty_digest = dirty_worktree_digest(root, &dirty, &status.staged_index, deadline)
+        let dirty_digest = dirty_worktree_digest(root, &dirty, &status.staged_index)
             .map(|(digest, _)| digest)
             .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
         Ok((status, dirty_digest))
@@ -1149,11 +1098,10 @@ impl GitProbe {
     /// HEAD and the changed paths of a Task checkout.
     pub(crate) async fn scope_state(&self, workspace: &str) -> Result<ScopeState> {
         let root = canonical_root(workspace)?;
-        let deadline = Instant::now() + PROBE_TIME;
-        let overrides = self.safe_overrides(&root, deadline).await?;
-        self.require_exact_root(&root, &overrides, deadline).await?;
+        let overrides = self.safe_overrides(&root, None).await?;
+        self.require_exact_root(&root, &overrides, None).await?;
         let (status, _) = self
-            .status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, deadline)
+            .status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, None)
             .await?;
         let mut changed = BTreeSet::new();
         for entry in status.dirty {
@@ -1193,7 +1141,6 @@ impl GitProbe {
         ];
         // The common builder enables literal pathspecs before the subcommand.
         args.extend_from_slice(paths);
-        let deadline = Instant::now() + Duration::from_secs(5);
         // The command cannot spawn even when repository config changes between
         // binding and execution. The leaf capture refuses Git diagnostics.
         let command = self.build_command(
@@ -1203,7 +1150,7 @@ impl GitProbe {
             Some(binding),
         )?;
         let (status, bytes) =
-            Self::capture_git_status(command, &[], deadline, false, |stdout| async move {
+            Self::capture_git_status(command, &[], None, false, |stdout| async move {
                 let mut bytes = Vec::new();
                 stdout
                     .take((OUTPUT_BYTES + 1) as u64)
@@ -1229,21 +1176,20 @@ impl GitProbe {
         base: Option<&str>,
     ) -> Result<PatchRead> {
         let root = canonical_root(workspace)?;
-        let deadline = Instant::now() + PROBE_TIME;
         // rev-parse uses no filters or aliases. Resolve the root and the
         // overrides concurrently before starting the status and diff reads.
         let (overrides, exact_root) = tokio::join!(
-            self.safe_overrides(&root, deadline),
-            self.require_exact_root(&root, &[], deadline),
+            self.safe_overrides(&root, None),
+            self.require_exact_root(&root, &[], None),
         );
         let overrides = overrides?;
         exact_root?;
         let base = base.filter(|oid| is_git_oid(oid)).map(ToOwned::to_owned);
-        let status_read = self.status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, deadline);
+        let status_read = self.status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, None);
         let (snapshot, prefetched_patch) = if let Some(from) = base.as_deref() {
             let (status, patch) = tokio::join!(
                 status_read,
-                self.read_tracked_patch(&root, from, &overrides, deadline),
+                self.read_tracked_patch(&root, from, &overrides),
             );
             (status?, Some(patch))
         } else {
@@ -1262,10 +1208,7 @@ impl GitProbe {
             .ok_or_else(|| unavailable("the patch needs a base commit or a HEAD"))?;
         let (diff, complete) = match prefetched_patch {
             Some(patch) => patch?,
-            None => {
-                self.read_tracked_patch(&root, &from, &overrides, deadline)
-                    .await?
-            }
+            None => self.read_tracked_patch(&root, &from, &overrides).await?,
         };
         Ok(PatchRead {
             root,
@@ -1282,7 +1225,6 @@ impl GitProbe {
         root: &Path,
         from: &str,
         overrides: &[(String, String)],
-        deadline: Instant,
     ) -> Result<(String, bool)> {
         // Non-ASCII paths stay readable instead of octal-quoted.
         let mut overrides = overrides.to_vec();
@@ -1302,7 +1244,7 @@ impl GitProbe {
                 ],
                 &overrides,
                 &[],
-                deadline,
+                None,
             )
             .await
         {
@@ -1324,7 +1266,7 @@ impl GitProbe {
                     &["diff", "--name-only", "--no-renames", "-z", from, "--"],
                     &overrides,
                     &[],
-                    deadline,
+                    None,
                 )
                 .await
         {
@@ -1342,10 +1284,9 @@ impl GitProbe {
         base: &str,
         head: &str,
     ) -> Result<Vec<String>> {
-        let deadline = Instant::now() + PROBE_TIME;
-        let overrides = self.safe_overrides(root, deadline).await?;
+        let overrides = self.safe_overrides(root, None).await?;
         let (paths, complete) = self
-            .committed_paths(root, Some(base), Some(head), &overrides, deadline)
+            .committed_paths(root, Some(base), Some(head), &overrides)
             .await?;
         complete
             .then_some(paths)
@@ -1357,8 +1298,9 @@ impl GitProbe {
         &self,
         root: &Path,
         args: &[&str],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Captured> {
+        let deadline = deadline.into();
         if is_metadata_read(args) {
             return self.run(root, args, &[], &[], deadline).await;
         }
@@ -1481,10 +1423,11 @@ impl GitProbe {
             &overrides,
             None,
         )?;
-        let (code, _) = Self::capture_git_with_helpers(command, &[], deadline, true, |stdout| {
-            bounded_read(stdout, OUTPUT_BYTES)
-        })
-        .await?;
+        let (code, _) =
+            Self::capture_git_with_helpers(command, &[], Some(deadline), true, |stdout| {
+                bounded_read(stdout, OUTPUT_BYTES)
+            })
+            .await?;
         require_git_success(code, "private Git garbage collection failed")?;
         Ok(())
     }
@@ -1693,14 +1636,13 @@ impl GitProbe {
     }
 
     /// These built-in metadata reads do not run filters, aliases, or merge
-    /// drivers. Use the ordinary owned leaf and deadlines without inventorying
+    /// drivers. Use the ordinary monitored leaf without inventorying
     /// executable configuration for each repository and checkout.
     pub(crate) async fn project_git_metadata(
         &self,
         root: &Path,
         args: &[&str],
         binding: Option<GitBinding<'_>>,
-        deadline: Instant,
     ) -> Result<Captured> {
         if !is_metadata_read(args) {
             return Err(Error::new(
@@ -1708,8 +1650,7 @@ impl GitProbe {
                 "unsupported project Git metadata read",
             ));
         }
-        self.run_scoped(root, args, &[], &[], deadline, binding)
-            .await
+        self.run_scoped(root, args, &[], &[], None, binding).await
     }
 
     /// Run merge-tree with output objects confined to the private view.
@@ -1762,7 +1703,7 @@ impl GitProbe {
         root: &Path,
         args: &[&str],
         binding: GitBinding<'_>,
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Command> {
         self.prepare_workspace_command_with_config_roots(root, args, binding, &[], deadline)
             .await
@@ -1781,12 +1722,13 @@ impl GitProbe {
         args: &[&str],
         binding: GitBinding<'_>,
         additional_roots: &[&Path],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Command> {
+        let deadline = deadline.into();
         let overrides = self
             .workspace_overrides(root, Some(binding), additional_roots, deadline)
             .await?;
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(unavailable(
                 "workspace command preparation deadline elapsed",
             ));
@@ -1799,7 +1741,7 @@ impl GitProbe {
         root: &Path,
         binding: Option<GitBinding<'_>>,
         additional_roots: &[&Path],
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Vec<(String, String)>> {
         let mut merged = BTreeMap::new();
         for (config_root, config_binding) in std::iter::once((root, binding))
@@ -1821,7 +1763,7 @@ impl GitProbe {
         args: &[&str],
         overrides: &[(String, String)],
         input: &[u8],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Vec<u8>> {
         let output = self.run(root, args, overrides, input, deadline).await?;
         require_git_success(output.code, "Git local readback failed")?;
@@ -1830,15 +1772,14 @@ impl GitProbe {
 
     /// Stream one `git status --porcelain=v2 -z` capture into its parsed
     /// form plus the SHA-256 of the exact raw byte stream, which stability
-    /// checks compare instead of the bytes. No record-count or byte cap:
-    /// only the shared capture deadline bounds the read, so large
-    /// workspaces stay observable instead of refusing their check.
+    /// checks compare instead of the bytes. A Task read can keep streaming
+    /// while Git makes progress, without a record-count or byte cap.
     async fn status_snapshot(
         &self,
         root: &Path,
         args: &[&str],
         overrides: &[(String, String)],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<(Status, [u8; 32])> {
         let command = self.build_command(root, args, overrides, None)?;
         let (code, snapshot) = Self::capture_git(command, &[], deadline, |stdout| async move {
@@ -1855,7 +1796,7 @@ impl GitProbe {
         args: &[&str],
         overrides: &[(String, String)],
         input: &[u8],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Result<Captured> {
         self.run_scoped(root, args, overrides, input, deadline, None)
             .await
@@ -2002,7 +1943,7 @@ impl GitProbe {
         args: &[&str],
         overrides: &[(String, String)],
         input: &[u8],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
         binding: Option<GitBinding<'_>>,
     ) -> Result<Captured> {
         let command = self.build_command(root, args, overrides, binding)?;
@@ -2019,10 +1960,10 @@ impl GitProbe {
     async fn capture_git<T, F: Future<Output = Result<T>>>(
         command: Command,
         input: &[u8],
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
         read_stdout: impl FnOnce(ChildStdout) -> F,
     ) -> Result<(i32, T)> {
-        Self::capture_git_with_helpers(command, input, deadline, false, read_stdout).await
+        Self::capture_git_with_helpers(command, input, deadline.into(), false, read_stdout).await
     }
 
     #[expect(
@@ -2032,7 +1973,7 @@ impl GitProbe {
     async fn capture_git_with_helpers<T, F: Future<Output = Result<T>>>(
         command: Command,
         input: &[u8],
-        deadline: Instant,
+        deadline: Option<Instant>,
         allow_helpers: bool,
         read_stdout: impl FnOnce(ChildStdout) -> F,
     ) -> Result<(i32, T)> {
@@ -2048,11 +1989,11 @@ impl GitProbe {
     async fn capture_git_status<T, F: Future<Output = Result<T>>>(
         command: Command,
         input: &[u8],
-        deadline: Instant,
+        deadline: Option<Instant>,
         allow_helpers: bool,
         read_stdout: impl FnOnce(ChildStdout) -> F,
     ) -> Result<(ExitStatus, T)> {
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(unavailable("Git observation deadline elapsed"));
         }
         let child = if allow_helpers {
@@ -2080,7 +2021,7 @@ impl GitProbe {
     async fn capture_git_child<T, F: Future<Output = Result<T>>>(
         mut child: OwnedChild,
         input: &[u8],
-        deadline: Instant,
+        deadline: Option<Instant>,
         read_stdout: impl FnOnce(ChildStdout) -> F,
     ) -> Result<(ExitStatus, T)> {
         let result = {
@@ -2112,7 +2053,12 @@ impl GitProbe {
                     read_stdout(stdout),
                     bounded_read(stderr, STDERR_BYTES),
                     write,
-                    child.wait(),
+                    async {
+                        match deadline {
+                            Some(_) => child.wait().await,
+                            None => wait_git_read(&mut child).await,
+                        }
+                    },
                 )?;
                 // Optional filters may swallow a denied child spawn and return
                 // success. Never turn their diagnostics into a successful poll.
@@ -2124,7 +2070,12 @@ impl GitProbe {
                 }
                 Ok::<_, Error>((status, stdout))
             };
-            timeout_at(deadline, capture).await
+            match deadline {
+                Some(at) => timeout_at(at, capture)
+                    .await
+                    .unwrap_or_else(|_| Err(unavailable("Git observation timed out"))),
+                None => capture.await,
+            }
         };
         // On timeout/cap/error, stop only this owned family and bound cleanup.
         // wait() remains leader-only; Windows separately confirms its Job empty.
@@ -2148,7 +2099,42 @@ impl GitProbe {
                 "Git family cleanup is unconfirmed",
             ));
         }
-        result.map_err(|_| unavailable("Git observation timed out"))?
+        result
+    }
+}
+
+// A failed observation never proves a stall. Keep waiting on the owned child
+// and retry acquisition so a temporary custody gap cannot disable monitoring.
+async fn wait_git_read(child: &mut OwnedChild) -> Result<ExitStatus> {
+    use eliot_plugin::process_activity::{
+        ProcessActivitySnapshot, StallDetector, StallObservation,
+    };
+
+    const SAMPLE: Duration = Duration::from_secs(2);
+    const QUIET: Duration = Duration::from_secs(30);
+    let mut detector = StallDetector::new(SAMPLE * 3);
+    loop {
+        tokio::select! {
+            biased;
+            status = child.wait() => return status,
+            _ = tokio::time::sleep_until(Instant::now() + SAMPLE) => {}
+        }
+        let activity = match child.observer() {
+            Ok(observer) => tokio::task::spawn_blocking(move || {
+                observer.snapshot("git", crate::common::now_ms())?;
+                Ok::<_, Error>(observer.activity_snapshot())
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(ProcessActivitySnapshot::UNKNOWN),
+            Err(_) => ProcessActivitySnapshot::UNKNOWN,
+        };
+        if detector.observe(std::time::Instant::now(), 0, activity, QUIET)
+            == StallObservation::Stalled
+        {
+            return Err(unavailable("Git read stopped making progress"));
+        }
     }
 }
 
@@ -2682,17 +2668,12 @@ fn dirty_worktree_digest(
     root: &Path,
     dirty: &[GitPathStatus],
     staged_index: &BTreeMap<String, Vec<String>>,
-    deadline: Instant,
 ) -> std::result::Result<(String, BTreeMap<String, u64>), &'static str> {
     // No file-count or byte caps: every dirty path is folded into the
     // digest in bounded memory, so large workspaces stay verifiable.
-    // Only the shared observation deadline can interrupt the walk.
     let mut hasher = Sha256::new();
     let mut untracked_lines = BTreeMap::new();
     for entry in dirty {
-        if Instant::now() >= deadline {
-            return Err("deadline_elapsed");
-        }
         hash_dirty_entry(&mut hasher, entry);
         if let Some(identity) = staged_index.get(&entry.path) {
             hash_digest_part(&mut hasher, b"index");
@@ -2700,7 +2681,7 @@ fn dirty_worktree_digest(
                 hash_digest_part(&mut hasher, part.as_bytes());
             }
         }
-        match read_path_digest(root, &entry.path, deadline)? {
+        match read_path_digest(root, &entry.path)? {
             PathContent::Link(target) => {
                 hash_digest_part(&mut hasher, b"symlink");
                 hash_digest_part(&mut hasher, target.to_string_lossy().as_bytes());
@@ -2747,7 +2728,6 @@ pub(crate) struct FileContentDigest {
 pub(crate) fn read_path_digest(
     root: &Path,
     path: &str,
-    deadline: Instant,
 ) -> std::result::Result<PathContent, &'static str> {
     let mut current = root.to_path_buf();
     let parts: Vec<&str> = path.split('/').collect();
@@ -2783,9 +2763,6 @@ pub(crate) fn read_path_digest(
         let mut binary = false;
         let mut last = 0_u8;
         loop {
-            if Instant::now() >= deadline {
-                return Err("deadline_elapsed");
-            }
             let read = file.read(&mut chunk).map_err(|_| "unavailable")?;
             if read == 0 {
                 break;

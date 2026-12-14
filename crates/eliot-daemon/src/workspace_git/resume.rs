@@ -1,14 +1,11 @@
 //! Verify retained and detached checkouts against prior identity and reflog evidence.
 
 use super::create::unknown_workspace_readback;
-use super::repository::{
-    METADATA_BYTES, READ_TIME, Repository, Subject, WorkspaceGit, path_text, problem,
-};
+use super::repository::{METADATA_BYTES, Repository, Subject, WorkspaceGit, path_text, problem};
 use crate::git_monitor::reject_links;
 use eliot_core::api::is_git_oid;
 use eliot_core::{Error, ErrorCode, Result, WorkspaceCreationOutcome, WorkspacePreparation};
 use std::{collections::BTreeSet, fs, io::Read};
-use tokio::time::Instant;
 
 struct CheckoutReflogEntry {
     from: String,
@@ -233,8 +230,7 @@ impl WorkspaceGit {
         F: std::future::Future<Output = Result<Vec<eliot_store::NativeBranchSwitchCandidate>>>,
     {
         let readback = async {
-            let deadline = Instant::now() + READ_TIME;
-            let subject = self.subject_inner(preparation, deadline, true).await?;
+            let subject = self.subject_inner(preparation, None, true).await?;
             if subject.branch.is_none() {
                 let prior_identity = prior_ready_head_identity(preparation).ok_or_else(|| {
                     problem(
@@ -249,7 +245,6 @@ impl WorkspaceGit {
                         &prior_identity,
                         prior_detached_drift(preparation).as_ref(),
                         &lookup,
-                        deadline,
                     )
                     .await;
             }
@@ -292,7 +287,7 @@ impl WorkspaceGit {
                                 ),
                             )
                         })?;
-                    self.verify_checkout_reflog(&subject.target, prior_drift, deadline).await?;
+                    self.verify_checkout_reflog(&subject.target, prior_drift).await?;
                     let mut retained = prior_drift.clone();
                     retained.prior_generation_branch = Some(prior_branch.clone());
                     Some(retained)
@@ -306,7 +301,7 @@ impl WorkspaceGit {
                         ),
                     )
                 };
-                let checkouts = self.checkout_reflog(&subject.target, deadline).await?;
+                let checkouts = self.checkout_reflog(&subject.target).await?;
                 let prior_generation = preparation.target_generation.saturating_sub(1);
                 let prior_start = preparation.outcome.as_ref()
                     .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str());
@@ -396,7 +391,7 @@ impl WorkspaceGit {
                 drift
             };
             if branch_drift.is_some() {
-                self.require_workspace_clean(&subject, deadline, true)
+                self.require_workspace_clean(&subject, None, true)
                     .await
                     .map_err(|mut error| {
                         error.message = format!(
@@ -407,7 +402,7 @@ impl WorkspaceGit {
                         error
                     })?;
             }
-            self.confirm_subject_mode(preparation, &subject, deadline, true)
+            self.confirm_subject_mode(preparation, &subject, None, true)
                 .await?;
             Ok::<_, Error>(WorkspaceCreationOutcome::Verified {
                 repo_path: path_text(&subject.source.root)?,
@@ -430,7 +425,6 @@ impl WorkspaceGit {
         prior: &eliot_core::WorkspaceHeadIdentity,
         prior_proof: Option<&eliot_core::WorkspaceDetachedDrift>,
         lookup: &F,
-        deadline: Instant,
     ) -> Result<WorkspaceCreationOutcome>
     where
         F: Fn(String, i64) -> Fut,
@@ -461,13 +455,8 @@ impl WorkspaceGit {
         let proof = if let (eliot_core::WorkspaceHeadIdentity::Detached { head }, Some(proof)) =
             (prior, prior_proof)
         {
-            self.verify_detached_checkout_reflog(
-                &subject.target,
-                proof,
-                &proof.reflog_to,
-                deadline,
-            )
-            .await?;
+            self.verify_detached_checkout_reflog(&subject.target, proof, &proof.reflog_to)
+                .await?;
             if head != target_head {
                 let start = preparation
                     .outcome
@@ -479,18 +468,12 @@ impl WorkspaceGit {
                             "prior detached generation has no start-bound commit evidence",
                         )
                     })?;
-                self.verify_detached_commit_chain(
-                    &subject.target,
-                    start,
-                    head,
-                    target_head,
-                    deadline,
-                )
-                .await?;
+                self.verify_detached_commit_chain(&subject.target, start, head, target_head)
+                    .await?;
             }
             proof.clone()
         } else {
-            let checkouts = self.checkout_reflog(&subject.target, deadline).await?;
+            let checkouts = self.checkout_reflog(&subject.target).await?;
             let prior_generation = preparation.target_generation.saturating_sub(1);
             let prior_start = preparation
                 .outcome
@@ -515,7 +498,6 @@ impl WorkspaceGit {
                     start,
                     checkout_head,
                     target_head,
-                    deadline,
                 )
                 .await?;
             }
@@ -633,7 +615,7 @@ impl WorkspaceGit {
             })?
         };
 
-        self.require_workspace_clean(subject, deadline, true)
+        self.require_workspace_clean(subject, None, true)
             .await
             .map_err(|mut error| {
                 error.message = format!(
@@ -643,7 +625,7 @@ impl WorkspaceGit {
                 .into();
                 error
             })?;
-        self.confirm_subject_mode(preparation, subject, deadline, true)
+        self.confirm_subject_mode(preparation, subject, None, true)
             .await?;
         Ok(WorkspaceCreationOutcome::VerifiedDetached {
             repo_path: path_text(&subject.source.root)?,
@@ -660,9 +642,8 @@ impl WorkspaceGit {
         worktree: &Repository,
         proof: &eliot_core::WorkspaceDetachedDrift,
         head: &str,
-        deadline: Instant,
     ) -> Result<()> {
-        let checkouts = self.checkout_reflog(worktree, deadline).await?;
+        let checkouts = self.checkout_reflog(worktree).await?;
         let valid = if let Some(entry) = checkouts.first() {
             let owner_valid = if let Some(git_checkout) = &proof.git_checkout {
                 entry.at_ms == git_checkout.at_ms
@@ -705,7 +686,6 @@ impl WorkspaceGit {
         start: &str,
         prior: &str,
         head: &str,
-        deadline: Instant,
     ) -> Result<()> {
         const MAX_HEAD_REFLOG_BYTES: u64 = 4 * 1024 * 1024;
         const MAX_COMMITS: usize = 32;
@@ -768,7 +748,7 @@ impl WorkspaceGit {
         }
         let mut args = vec!["rev-list", "--parents", "--no-walk=unsorted"];
         args.extend(chain.iter().map(|(oid, _)| oid.as_str()));
-        let parents = self.read(&worktree.root, &args, deadline).await?;
+        let parents = self.read(&worktree.root, &args, None).await?;
         let parents = std::str::from_utf8(&parents).map_err(|_| invalid())?;
         let mut seen = BTreeSet::new();
         for line in parents.lines() {
@@ -792,9 +772,8 @@ impl WorkspaceGit {
         &self,
         worktree: &Repository,
         drift: &eliot_core::WorkspaceBranchDrift,
-        deadline: Instant,
     ) -> Result<()> {
-        let checkouts = self.checkout_reflog(worktree, deadline).await?;
+        let checkouts = self.checkout_reflog(worktree).await?;
         let prior_branch = drift.native_from_branch.as_deref().unwrap_or("");
         let observed_branch = &drift.observed_branch;
         let valid = if let Some(entry) = checkouts
@@ -830,11 +809,7 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn checkout_reflog(
-        &self,
-        worktree: &Repository,
-        deadline: Instant,
-    ) -> Result<Vec<CheckoutReflogEntry>> {
+    async fn checkout_reflog(&self, worktree: &Repository) -> Result<Vec<CheckoutReflogEntry>> {
         let output = self
             .read(
                 &worktree.root,
@@ -847,7 +822,7 @@ impl WorkspaceGit {
                     "32",
                     "HEAD",
                 ],
-                deadline,
+                None,
             )
             .await?;
         let text = std::str::from_utf8(&output).map_err(|_| {
