@@ -1869,7 +1869,7 @@ why = "Git probes serve monitor, checkout, integration and cleanup. Checkpoint r
 src = "checked"
 edits = [
   { stage = 3, what = "Reuse exact Git worktree/diff evidence for the Task result and detector. Verify the Task F definition and keep legacy project and Agent Git observation.", refs = ["crates/eliot-daemon/src/git_monitor.rs:203", "crates/eliot-daemon/src/git_monitor.rs:747", "crates/eliot-daemon/src/git_monitor.rs:2461", "crates/eliot-daemon/src/git_monitor.rs:2695"], symbols = ["dirty_worktree_digest", "work_fingerprint_from_parts"] },
-  { stage = 4, what = "Reuse the GitProbe runner for integration reads with explicit repository and deadlines. Existing worktree reads also serve monitor and patch digest. Keep checkpoint_restore_write on its existing callers until the Stage 12 checkpoint migration.", refs = ["crates/eliot-daemon/src/git_monitor.rs:123", "crates/eliot-daemon/src/git_monitor.rs:173", "crates/eliot-daemon/src/git_monitor.rs:1437", "crates/eliot-daemon/src/workspace_git.rs:71", "crates/eliot-daemon/src/git_integration.rs:108"], symbols = ["GitProbe", "checkpoint_restore_write"] },
+  { stage = 4, what = "Reuse the GitProbe runner for integration reads with explicit repository and deadlines. Existing worktree reads also serve monitor and patch digest. Keep checkpoint_restore_write on its existing callers until the Stage 12 checkpoint migration.", refs = ["crates/eliot-daemon/src/git_monitor.rs:123", "crates/eliot-daemon/src/git_monitor.rs:173", "crates/eliot-daemon/src/git_monitor.rs:1437", "crates/eliot-daemon/src/workspace_git/repository.rs:18", "crates/eliot-daemon/src/git_integration.rs:108"], symbols = ["GitProbe", "checkpoint_restore_write"] },
   { stage = 12, what = "Remove the per-turn reset writer and its custody helpers. Keep stop-time WIP and the existing serialized, authorized Git effect path.", refs = ["crates/eliot-daemon/src/git_monitor.rs:1521", "crates/eliot-daemon/src/git_monitor.rs:1527", "crates/eliot-daemon/src/git_monitor.rs:1537"], symbols = ["crate::work_truth::CheckpointRestoreWriter", "CheckpointRestoreWriter::spawn", "CheckpointRestoreWriter::close"] },
   { stage = 12, what = "Preserve Git index grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/git_monitor.rs:2377"], symbols = ["BTreeMap::entry"] },
   { stage = 12, what = "P7b3: only explicit private maintenance enables the Git threshold, with two-week object expiry and no detach. Ordinary Git commands retain auto-maintenance suppression.", refs = ["crates/eliot-daemon/src/git_monitor.rs:1507-1521", "crates/eliot-daemon/src/git_monitor.rs:1997-2025"] },
@@ -2909,7 +2909,7 @@ stage = 8
 why = "The ordinary Agent committed-fact handler queues context at context_notes.rs:199 and :242-279."
 src = "checked"
 edits = [{ stage = 8, what = "Preserve ordinary Agent edit context and historical note delivery.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:199", "crates/eliot-daemon/src/router/context_notes.rs:242", "crates/eliot-daemon/src/router/context_notes.rs:270", "crates/eliot-daemon/src/router/context_notes.rs:274"], symbols = ["Router::note_committed_fact"] }, { stage = 9, what = "Use the writer for context note admission, expiry and settlement, with committed facts for eligibility reads.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:119", "crates/eliot-daemon/src/router/context_notes.rs:126", "crates/eliot-daemon/src/router/context_notes.rs:162", "crates/eliot-daemon/src/router/context_notes.rs:190", "crates/eliot-daemon/src/router/context_notes.rs:230", "crates/eliot-daemon/src/router/context_notes.rs:238", "crates/eliot-daemon/src/router/context_notes.rs:251", "crates/eliot-daemon/src/router/context_notes.rs:267", "crates/eliot-daemon/src/router/context_notes.rs:310", "crates/eliot-daemon/src/router/context_notes.rs:347-348", "crates/eliot-daemon/src/router/context_notes.rs:390", "crates/eliot-daemon/src/router/context_notes.rs:450", "crates/eliot-daemon/src/router/context_notes.rs:518", "crates/eliot-daemon/src/router/context_notes.rs:567"], symbols = ["run_context_notes", "expire_next_input_contexts", "note_committed_fact", "deliver_git_base_notice", "queue_fact_note_with_id", "selected_task_text_for_card", "queue_resume_task_card"] },
-  { stage = 12, what = "P9h: preserve the cursor and original identity through bounded Git-notice retry, capped by the original ID window and retained Event. Distinguish ref/HEAD/containment errors from proven stale/no-op, including swallowed bool/Option errors. Read committed same-thread mail before rebuilding; never change a possibly admitted same-ID payload. Persist a local Owner notify before checkpointing terminal refusal or the missing seq range after a retention gap. Reuse current delivery and gap handling, with no second outbox.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:31-93", "crates/eliot-daemon/src/router/context_notes.rs:131-176", "crates/eliot-daemon/src/router/context_notes.rs:264-425", "crates/eliot-daemon/src/workspace_git/readback.rs:692-728", "crates/eliot-store/src/context/facts.rs:7-28", "crates/eliot-store/src/git.rs:140-148", "crates/eliot-store/src/git.rs:1273-1291", "crates/eliot-store/src/retention.rs:920-970", "crates/eliot-store/src/lib.rs:9954-9982"] },
+  { stage = 12, what = "P9h: preserve the cursor and original identity through bounded Git-notice retry, capped by the original ID window and retained Event. Distinguish ref/HEAD/containment errors from proven stale/no-op, including swallowed bool/Option errors. Read committed same-thread mail before rebuilding; never change a possibly admitted same-ID payload. Persist a local Owner notify before checkpointing terminal refusal or the missing seq range after a retention gap. Reuse current delivery and gap handling, with no second outbox.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:31-93", "crates/eliot-daemon/src/router/context_notes.rs:131-176", "crates/eliot-daemon/src/router/context_notes.rs:264-425", "crates/eliot-daemon/src/workspace_git/readback.rs:718-768", "crates/eliot-store/src/context/facts.rs:7-28", "crates/eliot-store/src/git.rs:140-148", "crates/eliot-store/src/git.rs:1273-1291", "crates/eliot-store/src/retention.rs:920-970", "crates/eliot-store/src/lib.rs:9954-9982"] },
 ]
 
 [[entry]]
@@ -3838,11 +3838,11 @@ path = "crates/eliot-daemon/src/workspace_git.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Reuse exact checkout creation and removal preflight with repository, path and ref readback."
-why = "The Workspace owner issues guarded local Git effects. Fresh remote publication proof has a separate source."
+take = "Keep the Workspace Git module declarations and re-exports."
+why = "Existing callers share the same entry points for checkout identity, readback and guarded worktree effects."
 src = "checked"
 edits = [
-  { stage = 4, what = "Use the Workspace owner's exact common-dir, path, refs, creation/removal preflight and readback for the integration checkout. Existing Agent and Task worktree callers retain their per-operation Git fences.", refs = ["crates/eliot-daemon/src/workspace_git.rs:165", "crates/eliot-daemon/src/workspace_git.rs:490", "crates/eliot-daemon/src/workspace_git.rs:727", "crates/eliot-daemon/src/workspace_git.rs:1255", "crates/eliot-daemon/src/workspace_git.rs:1547", "crates/eliot-daemon/src/workspaces.rs:567"], symbols = ["WorkspaceGit", "WorkspaceGit::prepare_create", "WorkspaceGit::prepare_remove"] },
+  { stage = 4, what = "Use the Workspace owner's exact common-dir, path, refs, creation/removal preflight and readback for the integration checkout. Existing Agent and Task worktree callers retain their per-operation Git fences.", refs = ["crates/eliot-daemon/src/workspace_git/repository.rs:198", "crates/eliot-daemon/src/workspace_git/create.rs:269", "crates/eliot-daemon/src/workspace_git/cleanup.rs:204", "crates/eliot-daemon/src/workspace_git/removal.rs:120", "crates/eliot-daemon/src/workspace_git/removal.rs:750", "crates/eliot-daemon/src/workspaces.rs:567"], symbols = ["WorkspaceGit", "WorkspaceGit::prepare_create", "WorkspaceGit::prepare_remove"] },
 ]
 
 [[entry]]
@@ -3852,6 +3852,15 @@ stage = 12
 target = "operations.md"
 take = "Keep the branch and archive ref proof, detached-worktree guard, exact Git transaction and readback."
 why = "Workspace Git owns the bound local Git commands shared by Router and stand cleanup."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/cleanup.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Screen worktree contents, tagged caches and archived WIP before removal."
+why = "Cleanup must account for tracked and untracked changes before allowing deletion."
 src = "checked"
 
 [[entry]]
@@ -3868,6 +3877,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/workspace_git/create.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Freeze worktree inputs and prepare creation, verification and rollback."
+why = "The manager owns execution of the prepared Git commands."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/workspace_git/readback.rs"
 fate = "keep"
 stage = 4
@@ -3876,10 +3894,46 @@ take = "Keep exact checkout identity and local-ref readback for monitoring and d
 why = "Local tracking refs and Pending/Fallback observations cannot establish authoritative remote push outcomes."
 src = "checked"
 edits = [
-  { stage = 4, what = "Keep DiffCheckout exact identity checks for Candidate inputs and the existing monitor and diff callers. origin_default reads a local tracking ref; authoritative push settlement comes from the frozen endpoint in the Git transport.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:419", "crates/eliot-daemon/src/workspace_git/readback.rs:435", "crates/eliot-daemon/src/workspace_git/readback.rs:514", "crates/eliot-daemon/src/workspace_git/readback.rs:587", "crates/eliot-daemon/src/workspace_git/readback.rs:701", "crates/eliot-daemon/src/monitor.rs:1499", "crates/eliot-daemon/src/monitor/patch_reads.rs:8"], symbols = ["DiffCheckout", "DiffCheckout::origin_default", "WorkspaceGit::refresh_project_readbacks"] },
-  { stage = 12, what = "Preserve Git readback path grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:105", "crates/eliot-daemon/src/workspace_git/readback.rs:708", "crates/eliot-daemon/src/workspace_git/readback.rs:967", "crates/eliot-daemon/src/workspace_git/readback.rs:1370"], symbols = ["BTreeMap::entry"] },
-  { stage = 12, what = "P9h: preserve Git read errors for notice callers instead of flattening HEAD/head failures to false or base-reference failures to None. Keep proven mismatch and absent dependency distinct, and retain the current monitor/diff callers.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:692-728", "crates/eliot-daemon/src/router/context_notes.rs:31-93"] },
+  { stage = 4, what = "Keep DiffCheckout exact identity checks for Candidate inputs and the existing monitor and diff callers. origin_default reads a local tracking ref; authoritative push settlement comes from the frozen endpoint in the Git transport.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:478", "crates/eliot-daemon/src/workspace_git/readback.rs:494", "crates/eliot-daemon/src/workspace_git/readback.rs:640", "crates/eliot-daemon/src/workspace_git/readback.rs:770", "crates/eliot-daemon/src/workspace_git/readback.rs:884", "crates/eliot-daemon/src/monitor.rs:1499", "crates/eliot-daemon/src/monitor/patch_reads.rs:8"], symbols = ["DiffCheckout", "DiffCheckout::origin_default", "WorkspaceGit::refresh_project_readbacks"] },
+  { stage = 12, what = "Preserve Git readback path grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:143", "crates/eliot-daemon/src/workspace_git/readback.rs:892", "crates/eliot-daemon/src/workspace_git/readback.rs:1151", "crates/eliot-daemon/src/workspace_git/readback/watch.rs:243"], symbols = ["BTreeMap::entry"] },
+  { stage = 12, what = "P9h: preserve Git read errors for notice callers instead of flattening HEAD/head failures to false or base-reference failures to None. Keep proven mismatch and absent dependency distinct, and retain the current monitor/diff callers.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:718-768", "crates/eliot-daemon/src/router/context_notes.rs:31-93"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/readback/watch.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Watch checkout roots and Git metadata for changes to registered bindings."
+why = "Invalidation wakes readback and cannot certify identity by itself."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/removal.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Prepare worktree removal and retirement commands and read back their outcomes."
+why = "Removal must preserve history and verify the exact registration and branch."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/repository.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Resolve canonical repositories, worktree registrations, paths and refs."
+why = "Creation, resume and removal share the same identity checks and bounded Git reads."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/resume.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Verify retained checkouts, branch switches and detached history on resume."
+why = "Checkout evidence must agree with the previous recorded identity."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspaces.rs"
