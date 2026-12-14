@@ -425,6 +425,16 @@ pub(super) fn verify_publication_target(
         stale("Publication project registration is unavailable")
             .with_where("publication.target.registration")
     })?;
+    if project.id == transport.repository
+        && transport.registration_revision < project.revision
+        && crate::projects::publication_revision(conn, project_id)?
+            .is_none_or(|since| transport.registration_revision < since)
+    {
+        return Err(
+            stale("The registered publication target changed before sending")
+                .with_where("publication.admission.registration"),
+        );
+    }
     let git = project.git.as_ref();
     let publication = git
         .and_then(|git| git.publication.as_ref())
@@ -434,7 +444,8 @@ pub(super) fn verify_publication_target(
         })?;
     let hardened = publication.hardened.as_ref();
     if project.id != transport.repository
-        || project.revision != transport.registration_revision
+        || transport.registration_revision > project.revision
+        || transport.remote != "origin"
         || project.checkout != transport.canonical_checkout
         || project.repo_common_dir != transport.common_dir
         || transport.source_ref != "refs/heads/main"

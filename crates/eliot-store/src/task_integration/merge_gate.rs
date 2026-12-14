@@ -18,7 +18,8 @@ const INVALIDATED_GATES: &str = "SELECT s.id FROM integration_steps s
         OR json_extract(t.gate_wait,'$.workflow_rev') IS NOT
             (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
         OR json_extract(t.gate_wait,'$.policy_rev') IS NOT COALESCE(t.policy_rev,0)
-        OR json_extract(t.gate_wait,'$.subject.registration_rev') IS NOT p.revision)";
+        OR (json_extract(t.gate_wait,'$.subject.registration_rev')
+            BETWEEN COALESCE(p.publication_since,p.revision) AND p.revision) IS NOT TRUE)";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct MergeGate {

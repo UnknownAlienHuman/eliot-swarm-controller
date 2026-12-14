@@ -18,6 +18,31 @@ pub struct ProjectRegistrationInput {
     pub actions: Vec<String>,
 }
 
+impl ProjectRegistrationInput {
+    /// Only the selected origin and its publication authority participate in
+    /// Task admission. Keep the full revision fence for other Project commands.
+    pub fn matches_publication(&self, registered: &core::api::ProjectRegistrationView) -> bool {
+        fn authority(git: Option<&core::api::ProjectGitView>) -> Option<impl Eq + '_> {
+            let git = git?;
+            let policy = git.publication.as_ref()?;
+            Some((
+                policy.remotes.get("origin"),
+                policy.task_publication,
+                policy.github_cli.as_ref().filter(|_| {
+                    policy.hardened.is_some()
+                        || policy.task_publication != core::api::TaskPublicationMode::Main
+                }),
+                &policy.hardened,
+                git.credential_helper.filter(|_| policy.hardened.is_none()),
+            ))
+        }
+        self.id == registered.id
+            && self.checkout == registered.checkout
+            && self.repo_common_dir == registered.repo_common_dir
+            && authority(self.git.as_ref()) == authority(registered.git.as_ref())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectCommandBinding {
@@ -1282,6 +1307,9 @@ fn upsert_project_registration_tx(
     tx: &Transaction<'_>,
     input: &ProjectRegistrationInput,
 ) -> Result<core::api::ProjectRegistrationView> {
+    // NULL starts a new interval at the autoincrement revision, including
+    // on first registration, removal and re-addition, or upgrade.
+    let mut publication_since = None;
     if let Some(existing) = load_project_registration(tx, &input.id)? {
         if existing.checkout == input.checkout
             && existing.repo_common_dir == input.repo_common_dir
@@ -1290,6 +1318,9 @@ fn upsert_project_registration_tx(
             && existing.actions == input.actions
         {
             return Ok(existing);
+        }
+        if input.matches_publication(&existing) {
+            publication_since = publication_revision(tx, &input.id)?;
         }
         let changed = tx
             .execute(
@@ -1309,8 +1340,8 @@ fn upsert_project_registration_tx(
     let git = input.git.as_ref().map(encode_json).transpose()?;
     tx.execute(
         "INSERT INTO project_registrations(
-             id, checkout, repo_common_dir, profiles, actions, git
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             id, checkout, repo_common_dir, profiles, actions, git, publication_since
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             input.id,
             input.checkout,
@@ -1318,6 +1349,7 @@ fn upsert_project_registration_tx(
             profiles,
             actions,
             git,
+            publication_since,
         ],
     )
     .map_err(sql_error!())?;
@@ -1327,6 +1359,17 @@ fn upsert_project_registration_tx(
             "upserted project registration disappeared",
         )
     })
+}
+
+pub(super) fn publication_revision(connection: &Connection, id: &str) -> Result<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT COALESCE(publication_since,revision) FROM project_registrations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())
 }
 
 fn project_registration_ids_tx(connection: &Connection) -> Result<Vec<String>> {

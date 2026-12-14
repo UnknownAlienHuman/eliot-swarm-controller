@@ -485,8 +485,20 @@ impl Router {
         if hinted.is_some_and(|hinted| hinted != candidate) {
             return Ok(PublicationExit::RecheckHead);
         }
+        let Some(registration) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", project)?
+        else {
+            return Ok(PublicationExit::RecheckHead);
+        };
+        if registration.repo_common_dir != repository {
+            return Ok(PublicationExit::RecheckHead);
+        }
         match self
-            .prepare_publication(&candidate, project, repository, wake_ticket, &shutdown)
+            .prepare_publication(&candidate, &registration, wake_ticket, &shutdown)
             .await
         {
             Ok(Some(step)) => {
@@ -495,8 +507,13 @@ impl Router {
             }
             Ok(None) => Ok(PublicationExit::RecheckHead),
             Err(error) => {
-                self.record_preflight_error(task, Some(&candidate), wake_ticket, &error)
-                    .await
+                self.record_preflight_error(
+                    task,
+                    Some((&candidate, registration.revision)),
+                    wake_ticket,
+                    &error,
+                )
+                .await
             }
         }
     }
@@ -504,7 +521,7 @@ impl Router {
     async fn record_preflight_error(
         &self,
         task: &str,
-        candidate: Option<&TaskPublicationCandidate>,
+        attempted: Option<(&TaskPublicationCandidate, i64)>,
         ticket: Option<i64>,
         error: &Error,
     ) -> Result<PublicationExit> {
@@ -515,7 +532,7 @@ impl Router {
             .await
             .wait_for_publication_preflight(
                 task,
-                candidate,
+                attempted,
                 ticket,
                 publication_wait_reason(error),
                 now_ms(),
@@ -531,35 +548,17 @@ impl Router {
     async fn prepare_publication(
         &self,
         candidate: &TaskPublicationCandidate,
-        project: &str,
-        repository: &str,
+        registration: &eliot_core::api::ProjectRegistrationView,
         wake_ticket: Option<i64>,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<Option<TaskIntegrationStep>> {
-        let registration = {
-            let store = self.inner.store.lock().await;
-            let registration = store
-                .get_project_registration("owner", project)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
-                        .with_where("publication.target.registration")
-                })?;
-            if registration.repo_common_dir != repository {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "Publication Project changed repository before preflight",
-                )
-                .with_where("publication.target.registration"));
-            }
-            registration
-        };
-        crate::project_registration::verify_project_registration(
+        crate::project_registration::verify_publication_registration(
             &self.inner.data_root,
-            &registration,
+            registration,
         )
         .await
         .map_err(|error| error.with_where("publication.target.registration"))?;
-        let transport = task_publication::freeze(&registration, &candidate.base).await?;
+        let transport = task_publication::freeze(registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
         if publication_stopping(shutdown) {
@@ -818,7 +817,7 @@ impl Router {
                 })?;
             (registration, definition, frozen_check_inputs)
         };
-        crate::project_registration::verify_project_registration(
+        crate::project_registration::verify_publication_registration(
             &self.inner.data_root,
             &registration,
         )
@@ -984,7 +983,10 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let events = if remote {
             store.wait_for_integration_origin(&step.id, reason, now_ms())?
-        } else if location == Some("publication.admission.workflow") {
+        } else if matches!(
+            location,
+            Some("publication.admission.workflow" | "publication.admission.registration")
+        ) {
             // Retire the unsent step. The queued head will refresh stale
             // evidence or rebuild just the eligible prefix if membership changed.
             store.requalify_unpublished_integration(&step.id, "queued", now_ms())?
@@ -1097,6 +1099,7 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
 fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
         Some("publication.admission.workflow") => "integration_workflow_changed",
+        Some("publication.admission.registration") => "integration_registration_changed",
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
         }

@@ -204,6 +204,11 @@ pub(crate) fn task_owner_wait_on(
     if eliot_core::TaskExecutionState::publication_verdict(reason) {
         let summary = task_summary(conn, task)?;
         if summary.held_reason.as_deref() == Some(reason) {
+            if Store::pending_publication_recheck_on(conn, task)?.is_some() {
+                wait.owner_action = None;
+                wait.next_step = "Swarm will recheck publication automatically against the current workflow and target.".into();
+                return Ok(wait);
+            }
             let action = wait.owner_action.take().unwrap_or_default();
             wait.owner_action = Some(format!(
                 "{action} After correction run `swarm task resume --task-id {task} --expected-rev {}` to recheck the Candidate. If its result or evidence is missing, resume returns the Task to an executor.",
@@ -212,7 +217,7 @@ pub(crate) fn task_owner_wait_on(
             wait.next_step = if reason == "integration_unexpected" {
                 "Only this Task is held. Resume revalidates publication before any send."
             } else {
-                "Only this Task is held. A workflow or project registration change triggers fresh admission."
+                "Swarm retries admission automatically when the workflow or publication settings change."
             }.into();
         }
     } else if reason == "infra:cloud_import" {

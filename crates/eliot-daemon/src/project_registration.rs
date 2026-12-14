@@ -114,6 +114,34 @@ pub(crate) async fn verify_project_registration(
     data_root: &Path,
     registration: &ProjectRegistrationView,
 ) -> Result<()> {
+    let current = current_registration(data_root, registration).await?;
+    if current != project_registration_snapshot(registration) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "project registration or approved authority changed",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_publication_registration(
+    data_root: &Path,
+    registration: &ProjectRegistrationView,
+) -> Result<()> {
+    let current = current_registration(data_root, registration).await?;
+    if !current.matches_publication(registration) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "project publication authority changed",
+        ));
+    }
+    Ok(())
+}
+
+async fn current_registration(
+    data_root: &Path,
+    registration: &ProjectRegistrationView,
+) -> Result<ProjectRegistrationInput> {
     registration.validate()?;
     let project = config::load_project_registration_config(data_root)?
         .into_iter()
@@ -124,14 +152,7 @@ pub(crate) async fn verify_project_registration(
                 "project registration is no longer approved",
             )
         })?;
-    let current = resolve_registration(&WorkspaceGit::new()?, &project).await?;
-    if current != project_registration_snapshot(registration) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration or approved authority changed",
-        ));
-    }
-    Ok(())
+    resolve_registration(&WorkspaceGit::new()?, &project).await
 }
 
 fn validate_project_git_endpoints(git: Option<&ProjectGitView>) -> Result<()> {

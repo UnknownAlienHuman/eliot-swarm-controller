@@ -777,6 +777,27 @@ fn settle_forge(
                 Ok(_) => "push_main",
                 Err(error)
                     if error.failure_where.as_deref()
+                        == Some("publication.admission.registration") =>
+                {
+                    // Readback has settled this effect. Keep its receipt and
+                    // qualify the next publication against the new authority.
+                    settlement::apply_publication_outcome_tx(
+                        tx,
+                        &state,
+                        IntegrationTaskOutcome::Rebased { review: false },
+                        now,
+                    )?;
+                    events.push(integration_event(
+                        tx,
+                        task,
+                        &step.id,
+                        "task.integration_requalification_required",
+                        now,
+                    )?);
+                    return Ok((events, None));
+                }
+                Err(error)
+                    if error.failure_where.as_deref()
                         == Some("publication.target.registration") =>
                 {
                     events.push(block_task_tx(

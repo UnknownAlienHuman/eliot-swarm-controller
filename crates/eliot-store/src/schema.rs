@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = LEGACY_PROJECT_CHECK_EVIDENCE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_REGISTRATION_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -102,6 +102,7 @@ const TASK_MAIL_VERSION: i64 = 209;
 const WORKSPACE_VERSION: i64 = 210;
 const PUBLICATION_GATE_VERSION: i64 = 211;
 const LEGACY_PROJECT_CHECK_EVIDENCE_VERSION: i64 = 212;
+const PUBLICATION_REGISTRATION_VERSION: i64 = 213;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -572,6 +573,10 @@ impl Store {
              CREATE INDEX project_check_obligations_pending
                  ON project_check_obligations(completion_seq)
                  WHERE state='not_started';",
+        );
+        migrate!(PUBLICATION_REGISTRATION_VERSION =>
+            "ALTER TABLE project_registrations ADD COLUMN publication_since INTEGER
+                 CHECK (publication_since BETWEEN 1 AND revision);",
         );
         Ok(())
     }
