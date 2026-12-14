@@ -15,6 +15,9 @@ struct TaskQueue {
     reconciling: HashMap<String, bool>,
     // Only a dispatch for this same Task can unblock its pending work.
     waiting: HashSet<String>,
+    // Each no-op is fenced at its own post-dispatch Store snapshot.
+    suppressed: HashMap<String, HashMap<DispatchKey, i64>>,
+    changed_waits: HashSet<String>,
     exits: HashMap<String, Vec<Recovery>>,
 }
 
@@ -29,6 +32,20 @@ struct Wakes {
 }
 
 impl TaskQueue {
+    fn task_event(&mut self, task: &str, seq: i64) {
+        if let Some(rows) = self.suppressed.get_mut(task) {
+            let before = rows.len();
+            rows.retain(|_, through| *through >= seq);
+            if rows.len() != before {
+                self.changed_waits.insert(task.to_owned());
+            }
+            if rows.is_empty() {
+                self.suppressed.remove(task);
+            }
+        }
+        self.wake(task);
+    }
+
     fn wake(&mut self, key: &str) {
         self.deferred.remove(key);
         self.ready.insert(key.to_owned());
@@ -51,7 +68,7 @@ impl TaskQueue {
                         || event.kind.starts_with("project.")
                         || event.kind.starts_with("workflow.");
                     if let Some(key) = task_event_key(&event) {
-                        self.wake(key);
+                        self.task_event(key, event.seq);
                         if terminal_task_event(&event) || event.kind == "task.stop_confirmed" {
                             wakes.children.insert(key.to_owned());
                         }
@@ -180,9 +197,17 @@ impl Router {
                 let router = self.clone();
                 let bus = bus.clone();
                 let task = key.clone();
+                let skipped = queue
+                    .suppressed
+                    .get(&key)
+                    .map(|rows| rows.keys().cloned().collect())
+                    .unwrap_or_default();
                 queue.reconciling.insert(key.clone(), false);
-                let worker = reconciles
-                    .spawn(async move { router.reconcile_task(&task, busy.is_none(), &bus).await });
+                let worker = reconciles.spawn(async move {
+                    router
+                        .reconcile_task(&task, busy.is_none(), skipped, &bus)
+                        .await
+                });
                 claims.insert(worker.id(), (key, busy));
             }
 
@@ -270,31 +295,84 @@ impl Router {
                         if queue.waiting.remove(&task) || queue.reconciling.contains_key(&task) {
                             queue.ready.insert(task.clone());
                         }
-                        match result {
-                            Ok(progress) => match dispatch {
-                                TaskDispatch::Analysis => wakes.check_intents.push(task),
-                                TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(_) => wakes.check_results.push(task),
-                                TaskDispatch::InfraProbe => {}
-                                TaskDispatch::Cleanup(_) if !progress => { queue.deferred.insert(task); }
-                                _ => { queue.ready.insert(task); }
-                            },
-                            Err(error) => {
-                                if let TaskDispatch::Runtime(scope, _) = dispatch {
-                                    if let Err(error) = self.defer_task_intent(
-                                        &scope, TaskIntentWork::Readback, "task.dispatch_blocked", &error,
-                                    ).await {
-                                        self.defer_task_reconcile(&task, &error, &mut queue.deferred).await?;
-                                    }
-                                } else {
-                                    self.defer_task_reconcile(&task, &error, &mut queue.deferred).await?;
-                                }
-                            }
-                        }
+                        self.finish_task_dispatch(&mut queue, &mut wakes, task, dispatch, result).await?;
                         completed = workers.try_join_next_with_id();
                     }
                 }
             }
         }
+    }
+
+    async fn finish_task_dispatch(
+        &self,
+        queue: &mut TaskQueue,
+        wakes: &mut Wakes,
+        task: String,
+        dispatch: TaskDispatch,
+        result: Result<bool>,
+    ) -> Result<()> {
+        if let Err(error) = &result
+            && let TaskDispatch::Runtime(scope, ..) = &dispatch
+            && let Err(error) = self
+                .defer_task_intent(
+                    scope,
+                    TaskIntentWork::Readback,
+                    "task.dispatch_blocked",
+                    error,
+                )
+                .await
+        {
+            self.defer_task_reconcile(&task, &error, &mut queue.deferred)
+                .await?;
+        }
+        // Read back after settlement. The snapshot fence prevents an older
+        // buffered wake (including the worker's own events) from rearming it.
+        let key = task.clone();
+        let prior = dispatch.clone();
+        let readback = self
+            .read_snapshot(move |store| {
+                let current = TaskDispatch::select(store, &key, true, &[], Some(prior.key()))?;
+                (current.as_ref() == Some(&prior))
+                    .then(|| store.high_water())
+                    .transpose()
+            })
+            .await;
+        match readback {
+            Ok(Some(through)) => {
+                queue
+                    .suppressed
+                    .entry(task.clone())
+                    .or_default()
+                    .insert(dispatch.key(), through);
+                queue.changed_waits.insert(task.clone());
+                queue.wake(&task);
+            }
+            Err(error) => {
+                self.defer_task_reconcile(&task, &error, &mut queue.deferred)
+                    .await?
+            }
+            Ok(None) => match result {
+                Ok(progress) => match dispatch {
+                    TaskDispatch::Analysis(_) => wakes.check_intents.push(task),
+                    TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(..) => {
+                        wakes.check_results.push(task)
+                    }
+                    TaskDispatch::InfraProbe(_) => {}
+                    TaskDispatch::Cleanup(..) if !progress => {
+                        queue.deferred.insert(task);
+                    }
+                    _ => {
+                        queue.ready.insert(task);
+                    }
+                },
+                Err(_) if matches!(dispatch, TaskDispatch::Runtime(..)) => {}
+                Err(error) => {
+                    self.defer_task_reconcile(&task, &error, &mut queue.deferred)
+                        .await?
+                }
+            },
+        }
+        Ok(())
     }
 
     async fn recover_task_starts(
@@ -367,12 +445,47 @@ impl Router {
             let (store, _) = self.flush_task_controls(store).await;
             store.ensure_committed_reads()?;
             queue.deferred.clear();
+            for task in store.task_dispatch_wait_keys()? {
+                if let Some(rows) = queue.suppressed.get(&task) {
+                    if let Some(after) = rows.values().min()
+                        && let Some(seq) = store.task_dispatch_wake_after(&task, *after)?
+                    {
+                        queue.task_event(&task, seq);
+                    }
+                } else {
+                    // A fresh controller rebuilds its transient guard from work.
+                    queue.changed_waits.insert(task.clone());
+                    queue.wake(&task);
+                }
+            }
+        }
+        for task in queue.changed_waits.drain() {
+            let mut rows: Vec<_> = queue
+                .suppressed
+                .get(&task)
+                .into_iter()
+                .flat_map(|rows| rows.keys().map(|(kind, id)| (*kind, id.as_str())))
+                .collect();
+            rows.sort_unstable();
+            self.inner
+                .store
+                .lock()
+                .await
+                .sync_task_dispatch_wait(&task, &rows, now_ms())?;
         }
         // Read all wake keys in one snapshot after the journal barrier.
         let readers = self.inner.projection_readers.clone();
         let mut excluded = queue.deferred.clone();
         excluded.extend(queue.reconciling.keys().cloned());
         excluded.extend(queue.ready.iter().cloned());
+        let suppressed: Vec<_> = queue
+            .suppressed
+            .iter()
+            .flat_map(|(task, rows)| {
+                rows.keys()
+                    .map(|(kind, id)| (task.clone(), *kind, id.clone()))
+            })
+            .collect();
         let (keys, parents, next, in_flight) = tokio::task::spawn_blocking(move || {
             readers.read(|store| {
                 let now = now_ms();
@@ -403,7 +516,8 @@ impl Router {
                         parents.push(parent);
                     }
                 }
-                let (due, next) = store.task_controller_deadlines(now, &in_flight, &excluded)?;
+                let (due, next) =
+                    store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
                 keys.extend(due);
                 Ok((keys, parents, next, in_flight))
             })
@@ -425,20 +539,22 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
         match work {
-            TaskDispatch::Runtime(scope, _) => self
+            TaskDispatch::Runtime(scope, ..) => self
                 .dispatch_task_intent(&scope, shutdown)
                 .await
                 .map(|_| true),
-            TaskDispatch::CloudPoll(scope) => self
+            TaskDispatch::CloudPoll(scope, ..) => self
                 .poll_cloud_runtime(&scope, shutdown)
                 .await
                 .map(|_| true),
-            TaskDispatch::Result => self.drive_task_result(task, shutdown).await.map(|_| true),
-            TaskDispatch::Analysis => self.claim_task_analyst(task, shutdown).await.map(|_| true),
-            TaskDispatch::Cleanup(scope) => {
+            TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await.map(|_| true),
+            TaskDispatch::Analysis(_) => {
+                self.claim_task_analyst(task, shutdown).await.map(|_| true)
+            }
+            TaskDispatch::Cleanup(scope, ..) => {
                 workspaces.cleanup_task_workspace(&scope, shutdown).await
             }
-            TaskDispatch::InfraProbe => workspaces
+            TaskDispatch::InfraProbe(_) => workspaces
                 .probe_task_infra(task, shutdown)
                 .await
                 .map(|_| false),

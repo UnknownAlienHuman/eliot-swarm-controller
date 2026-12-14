@@ -559,6 +559,7 @@ fn project_task_scoped_waits(
            AND a.closed_at IS NULL
          LEFT JOIN tasks t ON (
            m.thread='task-review-route:' || t.id AND t.status='review'
+           OR m.thread='task-dispatch:' || t.id
            OR m.thread='task-dependency:' || t.id AND t.pending_edit_id IS NOT NULL
          )
          WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL

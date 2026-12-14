@@ -1385,9 +1385,8 @@ impl Router {
         } else if let Some(submission) = submission {
             let observation = match self.observe_task_done(&submission).await {
                 Ok(observation) => observation,
-                // Returning from a successful Result dispatch requeues the Task.
-                // Leave done_seq untouched and reload the scoped submission on
-                // that pass, even if no further progress event arrives.
+                // Leave done_seq untouched. The controller surfaces an unchanged
+                // submission and rechecks it on the next Task event.
                 Err(error) if error.code.is_transient() => return Ok(()),
                 Err(error) => TaskDoneObservation::Rejected {
                     detail: self.safe_task_check_error(&error),

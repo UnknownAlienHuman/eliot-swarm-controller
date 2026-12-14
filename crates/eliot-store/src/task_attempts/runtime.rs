@@ -36,7 +36,7 @@ pub(super) const TASK_CLAIM_EXPIRATIONS: &str = "
 
 pub(super) const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
-          SELECT i.scope_json, i.task_id, i.op_id, i.created_at,
+          SELECT i.scope_json, i.task_id, i.op_id, i.created_at, i.kind, i.state,
                  NOT (i.kind='start' AND i.state='planned') AS control,
                  COALESCE(CASE WHEN json_valid(i.reason)
                      THEN json_extract(i.reason,'$.wait.retry_at_ms') END, CASE

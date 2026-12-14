@@ -2,6 +2,61 @@
 use super::*;
 
 impl Store {
+    pub fn sync_task_dispatch_wait(
+        &mut self,
+        task: &str,
+        rows: &[(&str, &str)],
+        now: i64,
+    ) -> Result<()> {
+        let wait = (!rows.is_empty()).then(|| core::api::OwnerWait {
+            reason: format!(
+                "Task {task} dispatched without effect: {}",
+                rows.iter()
+                    .map(|(kind, id)| format!("kind={kind} op_id={id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            next_step: "Swarm will recheck these operations on the next Store event for this Task."
+                .to_owned(),
+            next_at_ms: None,
+            owner_action: None,
+        });
+        self.task_write(|tx| {
+            crate::coordination::sync_owner_wait_tx(
+                tx,
+                &format!("task-dispatch:{task}"),
+                wait.as_ref(),
+                now,
+            )
+        })
+    }
+
+    pub fn task_dispatch_wait_keys(&self) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut statement = db!(self.connection.prepare_cached(
+            "SELECT substr(thread,length('task-dispatch:')+1) FROM messages
+             WHERE recipient=0 AND owner_wait_closed_at IS NULL AND thread GLOB 'task-dispatch:*'"
+        ));
+        let rows = db!(statement.query_map([], |row| row.get(0)));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+    }
+
+    // Recover a missed keyed wake after broadcast lag. A configuration
+    // rebuild or a Store event for another Task cannot release a dispatch.
+    pub fn task_dispatch_wake_after(&self, task: &str, after: i64) -> Result<Option<i64>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE seq>?1
+             AND (kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*')
+             AND COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
+                          json_extract(data,'$.start.task'))=?2",
+                params![after, task],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
     /// Rebuild the controller's queue from committed facts, including pending
     /// work with a future deadline. Shared wakes only need the ready set.
     pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
@@ -62,6 +117,7 @@ impl Store {
         now: i64,
         in_flight: &std::collections::HashMap<String, bool>,
         queued_or_deferred: &std::collections::HashSet<String>,
+        suppressed: &[(String, &str, String)],
     ) -> Result<(Vec<String>, Option<i64>)> {
         self.ensure_committed_reads()?;
         let mut statement = self.connection.prepare_cached(
@@ -78,6 +134,10 @@ impl Store {
                       AND json_extract(r.receipt,'$.task.rev')=t.rev
                          AND t.id NOT IN (SELECT key FROM json_each(?2))
                 ),
+                skipped AS (
+                    SELECT json_extract(value,'$[0]') AS task_id,json_extract(value,'$[1]') AS kind,
+                           json_extract(value,'$[2]') AS op_id FROM json_each(?5)
+                ),
                 deadlines AS (
                     SELECT task_id,deadline FROM ({TASK_CLAIM_EXPIRATIONS})
                     UNION ALL SELECT task_id,json_extract(blocker,'$.retry_at_ms') FROM claim_waits
@@ -89,16 +149,22 @@ impl Store {
                       WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
                         AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
                      UNION ALL SELECT task_id,deadline FROM dispatch WHERE
-                       control OR task_id NOT IN (SELECT key FROM json_each(?2))
+                       (control OR task_id NOT IN (SELECT key FROM json_each(?2)))
+                       AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='runtime')
                     UNION ALL SELECT task_id,deadline FROM infra_probes WHERE closed AND deadline IS NOT NULL
                        AND task_id NOT IN (SELECT key FROM json_each(?2))
+                       AND (task_id,json_extract(scope_json,'$.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='infra_probe')
                     UNION ALL SELECT task_id,deadline FROM local_infra_retries
                        WHERE task_id NOT IN (SELECT key FROM json_each(?2))
                     UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK}
                        AND t.id NOT IN (SELECT key FROM json_each(?2))
+                       AND (t.id,rr.op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
                     UNION ALL SELECT task_id,deadline FROM ({}) WHERE task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
+                       AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='steer')
                     UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})
                       WHERE task_id NOT IN (SELECT key FROM json_each(?2))
+                      AND (task_id,COALESCE(id,json_extract(scope_json,'$.op_id'))) NOT IN
+                          (SELECT task_id,op_id FROM skipped WHERE kind='cleanup')
                 )
                 SELECT task_id,MIN(deadline) AS due_at FROM deadlines
                 WHERE task_id NOT IN (SELECT value FROM json_each(?4))
@@ -109,7 +175,8 @@ impl Store {
                 now,
                 encode_runtime_json(in_flight)?,
                 Option::<&str>::None,
-                encode_runtime_json(queued_or_deferred)?
+                encode_runtime_json(queued_or_deferred)?,
+                encode_runtime_json(&suppressed)?
             ])
             .map_err(sql_error!())?;
         let mut due = Vec::new();

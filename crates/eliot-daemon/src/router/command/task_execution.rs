@@ -56,14 +56,16 @@ impl From<Error> for TaskStartInputError {
     }
 }
 
-#[derive(Clone)]
+type DispatchKey = (&'static str, String);
+
+#[derive(Clone, PartialEq, Eq)]
 enum TaskDispatch {
-    Runtime(CommandScope, bool),
-    CloudPoll(CommandScope),
-    Result,
-    Analysis,
-    Cleanup(CommandScope),
-    InfraProbe,
+    Runtime(CommandScope, bool, TaskIntentKind, TaskDispatchState),
+    CloudPoll(CommandScope, eliot_store::RemoteProviderStateClass, i64),
+    Result(String, String),
+    Analysis(String),
+    Cleanup(CommandScope, String, Option<String>),
+    InfraProbe(CommandScope),
     Steer(TaskDetectorSteer),
 }
 
@@ -71,13 +73,99 @@ impl TaskDispatch {
     fn control(&self) -> bool {
         matches!(
             self,
-            Self::Runtime(_, true) | Self::CloudPoll(_) | Self::Steer(_)
+            Self::Runtime(_, true, ..) | Self::CloudPoll(..) | Self::Steer(_)
         )
     }
 
     fn owns_runtime(&self) -> bool {
         // Serialize Runtime operations for a Task independently of its checks or cleanup.
         self.control() || matches!(self, Self::Runtime(..))
+    }
+
+    fn key(&self) -> DispatchKey {
+        let (kind, id) = match self {
+            Self::Runtime(scope, ..) => ("runtime", &scope.op_id),
+            Self::CloudPoll(scope, ..) => ("cloud_poll", &scope.op_id),
+            Self::Result(id, _) => ("result", id),
+            Self::Analysis(id) => ("analysis", id),
+            Self::Cleanup(_, id, _) => ("cleanup", id),
+            Self::InfraProbe(scope) => ("infra_probe", &scope.op_id),
+            Self::Steer(steer) => ("steer", &steer.op_id),
+        };
+        (kind, id.clone())
+    }
+
+    // Readback targets the dispatched row even if a higher priority row
+    // appeared during IO. Selection skips individual rows before LIMIT.
+    fn select(
+        store: &eliot_store::Store,
+        task: &str,
+        admit: bool,
+        skipped: &[DispatchKey],
+        only: Option<DispatchKey>,
+    ) -> Result<Option<Self>> {
+        let now = now_ms();
+        let wants = |kind| only.as_ref().is_none_or(|key| key.0 == kind);
+        let accept = |kind, id: &str| {
+            only.as_ref().is_none_or(|key| key.1 == id)
+                && !skipped.iter().any(|key| key.0 == kind && key.1 == id)
+        };
+        let mut intent = None;
+        if wants("runtime") {
+            intent = store
+                .task_runtime_dispatch(task, now, |id| accept("runtime", id))?
+                .map(|(scope, control, kind, state)| Self::Runtime(scope, control, kind, state));
+            if intent.as_ref().is_some_and(Self::control) {
+                return Ok(intent);
+            }
+        }
+        if wants("cloud_poll")
+            && let Some(runtime) =
+                store.next_remote_task_runtime(task, now, |id| accept("cloud_poll", id))?
+        {
+            return Ok(Some(Self::CloudPoll(
+                runtime.scope,
+                runtime.state_class,
+                runtime.poll_cursor,
+            )));
+        }
+        if admit {
+            if wants("cleanup")
+                && let Some((scope, id, state)) =
+                    store.due_task_cleanup(task, now, |id| accept("cleanup", id))?
+            {
+                return Ok(Some(Self::Cleanup(scope, id, state)));
+            }
+            if intent.is_some() {
+                return Ok(intent);
+            }
+            if wants("result")
+                && let Some((id, state)) = store.task_result_dispatch(task, now)?
+                && accept("result", &id)
+            {
+                return Ok(Some(Self::Result(id, state)));
+            }
+            if wants("analysis")
+                && let Some(subject) = store.task_analysis_subject(task)?
+                && accept("analysis", &subject.packet_digest)
+            {
+                return Ok(Some(Self::Analysis(subject.packet_digest)));
+            }
+        }
+        if wants("steer")
+            && let Some(steer) =
+                store.next_task_detector_steer(task, now, |id| accept("steer", id))?
+        {
+            return Ok(Some(Self::Steer(steer)));
+        }
+        if admit
+            && wants("infra_probe")
+            && let Some(probe) = store.due_task_infra_probe(task, now)?
+            && accept("infra_probe", &probe.scope.op_id)
+        {
+            return Ok(Some(Self::InfraProbe(probe.scope)));
+        }
+        Ok(None)
     }
 }
 
@@ -86,6 +174,7 @@ impl Router {
         &self,
         task_id: &str,
         admit: bool,
+        skipped: Vec<DispatchKey>,
         bus: &Bus,
     ) -> Result<Option<TaskDispatch>> {
         {
@@ -97,11 +186,13 @@ impl Router {
                     .task_control_journal
                     .failed
                     .load(Ordering::Relaxed)
-                    && let Some((scope, true)) =
-                        store.next_task_runtime_intent(task_id, now_ms())?
+                    && let Some((scope, true, kind, state)) =
+                        store.task_runtime_dispatch(task_id, now_ms(), |id| {
+                            !skipped.iter().any(|key| key.0 == "runtime" && key.1 == id)
+                        })?
                     && emergency_task_stop(&store, &scope)?.is_some()
                 {
-                    return Ok(Some(TaskDispatch::Runtime(scope, true)));
+                    return Ok(Some(TaskDispatch::Runtime(scope, true, kind, state)));
                 }
                 return Err(error);
             }
@@ -128,39 +219,8 @@ impl Router {
         // Selecting work is a projection. The dispatchers recheck admission
         // and custody on the writer before performing an effect.
         let task = task_id.to_owned();
-        self.read_snapshot(move |store| {
-            let task_id = task.as_str();
-            let now = now_ms();
-            let intent = store.next_task_runtime_intent(task_id, now)?;
-            if let Some((scope, true)) = intent {
-                return Ok(Some(TaskDispatch::Runtime(scope, true)));
-            }
-            if let Some(runtime) = store.next_remote_task_runtime(task_id, now)? {
-                return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
-            }
-            if admit {
-                if let Some(scope) = store.due_task_cleanup(task_id, now)? {
-                    return Ok(Some(TaskDispatch::Cleanup(scope)));
-                }
-                if let Some((scope, false)) = intent {
-                    return Ok(Some(TaskDispatch::Runtime(scope, false)));
-                }
-                if store.has_task_result_work(task_id, now)? {
-                    return Ok(Some(TaskDispatch::Result));
-                }
-                if store.task_analysis_subject(task_id)?.is_some() {
-                    return Ok(Some(TaskDispatch::Analysis));
-                }
-            }
-            if let Some(steer) = store.next_task_detector_steer(task_id, now)? {
-                return Ok(Some(TaskDispatch::Steer(steer)));
-            }
-            if admit && store.due_task_infra_probe(task_id, now)?.is_some() {
-                return Ok(Some(TaskDispatch::InfraProbe));
-            }
-            Ok(None)
-        })
-        .await
+        self.read_snapshot(move |store| TaskDispatch::select(store, &task, admit, &skipped, None))
+            .await
     }
 
     async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {

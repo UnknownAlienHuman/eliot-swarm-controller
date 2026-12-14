@@ -249,22 +249,26 @@ impl Store {
         &self,
         task_id: &str,
         now: i64,
+        accept: impl Fn(&str) -> bool,
     ) -> Result<Option<TaskRemoteRuntime>> {
         self.ensure_committed_reads()?;
-        let scope = self.connection.query_row(
-            &format!("SELECT scope_json FROM (
+        let mut query = db!(self.connection.prepare_cached(
+            &format!("SELECT scope_json,op_id FROM (
                 SELECT scope_json,next_poll_at_ms,op_id FROM task_remote_runtimes rr
                 WHERE ({REMOTE_PROVIDER_POLL}) AND swarm_task_id=?2 AND next_poll_at_ms<=?3
                 UNION ALL SELECT rr.scope_json,rr.next_poll_at_ms,rr.op_id {REMOTE_INPUT_TERMINAL_HOLD}
                 AND NOT ({REMOTE_PROVIDER_POLL}) AND t.id=?2 AND rr.next_poll_at_ms<=?3
              )
-             ORDER BY next_poll_at_ms,op_id LIMIT 1"),
-            params![TASK_REMOTE_INPUT_WAIT,task_id,now], |row| row.get::<_, String>(0),
-        ).optional().map_err(sql_error!())?;
-        let Some(scope) = scope else { return Ok(None) };
-        let scope: CommandScope = serde_json::from_value(decode_json(&scope)?)
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Remote scope is invalid"))?;
-        load_remote_runtime_on(&self.connection, &scope)
+             ORDER BY next_poll_at_ms,op_id")
+        ));
+        let mut rows = db!(query.query(params![TASK_REMOTE_INPUT_WAIT, task_id, now]));
+        while let Some(row) = db!(rows.next()) {
+            if accept(&db!(row.get::<_, String>(1))) {
+                let scope = decode_runtime_json(&db!(row.get::<_, String>(0)))?;
+                return load_remote_runtime_on(&self.connection, &scope);
+            }
+        }
+        Ok(None)
     }
 
     pub fn reconcile_remote_input_terminal(

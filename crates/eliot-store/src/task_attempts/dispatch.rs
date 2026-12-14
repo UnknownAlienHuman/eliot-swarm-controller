@@ -17,20 +17,35 @@ impl Store {
         task_id: &str,
         now: i64,
     ) -> Result<Option<(CommandScope, bool)>> {
+        Ok(self
+            .task_runtime_dispatch(task_id, now, |_| true)?
+            .map(|(scope, control, _, _)| (scope, control)))
+    }
+
+    pub fn task_runtime_dispatch(
+        &self,
+        task_id: &str,
+        now: i64,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Option<(CommandScope, bool, TaskIntentKind, TaskDispatchState)>> {
         self.ensure_committed_reads()?;
         let mut query = db!(self.connection.prepare_cached(&format!(
             "{TASK_RUNTIME_DISPATCH}
-                 SELECT scope_json,control FROM dispatch WHERE deadline<=?1
-                 ORDER BY control DESC,priority,deadline,created_at,op_id LIMIT 1",
+                 SELECT scope_json,control,kind,state,op_id FROM dispatch WHERE deadline<=?1
+                 ORDER BY control DESC,priority,deadline,created_at,op_id",
         )));
-        let dispatch = db!(query
-            .query_row(params![now, "{}", task_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })
-            .optional());
-        dispatch
-            .map(|(scope, control)| Ok((decode_runtime_json(&scope)?, control)))
-            .transpose()
+        let mut rows = db!(query.query(params![now, "{}", task_id]));
+        while let Some(row) = db!(rows.next()) {
+            if accept(&db!(row.get::<_, String>(4))) {
+                return Ok(Some((
+                    decode_runtime_json(&db!(row.get::<_, String>(0)))?,
+                    db!(row.get(1)),
+                    db!(read_runtime_enum_from_row(row, 2)),
+                    db!(read_runtime_enum_from_row(row, 3)),
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// The old exact turn must settle before a new definition can be sent.

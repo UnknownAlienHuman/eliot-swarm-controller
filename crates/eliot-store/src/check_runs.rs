@@ -460,6 +460,59 @@ impl Store {
         Ok(pending || read_local_secret_scan_retry_on(&self.connection, task)?.is_some())
     }
 
+    /// Identify the persisted operation and phase that would be selected by
+    /// the Result dispatcher. The discriminator changes when that dispatch
+    /// advances to another phase or check, allowing callers to detect a
+    /// dispatch that left the same durable state in place.
+    pub fn task_result_dispatch(&self, task: &str, now: i64) -> Result<Option<(String, String)>> {
+        self.ensure_committed_reads()?;
+        let remote = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?2");
+        let sql = format!(
+            "SELECT op_id,phase FROM (
+               SELECT r.id AS op_id,'stale_check:'||r.check_id||':'||r.status AS phase,0 AS priority,r.started_at AS sort
+                 {STALE_CHECK} AND t.id=?1
+               UNION ALL SELECT r.id,'local_scan_writer',1,r.started_at {LOCAL_SCAN_WRITER} AND r.task_id=?1
+               UNION ALL SELECT rr.op_id,'remote_import:'||rr.state_class,2,rr.next_poll_at_ms {remote} AND t.id=?1
+               UNION ALL SELECT r.id,'superseded_check_writer:'||r.check_id,3,r.started_at {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
+               UNION ALL SELECT json_extract(e.data,'$.scope.op_id'),'done_submission:'||e.seq,4,-e.seq
+                 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1
+               UNION ALL SELECT json_extract(t.result,'$.scope.op_id'),'ready_check',5,0 {READY_CHECK} AND t.id=?1
+             ) ORDER BY priority,sort,op_id LIMIT 1"
+        );
+        let candidate: Option<(String, String)> = db!(self
+            .connection
+            .query_row(&sql, params![task, now], |row| Ok((
+                row.get(0)?,
+                row.get(1)?
+            )))
+            .optional());
+        if let Some((op_id, phase)) = candidate {
+            if phase == "ready_check"
+                && let Some(work) = read_check_work(&self.connection, task)?
+            {
+                let phase = match work.step {
+                    TaskCheckStep::Run(run) => {
+                        return Ok(Some((
+                            run.id,
+                            format!(
+                                "check:{}:{}",
+                                run.check_id,
+                                if run.running { "running" } else { "queued" }
+                            ),
+                        )));
+                    }
+                    TaskCheckStep::Empty => "empty",
+                    TaskCheckStep::Rejected(_) => "rejected",
+                    TaskCheckStep::Missing(_) => "missing",
+                };
+                return Ok(Some((op_id, phase.to_owned())));
+            }
+            return Ok(Some((op_id, phase)));
+        }
+        Ok(read_local_secret_scan_retry_on(&self.connection, task)?
+            .map(|retry| (retry.id, "local_scan_retry".to_owned())))
+    }
+
     /// A queued or unarmed scanner in the restored SQLite image may have started
     /// after the backup cut. It needs the same quarantine as a replayed
     /// Owner admission, not another scanner launch.

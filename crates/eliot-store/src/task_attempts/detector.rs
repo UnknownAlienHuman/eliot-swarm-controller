@@ -56,7 +56,7 @@ pub enum TaskStopDecision {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TaskDetectorSteer {
     pub scope: CommandScope,
     pub op_id: String,
@@ -296,6 +296,7 @@ impl Store {
         &self,
         task: &str,
         now: i64,
+        accept: impl Fn(&str) -> bool,
     ) -> Result<Option<TaskDetectorSteer>> {
         self.ensure_committed_reads()?;
         let sql = format!(
@@ -305,19 +306,20 @@ impl Store {
              LEFT JOIN task_runtime_intents i ON i.op_id=COALESCE(input.source_runtime_id,input.op_id) AND i.kind='start'
                AND i.attempt_id=s.attempt_id
              WHERE s.task_id=?1 AND s.deadline<=?2
-             ORDER BY s.source_seq LIMIT 1",
+             ORDER BY s.source_seq",
             task_detector_steer_dispatch_sql()
         );
         let mut query = db!(self.connection.prepare_cached(&sql));
-        let steer = db!(query
-            .query_row(params![task, now], |row| Ok((
-                row.get::<_, String>(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                read_task_enum(row, 3)?,
-                row.get::<_, Option<String>>(4)?,
-            )))
-            .optional());
+        let mut rows = db!(query.query_map(params![task, now], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get(2)?,
+            read_task_enum(row, 3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))));
+        let steer = db!(rows
+            .find(|row| row.as_ref().is_ok_and(|r| accept(&r.1)) || row.is_err())
+            .transpose());
         let Some((raw, op_id, previous_turn_id, state, runtime)) = steer else {
             return Ok(None);
         };

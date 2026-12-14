@@ -106,24 +106,30 @@ impl TaskCleanupStep {
 }
 
 impl Store {
-    pub fn due_task_cleanup(&self, task: &str, now: i64) -> Result<Option<CommandScope>> {
+    pub fn due_task_cleanup(
+        &self,
+        task: &str,
+        now: i64,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Option<(CommandScope, String, Option<String>)>> {
         self.ensure_committed_reads()?;
         let mut due = db!(self.connection.prepare_cached(&format!(
-            "SELECT scope_json FROM ({TASK_WORKSPACE_CLEANUPS})
-             WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json LIMIT 1"
+            "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),state FROM ({TASK_WORKSPACE_CLEANUPS})
+             WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json"
         )));
-        let Some(raw) = db!(due
-            .query_row(params![task, now], |row| row.get::<_, String>(0))
-            .optional())
-        else {
-            return Ok(None);
-        };
-        let scope: CommandScope = decode_step(&raw)?;
-        scope.validate()?;
-        if scope.task != task {
-            return Err(cleanup_integrity());
+        let mut rows = db!(due.query(params![task, now]));
+        while let Some(row) = db!(rows.next()) {
+            let id: String = db!(row.get(1));
+            if accept(&id) {
+                let scope: CommandScope = decode_step(&db!(row.get::<_, String>(0)))?;
+                scope.validate()?;
+                if scope.task != task {
+                    return Err(cleanup_integrity());
+                }
+                return Ok(Some((scope, id, db!(row.get(2)))));
+            }
         }
-        Ok(Some(scope))
+        Ok(None)
     }
 
     /// Return only the journal key. Project the full active step from a
