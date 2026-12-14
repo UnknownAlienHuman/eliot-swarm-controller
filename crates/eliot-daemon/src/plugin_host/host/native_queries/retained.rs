@@ -125,6 +125,16 @@ impl PluginHost {
         agent: &eliot_core::Agent,
         query: SessionQuery,
     ) -> Result<SessionProof> {
+        let is_presence = query == SessionQuery::Presence;
+        let spawn = |registration, profile, environment, native_ref| async move {
+            let agent = agent.clone();
+            self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+                host.read_archive(profile, environment, native_ref, &agent, query, stop_rx)
+                    .await
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
+        };
         if HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
             .native_archive
             .is_none()
@@ -143,16 +153,21 @@ impl PluginHost {
                 "native session reference is invalid",
             ));
         }
+        if is_presence {
+            let environment = Value::Object(build_process_environment(&profile)?);
+            return start_presence_reader(
+                &self.state.readers,
+                &self.state.discovery_closed,
+                agent,
+                native_ref,
+                |registration| spawn(registration, profile, environment, native_ref.to_owned()),
+            )?
+            .await;
+        }
         let environment = Value::Object(build_process_environment(&profile)?);
         let registration = self.register_metadata_reader()?;
         let native_ref = native_ref.to_owned();
-        let agent = agent.clone();
-        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
-            host.read_archive(profile, environment, native_ref, &agent, query, stop_rx)
-                .await
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
+        spawn(registration, profile, environment, native_ref).await
     }
 
     async fn read_archive(
@@ -356,5 +371,184 @@ impl PluginHost {
         });
         self.close_metadata_reader(reader, &stop, result, "native.archive")
             .await
+    }
+}
+
+fn start_presence_reader<T>(
+    readers: &Mutex<HashMap<String, Reader>>,
+    closed: &std::sync::atomic::AtomicBool,
+    agent: &eliot_core::Agent,
+    reference: &str,
+    start: impl FnOnce(ReaderRegistration) -> T,
+) -> Result<T> {
+    // Failed starts may have no Agent binding. Use the scope and reference
+    // supplied by reconciliation, keeping embedded delimiters unambiguous.
+    let scope = agent.native_scope.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "missing native presence scope",
+        )
+    })?;
+    let binding = json!([agent.id, agent.generation, scope, reference]);
+    let id = format!("presence:{binding}");
+    let mut readers = readers.lock_recover();
+    if closed.load(Ordering::SeqCst) {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "discovery admission is closed",
+        ));
+    }
+    if let Some(reader) = readers.get(&id) {
+        let unknown =
+            *reader.done.borrow() == ReaderCleanup::Unknown || reader.done.has_changed().is_err();
+        return Err(if unknown {
+            Error::new(
+                ErrorCode::Unknown,
+                "native session presence reader cleanup is unconfirmed",
+            )
+        } else {
+            Error::new(
+                ErrorCode::Busy,
+                "native session already has a presence reader",
+            )
+        });
+    }
+    let (stop, stop_rx) = watch::channel(None);
+    let (done_tx, done) = watch::channel(ReaderCleanup::Pending);
+    readers.insert(
+        id.clone(),
+        Reader {
+            _launch_slot: None,
+            stop,
+            done,
+        },
+    );
+    drop(readers);
+    Ok(start((id, stop_rx, done_tx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct InertCatalogue {
+        readers: Mutex<HashMap<String, Reader>>,
+        closed: AtomicBool,
+    }
+
+    impl MetadataHost for Arc<InertCatalogue> {
+        fn readers(&self) -> &Mutex<HashMap<String, Reader>> {
+            &self.readers
+        }
+
+        fn admission_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+
+        fn launch_reader_slots(&self) -> Arc<tokio::sync::Semaphore> {
+            panic!("catalogue reads must not acquire launch slots")
+        }
+    }
+
+    impl ModelReader for Arc<InertCatalogue> {
+        fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
+            self.register_reader(None, None)
+        }
+
+        async fn read_model_catalogue(
+            &self,
+            request: ModelListParams,
+            stop: watch::Receiver<Option<Instant>>,
+        ) -> MetadataRead<ModelCatalogue> {
+            assert_eq!(request.part, ModelListPart::Models);
+            assert!(stop.borrow().is_none());
+            assert_eq!(metadata_reader_count(&self.readers), 2);
+            let reply = json!({"models": [{"id": "unrelated"}], "provenance": "canonical"});
+            MetadataRead {
+                result: ModelCatalogue::decode(reply, None),
+                cleanup: ReaderCleanup::Confirmed,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_presence_sweeps_keep_one_start_until_confirmed_close() {
+        let host = Arc::new(InertCatalogue::default());
+        let readers = &host.readers;
+        let closed = &host.closed;
+        let mut agent = eliot_core::Agent::new("a1", "project", "inert", "profile", 0);
+        agent.generation = 1;
+        agent.native_scope = Some("store".into());
+        // A failed start left the reference only on the artifact.
+        let starts = Cell::new(0);
+        let sweep = || {
+            start_presence_reader(readers, closed, &agent, "thread", |owner| {
+                starts.set(starts.get() + 1);
+                owner
+            })
+        };
+        let (id, _stop, done) = sweep().unwrap();
+        assert_eq!(sweep().unwrap_err().code, ErrorCode::Busy);
+        settle_metadata_reader(readers, &id, done.clone(), ReaderCleanup::Unknown);
+        for _ in 0..16 {
+            assert_eq!(sweep().unwrap_err().code, ErrorCode::Unknown);
+            assert_eq!(starts.get(), 1);
+            let retained = readers.lock_recover();
+            assert_eq!(retained.len(), 1);
+            assert!(retained[&id].done.same_channel(&done.subscribe()));
+        }
+
+        let catalogue = host
+            .read_models(
+                json!({"harness": eliot_core::api::harness::SUPPORTED_HARNESSES[0]}),
+                json!({}),
+                None,
+                Instant::now() + Duration::from_secs(1),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(catalogue.models.len(), 1);
+        assert_eq!(catalogue.models[0].id, "unrelated");
+        assert_eq!(metadata_reader_count(readers), 1);
+        assert!(
+            readers.lock_recover()[&id]
+                .done
+                .same_channel(&done.subscribe())
+        );
+        assert_eq!(sweep().unwrap_err().code, ErrorCode::Unknown);
+        assert_eq!(starts.get(), 1);
+
+        let mut other_store = agent.clone();
+        other_store.native_scope = Some("another store".into());
+        let mut later = agent.clone();
+        later.generation += 1;
+        for (subject, reference) in [
+            (&agent, "other"),
+            (&other_store, "thread"),
+            (&later, "thread"),
+        ] {
+            let (other, _, finished) =
+                start_presence_reader(readers, closed, subject, reference, |owner| owner).unwrap();
+            assert_eq!(metadata_reader_count(readers), 2);
+            settle_metadata_reader(readers, &other, finished, ReaderCleanup::Confirmed);
+            assert_eq!(sweep().unwrap_err().code, ErrorCode::Unknown);
+            assert_eq!(starts.get(), 1);
+        }
+
+        // Supply closure evidence for the original registration, never a timeout.
+        settle_metadata_reader(readers, &id, done, ReaderCleanup::Confirmed);
+        assert_eq!(metadata_reader_count(readers), 0);
+        let (next, _, finished) = sweep().unwrap();
+        assert_eq!(starts.get(), 2);
+        assert_eq!(next, id);
+        settle_metadata_reader(readers, &next, finished, ReaderCleanup::Confirmed);
+        assert_eq!(metadata_reader_count(readers), 0);
     }
 }

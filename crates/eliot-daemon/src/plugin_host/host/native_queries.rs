@@ -745,6 +745,16 @@ impl PluginHost {
             )
         })?
     }
+}
+
+trait ModelReader: MetadataHost {
+    fn register_metadata_reader(&self) -> Result<ReaderRegistration>;
+
+    fn read_model_catalogue(
+        &self,
+        request: ModelListParams,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> impl Future<Output = MetadataRead<ModelCatalogue>> + Send;
 
     async fn read_models(
         &self,
@@ -788,7 +798,9 @@ impl PluginHost {
             )
         })?
     }
+}
 
+impl PluginHost {
     /// Read-only native account quota for `harness.quota`. A dedicated
     /// metadata reader calls the harness's own `quota.read` with no session,
     /// no turn and no inference. Each adapter owns its native read and
@@ -1028,6 +1040,12 @@ impl PluginHost {
         })
         .await
     }
+}
+
+impl ModelReader for PluginHost {
+    fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
+        PluginHost::register_metadata_reader(self)
+    }
 
     async fn read_model_catalogue(
         &self,
@@ -1069,7 +1087,9 @@ impl PluginHost {
         }
         catalogue
     }
+}
 
+impl PluginHost {
     async fn read_model_catalogue_part(
         &self,
         request: ModelListParams,
@@ -1181,15 +1201,20 @@ impl PluginHost {
     fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
         self.register_reader(None, None)
     }
+}
+
+trait MetadataHost: Clone + Send + Sync + 'static {
+    fn readers(&self) -> &Mutex<HashMap<String, Reader>>;
+    fn admission_closed(&self) -> bool;
+    fn launch_reader_slots(&self) -> std::sync::Arc<tokio::sync::Semaphore>;
+    fn reader_finished(&self) {}
 
     // Admitted launches wait fairly before opening any metadata process. The
     // permit stays with the reader until confirmed custody closure; unknown
     // cleanup never frees capacity. Closing admission wakes all queued waiters.
     async fn wait_launch_reader(&self) -> Result<ReaderRegistration> {
         let slot = self
-            .state
-            .launch_reader_slots
-            .clone()
+            .launch_reader_slots()
             .acquire_owned()
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery admission is closed"))?;
@@ -1209,8 +1234,8 @@ impl PluginHost {
         };
         let (stop_tx, stop_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(ReaderCleanup::Pending);
-        let mut readers = self.state.readers.lock_recover();
-        if self.state.discovery_closed.load(Ordering::SeqCst) {
+        let mut readers = self.readers().lock_recover();
+        if self.admission_closed() {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "discovery admission is closed",
@@ -1244,7 +1269,7 @@ impl PluginHost {
         T: Send + 'static,
         F: Future<Output = MetadataRead<T>> + Send + 'static,
     {
-        let stop_tx = self.state.readers.lock_recover()[&id].stop.clone();
+        let stop_tx = self.readers().lock_recover()[&id].stop.clone();
         let host = self.clone();
         let (mut reply, response) = oneshot::channel();
         tokio::spawn(async move {
@@ -1275,10 +1300,30 @@ impl PluginHost {
         done: watch::Sender<ReaderCleanup>,
         cleanup: ReaderCleanup,
     ) {
-        settle_metadata_reader(&self.state.readers, id, done, cleanup);
-        signal_progress(&self.state);
+        settle_metadata_reader(self.readers(), id, done, cleanup);
+        self.reader_finished();
+    }
+}
+
+impl MetadataHost for PluginHost {
+    fn readers(&self) -> &Mutex<HashMap<String, Reader>> {
+        &self.state.readers
     }
 
+    fn admission_closed(&self) -> bool {
+        self.state.discovery_closed.load(Ordering::SeqCst)
+    }
+
+    fn launch_reader_slots(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        self.state.launch_reader_slots.clone()
+    }
+
+    fn reader_finished(&self) {
+        signal_progress(&self.state);
+    }
+}
+
+impl PluginHost {
     async fn read_profile_store(
         &self,
         params: ProfileStoreParams,
