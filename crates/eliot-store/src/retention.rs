@@ -1393,6 +1393,7 @@ pub(super) fn prune_write_select(db: &Connection, plans: &str) -> Result<String>
                {restore_pin}
                AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
                                AND c.state IN ('accepted','queued','dispatched','unknown'))
+               AND NOT (method='owner.decide.bulk' AND json_extract(result,'$.pending') IS 1)
                AND NOT (method='owner.decide' AND (
                    EXISTS (SELECT 1 FROM commands c WHERE c.id=json_extract(writes.result,'$.Action.id')
                            AND c.state IN ('accepted','queued','dispatched','unknown'))

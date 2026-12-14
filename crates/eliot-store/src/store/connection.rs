@@ -475,6 +475,9 @@ impl Store {
             .execute_batch(
                 "CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
                  WHERE method='var.set.pending';
+             CREATE INDEX IF NOT EXISTS pending_owner_batches ON writes(id)
+                 WHERE principal='owner' AND method='owner.decide.bulk'
+                 AND json_extract(result,'$.pending')=1;
              CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
                  WHERE length(id)=26 AND id<>upper(id);
              CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))

@@ -98,8 +98,6 @@ pub enum DecisionReceipt {
     Applied(eliot_core::api::OwnerBulkDecisionApplied),
     Refused(String),
     Unknown(String),
-    /// Store can still accept the exact ID, but cannot confirm an effect.
-    Recoverable(String),
     /// The ID is fenced. Its historical outcome is still unknown.
     Expired(String),
 }
@@ -109,7 +107,7 @@ impl DecisionReceipt {
         match self {
             Self::Applied(receipt) => receipt.pending,
             Self::Refused(_) | Self::Expired(_) => false,
-            Self::Unknown(_) | Self::Recoverable(_) => true,
+            Self::Unknown(_) => true,
         }
     }
 
@@ -132,15 +130,15 @@ impl DecisionReceipt {
             Err(error) => {
                 // A transport or decoding failure cannot prove that the daemon
                 // refused any individual item. Keep the original IDs for readback.
-                return if !followup
+                return if error.code == eliot_core::ErrorCode::IdExpired {
+                    Self::Expired(error.user_message())
+                } else if !followup
                     && crate::live::classify(&error.code) == crate::live::ErrorClass::Refused
                 {
                     Self::refused(&error.user_message(), false)
                 } else {
                     previous.unwrap_or_else(|| {
-                        Self::Unknown(
-                            "No confirmed response from Swarm. Read pending decisions.".into(),
-                        )
+                        Self::Unknown("Waiting for Swarm to confirm this decision.".into())
                     })
                 };
             }
@@ -176,10 +174,6 @@ impl DecisionReceipt {
         };
         match failure.code.as_str() {
             "id_expired" => Self::Expired(failure.message.clone()),
-            "recovery_available" => match previous {
-                Some(Self::Applied(receipt)) => Self::Applied(receipt),
-                _ => Self::Recoverable(failure.message.clone()),
-            },
             _ => Self::refused(&failure.message, failure.uncertain),
         }
     }

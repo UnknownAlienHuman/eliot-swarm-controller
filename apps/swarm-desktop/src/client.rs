@@ -969,6 +969,16 @@ pub async fn owner_decide_bulk(
     eliot_client::client_call_typed(data_dir, "owner.decide.bulk", request).await
 }
 
+/// Unfinished Owner decision batches, ordered by batch ID. Continue with the
+/// previous page's final ID until the daemon returns no batch.
+pub async fn owner_pending_decisions(
+    data_dir: &Path,
+    after: Option<String>,
+) -> Result<eliot_core::api::OwnerPendingDecisionsResponse> {
+    let request = eliot_core::api::OwnerPendingDecisionsRequest { after };
+    eliot_client::client_call_typed(data_dir, "owner.decide.pending", &request).await
+}
+
 /// One Owner assignment mutation: `project.assignment.claim` (a named
 /// manager at the revision shown), `.launch` (a manager on an approved
 /// profile) or `.release` (at the epoch shown). The same request (id

@@ -8,7 +8,7 @@ use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
 use eliot_core::api::{
     CommandWithoutDispatcherStatus, OwnerAction, OwnerDecideRequest, OwnerInboxItem,
-    OwnerInboxItemRef, OwnerInboxKind, SwarmLiveness,
+    OwnerInboxItemRef, OwnerInboxKind, OwnerPendingBatch, SwarmLiveness,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,18 @@ use std::{
 };
 
 const METHOD: &str = "owner.decide";
+const BATCH_METHOD: &str = "owner.decide.bulk";
+
+#[derive(Deserialize)]
+struct BatchBinding {
+    decisions: Vec<OwnerDecideRequest>,
+}
+
+fn batch_decisions(value: Value) -> Result<Vec<OwnerDecideRequest>> {
+    serde_json::from_value::<BatchBinding>(value)
+        .map(|binding| binding.decisions)
+        .map_err(|_| Error::new(ErrorCode::Corrupt, "invalid stored owner decision batch"))
+}
 
 /// The existing writes table binds the decision ID and its exact inner
 /// mutation ID. An admitted command replays through its own ordinary receipt.
@@ -658,22 +670,69 @@ impl Store {
         super::tasks::owner_task_receipt(&self.connection, id, action)
     }
 
-    /// Verify the ordered payload against the original batch reservation.
-    pub fn check_owner_decision_batch(&self, id: &str, payload: &Value, now: i64) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let Some((principal, method, digest, _)) = write_binding(&self.connection, id)? else {
-            return validate_external_call_id(&self.connection, id, now);
-        };
-        if principal != "owner"
-            || method != "owner.decide.bulk"
-            || digest != canonical::digest(payload)?
-        {
-            return Err(decision_id_conflict());
+    /// Bind before dispatch, including on a full retry that never reached us.
+    /// The original wire payload remains the digest input for recommended refs.
+    pub fn bind_owner_decision_batch(
+        &mut self,
+        id: &str,
+        payload: &Value,
+        decisions: &[OwnerDecideRequest],
+        now: i64,
+    ) -> Result<Vec<OwnerDecideRequest>> {
+        let binding = json!({"decisions":decisions, "pending":true});
+        let write = self.record_write(id, "owner", BATCH_METHOD, payload, &binding, now)?;
+        if write.result["bound"] == true {
+            self.upgrade_owner_batch(id, &binding)?;
+            return batch_decisions(binding);
         }
-        Ok(())
+        batch_decisions(write.result)
     }
 
-    /// Follow retained authority before checking age. None permits an explicit
+    pub fn owner_decision_batch(&self, id: &str, now: i64) -> Result<Vec<OwnerDecideRequest>> {
+        self.ensure_committed_reads()?;
+        let Some((principal, method, _, result)) = write_binding(&self.connection, id)? else {
+            validate_external_call_id(&self.connection, id, now)?;
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "owner decision batch not found",
+            ));
+        };
+        if principal != "owner" || method != BATCH_METHOD {
+            return Err(decision_id_conflict());
+        }
+        let value = decode_json(&result)?;
+        if value["bound"] == true {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "legacy batch needs its original choices",
+            ));
+        }
+        batch_decisions(value)
+    }
+
+    /// One bounded page. Do not send the Owner's inputs back to the desktop.
+    pub fn pending_owner_decision_batch(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Option<OwnerPendingBatch>> {
+        self.ensure_committed_reads()?;
+        let row: Option<(String, String)> = self.connection.query_row(
+            "SELECT id,result FROM writes WHERE principal='owner' AND method='owner.decide.bulk'
+             AND json_extract(result,'$.pending')=1 AND id>?1 ORDER BY id LIMIT 1",
+            [after.unwrap_or_default()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(sql_error!())?;
+        row.map(|(id, result)| {
+            let mut decisions = batch_decisions(decode_json(&result)?)?;
+            for decision in &mut decisions {
+                decision.args = None;
+            }
+            Ok(OwnerPendingBatch { id, decisions })
+        })
+        .transpose()
+    }
+
+    /// Follow retained authority before checking age. None permits an automatic
     /// same-ID retry through normal admission, never an inference of failure.
     pub fn read_owner_decision(
         &self,
@@ -717,11 +776,24 @@ impl Store {
                     if action.method == "command.submit" {
                         validate_external_call_id(&self.connection, &id, now)?;
                     } else if action.method == "auth.login" {
-                        // Sign-in has no mutation ID at the native boundary.
-                        return Err(Error::new(
-                            ErrorCode::Unknown,
-                            "Check the harness sign-in status.",
-                        ));
+                        // Native sign-in has no replay key. Observe the harness
+                        // in the bound action (the subject can be a Hold).
+                        let harness = action.args["harness"].as_str().ok_or_else(|| {
+                            Error::new(ErrorCode::Corrupt, "missing sign-in harness")
+                        })?;
+                        let state: Option<String> = self
+                            .connection
+                            .query_row(
+                                "SELECT CASE WHEN resolved THEN 'signed_in' ELSE phase END
+                             FROM harness_auth WHERE harness=?1",
+                                [harness],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(sql_error!())?;
+                        return Ok(Some(json!({"snoozed":false, "result":{
+                            "auth_state":state.as_deref().unwrap_or("unavailable")
+                        }})));
                     } else {
                         validate_id_age(&id, now)?;
                     }

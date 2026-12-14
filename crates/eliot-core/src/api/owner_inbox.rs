@@ -300,24 +300,16 @@ pub struct OwnerBulkDecideRequest {
     /// Exact choices and caller-retained IDs. Mutually exclusive with recommended item refs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<OwnerDecideRequest>,
-    /// Read retained decisions without admitting or dispatching any action.
+    /// Resume missing decisions from the binding. The batch ID alone suffices.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readback: bool,
-    /// Resume only this explicit decision ID. The full ordered snapshot stays bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recover: Option<String>,
 }
 
 impl OwnerBulkDecideRequest {
     pub fn validate(&self) -> Result<()> {
         crate::ids::validate_mutation_id(&self.id)?;
-        if let Some(id) = &self.recover
-            && (self.readback || !self.decisions.iter().any(|decision| decision.id == *id))
-        {
-            return Err(Error::invalid_field(
-                "recover",
-                "one submitted decision ID without readback",
-            ));
+        if self.readback && self.items.is_empty() && self.decisions.is_empty() {
+            return Ok(());
         }
         if !self.decisions.is_empty() {
             if !self.items.is_empty() || self.decisions.len() > MAX_BULK_OWNER_DECISIONS {
@@ -343,7 +335,7 @@ impl OwnerBulkDecideRequest {
             }
             return validate_batch_size(&self.decisions);
         }
-        if self.readback || self.items.is_empty() || self.items.len() > MAX_BULK_OWNER_DECISIONS {
+        if self.items.is_empty() || self.items.len() > MAX_BULK_OWNER_DECISIONS {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "owner decision batch must contain 1 to 100 item refs",
@@ -379,6 +371,24 @@ fn validate_batch_size(items: &impl Serialize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPendingDecisionsRequest {
+    pub after: Option<String>,
+}
+
+#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
+pub struct OwnerPendingDecisionsResponse {
+    pub batch: Option<OwnerPendingBatch>,
+}
+
+#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
+pub struct OwnerPendingBatch {
+    pub id: String,
+    /// Display only. The daemon keeps the original arguments for readback by ID.
+    pub decisions: Vec<OwnerDecideRequest>,
 }
 
 #[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]

@@ -18,7 +18,8 @@ use super::*;
 use crate::feed::DecisionReceipt;
 use eliot_core::api::{
     OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse,
-    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxResponse, ProfileCommandIssue,
+    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxResponse, OwnerPendingBatch,
+    ProfileCommandIssue,
     auth_login::{AuthLoginResponse, AuthLoginStatus},
 };
 
@@ -73,8 +74,7 @@ pub(super) enum InboxMsg {
         BatchOperation,
         Box<MutationResult<OwnerBulkDecideResponse>>,
     ),
-    RecoverBatch(String, String),
-    ReadPending,
+    PendingDiscovered(Fallible<Option<OwnerPendingBatch>>),
     ApproveSelectedTasks,
     /// A choice from an item's menu: its cursor and revision, a unit
     /// separator, the choice.
@@ -101,7 +101,6 @@ struct DecisionBatch {
 pub(super) enum BatchOperation {
     Submit,
     Read,
-    Recover(String),
 }
 
 pub(super) struct BulkPreview {
@@ -132,9 +131,7 @@ impl DecisionBatch {
             match outcome {
                 DecisionReceipt::Applied(_) => accepted += 1,
                 DecisionReceipt::Refused(_) => refused += 1,
-                DecisionReceipt::Unknown(_)
-                | DecisionReceipt::Recoverable(_)
-                | DecisionReceipt::Expired(_) => unknown += 1,
+                DecisionReceipt::Unknown(_) | DecisionReceipt::Expired(_) => unknown += 1,
             }
             let choice = choice_words(&decision.choice);
             let text = display_receipt(outcome).text;
@@ -159,14 +156,20 @@ fn display_receipt(receipt: &DecisionReceipt) -> Outcome {
         DecisionReceipt::Applied(receipt) => match receipt.outcome.as_str() {
             "suppressed_by_cancel" => "Accepted, then superseded by cancellation.",
             "snoozed" => "Snoozed for this revision.",
+            "auth_queued" => "Sign-in queued.",
+            "auth_claimed" => "The desktop is opening the sign-in window.",
+            "auth_open" => "Sign-in is open in the harness.",
+            "auth_signed_in" => "Harness is signed in.",
+            "auth_cooldown" => "Harness sign-in is cooling down.",
+            "auth_closed" => "Harness sign-in is closed.",
             _ if receipt.pending => "Accepted. Outcome pending.",
             "applied" => "Applied.",
             _ => "Accepted.",
         }
         .to_owned(),
-        DecisionReceipt::Unknown(text)
-        | DecisionReceipt::Recoverable(text)
-        | DecisionReceipt::Expired(text) => format!("Outcome unknown. {text}"),
+        DecisionReceipt::Unknown(text) | DecisionReceipt::Expired(text) => {
+            format!("Outcome unknown. {text}")
+        }
         DecisionReceipt::Refused(text) => format!("Refused. {text}"),
     };
     Outcome {
@@ -174,8 +177,6 @@ fn display_receipt(receipt: &DecisionReceipt) -> Outcome {
         error: !matches!(receipt, DecisionReceipt::Applied(_)),
     }
 }
-
-const MAX_TRACKED_BATCHES: usize = 16;
 
 #[derive(Default)]
 pub(super) struct InboxState {
@@ -188,6 +189,10 @@ pub(super) struct InboxState {
     after: Option<String>,
     page_read: feed::Refresh,
     sidebar_read: feed::Refresh,
+    pending_read: feed::Refresh,
+    pending_discovery_failed: bool,
+    restoring: Option<String>,
+    restored_results: Vec<String>,
     /// One mutation id per item revision and choice, kept after an
     /// uncertain outcome so choosing it again retries the same decision.
     ledger: MutationLedger,
@@ -229,13 +234,19 @@ impl InboxState {
     }
 
     pub(super) fn decision_summary(&self, task: Option<&str>) -> Option<String> {
-        self.batches
+        let mut summaries: Vec<String> = self
+            .batches
             .values()
             .rev()
             .chain(self.last_task.iter())
             .chain(self.last_bulk.iter())
-            .find(|batch| batch.task.as_deref() == task && !batch.outcomes.is_empty())
+            .filter(|batch| batch.task.as_deref() == task && !batch.outcomes.is_empty())
             .map(DecisionBatch::summary)
+            .collect();
+        if task.is_none() {
+            summaries.extend(self.restored_results.iter().cloned());
+        }
+        (!summaries.is_empty()).then(|| summaries.join("\n\n"))
     }
 
     fn item_outcome(&self, item: &OwnerInboxItem) -> Option<Outcome> {
@@ -716,6 +727,7 @@ impl DesktopApp {
             InboxMsg::Refresh => {
                 self.read_inbox(context);
                 self.read_inbox_counts(context);
+                self.read_pending_decisions(context);
             }
             InboxMsg::NextPage => {
                 if let Some(after) = self
@@ -770,13 +782,10 @@ impl DesktopApp {
             }
             InboxMsg::BulkSnooze => self.prepare_bulk(SNOOZE, context),
             InboxMsg::ApproveSelectedTasks => self.prepare_bulk("approve", context),
-            InboxMsg::ReadPending => self.read_pending_decisions(context),
             InboxMsg::BatchFinished(id, operation, result) => {
                 self.finish_decision_batch(&id, operation, *result, context)
             }
-            InboxMsg::RecoverBatch(batch_id, decision_id) => {
-                self.send_decision_batch(&batch_id, BatchOperation::Recover(decision_id), context);
-            }
+            InboxMsg::PendingDiscovered(read) => self.finish_pending_discovery(read, context),
             InboxMsg::MenuPicked(key) => {
                 let Some((item_key, choice)) = key.split_once('\u{1f}') else {
                     return;
@@ -884,60 +893,6 @@ impl DesktopApp {
         })
     }
 
-    pub(super) fn pending_task_read_enabled(&self, task: &str) -> Option<bool> {
-        let mut batches = self
-            .inbox
-            .batches
-            .values()
-            .filter(|batch| batch.task.as_deref() == Some(task))
-            .peekable();
-        batches.peek()?;
-        Some(batches.any(|batch| !batch.read.busy()))
-    }
-
-    pub(super) fn decision_recovery_panel(
-        &self,
-        task: Option<&str>,
-        context: &mut ViewContext<Self>,
-    ) -> Option<View> {
-        let mut rows = Vec::new();
-        for (batch_id, batch) in &self.inbox.batches {
-            if task.is_some_and(|task| batch.task.as_deref() != Some(task)) || batch.read.busy() {
-                continue;
-            }
-            for decision in &batch.request.decisions {
-                if !matches!(
-                    batch.outcomes.get(&decision.id),
-                    Some(DecisionReceipt::Recoverable(_))
-                ) {
-                    continue;
-                }
-                let choice = choice_words(&decision.choice);
-                let label = format!("Recover {choice} · {}", decision.item.subject);
-                rows.push(KeyedView::new(
-                    format!("recover:{batch_id}:{}", decision.id),
-                    controls::outlined()
-                        .automation_name(label.clone())
-                        .on_click(context.message(Message::Inbox(InboxMsg::RecoverBatch(
-                            batch_id.clone(),
-                            decision.id.clone(),
-                        ))))
-                        .content(controls::label(&label)),
-                ));
-            }
-        }
-        if rows.is_empty() {
-            None
-        } else {
-            let mut content = vec![KeyedView::new(
-                "heading",
-                page_ui::heading("Recover unresolved decisions"),
-            )];
-            content.extend(rows);
-            Some(page_ui::panel(tokens::spacing::SM, content))
-        }
-    }
-
     pub(super) fn begin_decisions(
         &mut self,
         decisions: Vec<OwnerDecideRequest>,
@@ -952,14 +907,9 @@ impl DesktopApp {
             items: Vec::new(),
             decisions,
             readback: false,
-            recover: None,
         };
         if let Err(error) = request.validate() {
             self.set_status(*error.message);
-            return;
-        }
-        if self.inbox.batches.len() >= MAX_TRACKED_BATCHES {
-            self.set_status("Read pending decisions before starting another batch.".to_owned());
             return;
         }
         if request
@@ -1002,23 +952,16 @@ impl DesktopApp {
         let Some(batch) = self.inbox.batches.get_mut(id) else {
             return;
         };
-        if let BatchOperation::Recover(decision_id) = &operation
-            && !matches!(
-                batch.outcomes.get(decision_id),
-                Some(DecisionReceipt::Recoverable(_))
-            )
-        {
-            return;
-        }
         if !batch.read.begin() {
             return;
         }
         let mut request = batch.request.clone();
-        match &operation {
-            BatchOperation::Read => request.readback = true,
-            BatchOperation::Recover(id) => request.recover = Some(id.clone()),
-            BatchOperation::Submit => {}
+        // Discovered choices are display-only. For a local submission the full
+        // original request also covers loss before the binding was committed.
+        if request.readback {
+            request.decisions.clear();
         }
+        request.readback = matches!(operation, BatchOperation::Read);
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(client::owner_decide_bulk(&data_dir, &request));
             Message::Inbox(InboxMsg::BatchFinished(
@@ -1029,7 +972,69 @@ impl DesktopApp {
         });
     }
 
+    pub(super) fn discover_pending_decisions(&mut self, context: &ComponentContext<Self>) {
+        if self.inbox.pending_read.begin() {
+            self.read_pending_page(None, context);
+        }
+    }
+
+    fn read_pending_page(&mut self, after: Option<String>, context: &ComponentContext<Self>) {
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        self.spawn_read(context, move || {
+            let result = client::block_on(client::owner_pending_decisions(&data_dir, after))
+                .map(|page| page.batch)
+                .map_err(|error| error.user_message());
+            ShellMsg::Inbox(InboxMsg::PendingDiscovered(result))
+        });
+    }
+
+    fn finish_pending_discovery(
+        &mut self,
+        read: Fallible<Option<OwnerPendingBatch>>,
+        context: &ComponentContext<Self>,
+    ) {
+        self.inbox.pending_discovery_failed = read.is_err();
+        match read {
+            Ok(Some(batch)) => {
+                let id = batch.id;
+                if self.inbox.batches.contains_key(&id) {
+                    self.read_pending_page(Some(id), context);
+                    return;
+                }
+                // Advance the cursor after this readback. One RPC at a time
+                // keeps restart work bounded regardless of the batch count.
+                self.inbox.restoring = Some(id.clone());
+                self.inbox.batches.insert(
+                    id.clone(),
+                    DecisionBatch {
+                        request: OwnerBulkDecideRequest {
+                            id: id.clone(),
+                            items: Vec::new(),
+                            decisions: batch.decisions,
+                            readback: true,
+                        },
+                        outcomes: HashMap::new(),
+                        read: feed::Refresh::default(),
+                        task: None,
+                    },
+                );
+                self.send_decision_batch(&id, BatchOperation::Read, context);
+                return;
+            }
+            Err(error) => self.set_status(format!("Pending decisions could not be read. {error}")),
+            Ok(None) => {}
+        }
+        if self.inbox.pending_read.finish() {
+            self.discover_pending_decisions(context);
+        }
+    }
+
     pub(super) fn read_pending_decisions(&mut self, context: &ComponentContext<Self>) {
+        if self.inbox.pending_discovery_failed {
+            self.discover_pending_decisions(context);
+        }
         let ids: Vec<_> = self.inbox.batches.keys().cloned().collect();
         for id in ids {
             self.send_decision_batch(&id, BatchOperation::Read, context);
@@ -1064,15 +1069,20 @@ impl DesktopApp {
             }
         }
         if !batch.pending() {
-            let task = batch.task.is_some();
-            let completed = self.inbox.batches.remove(id);
-            if task {
-                self.inbox.last_task = completed;
+            if batch.request.readback {
+                self.inbox.restored_results.push(batch.summary());
+                self.inbox.batches.remove(id);
+            } else if batch.task.is_some() {
+                self.inbox.last_task = self.inbox.batches.remove(id);
             } else {
-                self.inbox.last_bulk = completed;
+                self.inbox.last_bulk = self.inbox.batches.remove(id);
             }
         } else if again {
             self.send_decision_batch(id, BatchOperation::Read, context);
+        }
+        if self.inbox.restoring.as_deref() == Some(id) {
+            let after = self.inbox.restoring.take();
+            self.read_pending_page(after, context);
         }
         if !matches!(operation, BatchOperation::Read) || result.is_ok() {
             if self.main == Main::Inbox {
@@ -1087,7 +1097,7 @@ impl DesktopApp {
 
     fn prepare_bulk(&mut self, choice: &str, context: &ComponentContext<Self>) {
         let inbox = &self.inbox;
-        if inbox.error.is_some() || inbox.batches.values().any(|batch| batch.read.busy()) {
+        if inbox.error.is_some() {
             return;
         }
         let mut preview = BulkPreview {
@@ -1212,18 +1222,6 @@ impl DesktopApp {
         if selecting {
             items.push(KeyedView::new("bulk", self.inbox_bulk_bar(&shown, context)));
         }
-        if !inbox.batches.is_empty() {
-            items.push(KeyedView::new(
-                "pending-decisions",
-                controls::outlined()
-                    .is_enabled(inbox.batches.values().any(|batch| !batch.read.busy()))
-                    .on_click(context.message(Message::Inbox(InboxMsg::ReadPending)))
-                    .content(controls::label("Read pending decisions")),
-            ));
-        }
-        if let Some(recovery) = self.decision_recovery_panel(None, context) {
-            items.push(KeyedView::new("decision-recovery", recovery));
-        }
         if let Some(result) = inbox.decision_summary(None) {
             items.push(KeyedView::new(
                 format!("bulk-result:{result}"),
@@ -1339,7 +1337,7 @@ impl DesktopApp {
             .filter(|item| inbox.selected.contains(&selection_key(item)))
             .count();
         let all = selected > 0 && selected == shown.len();
-        let busy = inbox.error.is_some() || inbox.batches.values().any(|batch| batch.read.busy());
+        let busy = inbox.error.is_some();
         let approve = selected > 0
             && shown
                 .iter()
@@ -1381,16 +1379,9 @@ impl DesktopApp {
                                     }),
                                 )),
                         )]),
-                        controls::text(
-                            if busy {
-                                format!("Deciding {selected}…")
-                            } else {
-                                format!("{selected} selected")
-                            },
-                            tokens::page::HEADING,
-                        )
-                        .grid_column(1)
-                        .vertical_alignment(VerticalAlignment::Center),
+                        controls::text(format!("{selected} selected"), tokens::page::HEADING)
+                            .grid_column(1)
+                            .vertical_alignment(VerticalAlignment::Center),
                         controls::text_button()
                             .grid_column(2)
                             .is_enabled(selected > 0 && !busy)

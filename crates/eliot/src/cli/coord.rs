@@ -592,7 +592,6 @@ async fn bulk_decide_inbox(
         items: refs,
         decisions: Vec::new(),
         readback: false,
-        recover: None,
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: OwnerBulkDecideResponse =

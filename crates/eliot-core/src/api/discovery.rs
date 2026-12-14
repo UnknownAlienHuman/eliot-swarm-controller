@@ -721,7 +721,10 @@ macro_rules! swarm_methods {
                 "Execute a revision-bound choice or snooze the item until its subject changes.", {"id":$crate::api::discovery::EXAMPLE_ID,"item":{"kind":"agent","subject":"a1","revision":"example"},"choice":"snooze"};
             OwnerDecideBulk: "owner.decide.bulk", $crate::api::OwnerBulkDecideRequest => $crate::api::OwnerBulkDecideResponse,
                 true, [Owner], false, 30, direct owner_decide_bulk(request, principal, context),
-                "Apply recommended actions for explicit revision-bound Owner inbox refs.", {"id":$crate::api::discovery::EXAMPLE_ID,"items":[{"kind":"agent","subject":"a1","revision":"example"}]};
+                "Apply ordered Owner choices or resume a bound batch by ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"items":[{"kind":"agent","subject":"a1","revision":"example"}]};
+            OwnerDecidePending: "owner.decide.pending", $crate::api::OwnerPendingDecisionsRequest => $crate::api::OwnerPendingDecisionsResponse,
+                false, [Owner], false, 30, direct owner_decide_pending(request, principal),
+                "Read the next unfinished Owner batch after a batch ID, without decision inputs.", {};
             LaunchEnqueue: "launch.enqueue", $crate::api::LaunchQueueRequest => $crate::api::LaunchIntentView,
                 true, [Owner, Agent], false, 30, direct enqueue_launch(request, principal, context),
                 "Enqueue an interactive launch intent for Account admission.", {"id":$crate::api::discovery::EXAMPLE_ID,"args":{"profile":"worker","workspace":"C:/work"}};
