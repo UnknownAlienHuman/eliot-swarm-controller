@@ -15,9 +15,13 @@ use eliot_core::{
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 const AGENT_WAKE_METHOD: &str = "agent.wake";
-const MAX_AGENT_WAKE_PAGE: usize = 128;
+// Keep the indexed expression identical in the due range and the next-key seek.
+const WAIT_DEADLINE: &str = "CASE WHEN json_extract(condition,'$.kind') = 'seconds'
+    THEN min(expires_at, created_at + json_extract(condition,'$.seconds') * 1000)
+    ELSE expires_at END";
 const AGENT_WAKE_RETENTION_MS: i64 = 25 * 60 * 60 * 1_000;
 const MAX_AGENT_WAKE_PRE_ADMISSION_ATTEMPTS: u32 = 5;
 const MAX_AGENT_WAKE_FAILURE_REASON_BYTES: usize = 384;
@@ -237,54 +241,135 @@ impl Store {
         Ok(response)
     }
 
-    /// Read an ordered page of live waits. The caller advances a keyset cursor
-    /// and keeps every pass bounded, including while older waits remain open.
-    pub fn agent_wake_page(
+    /// Install the worker's optional indexes before opening discovery snapshots.
+    /// These derive entirely from existing rows and older binaries can ignore them.
+    pub fn ensure_wake_indexes(&mut self) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.ensure_background_wake_indexes()?;
+        self.connection
+            .execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS agent_wakes_deadline ON agent_wakes({WAIT_DEADLINE})
+                 WHERE state='waiting';
+             CREATE INDEX IF NOT EXISTS agent_wakes_retry ON agent_wakes(delivery_next_at)
+                 WHERE state='satisfied';
+             CREATE INDEX IF NOT EXISTS agent_wakes_expiry ON agent_wakes(expires_at)
+                 WHERE state='satisfied';
+             CREATE INDEX IF NOT EXISTS agent_wakes_observation ON agent_wakes(
+                 json_extract(condition,'$.kind'), json_extract(condition,'$.turn.agent'))
+                 WHERE state='waiting' AND json_extract(condition,'$.kind') <> 'seconds';"
+            ))
+            .map_err(sql_error!())
+    }
+
+    /// Read on the same committed snapshot as due_agent_wakes. A satisfied
+    /// wake blocked on its turn still has an expiry, even after its retry is due.
+    pub fn next_agent_wake(&self, now: i64) -> Result<Option<i64>> {
+        self.connection.prepare_cached(&format!(
+            "SELECT min(at)
+             FROM (
+                 SELECT min({WAIT_DEADLINE}) AS at FROM agent_wakes INDEXED BY agent_wakes_deadline
+                   WHERE state='waiting' AND {WAIT_DEADLINE} > ?1
+                 UNION ALL SELECT min(delivery_next_at) FROM agent_wakes INDEXED BY agent_wakes_retry
+                   WHERE state='satisfied' AND delivery_next_at > ?1
+                 UNION ALL SELECT min(expires_at) FROM agent_wakes INDEXED BY agent_wakes_expiry
+                   WHERE state='satisfied' AND expires_at > ?1
+             )"
+        )).map_err(sql_error!())?.query_row([now], |row| row.get(0))
+            .map_err(sql_error!())
+    }
+
+    /// Only an initial recovery checks all open owners for invalidation.
+    /// Afterwards probe the generation index for owners with new committed facts.
+    /// Each UNION ALL arm has its own index range. IN deduplicates rowids before
+    /// decoding. Drive hint lookups from json_each and event reads from seq so
+    /// neither an empty hint set nor a quiet bus walks historical rows.
+    pub fn due_agent_wakes(
         &self,
-        after: Option<(i64, String)>,
-        limit: usize,
+        now: i64,
+        since: Option<i64>,
+        files: &HashSet<i64>,
+        processes: &HashSet<i64>,
+        recheck: &HashSet<String>,
     ) -> Result<Vec<AgentWakeRecord>> {
-        if limit == 0 || limit > MAX_AGENT_WAKE_PAGE {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Agent wake page limit is out of range",
-            ));
-        }
-        let mut statement = self
-            .connection
-            .prepare(match after {
-                None => {
-                    "SELECT id, agent, generation, turn_id, condition, state, created_at,
-                            expires_at, fact, delivery_command_id, delivery_attempts,
-                            delivery_next_at
-                     FROM agent_wakes
-                     WHERE state IN ('waiting','satisfied','delivery_pending')
-                     ORDER BY created_at, id LIMIT ?1"
-                }
-                Some(_) => {
-                    "SELECT id, agent, generation, turn_id, condition, state, created_at,
-                            expires_at, fact, delivery_command_id, delivery_attempts,
-                            delivery_next_at
-                     FROM agent_wakes
-                     WHERE state IN ('waiting','satisfied','delivery_pending')
-                       AND (created_at, id) > (?1, ?2)
-                     ORDER BY created_at, id LIMIT ?3"
-                }
-            })
-            .map_err(sql_error!())?;
-        let raw = match after {
-            None => statement
-                .query_map([limit as i64], wake_row)
-                .map_err(sql_error!())?,
-            Some((created_at, id)) => statement
-                .query_map(params![created_at, id, limit as i64], wake_row)
-                .map_err(sql_error!())?,
-        };
-        let mut rows = Vec::new();
-        for row in raw {
-            rows.push(decode_wake_row(row.map_err(sql_error!())?)?);
-        }
-        Ok(rows)
+        let mut statement = self.connection.prepare_cached(&format!(
+            "WITH recent AS MATERIALIZED (
+                 SELECT agent, kind FROM events WHERE seq > ?2 AND agent IS NOT NULL
+             )
+             SELECT id, agent, generation, turn_id, condition, state, created_at,
+                    expires_at, fact, delivery_command_id, delivery_attempts, delivery_next_at
+             FROM agent_wakes WHERE rowid IN (
+                 SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_deadline
+                   WHERE state='waiting' AND {WAIT_DEADLINE} <= ?1
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_one_open_per_generation
+                   WHERE state IN ('waiting','satisfied','delivery_pending') AND state='waiting'
+                     AND agent IN (SELECT value FROM json_each(?3))
+                     AND json_extract(condition,'$.kind')='file_appears'
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_observation
+                   WHERE ?2 IS NULL AND state='waiting' AND json_extract(condition,'$.kind') <> 'seconds'
+                     AND json_extract(condition,'$.kind') IN ('child_completion','process_exit','file_appears')
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_observation
+                   WHERE state='waiting' AND json_extract(condition,'$.kind') <> 'seconds'
+                     AND json_extract(condition,'$.kind')='child_completion'
+                     AND json_extract(condition,'$.turn.agent') IN (
+                         SELECT 'a'||agent FROM recent
+                           WHERE kind GLOB 'turn.*' OR kind GLOB 'agent.*' OR kind='session.ended')
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_one_open_per_generation
+                   WHERE state IN ('waiting','satisfied','delivery_pending') AND state='waiting'
+                     AND agent IN (SELECT agent FROM recent WHERE kind='process.exited'
+                                   UNION ALL SELECT value FROM json_each(?4))
+                     AND json_extract(condition,'$.kind')='process_exit'
+                 UNION ALL
+                 SELECT w.rowid FROM json_each(?5) AS hint CROSS JOIN agent_wakes w ON w.id=hint.value
+                   WHERE (w.state='waiting' AND json_extract(w.condition,'$.kind') <> 'seconds')
+                      OR (w.state IN ('waiting','satisfied') AND NOT EXISTS (
+                          SELECT 1 FROM agents a WHERE a.id=w.agent AND a.generation=w.generation
+                            AND a.state NOT IN ('lost','stopped','failed')))
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_expiry
+                   WHERE state='satisfied' AND expires_at <= ?1
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes AS w INDEXED BY agent_wakes_retry
+                   WHERE state='satisfied' AND delivery_next_at <= ?1
+                     AND (EXISTS (SELECT 1 FROM commands WHERE id=w.delivery_command_id)
+                          OR NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent=w.agent
+                              AND t.generation=w.generation AND t.turn_id=w.turn_id
+                              AND t.state IN ('running','unknown')))
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes AS w WHERE state='delivery_pending'
+                   AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM commands WHERE id=w.delivery_command_id
+                                   AND state IN ('accepted','queued','dispatched')))
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes AS w INDEXED BY agent_wakes_one_open_per_generation
+                   WHERE ?2 IS NULL AND state IN ('waiting','satisfied','delivery_pending')
+                     AND state <> 'delivery_pending'
+                     AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=w.agent
+                         AND a.generation=w.generation AND a.state NOT IN ('lost','stopped','failed'))
+                 UNION ALL
+                 SELECT rowid FROM agent_wakes AS w INDEXED BY agent_wakes_one_open_per_generation
+                   WHERE state IN ('waiting','satisfied','delivery_pending') AND state <> 'delivery_pending'
+                     AND agent IN (SELECT agent FROM recent)
+                     AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=w.agent
+                         AND a.generation=w.generation AND a.state NOT IN ('lost','stopped','failed'))
+             ) ORDER BY created_at, id"
+        )).map_err(sql_error!())?;
+        statement
+            .query_map(
+                params![
+                    now,
+                    since,
+                    encode_json(files)?,
+                    encode_json(processes)?,
+                    encode_json(recheck)?
+                ],
+                wake_row,
+            )
+            .map_err(sql_error!())?
+            .map(|row| decode_wake_row(row.map_err(sql_error!())?))
+            .collect()
     }
 
     pub fn agent_wake_turn_readiness(
@@ -498,7 +583,8 @@ impl Store {
         let result = self.connection.execute(
             "UPDATE agent_wakes SET state = 'expired', settled_at = ?1
              WHERE id = ?2 AND generation = ?3 AND expires_at <= ?1
-               AND state IN ('waiting','satisfied')",
+               AND state IN ('waiting','satisfied')
+               AND NOT EXISTS (SELECT 1 FROM commands WHERE id=agent_wakes.delivery_command_id)",
             params![now, id, generation],
         );
         let outcome = result.map_err(sql_error!());

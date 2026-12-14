@@ -6,7 +6,6 @@ use eliot_core::{Command, CommandState, Event, ProcessState, Result, SecretPolic
 use eliot_store::{BackgroundWakeArmInput, BackgroundWakeRecord};
 use serde_json::json;
 
-const BACKGROUND_WAKE_PAGE_SIZE: usize = 128;
 const BACKGROUND_WAKE_PRUNE_LIMIT: usize = 256;
 
 impl Router {
@@ -111,7 +110,7 @@ impl Router {
             },
             now,
         )?;
-        if armed.is_some() {
+        if let Some(armed) = armed {
             if let Some(pinned) = pinned {
                 self.inner.monitoring.install_background_wake_pin(
                     &agent.id,
@@ -120,34 +119,28 @@ impl Router {
                     pinned,
                 );
             }
+            self.inner.monitoring.note_armed_wake(armed.id);
             self.signal_progress();
         }
         Ok(())
     }
 
-    pub(super) async fn background_wake_page(
+    pub(super) async fn process_background_wakes(
         &self,
-        after: Option<(i64, String)>,
-    ) -> Result<Vec<BackgroundWakeRecord>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .background_wake_page(after, BACKGROUND_WAKE_PAGE_SIZE)
-    }
-
-    pub(super) async fn process_background_wakes_tick(&self, wakes: Vec<BackgroundWakeRecord>) {
+        wakes: &[BackgroundWakeRecord],
+    ) -> Result<()> {
         for wake in wakes {
-            if let Err(error) = self.process_one_background_wake(&wake).await {
+            if let Err(error) = self.process_one_background_wake(wake).await {
                 crate::logging::record(
                     &SecretPolicy::default(),
                     "daemon.background_wake_process_failed",
                     &[("wake_id", &wake.id), ("agent", &wake.agent)],
                     Some(&error),
                 );
-                return;
+                return Err(error);
             }
         }
+        Ok(())
     }
 
     pub(super) async fn prune_background_wakes(&self, now: i64) -> Result<()> {
@@ -427,6 +420,9 @@ impl Router {
                 self.settle_held_wake(&mut store, wake, Some(&command.id), final_state, now)?;
             }
             CommandState::Accepted | CommandState::Queued | CommandState::Dispatched => {
+                if wake.state == "delivery_pending" {
+                    return Ok(());
+                }
                 let _ = store.background_wake_mark_delivery_pending(
                     &wake.id,
                     wake.generation,

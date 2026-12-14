@@ -15,7 +15,6 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use ulid::Ulid;
 
-const MAX_BACKGROUND_WAKE_PAGE: usize = 128;
 const BACKGROUND_WAKE_RETENTION_MS: i64 = 31 * 24 * 60 * 60 * 1_000;
 const MAX_PRE_ADMISSION_ATTEMPTS: u32 = 5;
 const MAX_DECLARATION_SCAN_ROWS: i64 = 128;
@@ -534,54 +533,83 @@ impl Store {
         .transpose()
     }
 
-    pub fn background_wake_page(
+    pub(crate) fn ensure_background_wake_indexes(&self) -> Result<()> {
+        self.connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS background_wakes_retry
+                 ON background_process_wakes(delivery_next_at) WHERE state='delivering';
+             CREATE INDEX IF NOT EXISTS background_wakes_expiry
+                 ON background_process_wakes(expires_at) WHERE state='waiting';",
+            )
+            .map_err(sql_error!())
+    }
+
+    pub fn next_background_wake(&self, now: i64) -> Result<Option<i64>> {
+        self.connection.prepare_cached(
+            "SELECT min(at)
+             FROM (
+                 SELECT min(expires_at) AS at FROM background_process_wakes INDEXED BY background_wakes_expiry
+                   WHERE state='waiting' AND expires_at > ?1
+                 UNION ALL
+                 SELECT min(delivery_next_at) FROM background_process_wakes INDEXED BY background_wakes_retry
+                   WHERE state='delivering' AND delivery_next_at > ?1
+             )"
+        ).map_err(sql_error!())?.query_row([now], |row| row.get(0))
+            .map_err(sql_error!())
+    }
+
+    pub fn due_background_wakes(
         &self,
-        after: Option<(i64, String)>,
-        limit: usize,
+        now: i64,
+        since: Option<i64>,
+        observed: &HashSet<i64>,
+        recheck: &HashSet<String>,
     ) -> Result<Vec<BackgroundWakeRecord>> {
-        if limit == 0 || limit > MAX_BACKGROUND_WAKE_PAGE {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "background wake page limit is out of range",
-            ));
-        }
         let mut stmt = self
             .connection
-            .prepare(match after {
-                None => {
-                    "SELECT id, agent, generation, turn_id, host_boot_id, pid, start_time,
-                            command_line, command_truncated, state, outcome_kind, exit_code,
-                            output_tail, note_text, delivery_command_id, delivery_verb,
-                            delivery_attempts, delivery_next_at, created_at, expires_at
-                     FROM background_process_wakes
-                     WHERE state IN ('waiting', 'delivering', 'delivery_pending')
-                     ORDER BY created_at, id LIMIT ?1"
-                }
-                Some(_) => {
-                    "SELECT id, agent, generation, turn_id, host_boot_id, pid, start_time,
-                            command_line, command_truncated, state, outcome_kind, exit_code,
-                            output_tail, note_text, delivery_command_id, delivery_verb,
-                            delivery_attempts, delivery_next_at, created_at, expires_at
-                     FROM background_process_wakes
-                     WHERE state IN ('waiting', 'delivering', 'delivery_pending')
-                       AND (created_at, id) > (?1, ?2)
-                     ORDER BY created_at, id LIMIT ?3"
-                }
-            })
+            .prepare_cached(
+                "SELECT id, agent, generation, turn_id, host_boot_id, pid, start_time,
+                    command_line, command_truncated, state, outcome_kind, exit_code,
+                    output_tail, note_text, delivery_command_id, delivery_verb,
+                    delivery_attempts, delivery_next_at, created_at, expires_at
+             FROM background_process_wakes WHERE rowid IN (
+                 SELECT rowid FROM background_process_wakes INDEXED BY background_wakes_expiry
+                   WHERE state='waiting' AND expires_at <= ?1
+                 UNION ALL
+                 SELECT rowid FROM background_process_wakes WHERE ?2 IS NULL AND state='waiting'
+                 UNION ALL
+                 SELECT rowid FROM background_process_wakes INDEXED BY background_process_wakes_one_open_per_generation
+                   WHERE state IN ('waiting','delivering','delivery_pending') AND state='waiting'
+                     AND agent IN (
+                         SELECT value FROM json_each(?3)
+                         UNION ALL
+                         SELECT agent FROM events WHERE seq > ?2 AND kind IN
+                           ('process.exited','agent.stopped','agent.lost','agent.failed','session.ended'))
+                 UNION ALL
+                 SELECT w.rowid FROM json_each(?4) AS hint CROSS JOIN background_process_wakes w
+                   ON w.id=hint.value WHERE w.state='waiting'
+                 UNION ALL
+                 SELECT rowid FROM background_process_wakes INDEXED BY background_wakes_retry
+                   WHERE state='delivering' AND delivery_next_at <= ?1
+                 UNION ALL
+                 SELECT rowid FROM background_process_wakes AS w WHERE state='delivery_pending'
+                   AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM commands WHERE id=w.delivery_command_id
+                                   AND state IN ('accepted','queued','dispatched')))
+             ) ORDER BY created_at, id",
+            )
             .map_err(sql_error!())?;
-        let rows = match after {
-            None => stmt
-                .query_map([limit as i64], decode_record_row)
-                .map_err(sql_error!())?,
-            Some((created_at, id)) => stmt
-                .query_map(params![created_at, id, limit as i64], decode_record_row)
-                .map_err(sql_error!())?,
-        };
-        let mut records = Vec::new();
-        for row in rows {
-            records.push(row.map_err(sql_error!())??);
-        }
-        Ok(records)
+        stmt.query_map(
+            params![
+                now,
+                since,
+                super::encode_json(observed)?,
+                super::encode_json(recheck)?
+            ],
+            decode_record_row,
+        )
+        .map_err(sql_error!())?
+        .map(|row| row.map_err(sql_error!())?)
+        .collect()
     }
 
     pub fn background_wake_begin_delivery(

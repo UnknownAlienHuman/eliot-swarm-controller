@@ -3220,6 +3220,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/monitor/wakes.rs"
+fate = "keep"
+stage = 6
+target = "daemon.md"
+take = "Observe exact pinned background process identities and coalesce workspace and process changes for Agent wake discovery."
+why = "Monitoring owns ephemeral native observations. Store owns durable registrations and the router rechecks the exact condition."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/monitor/patch_reads.rs"
 fate = "keep"
 stage = 4

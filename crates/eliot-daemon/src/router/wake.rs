@@ -15,19 +15,19 @@ use eliot_store::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs,
     path::{Component, Path},
 };
 use tokio::{
     sync::watch,
     task::{AbortHandle, JoinSet},
-    time::{Duration, MissedTickBehavior, interval},
+    time::{Duration, Instant, sleep_until},
 };
 
-const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WAKE_ERROR_RETRY_MS: i64 = 250;
 const WAKE_PRUNE_INTERVAL_MS: i64 = 60_000;
-const WAKE_PAGE_SIZE: usize = 128;
+const WAKE_PRUNE_LIMIT: usize = 128;
 
 impl Router {
     pub(super) async fn agent_wake(
@@ -58,16 +58,11 @@ impl Router {
         self.inner
             .monitoring
             .release_background_wake_pin(id, *generation);
+        if !matches!(request.condition, AgentWakeCondition::Seconds { .. }) {
+            self.inner.monitoring.note_armed_wake(request.id);
+        }
         self.signal_progress();
         RpcReply::encode_internal(response, "Agent wake acknowledgement could not be encoded")
-    }
-
-    async fn agent_wake_page(&self, after: Option<(i64, String)>) -> Result<Vec<AgentWakeRecord>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .agent_wake_page(after, WAKE_PAGE_SIZE)
     }
 
     async fn process_agent_wake(&self, wake: &AgentWakeRecord) -> Result<()> {
@@ -297,6 +292,21 @@ impl Router {
             )?;
             return Ok(());
         }
+        // Read back any admitted command first. Only an initial seconds
+        // delivery due exactly at expiry may still be submitted at that edge.
+        if now >= wake.expires_at
+            && (wake.delivery_attempts != 0
+                || now < wake.delivery_next_at
+                || !seconds_condition_is_deadline(wake))
+        {
+            self.inner
+                .store
+                .lock()
+                .await
+                .agent_wake_expire(&wake.id, wake.generation, now)?;
+            self.signal_progress();
+            return Ok(());
+        }
         let readiness = self.inner.store.lock().await.agent_wake_turn_readiness(
             &wake.agent,
             wake.generation,
@@ -415,6 +425,9 @@ impl Router {
                 )?;
             }
             CommandState::Accepted | CommandState::Queued | CommandState::Dispatched => {
+                if wake.state == "delivery_pending" {
+                    return Ok(());
+                }
                 let _ = store.agent_wake_mark_delivery_pending(
                     &wake.id,
                     wake.generation,
@@ -448,7 +461,7 @@ impl Router {
             .store
             .lock()
             .await
-            .agent_wake_prune(now, WAKE_PAGE_SIZE)?;
+            .agent_wake_prune(now, WAKE_PRUNE_LIMIT)?;
         Ok(())
     }
 }
@@ -467,84 +480,80 @@ struct AgentWakes {
 }
 
 impl AgentWakes {
-    // On a row error, leave this Agent's remaining wakes for a fresh Store
-    // read next poll. This includes background wakes after an explicit error.
-    async fn process(self, router: Router) {
-        for wake in self.explicit {
-            if let Err(error) = router.process_agent_wake(&wake).await {
+    fn ids(self) -> impl Iterator<Item = String> {
+        self.explicit
+            .into_iter()
+            .map(|wake| wake.id)
+            .chain(self.background.into_iter().map(|wake| wake.id))
+    }
+
+    // Leave this Agent's remaining wakes for a fresh read on error.
+    async fn process(self, router: Router, agent: String) -> (String, Option<Self>) {
+        for wake in &self.explicit {
+            if let Err(error) = router.process_agent_wake(wake).await {
                 crate::logging::record(
                     &eliot_core::SecretPolicy::default(),
                     "daemon.agent_wake_process_failed",
                     &[],
                     Some(&error),
                 );
-                return;
+                return (agent, Some(self));
             }
         }
-        router.process_background_wakes_tick(self.background).await;
+        let result = router.process_background_wakes(&self.background).await;
+        (agent, result.is_err().then_some(self))
     }
 }
 
-// Keep Store pages short, but carry each Agent's order across page boundaries.
-// An Agent busy at the start of the scan must get a fresh snapshot next time.
+struct WakeBatch {
+    agents: HashMap<String, AgentWakes>,
+    cursor: i64,
+    deadline: Option<i64>,
+}
+
+// Pin due rows, the first future key and the event cursor together. Keep all
+// discovery (including JSON decoding) off the shared Store writer.
+// #2365 lock budget, 5,000 open waits with 10 due and no background rows:
+// eed8d762b held the writer for 40 pages of 128 plus two empty reads every
+// 250 ms. This snapshot takes zero writer time. With 8 of 4,988 timers and
+// 2 of 12 retries due, completed turns and no retained commands, readiness
+// reads fall from 4,988 + 20 to 8 + 10. Only the 10 due Agents do work.
 async fn collect_wakes(
     router: &Router,
-    busy: &HashMap<String, AbortHandle>,
-) -> HashMap<String, AgentWakes> {
-    let mut agents = HashMap::<String, AgentWakes>::new();
-    let mut after = None;
-    loop {
-        let page = match router.agent_wake_page(after).await {
-            Ok(page) => page,
-            Err(error) => {
-                crate::logging::record(
-                    &eliot_core::SecretPolicy::default(),
-                    "daemon.agent_wake_page_failed",
-                    &[],
-                    Some(&error),
-                );
-                return agents;
-            }
-        };
-        let Some(last) = page.last() else { break };
-        after = Some((last.created_at, last.id.clone()));
-        for wake in page {
-            if !busy.contains_key(&wake.agent) {
+    now: i64,
+    cursor: Option<i64>,
+    mut recheck: HashSet<String>,
+) -> Result<WakeBatch> {
+    let readers = router.inner.projection_readers.clone();
+    let (files, processes) = router.inner.monitoring.take_wake_hints(&mut recheck);
+    tokio::task::spawn_blocking(move || {
+        readers.read(|store| {
+            let mut agents = HashMap::<String, AgentWakes>::new();
+            for wake in store.due_agent_wakes(now, cursor, &files, &processes, &recheck)? {
                 agents
                     .entry(wake.agent.clone())
                     .or_default()
                     .explicit
                     .push(wake);
             }
-        }
-    }
-    let mut after = None;
-    loop {
-        let page = match router.background_wake_page(after).await {
-            Ok(page) => page,
-            Err(error) => {
-                crate::logging::record(
-                    &eliot_core::SecretPolicy::default(),
-                    "daemon.background_wake_tick_failed",
-                    &[],
-                    Some(&error),
-                );
-                break;
-            }
-        };
-        let Some(last) = page.last() else { break };
-        after = Some((last.created_at, last.id.clone()));
-        for wake in page {
-            if !busy.contains_key(&wake.agent) {
+            for wake in store.due_background_wakes(now, cursor, &processes, &recheck)? {
                 agents
                     .entry(wake.agent.clone())
                     .or_default()
                     .background
                     .push(wake);
             }
-        }
-    }
-    agents
+            let explicit = store.next_agent_wake(now)?;
+            let background = store.next_background_wake(now)?;
+            Ok(WakeBatch {
+                agents,
+                cursor: store.high_water()?,
+                deadline: explicit.into_iter().chain(background).min(),
+            })
+        })
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Internal, "wake discovery reader failed"))?
 }
 
 pub(crate) async fn run_agent_wakes(
@@ -552,40 +561,21 @@ pub(crate) async fn run_agent_wakes(
     mut shutdown: watch::Receiver<bool>,
     reporter: super::WorkerReporter,
 ) -> Result<()> {
-    let mut ticks = interval(WAKE_POLL_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Subscribe before the initial recovery read. Progress covers arming
+    // (which has no Event), and the bus also carries monitor process exits.
+    let mut progress = router.progress_receiver();
+    router.inner.store.lock().await.ensure_wake_indexes()?;
     let mut tasks = JoinSet::new();
     let mut busy = HashMap::<String, AbortHandle>::new();
-    let mut last_prune = now_ms();
+    let mut cursor = None;
+    let mut retry_at = None;
+    let mut prune_at = now_ms().saturating_add(WAKE_PRUNE_INTERVAL_MS);
+    let mut recheck = HashSet::new();
+    let mut skipped = HashMap::<String, HashSet<String>>::new();
     reporter.running("agent_wake");
-    loop {
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    tasks.shutdown().await;
-                    return Ok(());
-                }
-            }
-            _ = ticks.tick() => {}
-        }
-        // A scan can outlast a tick. Reap all completed work even when the
-        // next tick is already ready.
-        while let Some(result) = tasks.try_join_next() {
-            if result.is_err() {
-                crate::logging::record(
-                    &eliot_core::SecretPolicy::default(),
-                    "daemon.agent_wake_process_failed",
-                    &[],
-                    None,
-                );
-            }
-        }
-        busy.retain(|_, task| !task.is_finished());
-        for (agent, wakes) in collect_wakes(&router, &busy).await {
-            busy.insert(agent, tasks.spawn(wakes.process(router.clone())));
-        }
+    while !*shutdown.borrow() {
         let now = now_ms();
-        if now.saturating_sub(last_prune) >= WAKE_PRUNE_INTERVAL_MS {
+        if now >= prune_at {
             if let Err(error) = router.prune_agent_wakes(now).await {
                 crate::logging::record(
                     &eliot_core::SecretPolicy::default(),
@@ -602,9 +592,113 @@ pub(crate) async fn run_agent_wakes(
                     Some(&error),
                 );
             }
-            last_prune = now;
+            prune_at = now.saturating_add(WAKE_PRUNE_INTERVAL_MS);
+        }
+
+        if retry_at.is_some_and(|at| now >= at) {
+            retry_at = None;
+        }
+        let mut wake_at = retry_at.map_or(prune_at, |at| prune_at.min(at));
+        // Coalesce the previous burst. The snapshot includes all commits
+        // before this subscription, including events missed through lag.
+        let mut events = router.inner.bus.subscribe();
+        progress.borrow_and_update();
+        match collect_wakes(&router, now, cursor, std::mem::take(&mut recheck)).await {
+            Ok(batch) => {
+                cursor = Some(batch.cursor);
+                if let Some(deadline) = batch.deadline {
+                    wake_at = wake_at.min(deadline);
+                }
+                for (agent, wakes) in batch.agents {
+                    if let Entry::Vacant(entry) = busy.entry(agent.clone()) {
+                        entry.insert(tasks.spawn(wakes.process(router.clone(), agent)));
+                    } else {
+                        skipped.entry(agent).or_default().extend(wakes.ids());
+                    }
+                }
+            }
+            Err(error) => {
+                crate::logging::record(
+                    &eliot_core::SecretPolicy::default(),
+                    "daemon.agent_wake_read_failed",
+                    &[],
+                    Some(&error),
+                );
+                // The failed snapshot consumed hints. Rebuild on recovery.
+                cursor = None;
+                let at = now.saturating_add(WAKE_ERROR_RETRY_MS);
+                retry_at = Some(at);
+                wake_at = wake_at.min(at);
+            }
+        }
+        loop {
+            let delay = Duration::from_millis(wake_at.saturating_sub(now_ms()).max(0) as u64);
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        tasks.shutdown().await;
+                        return Ok(());
+                    }
+                }
+                _ = sleep_until(Instant::now() + delay) => break,
+                _ = progress.changed() => break,
+                _ = router.inner.monitoring.wake_hint() => break,
+                event = events.recv() => {
+                    if event.is_err() || event.is_ok_and(|e| {
+                        e.kind.starts_with("agent.") || e.kind.starts_with("turn.")
+                            || e.kind.starts_with("command.") || matches!(e.kind.as_str(), "process.exited" | "session.ended")
+                    }) {
+                        break;
+                    }
+                }
+                result = tasks.join_next(), if !tasks.is_empty() => {
+                    let mut joined = result;
+                    let mut reread = false;
+                    while let Some(result) = joined {
+                        let (agent, success) = match result {
+                            Ok((agent, failed)) => {
+                                let success = failed.is_none();
+                                if let Some(wakes) = failed {
+                                    recheck.extend(wakes.ids());
+                                }
+                                (Some(agent), success)
+                            }
+                            Err(error) => {
+                                cursor = None;
+                                crate::logging::record(
+                                    &eliot_core::SecretPolicy::default(),
+                                    "daemon.agent_wake_process_failed",
+                                    &[],
+                                    None,
+                                );
+                                let agent = busy.iter().find(|(_, task)| task.id() == error.id());
+                                (agent.map(|(agent, _)| agent.clone()), false)
+                            }
+                        };
+                        if let Some(agent) = agent {
+                            busy.remove(&agent);
+                            if let Some(ids) = skipped.remove(&agent) {
+                                recheck.extend(ids);
+                                reread = true;
+                            }
+                        }
+                        if !success {
+                            let at = now_ms().saturating_add(WAKE_ERROR_RETRY_MS);
+                            retry_at = Some(retry_at.map_or(at, |old| old.min(at)));
+                            wake_at = wake_at.min(at);
+                        }
+                        joined = tasks.try_join_next();
+                    }
+                    if reread {
+                        // Reread a busy Agent after completion, never dispatch a stale snapshot.
+                        break;
+                    }
+                }
+            }
         }
     }
+    tasks.shutdown().await;
+    Ok(())
 }
 
 fn file_exists_in_workspace(root: &str, relative: &str) -> Result<bool> {
