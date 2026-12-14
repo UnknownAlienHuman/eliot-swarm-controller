@@ -60,18 +60,19 @@ pub(crate) fn owner_inbox_task_waits(
     let sql = format!("SELECT t.id,t.project_id,t.rev,t.status,
           CASE WHEN t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
             AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
-          a.attempt_id,a.gen,i.op_id,i.kind,i.state,
+          attempt.attempt_id,attempt.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
           CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
             WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
               THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
+            WHEN pending.seq IS NOT NULL THEN 'done_pending'
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status='queued'
               OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL)
               THEN t.status END,
-          COALESCE(manager.delivery_id,m.delivery_id),
-          COALESCE(manager.admitted_at,m.admitted_at,t.updated_at),
+          CASE WHEN pending.seq IS NULL THEN COALESCE(manager.delivery_id,m.delivery_id) END,
+          COALESCE(pending.ts,manager.admitted_at,m.admitted_at,t.updated_at),
           COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
           cloud_orphan.delivery_id,cloud_orphan.admitted_at
         FROM tasks t
@@ -87,7 +88,11 @@ pub(crate) fn owner_inbox_task_waits(
         LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
-        LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+        LEFT JOIN task_attempts attempt ON attempt.task_id=t.id AND attempt.gen=t.gen
+          AND attempt.attempt_id=t.current_attempt_id
+        LEFT JOIN events pending ON pending.seq=CASE WHEN t.status='running' THEN (
+          SELECT e.seq {} AND t.id=attempt.task_id ORDER BY e.seq DESC LIMIT 1
+        ) END
         LEFT JOIN messages cloud_orphan ON cloud_orphan.recipient=0
           AND cloud_orphan.thread='task-cloud:' || t.id
           AND cloud_orphan.owner_wait_closed_at IS NULL
@@ -95,14 +100,14 @@ pub(crate) fn owner_inbox_task_waits(
               THEN json_extract(cloud_orphan.text,'$.reason') END='cloud_orphaned'
           AND EXISTS (
             SELECT 1 FROM task_remote_runtimes rr
-            WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=a.attempt_id
+            WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=attempt.attempt_id
               AND rr.orphan=1 AND rr.terminal_id IS NULL
           )
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           SELECT ri.op_id FROM task_runtime_intents ri
-          WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=a.attempt_id AND (
+          WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=attempt.attempt_id AND (
             (ri.state='unknown' AND NOT (
-              ri.kind='stop' AND a.status='stopped'
+              ri.kind='stop' AND attempt.status='stopped'
               AND EXISTS (
                 SELECT 1 FROM task_remote_runtimes rr
                 WHERE rr.swarm_task_id=ri.task_id AND rr.gen=ri.gen
@@ -116,7 +121,7 @@ pub(crate) fn owner_inbox_task_waits(
                     THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
                 AND (ri.state IN ('planned','sending')
                      OR (ri.kind='revision_changed' AND ri.state='applied' AND ri.rev=t.rev)
-                     OR (ri.kind='start' AND ri.state='applied' AND (a.status='starting'
+                     OR (ri.kind='start' AND ri.state='applied' AND (attempt.status='starting'
                          OR CASE WHEN json_valid(ri.reason)
                          THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
                      ))
@@ -124,13 +129,13 @@ pub(crate) fn owner_inbox_task_waits(
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
           AND (i.op_id IS NOT NULL OR cloud_orphan.delivery_id IS NOT NULL OR t.status='held'
-               OR (t.status='running' AND h.task_probe_op IS NOT NULL)
+               OR pending.seq IS NOT NULL OR (t.status='running' AND h.task_probe_op IS NOT NULL)
                OR t.status='queued'
                OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
-        ORDER BY t.id LIMIT ?3");
+        ORDER BY t.id LIMIT ?3", crate::tasks::PENDING_TASK_DONE);
     let mut statement = conn.prepare_cached(&sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![after, task_id, limit as i64], |row| {

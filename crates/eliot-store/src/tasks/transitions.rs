@@ -867,6 +867,47 @@ pub(crate) fn bind_task_secret_scan_tx(
     Ok(())
 }
 
+/// Preserve the original admission receipt. Moving the settlement fence
+/// invalidates an observation already in flight, including after rollback.
+pub(crate) fn supersede_pending_done_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    replacement: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    let pending: Option<(i64, String)> = db!(tx
+        .query_row(
+            &format!(
+                "SELECT e.seq,json_extract(e.data,'$.scope') {PENDING_TASK_DONE}
+                  AND t.id=?1 ORDER BY e.seq DESC LIMIT 1"
+            ),
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    let Some((seq, raw)) = pending else {
+        return Ok(None);
+    };
+    let scope: eliot_core::CommandScope = decode(&raw)?;
+    if scope.task != task {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task submission identity is inconsistent",
+        ));
+    }
+    settle_task_submission_tx(tx, &scope, seq, None)?;
+    insert_task_event(
+        tx,
+        now,
+        "task.done_superseded",
+        task,
+        json!({
+            "task_id": task, "scope": scope, "submission_seq": seq, "superseded_by": replacement,
+        }),
+    )
+    .map(Some)
+}
+
 pub(crate) fn settle_task_submission_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,

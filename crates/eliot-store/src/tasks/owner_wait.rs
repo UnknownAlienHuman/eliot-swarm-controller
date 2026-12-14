@@ -70,6 +70,16 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if reason == "blocked:owner_stop"
+        && db!(conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)"),
+            [task],
+            |row| row.get::<_, bool>(0),
+        ))
+    {
+        wait.next_step = "A task.done submission awaits verification. Resuming the same Attempt will verify it. A replacement Attempt will supersede it.".into();
+        return Ok(wait);
+    }
     if core::TaskExecutionState::publication_verdict(reason) {
         // Old verdicts have no diagnostic. Never borrow one from another
         // generation, revision or a previous refusal of the same Candidate.

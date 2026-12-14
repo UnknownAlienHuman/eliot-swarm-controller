@@ -125,8 +125,20 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
                      AND old.kind IN ('start','revision_changed','readback')
                      AND old.state IN ('planned','sending','unknown')
                 ))
-                OR (i.state='applied' AND (c.turn_start_state='confirmed_absent'
-                    OR c.turn_start_op_id IS NOT 'task-turn-' || i.op_id))
+                -- Only a legacy revision ACK can still need an initial turn.
+                -- A correction is applied by its input receipt. A later Start
+                -- replaces the custody turn, not that receipt.
+                OR (i.state='applied'
+                    AND CASE WHEN json_valid(i.reason)
+                        THEN json_extract(i.reason,'$.revision_input') END IS NOT 1
+                    AND (c.turn_start_state='confirmed_absent'
+                         OR c.turn_start_op_id IS NOT 'task-turn-' || i.op_id)
+                    AND NOT EXISTS (
+                      SELECT 1 FROM task_runtime_intents newer
+                      WHERE newer.attempt_id=i.attempt_id AND newer.kind='start'
+                        AND newer.rev=i.rev AND newer.state='applied'
+                        AND (newer.created_at,newer.op_id)>(i.created_at,i.op_id)
+                    ))
               )
             )
           )

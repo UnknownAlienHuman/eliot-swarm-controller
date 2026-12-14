@@ -1187,7 +1187,8 @@ fn event_prune_end(
         // A pause can park the Attempt while its accepted result still awaits verification.
         let sql = format!(
             "SELECT MIN(e.seq) {}
-             AND NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent'))
+             AND (t.held_reason='blocked:owner_stop' OR
+                  NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent')))
              AND e.seq>?1 AND e.seq<=?2",
             super::tasks::PENDING_TASK_DONE
         );

@@ -213,16 +213,6 @@ impl Store {
                 if request.no_change && task.kind != core::api::TaskKind::Change {
                     return Err(Error::invalid_field("no_change", "a change Task"));
                 }
-                let sql = format!(
-                    "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",
-                    super::tasks::PENDING_TASK_DONE
-                );
-                if db!(tx.query_row(&sql, [&scope.task], |row| row.get::<_, bool>(0))) {
-                    return Err(Error::new(
-                        ErrorCode::Busy,
-                        "This Attempt already has a done submission awaiting verification",
-                    ));
-                }
             }
             if super::command_binding(tx, &request.id)?.is_some()
                 || super::write_exists(tx, &request.id)?
@@ -238,6 +228,12 @@ impl Store {
                 "Task fact operation id is bound to a completion digest",
             )?;
             validate_id_age(&request.id, now)?;
+            let mut events = Vec::new();
+            if kind == TaskFactKind::Done {
+                events.extend(crate::tasks::supersede_pending_done_tx(
+                    tx, &scope.task, &request.id, now,
+                )?);
+            }
             let receipt_scope = CommandScope {
                 op_id: request.id.clone(),
                 ..scope.clone()
@@ -260,10 +256,8 @@ impl Store {
                 &value,
                 now,
             )?;
-            Ok(Change {
-                value,
-                events: vec![event],
-            })
+            events.push(event);
+            Ok(Change { value, events })
         })
     }
 }

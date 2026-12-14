@@ -1693,7 +1693,7 @@ pub(crate) fn task_scope_workspace_on(
 
 fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmission>> {
     let sql = format!(
-        "SELECT e.seq,e.data {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 ORDER BY e.seq LIMIT 1"
+        "SELECT e.seq,e.data {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 ORDER BY e.seq DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = db!(conn
         .query_row(&sql, [task], |row| Ok((row.get(0)?, row.get(1)?)),)

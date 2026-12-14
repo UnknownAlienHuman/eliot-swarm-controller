@@ -324,6 +324,9 @@ target = "store.md"
 take = "Verify Attempt credentials and commit authenticated runtime facts."
 why = "Part of the Task Attempt Store owner split from task_attempts.rs."
 src = "checked"
+edits = [
+  { stage = 3, what = "Check pending done after review, boot and Owner resume. An applied correction cannot mask the submission. Recheck its sequence before settlement and expose supersession and the current wait.", refs = ["crates/eliot-store/src/task_attempts/runtime.rs:128-141", "crates/eliot-store/src/task_attempts/facts.rs:231-237", "crates/eliot-store/src/task_attempts/owner_control.rs:529-544", "crates/eliot-store/src/tasks/transitions.rs:870-900", "crates/eliot-store/src/check_runs.rs:877-882", "crates/eliot-store/src/task_attempts/projections.rs:68-94"] },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/task_attempts/intents.rs"

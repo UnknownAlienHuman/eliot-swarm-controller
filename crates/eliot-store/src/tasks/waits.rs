@@ -241,6 +241,10 @@ const PUBLICATION_RECHECK: &str =
 
 pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
     let (next_step, owner_action) = match reason {
+        "done_pending" => (
+            "Swarm will verify the latest task.done submission before starting checks or review.",
+            None,
+        ),
         "queued" => (
             "The integrator will prepare this change when its repository is available.",
             None,

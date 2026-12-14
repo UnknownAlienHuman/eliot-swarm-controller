@@ -526,7 +526,23 @@ fn resume_tx(
             resume,
         },
     )?;
-    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    // A parked executor keeps its submission for verification after resume.
+    // If it cannot resume, close the submission before releasing its scope.
+    let mut events = Vec::new();
+    if target == TaskStatus::Ready {
+        events.extend(crate::tasks::supersede_pending_done_tx(
+            tx,
+            task,
+            &request.id,
+            now,
+        )?);
+    }
+    events.extend(persist_task_execution_transition_tx(
+        tx,
+        &transition,
+        None,
+        now,
+    )?);
     write_previous_hold_tx(
         tx,
         task,
