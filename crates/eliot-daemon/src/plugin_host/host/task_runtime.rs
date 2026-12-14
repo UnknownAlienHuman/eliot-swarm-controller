@@ -1267,7 +1267,7 @@ impl PluginHost {
         };
         let result: Result<eliot_store::TaskStopProof> = async {
             scope.validate()?;
-            let (intent, prior) = {
+            let (intent, prior, idle_pause) = {
                 let mut store = self.state.store.lock().await;
                 let prior = store.begin_task_stop(&scope, now_ms())?.ok_or_else(|| {
                     Error::new(
@@ -1278,7 +1278,11 @@ impl PluginHost {
                 let intent = store.task_runtime_intent(&scope)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Task stop intent was not found")
                 })?;
-                (intent, prior)
+                let idle_pause = intent.attempt.role == AttemptRole::Executor
+                    && intent.turn_id.is_some()
+                    && store.retained_owner_pause_for_stop(&scope, scope.rev)?
+                    && store.prove_task_stop_turn(&scope).is_ok();
+                (intent, prior, idle_pause)
             };
             #[cfg(windows)]
             self.require_local_task_custody(&intent.custody_namespace)
@@ -1293,7 +1297,10 @@ impl PluginHost {
                 // A parked Attempt can already have closed custody from a different stop operation.
                 proof
             } else if let Some(identity) = &receipt.process {
-                if prior == eliot_core::CommandState::Accepted
+                // An idle executor has no interrupt to drain. Close the owned
+                // family directly and still prove exit, journal drain and WIP.
+                if !idle_pause
+                    && prior == eliot_core::CommandState::Accepted
                     && !intent.custody_namespace.trim().is_empty()
                 {
                     self.request_task_shutdown(&scope, identity).await?;

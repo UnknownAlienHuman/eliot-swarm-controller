@@ -435,7 +435,14 @@ impl Store {
                     scope: scope.clone(),
                 },
             )?;
-            let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            // No new input receipt or native terminal will arrive for this retained turn.
+            events.extend(detector::recover_report_tx(
+                tx,
+                scope,
+                intent.turn_id.as_deref(),
+                now,
+            )?);
             Ok(Change {
                 value: true,
                 events,
