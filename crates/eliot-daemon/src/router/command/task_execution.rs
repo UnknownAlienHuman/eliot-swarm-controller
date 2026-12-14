@@ -62,7 +62,7 @@ enum TaskDispatch {
     CloudPoll(CommandScope),
     Result,
     Analysis,
-    Cleanup,
+    Cleanup(CommandScope),
     InfraProbe,
     Steer(TaskDetectorSteer),
 }
@@ -139,8 +139,8 @@ impl Router {
                 return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
             }
             if admit {
-                if store.has_due_task_cleanup(task_id, now)? {
-                    return Ok(Some(TaskDispatch::Cleanup));
+                if let Some(scope) = store.due_task_cleanup(task_id, now)? {
+                    return Ok(Some(TaskDispatch::Cleanup(scope)));
                 }
                 if let Some((scope, false)) = intent {
                     return Ok(Some(TaskDispatch::Runtime(scope, false)));

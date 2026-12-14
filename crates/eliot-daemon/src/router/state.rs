@@ -133,18 +133,19 @@ impl Router {
         let (launch_arbitration, _) = watch::channel(0_u64);
         let monitoring = Monitoring::new(Arc::clone(&store), bus.clone(), Arc::clone(&secrets));
         let acl_notices = Arc::new(crate::acl_notice::AclNotices::default());
+        let projection_readers = Arc::new(
+            eliot_store::ProjectionReaders::new(data_root.join("eliot.db"))
+                .with_hierarchy_limits(config.limits),
+        );
         let workspaces = WorkspaceManager::new(
             data_root.clone(),
             Arc::clone(&store),
+            Arc::clone(&projection_readers),
             bus.clone(),
             Arc::clone(&secrets),
             progress.clone(),
             monitoring.clone(),
             Arc::clone(&acl_notices),
-        );
-        let projection_readers = Arc::new(
-            eliot_store::ProjectionReaders::new(data_root.join("eliot.db"))
-                .with_hierarchy_limits(config.limits),
         );
         let plugin_host = PluginHost::new(
             PluginHostOptions::new(

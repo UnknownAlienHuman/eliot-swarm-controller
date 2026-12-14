@@ -178,6 +178,7 @@ struct State {
     acl_notices: Arc<crate::acl_notice::AclNotices>,
     data_root: PathBuf,
     store: StoreHandle,
+    projection_readers: Arc<eliot_store::ProjectionReaders>,
     bus: Bus,
     secrets: SecretSet,
     progress: watch::Sender<u64>,
@@ -210,9 +211,14 @@ pub(crate) fn custody_capability() -> Value {
 }
 
 impl WorkspaceManager {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Workspace custody shares the Router's writer, snapshot readers and lifecycle handles."
+    )]
     pub(crate) fn new(
         data_root: PathBuf,
         store: StoreHandle,
+        projection_readers: Arc<eliot_store::ProjectionReaders>,
         bus: Bus,
         secrets: SecretSet,
         progress: watch::Sender<u64>,
@@ -224,6 +230,7 @@ impl WorkspaceManager {
                 acl_notices,
                 data_root,
                 store,
+                projection_readers,
                 bus,
                 secrets,
                 progress,
@@ -1298,15 +1305,21 @@ impl WorkspaceManager {
             agent_id: preparation.agent.clone(),
             generation: preparation.target_generation,
         };
-        let (profile, binding) = {
-            let store = self.inner.store.lock().await;
-            let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
-                return Ok(None);
-            };
-            let Some(binding) = store.worktree_scratch_binding(preparation)? else {
-                return Ok(None);
-            };
-            (profile, binding)
+        // Discovery grants no custody. Recheck both facts under the writer
+        // when reserving each directory below.
+        let candidate = preparation.clone();
+        let Some((profile, binding)) =
+            crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
+                let Some(profile) = Self::scratch_reclaim_profile(store, &candidate)? else {
+                    return Ok(None);
+                };
+                Ok(store
+                    .worktree_scratch_binding(&candidate)?
+                    .map(|binding| (profile, binding)))
+            })
+            .await?
+        else {
+            return Ok(None);
         };
         let scratch = frozen_scratch(&profile)?;
         if scratch.is_empty() {
@@ -1344,7 +1357,7 @@ impl WorkspaceManager {
                     return Ok(None);
                 }
                 let store = self.inner.store.lock().await;
-                if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
+                if Self::scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
                     return Ok(None);
                 }
                 let Some(reservation) = store.reserve_worktree_scratch(preparation, &binding)?
@@ -1423,7 +1436,6 @@ impl WorkspaceManager {
 
     #[cfg(windows)]
     fn scratch_reclaim_profile(
-        &self,
         store: &eliot_store::Store,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<Value>> {

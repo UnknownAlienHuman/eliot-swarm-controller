@@ -241,17 +241,23 @@ impl Router {
                 break;
             }
         }
-        {
+        let recovery = self
+            .read_snapshot(move |store| store.provider_hold_recovery(now))
+            .await?;
+        if let Some(plan) = recovery {
             let mut store = self.inner.store.lock().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(HashMap::new());
             }
-            let recovery = store.prepare_provider_hold_recovery(now)?;
+            let recovery = store.prepare_provider_hold_recovery(&plan, now)?;
             self.publish_locked(&recovery);
             drop(store);
             if !recovery.is_empty() {
                 self.signal_progress();
             }
+        }
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Ok(HashMap::new());
         }
         let (tasks, candidates, mut holds) = self
             .read_snapshot(move |store| {

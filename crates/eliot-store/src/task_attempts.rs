@@ -249,7 +249,11 @@ fn settle_task_detector_turn_tx(
     Ok(())
 }
 
-pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
+// Discovery finds the original Start in Runtime history. Admission binds
+// that exact receipt by key and rechecks the same live cleanup predicates.
+macro_rules! task_workspace_cleanups {
+    ($start:literal) => {
+        concat!("
     SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
            CASE WHEN j.id IS NULL THEN c.updated_at
                 WHEN j.state='planned' AND j.outcome IS NULL THEN j.updated_at
@@ -257,9 +261,7 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
     FROM task_custody_with_workspace c
     JOIN tasks t ON t.id=c.task_id
     JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
-    JOIN task_runtime_intents i ON i.op_id=(
-        SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
-          AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
+    JOIN task_runtime_intents i ON ", $start, "
     LEFT JOIN integration_steps j ON j.id=(
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
@@ -324,7 +326,19 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
            CASE WHEN state='planned' AND outcome IS NULL THEN updated_at ELSE updated_at+30000 END
     FROM integration_steps
     WHERE kind='cleanup' AND state IN ('planned','sending','unknown')
-      AND json_extract(admissions,'$.effect')='remove_remote_branch'";
+      AND json_extract(admissions,'$.effect')='remove_remote_branch'")
+    };
+}
+
+pub(super) const TASK_WORKSPACE_CLEANUPS: &str = task_workspace_cleanups!(
+    "i.op_id=(
+        SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
+          AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)"
+);
+
+pub(super) const TASK_WORKSPACE_CLEANUP_FOR_START: &str = task_workspace_cleanups!(
+    "i.op_id=?3 AND i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'"
+);
 
 /// An active replacement may release its exact stopped predecessor only after
 /// the accepted restart_clean resolution, while the replacement Start remains

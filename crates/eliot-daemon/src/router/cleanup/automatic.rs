@@ -652,15 +652,13 @@ impl Router {
     }
 
     async fn reclaim_workspace_scratch(&self, key: (String, i64)) -> Result<()> {
-        let Some(workspace) =
-            self.inner
-                .store
-                .lock()
-                .await
-                .get_workspace(&key.0)?
-                .filter(|workspace| {
-                    workspace.target_generation == key.1 && workspace.phase == WorkspacePhase::Ready
-                })
+        let agent = key.0.clone();
+        let Some(workspace) = self
+            .read_snapshot(move |store| store.get_workspace(&agent))
+            .await?
+            .filter(|workspace| {
+                workspace.target_generation == key.1 && workspace.phase == WorkspacePhase::Ready
+            })
         else {
             return Ok(());
         };

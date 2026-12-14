@@ -7,7 +7,7 @@ mod observe;
 mod steps;
 mod sweep;
 
-use super::{Router, StoreHandle};
+use super::Router;
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::api::{

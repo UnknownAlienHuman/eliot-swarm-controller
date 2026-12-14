@@ -250,7 +250,7 @@ impl Router {
                                 TaskDispatch::Analysis => wakes.check_intents.push(task),
                                 TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(_) => wakes.check_results.push(task),
                                 TaskDispatch::InfraProbe => {}
-                                TaskDispatch::Cleanup if !progress => { queue.deferred.insert(task); }
+                                TaskDispatch::Cleanup(_) if !progress => { queue.deferred.insert(task); }
                                 _ => { queue.ready.insert(task); }
                             },
                             Err(error) => {
@@ -427,7 +427,9 @@ impl Router {
                 .map(|_| true),
             TaskDispatch::Result => self.drive_task_result(task, shutdown).await.map(|_| true),
             TaskDispatch::Analysis => self.claim_task_analyst(task, shutdown).await.map(|_| true),
-            TaskDispatch::Cleanup => workspaces.cleanup_task_workspace(task, shutdown).await,
+            TaskDispatch::Cleanup(scope) => {
+                workspaces.cleanup_task_workspace(&scope, shutdown).await
+            }
             TaskDispatch::InfraProbe => workspaces
                 .probe_task_infra(task, shutdown)
                 .await

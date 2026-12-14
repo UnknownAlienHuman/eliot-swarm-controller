@@ -106,113 +106,96 @@ pub(super) async fn capture_agent(
     generation: i64,
     suspicion_window: Duration,
 ) -> Result<Option<CapturedAgent>> {
-    let binding = {
-        let store = router.inner.store.lock().await;
-        let Some(agent) = store.get_agent(agent_id)? else {
-            return Ok(None);
-        };
-        if agent.generation != generation {
-            return Ok(None);
-        }
-        agent
-    };
-    let Some((children, children_revision)) =
-        capture_child_activity(&router.inner.store, &binding, suspicion_window).await?
+    let id = agent_id.to_owned();
+    let Some(binding) = router
+        .read_snapshot(move |store| store.get_agent(&id))
+        .await?
+        .filter(|agent| agent.generation == generation)
     else {
         return Ok(None);
     };
-    let (
-        agent,
-        source_states,
-        source_healthy,
-        unhealthy_source_seq,
-        last_model_progress_at,
-        turn,
-        turn_command_id,
-        tool_coverage,
-        manager_progress_at,
-        code_progress,
-    ) = {
-        let store = router.inner.store.lock().await;
-        let Some(agent) = store.get_agent(agent_id)? else {
-            return Ok(None);
-        };
-        if agent.generation != generation
-            || agent.active_turn != binding.active_turn
-            || (children_revision.is_some()
-                && store.native_children_revision(agent_id, generation)? != children_revision)
-        {
-            return Ok(None);
-        }
-        let source_states = store
-            .list_source_states(agent_id, generation)?
-            .into_iter()
-            .map(serde_json::from_value::<SourceState>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Agent source state projection is invalid",
-                )
-            })?;
-        let last_model_progress_at = store.last_model_progress(agent_id, generation)?;
-        let turn = agent
-            .active_turn
-            .as_deref()
-            .map(|turn_id| store.get_turn(agent_id, generation, turn_id))
-            .transpose()?
-            .flatten();
-        let manager_progress_at = store
-            .native_model_progress(agent_id, generation)?
-            .into_iter()
-            .chain(turn.as_ref().and_then(|turn| turn.started_at))
-            .max();
-        let turn_command_id = match agent.active_turn.as_deref() {
-            Some(turn_id) => store.turn_command_id(agent_id, generation, turn_id)?,
-            None => None,
-        };
-        let source_healthy = native_sources_healthy(&source_states);
-        let unhealthy_source_seq = if source_is_unhealthy(agent.state, &source_states) {
-            source_states
-                .iter()
-                .filter(|source| source_is_unhealthy(agent.state, std::slice::from_ref(source)))
-                .filter_map(|source| {
-                    store
-                        .latest_unhealthy_source_event_seq(agent_id, generation, &source.source)
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .max()
-        } else {
-            None
-        };
-        let tool_coverage = match (agent.active_turn.as_deref(), source_healthy) {
-            (Some(turn_id), Some(true)) => {
-                store.active_tool_coverage(agent_id, generation, turn_id)?
-            }
-            (Some(_), _) => eliot_store::ActiveToolCoverage::Unknown,
-            (None, _) => eliot_store::ActiveToolCoverage::Unknown,
-        };
-        let code_progress = store.code_progress_state(
-            &agent.id,
-            generation,
-            agent.workspace.as_deref(),
-            agent.active_turn.as_deref(),
-        )?;
-        (
-            agent,
-            source_states,
-            source_healthy,
-            unhealthy_source_seq,
-            last_model_progress_at,
-            turn,
-            turn_command_id,
-            tool_coverage,
-            manager_progress_at,
-            code_progress,
-        )
+    let Some((children, children_revision)) =
+        capture_child_activity(router, &binding, suspicion_window).await?
+    else {
+        return Ok(None);
     };
+    router
+        .read_snapshot(move |store| capture_agent_on(store, &binding, children, children_revision))
+        .await
+}
+
+fn capture_agent_on(
+    store: &eliot_store::Store,
+    binding: &Agent,
+    children: eliot_store::NativeChildrenAttention,
+    children_revision: Option<i64>,
+) -> Result<Option<CapturedAgent>> {
+    let generation = binding.generation;
+    let agent_id = binding.id.as_str();
+    let Some(agent) = store.get_agent(agent_id)? else {
+        return Ok(None);
+    };
+    if agent.generation != generation
+        || agent.active_turn != binding.active_turn
+        || (children_revision.is_some()
+            && store.native_children_revision(agent_id, generation)? != children_revision)
+    {
+        return Ok(None);
+    }
+    let source_states = store
+        .list_source_states(agent_id, generation)?
+        .into_iter()
+        .map(serde_json::from_value::<SourceState>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Agent source state projection is invalid",
+            )
+        })?;
+    let last_model_progress_at = store.last_model_progress(agent_id, generation)?;
+    let turn = agent
+        .active_turn
+        .as_deref()
+        .map(|turn_id| store.get_turn(agent_id, generation, turn_id))
+        .transpose()?
+        .flatten();
+    let manager_progress_at = store
+        .native_model_progress(agent_id, generation)?
+        .into_iter()
+        .chain(turn.as_ref().and_then(|turn| turn.started_at))
+        .max();
+    let turn_command_id = match agent.active_turn.as_deref() {
+        Some(turn_id) => store.turn_command_id(agent_id, generation, turn_id)?,
+        None => None,
+    };
+    let source_healthy = native_sources_healthy(&source_states);
+    let unhealthy_source_seq = if source_is_unhealthy(agent.state, &source_states) {
+        source_states
+            .iter()
+            .filter(|source| source_is_unhealthy(agent.state, std::slice::from_ref(source)))
+            .filter_map(|source| {
+                store
+                    .latest_unhealthy_source_event_seq(agent_id, generation, &source.source)
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+    } else {
+        None
+    };
+    let tool_coverage = match (agent.active_turn.as_deref(), source_healthy) {
+        (Some(turn_id), Some(true)) => store.active_tool_coverage(agent_id, generation, turn_id)?,
+        (Some(_), _) => eliot_store::ActiveToolCoverage::Unknown,
+        (None, _) => eliot_store::ActiveToolCoverage::Unknown,
+    };
+    let code_progress = store.code_progress_state(
+        &agent.id,
+        generation,
+        agent.workspace.as_deref(),
+        agent.active_turn.as_deref(),
+    )?;
     let self_started_turn = turn
         .as_ref()
         .is_some_and(|turn| turn.native_trigger.is_some());
@@ -288,7 +271,7 @@ pub(super) async fn source_incident_recovered(
 }
 
 pub(super) async fn capture_child_activity(
-    store: &super::StoreHandle,
+    router: &Router,
     manager: &Agent,
     suspicion_window: Duration,
 ) -> Result<Option<(eliot_store::NativeChildrenAttention, Option<i64>)>> {
@@ -296,22 +279,28 @@ pub(super) async fn capture_child_activity(
     if manager.observe_only {
         return Ok(Some((children, None)));
     }
-    let (through, revision) = {
-        let store = store.lock().await;
-        let Some(current) = store.get_agent(&manager.id)? else {
-            return Ok(None);
-        };
-        if current.generation != manager.generation || current.active_turn != manager.active_turn {
-            return Ok(None);
-        }
-        let Some(revision) = store.native_children_revision(&manager.id, manager.generation)?
-        else {
-            return Ok(None);
-        };
-        (
-            store.native_children_attention_end(&manager.id, manager.generation)?,
-            revision,
-        )
+    let manager_id = manager.id.clone();
+    let generation = manager.generation;
+    let active_turn = manager.active_turn.clone();
+    let Some((through, revision)) = router
+        .read_snapshot(move |store| {
+            let Some(current) = store.get_agent(&manager_id)? else {
+                return Ok(None);
+            };
+            if current.generation != generation || current.active_turn != active_turn {
+                return Ok(None);
+            }
+            let Some(revision) = store.native_children_revision(&manager_id, generation)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                store.native_children_attention_end(&manager_id, generation)?,
+                revision,
+            )))
+        })
+        .await?
+    else {
+        return Ok(None);
     };
     let Some(through) = through else {
         return Ok(Some((children, Some(revision))));
@@ -320,37 +309,41 @@ pub(super) async fn capture_child_activity(
     let suspicion_ms = i64::try_from(suspicion_window.as_millis()).unwrap_or(i64::MAX);
     let mut after = None;
     loop {
-        let page = {
-            let store = store.lock().await;
-            let page = store.native_children_attention_page(
-                &manager.id,
-                manager.generation,
-                after.as_deref(),
-                &through,
-                observed_at,
-                suspicion_ms,
-            )?;
-            // Check every page against the original cohort revision as well as
-            // the manager generation/turn; no mixed-time counts may escape.
-            let Some(current) = store.get_agent(&manager.id)? else {
-                return Ok(None);
-            };
-            if current.generation != manager.generation
-                || current.active_turn != manager.active_turn
-                || store.native_children_revision(&manager.id, manager.generation)?
-                    != Some(revision)
-            {
-                return Ok(None);
-            }
-            page
+        let manager_id = manager.id.clone();
+        let active_turn = manager.active_turn.clone();
+        let end = through.clone();
+        let Some(page) = router
+            .read_snapshot(move |store| {
+                // Check each pinned page against the original cohort before counting it.
+                let Some(current) = store.get_agent(&manager_id)? else {
+                    return Ok(None);
+                };
+                if current.generation != generation
+                    || current.active_turn != active_turn
+                    || store.native_children_revision(&manager_id, generation)? != Some(revision)
+                {
+                    return Ok(None);
+                }
+                store
+                    .native_children_attention_page(
+                        &manager_id,
+                        generation,
+                        after.as_deref(),
+                        &end,
+                        observed_at,
+                        suspicion_ms,
+                    )
+                    .map(Some)
+            })
+            .await?
+        else {
+            return Ok(None);
         };
         children.append(page.summary);
         let Some(next) = page.next else {
             break;
         };
         after = Some(next);
-        // Give admission and native ingestion an opportunity between bounded
-        // pages, even when the next mutex acquisition could otherwise be ready.
         tokio::task::yield_now().await;
     }
     Ok(Some((children, Some(revision))))

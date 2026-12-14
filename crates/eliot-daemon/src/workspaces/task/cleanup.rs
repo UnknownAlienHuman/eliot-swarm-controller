@@ -15,6 +15,13 @@ struct TaskRemovalPreflight {
 }
 
 impl WorkspaceManager {
+    async fn cleanup_step(&self, id: String) -> Result<TaskCleanupStep> {
+        crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
+            store.task_cleanup_step(&id)
+        })
+        .await
+    }
+
     async fn matches_retained_task_card(
         &self,
         workspace: &TaskWorkspaceCustody,
@@ -52,19 +59,22 @@ impl WorkspaceManager {
 
     pub(crate) async fn cleanup_task_workspace(
         &self,
-        task: &str,
+        scope: &CommandScope,
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
         let update_accepted =
             crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
                 .unwrap_or(false);
-        let step =
+        let id =
             self.inner
                 .store
                 .lock()
                 .await
-                .plan_task_cleanup(task, now_ms(), update_accepted)?;
-        let Some(step) = step else { return Ok(false) };
+                .plan_task_cleanup(scope, now_ms(), update_accepted)?;
+        let Some(id) = id else { return Ok(false) };
+        // Read the committed journal entry and its Runtime, WIP and custody
+        // together. Effect admission rechecks the live step under the writer.
+        let step = self.cleanup_step(id).await?;
         if step.effect == Effect::RemoveRemoteBranch {
             let result = self.drive_remote_cleanup(&step, shutdown).await;
             let events = match result {
@@ -173,7 +183,7 @@ impl WorkspaceManager {
             let _ = git
                 .delete_branch(scope, &head, expected, lease, policy)
                 .await;
-            let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
+            let sent = self.cleanup_step(step.id.clone()).await?;
             require_closed_sender(&sent)?;
         }
         git.branch_tip(&head).await
@@ -465,7 +475,7 @@ impl WorkspaceManager {
             }
         }
 
-        let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
+        let sent = self.cleanup_step(step.id.clone()).await?;
         git.reconcile(self, &sent).await.map(Some)
     }
 

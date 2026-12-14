@@ -916,6 +916,10 @@ pub(super) fn accept_profile_routes_tx(
     insert_definition(tx, ROUTES, next_revision(current)?, definition)
 }
 
+pub(super) fn routes_revision(conn: &Connection) -> Result<i64> {
+    revision(conn, ROUTES)
+}
+
 fn revision(conn: &Connection, kind: &str) -> Result<i64> {
     conn.query_row(
         "SELECT COALESCE(MAX(revision), 0) FROM accepted_definitions WHERE kind = ?1",

@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::task_attempts::{
-    TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization, task_cleanup_workspace_on,
+    TASK_WORKSPACE_CLEANUP_FOR_START, TASK_WORKSPACE_CLEANUPS,
+    TaskRestartCleanReleaseAuthorization, task_cleanup_workspace_on,
 };
 use crate::workspace::settle_task_cleanup_workspace_tx;
 use eliot_core::api::{
@@ -58,29 +59,45 @@ pub struct TaskCleanupStep {
 }
 
 impl Store {
-    pub fn has_due_task_cleanup(&self, task: &str, now: i64) -> Result<bool> {
+    pub fn due_task_cleanup(&self, task: &str, now: i64) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
-        Ok(db!(self.connection.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE task_id=?1 AND deadline<=?2)"),
-            params![task, now], |row| row.get(0),
-        )))
+        let mut due = db!(self.connection.prepare_cached(&format!(
+            "SELECT scope_json FROM ({TASK_WORKSPACE_CLEANUPS})
+             WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json LIMIT 1"
+        )));
+        let Some(raw) = db!(due
+            .query_row(params![task, now], |row| row.get::<_, String>(0))
+            .optional())
+        else {
+            return Ok(None);
+        };
+        let scope: CommandScope = decode_step(&raw)?;
+        scope.validate()?;
+        if scope.task != task {
+            return Err(cleanup_integrity());
+        }
+        Ok(Some(scope))
     }
 
+    /// Return only the journal key. Project the full active step from a
+    /// committed snapshot before preflight, never from inside this write.
     pub fn plan_task_cleanup(
         &mut self,
-        task: &str,
+        candidate: &CommandScope,
         now: i64,
         update_accepted: bool,
-    ) -> Result<Option<TaskCleanupStep>> {
+    ) -> Result<Option<String>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
-            let row = db!(tx
+            let task = &candidate.task;
+            let mut due = db!(tx.prepare_cached(&format!(
+                "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUP_FOR_START})
+                 WHERE task_id=?1 AND deadline<=?2 AND json_extract(scope_json,'$.op_id')=?3
+                 ORDER BY deadline,scope_json LIMIT 1"
+            )));
+            let row = db!(due
                 .query_row(
-                    &format!(
-                        "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUPS})
-                     WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json LIMIT 1"
-                    ),
-                    params![task, now],
+                    params![task, now, candidate.op_id],
                     |row| Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
@@ -93,51 +110,42 @@ impl Store {
                 return Ok(None);
             };
             let scope: CommandScope = decode_step(&scope)?;
+            scope.validate()?;
+            if scope != *candidate {
+                return Err(cleanup_integrity());
+            }
             let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
             if !terminal && !update_accepted {
                 sync_cleanup_update_wait_tx(tx, &scope, now, true)?;
                 return Ok(None);
             }
             sync_cleanup_update_wait_tx(tx, &scope, now, false)?;
-            if let Some(id) = id.as_deref()
-                && state.as_deref() != Some("failed")
-            {
-                let step = read_cleanup(tx, id)?;
-                if let Some(authorization) = step.admission.restart_clean_release.as_ref()
-                    && !crate::task_attempts::task_restart_clean_release_authorization_valid_on(
-                        tx,
-                        &step.workspace.scope,
-                        authorization,
-                    )?
-                    && !step.reconciling
+            let inherited_authorization = if let Some(id) = id {
+                let (input, raw): (String, String) = db!(tx.query_row(
+                    "SELECT input,admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
+                    [&id],
+                    |row| Ok((row.get(0)?,row.get(1)?)),
+                ));
+                if decode_step::<CleanupInput>(&input)?.scope != scope {
+                    return Err(cleanup_integrity());
+                }
+                let authorization = decode_step::<CleanupAdmission>(&raw)?.restart_clean_release;
+                // An already sent effect must still be reconciled after revocation.
+                if matches!(state.as_deref(), Some("planned" | "failed"))
+                    && let Some(proof) = &authorization
+                    && !crate::task_attempts::task_restart_clean_release_authorization_valid_on(tx, &scope, proof)?
                 {
-                    cancel_unstarted_cleanup_tx(tx, id, &scope, now)?;
+                    cancel_unstarted_cleanup_tx(tx, &id, &scope, now)?;
                     return Ok(None);
                 }
-                return Ok(Some(step));
-            }
-
-            let inherited_authorization = if let Some(id) = id.as_deref() {
-                let raw: String = db!(tx.query_row(
-                    "SELECT admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
-                    [id],
-                    |row| row.get(0),
-                ));
-                decode_step::<CleanupAdmission>(&raw)?.restart_clean_release
+                if state.as_deref() != Some("failed") {
+                    return Ok(Some(id));
+                }
+                authorization
             } else {
                 None
             };
             let restart_clean_release = if let Some(authorization) = inherited_authorization {
-                if !crate::task_attempts::task_restart_clean_release_authorization_valid_on(
-                    tx,
-                    &scope,
-                    &authorization,
-                )? {
-                    if let Some(id) = id.as_deref() {
-                        cancel_unstarted_cleanup_tx(tx, id, &scope, now)?;
-                    }
-                    return Ok(None);
-                }
                 Some(authorization)
             } else if terminal {
                 None
@@ -147,8 +155,19 @@ impl Store {
             if !cleanup_task_eligible_on(tx, &scope, rev, restart_clean_release.as_ref())? {
                 return Ok(None);
             }
-            let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
-            let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
+            // Freeze the original Start and its Workspace, without projecting
+            // unrelated Runtime fields or scanning for live writers here.
+            let (common, archive): (String, Option<String>) = db!(tx.query_row(
+                "SELECT w.repo_common_dir,w.archive_oid FROM task_runtime_intents i
+                 JOIN task_attempts a USING(task_id,gen,attempt_id)
+                 JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
+                 JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL AND w.target_generation=c.gen
+                 WHERE i.op_id=?1 AND i.kind='start' AND i.task_id=?2 AND i.gen=?3
+                   AND i.attempt_id=?4 AND i.rev=?5 AND i.rev<=a.authorized_rev
+                   AND (i.gen<>0 OR a.role<>'executor')",
+                params![scope.op_id, task, scope.r#gen, scope.attempt_id, scope.rev],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()).ok_or_else(cleanup_integrity)?;
             let id = ulid::Ulid::generate().to_string();
             let admission = CleanupAdmission {
                 effect: TaskCleanupEffect::Archive,
@@ -164,14 +183,14 @@ impl Store {
                     task,
                     rev,
                     generation,
-                    preparation.repo_common_dir,
+                    common,
                     encode_json(&CleanupInput { scope })?,
                     encode_json(&admission)?,
                     archive,
                     now
                 ],
             )?;
-            read_cleanup(tx, &id).map(Some)
+            Ok(Some(id))
         })
     }
 

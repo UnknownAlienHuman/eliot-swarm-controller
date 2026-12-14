@@ -21,6 +21,77 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// A snapshot can nominate retired scopes and compute qualified probe targets.
+/// Only the writer can release a Hold or decide that it still needs an Owner.
+pub struct ProviderHoldRecovery {
+    routes: Option<(i64, i64)>,
+    retired: Vec<(String, String)>,
+    probe_scopes: String,
+}
+
+const RESTORABLE_OUTAGES: &str = "SELECT scope FROM provider_holds
+    WHERE kind='outage' AND task_only=0 AND state='held'
+      AND probe_profile IS NOT NULL AND task_probe_op IS NULL
+      AND retry_after IS NULL AND next_probe_at IS NULL
+      AND automatic_probes=0 AND probe_outcome_unknown=0
+      AND attention_notified=0
+    ORDER BY held_since,scope LIMIT 64";
+
+// Qualification results are write-once and retained. Count settled rows, not
+// MAX(rowid), since an older pending request can finish out of order.
+fn recovery_route_version(conn: &Connection) -> Result<Option<(i64, i64)>> {
+    if !has_route_holds(conn)? {
+        return Ok(None);
+    }
+    let settled = db!(conn.query_row(
+        "SELECT count(*) FROM route_qualifications WHERE result IS NOT NULL",
+        [],
+        |row| row.get(0),
+    ));
+    Ok(Some((super::definitions::routes_revision(conn)?, settled)))
+}
+
+fn orphaned_holds(conn: &Connection, now: i64, probe_scopes: &str) -> Result<Vec<(String, bool)>> {
+    let mut statement = conn.prepare_cached(
+        "WITH eligible AS (
+             SELECT h.*, (h.task_only=1 AND h.retry_after IS NULL
+                AND h.probe_outcome_unknown=0
+                AND h.kind IN ('rate_limit','quota','outage','breaker')
+                AND h.scope NOT IN (SELECT value FROM json_each(?2))
+                AND (h.next_probe_at IS NULL OR h.next_probe_at<=?1)) AS missing_target
+             FROM provider_holds h WHERE h.state='held' AND h.task_probe_op IS NULL
+         ) SELECT h.scope,h.missing_target FROM eligible h
+         WHERE
+           NOT EXISTS (
+             SELECT 1 FROM messages m WHERE m.recipient=0
+               AND m.thread='hold:' || h.scope AND m.owner_wait_closed_at IS NULL
+               AND (NOT h.missing_target OR json_extract(m.text,'$.reason')='probe_target_unavailable')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM tasks t JOIN task_attempts a ON a.task_id=t.id
+               AND a.gen=t.gen AND a.authorized_rev=t.rev
+               AND a.attempt_id=t.current_attempt_id
+             WHERE t.provider_wait_scope=h.scope AND t.status='held'
+               AND t.held_reason='provider' AND a.role='executor' AND a.status='parked'
+               AND a.native_work='observed'
+           )
+           AND ((h.task_only=1 AND (
+                h.kind IN ('auth','model_removed','model_mismatch')
+                OR (h.retry_after IS NULL AND h.next_probe_at IS NULL)
+                OR h.missing_target))
+             OR (h.task_only=0 AND h.kind='outage' AND h.retry_after IS NULL
+                   AND h.next_probe_at IS NULL))
+         ORDER BY h.held_since,h.scope LIMIT 64",
+    ).map_err(sql_error!())?;
+    statement
+        .query_map(params![now, probe_scopes], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())
+}
+
 const CLEAR_HOLD_METHOD: &str = "provider.clear_hold";
 const INTERVENING_RESTRICTION_BATCH: i64 = 64;
 const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
@@ -2088,70 +2159,59 @@ impl Store {
         result
     }
 
-    /// Recover older outage rows and surface orphaned Task Holds that have
-    /// no supported standalone probe. A later eligible Task can still trial
-    /// its Hold at the retained deadline.
-    pub fn prepare_provider_hold_recovery(&mut self, now: i64) -> Result<Vec<core::Event>> {
+    pub fn provider_hold_recovery(&self, now: i64) -> Result<Option<ProviderHoldRecovery>> {
+        let _snapshot = self.begin_projection()?;
+        let conn = &self.connection;
+        let routes = recovery_route_version(conn)?;
+        let mut retired = Vec::new();
+        let mut probe_scopes = String::from("[]");
+        if let Some((revision, _)) = routes
+            && let Some(definition) = super::definitions::routes(conn)?.definition
+        {
+            retired = removed_route_holds(conn, revision, &definition)?;
+            let probes = qualified_probe_routes(conn, revision, &definition)?;
+            probe_scopes = encode_json(&probes.keys().collect::<Vec<_>>())?;
+        }
+        if retired.is_empty()
+            && !db!(
+                conn.query_row(&format!("SELECT EXISTS({RESTORABLE_OUTAGES})"), [], |row| {
+                    row.get::<_, bool>(0)
+                })
+            )
+            && orphaned_holds(conn, now, &probe_scopes)?.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(ProviderHoldRecovery {
+            routes,
+            retired,
+            probe_scopes,
+        }))
+    }
+
+    /// Recheck Hold, Task and open-wait predicates after route projection.
+    /// A concurrent route edit or qualification is picked up on the next sweep.
+    pub fn prepare_provider_hold_recovery(
+        &mut self,
+        plan: &ProviderHoldRecovery,
+        now: i64,
+    ) -> Result<Vec<core::Event>> {
         self.task_write(|tx| {
-            let mut events = recover_removed_route_holds_tx(tx, now)?;
+            if recovery_route_version(tx)? != plan.routes {
+                return Ok(Vec::new());
+            }
+            let mut events = release_retired_holds_tx(tx, &plan.retired, now)?;
             let restored = {
-                let mut statement = tx.prepare(
+                let mut statement = db!(tx.prepare_cached(&format!(
                     "UPDATE provider_holds SET next_probe_at=MAX(?1,updated_at+1)
-                     WHERE scope IN (
-                        SELECT scope FROM provider_holds
-                        WHERE kind='outage' AND task_only=0 AND state='held'
-                          AND probe_profile IS NOT NULL AND task_probe_op IS NULL
-                          AND retry_after IS NULL AND next_probe_at IS NULL
-                          AND automatic_probes=0 AND probe_outcome_unknown=0
-                          AND attention_notified=0
-                        ORDER BY held_since,scope LIMIT 64
-                     ) RETURNING scope,next_probe_at",
-                ).map_err(sql_error!())?;
+                     WHERE scope IN ({RESTORABLE_OUTAGES}) RETURNING scope,next_probe_at",
+                )));
                 statement.query_map([now], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
                     .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(sql_error!())?
             };
-            let probe_scopes = standalone_probe_routes(tx)?;
-            let orphaned = {
-                let mut statement = tx.prepare(
-                    "WITH eligible AS (
-                         SELECT h.*, (h.task_only=1 AND h.retry_after IS NULL
-                            AND h.probe_outcome_unknown=0
-                            AND h.kind IN ('rate_limit','quota','outage','breaker')
-                            AND h.scope NOT IN (SELECT key FROM json_each(?2))
-                            AND (h.next_probe_at IS NULL OR h.next_probe_at<=?1)) AS missing_target
-                         FROM provider_holds h WHERE h.state='held' AND h.task_probe_op IS NULL
-                     ) SELECT h.scope,h.missing_target FROM eligible h
-                     WHERE
-                       NOT EXISTS (
-                         SELECT 1 FROM messages m WHERE m.recipient=0
-                           AND m.thread='hold:' || h.scope AND m.owner_wait_closed_at IS NULL
-                           AND (NOT h.missing_target OR json_extract(m.text,'$.reason')='probe_target_unavailable')
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM tasks t JOIN task_attempts a ON a.task_id=t.id
-                           AND a.gen=t.gen AND a.authorized_rev=t.rev
-                           AND a.attempt_id=t.current_attempt_id
-                         WHERE t.provider_wait_scope=h.scope AND t.status='held'
-                           AND t.held_reason='provider' AND a.role='executor' AND a.status='parked'
-                           AND a.native_work='observed'
-                       )
-                       AND ((h.task_only=1 AND (
-                            h.kind IN ('auth','model_removed','model_mismatch')
-                            OR (h.retry_after IS NULL AND h.next_probe_at IS NULL)
-                            OR h.missing_target))
-                         OR (h.task_only=0 AND h.kind='outage' AND h.retry_after IS NULL
-                               AND h.next_probe_at IS NULL))
-                     ORDER BY h.held_since,h.scope LIMIT 64",
-                ).map_err(sql_error!())?;
-                statement.query_map(params![now, encode_json(&probe_scopes)?], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-                })
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?
-            };
+            let orphaned = orphaned_holds(tx, now, &plan.probe_scopes)?;
             for (scope, next_probe_at) in restored {
                 events.push(super::insert_daemon_event(
                     tx, now, "provider.hold_probe_scheduled", "provider", None, None,
@@ -2580,15 +2640,35 @@ pub(super) fn recover_removed_route_holds_tx(
     }
 }
 
-/// Use retained qualification evidence to recover the exact Hold scopes of
-/// routes absent from the accepted definition.
 pub(super) fn release_removed_route_holds_tx(
     tx: &Transaction<'_>,
     revision: i64,
     routes: &core::api::RoutesDefinition,
     now: i64,
 ) -> Result<Vec<core::Event>> {
-    let has_route_holds: bool = tx
+    let retired = removed_route_holds(tx, revision, routes)?;
+    release_retired_holds_tx(tx, &retired, now)
+}
+
+// A Stop proof settles custody. The Attempt still retains its route binding.
+const UNUSED_ROUTE_HOLD: &str = "WHERE scope=?1 AND task_only=1 AND mapped_scope IS NULL
+               AND kind IN ('outage','breaker','rate_limit','quota') AND state='held'
+               AND probe_command IS NULL AND task_probe_op IS NULL AND probe_outcome_unknown=0
+               AND NOT EXISTS(SELECT 1 FROM tasks WHERE provider_wait_scope=?1 AND status='held')
+               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.observe_only=0
+                   AND (a.capacity_generation IS NOT NULL OR a.state NOT IN ('failed','stopped','lost'))
+                   AND json_extract(a.profile_snapshot,'$.accepted_route_binding.route_id')=?2)
+               AND NOT EXISTS (SELECT 1 FROM task_attempts
+                   WHERE json_extract(route_binding_json,'$.route_id')=?2)";
+
+/// Use retained qualification evidence to recover the exact Hold scopes of
+/// routes absent from the accepted definition.
+fn removed_route_holds(
+    conn: &Connection,
+    revision: i64,
+    routes: &core::api::RoutesDefinition,
+) -> Result<Vec<(String, String)>> {
+    let has_route_holds: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_only=1
                AND state='held' AND scope GLOB 'route:*' AND probe_outcome_unknown=0)",
@@ -2600,7 +2680,7 @@ pub(super) fn release_removed_route_holds_tx(
         return Ok(Vec::new());
     }
     let route_ids: Vec<_> = routes.route.iter().map(|route| &route.id).collect();
-    let mut statement = tx
+    let mut statement = conn
         .prepare_cached(
             "SELECT DISTINCT route_id,result FROM route_qualifications
              WHERE result IS NOT NULL AND route_id NOT IN (SELECT value FROM json_each(?1))",
@@ -2609,7 +2689,10 @@ pub(super) fn release_removed_route_holds_tx(
     let mut rows = statement
         .query([encode_json(&route_ids)?])
         .map_err(sql_error!())?;
-    let mut events = Vec::new();
+    let mut retired = Vec::new();
+    let mut eligible = db!(conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM provider_holds {UNUSED_ROUTE_HOLD})"
+    )));
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let route_id: String = row.get(0).map_err(sql_error!())?;
         let raw: String = row.get(1).map_err(sql_error!())?;
@@ -2624,55 +2707,42 @@ pub(super) fn release_removed_route_holds_tx(
             && qualification.binding.target.route_id == route_id
             && let Some(route) = qualification.binding.accepted_route(revision)
         {
-            events.extend(release_unused_route_hold_tx(
-                tx,
-                &route,
-                &route.scope()?,
-                now,
-            )?);
+            let scope = route.scope()?;
+            if db!(eligible.query_row(params![scope, route_id], |row| row.get::<_, bool>(0))) {
+                retired.push((scope, route_id));
+            }
         }
     }
-    Ok(events)
+    Ok(retired)
 }
 
-fn release_unused_route_hold_tx(
+fn release_retired_holds_tx(
     tx: &Transaction<'_>,
-    route: &core::AcceptedRouteBinding,
-    scope: &str,
+    retired: &[(String, String)],
     now: i64,
-) -> Result<Option<core::Event>> {
-    // A Stop proof settles custody. The Attempt still retains its route binding.
-    if tx
-        .execute(
-            "DELETE FROM provider_holds WHERE scope=?1 AND task_only=1 AND mapped_scope IS NULL
-               AND kind IN ('outage','breaker','rate_limit','quota') AND state='held'
-               AND probe_command IS NULL AND task_probe_op IS NULL AND probe_outcome_unknown=0
-               AND NOT EXISTS(SELECT 1 FROM tasks WHERE provider_wait_scope=?1 AND status='held')
-               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.observe_only=0
-                   AND (a.capacity_generation IS NOT NULL OR a.state NOT IN ('failed','stopped','lost'))
-                   AND json_extract(a.profile_snapshot,'$.accepted_route_binding.route_id')=?2)
-               AND NOT EXISTS (SELECT 1 FROM task_attempts
-                   WHERE json_extract(route_binding_json,'$.route_id')=?2)",
-            params![scope, route.route_id],
-        )
-        .map_err(sql_error!())?
-        == 0
-    {
-        return Ok(None);
+) -> Result<Vec<core::Event>> {
+    let mut events = Vec::new();
+    for (scope, route_id) in retired {
+        if db!(tx.execute(
+            &format!("DELETE FROM provider_holds {UNUSED_ROUTE_HOLD}"),
+            params![scope, route_id]
+        )) == 0
+        {
+            continue;
+        }
+        close_hold_wait_tx(tx, scope, now)?;
+        db!(tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [scope]));
+        events.push(super::insert_daemon_event(
+            tx,
+            now,
+            "provider.hold_cleared",
+            "provider",
+            None,
+            None,
+            json!({"scope":scope,"reason":"route_retired","route":route_id}),
+        )?);
     }
-    close_hold_wait_tx(tx, scope, now)?;
-    tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [scope])
-        .map_err(sql_error!())?;
-    super::insert_daemon_event(
-        tx,
-        now,
-        "provider.hold_cleared",
-        "provider",
-        None,
-        None,
-        json!({"scope":scope,"reason":"route_retired","route":route.route_id}),
-    )
-    .map(Some)
+    Ok(events)
 }
 
 pub(super) fn require_unheld_tx(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
@@ -3860,34 +3930,42 @@ fn standalone_probe_harnesses() -> Vec<&'static str> {
         .collect()
 }
 
+fn has_route_holds(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE state='held' AND scope GLOB 'route:*')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 fn standalone_probe_routes(
     conn: &Connection,
 ) -> Result<BTreeMap<String, core::AcceptedRouteBinding>> {
-    let mut bindings = BTreeMap::new();
-    let has_route_holds: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE state='held' AND scope GLOB 'route:*')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if !has_route_holds {
-        return Ok(bindings);
+    if has_route_holds(conn)? {
+        let accepted = super::definitions::routes(conn)?;
+        if let Some(routes) = accepted.definition {
+            return qualified_probe_routes(conn, accepted.routes_rev, &routes);
+        }
     }
+    Ok(BTreeMap::new())
+}
+
+fn qualified_probe_routes(
+    conn: &Connection,
+    revision: i64,
+    routes: &core::api::RoutesDefinition,
+) -> Result<BTreeMap<String, core::AcceptedRouteBinding>> {
+    let mut bindings = BTreeMap::new();
     let harnesses = standalone_probe_harnesses();
-    let accepted = super::definitions::routes(conn)?;
-    for route in accepted
-        .definition
-        .into_iter()
-        .flat_map(|routes| routes.route)
-    {
+    for route in &routes.route {
         if !harnesses.contains(&route.harness.as_str()) || !route.has_task_model() {
             continue;
         }
         if let Some(qualification) = super::definitions::latest_qualification(conn, &route.id)?
             && qualification.refusal.is_none()
-            && qualification.binding.target.matches_route(&route)
-            && let Some(binding) = qualification.binding.accepted_route(accepted.routes_rev)
+            && qualification.binding.target.matches_route(route)
+            && let Some(binding) = qualification.binding.accepted_route(revision)
         {
             bindings.insert(binding.scope()?, binding);
         }
