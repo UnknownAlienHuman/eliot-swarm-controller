@@ -421,6 +421,19 @@ impl Router {
                 candidate.args["registered_project"] = json!(registration.id);
             }
         }
+        // Preserve the submitted Goal for exact receipt replay. Its class is
+        // a Task field, separate from the native Goal payload.
+        let goal_class = candidate
+            .args
+            .get_mut("goal")
+            .and_then(Value::as_object_mut)
+            .and_then(|goal| goal.remove("class"))
+            .map(|value| {
+                serde_json::from_value::<eliot_core::api::TaskClass>(value).map_err(|_| {
+                    Error::invalid_field("args.goal.class", "default, heavy or simple")
+                })
+            })
+            .transpose()?;
         let Some((goal, project_policy)) =
             super::goals::launch::resolve_task_launch_goal(self, &candidate.args, principal)
                 .await?
@@ -468,12 +481,19 @@ impl Router {
         if launch.args.get("role").is_some() && selection.role.is_none() {
             return Err(Error::invalid_field("args.role", "a routing role name"));
         }
-        if let Some(role) = selection.role.as_deref() {
-            crate::config::validate_routing_role(role)?;
-            if selection.profile.is_some() || selection.harness.is_some() {
-                return unmapped_goal("a routing role cannot also select a profile or harness");
-            }
+        let role = selection
+            .role
+            .as_deref()
+            .map(|role| {
+                role.parse()
+                    .map_err(|_| Error::invalid_field("args.role", "default, heavy or simple"))
+            })
+            .transpose()?;
+        if role.is_some() && goal_class.is_some() && role != goal_class {
+            return unmapped_goal("the launch role conflicts with the Task class");
         }
+        let class = goal_class.or(role);
+
         if let Some((field, _)) = [
             ("max_rounds", goal.max_rounds),
             ("max_turns", goal.max_turns),
@@ -553,28 +573,12 @@ impl Router {
         }
         let requested_profile = selection.profile.as_deref();
         let requested_model = selection.selected_model();
-        let route_is_explicit = selection.harness.is_some()
-            || requested_model.is_some()
-            || requested_profile.is_some()
-            || selection.role.is_some();
-        let route = if let Some(role) = selection.role.as_deref() {
-            let routing = crate::config::load_routing_config(&self.inner.data_root)?;
-            let candidates = routing.candidates(role).unwrap_or_default();
-            let store = self.inner.store.lock().await;
-            let mut selected = None;
-            for profile in candidates {
-                if let Some(route) =
-                    store.select_bound_task_executor_route(&project, None, None, Some(profile))?
-                {
-                    selected = Some(route);
-                    break;
-                }
-            }
-            let Some(route) = selected else {
-                return unmapped_goal("the routing role has no qualified Task executor route");
-            };
-            Some(route)
-        } else if route_is_explicit {
+        let route_is_explicit =
+            selection.harness.is_some() || requested_model.is_some() || requested_profile.is_some();
+        if route_is_explicit && class.is_some() {
+            return unmapped_goal("a Task class cannot also pin a profile, harness or model");
+        }
+        let route = if route_is_explicit {
             let store = self.inner.store.lock().await;
             let Some(route) = store.select_bound_task_executor_route(
                 &project,
@@ -669,6 +673,7 @@ impl Router {
             checks: vec![check],
             kind: TaskKind::Change,
             mode: TaskMode::Direct,
+            class,
             review: None,
             depends: Vec::new(),
         };
@@ -1248,6 +1253,7 @@ impl Router {
                         .gate
                 };
                 Some(eliot_core::api::TaskDetailState {
+                    class: definition.class,
                     stop,
                     usage: store.task_attempt_usage(&request.task_id)?,
                     history: store.task_attempt_history(&request.task_id)?,

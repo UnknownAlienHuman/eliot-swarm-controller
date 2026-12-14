@@ -601,8 +601,8 @@ impl Store {
             && read_executor_gate_on(&self.connection, task)?.is_none()
             && (prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
                 || (!proposal.reason.uses_fallback()
-                    && selected_executor_route_on(&self.connection, &summary.project_id)?
-                        .is_none()))
+                    && selected_routes_for_task_on(&self.connection, task, &summary.project_id)?
+                        .is_empty()))
         {
             return Ok(None);
         }
@@ -662,6 +662,11 @@ impl Store {
                 return Ok(Vec::new());
             }
             let (workflow_rev, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
+            if let Some(route) = &input.route_binding
+                && !executor_choice_current_on(tx, &task.task_id, &task.project_id, input, route)?
+            {
+                return Ok(Vec::new());
+            }
             let prior = read_executor_gate_on(tx, &task.task_id)?;
             if let Some(gate) = &prior
                 && gate

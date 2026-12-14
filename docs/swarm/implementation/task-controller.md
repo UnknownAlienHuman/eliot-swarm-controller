@@ -27,7 +27,7 @@
 
 **Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Порог shared progress detector закреплён контрактом runtime.md, другие пороги детектора и размер порций требуют измерения; польза ролей измеряется по принятому результату.
 
-Донор: FIFO — `crates/eliot-store/src/task_integration/queue.rs:30`, `crates/eliot-store/src/task_attempts/owner_control.rs:214`, `crates/eliot-store/src/tasks.rs:4514`, `crates/eliot-store/src/task_integration/train.rs:248`. `crates/eliot-daemon/src/router/goals.rs`, `task_scope.rs`, `crates/eliot-daemon/src/git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
+Донор: класс при запуске (чтение кода 14.12.2026) — `crates/eliot-daemon/src/router/task_records.rs:409,478,566`. FIFO — `crates/eliot-store/src/task_integration/queue.rs:30`, `crates/eliot-store/src/task_attempts/owner_control.rs:214`, `crates/eliot-store/src/tasks.rs:4514`, `crates/eliot-store/src/task_integration/train.rs:248`. `crates/eliot-daemon/src/router/goals.rs`, `task_scope.rs`, `crates/eliot-daemon/src/git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
 Stage 8 callback and committed continuation evidence — [existing false-done continuation at task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398), [counter writer at tasks.rs:4367](../../../crates/eliot-store/src/tasks.rs#L4367), [task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398).
 
 ---
@@ -69,12 +69,12 @@ path before cutover. The durable folder fence preserves prior admissions.
 A new direct or queued managed Goal, including one inherited from Project
 policy, admits a Task or returns an explicit refusal. The launch bridge
 requires an Owner request that accepts Task receipts. Task admission binds the
-registered checkout, uses the Project's Task route and owned worktree, and
+registered checkout, uses the Task class and Project-owned worktree, and
 requires an exact approved workflow check. An Owner workspace launch resolves
 and registers the Project from settings before reading inherited policy. A
 workspace launch without a verified Project returns a refusal. Private chat
-does not require Project resolution. Explicit native route, different
-checkout, named worktree, base and Goal policy overrides require an exact
+does not require Project resolution. Explicit profile, harness or model selectors require one qualified route and cannot be combined with a class.
+A different checkout, named worktree, base and Goal policy overrides require an exact
 Task mapping before admission. A queued Goal waits in the Task scheduler, and
 the original intent reads back the Task ID. Plain launches keep Agent
 admission. A queued plain launch stays plain if Project policy changes while
@@ -97,8 +97,8 @@ switch into a different Project with an unsupported check mapping returns
 destination Project for checked work.
 
 Control journal compatibility version 2 accepts bound launch controls. A managed
-launch can bind the registered checkout, Git common directory, approved qualified
-executor route, resolved base commit, and requested branch. The command must
+launch can bind the registered checkout, Git common directory, resolved base
+commit, requested branch and an explicit qualified executor pin. The command must
 uniquely match one required workflow check. An explicit deadline can shorten
 that check's workflow TTL; an omitted deadline uses the workflow TTL. The
 bound launch receipt freezes the check's input globs, deadline and Owner-approved
@@ -110,8 +110,9 @@ Control compatibility level 4 replays this frozen check policy; rollback
 preflight returns RollbackHeld for a level-3 release after such a launch is witnessed.
 Claim and Start enforce
 these bindings after restart and after an edit replaces an unsent Start.
-An explicit profile pins its qualified Executor route; an explicit role pins the
-first configured candidate with one qualified Executor route. A named
+The desktop submits the [Task class](routing.md) under the Goal. A managed
+launch role selects the same class. Conflicting choices are refused.
+Without a pin or a class the scheduler uses the default list. A named
 `--worktree` pins that branch, while bare `--worktree` pins the generated
 `swarm/<Task ID>-g1` branch. Both freeze the resolved Git base.
 

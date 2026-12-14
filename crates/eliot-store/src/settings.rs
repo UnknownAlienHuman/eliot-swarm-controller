@@ -5,6 +5,57 @@ use eliot_core::api::{
 };
 
 pub const SETTINGS_HISTORY_LIMIT: usize = 100;
+pub const MAX_CONFIG_BYTES: usize = 128 * 1024;
+
+pub fn read_definition_source(
+    data_root: &std::path::Path,
+    name: &str,
+) -> core::Result<Option<String>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(data_root.join(name)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(core::Error::new(
+                ErrorCode::ProfileError,
+                format!("{name}: cannot read configuration file"),
+            ));
+        }
+    };
+    let mut reader = file.take((MAX_CONFIG_BYTES + 1) as u64);
+    let mut bytes = Vec::with_capacity(MAX_CONFIG_BYTES + 1);
+    reader.read_to_end(&mut bytes).map_err(|_| {
+        core::Error::new(
+            ErrorCode::ProfileError,
+            format!("{name}: cannot read configuration file"),
+        )
+    })?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(core::Error::new(
+            ErrorCode::ProfileError,
+            format!("{name}: file exceeds the 128 KiB bound"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| core::Error::new(ErrorCode::ProfileError, format!("{name}: invalid UTF-8")))
+}
+
+/// Resolve settings from the opened database's data directory. A backup
+/// opened without its settings must never borrow the live daemon's policy.
+pub(crate) fn routing_on(conn: &Connection) -> Result<core::RoutingConfig> {
+    let Some(root) = conn
+        .path()
+        .and_then(|path| std::path::Path::new(path).parent())
+    else {
+        return Ok(core::RoutingConfig::default());
+    };
+    read_definition_source(root, "config.toml")?
+        .as_deref()
+        .map(core::RoutingConfig::from_settings)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SettingsRouteUpdate {

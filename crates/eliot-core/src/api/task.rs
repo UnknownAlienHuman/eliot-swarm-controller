@@ -20,6 +20,38 @@ pub enum TaskKind {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TaskClass {
+    #[default]
+    Default,
+    Heavy,
+    Simple,
+}
+
+impl TaskClass {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Heavy, Self::Simple];
+
+    pub fn role(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Heavy => "heavy",
+            Self::Simple => "simple",
+        }
+    }
+}
+
+impl std::str::FromStr for TaskClass {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|class| class.role() == value)
+            .ok_or("expected default, heavy or simple")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskMode {
     #[default]
     Direct,
@@ -63,6 +95,10 @@ pub struct TaskDefinition {
     pub kind: TaskKind,
     #[serde(default)]
     pub mode: TaskMode,
+    /// Executor class uses the Agent routing role of the same name.
+    /// Omission means default and preserves pre-class admission digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<TaskClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<bool>,
     #[serde(default)]
@@ -1788,6 +1824,9 @@ pub struct TaskGetResponse {
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDetailState {
+    /// Executor routing class. Older Tasks omit this field and use default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<TaskClass>,
     #[serde(default)]
     pub usage: super::TaskUsageView,
     #[serde(default)]

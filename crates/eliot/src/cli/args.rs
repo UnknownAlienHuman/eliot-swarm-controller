@@ -1065,6 +1065,9 @@ pub(crate) enum TaskCommand {
         /// Registered Project ID that owns the Task.
         #[arg(long)]
         project: String,
+        /// Executor routing class (default, heavy or simple).
+        #[arg(long)]
+        class: Option<eliot_core::api::TaskClass>,
         /// Read the JSON definition from FILE. Use - to read stdin.
         #[arg(
             long,

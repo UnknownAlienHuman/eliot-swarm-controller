@@ -39,7 +39,8 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Workspace custody, and version 7 supports both capabilities. The two
 /// single-capability readers are deliberately not interchangeable. Reader 8
 /// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
-pub const CONTROL_READER_VERSION: u8 = 11;
+/// Reader 12 accepts class in stored and journaled Task definitions.
+pub const CONTROL_READER_VERSION: u8 = 12;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 /// Store schema version from which every release reads adoption frames,
@@ -2048,8 +2049,17 @@ struct FrozenControlSubmission {
 /// its frozen shape and replays its method. A reader without a frozen shape
 /// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
+    // Older readers decode the frame but reject the nested TaskDefinition
+    // on replay, including deferred edits that have no exported revision yet.
+    if reader < 12
+        && raw.contains("\"class\"")
+        && serde_json::from_str::<serde_json::Value>(raw)
+            .is_ok_and(|frame| frame.pointer("/payload/definition/class").is_some())
+    {
+        return false;
+    }
     // Scanner receipts change the Store reader, not the journal frame grammar.
-    let reader = if matches!(reader, 10 | 11) { 9 } else { reader };
+    let reader = if matches!(reader, 10..=12) { 9 } else { reader };
     let reads_v1 = match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
@@ -2228,6 +2238,12 @@ impl RollbackReaderCheck {
 }
 
 fn verify_rollback_store_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    if reader < 12 && store.has_task_class()? {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            "Stored Task definitions with a class require control reader 12",
+        ));
+    }
     if reader < 11
         && let Some(task) = store.pending_local_scanner_task(reader)?
     {

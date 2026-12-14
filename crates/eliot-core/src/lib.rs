@@ -155,11 +155,11 @@ pub use routing::{
     PROVIDER_MODEL_UNNAMED, PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold,
     ProviderHoldSource, ProviderHoldState, ProviderModelMismatch, ProviderRestriction,
     ProviderRestrictionKind, RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason,
-    RoutingDecision, UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope,
+    RoutingConfig, RoutingDecision, UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope,
     frozen_provider_scope_for, growth_switch_authority_matches, handoff_authority_refusal,
     is_unattributed_provider_hold, model_hold_scope, provider_failover_authority_matches,
     provider_profile_refusal_marker, provider_response_route_key, provider_switch_authority,
-    withheld_fresh_session_matches,
+    validate_profile_name, validate_routing_role, withheld_fresh_session_matches,
 };
 pub use secrets::SecretPolicy;
 pub use source::{

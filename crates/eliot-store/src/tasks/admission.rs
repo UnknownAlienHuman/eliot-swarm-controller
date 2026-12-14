@@ -883,6 +883,24 @@ fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord
 pub struct TaskControlReader<'a>(pub(crate) &'a Connection);
 
 impl TaskControlReader<'_> {
+    /// Tasks created by managers and triggers need not have an Owner frame.
+    /// Include definitions awaiting a plan, edit or trigger admission.
+    pub fn has_task_class(&self) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM export_pending WHERE json_extract(definition,'$.class') IS NOT NULL
+                UNION ALL
+                SELECT 1 FROM task_admissions a, json_tree(a.receipt,'$.request') j
+                WHERE a.method IN ('task.plan','task.edit') AND j.key='class' AND j.path LIKE '%.definition'
+                UNION ALL
+                SELECT 1 FROM accepted_definitions d, json_each(d.definition,'$.trigger') t
+                WHERE d.kind='triggers' AND json_extract(t.value,'$.action.definition.class') IS NOT NULL
+            )",
+            [],
+            |row| row.get(0),
+        ).map_err(sql_error!())
+    }
+
     pub fn watermark(&self) -> Result<(i64, String)> {
         control_position(self.0, true)
     }

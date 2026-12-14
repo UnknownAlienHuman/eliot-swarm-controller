@@ -564,6 +564,19 @@ impl Store {
                 } else {
                     task_summary(tx, &request.task_id)?
                 };
+                // Editing a running definition reauthorizes the same Attempt.
+                // It cannot move that writer or override an immutable launch pin.
+                if request.definition.class.unwrap_or_default()
+                    != tasks::task_class_on(tx, &task.task_id)?
+                    && (task.r#gen > 0
+                        || tasks::task_launch_binding_on(tx, &task.task_id)?
+                            .is_some_and(|binding| binding.route.is_some()))
+                {
+                    return Err(Error::invalid_field(
+                        "definition.class",
+                        "the existing class after executor claim or a pinned launch",
+                    ));
+                }
                 let integrating = owner_control::integration_owns_control(
                     tx,
                     &task.task_id,

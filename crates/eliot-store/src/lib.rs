@@ -41,7 +41,7 @@ pub use projection_readers::ProjectionReaders;
 mod restart_queue;
 mod result_page;
 mod settings;
-pub use settings::SettingsRouteUpdate;
+pub use settings::{MAX_CONFIG_BYTES, SettingsRouteUpdate, read_definition_source};
 mod status_views;
 
 pub use attribution::{WhoAttemptRow, WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};

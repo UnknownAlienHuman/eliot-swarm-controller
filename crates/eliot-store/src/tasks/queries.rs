@@ -135,6 +135,23 @@ pub(crate) fn require_registered_task_project(conn: &Connection, project_id: &st
     Ok(())
 }
 
+/// Read just the current revision's selector inside claim and gate checks.
+pub(crate) fn task_class_on(conn: &Connection, task: &str) -> Result<core::api::TaskClass> {
+    let class: Option<String> = db!(conn.query_row(
+        "SELECT json_extract(p.definition,'$.class') FROM tasks t
+         JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev WHERE t.id=?1",
+        [task],
+        |row| row.get(0),
+    ));
+    class
+        .map(|name| {
+            name.parse()
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored Task class is invalid"))
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 pub(crate) fn task_definition_on(
     db: &Connection,
     task_id: &str,

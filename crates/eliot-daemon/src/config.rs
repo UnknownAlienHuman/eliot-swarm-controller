@@ -21,11 +21,13 @@ use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
 use eliot_core as core;
 use eliot_core::ErrorCode;
+use eliot_core::validate_profile_name;
+pub(crate) use eliot_core::{RoutingConfig, validate_routing_role};
+use eliot_store::read_definition_source;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map as JsonMap, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 mod automation;
@@ -624,49 +626,6 @@ struct OwnerRulesConfig {
     /// Use the built-in local delivery rule when no custom text is set.
     #[serde(default)]
     default_commit_only: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub(crate) struct RoutingConfig {
-    #[serde(default)]
-    pub(crate) default: Vec<String>,
-    #[serde(default)]
-    on_provider_failure: OnProviderFailure,
-    /// Move owed work off a held or lost session. Absent means on.
-    #[serde(default)]
-    auto_handoff: Option<bool>,
-    /// Ordered profiles authorized for automatic handoff.
-    #[serde(default)]
-    pub(crate) handoff_fallback: Vec<String>,
-    /// Additional extensible roles share the same ordered candidate syntax.
-    #[serde(flatten)]
-    pub(crate) roles: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum OnProviderFailure {
-    #[default]
-    Stop,
-    Next,
-}
-
-impl RoutingConfig {
-    pub(crate) fn candidates(&self, role: &str) -> Option<&[String]> {
-        if role == "default" {
-            Some(&self.default)
-        } else {
-            self.roles.get(role).map(Vec::as_slice)
-        }
-    }
-
-    pub(crate) fn provider_failover(&self) -> bool {
-        self.on_provider_failure == OnProviderFailure::Next
-    }
-
-    pub(crate) fn auto_handoff(&self) -> bool {
-        self.auto_handoff.unwrap_or(true)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -2269,7 +2228,7 @@ fn parse_config(source: &str) -> core::Result<FileConfig> {
     Ok(config)
 }
 
-const CONFIG_VERSION: i64 = 1;
+const CONFIG_VERSION: i64 = RoutingConfig::CONFIG_VERSION;
 
 fn check_config_version(document: &toml::de::DeTable<'_>) -> core::Result<()> {
     let Some((_, value)) = document
@@ -2332,99 +2291,14 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
     if let Some(cloud) = &config.cloud_mcp {
         cloud.validate_limits()?;
     }
-    let mut role_candidates = Vec::with_capacity(config.routing.roles.len() + 1);
-    role_candidates.push(("default", &config.routing.default));
-    role_candidates.push((HANDOFF_FALLBACK_KEY, &config.routing.handoff_fallback));
-    role_candidates.extend(
-        config
-            .routing
-            .roles
-            .iter()
-            .map(|(role, profiles)| (role.as_str(), profiles)),
-    );
-    for (role, profiles) in role_candidates {
-        if role != HANDOFF_FALLBACK_KEY {
-            validate_routing_role(role)?;
-        }
-        if profiles.len() > 64 {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: routing roles allow at most 64 candidates",
-            ));
-        }
-        let mut seen = HashSet::new();
-        for profile in profiles {
-            validate_profile_name(profile)?;
-            if !seen.insert(profile) {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: routing role contains a duplicate candidate profile",
-                ));
-            }
-            if !config.profiles.contains_key(profile) {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: routing candidate names an unknown profile",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-const HANDOFF_FALLBACK_KEY: &str = "handoff_fallback";
-
-pub(crate) fn validate_routing_role(role: &str) -> core::Result<()> {
-    if matches!(
-        role,
-        "on_provider_failure" | "auto_handoff" | HANDOFF_FALLBACK_KEY
-    ) || role.is_empty()
-        || role.len() > MAX_PROFILE_NAME_LEN
-        || !role
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        return Err(core::Error::new(
-            ErrorCode::ProfileError,
-            "config.toml: routing role names must be nonempty letters, digits, hyphen or underscore and cannot be a routing setting",
-        ));
-    }
-    Ok(())
+    config
+        .routing
+        .validate(|profile| config.profiles.contains_key(profile))
 }
 
 /// Raw `config.toml` text within the size bound; `None` when absent.
 fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
     read_definition_source(data_root, "config.toml")
-}
-
-fn read_definition_source(data_root: &Path, name: &str) -> core::Result<Option<String>> {
-    let file = match std::fs::File::open(data_root.join(name)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                format!("{name}: cannot read configuration file"),
-            ));
-        }
-    };
-    let mut reader = file.take((MAX_CONFIG_BYTES + 1) as u64);
-    let mut bytes = Vec::with_capacity(MAX_CONFIG_BYTES + 1);
-    reader.read_to_end(&mut bytes).map_err(|_| {
-        core::Error::new(
-            ErrorCode::ProfileError,
-            format!("{name}: cannot read configuration file"),
-        )
-    })?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(core::Error::new(
-            ErrorCode::ProfileError,
-            format!("{name}: file exceeds the 128 KiB bound"),
-        ));
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| core::Error::new(ErrorCode::ProfileError, format!("{name}: invalid UTF-8")))
 }
 
 pub(crate) fn require_definition_safe(
@@ -3506,24 +3380,6 @@ fn normalize_scratch(paths: &[String]) -> core::Result<Vec<String>> {
     Ok(normalized)
 }
 
-fn validate_profile_name(name: &str) -> core::Result<()> {
-    if name.is_empty() || name.len() > MAX_PROFILE_NAME_LEN {
-        return Err(core::Error::new(
-            ErrorCode::ProfileError,
-            "profile name must be 1-128 characters",
-        ));
-    }
-    let ok = name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !ok {
-        return Err(core::Error::new(
-            ErrorCode::ProfileError,
-            "profile name may only contain letters, digits, hyphen and underscore",
-        ));
-    }
-    Ok(())
-}
 fn validate_model(profile: &str, model: &str, source: &str, offset: usize) -> core::Result<()> {
     if !valid_model_selector(model) {
         return Err(profile_field_error(

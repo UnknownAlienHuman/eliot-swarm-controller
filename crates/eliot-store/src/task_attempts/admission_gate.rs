@@ -226,7 +226,7 @@ enum ReplacementReason {
 }
 
 impl ReplacementReason {
-    /// Provider refusals continue on the refused route's owner-allowed fallback list.
+    /// Replacements after a refusal require the provider recovery path.
     fn uses_fallback(&self) -> bool {
         matches!(self, Self::Provider { .. } | Self::CyberPolicy { .. })
     }
@@ -438,10 +438,19 @@ impl Store {
 
     pub fn select_initial_task_executor_route(
         &self,
-        project: &str,
+        definition: &TaskDefinition,
     ) -> Result<Option<(i64, RouteDefinition)>> {
         self.ensure_committed_reads()?;
-        selected_executor_route_on(&self.connection, project)
+        first_available_executor_on(
+            &self.connection,
+            class_routes_on(
+                &self.connection,
+                &definition.project_id,
+                definition.class.unwrap_or_default(),
+                None,
+            )?,
+            &[],
+        )
     }
 
     pub fn select_task_executor_routes(
@@ -486,7 +495,7 @@ impl Store {
                 );
             }
         }
-        initial_project_routes_on(conn, project, AttemptRole::Manager)
+        initial_manager_routes_on(conn, project)
     }
 
     pub(crate) fn claim_task_gate_on(
@@ -598,16 +607,6 @@ impl Store {
     }
 }
 
-pub(super) fn selected_for_task_on(
-    conn: &Connection,
-    task: &str,
-    project: &str,
-) -> Result<Option<(i64, RouteDefinition)>> {
-    Ok(selected_routes_for_task_on(conn, task, project)?
-        .into_iter()
-        .next())
-}
-
 pub(super) fn selected_routes_for_task_on(
     conn: &Connection,
     task: &str,
@@ -621,62 +620,47 @@ pub(super) fn selected_routes_for_task_on(
             .into_iter()
             .collect());
     }
-    let Some(proposal) = replacement_context_on(conn, task)?.filter(|p| p.reason.uses_fallback())
-    else {
-        let mut routes = initial_project_routes_on(conn, project, AttemptRole::Executor)?;
-        if routes.len() > 1 {
-            if let Some(gate) = read_executor_gate_on(conn, task)?
-                && matches!(
-                    gate.view.state,
-                    TaskGateState::Open | TaskGateState::Approved
-                )
-                && let TaskGateSubject::Claim { route_binding } = gate.view.subject
-            {
-                // Keep an existing claim choice first while it is eligible.
-                // The claim transaction still checks its basis and qualification.
-                routes.sort_by_key(|(_, route)| route.id != route_binding.route_id);
-            } else if let Some((failed, _)) = super::infra::launch_failure_on(conn, task)? {
-                routes.sort_by_key(|(_, route)| route.id == failed);
-            }
-        }
-        return Ok(routes);
-    };
-    let retained = match read_executor_gate_on(conn, task)?.and_then(|gate| gate.replacement) {
-        Some(gate) => Some(gate),
-        None => pending_replacement_on(conn, task)?,
+    let proposal = replacement_context_on(conn, task)?;
+    let gate = read_executor_gate_on(conn, task)?;
+    let mut routes = executor_routes_on(conn, task, project, proposal.as_ref())?;
+    // A retained Gate keeps its approved identity across settings reorders.
+    // Its current qualification, Hold and capacity still govern admission.
+    let retained = match gate.as_ref().and_then(|gate| gate.replacement.as_ref()) {
+        Some(replacement) => Some(replacement.clone()),
+        None if proposal.is_some() => pending_replacement_on(conn, task)?,
+        None => None,
     };
     if let Some(replacement) = retained
         && matches!(
             replacement.view.state,
             TaskGateState::Open | TaskGateState::Approved
         )
-        && replacement.proposal == proposal
+        && Some(&replacement.proposal) == proposal.as_ref()
         && replacement_current_on(
             conn,
             &task_summary(conn, task)?,
-            super::super::tasks::accepted_task_workflow(conn)?.0,
+            tasks::accepted_task_workflow(conn)?.0,
             &replacement,
         )?
         && let TaskGateSubject::ReplaceExecutor { route_binding, .. } = replacement.view.subject
+        && let Some(current) = pinned_executor_route_on(conn, project, &route_binding)?
     {
-        let accepted = definitions::routes(conn)?;
-        let Some(route) = accepted.definition.and_then(|routes| {
-            routes
-                .route
-                .into_iter()
-                .find(|route| route.id == route_binding.route_id)
-        }) else {
-            return Ok(Vec::new());
-        };
-        if task_route_on_hold(conn, &route)? {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![(route_binding.routes_rev, route)]);
+        routes.retain(|(_, route)| route.id != route_binding.route_id);
+        routes.insert(0, current);
+    } else if let Some(gate) = gate
+        && matches!(
+            gate.view.state,
+            TaskGateState::Open | TaskGateState::Approved
+        )
+        && let TaskGateSubject::Claim { route_binding } = gate.view.subject
+    {
+        routes.sort_by_key(|(_, route)| route.id != route_binding.route_id);
+    } else if proposal.is_none()
+        && let Some((failed, _)) = super::infra::launch_failure_on(conn, task)?
+    {
+        routes.sort_by_key(|(_, route)| route.id == failed);
     }
-    Ok(
-        provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?
-            .candidates,
-    )
+    Ok(routes)
 }
 
 fn task_route_on_hold(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
@@ -818,27 +802,145 @@ pub(super) fn qualified_binding_matches(
             == RouteQualificationStatus::Qualified)
 }
 
-fn selected_executor_route_on(
+/// Resolve the same current role list for scheduling, claim, Gate and Start.
+fn class_routes_on(
     conn: &Connection,
     project: &str,
-) -> Result<Option<(i64, RouteDefinition)>> {
-    Ok(
-        initial_project_routes_on(conn, project, AttemptRole::Executor)?
+    class: core::api::TaskClass,
+    after: Option<&str>,
+) -> Result<Vec<(i64, RouteDefinition)>> {
+    let Some(project) = crate::projects::project_registration_tx(conn, project)? else {
+        return Ok(Vec::new());
+    };
+    let accepted = definitions::routes(conn)?;
+    let Some(routes) = accepted.definition else {
+        return Ok(Vec::new());
+    };
+    // A witnessed control replays the original binding under its outcome
+    // hash. Today's routing settings cannot choose a different native session.
+    if tasks::task_control_replay_active(conn)? {
+        return Ok(routes
+            .route
             .into_iter()
-            .next(),
+            .filter(|route| eligible_executor_route(route, &project.profiles))
+            .map(|route| (accepted.routes_rev, route))
+            .collect());
+    }
+    let routing = crate::settings::routing_on(conn)?;
+    let profiles = routing.candidates_after(class.role(), after);
+    Ok(profiles
+        .iter()
+        .filter_map(|profile| {
+            routes
+                .route
+                .iter()
+                .find(|route| {
+                    route.qualification_profile() == profile
+                        && eligible_executor_route(route, &project.profiles)
+                })
+                .map(|route| (accepted.routes_rev, route.clone()))
+        })
+        .collect())
+}
+
+fn executor_routes_on(
+    conn: &Connection,
+    task: &str,
+    project: &str,
+    proposal: Option<&ReplacementProposal>,
+) -> Result<Vec<(i64, RouteDefinition)>> {
+    let after: Option<String> = match proposal {
+        Some(ReplacementProposal {
+            prior_attempt_id,
+            reason: ReplacementReason::Provider { .. },
+        }) => Some(db!(conn.query_row(
+            "SELECT json_extract(route_binding_json,'$.process_profile_id') FROM task_attempts
+                 WHERE task_id=?1 AND attempt_id=?2 AND role='executor'",
+            params![task, prior_attempt_id],
+            |row| row.get(0)
+        ))),
+        Some(ReplacementProposal {
+            prior_attempt_id,
+            reason: ReplacementReason::CyberPolicy { .. },
+        }) => {
+            // A policy refusal still requires its specifically authorized fallback.
+            return Ok(
+                provider_fallback_routes_on(conn, project, prior_attempt_id, "executor")?
+                    .candidates,
+            );
+        }
+        _ => None,
+    };
+    class_routes_on(
+        conn,
+        project,
+        tasks::task_class_on(conn, task)?,
+        after.as_deref(),
     )
 }
 
-/// Explicit fallbacks inherit the same project and role filters as the primary.
-fn initial_project_routes_on(
+/// Use the same ordered, transaction-local eligibility check for adoption,
+/// replacement and normal claims. Only live qualification failures come
+/// from the caller. Holds and capacity are always read again here.
+pub(super) fn first_available_executor_on(
+    conn: &Connection,
+    candidates: Vec<(i64, RouteDefinition)>,
+    external: &[ClaimBlocker],
+) -> Result<Option<(i64, RouteDefinition)>> {
+    for (rev, route) in candidates {
+        if external.iter().any(|blocker| {
+            blocker.reason == ClaimBlockerReason::RouteQualification
+                && blocker.blocking_ids.contains(&route.id)
+        }) {
+            continue;
+        }
+        if let Some(qualification) = definitions::latest_qualification(conn, &route.id)?
+            && let Some(binding) = qualification.binding.accepted_route(rev)
+            && qualification.binding.target.matches_route(&route)
+            && qualified_binding_matches(conn, &binding, &qualification.binding)?
+            && super::providers::task_account_blocker_on(conn, &binding, None)?.is_none()
+        {
+            return Ok(Some((rev, route)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn executor_choice_current_on(
+    conn: &Connection,
+    task: &str,
+    project: &str,
+    input: &TaskClaimInput,
+    binding: &AcceptedRouteBinding,
+) -> Result<bool> {
+    let candidates = selected_routes_for_task_on(conn, task, project)?;
+    let matches = |(revision, route): &(i64, RouteDefinition)| {
+        *revision == binding.routes_rev
+            && route.id == binding.route_id
+            && route.harness == binding.harness
+            && route.model == binding.model
+            && route.account == binding.account_id
+            && route.qualification_profile() == binding.process_profile_id
+    };
+    // Restore the witnessed choice. A policy refusal has an additional
+    // native qualification filter that only the daemon can evaluate.
+    if tasks::task_control_replay_active(conn)?
+        || tasks::task_cyber_policy_wait_on(conn, task)?.is_some()
+    {
+        return Ok(candidates.iter().any(matches));
+    }
+    Ok(
+        first_available_executor_on(conn, candidates, &input.external_blockers)?
+            .as_ref()
+            .is_some_and(matches),
+    )
+}
+
+fn initial_manager_routes_on(
     conn: &Connection,
     project: &str,
-    role: AttemptRole,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
-    if project.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
+    let Some(project) = crate::projects::project_registration_tx(conn, project)? else {
         return Ok(Vec::new());
     };
     let accepted = definitions::routes(conn)?;
@@ -849,8 +951,7 @@ fn initial_project_routes_on(
         .route
         .into_iter()
         .filter(|route| {
-            eligible_executor_route(route, &project.profiles)
-                && (role == AttemptRole::Executor || route.harness != "copilot")
+            route.harness != "copilot" && eligible_executor_route(route, &project.profiles)
         })
         .collect::<Vec<_>>();
     eligible.sort_by_key(|route| std::cmp::Reverse(route.priority));
@@ -884,7 +985,9 @@ fn route_basis_on(
     let (selected, provider_sources) = match (pinned, proposal) {
         (Some(pinned), _) if pinned.scope()? != binding.scope()? => return Ok(None),
         (Some(pinned), _) => (pinned_executor_route_on(conn, project, &pinned)?, None),
-        (None, Some(proposal)) if proposal.reason.uses_fallback() => {
+        (None, Some(proposal))
+            if matches!(proposal.reason, ReplacementReason::CyberPolicy { .. }) =>
+        {
             let fallback =
                 provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?;
             let selected = fallback
@@ -894,9 +997,17 @@ fn route_basis_on(
             (selected, Some(fallback.sources))
         }
         _ => {
-            let selected = initial_project_routes_on(conn, project, AttemptRole::Executor)?
-                .into_iter()
-                .find(|(_, route)| route.id == binding.route_id);
+            // Candidate order is enforced at selection. A retained claim or
+            // replacement still needs membership, even if it moved before the
+            // failed profile. Removing the profile revokes its authority.
+            let selected = class_routes_on(
+                conn,
+                project,
+                tasks::task_class_on(conn, &task.task_id)?,
+                None,
+            )?
+            .into_iter()
+            .find(|(_, route)| route.id == binding.route_id);
             (selected, None)
         }
     };

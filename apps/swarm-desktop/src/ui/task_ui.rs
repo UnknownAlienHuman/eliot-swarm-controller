@@ -822,6 +822,11 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
     let Some(detail) = &snapshot.detail else {
         return items;
     };
+    items.push(kv(
+        "class",
+        "Executor class",
+        detail.class.unwrap_or_default().role(),
+    ));
     if let Some(wait) = &detail.wait {
         let reason = match wait.reason.as_str() {
             "gate:merge" | "integration_owner_gate" => "Main publication Gate".to_owned(),

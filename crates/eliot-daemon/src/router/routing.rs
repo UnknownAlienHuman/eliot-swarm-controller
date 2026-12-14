@@ -532,12 +532,9 @@ impl Router {
                         "Provider failover is disabled for role-routed launches",
                     ));
                 }
-                let candidates = routing.candidates(role).unwrap_or_default();
-                let next = candidates
-                    .iter()
-                    .position(|profile| *profile == source.profile)
-                    .map_or(0, |index| index + 1);
-                candidates[next..].to_vec()
+                routing
+                    .candidates_after(role, Some(&source.profile))
+                    .to_vec()
             } else {
                 automatic_fallback(routing)?
             }

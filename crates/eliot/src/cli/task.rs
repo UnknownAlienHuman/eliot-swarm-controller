@@ -343,12 +343,20 @@ async fn run_command(
         }
         TaskCommand::Create {
             project,
+            class,
             definition: path,
             definition_json,
         } => {
+            let mut definition = definition_for_project(path, definition_json, &project)?;
+            if let Some(class) = class {
+                if definition.class.is_some_and(|value| value != class) {
+                    return Err(Failure::new(2, "definition class must match --class"));
+                }
+                definition.class = Some(class);
+            }
             let request = TaskCreateRequest {
                 id: mutation_id(supplied_id)?,
-                definition: definition_for_project(path, definition_json, &project)?,
+                definition,
             };
             mutate_and_print!(&data_dir, json_output, request)
         }
@@ -611,6 +619,10 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
         return;
     }
 
+    outln!(
+        "  Executor class: {}",
+        detail.class.unwrap_or_default().role()
+    );
     if let Some(blocker) = &response.claim_blocker {
         outln!("  Claim blocked: {:?}", blocker.reason);
         if !blocker.blocking_ids.is_empty() {

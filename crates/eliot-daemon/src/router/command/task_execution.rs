@@ -2014,7 +2014,7 @@ impl Router {
                     )
                 })?;
             let (revision, route) = store
-                .select_initial_task_executor_route(project_id)?
+                .select_initial_task_executor_route(&request.definition)?
                 .filter(|(_, route)| route.id == request.route_id)
                 .ok_or_else(|| {
                     Error::new(
@@ -2314,15 +2314,11 @@ impl Router {
                         reason: ClaimBlockerReason::Definition,
                         blocking_ids: vec![task.project_id.clone()],
                         retry_at_ms: None,
-                        detail: Some(
-                            "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
-                             Task-capable native profile, or allow a Copilot route with `cloud:<id>` in the Project profiles. Use its `harness`, set an \
-                             explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
-                             it the unique highest `priority`, or add it to the previous route's `fallback` \
-                             for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
-                             <rev>` and run `swarm routes qualify <id>`."
-                                .into(),
-                        ),
+                        detail: Some(if role == AttemptRole::Executor {
+                            "Check the Task class in Settings > Routing. Add a Project-allowed profile with a matching Task route, concrete model and account. Qualify it with `swarm routes qualify <id>`. Provider replacements need a later profile in the same class.".into()
+                        } else {
+                            "Configure a unique highest-priority Project manager route and its fallbacks, then run `swarm routes qualify <id>`.".into()
+                        }),
                     });
                 }
             }
@@ -2357,6 +2353,16 @@ impl Router {
                             if let Some(blocker) = store.task_route_blocker(&binding)? {
                                 route_errors.push(blocker);
                                 continue;
+                            }
+                            if role == AttemptRole::Executor {
+                                // A stale executable or failed live probe may still
+                                // have a previously qualified record in Store.
+                                input.external_blockers = route_errors
+                                    .into_iter()
+                                    .filter(|error| {
+                                        error.reason == ClaimBlockerReason::RouteQualification
+                                    })
+                                    .collect();
                             }
                             input.route_binding = Some(binding);
                             input.qualification_binding = Some(qualification);

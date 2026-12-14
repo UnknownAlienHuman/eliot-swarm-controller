@@ -20,7 +20,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
+pub(crate) use eliot_store::MAX_CONFIG_BYTES;
 
 pub fn lock_transition(path: &Path) -> Result<OperatorLock> {
     DataDir::open_existing(path)?.acquire_operator_lock(true)

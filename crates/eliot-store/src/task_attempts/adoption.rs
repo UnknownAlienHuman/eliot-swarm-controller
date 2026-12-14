@@ -160,9 +160,12 @@ impl Store {
                     scope_admission,
                     now,
                 )?;
-                let (routes_rev, route) = admission_gate::selected_for_task_on(
-                    tx, &request.id, &request.definition.project_id,
-                )?.ok_or_else(|| Error::new(ErrorCode::ProfileError, "No Task executor route is selected"))?;
+                let candidates = admission_gate::selected_routes_for_task_on(tx, &request.id, &request.definition.project_id)?;
+                let (routes_rev, route) = if replay_adopt_outcome.is_some() {
+                    candidates.into_iter().find(|(_, route)| route.id == request.route_id)
+                } else {
+                    admission_gate::first_available_executor_on(tx, candidates, &[])?
+                }.ok_or_else(|| Error::new(ErrorCode::ProfileError, "No Task executor route is selected"))?;
                 let binding = claim.route_binding.as_ref().ok_or_else(|| {
                     Error::new(ErrorCode::ScopeMismatch, "Task adoption requires a bound route")
                 })?;

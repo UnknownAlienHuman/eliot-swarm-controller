@@ -146,7 +146,19 @@ impl Store {
                 None,
             );
         }
-        blockers.extend_from_slice(&input.external_blockers);
+        blockers.extend(
+            input
+                .external_blockers
+                .iter()
+                .filter(|blocker| {
+                    blocker.reason != ClaimBlockerReason::RouteQualification
+                        || input
+                            .route_binding
+                            .as_ref()
+                            .is_none_or(|route| blocker.blocking_ids.contains(&route.route_id))
+                })
+                .cloned(),
+        );
         let adoption_not_owned: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -234,19 +246,7 @@ impl Store {
         }
         let route_ok = match (&input.route_binding, &input.qualification_binding) {
             (Some(route), Some(qualification)) => {
-                let candidates = admission_gate::selected_routes_for_task_on(
-                    tx,
-                    &input.task_id,
-                    &definition.project_id,
-                )?;
-                candidates.iter().any(|(revision, current)| {
-                    *revision == route.routes_rev
-                        && qualification.target.matches_route(current)
-                        && current.id == route.route_id
-                        && current.harness == route.harness
-                        && current.model == route.model
-                        && current.account == route.account_id
-                }) && launch
+                launch
                     .as_ref()
                     .map_or(Ok(true), |launch| launch.matches_route(route))?
                     && admission_gate::qualified_binding_matches(tx, route, qualification)?
@@ -298,11 +298,21 @@ impl Store {
                 None,
             );
         }
-        if route_ok
-            && let Some(route) = input.route_binding.as_ref()
-            && let Some(blocker) = task_account_blocker_on(tx, route, None)?
-        {
-            blockers.push(blocker);
+        if route_ok && let Some(route) = input.route_binding.as_ref() {
+            if let Some(blocker) = task_account_blocker_on(tx, route, None)? {
+                blockers.push(blocker);
+            } else if !admission_gate::executor_choice_current_on(
+                tx,
+                &input.task_id,
+                &definition.project_id,
+                input,
+                route,
+            )? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Executor choice changed before claim",
+                ));
+            }
         }
         blockers.sort_by(|left, right| {
             (left.reason as u8, &left.blocking_ids).cmp(&(right.reason as u8, &right.blocking_ids))

@@ -7,6 +7,172 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    default: Vec<String>,
+    #[serde(default)]
+    on_provider_failure: OnProviderFailure,
+    /// Move owed work off a held or lost session. Absent means on.
+    #[serde(default)]
+    auto_handoff: Option<bool>,
+    /// Ordered profiles authorized for automatic handoff.
+    #[serde(default)]
+    pub handoff_fallback: Vec<String>,
+    /// Additional extensible roles share the same ordered candidate syntax.
+    #[serde(flatten)]
+    roles: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum OnProviderFailure {
+    #[default]
+    Stop,
+    Next,
+}
+
+impl RoutingConfig {
+    pub fn candidates(&self, role: &str) -> Option<&[String]> {
+        if role == "default" {
+            Some(&self.default)
+        } else {
+            self.roles.get(role).map(Vec::as_slice)
+        }
+    }
+
+    pub fn provider_failover(&self) -> bool {
+        self.on_provider_failure == OnProviderFailure::Next
+    }
+
+    pub fn candidates_after(&self, role: &str, after: Option<&str>) -> &[String] {
+        let candidates = self.candidates(role).unwrap_or_default();
+        let next = after
+            .and_then(|prior| candidates.iter().position(|profile| profile == prior))
+            .map_or(0, |index| index + 1);
+        &candidates[next..]
+    }
+
+    pub fn auto_handoff(&self) -> bool {
+        self.auto_handoff.unwrap_or(true)
+    }
+}
+
+impl RoutingConfig {
+    /// Decode the routing projection of the same settings file as Agent launch.
+    /// Profile bodies belong to the daemon and are unnecessary for ordering.
+    pub fn from_settings(source: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Settings {
+            config_version: Option<i64>,
+            #[serde(default)]
+            routing: RoutingConfig,
+            #[serde(default)]
+            profiles: std::collections::HashMap<String, serde::de::IgnoredAny>,
+        }
+
+        let settings: Settings = toml::from_str(source).map_err(|_| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "config.toml: invalid routing settings",
+            )
+        })?;
+        if settings
+            .config_version
+            .is_some_and(|version| version != Self::CONFIG_VERSION)
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "config.toml: unsupported config_version",
+            ));
+        }
+        settings
+            .routing
+            .validate(|profile| settings.profiles.contains_key(profile))?;
+        Ok(settings.routing)
+    }
+
+    pub const CONFIG_VERSION: i64 = 1;
+
+    pub fn validate(&self, profile_exists: impl Fn(&str) -> bool) -> Result<()> {
+        let mut role_candidates = Vec::with_capacity(self.roles.len() + 1);
+        role_candidates.push(("default", &self.default));
+        role_candidates.push((HANDOFF_FALLBACK_KEY, &self.handoff_fallback));
+        role_candidates.extend(
+            self.roles
+                .iter()
+                .map(|(role, profiles)| (role.as_str(), profiles)),
+        );
+        for (role, profiles) in role_candidates {
+            if role != HANDOFF_FALLBACK_KEY {
+                validate_routing_role(role)?;
+            }
+            if profiles.len() > 64 {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "config.toml: routing roles allow at most 64 candidates",
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for profile in profiles {
+                validate_profile_name(profile)?;
+                if !seen.insert(profile) {
+                    return Err(Error::new(
+                        ErrorCode::ProfileError,
+                        "config.toml: routing role contains a duplicate candidate profile",
+                    ));
+                }
+                if !profile_exists(profile) {
+                    return Err(Error::new(
+                        ErrorCode::ProfileError,
+                        "config.toml: routing candidate names an unknown profile",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+const HANDOFF_FALLBACK_KEY: &str = "handoff_fallback";
+
+pub fn validate_routing_role(role: &str) -> Result<()> {
+    if matches!(
+        role,
+        "on_provider_failure" | "auto_handoff" | HANDOFF_FALLBACK_KEY
+    ) || role.is_empty()
+        || role.len() > 128
+        || !role
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "config.toml: routing role names must be nonempty letters, digits, hyphen or underscore and cannot be a routing setting",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_profile_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "profile name must be 1-128 characters",
+        ));
+    }
+    let ok = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "profile name may only contain letters, digits, hyphen and underscore",
+        ));
+    }
+    Ok(())
+}
+
 /// Accepted route identity pinned to a specific effective process profile.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

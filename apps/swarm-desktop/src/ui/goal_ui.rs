@@ -4,7 +4,7 @@
 use super::launch_ui::NEW_TASK_COMPOSER;
 use super::*;
 use crate::settings_model::PolicyFields;
-use eliot_core::api::{GoalStatus, GoalView};
+use eliot_core::api::{GoalStatus, GoalView, TaskClass};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -20,6 +20,7 @@ pub(super) enum GoalMsg {
     Policy,
     Text(String),
     Check(String),
+    Class(TaskClass),
     Save,
     Closed,
 }
@@ -29,6 +30,7 @@ pub(super) enum GoalMsg {
 struct Draft {
     text: String,
     check: String,
+    class: TaskClass,
 }
 
 /// The check command's requirement, in the owner's words.
@@ -40,6 +42,7 @@ impl Draft {
         Self {
             text: String::new(),
             check: String::new(),
+            class: TaskClass::default(),
         }
     }
 
@@ -53,6 +56,13 @@ impl Draft {
 
     /// These fields with the owner's `args.goal` fields over them.
     fn with(mut self, goal: &client::LaunchGoal) -> Self {
+        if let Some(class) = goal
+            .get("class")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+        {
+            self.class = class;
+        }
         if let Some(text) = goal.get("text").and_then(Value::as_str) {
             self.text = text.to_owned();
         }
@@ -76,6 +86,9 @@ impl Draft {
         policy: bool,
     ) -> Result<Option<client::LaunchGoal>, String> {
         let mut goal = client::LaunchGoal::new();
+        if self.class != base.class {
+            goal.insert("class".to_owned(), json!(self.class));
+        }
         let text = self.text.trim();
         if !text.is_empty() && text != base.text.trim() {
             goal.insert("text".to_owned(), json!(text));
@@ -102,6 +115,7 @@ impl Draft {
             Some(goal) => Self {
                 text: goal.definition.text.clone(),
                 check: argv_text(&goal.definition.check),
+                ..Self::empty()
             },
             None => Self::empty(),
         }
@@ -323,7 +337,7 @@ impl DesktopApp {
                 });
             }
             GoalMsg::Closed => self.goal.open = None,
-            GoalMsg::Text(_) | GoalMsg::Check(_) => {
+            GoalMsg::Text(_) | GoalMsg::Check(_) | GoalMsg::Class(_) => {
                 let Some(current) = self
                     .goal
                     .open
@@ -340,6 +354,7 @@ impl DesktopApp {
                 match msg {
                     GoalMsg::Text(text) => draft.text = text,
                     GoalMsg::Check(check) => draft.check = check,
+                    GoalMsg::Class(class) => draft.class = class,
                     _ => {}
                 }
                 open.error = None;
@@ -535,6 +550,22 @@ impl DesktopApp {
                         .automation_help_text(CHECK_HELP)
                         .tooltip(CHECK_HELP),
                 ),
+                (!read_only).then(|| {
+                    let shown = draft.class;
+                    ComboBox::new()
+                        .header(controls::secondary("Executor class (Auto)"))
+                        .automation_name("Executor class")
+                        .items_source(TaskClass::ALL.map(|class| class.role().to_owned()).to_vec())
+                        .selected_index(TaskClass::ALL.iter().position(|class| *class == shown))
+                        .on_selection_changed(context.callback(move |index: Option<usize>| {
+                            Message::Goal(GoalMsg::Class(
+                                index
+                                    .and_then(|i| TaskClass::ALL.get(i).copied())
+                                    .unwrap_or(shown),
+                            ))
+                        }))
+                        .into()
+                }),
                 error,
             ]))
             .into()
