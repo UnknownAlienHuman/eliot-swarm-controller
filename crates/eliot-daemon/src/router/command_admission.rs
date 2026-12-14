@@ -23,8 +23,9 @@ pub(crate) struct PreparedSubmission {
     pub(super) disk_available: Option<u64>,
 }
 
-pub(super) enum SubmissionScope {
+pub(super) enum SubmissionScope<'a> {
     Verify,
+    Queued(&'a mut Option<disk_usage::ReserveSample>),
     Verified,
     DirectRpc,
 }
@@ -1109,7 +1110,7 @@ impl Router {
         mut request: SubmitCommand,
         principal: &Principal,
         project_authority_preverified: bool,
-        submission_scope: SubmissionScope,
+        submission_scope: SubmissionScope<'_>,
         routing: routing::LaunchRouting<'_>,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
@@ -1132,7 +1133,10 @@ impl Router {
                 "only an explicit send may probe a provider hold",
             ));
         }
-        if matches!(submission_scope, SubmissionScope::Verify) {
+        if matches!(
+            submission_scope,
+            SubmissionScope::Verify | SubmissionScope::Queued(_)
+        ) {
             self.authorize_submission_scope(&mut request, principal)
                 .await?;
         }
@@ -1301,7 +1305,12 @@ impl Router {
         self.refresh_model_hold_for_submission(&request, principal)
             .await;
         let disk_available = if request.verb == "launch" {
-            Some(self.launch_disk_available(&request).await?)
+            Some(match submission_scope {
+                SubmissionScope::Queued(limiting) => {
+                    self.check_launch_disk(&request, limiting).await?
+                }
+                _ => self.launch_disk_available(&request).await?,
+            })
         } else {
             None
         };

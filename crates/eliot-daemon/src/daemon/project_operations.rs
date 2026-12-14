@@ -21,6 +21,7 @@ pub(super) async fn run_project_operations(
     let policy = router.secret_policy_snapshot();
     let mut events = bus.subscribe();
     let mut launches = router.launch_wake_receiver();
+    let mut disk_waits = crate::router::LaunchDiskWaits::default();
     // A persisted intent may have missed its release while this worker was down.
     launches.mark_changed();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
@@ -58,6 +59,9 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
+                if let Err(error) = router.recheck_launch_disks(&mut disk_waits).await {
+                    logging::record(&policy, "daemon.launch_disk_recheck_failed", &[], Some(&error));
+                }
                 reconcile_project_configuration(
                     &router,
                     &data_root,
@@ -136,7 +140,7 @@ pub(super) async fn run_project_operations(
             }
         }
 
-        if drain_requested && let Err(error) = router.drain_launch_accounts().await {
+        if drain_requested && let Err(error) = router.drain_launch_accounts(&mut disk_waits).await {
             logging::record(&policy, "daemon.launch_drain_failed", &[], Some(&error));
         }
 

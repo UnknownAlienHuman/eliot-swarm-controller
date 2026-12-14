@@ -80,6 +80,7 @@ pub(crate) use command_admission::PreparedSubmission;
 pub(crate) use context_notes::run_context_notes;
 pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use digests::run_completion_digest;
+pub(crate) use disk_usage::LaunchDiskWaits;
 pub(crate) use harness_check::HarnessCheckCleanupScan;
 pub(crate) use settlement::SettlementPayload;
 pub(crate) use state::{Router, RpcLogContext};

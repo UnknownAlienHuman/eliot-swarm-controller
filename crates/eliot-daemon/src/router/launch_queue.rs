@@ -6,6 +6,12 @@ use eliot_store::{PendingLaunch, account_wait};
 
 pub(super) const PLAIN_AGENT_LAUNCH: &str = "plain_agent_launch";
 
+enum LaunchRetry {
+    Continue,
+    Stop,
+    Disk(disk_usage::ReserveSample),
+}
+
 pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     let args = args
         .as_object()
@@ -180,7 +186,12 @@ impl Router {
         }
         let attempt = async {
             let prepared = self
-                .prepare_queued_launch(request.clone(), principal, context.owner_automation)
+                .prepare_queued_launch(
+                    request.clone(),
+                    principal,
+                    context.owner_automation,
+                    SubmissionScope::Verify,
+                )
                 .await?;
             let mut store = self.inner.store.lock().await;
             check_binding(&store)?;
@@ -360,19 +371,43 @@ impl Router {
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned()))
     }
 
-    pub(crate) async fn drain_launch_accounts(&self) -> Result<()> {
-        use futures_util::{StreamExt, stream};
+    pub(crate) async fn drain_launch_accounts(&self, waits: &mut LaunchDiskWaits) -> Result<()> {
         let accounts = self
             .read_snapshot(eliot_store::Store::launch_accounts)
             .await?;
+        let previous = waits.take_all();
+        self.retry_launch_groups(accounts, waits, previous).await;
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_launch_disks(&self, waits: &mut LaunchDiskWaits) -> Result<()> {
+        let ready = self.ready_launch_disks(waits).await?;
+        if !ready.is_empty() {
+            // As in Store::launch_accounts, only account:* reasons share a group.
+            let groups = ready.keys().map(|id| vec![id.clone()]).collect();
+            self.retry_launch_groups(groups, waits, ready).await;
+        }
+        Ok(())
+    }
+
+    async fn retry_launch_groups(
+        &self,
+        accounts: Vec<Vec<String>>,
+        waits: &mut LaunchDiskWaits,
+        mut previous: HashMap<String, disk_usage::ReserveSample>,
+    ) {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
         // A blocked Account never gates another Account, even within a project.
         // Fetch only one request at a time per group outside the writer.
-        stream::iter(accounts)
-            .for_each_concurrent(None, |ids| async move {
+        let mut retries = accounts
+            .into_iter()
+            .map(|ids| async move {
+                let mut blocked = Vec::new();
                 for id in ids {
                     match self.retry_launch(&id).await {
-                        Ok(true) => break,
-                        Ok(false) => {}
+                        Ok(LaunchRetry::Continue) => {}
+                        Ok(LaunchRetry::Stop) => break,
+                        Ok(LaunchRetry::Disk(sample)) => blocked.push((id, Some(sample))),
                         Err(error) => {
                             crate::logging::record(
                                 &self.secret_policy_snapshot(),
@@ -380,12 +415,20 @@ impl Router {
                                 &[("intent", &id)],
                                 Some(&error),
                             );
+                            blocked.push((id, None));
                         }
                     }
                 }
+                blocked
             })
-            .await;
-        Ok(())
+            .collect::<FuturesUnordered<_>>();
+        while let Some(blocked) = retries.next().await {
+            for (id, sample) in blocked {
+                if let Some(sample) = sample.or_else(|| previous.remove(&id)) {
+                    waits.track(id, sample);
+                }
+            }
+        }
     }
 
     async fn prepare_queued_launch(
@@ -393,6 +436,7 @@ impl Router {
         mut request: SubmitCommand,
         principal: &Principal,
         owner_automation: bool,
+        scope: SubmissionScope<'_>,
     ) -> Result<PreparedSubmission> {
         if request
             .args
@@ -412,7 +456,7 @@ impl Router {
             request,
             principal,
             false,
-            super::SubmissionScope::Verify,
+            scope,
             routing::LaunchRouting {
                 owner_automation,
                 ..Default::default()
@@ -425,6 +469,7 @@ impl Router {
         &self,
         intent: &PendingLaunch,
         mut frozen_request: SubmitCommand,
+        limiting: &mut Option<disk_usage::ReserveSample>,
     ) -> Result<PreparedSubmission> {
         let principal = if intent.principal == "owner" {
             Principal::Owner
@@ -478,7 +523,12 @@ impl Router {
             frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
         }
         let prepared = self
-            .prepare_queued_launch(frozen_request, &principal, intent.owner_automation)
+            .prepare_queued_launch(
+                frozen_request,
+                &principal,
+                intent.owner_automation,
+                SubmissionScope::Queued(limiting),
+            )
             .await?;
         let project = if prepared.request.args.get("parent").is_some() {
             self.queued_launch_project(&prepared.request).await?
@@ -499,18 +549,21 @@ impl Router {
     }
 
     /// Stop this group only while its own Account is still full.
-    async fn retry_launch(&self, id: &str) -> Result<bool> {
+    async fn retry_launch(&self, id: &str) -> Result<LaunchRetry> {
         let id = id.to_owned();
         let Some((intent, request)) = self
             .read_snapshot(move |store| store.pending_launch(&id))
             .await?
         else {
-            return Ok(false);
+            return Ok(LaunchRetry::Continue);
         };
         let mut route = intent.route.clone();
         let automatic = intent.owner_automation || intent.principal.starts_with("agent:");
+        let mut limiting = None;
         let outcome = async {
-            let prepared = self.prepare_launch_intent(&intent, request).await?;
+            let prepared = self
+                .prepare_launch_intent(&intent, request, &mut limiting)
+                .await?;
             route = checked_route(&prepared.request, route.as_deref(), automatic)?;
             let mut store = self.inner.store.lock().await;
             self.check_queued_launch(&store, &prepared.request)?;
@@ -529,13 +582,13 @@ impl Router {
             Ok(admission) => {
                 self.schedule_admission(&admission);
                 self.signal_progress();
-                return Ok(false);
+                return Ok(LaunchRetry::Continue);
             }
             Err(error)
                 if error.code == ErrorCode::DaemonUpdateInProgress
                     || self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN =>
             {
-                return Ok(true);
+                return Ok(LaunchRetry::Stop);
             }
             Err(error) => error,
         };
@@ -576,7 +629,13 @@ impl Router {
                 self.signal_progress();
             }
         }
-        Ok(full)
+        Ok(match limiting {
+            Some(sample) if error.code == ErrorCode::InsufficientDiskSpace => {
+                LaunchRetry::Disk(sample)
+            }
+            _ if full => LaunchRetry::Stop,
+            _ => LaunchRetry::Continue,
+        })
     }
 }
 
