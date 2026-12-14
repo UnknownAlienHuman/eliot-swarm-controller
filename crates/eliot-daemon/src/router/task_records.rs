@@ -20,6 +20,22 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 mod secret_scan;
 
+// A reply may reflect prompt settlement, but a timeout never settles an
+// operation. The controller keeps custody and the original receipt on lag.
+async fn await_task_control(
+    mut events: tokio::sync::broadcast::Receiver<eliot_core::Event>,
+    settled: impl Fn(&eliot_core::Event) -> bool,
+) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Ok(event) = events.recv().await {
+            if settled(&event) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 enum TaskSecretScan {
     Passed(SecretScanKey),
     Unavailable(Option<String>),
@@ -797,11 +813,27 @@ impl Router {
         params: RpcParams<'_, TaskStopRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskControlResponse>> {
+        let events = self.inner.bus.subscribe();
         let response = self
             .inner
             .store
             .commit_task_stop(params.decode()?, self.task_control_context(principal))
             .await?;
+        // The controller owns shutdown. Give an idle executor's exact Stop
+        // time to commit its proof before a sequential resume can race it.
+        let op = format!("owner-stop-{}", response.id);
+        let idle = {
+            let store = self.inner.store.lock().await;
+            matches!(store.next_task_runtime_intent(&response.task_id, now_ms()),
+                Ok(Some((scope, true))) if scope.op_id == op && store.prove_task_stop_turn(&scope).is_ok())
+        };
+        if idle {
+            await_task_control(events, |event| {
+                (event.kind == "task.stop_confirmed" && event.data["scope"]["op_id"] == op)
+                    || (event.kind == "task.stop_unknown" && event.data["operation_id"] == op)
+            })
+            .await;
+        }
         task_reply(response)
     }
 
@@ -894,6 +926,7 @@ impl Router {
         admit: impl FnOnce(&mut Store, &SecretPolicy) -> Result<eliot_store::Change<TaskTurnAdmission>>,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let policy = self.secret_policy_snapshot();
+        let events = self.inner.bus.subscribe();
         let change = {
             let (mut store, _admission) = self.lock_after_task_controls(false).await?;
             let change = admit(&mut store, &policy)?;
@@ -931,6 +964,17 @@ impl Router {
                 ],
                 Some(&error),
             );
+        }
+        // The committed steer wakes the normal input dispatcher. Return its
+        // new turn when available, leaving delayed/unknown effects to readback.
+        if !change.events.is_empty() && change.value.receipt.state == TaskTurnControlState::Queued {
+            let scope = &change.value.receipt.scope;
+            await_task_control(events, |event| {
+                event.kind == "task.detector_steer"
+                    && event.data["scope"]["attempt_id"] == scope.attempt_id
+                    && event.data["scope"]["rev"] == scope.rev
+            })
+            .await;
         }
         self.read_task_turn_control(move |_| Ok(change.value))
             .await

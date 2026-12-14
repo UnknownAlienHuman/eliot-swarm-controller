@@ -347,11 +347,10 @@ impl Store {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
             let current = state.current_attempt.as_ref().filter(|attempt| {
-                matches!(
-                    (state.status, attempt.role),
-                    (TaskStatus::Running, AttemptRole::Executor)
-                        | (TaskStatus::Review, AttemptRole::Reviewer)
-                ) && state.rev == steer.scope.rev
+                attempt.role.matches_task(state.status, state.held_reason.as_deref())
+                    && (matches!(attempt.role, AttemptRole::Executor | AttemptRole::Reviewer)
+                        || steer.op_id.starts_with(OWNER_STEER))
+                    && state.rev == steer.scope.rev
                     && attempt.status == AttemptStatus::Running
                     && steer.scope.validate_for(attempt).is_ok()
             });
@@ -1174,13 +1173,15 @@ pub(super) fn settle_observed_report_tx(
             park_op_id: format!("result-park-{seq}"),
         }
     } else {
+        // An explicit idle steer can occupy this terminal's unique outbox
+        // slot. A proven refusal must settle it, not insert a second row.
         let prior: Option<TaskDispatchState> = db!(tx
             .query_row(
                 "SELECT s.state FROM task_counter_observations o
                  JOIN task_detector_steers s ON s.source_seq=o.source_seq
                  WHERE o.attempt_id=?1 AND o.rev=?2
-                   AND s.op_id=(?3 || o.source_seq)",
-                params![scope.attempt_id, scope.rev, prefix],
+                   AND (s.op_id=(?3 || o.source_seq) OR o.source_seq=?4)",
+                params![scope.attempt_id, scope.rev, prefix, source_seq],
                 |row| read_task_enum(row, 0),
             )
             .optional());
