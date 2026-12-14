@@ -41,9 +41,12 @@ pub(super) struct ReaderTransport {
 pub(super) enum ReaderCleanup {
     Pending,
     Confirmed,
-    // A late leader or family exit can still be proved by this handle.
-    Closing(Box<OwnedChild>),
-    // No process evidence can settle an uncertain spawn or failed directory cleanup.
+    // Keep the private catalogue until the whole process family has exited.
+    Closing {
+        child: Box<OwnedChild>,
+        model_catalogue_dir: Option<PathBuf>,
+    },
+    // An uncertain spawn provides no handle to recheck.
     Unknown,
 }
 
@@ -256,7 +259,10 @@ impl PluginHost {
                 if reaped && empty {
                     ReaderCleanup::Confirmed
                 } else {
-                    ReaderCleanup::Closing(Box::new(child))
+                    ReaderCleanup::Closing {
+                        child: Box::new(child),
+                        model_catalogue_dir: None,
+                    }
                 },
             );
         };
@@ -424,33 +430,41 @@ impl ReaderTransport {
         if !self.credential.is_empty() {
             host.remove_plugin_secret(&self.credential);
         }
-        let removed = self.model_catalogue_dir.as_deref().is_none_or(|dir| {
-            reaped && empty && remove_model_catalogue_dir(&self.instance_dir, dir)
-        });
-        if removed {
+        if self.model_catalogue_dir.is_none() {
             remove_empty_instance_dir(&self.instance_dir);
         }
+        let model_catalogue_dir = self
+            .model_catalogue_dir
+            .filter(|dir| !reaped || !empty || !remove_model_catalogue_dir(dir));
         ReaderClose {
-            cleanup: if !removed {
-                // A later process exit cannot prove catalogue removal.
-                ReaderCleanup::Unknown
-            } else if reaped && empty && drained {
+            cleanup: if reaped && empty && drained && model_catalogue_dir.is_none() {
                 ReaderCleanup::Confirmed
             } else {
-                ReaderCleanup::Closing(Box::new(self.child))
+                ReaderCleanup::Closing {
+                    child: Box::new(self.child),
+                    model_catalogue_dir,
+                }
             },
             stderr,
         }
     }
 }
 
-fn remove_model_catalogue_dir(instance: &std::path::Path, dir: &std::path::Path) -> bool {
+pub(super) fn remove_model_catalogue_dir(dir: &std::path::Path) -> bool {
     // This directory was created exclusively by this live reader. Reader
     // transports and their temporary paths are never loaded from Store.
+    let Some(instance) = dir.parent() else {
+        return false;
+    };
     if let Ok(parent) = crate::platform::script_file::Directory::open(instance) {
         let _ = crate::platform::script_file::cleanup::remove_dir_all(&parent, dir);
     }
-    std::fs::symlink_metadata(dir).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    let removed = std::fs::symlink_metadata(dir)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if removed {
+        remove_empty_instance_dir(instance);
+    }
+    removed
 }
 
 fn bounded_deadline(close_until: Instant, budget: std::time::Duration) -> Instant {

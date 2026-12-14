@@ -1654,8 +1654,14 @@ impl Reader {
     // Keep the owned process and launch permit together until the whole family
     // is gone. A failed observation leaves the handle available for another sweep.
     fn recheck(&mut self) -> Result<bool> {
-        if let ReaderCleanup::Closing(child) = &mut self.cleanup
+        if let ReaderCleanup::Closing {
+            child,
+            model_catalogue_dir,
+        } = &mut self.cleanup
             && child.try_wait_closed()?
+            && model_catalogue_dir
+                .as_deref()
+                .is_none_or(super::native_reader::remove_model_catalogue_dir)
         {
             self.cleanup = ReaderCleanup::Confirmed;
         }
