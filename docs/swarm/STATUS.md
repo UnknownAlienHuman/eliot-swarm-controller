@@ -257,6 +257,19 @@ All 20 controls retained the Agent and returned `Unknown` twice. The missing com
 
 Swarm task notes record the base reproduction in `01M9R46R2SM73ZTR8P187J612V` (764490) and the port results in `01M9R49G36EBJ5Y4K9XM0DC5C8` (764724). The earlier run on `2944e4aa2` is recorded in `01M9QJ0MQPRSYG7RRNQ2X7SWHB` (730238) and `01M9QJ9PN0T9EREQJ2GK9JPHD1` (730596). These are Store restart measurements. No live harness, Git removal or production backup restore ran.
 
+### Legacy project check evidence after pruning (#2425), 2026-12-13
+
+**Measured on Windows with Rust 1.100.1 and SQLite 3.54.1.** A temporary Rust probe used `Store::open` at `18916164c` to create a disposable v211 database. On a clean copy, `Store::prune_retention` with a 60-second event window removed events 31–34 and all four linked obligations. Fresh event 35 and its obligation remained.
+
+Before upgrading the other copy, the probe disabled foreign keys only to insert four obligations with missing events, then re-enabled them. The revised v212 migration kept the interrupted and settled-unknown rows (21, 22), skipped the passed and unstarted rows (23, 24), and kept all five event-backed rows. `PRAGMA foreign_key_check` went from four violations to zero. On both fresh and upgraded v212 Stores, `EXPLAIN QUERY PLAN` used the covering index `project_check_obligations_pending` for the ordered `not_started` lookup.
+
+| Operation on the upgraded Store | Observed result |
+|---|---|
+| Read the Owner Inbox, then prune with the same window | Events 31–34 disappeared. The interrupted and settled-unknown obligations (31, 33) survived. Passed and unstarted obligations (32, 34) disappeared. Event 35 still showed as available. |
+| Read the Inbox again | Item `c31` changed from “Original event 31 is available for review” to “Original event 31 was pruned”. Its revision, Agent `a17`, generation 4, turn `old-turn`, fingerprint `fp-A` and unknown outcome stayed the same despite the Agent being at generation 9. |
+| Submit `mark_reviewed` for `c31`, replay the same decision ID and reopen | Both admissions returned `Snoozed`. One snooze hid only `c31`. Its obligation remained `checker_started` with a NULL outcome. Commands, turns, Task attempts, runtime intents and check runs stayed at zero. |
+| Delete Agent 17 with foreign keys enabled | Zero obligations remained. |
+
 ### Store open and migration receipts (STORE-2/6/7), 2026-12-12
 
 Measured on Windows with rusqlite 0.43.0 and SQLite 3.54.1. A temporary Rust probe ran against frozen base `87508bd66` and candidate `a4af6ccb1`. The base's `Store::open` migrated a fresh file to v208 in WAL mode with 205 receipts (90, 93 and 177 are unused). After setting the retention watermark to 17 and closing SQLite, each run used separate copies of that same file. Each deletion removed one row from `schema_migrations`, leaving 204 receipts and a maximum of 208.

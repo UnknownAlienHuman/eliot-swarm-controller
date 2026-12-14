@@ -816,8 +816,9 @@ fn project_unknown_project_checks(
     let mut statement = projection_query(
         db,
         "SELECT completion_seq, agent, generation, turn_id, fingerprint,
-                COALESCE(settled_at, created_at)
-         FROM project_check_obligations
+                COALESCE(settled_at, created_at),
+                EXISTS(SELECT 1 FROM events WHERE seq=o.completion_seq)
+         FROM project_check_obligations o
          WHERE (state='checker_started' OR (state='settled' AND outcome='unknown'))",
         "completion_seq=?1",
         bindings,
@@ -831,11 +832,13 @@ fn project_unknown_project_checks(
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (seq, agent, generation, turn, fingerprint, settled_at) = row.map_err(sql_error!())?;
+        let (seq, agent, generation, turn, fingerprint, settled_at, event_available) =
+            row.map_err(sql_error!())?;
         let mut projected = item(
             OwnerInboxKind::ProjectCheck,
             format!("c{seq}"),
@@ -850,8 +853,13 @@ fn project_unknown_project_checks(
             ],
         );
         projected.outcome_unknown = true;
+        let event_status = if event_available {
+            "is available for review"
+        } else {
+            "was pruned"
+        };
         projected.detail = Some(format!(
-            "Check for turn {turn} on Agent a{agent} generation {generation} ended without verified completion. Its captured worktree was {fingerprint}. Review event {seq} and any retained evidence, then choose Mark reviewed to remove this Inbox item. The check receipt remains unknown and the original check will not be replayed."
+            "Legacy project check for Agent a{agent} generation {generation}, turn {turn}, worktree fingerprint {fingerprint}. The outcome is unknown. Original event {seq} {event_status}. Mark reviewed dismisses this item without confirming success or retrying the check."
         ));
         items.push(projected);
     }

@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_GATE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = LEGACY_PROJECT_CHECK_EVIDENCE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -101,6 +101,7 @@ const SESSION_USAGE_SUBJECT_VERSION: i64 = 208;
 const TASK_MAIL_VERSION: i64 = 209;
 const WORKSPACE_VERSION: i64 = 210;
 const PUBLICATION_GATE_VERSION: i64 = 211;
+const LEGACY_PROJECT_CHECK_EVIDENCE_VERSION: i64 = 212;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -541,6 +542,36 @@ impl Store {
              CREATE UNIQUE INDEX integration_steps_repo_open ON integration_steps(common_dir)
                WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
                  AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait');",
+        );
+        // The completion sequence identifies the Inbox item even after event
+        // pruning. Apply the same cascade rule to events already missing on upgrade.
+        migrate!(LEGACY_PROJECT_CHECK_EVIDENCE_VERSION =>
+            "CREATE TABLE project_check_obligations_new (
+                 completion_seq INTEGER PRIMARY KEY,
+                 agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                 generation INTEGER NOT NULL,
+                 turn_id TEXT NOT NULL,
+                 fingerprint TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK(state IN ('not_started','checker_started','settled')),
+                 outcome TEXT CHECK(outcome IS NULL OR outcome IN ('passed','refused','unknown','stale')),
+                 created_at INTEGER NOT NULL,
+                 settled_at INTEGER,
+                 prune_with_event INTEGER AS (
+                     CASE WHEN state='checker_started' OR (state='settled' AND outcome='unknown')
+                          THEN NULL ELSE completion_seq END
+                 ) VIRTUAL UNIQUE REFERENCES events(seq) ON DELETE CASCADE,
+                 UNIQUE(agent,generation,completion_seq)
+             ) WITHOUT ROWID;
+             INSERT INTO project_check_obligations_new
+                 SELECT completion_seq,agent,generation,turn_id,fingerprint,state,outcome,created_at,settled_at
+                 FROM project_check_obligations o
+                 WHERE state='checker_started' OR (state='settled' AND outcome='unknown')
+                    OR EXISTS(SELECT 1 FROM events WHERE seq=o.completion_seq);
+             DROP TABLE project_check_obligations;
+             ALTER TABLE project_check_obligations_new RENAME TO project_check_obligations;
+             CREATE INDEX project_check_obligations_pending
+                 ON project_check_obligations(completion_seq)
+                 WHERE state='not_started';",
         );
         Ok(())
     }
