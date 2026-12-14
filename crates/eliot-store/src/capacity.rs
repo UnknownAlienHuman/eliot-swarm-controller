@@ -1395,7 +1395,6 @@ pub(super) fn reserve_tx(
 
     // The switch's checkout fence grants this credit only to its own linked
     // launch. Retain the source reservation until its custody actually exits.
-    let replacement = reserved_replacement(tx, replacement)?;
     let original = definitions::frozen_binding(agent)?;
     require_account_room(
         tx,
@@ -1405,7 +1404,6 @@ pub(super) fn reserve_tx(
             agent_id: id,
             generation,
         }),
-        [],
         interactive_owner_launch,
         replacement,
     )?;
@@ -1423,84 +1421,83 @@ pub(super) fn reserve_tx(
     }))
 }
 
-fn reserved_replacement(
-    conn: &Connection,
-    replacement: Option<(i64, i64)>,
-) -> Result<Option<(i64, i64)>> {
-    if let Some((source, generation)) = replacement
-        && reservation_generation_tx(conn, source)? == Some(generation)
-    {
-        return Ok(replacement);
-    }
-    Ok(None)
-}
-
-/// The union keeps the same Agent generation in one slot as its reservation
-/// becomes a live process. The owner key remains occupied if custody is unknown.
+/// Reservations, process-only generations and Attempts are disjoint. A linked
+/// replacement can discount only its exact reservation. Its process witnesses
+/// still match that reservation and must not put it back in the count.
 pub(super) fn require_account_room(
     conn: &Connection,
     account: &str,
     limits: &AccountDefinition,
     requested: Option<&CapacityIdentity>,
-    task_occupancy: impl IntoIterator<Item = CapacityIdentity>,
     interactive_owner_launch: bool,
     replacement: Option<(i64, i64)>,
 ) -> Result<()> {
-    let mut statement = conn
-        .prepare(
-            "SELECT id, capacity_generation FROM agents
-         WHERE routing_account = ?1 AND capacity_generation IS NOT NULL
-         UNION
-         SELECT a.id, CAST(substr(p.owner, length('agent:a' || a.id || '#') + 1) AS INTEGER)
-         FROM agents a JOIN processes p ON p.owner GLOB 'agent:a' || a.id || '#*'
-         WHERE a.routing_account = ?1 AND p.state IN ('running', 'unknown')",
-        )
-        .map_err(sql_error!())?;
-    let mut occupied = statement
-        .query_map([account], |row| {
-            Ok(CapacityIdentity::AgentGeneration {
-                agent_id: row.get(0)?,
-                generation: row.get(1)?,
-            })
-        })
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<HashSet<_>>>()
-        .map_err(sql_error!())?;
-    let mut task_statement = conn
-        .prepare(
-            "SELECT attempt_id FROM task_attempts
-         WHERE json_extract(route_binding_json,'$.account_id')=?1
-           AND status IN ('starting','running','stopping','lost')
-           AND NOT (budget_charge='released' AND native_work='confirmed_absent')",
-        )
-        .map_err(sql_error!())?;
-    occupied.extend(
-        task_statement
-            .query_map([account], |row| {
-                Ok(CapacityIdentity::TaskAttempt(row.get(0)?))
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?,
-    );
-    // Callers may supply a same-transaction Task reservation not yet present
-    // in task_attempts. It uses the same Attempt identity and unions with any
-    // already committed slot.
-    occupied.extend(task_occupancy);
-    if let Some((agent_id, generation)) = replacement {
-        occupied.remove(&CapacityIdentity::AgentGeneration {
-            agent_id,
-            generation,
-        });
-    }
     let allowance = if interactive_owner_launch {
         limits.max_live
     } else {
         limits.max_live - limits.reserve
     };
-    if requested.is_some_and(|owner| occupied.contains(owner))
-        || (occupied.len() as u64) < allowance
-    {
+    let (agent, generation, attempt) = match requested {
+        Some(CapacityIdentity::AgentGeneration {
+            agent_id,
+            generation,
+        }) => (Some(agent_id), Some(generation), None),
+        Some(CapacityIdentity::TaskAttempt(id)) => (None, None, Some(id)),
+        None => (None, None, None),
+    };
+    // Keep the Account on the outer loop. In binary order '#'..'$' spans
+    // exactly one Agent's owner prefix, including all retained generations.
+    let mut statement = conn
+        .prepare_cached(
+            "WITH reservations AS NOT MATERIALIZED (
+                 SELECT id, capacity_generation AS generation FROM agents
+                 WHERE routing_account = :account AND capacity_generation IS NOT NULL
+                   AND NOT (id IS :source AND capacity_generation IS :source_gen)
+             ), process_only AS NOT MATERIALIZED (
+                 SELECT a.id, CAST(substr(p.owner, length('agent:a' || a.id || '#') + 1) AS INTEGER) AS gen
+                 FROM agents a CROSS JOIN processes p INDEXED BY processes_live_owner
+                 WHERE a.routing_account = :account AND p.state IN ('running','unknown')
+                   AND p.owner >= 'agent:a' || a.id || '#' AND p.owner < 'agent:a' || a.id || '$'
+                   AND gen IS NOT a.capacity_generation
+             ), attempts AS NOT MATERIALIZED (
+                 SELECT attempt_id FROM task_attempts
+                 WHERE json_extract(route_binding_json,'$.account_id') = :account
+                   AND status IN ('starting','running','stopping','lost')
+                   AND NOT (budget_charge='released' AND native_work='confirmed_absent')
+             )
+             SELECT CASE
+                 WHEN :agent IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM reservations WHERE id = :agent AND generation = :generation
+                     UNION ALL
+                     SELECT 1 FROM process_only WHERE id = :agent AND gen = :generation
+                 ) THEN 1
+                 WHEN :attempt IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM attempts WHERE attempt_id = :attempt
+                 ) THEN 1
+                 ELSE (SELECT count(*) FROM (
+                     SELECT 1 FROM reservations
+                     UNION ALL SELECT 1 FROM attempts
+                     UNION ALL SELECT 1 FROM (SELECT DISTINCT id, gen FROM process_only)
+                     LIMIT :allowance
+                 )) < :allowance
+             END",
+        )
+        .map_err(sql_error!())?;
+    let room: bool = statement
+        .query_row(
+            rusqlite::named_params! {
+                ":account": account,
+                ":allowance": i64::try_from(allowance).unwrap_or(i64::MAX),
+                ":agent": agent,
+                ":generation": generation,
+                ":attempt": attempt,
+                ":source": replacement.map(|(id, _)| id),
+                ":source_gen": replacement.map(|(_, generation)| generation),
+            },
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if room {
         return Ok(());
     }
     Err(core::AdmissionRefusal::Capacity.error(format!(
@@ -1612,13 +1609,11 @@ impl Store {
         let replacement = replacement
             .map(|agent| Ok((parse_agent_id(&agent.id)?, agent.generation)))
             .transpose()?;
-        let replacement = reserved_replacement(&self.connection, replacement)?;
         match require_account_room(
             &self.connection,
             &binding.account_id,
             account,
             None,
-            [],
             interactive_owner_launch,
             replacement,
         ) {

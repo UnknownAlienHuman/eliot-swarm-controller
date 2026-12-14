@@ -7446,7 +7446,6 @@ fn task_account_capacity_blocker_on(
         &binding.account_id,
         account,
         requested.as_ref(),
-        std::iter::empty(),
         false,
         None,
     ) {
