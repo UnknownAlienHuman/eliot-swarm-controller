@@ -14,7 +14,7 @@ use super::tasks::{
 use super::*;
 use eliot_core::api::{
     CheckEvidence, ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult,
-    TaskStatus,
+    TaskStatus, WorkflowDefinition,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
@@ -1834,36 +1834,48 @@ pub(crate) fn publication_check_receipts_on(
     }
     let mut receipts = Vec::with_capacity(required.len());
     for (check, command) in required {
-        // The writer derives the run ID from this exact result admission and
-        // check name, then binds the command and environment into subject_key.
-        let id = ids
-            .iter()
-            .find(|id| result_check_id_matches(id, scope, &check))
-            .ok_or_else(refuse)?;
-        let key: Option<String> = db!(conn
-            .query_row(
-                "SELECT subject_key FROM check_runs WHERE id=?1 AND task_id=?2
+        receipts
+            .push(passed_result_check_on(conn, scope, ids, &check, &command)?.ok_or_else(refuse)?);
+    }
+    Ok(receipts)
+}
+
+fn passed_result_check_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    ids: &[String],
+    check: &str,
+    command: &ProjectPolicyCheck,
+) -> Result<Option<(String, String)>> {
+    // Search only the IDs attached to this frozen result. The submission
+    // (or rebuild) operation identifies one range, including across retries.
+    let Some(id) = ids
+        .iter()
+        .find(|id| result_check_id_matches(id, scope, check))
+    else {
+        return Ok(None);
+    };
+    let key: Option<String> = db!(conn
+        .query_row(
+            "SELECT subject_key FROM check_runs WHERE id=?1 AND task_id=?2
                AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6
                AND command=?7 AND status='passed' AND exit_code=0
                AND length(output_digest)=64 AND output_digest NOT GLOB '*[^0-9a-f]*'",
-                params![
-                    id,
-                    scope.task,
-                    scope.rev,
-                    scope.r#gen,
-                    scope.attempt_id,
-                    check,
-                    encode_json(&command)?
-                ],
-                |row| row.get(0),
-            )
-            .optional());
-        let key = key
-            .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or_else(refuse)?;
-        receipts.push((id.clone(), key));
-    }
-    Ok(receipts)
+            params![
+                id,
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id,
+                check,
+                encode_json(command)?
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    Ok(key
+        .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(|key| (id.clone(), key)))
 }
 
 fn repeated_spawn_refusal(tx: &Transaction<'_>, task: &str, run: &TaskCheckRun) -> Result<bool> {
@@ -1904,42 +1916,81 @@ fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool 
             .is_some_and(|(operation, name)| name == check && validate_ulid(operation).is_ok())
 }
 
-/// A workflow edit changes the CheckRun subject even for unchanged commands.
-/// Preserve the submission scope and keep the old receipts as historical facts.
+/// Retain immutable receipts for unchanged inputs. Only new runs get the
+/// new workflow revision in their subject key.
 pub(super) fn recheck_change_tx(
     tx: &Transaction<'_>,
     task: &str,
     revision: i64,
-) -> Result<TaskResult> {
+    previous: Option<&WorkflowDefinition>,
+    workflow: &WorkflowDefinition,
+) -> Result<(TaskResult, bool)> {
     let mut result = super::tasks::task_result_on(tx, task)?
         .ok_or_else(|| Error::new(ErrorCode::StaleSubject, "Missing queued result"))?;
-    let TaskResult::Change { workflow_rev, .. } = &mut result else {
+    let TaskResult::Change {
+        scope,
+        workflow_rev,
+        check_run_ids,
+        check_run_id,
+        base,
+        tree,
+        commit,
+        secret_scan,
+    } = &mut result
+    else {
         return Err(Error::new(
             ErrorCode::StaleSubject,
             "Expected a queued change",
         ));
     };
+    let required = required_result_checks(tx, task, revision)?;
     *workflow_rev = revision;
-    let subject = check_result_subject(&result);
-    if let TaskResult::Change {
-        scope,
-        check_run_ids,
-        check_run_id,
-        ..
-    } = &mut result
+    let subject = change_check_subject(scope, base, tree, commit, revision);
+    let scan_proven = if let Some(key) = secret_scan
+        && key.base == *base
+        && key.tree == *tree
+        && key.tip == *commit
     {
-        let retry = CommandScope {
-            op_id: format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate()),
-            ..scope.clone()
-        };
-        let fresh = required_result_checks(tx, task, revision)?
-            .into_iter()
-            .map(|(id, command)| insert_check_run(tx, &retry, &subject, &id, &command, ""))
-            .collect::<Result<Vec<_>>>()?;
-        *check_run_ids = Some(fresh);
-        *check_run_id = None;
+        clean_secret_scan_receipt_on(tx, key)?.is_some()
+    } else {
+        false
+    };
+    let retry = CommandScope {
+        op_id: format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate()),
+        ..scope.clone()
+    };
+    let previous = previous.filter(|old| {
+        scan_proven && old.limits.check_output_max_mib == workflow.limits.check_output_max_mib
+    });
+    let mut ids = Vec::with_capacity(required.len());
+    let mut complete = scan_proven;
+    for (check, command) in required {
+        // The receipt covers effective argv and deadline (including Goal
+        // bindings). The runner also reads these inputs from the workflow.
+        if let Some(before) = previous.and_then(|old| old.checks.get(&check))
+            && let Some(after) = workflow.checks.get(&check)
+            && before.exclusive == after.exclusive
+            && before.evidence == after.evidence
+            && before.gate == after.gate
+            && let Some((id, _)) = passed_result_check_on(
+                tx,
+                scope,
+                check_run_ids.as_deref().unwrap_or_default(),
+                &check,
+                &command,
+            )?
+        {
+            ids.push(id);
+        } else {
+            ids.push(insert_check_run(
+                tx, &retry, &subject, &check, &command, "",
+            )?);
+            complete = false;
+        }
     }
-    Ok(result)
+    *check_run_ids = Some(ids);
+    *check_run_id = None;
+    Ok((result, complete))
 }
 
 pub(super) fn retry_task_checks_tx(
@@ -2104,6 +2155,19 @@ fn rearm_interrupted_initial_check_tx(
     Ok(Some(retry_id))
 }
 
+fn change_check_subject(
+    scope: &CommandScope,
+    base: &str,
+    tree: &str,
+    commit: &str,
+    workflow_rev: i64,
+) -> Value {
+    json!({
+        "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+        "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
+    })
+}
+
 fn check_result_subject(result: &TaskResult) -> serde_json::Value {
     match result {
         TaskResult::Change {
@@ -2113,10 +2177,7 @@ fn check_result_subject(result: &TaskResult) -> serde_json::Value {
             tree,
             commit,
             ..
-        } => json!({
-            "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-            "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
-        }),
+        } => change_check_subject(scope, base, tree, commit, *workflow_rev),
         TaskResult::NoChange {
             scope,
             workflow_rev,

@@ -291,28 +291,50 @@ fn recheck_workflow_tx(
     let author = crate::task_attempts::load_task_attempt_on(tx, task, scope.attempt_id.clone())?
         .ok_or_else(|| stale("Missing Candidate author"))?;
     scope.validate_for(&author)?;
-    let transition =
+    let mut transition =
         reduce_task_execution(&state, &TaskExecutionEvent::PublicationRecheck { author })?;
     let previous = crate::definitions::workflow_at_revision(tx, candidate.workflow_rev)?;
-    let review = if previous.is_some_and(|old| {
+    let review = if previous.as_ref().is_some_and(|old| {
         old.review == workflow.review && old.gate.accept_review == workflow.gate.accept_review
     }) {
         publication_review_on(tx, candidate)?.map(|evidence| evidence.receipt)
     } else {
         None
     };
-    let result = match crate::check_runs::recheck_change_tx(tx, task, revision) {
-        Ok(result) => result,
-        // An unsupported command or an incompatible bound Goal check still
-        // needs a corrected definition. Never fall back to the old evidence.
-        Err(error) if error.code == ErrorCode::Unsupported => {
-            return block_task_tx(tx, task, None, "integration_preflight", now);
-        }
-        Err(error) => return Err(error),
-    };
+    let (result, complete) =
+        match crate::check_runs::recheck_change_tx(tx, task, revision, previous.as_ref(), workflow)
+        {
+            Ok(result) => result,
+            // An unsupported command or an incompatible bound Goal check still
+            // needs a corrected definition. Never fall back to the old evidence.
+            Err(error) if error.code == ErrorCode::Unsupported => {
+                return block_task_tx(tx, task, None, "integration_preflight", now);
+            }
+            Err(error) => return Err(error),
+        };
     crate::tasks::store_recheck_tx(tx, scope, revision, &result, review.as_ref())?;
+    if complete {
+        // No worker will settle a final run. Apply the normal green transition
+        // here so a policy-only edit can still require a new review.
+        let outcome =
+            if review.is_none() && (workflow.checks.is_empty() || task_summary(tx, task)?.review) {
+                core::TaskCheckTransition::GreenReview
+            } else {
+                core::TaskCheckTransition::GreenQueue
+            };
+        transition = reduce_task_execution(
+            &transition.state,
+            &TaskExecutionEvent::ChecksSettled {
+                scope: scope.clone(),
+                outcome,
+                continuation: None,
+            },
+        )?;
+    }
     apply_task_execution_state_tx(tx, &transition.state, now)?;
-    sync_task_wait_tx(tx, task, Some("integration_workflow_changed"), now)?;
+    if !complete {
+        sync_task_wait_tx(tx, task, Some("integration_workflow_changed"), now)?;
+    }
     insert_task_event(
         tx,
         now,
