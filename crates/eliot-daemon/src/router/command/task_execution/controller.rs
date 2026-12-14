@@ -5,7 +5,7 @@ use std::{collections::HashMap, time::Duration};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
-const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
 
 #[derive(Default)]
 struct TaskQueue {
@@ -15,13 +15,13 @@ struct TaskQueue {
     reconciling: HashMap<String, bool>,
     // Only a dispatch for this same Task can unblock its pending work.
     waiting: HashSet<String>,
+    exits: HashMap<String, Vec<Recovery>>,
 }
 
 #[derive(Default)]
 struct Wakes {
     shared: bool,
     rebuild: bool,
-    recovery: bool,
     children: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
@@ -36,20 +36,14 @@ impl TaskQueue {
     async fn next_task_wake(
         &mut self,
         events: &mut broadcast::Receiver<Event>,
-        cursor: &mut i64,
         wakes: &mut Wakes,
     ) -> Result<()> {
         use broadcast::error::{RecvError, TryRecvError};
-        // Until a relevant wake arrives this branch can be cancelled. Only
-        // advance the contiguous event prefix for unrelated traffic.
         let mut next = events.recv().await;
         let mut remaining = events.len();
         loop {
             match next {
                 Ok(event) => {
-                    if event.seq == cursor.saturating_add(1) {
-                        *cursor = event.seq;
-                    }
                     if let Some(key) = task_event_key(&event) {
                         self.wake(key);
                         if terminal_task_event(&event) || event.kind == "task.stop_confirmed" {
@@ -117,14 +111,13 @@ impl Router {
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
         let mut recoveries = JoinSet::new();
-        self.recover_task_starts(&mut queue, &mut recoveries, None)
+        self.recover_task_starts(&mut queue, &mut recoveries)
             .await?;
-        let mut cursor = None;
+        let mut initial = true;
         let mut wakes = Wakes {
             rebuild: true,
             ..Wakes::default()
         };
-        let mut recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
         let mut reconciles = JoinSet::new();
         let mut claims = HashMap::new();
         let mut workers = JoinSet::new();
@@ -137,24 +130,29 @@ impl Router {
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
             }
-            if wakes.recovery {
-                self.recover_task_starts(&mut queue, &mut recoveries, Some(&in_flight))
-                    .await?;
-            }
             let (next, in_flight) = self
-                .read_task_wakes(
-                    &mut queue,
-                    &mut cursor,
-                    std::mem::take(&mut wakes),
-                    in_flight,
-                )
+                .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight)
                 .await?;
+            if initial {
+                self.note_worker_task_running(Self::TASK_CONTROLLER);
+                initial = false;
+            }
             if *shutdown.borrow() {
                 return Ok(());
             }
             for key in queue.ready.drain() {
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
+                    continue;
+                }
+                if queue.exits.contains_key(&key) {
+                    if in_flight.contains_key(&key) {
+                        queue.waiting.insert(key);
+                    } else {
+                        let starts = queue.exits.remove(&key).expect("pending exit");
+                        queue.reconciling.insert(key.clone(), false);
+                        self.spawn_task_recovery(&mut recoveries, key, starts);
+                    }
                     continue;
                 }
                 if queue.deferred.contains(&key) {
@@ -172,20 +170,21 @@ impl Router {
                 claims.insert(worker.id(), (key, busy));
             }
 
-            let wake_at = next.map_or(recovery_at, |at| {
-                let delay =
-                    Duration::from_millis(at.saturating_sub(now_ms()).max(0).unsigned_abs());
-                recovery_at.min(Instant::now() + delay.min(WAKE_RECOVERY_INTERVAL))
-            });
+            let deadline = async {
+                if let Some(at) = next {
+                    let delay =
+                        Duration::from_millis(at.saturating_sub(now_ms()).max(0).unsigned_abs());
+                    sleep_until(Instant::now() + delay).await;
+                }
+            };
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
-                _ = sleep_until(wake_at) => {
-                    if Instant::now() >= recovery_at {
-                        wakes.recovery = true;
-                        recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
-                    }
+                () = deadline, if next.is_some() => {}
+                (scope, identity) = self.inner.plugin_host.next_task_exit() => {
+                    queue.wake(&scope.task);
+                    queue.exits.entry(scope.task.clone()).or_default().push((scope, Some(identity)));
                 }
-                wake = queue.next_task_wake(&mut events, cursor.as_mut().expect("initial rebuild"), &mut wakes) => wake?,
+                wake = queue.next_task_wake(&mut events, &mut wakes) => wake?,
                 change = configuration.changed() => {
                     change.map_err(|_| Error::new(ErrorCode::Unavailable, "Task configuration signal is closed"))?;
                     wakes.rebuild = true;
@@ -282,130 +281,81 @@ impl Router {
         &self,
         queue: &mut TaskQueue,
         workers: &mut JoinSet<Result<(String, bool)>>,
-        in_flight: Option<&HashMap<String, bool>>,
     ) -> Result<()> {
-        // Read all starts from one snapshot before any adoption changes
-        // custody. Keep operation order within each Task, never across Tasks.
-        let readers = self.inner.projection_readers.clone();
-        let boot = in_flight.is_none();
-        let starts = tokio::task::spawn_blocking(move || {
-            let candidates = readers.read(|store| {
-                let mut candidates = Vec::new();
-                for scope in store.task_runtime_recovery_intents()? {
-                    if boot {
-                        candidates.push((scope, None));
-                    } else if let Some(intent) = store.task_runtime_intent(&scope)?
-                        && matches!(
-                            intent.attempt.status,
-                            AttemptStatus::Running | AttemptStatus::Lost
-                        )
-                        && intent.dispatch_state == TaskDispatchState::Applied
-                        && !intent.recovery_deferred
-                        && intent.attempt.route_binding.harness != cloud::HARNESS
-                        && let Some(identity) = intent.process_identity
-                    {
-                        candidates.push((scope, Some(identity)));
-                    }
-                }
-                Ok(candidates)
-            })?;
-            // A disconnected reader can finish before the family exits. Probe
-            // outside Store even if no later event wakes this Task. A missing
-            // root only requests recovery, never proves family or source closure.
-            let mut starts: HashMap<String, Vec<_>> = HashMap::new();
-            for (scope, identity) in candidates {
-                if let Some(identity) = &identity
-                    && !matches!(crate::platform::exact_process_alive(identity), Ok(false))
-                {
-                    continue;
-                }
-                starts
-                    .entry(scope.task.clone())
-                    .or_default()
-                    .push((scope, identity));
-            }
-            Ok::<_, Error>(starts)
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task recovery reader failed"))??;
-
-        // Only wholly planned claims qualify. Rearm them before the first
-        // deadline scan, independently of retained Runtime readback.
-        if boot {
-            self.inner
-                .store
-                .lock()
-                .await
-                .rearm_task_planned_claims_on_boot(now_ms())?;
+        // Boot takes a single snapshot before any adoption changes custody.
+        let starts = self
+            .read_snapshot(|store| store.task_runtime_recovery_intents())
+            .await?;
+        let mut by_task: HashMap<String, Vec<Recovery>> = HashMap::new();
+        for scope in starts {
+            by_task
+                .entry(scope.task.clone())
+                .or_default()
+                .push((scope, None));
         }
-
-        for (task, scopes) in starts {
-            // Use the normal per-Task exclusion for both ready keys and deadlines.
-            if queue.reconciling.contains_key(&task)
-                || in_flight.is_some_and(|busy| busy.contains_key(&task))
-            {
-                continue;
-            }
+        self.inner
+            .store
+            .lock()
+            .await
+            .rearm_task_planned_claims_on_boot(now_ms())?;
+        for (task, scopes) in by_task {
             queue.reconciling.insert(task.clone(), false);
-            let router = self.clone();
-            workers.spawn(async move {
-                let mut failures = HashSet::new();
-                for (scope, exited) in scopes {
-                    if let Err(error) = router
-                        .recover_task_start(&scope, boot, exited.as_ref())
-                        .await
-                        && let Err(error) = router
-                            .defer_task_intent(
-                                &scope,
-                                TaskIntentWork::RecoverStart,
-                                "task.recovery_blocked",
-                                &error,
-                            )
-                            .await
-                    {
-                        router
-                            .defer_task_reconcile(&task, &error, &mut failures)
-                            .await?;
-                    }
-                }
-                Ok((task, !failures.is_empty()))
-            });
+            self.spawn_task_recovery(workers, task, scopes);
         }
         Ok(())
+    }
+
+    fn spawn_task_recovery(
+        &self,
+        workers: &mut JoinSet<Result<(String, bool)>>,
+        task: String,
+        scopes: Vec<Recovery>,
+    ) {
+        let router = self.clone();
+        workers.spawn(async move {
+            let mut failures = HashSet::new();
+            for (scope, exited) in scopes {
+                if let Err(error) = router
+                    .recover_task_start(&scope, exited.is_none(), exited.as_ref())
+                    .await
+                    && let Err(error) = router
+                        .defer_task_intent(
+                            &scope,
+                            TaskIntentWork::RecoverStart,
+                            "task.recovery_blocked",
+                            &error,
+                        )
+                        .await
+                {
+                    router
+                        .defer_task_reconcile(&task, &error, &mut failures)
+                        .await?;
+                }
+            }
+            Ok((task, !failures.is_empty()))
+        });
     }
 
     async fn read_task_wakes(
         &self,
         queue: &mut TaskQueue,
-        cursor: &mut Option<i64>,
-        mut wakes: Wakes,
+        wakes: Wakes,
         in_flight: HashMap<String, bool>,
     ) -> Result<(Option<i64>, HashMap<String, bool>)> {
-        if wakes.recovery {
-            // A missing final broadcast has no later event to reveal the gap.
-            let store = self.inner.store.lock().await;
-            wakes.rebuild |= !queue.deferred.is_empty()
-                || store.next_task_control(0)?.is_some()
-                || Some(store.high_water()?) != *cursor;
-        }
         if wakes.rebuild {
             let store = self.inner.store.lock().await;
             let (store, _) = self.flush_task_controls(store).await;
             store.ensure_committed_reads()?;
-            if cursor.is_some() {
-                queue.deferred.clear();
-            }
+            queue.deferred.clear();
         }
-        // Pin high-water and all rebuild keys in one committed snapshot after
-        // the journal barrier. Never carry the writer guard across this read.
+        // Read all wake keys in one snapshot after the journal barrier.
         let readers = self.inner.projection_readers.clone();
         let mut excluded = queue.deferred.clone();
         excluded.extend(queue.reconciling.keys().cloned());
         excluded.extend(queue.ready.iter().cloned());
-        let (high, keys, parents, next, in_flight) = tokio::task::spawn_blocking(move || {
+        let (keys, parents, next, in_flight) = tokio::task::spawn_blocking(move || {
             readers.read(|store| {
                 let now = now_ms();
-                let high = wakes.rebuild.then(|| store.high_water()).transpose()?;
                 let mut keys = Vec::new();
                 if wakes.rebuild || wakes.shared {
                     keys = store.task_controller_keys(now, !wakes.rebuild)?;
@@ -413,8 +363,6 @@ impl Router {
                 }
                 if wakes.rebuild {
                     keys.extend(store.task_result_work_keys(now)?);
-                }
-                if wakes.rebuild || wakes.recovery {
                     keys.extend(store.due_remote_task_keys(now)?);
                     keys.extend(store.task_replacement_disk_wait_keys()?);
                 }
@@ -437,17 +385,11 @@ impl Router {
                 }
                 let (due, next) = store.task_controller_deadlines(now, &in_flight, &excluded)?;
                 keys.extend(due);
-                Ok((high, keys, parents, next, in_flight))
+                Ok((keys, parents, next, in_flight))
             })
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
-        if let Some(high) = high {
-            if cursor.is_none() {
-                self.note_worker_task_running(Self::TASK_CONTROLLER);
-            }
-            *cursor = Some(high);
-        }
         queue.ready.extend(keys);
         for parent in parents {
             queue.wake(&parent);

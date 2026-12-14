@@ -18,9 +18,56 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetExitCodeProcess, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CloseThreadpoolWait, CreateThreadpoolWait,
+    GetExitCodeProcess, PROCESS_TERMINATE, PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait,
+    TerminateProcess, WaitForSingleObject, WaitForThreadpoolWaitCallbacks,
 };
+
+/// A single kernel wait. Disarm and join the callback before releasing either
+/// the process handle or its notification, including on async cancellation.
+pub(super) async fn wait_process(handle: Arc<Mutex<ProcessHandle>>) -> Result<()> {
+    use tokio::sync::Notify;
+    struct Registration(PTP_WAIT);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: this registration owns the wait until all callbacks finish.
+            unsafe {
+                SetThreadpoolWait(self.0, std::ptr::null_mut(), std::ptr::null());
+                WaitForThreadpoolWaitCallbacks(self.0, 1);
+                CloseThreadpoolWait(self.0);
+            }
+        }
+    }
+    unsafe extern "system" fn exited(
+        _: PTP_CALLBACK_INSTANCE,
+        context: *mut std::ffi::c_void,
+        _: PTP_WAIT,
+        _: u32,
+    ) {
+        // SAFETY: the boxed Notify outlives the registration and its callbacks.
+        unsafe { &*context.cast::<Notify>() }.notify_one();
+    }
+    let signal = Box::new(Notify::new());
+    // SAFETY: the context has a stable address and is dropped after registration.
+    let wait = unsafe {
+        CreateThreadpoolWait(
+            Some(exited),
+            std::ptr::from_ref(&*signal).cast_mut().cast(),
+            std::ptr::null(),
+        )
+    };
+    if wait == 0 {
+        return Err(io_error(
+            "register process exit wait",
+            io::Error::last_os_error(),
+        ));
+    }
+    let _registration = Registration(wait);
+    // SAFETY: handle owns the process through disarm. A null deadline waits for exit only.
+    unsafe { SetThreadpoolWait(wait, handle.lock_recover().raw(), std::ptr::null()) };
+    signal.notified().await;
+    Ok(())
+}
 
 const POLL: Duration = Duration::from_millis(50);
 
@@ -91,17 +138,14 @@ impl DetachedProcess {
         Ok(Some(ExitStatus::from_raw(code)))
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Poll only this retained exact process handle until its caller's wait deadline."
-    )]
     pub(crate) async fn wait(&mut self) -> Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
-            }
-            tokio::time::sleep(POLL).await;
-        }
+        wait_process(Arc::clone(&self.handle)).await?;
+        self.try_wait()?.ok_or_else(|| {
+            custody_error(
+                ErrorCode::ProcessCustodyUnproven,
+                "Runtime exit was not confirmed",
+            )
+        })
     }
 
     fn named_job_membership(&self, job_name: &str) -> Result<Option<bool>> {

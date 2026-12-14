@@ -305,6 +305,35 @@ pub(crate) struct ProcessGroupIdentity {
 
 #[cfg(target_os = "linux")]
 impl ProcessGroupIdentity {
+    /// Keep the direct leader unreaped. A pidfd is only a wake source:
+    /// after each exit, check the captured group again for surviving forks.
+    pub(super) async fn wait_empty(&self, detached: bool) -> Result<()> {
+        loop {
+            if !detached {
+                validate_process_group_leader(self)?;
+            }
+            let Some((pid, birth)) = self.live_member()? else {
+                return Ok(());
+            };
+            let fd = match runtime::process_fd(pid) {
+                Ok(fd) => fd,
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(error) => return Err(io_error("pin process group member", error)),
+            };
+            // A recycled PID must never keep the wait attached to a stranger.
+            if !matches!(read_linux_process_identity(pid), Ok((group, start)) if group == self.pgid && start == birth)
+            {
+                continue;
+            }
+            let fd = tokio::io::unix::AsyncFd::new(fd)
+                .map_err(|error| io_error("register process group exit", error))?;
+            let _ready = fd
+                .readable()
+                .await
+                .map_err(|error| io_error("wait for process group exit", error))?;
+        }
+    }
+
     pub(crate) fn contains(&self, peer: &InspectedLocalPeer) -> Result<bool> {
         if peer
             .lineage
@@ -636,55 +665,57 @@ pub(crate) fn process_group_leader_exited_unreaped(
 /// Only that revalidated leader is excluded; every other PGID member retains it.
 #[cfg(target_os = "linux")]
 pub(crate) fn process_group_empty_except_leader(identity: &ProcessGroupIdentity) -> Result<bool> {
-    if !process_group_leader_exited_unreaped(identity)? {
+    if !process_group_leader_exited_unreaped(identity)? || identity.live_member()?.is_some() {
         return Ok(false);
     }
-    let entries = fs::read_dir("/proc")
-        .map_err(|error| io_error("enumerate retained process group", error))?;
-    for (index, entry) in entries.enumerate() {
-        if index >= MAX_PROC_SCAN_ENTRIES {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnknown,
-                "process-group scan exceeded its existing observation bound",
-            ));
-        }
-        let entry = entry.map_err(|error| io_error("read process directory entry", error))?;
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == identity.pid {
-            validate_process_group_leader(identity)?;
-            continue;
-        }
-        // Only live members retain the group: an unreaped zombie (a grandchild
-        // adopted by an init that never reaps) is already dead, so it must not
-        // pin custody closure after SIGKILL.
-        match read_linux_process_stat(pid) {
-            Ok(stat) if stat.pgid == identity.pgid && stat.state != ProcessState::Exited => {
-                return Ok(false);
-            }
-            Ok(_) => {}
-            // A member that exits after its /proc/<pid>/stat is opened
-            // reports ESRCH on read instead of NotFound on open; either way
-            // it is gone, not unobservable. The leader checks below stay
-            // strict: only this non-leader scan treats ESRCH as exited.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(error) => {
-                return Err(unknown_process_identity(
-                    "cannot observe a retained process-group member",
-                    error,
+    process_group_leader_exited_unreaped(identity)
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessGroupIdentity {
+    fn live_member(&self) -> Result<Option<(u32, u64)>> {
+        let entries = fs::read_dir("/proc")
+            .map_err(|error| io_error("enumerate retained process group", error))?;
+        for (index, entry) in entries.enumerate() {
+            if index >= MAX_PROC_SCAN_ENTRIES {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnknown,
+                    "process-group scan exceeded its existing observation bound",
                 ));
             }
+            let entry = entry.map_err(|error| io_error("read process directory entry", error))?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // Only live members retain the group: an unreaped zombie (a grandchild
+            // adopted by an init that never reaps) is already dead, so it must not
+            // pin custody closure after SIGKILL.
+            match read_linux_process_stat(pid) {
+                Ok(stat) if stat.pgid == self.pgid && stat.state != ProcessState::Exited => {
+                    return Ok(Some((pid, stat.start_ticks)));
+                }
+                Ok(_) => {}
+                // A member that exits after its /proc/<pid>/stat is opened
+                // reports ESRCH on read instead of NotFound on open; either way
+                // it is gone, not unobservable. The leader checks below stay
+                // strict: only this non-leader scan treats ESRCH as exited.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => {
+                    return Err(unknown_process_identity(
+                        "cannot observe a retained process-group member",
+                        error,
+                    ));
+                }
+            }
         }
+        Ok(None)
     }
-    validate_process_group_leader(identity)?;
-    process_group_leader_exited_unreaped(identity)
 }
 
 #[cfg(target_os = "linux")]

@@ -369,10 +369,16 @@ impl Router {
             store.ensure_task_control_durable()?;
             let intent = store.task_runtime_intent(scope)?;
             // A continuation can reuse the Attempt with a new start and process.
-            // Never apply an earlier liveness observation to its replacement.
+            // A planned Stop owns its exit. Never recover a replacement writer.
             if let Some(exited) = exited
-                && (intent.as_ref().and_then(|i| i.process_identity.as_ref()) != Some(exited)
-                    || store.task_source_runtime(scope)?.as_ref() != Some(scope))
+                && (!intent.as_ref().is_some_and(|i| {
+                    i.dispatch_state == TaskDispatchState::Applied
+                        && matches!(
+                            i.attempt.status,
+                            AttemptStatus::Running | AttemptStatus::Lost
+                        )
+                        && i.process_identity.as_ref() == Some(exited)
+                }) || store.task_source_runtime(scope)?.as_ref() != Some(scope))
             {
                 return Ok(());
             }

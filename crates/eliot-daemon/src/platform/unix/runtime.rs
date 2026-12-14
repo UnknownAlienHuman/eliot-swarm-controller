@@ -193,23 +193,24 @@ fn open_pidfd(identity: &ProcessIdentity) -> Result<OwnedFd> {
             "Detached Runtime identity did not match its process birth",
         ));
     }
-    // SAFETY: pidfd_open accepts a positive PID and flags=0; it returns a new
-    // descriptor or -1 without retaining pointers.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, identity.pid as libc::pid_t, 0) };
-    if fd < 0 {
-        return Err(io_error(
-            "open detached Runtime pidfd",
-            io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: successful pidfd_open returns a fresh owned descriptor.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let pidfd =
+        process_fd(identity.pid).map_err(|error| io_error("open detached Runtime pidfd", error))?;
     if retained_identity(identity.pid)? != *identity {
         return Err(identity_error(
             "Detached Runtime identity changed while opening its pidfd",
         ));
     }
     Ok(pidfd)
+}
+
+pub(super) fn process_fd(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open accepts a positive PID and flags=0 and retains no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful pidfd_open returns a fresh owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
 pub(crate) struct DetachedProcess {

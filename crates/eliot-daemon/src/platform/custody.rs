@@ -329,6 +329,44 @@ impl AgentSpawnError {
 }
 
 impl OwnedChild {
+    /// Wait on the registered custody without borrowing the child across an
+    /// await. Stop remains free to terminate and reap it. The normal exit
+    /// path still has to certify closure, drain sources and collect status.
+    pub(crate) fn family_exit_wait(&self) -> impl Future<Output = Result<()>> + use<> {
+        let custody = self.local_custody.clone();
+        async move {
+            let custody = custody.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task process has no registered custody",
+                )
+            })?;
+            #[cfg(windows)]
+            {
+                // A detached root runs outside its native Job.
+                if let Some((_, mut root)) = custody.runtime.clone() {
+                    root.wait().await?;
+                }
+                custody.membership.wait_empty().await
+            }
+            #[cfg(target_os = "linux")]
+            {
+                custody
+                    .membership
+                    .wait_empty(custody.detached_runtime)
+                    .await
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                let _ = custody;
+                Err(Error::new(
+                    ErrorCode::PlatformUnsupported,
+                    "Task family wait unsupported",
+                ))
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn detached_runtime(
         identity: eliot_core::ProcessIdentity,

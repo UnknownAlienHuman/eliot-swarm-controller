@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
+type TaskExit = (eliot_core::CommandScope, ProcessIdentity);
 
 pub(crate) struct PluginHostOptions {
     data_root: PathBuf,
@@ -211,6 +212,8 @@ pub(super) struct HostState {
     pub(super) secrets: SecretSet,
     pub(super) agent_credentials: AgentCredentials,
     pub(super) progress: watch::Sender<u64>,
+    pub(super) task_exits: mpsc::Sender<TaskExit>,
+    pub(super) task_exit_rx: AsyncMutex<mpsc::Receiver<TaskExit>>,
     pub(super) late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     pub(super) planned_restart_cutoff: Mutex<Option<String>>,
     pub(super) running: Mutex<RunningPlugins>,
@@ -311,6 +314,7 @@ impl PluginHost {
             stand_store_root,
             agent_mcp_url,
         } = options;
+        let (task_exits, task_exit_rx) = mpsc::channel(64);
         Self {
             state: Arc::new(HostState {
                 acl_notices,
@@ -327,6 +331,8 @@ impl PluginHost {
                 secrets,
                 agent_credentials,
                 progress,
+                task_exits,
+                task_exit_rx: AsyncMutex::new(task_exit_rx),
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
                 running: Mutex::new(RunningPlugins::default()),

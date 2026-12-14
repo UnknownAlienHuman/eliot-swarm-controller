@@ -619,6 +619,40 @@ impl JobQuery {
 }
 
 impl JobMembership {
+    /// Pin one current member at a time. Re-read membership after each exit
+    /// to include children born during the wait. Never retain a named Job
+    /// handle across await: the Runtime owns its kill-on-close lifetime.
+    pub(super) async fn wait_empty(&self) -> Result<()> {
+        loop {
+            let member = self.0.query(|job| {
+                let Some(job) = job else {
+                    return Ok(None);
+                };
+                let (pids, complete) = job_members(job)?;
+                if complete && pids.is_empty() {
+                    return Ok(None);
+                }
+                for pid in pids {
+                    let process = match open_observed_process(pid) {
+                        Ok((process, ..)) => process,
+                        Err(error) if error.code == ErrorCode::ProcessGone => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if process_in_job(&process, job)? {
+                        return Ok(Some(Some(process)));
+                    }
+                }
+                // Every listed member left before its handle could be pinned.
+                Ok(Some(None))
+            })?;
+            match member {
+                None => return Ok(()),
+                Some(Some(process)) => runtime::wait_process(Arc::new(Mutex::new(process))).await?,
+                Some(None) => tokio::task::yield_now().await,
+            }
+        }
+    }
+
     pub(crate) fn runtime(name: String) -> Self {
         Self(JobQuery::Runtime(name))
     }

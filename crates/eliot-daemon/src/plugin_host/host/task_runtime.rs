@@ -18,9 +18,7 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{
-    Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission,
-};
+use eliot_store::{Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
 use serde_json::Value;
 use std::{collections::hash_map::Entry, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
@@ -1397,8 +1395,16 @@ impl PluginHost {
         Ok(())
     }
 
-    /// Restart readback is intentionally separate from Task state settlement;
-    /// Router commits its `RecoveryEvidence` with the Store reducer.
+    pub(crate) async fn next_task_exit(&self) -> (CommandScope, ProcessIdentity) {
+        self.state
+            .task_exit_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .expect("host owns the sender")
+    }
+
     fn install_task_plugin(
         &self,
         scope: &CommandScope,
@@ -1468,24 +1474,30 @@ impl PluginHost {
         let runtime = scope.clone();
         tokio::spawn(async move {
             endpoint.client.wait_closed().await;
+            // A disconnected reader is not an exit. Leave the child available
+            // to Stop while the custody handle waits for the last member.
+            let wait = {
+                let Some(process) = process.upgrade() else {
+                    return;
+                };
+                let guard = process.lock().await;
+                if guard.family_closed {
+                    return;
+                }
+                guard.child.family_exit_wait()
+            };
+            let result = wait.await;
             let (Some(process), Some(state)) = (process.upgrade(), state.upgrade()) else {
                 return;
             };
-            let closed = {
-                let mut process = process.lock().await;
-                process.observe_exit(&owner, &endpoint).await;
-                process.family_closed
-            };
-            if !closed {
-                return;
-            }
-            let result = {
-                let mut store = state.store.lock().await;
-                defer_exited_task_runtime(&mut store, &runtime, &attachment.identity)
-            };
-            match result {
-                Ok(events) => state.bus.publish(&events),
-                Err(error) => crate::logging::record(
+            if let Err(error) = result {
+                #[cfg(any(windows, target_os = "linux"))]
+                let _ = PluginHost {
+                    state: state.clone(),
+                }
+                .report_runtime_custody(&owner, &attachment.identity, &error)
+                .await;
+                crate::logging::record(
                     &SecretPolicy::new(endpoint.source_credentials.iter()),
                     "task.plugin_exit_recovery",
                     &[
@@ -1493,8 +1505,13 @@ impl PluginHost {
                         ("attempt", &runtime.attempt_id),
                     ],
                     Some(&error),
-                ),
+                );
+                return;
             }
+            // Preserve exit status and diagnostics before readback can take
+            // the termination path. Only readback may release the Attempt.
+            process.lock().await.observe_exit(&owner, &endpoint).await;
+            let _ = state.task_exits.send((runtime, attachment.identity)).await;
         });
         Ok(client)
     }
@@ -2003,28 +2020,6 @@ impl PluginHost {
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }
-}
-
-fn defer_exited_task_runtime(
-    store: &mut Store,
-    runtime: &CommandScope,
-    identity: &ProcessIdentity,
-) -> Result<Vec<eliot_core::Event>> {
-    // A planned Stop owns its exit. Reconcile only an applied start still
-    // bound to this process, through the controller's original-start readback.
-    if !store.task_runtime_intent(runtime)?.is_some_and(|intent| {
-        intent.dispatch_state == TaskDispatchState::Applied
-            && intent.attempt.status == AttemptStatus::Running
-            && intent.process_identity.as_ref() == Some(identity)
-    }) {
-        return Ok(Vec::new());
-    }
-    store.defer_task_runtime_intent(
-        runtime,
-        TaskIntentWork::RecoverStart,
-        "The original Task Runtime exited",
-        now_ms(),
-    )
 }
 
 fn pre_native_auth_refusal(error: &Error) -> Option<&str> {
