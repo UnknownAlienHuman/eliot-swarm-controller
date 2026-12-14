@@ -797,8 +797,8 @@ impl OpenCodePlugin {
             published,
             RPC_TIMEOUT,
             PublicationErrors {
-                attachment_closed: "OpenCode Runtime attachment closed",
-                non_task_frame: "OpenCode Task source has a non-Task frame",
+                attachment_closed: "OpenCode Runtime attachment closed".into(),
+                non_task_frame: "OpenCode Task source has a non-Task frame".into(),
             },
         ));
         let events = crate::events::spawn(

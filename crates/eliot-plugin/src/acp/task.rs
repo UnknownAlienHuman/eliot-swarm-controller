@@ -71,14 +71,13 @@ impl TaskSource {
             published,
             super::host::TIMEOUT,
             PublicationErrors {
-                attachment_closed: super::vendor::static_text(format!(
-                    "{} Runtime attachment closed",
-                    super::vendor::label()
-                )),
-                non_task_frame: super::vendor::static_text(format!(
+                attachment_closed: format!("{} Runtime attachment closed", super::vendor::label())
+                    .into(),
+                non_task_frame: format!(
                     "{} Task journal contains a non-Task frame",
                     super::vendor::label()
-                )),
+                )
+                .into(),
             },
         ));
         Ok((source, publisher))
@@ -285,10 +284,10 @@ impl TaskSource {
             &self.journal,
             self.published.clone(),
             super::host::TIMEOUT,
-            super::vendor::static_text(format!(
+            &format!(
                 "{} Task source has unacknowledged facts",
                 super::vendor::label()
-            )),
+            ),
         )
         .await
     }

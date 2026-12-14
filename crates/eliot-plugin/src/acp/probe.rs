@@ -175,7 +175,10 @@ fn task_route_probe_error(label: &str) -> core::Error {
 /// `initialize` (ACP v1), then each request in order, and return each
 /// request's `result`. No session is created by this helper; the caller
 /// chooses read-only methods. Notifications and agent-to-client requests are
-/// ignored. The process is killed and reaped when the exchange ends.
+/// ignored. There is no wall-clock limit: the exchange ends with the last
+/// reply, or fails when the process exits or closes its output. The process
+/// is killed and reaped when the exchange ends, and with the caller if the
+/// caller is dropped.
 #[expect(
     clippy::disallowed_types,
     reason = "This bounded exchange owns its ACP reader child."
@@ -186,7 +189,6 @@ pub async fn exchange(
     environment: &[(OsString, OsString)],
     cwd: &Path,
     requests: &[(&str, serde_json::Value)],
-    deadline: Instant,
     label: &'static str,
 ) -> core::Result<Vec<serde_json::Value>> {
     use tokio::io::AsyncBufReadExt;
@@ -271,9 +273,7 @@ pub async fn exchange(
         }
         Ok(results)
     };
-    let outcome = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), work)
-        .await
-        .unwrap_or_else(|_| Err(failure("exchange")));
+    let outcome = work.await;
     drop(stdin);
     kill_and_reap_probe(&mut child).await;
     outcome

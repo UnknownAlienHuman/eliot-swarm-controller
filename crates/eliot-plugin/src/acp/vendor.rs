@@ -198,9 +198,3 @@ pub fn label() -> &'static str {
 pub fn site(site: &str) -> String {
     format!("plugin.{}.{site}", vendor().harness)
 }
-
-/// A vendor message for an API that keeps `&'static str`. Each call site
-/// runs once per plugin process, so the text is retained for its lifetime.
-pub(crate) fn static_text(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}

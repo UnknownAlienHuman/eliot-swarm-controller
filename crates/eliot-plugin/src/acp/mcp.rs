@@ -35,14 +35,14 @@ impl SwarmMcp {
             environment,
             agent_id,
             generation,
-            super::vendor::static_text(format!(
+            &format!(
                 "{} MCP requires the matching inherited Agent generation identity",
                 super::vendor::label()
-            )),
-            super::vendor::static_text(format!(
+            ),
+            &format!(
                 "{} MCP requires the Agent-bound Eliot data root",
                 super::vendor::label()
-            )),
+            ),
         )?;
         let command = std::env::current_exe().map_err(|_| {
             Error::new(

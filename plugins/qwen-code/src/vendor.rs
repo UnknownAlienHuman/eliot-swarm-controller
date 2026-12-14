@@ -1,7 +1,5 @@
 //! The Qwen Code description for the shared ACP driver.
 
-use std::time::{Duration, Instant};
-
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_plugin::{
     acp::{
@@ -13,9 +11,6 @@ use eliot_plugin::{
     session::required_native_cmd,
 };
 use serde_json::{Value, json};
-
-/// Bound for the read-only model catalogue exchange.
-const MODELS_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Native file mutation tools of Qwen Code.
 const FILE_EDIT_TOOLS: &[&str] = &["edit", "write_file", "replace", "multi_edit"];
@@ -82,7 +77,6 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
             &environment,
             &std::env::temp_dir(),
             &[("qwen/status/workspace/providers", json!({}))],
-            Instant::now() + MODELS_TIMEOUT,
             "Qwen Code",
         )
         .await?;
