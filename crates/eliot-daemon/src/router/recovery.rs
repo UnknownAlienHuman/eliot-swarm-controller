@@ -2,13 +2,33 @@ use super::*;
 use eliot_store::RestartResumeCandidate;
 use tokio::task::JoinSet;
 
-/// Depth-ordered scans register ancestors first, even across Store pages.
-/// Only descendants wait for settlement. The Store still checks the current
-/// hierarchy and generation in the admission transaction.
+/// Accepted Resumes are discovered in command order, independently of depth.
+/// Automatic descendants must wait for every accepted ancestor up to the
+/// nearest depth-ordered worker, which already covers the rest of the chain.
 #[derive(Default)]
-pub(super) struct ResumeOrder(HashMap<String, Vec<watch::Receiver<bool>>>);
+pub(super) struct ResumeOrder {
+    accepted: HashMap<String, Vec<(i64, watch::Receiver<bool>)>>,
+    ordered: HashMap<String, Vec<watch::Receiver<bool>>>,
+}
 
 impl ResumeOrder {
+    fn accept(&mut self, agent: &str, generation: i64) -> watch::Sender<bool> {
+        let (done, pending) = watch::channel(false);
+        self.accepted
+            .entry(agent.to_owned())
+            .or_default()
+            .push((generation, pending));
+        done
+    }
+
+    fn owns(&self, candidate: &RestartResumeCandidate) -> bool {
+        self.accepted.get(&candidate.agent).is_some_and(|owned| {
+            owned
+                .iter()
+                .any(|(generation, _)| *generation == candidate.generation)
+        })
+    }
+
     pub(super) async fn register(
         &mut self,
         router: &Router,
@@ -28,14 +48,21 @@ impl ResumeOrder {
             else {
                 break;
             };
-            if let Some(pending) = self.0.get(&parent) {
-                parents.clone_from(pending);
+            if let Some(accepted) = self.accepted.get(&parent) {
+                parents.extend(accepted.iter().map(|(_, pending)| pending.clone()));
+            }
+            if let Some(pending) = self.ordered.get(&parent) {
+                // This worker already waits for the rest of the ancestry.
+                parents.extend_from_slice(pending);
                 break;
             }
             id = parent;
         }
         let (done, pending) = watch::channel(false);
-        self.0.entry(agent.to_owned()).or_default().push(pending);
+        self.ordered
+            .entry(agent.to_owned())
+            .or_default()
+            .push(pending);
         Ok((parents, done))
     }
 
@@ -157,27 +184,48 @@ impl Router {
             .await
     }
 
-    pub(crate) async fn recover_accepted_commands(
+    pub(crate) async fn recover_boot_commands(
         &self,
         update_attempt: Option<&str>,
-    ) -> Result<Option<Error>> {
+        on_restart: OnRestart,
+    ) -> (Result<Option<Error>>, Result<Option<Error>>) {
+        let mut workers = JoinSet::new();
+        let mut order = ResumeOrder::default();
+        let scan = self
+            .scan_accepted_commands(update_attempt, &mut workers, &mut order)
+            .await;
+        if scan.is_err() {
+            // An incomplete inventory cannot establish accepted precedence.
+            return (
+                finish_resumes(workers, scan).await,
+                Err(Error::new(
+                    ErrorCode::Busy,
+                    "accepted command inventory is incomplete",
+                )),
+            );
+        }
+        tokio::join!(
+            async {
+                let retry = finish_resumes(workers, scan).await?;
+                self.spawn_update_stop_recovery(None);
+                Ok(retry)
+            },
+            self.recover_ordered_restart_agents(on_restart, order),
+        )
+    }
+
+    async fn scan_accepted_commands(
+        &self,
+        update_attempt: Option<&str>,
+        workers: &mut JoinSet<Result<Option<Error>>>,
+        order: &mut ResumeOrder,
+    ) -> Result<()> {
         if let Some(attempt) = update_attempt {
             let mut store = self.inner.store.lock().await;
             if let Some(event) = store.import_update_commit(attempt, now_ms())? {
                 self.publish_locked(&[event]);
             }
         }
-        let mut workers = JoinSet::new();
-        let scan = self.scan_accepted_commands(&mut workers).await;
-        let retry = finish_resumes(workers, scan).await?;
-        self.spawn_update_stop_recovery(None);
-        Ok(retry)
-    }
-
-    async fn scan_accepted_commands(
-        &self,
-        workers: &mut JoinSet<Result<Option<Error>>>,
-    ) -> Result<()> {
         let mut after = None;
         loop {
             let keys = {
@@ -211,27 +259,26 @@ impl Router {
                         self.execute_user_event_command(&id, &admission.command.verb, None)
                             .await;
                     } else if admission.command.verb == "resume" {
-                        let target = if restart_intent {
-                            admission
-                                .command
-                                .target
-                                .clone()
-                                .zip(admission.command.generation)
-                        } else {
-                            None
-                        };
+                        let (agent, generation) = admission
+                            .command
+                            .target
+                            .clone()
+                            .zip(admission.command.generation)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::SourceIntegrity,
+                                    "accepted Resume scope is missing",
+                                )
+                            })?;
+                        let done = order.accept(&agent, generation);
                         let router = self.clone();
                         workers.spawn(async move {
-                            if let (Some(agent), Some(generation)) = (
-                                admission.command.target.as_deref(),
-                                admission.command.generation,
-                            ) {
-                                if restart_intent {
-                                    router.note_update_boot_request(agent, generation).await;
-                                }
-                                router.wait_boot_custody(agent, generation).await;
+                            if restart_intent {
+                                router.note_update_boot_request(&agent, generation).await;
                             }
-                            router.run_boot_resume(admission, target).await
+                            router.wait_boot_custody(&agent, generation).await;
+                            let target = restart_intent.then_some((agent, generation));
+                            router.run_boot_resume(admission, target, Some(done)).await
                         });
                     } else {
                         self.schedule_admission(&admission);
@@ -247,11 +294,20 @@ impl Router {
         &self,
         on_restart: OnRestart,
     ) -> Result<Option<Error>> {
+        self.recover_ordered_restart_agents(on_restart, ResumeOrder::default())
+            .await
+    }
+
+    async fn recover_ordered_restart_agents(
+        &self,
+        on_restart: OnRestart,
+        order: ResumeOrder,
+    ) -> Result<Option<Error>> {
         if on_restart == OnRestart::Hold {
             return Ok(None);
         }
         let mut workers = JoinSet::new();
-        let scan = self.scan_restart_agents(&mut workers).await;
+        let scan = self.scan_restart_agents(&mut workers, order).await;
         let result = finish_resumes(workers, scan).await;
         self.signal_progress();
         result
@@ -260,9 +316,9 @@ impl Router {
     async fn scan_restart_agents(
         &self,
         workers: &mut JoinSet<Result<Option<Error>>>,
+        mut order: ResumeOrder,
     ) -> Result<()> {
         let mut after = None;
-        let mut order = ResumeOrder::default();
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
@@ -277,6 +333,11 @@ impl Router {
             };
             after = Some(last.clone());
             for candidate in candidates {
+                // The pending-custody branch of the Store query can include
+                // a generation already owned by an accepted Resume.
+                if order.owns(&candidate) {
+                    continue;
+                }
                 let (parents, done) = order
                     .register(self, &candidate.agent, candidate.depth)
                     .await?;
@@ -322,7 +383,7 @@ impl Router {
         let generation = candidate.generation;
         match admission {
             Ok(admission) if admission.is_new && command_needs_worker(&admission.command) => {
-                self.run_boot_resume(admission, Some((agent, generation)))
+                self.run_boot_resume(admission, Some((agent, generation)), None)
                     .await
             }
             Ok(_) => {
@@ -349,6 +410,7 @@ impl Router {
         &self,
         admission: Admission,
         target: Option<(String, i64)>,
+        accepted_done: Option<watch::Sender<bool>>,
     ) -> Result<Option<Error>> {
         let id = admission.command.id.clone();
         let linked = admission
@@ -366,12 +428,28 @@ impl Router {
                 "restart Resume command worker ended before settlement",
             ));
         };
-        let Some((agent, source_generation)) = target else {
-            return Ok(None);
+        let retry = match target {
+            Some((agent, generation)) => {
+                self.record_boot_resume(&agent, generation, &command).await
+            }
+            None => None,
         };
-        self.note_update_boot_command(&agent, source_generation, &command);
+        // Unknown is reportable boot evidence, but cannot authorize a child.
+        if let Some(done) = accepted_done {
+            done.send_replace(command.state.is_terminal());
+        }
+        Ok(retry)
+    }
+
+    async fn record_boot_resume(
+        &self,
+        agent: &str,
+        source_generation: i64,
+        command: &Command,
+    ) -> Option<Error> {
+        self.note_update_boot_command(agent, source_generation, command);
         if matches!(command.state, CommandState::Rejected | CommandState::Failed)
-            && let Some(outcome) = command.outcome
+            && let Some(outcome) = &command.outcome
         {
             let code = outcome
                 .get("code")
@@ -390,12 +468,12 @@ impl Router {
                 && generation == source_generation
                 && error.code == ErrorCode::ProviderHeld
             {
-                return Ok(Some(error));
+                return Some(error);
             }
-            self.report_restart_resume_blocked(&agent, generation, error)
+            self.report_restart_resume_blocked(agent, generation, error)
                 .await;
         }
-        Ok(None)
+        None
     }
 
     async fn prepare_restart_resume(

@@ -1009,25 +1009,17 @@ async fn spawn_workers(
     // Owned by supervision; its abort-on-drop runs before the IPC listener
     // closes because the struct declares this field ahead of the listener.
     let mut capacity_recheck = JoinSet::new();
-    // Settle accepted intents before the candidate scan. Finish boot evidence
-    // before retrying retained generations so each pass sees durable outcomes.
+    // Finish boot evidence before retrying retained generations so each
+    // pass sees durable outcomes.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
         // Only the final coverage decision needs both results. Each Resume
         // waits for its own custody readback and its registered ancestors.
         let (report, (accepted, boot)) = tokio::join!(
             restart_recovery::settle(&capacity, first_pass, true),
-            async {
-                let accepted = capacity
-                    .router
-                    .recover_accepted_commands(update_attempt.as_deref())
-                    .await;
-                let boot = capacity
-                    .router
-                    .recover_restart_agents(capacity.on_restart)
-                    .await;
-                (accepted, boot)
-            },
+            capacity
+                .router
+                .recover_boot_commands(update_attempt.as_deref(), capacity.on_restart),
         );
         let accepted_complete = accepted.is_ok();
         let accepted_retry = matches!(&accepted, Ok(Some(_)));
