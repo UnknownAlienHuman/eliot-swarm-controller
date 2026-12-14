@@ -405,8 +405,7 @@ impl PluginHost {
         }
         let namespace = {
             let store = self.state.store.lock().await;
-            let Some(namespace) =
-                store.generation_custody_namespace(&agent.id, agent.generation)?
+            let Some(namespace) = store.process_custody_namespace(&agent.id, agent.generation)?
             else {
                 return Ok(None);
             };
@@ -499,7 +498,7 @@ impl PluginHost {
                 .generation_start_command(&agent.id, generation)?
                 .ok_or_else(missing)?;
             let namespace = store
-                .generation_custody_namespace(&agent.id, generation)?
+                .process_custody_namespace(&agent.id, generation)?
                 .ok_or_else(missing)?;
             #[cfg(windows)]
             crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;

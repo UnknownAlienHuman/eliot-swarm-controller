@@ -13,16 +13,12 @@ pub(super) fn require_native_cleanup_ownership(
     store: &eliot_store::Store,
     artifact: &ArtifactView,
 ) -> Result<()> {
-    if store
-        .generation_custody_namespace(&artifact.agent, artifact.generation)?
-        .as_deref()
-        != Some(store.custody_namespace()?.as_str())
-    {
+    if !store.owns_native_session(artifact)? {
         return Err(Error::new(
             ErrorCode::NativeSessionForeign,
             format!(
-                "{} generation {} has foreign native custody; retry from the daemon that owns this generation",
-                artifact.agent, artifact.generation
+                "native session {} has no local custody binding",
+                artifact.id
             ),
         ));
     }

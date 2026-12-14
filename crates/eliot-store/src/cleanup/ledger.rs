@@ -1,7 +1,10 @@
 //! All writes to the artifacts and cleanup_plans tables.
 use super::apply::{prior_project_cleanup, update_cleanup_receipt};
 use super::custody::{cleanup_path, cleanup_root_has_descendants};
-use super::native::{known_native_session_artifact, native_cascade_binding, native_root_absent};
+use super::native::{
+    known_native_session_artifact, native_cascade_binding, native_root_absent,
+    native_session_namespace,
+};
 use super::*;
 use crate::coordination::{Sender, parse_sender, retain_write_tx};
 use rusqlite::named_params;
@@ -21,6 +24,31 @@ const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 
 pub(super) const STARTUP_NATIVE_SESSION_PURPOSE: &str = "failed native start";
+
+fn insert_artifact(tx: &Transaction<'_>, agent: i64, artifact: &ArtifactView) -> Result<()> {
+    // Preserve known native provenance, including a foreign namespace. A new
+    // observation without a process binding still belongs in this ledger.
+    let namespace = if artifact.kind == ArtifactKind::NativeSession {
+        native_session_namespace(tx, artifact)?
+    } else {
+        None
+    };
+    tx.execute(
+        "INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace)
+         VALUES (?1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0)+1 FROM artifacts),
+                 COALESCE(?6,(SELECT namespace FROM custody_binding WHERE singleton=1)))",
+        params![
+            artifact.id,
+            agent,
+            artifact.generation,
+            artifact.path,
+            encode_json(artifact)?,
+            namespace
+        ],
+    )
+    .map_err(sql_error!())?;
+    Ok(())
+}
 
 pub(crate) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(
@@ -299,12 +327,6 @@ impl Store {
         result.map(|_| ())
     }
 
-    /// Derive ownership from the retained generation's frozen workspace or
-    /// profile, or from a recognized child of its exact durable artifact root.
-    pub fn record_known_artifact(&mut self, artifact: ArtifactView) -> Result<()> {
-        self.record_artifact_custody(artifact, false)
-    }
-
     /// Retain the native identity reported by the exact dispatched start.
     /// This records possible custody without admitting a native archive.
     pub fn record_startup_native_session(
@@ -334,17 +356,13 @@ impl Store {
         self.record_known_artifact(artifact)
     }
 
-    /// Only use after this daemon exclusively created the directory. A read
-    /// or rediscovery of an existing path cannot establish this binding.
+    /// Only use after this daemon exclusively created or proved the directory.
     pub fn record_created_artifact(&mut self, artifact: ArtifactView) -> Result<()> {
-        self.record_artifact_custody(artifact, true)
+        self.record_known_artifact(artifact)
     }
 
-    pub(super) fn record_artifact_custody(
-        &mut self,
-        mut artifact: ArtifactView,
-        created_here: bool,
-    ) -> Result<()> {
+    /// Record the scope without rebinding a previously registered artifact.
+    pub fn record_known_artifact(&mut self, mut artifact: ArtifactView) -> Result<()> {
         self.ensure_writer_healthy()?;
         let agent = self
             .get_agent(&artifact.agent)?
@@ -492,26 +510,7 @@ impl Store {
             ));
         }
         require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
-        let seq: i64 = tx
-            .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM artifacts", [], |r| {
-                r.get(0)
-            })
-            .map_err(sql_error!())?;
-        tx.execute(
-            "INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace)
-             VALUES (?1,?2,?3,?4,?5,?6,
-                     CASE WHEN ?7 THEN (SELECT namespace FROM custody_binding WHERE singleton=1) END)",
-            params![
-                artifact.id,
-                agent_num,
-                artifact.generation,
-                artifact.path,
-                encode_json(&artifact)?,
-                seq,
-                created_here,
-            ],
-        )
-        .map_err(sql_error!())?;
+        insert_artifact(&tx, agent_num, &artifact)?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -681,17 +680,7 @@ impl Store {
                 }
             }
         }
-        let body = encode_json(&artifact)?;
-        let seq: i64 = tx
-            .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM artifacts", [], |r| {
-                r.get(0)
-            })
-            .map_err(sql_error!())?;
-        tx.execute(
-            "INSERT INTO artifacts(id,agent,generation,path,body,seq) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![artifact.id, num, generation, artifact.path, body, seq],
-        )
-        .map_err(sql_error!())?;
+        insert_artifact(&tx, num, &artifact)?;
         retain_write_tx(
             &tx,
             &request.id,

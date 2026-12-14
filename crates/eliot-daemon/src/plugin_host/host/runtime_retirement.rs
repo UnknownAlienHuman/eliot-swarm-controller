@@ -77,7 +77,7 @@ impl PluginHost {
         };
         let namespace = {
             let store = self.state.store.lock().await;
-            let namespace = store.generation_custody_namespace(&key.id, key.generation)?;
+            let namespace = store.process_custody_namespace(&key.id, key.generation)?;
             #[cfg(windows)]
             if namespace.as_deref() != Some(store.custody_namespace()?.as_str()) {
                 return Ok(false);

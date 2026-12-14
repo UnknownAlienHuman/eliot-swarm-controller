@@ -452,7 +452,7 @@ impl PluginHost {
             .store
             .lock()
             .await
-            .generation_custody_namespace(&agent.id, agent.generation)
+            .process_custody_namespace(&agent.id, agent.generation)
             .map_err(AgentSpawnError::NotSpawned)?
             .ok_or_else(|| {
                 AgentSpawnError::NotSpawned(Error::new(

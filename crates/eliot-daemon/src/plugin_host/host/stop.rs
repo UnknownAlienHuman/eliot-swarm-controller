@@ -537,7 +537,7 @@ impl PluginHost {
             // Publish planned exit under the same Store lock used by loss
             // settlement so it cannot turn this stop Unknown in that race.
             let namespace = store
-                .generation_custody_namespace(&agent.id, agent.generation)?
+                .process_custody_namespace(&agent.id, agent.generation)?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NativeNotDispatched,

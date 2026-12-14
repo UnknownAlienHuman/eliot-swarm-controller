@@ -808,7 +808,8 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    pub fn generation_custody_namespace(
+    /// Process operations must match the exact live or exiting generation.
+    pub fn process_custody_namespace(
         &self,
         agent: &str,
         generation: i64,
@@ -924,7 +925,7 @@ impl Store {
         agent: &str,
         generation: i64,
     ) -> Result<Option<String>> {
-        let Some(namespace) = self.generation_custody_namespace(agent, generation)? else {
+        let Some(namespace) = self.process_custody_namespace(agent, generation)? else {
             return Ok(None);
         };
         if namespace != self.custody_namespace()?

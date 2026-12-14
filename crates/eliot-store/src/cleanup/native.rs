@@ -3,7 +3,46 @@ use super::custody::cleanup_path;
 use super::ledger::transition_native_cascade_artifact;
 use super::*;
 
+// Agent deletion preflights a freshly constructed ID. Prefer the exact receipt
+// (including a tombstone), then the still-active binding for that session.
+// Observed children have no process namespace of their own.
+pub(super) fn native_session_namespace(
+    connection: &Connection,
+    artifact: &ArtifactView,
+) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT COALESCE(ar.custody_namespace, a.custody_namespace, p.custody_namespace)
+             FROM agents a
+             LEFT JOIN artifacts ar ON ar.id=COALESCE(
+                 (SELECT id FROM artifacts WHERE id=?2), (SELECT id FROM artifacts WHERE path=?3))
+             LEFT JOIN native_child_registrations n ON n.child=a.id
+                 AND a.observe_only=1 AND a.origin='native'
+                 AND 'native:'||json_extract(n.request,'$.native_scope')||':'||
+                     json_extract(n.request,'$.native_ref')=?3
+             LEFT JOIN agents p ON p.id=n.producer
+             WHERE a.id=?1 AND (ar.id IS NULL OR (ar.agent=a.id
+                 AND json_extract(ar.body,'$.path')=?3
+                 AND (ar.id<>?2 OR ar.generation=?4)))",
+            params![
+                parse_agent_id(&artifact.agent)?,
+                artifact.id,
+                artifact.path,
+                artifact.generation
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())
+        .map(Option::flatten)
+}
+
 impl Store {
+    pub fn owns_native_session(&self, artifact: &ArtifactView) -> Result<bool> {
+        let namespace = native_session_namespace(&self.connection, artifact)?;
+        Ok(namespace.as_deref() == Some(self.custody_namespace()?.as_str()))
+    }
+
     pub fn known_native_session_artifact(
         &self,
         agent: &str,
@@ -21,12 +60,11 @@ impl Store {
         let agent = self
             .get_agent(agent_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "retired OpenCode Agent is absent"))?;
-        let namespace = self.custody_namespace()?;
-        validate_retired_opencode_agent(&self.connection, &agent, &namespace)?;
+        validate_retired_opencode_agent(self, &agent)?;
 
         let scope = agent.native_scope.as_deref().expect("validated scope");
         if scope.starts_with("opencode-login-store:") {
-            ensure_shared_login_store_quiescent(&self.connection, &namespace)?;
+            ensure_shared_login_store_quiescent(self)?;
         }
         Ok(agent)
     }
@@ -104,7 +142,7 @@ impl Store {
             ));
         }
         let path = artifact.path.clone();
-        self.record_artifact_custody(artifact, true)?;
+        self.record_created_artifact(artifact)?;
         let readback = self.known_artifact_path(&path)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -156,10 +194,7 @@ impl Store {
             || artifact.purpose != agent.harness
             || agent.observe_only
             || agent.origin != core::AgentOrigin::Eliot
-            || self
-                .generation_custody_namespace(&agent.id, artifact.generation)?
-                .as_deref()
-                != Some(self.custody_namespace()?.as_str())
+            || !self.owns_native_session(artifact)?
             || !self.cleanup_authorized(principal, artifact)?
             || !self.cleanup_agent_quiescent(artifact)?
         {
@@ -232,15 +267,10 @@ impl Store {
             {
                 return Err(native_cascade_custody_changed());
             }
-            let mut artifact = self.known_artifact_path(&path)?;
-            if artifact.is_none() && self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE path='retired:'||id
-                 AND json_extract(body,'$.kind')='native_session' AND json_extract(body,'$.path')=?1)",
-                [&path], |row| row.get::<_,bool>(0)
-            ).map_err(sql_error!())? {
-                return Err(native_cascade_custody_changed());
-            }
-            let owner = if let Some(row) = &artifact {
+            let (owner, artifact) = if let Some(mut row) = self.known_artifact_path(&path)? {
+                if !self.owns_native_session(&row)? {
+                    return Err(native_cascade_custody_changed());
+                }
                 let child = self.get_agent(&row.agent)?.ok_or_else(native_cascade_custody_changed)?;
                 if child.id != producer.id {
                     let observed: bool = self.connection.query_row(
@@ -256,30 +286,35 @@ impl Store {
                         || !(observed && child.observe_only && child.origin == core::AgentOrigin::Native
                             || !child.observe_only && child.origin == core::AgentOrigin::Eliot
                             && child.parent.as_ref() == Some(&producer.id))
-                        || self.generation_custody_namespace(&child.id, child.generation)?.as_deref()
-                            != Some(self.custody_namespace()?.as_str())
                     {
                         return Err(native_cascade_custody_changed());
                     }
                 }
-                child
-            } else {producer.clone()};
-            self.require_native_session_exclusive(&owner, scope, reference)?;
-            if let Some(row) = &mut artifact {
                 let state = match confirmed {
                     Some(ids) if ids.contains(reference) => "removed",
                     Some(_) => "unknown",
                     None => "registered",
                 };
-                if row.generation != owner.generation || row.kind != ArtifactKind::NativeSession || row.path != path
+                if row.generation != child.generation || row.kind != ArtifactKind::NativeSession || row.path != path
                     || row.identity != *scope || row.purpose != root.purpose
                     || row.project != root.project || row.state != state
-                    || !self.cleanup_authorized(principal,row)? || !self.cleanup_agent_quiescent(row)?
+                    || !self.cleanup_authorized(principal, &row)? || !self.cleanup_agent_quiescent(&row)?
                 {
                     return Err(native_cascade_custody_changed());
                 }
                 row.state = "registered".to_owned();
-            }
+                (child, Some(row))
+            } else {
+                if self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE path='retired:'||id
+                     AND json_extract(body,'$.kind')='native_session' AND json_extract(body,'$.path')=?1)",
+                    [&path], |row| row.get::<_,bool>(0)
+                ).map_err(sql_error!())? {
+                    return Err(native_cascade_custody_changed());
+                }
+                (producer.clone(), None)
+            };
+            self.require_native_session_exclusive(&owner, scope, reference)?;
             Ok(CleanupNativeChild {
                 agent: owner.id, generation: owner.generation, native_ref: reference.clone(), artifact,
             })
@@ -595,11 +630,8 @@ pub(super) fn known_native_session_artifact(
     .transpose()
 }
 
-fn validate_retired_opencode_agent(
-    connection: &Connection,
-    agent: &Agent,
-    local_namespace: &str,
-) -> Result<()> {
+fn validate_retired_opencode_agent(store: &Store, agent: &Agent) -> Result<()> {
+    let connection = &store.connection;
     let scope = agent.native_scope.as_deref().unwrap_or_default();
     let reference = agent.native_ref.as_deref().unwrap_or_default();
     let per_agent_transfer = valid_opencode_transfer_scope(scope, "opencode-store:");
@@ -638,22 +670,6 @@ fn validate_retired_opencode_agent(
         }
     }
 
-    let generation_namespace: Option<String> = connection
-        .query_row(
-            "SELECT custody_namespace FROM agents WHERE id=?1 AND generation=?2",
-            params![parse_agent_id(&agent.id)?, agent.generation],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
-    if generation_namespace.as_deref() != Some(local_namespace) {
-        return Err(Error::new(
-            ErrorCode::NativeScopeUnverified,
-            "archived OpenCode generation belongs to another or unknown Store custody namespace",
-        ));
-    }
-
     let path = format!("native:{scope}:{reference}");
     let Some(receipt) =
         known_native_session_artifact(connection, parse_agent_id(&agent.id)?, &path)?
@@ -670,6 +686,7 @@ fn validate_retired_opencode_agent(
         || receipt.purpose != agent.harness
         || receipt.path != path
         || receipt.state != "removed"
+        || !store.owns_native_session(&receipt)?
         || pending_native_only_agents(connection)?.contains(&parse_agent_id(&agent.id)?)
     {
         return Err(Error::new(
@@ -724,10 +741,8 @@ fn valid_opencode_transfer_scope(scope: &str, prefix: &str) -> bool {
     })
 }
 
-fn ensure_shared_login_store_quiescent(
-    connection: &Connection,
-    local_namespace: &str,
-) -> Result<()> {
+fn ensure_shared_login_store_quiescent(store: &Store) -> Result<()> {
+    let connection = &store.connection;
     let scope_prefix = "opencode-login-store:%";
     let mut statement = connection
         .prepare_cached("SELECT id FROM agents WHERE native_scope LIKE ?1 ORDER BY id")
@@ -743,7 +758,7 @@ fn ensure_shared_login_store_quiescent(
                 "shared OpenCode Agent disappeared",
             )
         })?;
-        validate_retired_opencode_agent(connection, &agent, local_namespace)?;
+        validate_retired_opencode_agent(store, &agent)?;
     }
 
     let retained_task_scope: bool = connection

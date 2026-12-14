@@ -278,6 +278,13 @@ impl Store {
             .as_deref()
             .ok_or_else(native_delete_family_unknown)?;
         let producer_id = parse_agent_id(&producer.id)?;
+        let reference = producer
+            .native_ref
+            .as_deref()
+            .ok_or_else(native_delete_family_unknown)?;
+        let root = self
+            .known_native_session_artifact(&producer.id, &format!("native:{scope}:{reference}"))?
+            .ok_or_else(native_delete_family_unknown)?;
         let current = self
             .get_agent(&producer.id)?
             .ok_or_else(native_delete_family_unknown)?;
@@ -289,10 +296,7 @@ impl Store {
             || !current.state.is_terminal()
             || current.observe_only
             || current.origin != core::AgentOrigin::Eliot
-            || self
-                .generation_custody_namespace(&current.id, current.generation)?
-                .as_deref()
-                != Some(self.custody_namespace()?.as_str())
+            || !self.owns_native_session(&root)?
         {
             return Err(native_delete_family_unknown());
         }
@@ -389,6 +393,7 @@ impl Store {
                     || artifact.identity != scope
                     || artifact.purpose != producer.harness
                     || (artifact.state != expected_state && artifact.state != "removed")
+                    || !self.owns_native_session(artifact)?
                     || !self.cleanup_agent_quiescent(artifact)?
                 {
                     return Err(native_delete_family_unknown());
