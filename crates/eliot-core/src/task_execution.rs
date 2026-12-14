@@ -597,6 +597,9 @@ pub enum TaskExecutionEvent {
         aux_restarts: u32,
     },
     IntegrationStarted,
+    PublicationRecheck {
+        author: TaskAttempt,
+    },
     PublicationInputsChanged,
     PublicationBlocked {
         reason: String,
@@ -1086,6 +1089,7 @@ lifecycle_rules! {
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
         CHECK_SECRET_RECOVERED: [Held] "secret_scan_recovered" ["qualified_scan_receipt"] => Some(TaskStatus::Checking);
+        WORKFLOW_RECHECK: [Queued] "workflow_recheck" ["stale_workflow"] => Some(TaskStatus::Checking);
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
@@ -1181,6 +1185,30 @@ pub fn reduce_task_execution(
     let mut intents = Vec::new();
     let mut facts = Vec::new();
     match event {
+        TaskExecutionEvent::PublicationRecheck { author } => {
+            let drained = |attempt: &TaskAttempt| {
+                matches!(
+                    attempt.status,
+                    AttemptStatus::Parked | AttemptStatus::Stopped
+                )
+            };
+            if state.pending_cancel
+                || !state.current_attempt.as_ref().is_some_and(drained)
+                || author.role != AttemptRole::Executor
+                || author.task != state.task_id
+                || author.authorized_rev != state.rev
+                || author.r#gen != state.r#gen
+                || !drained(author)
+            {
+                return Err(invalid_transition(
+                    "Rechecking requires the drained Candidate author",
+                ));
+            }
+            // The last Attempt can be the reviewer. Checks and any red
+            // continuation belong to the executor that submitted this result.
+            WORKFLOW_RECHECK.apply_task(&mut state)?;
+            state.current_attempt = Some(author.clone());
+        }
         TaskExecutionEvent::PublicationInputsChanged => {
             if state.status != TaskStatus::Held
                 || !state

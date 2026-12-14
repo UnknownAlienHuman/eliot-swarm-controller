@@ -70,6 +70,10 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if reason == "integration_workflow_changed" {
+        wait.owner_action = None;
+        return Ok(wait);
+    }
     // The analyst can already be the current Attempt. Use its frozen Stop
     // instead of showing a finding from an earlier done submission.
     if reason == "analysis"

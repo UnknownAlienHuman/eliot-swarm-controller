@@ -9,7 +9,10 @@ const CHANGED_INPUTS: &str = "SELECT t.id,e.seq FROM tasks t
              WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
                AND t.held_reason=json_extract(e.data,'$.reason')
                AND t.rev=json_extract(e.data,'$.rev') AND t.gen=json_extract(e.data,'$.gen')
-               AND (json_extract(e.data,'$.registration_rev') IS NOT p.revision
+               AND ((t.held_reason='integration_preflight'
+                     AND json_type(e.data,'$.candidate_workflow_rev') IS NULL
+                     AND json_extract(t.result,'$.workflow_rev')<json_extract(e.data,'$.workflow_rev'))
+                 OR json_extract(e.data,'$.registration_rev') IS NOT p.revision
                  OR json_extract(e.data,'$.workflow_rev') IS NOT
                     (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'))";
 
@@ -97,8 +100,8 @@ impl Store {
         Ok(events)
     }
 
-    /// Only a changed authoritative input can readmit a closed verdict
-    /// automatically. The event sequence fences a concurrent Owner action.
+    /// Include pre-upgrade preflight holds whose evidence was already stale
+    /// when blocked. New verdicts record that basis to avoid a retry loop.
     pub fn changed_publication_inputs(&self) -> Result<Vec<(String, i64)>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self
@@ -190,6 +193,9 @@ impl Store {
                 return Ok(Vec::new());
             }
             if let Ok(step) = read_step(tx,id) {
+                if reason == "integration_workflow_changed" {
+                    return requalify_tx(tx, id, "queued", now);
+                }
                 if matches!(reason, "integration_target_access" | "integration_origin_unreadable") {
                     sync_task_wait_tx(tx, &task, Some(reason), now)?;
                     return Ok(Vec::new());
@@ -229,6 +235,19 @@ impl Store {
                 return Ok(Some(Vec::new()));
             }
             match (candidate, current_candidate(tx, task)) {
+                (Some(expected), Ok(current))
+                    if expected == &current && reason == "integration_workflow_changed" =>
+                {
+                    if integration_control_pending(tx, task)? {
+                        return Ok(Some(Vec::new()));
+                    }
+                    let (revision, workflow) = accepted_task_workflow(tx)?;
+                    if current.workflow_rev >= revision {
+                        return Ok(Some(Vec::new()));
+                    }
+                    let event = recheck_workflow_tx(tx, &current, revision, &workflow, now)?;
+                    return Ok(Some(vec![event]));
+                }
                 (Some(expected), Ok(current)) if expected == &current => {}
                 (None, Err(_)) => {}
                 _ => return Ok(Some(Vec::new())),
@@ -243,6 +262,53 @@ impl Store {
             Ok(Some(vec![block_task_tx(tx, task, None, reason, now)?]))
         })
     }
+}
+
+fn recheck_workflow_tx(
+    tx: &Transaction<'_>,
+    candidate: &TaskPublicationCandidate,
+    revision: i64,
+    workflow: &core::api::WorkflowDefinition,
+    now: i64,
+) -> Result<Event> {
+    let scope = &candidate.author;
+    let task = &scope.task;
+    let state = load_task_execution_state_on(tx, task)?;
+    let author = crate::task_attempts::load_task_attempt_on(tx, task, scope.attempt_id.clone())?
+        .ok_or_else(|| stale("Missing Candidate author"))?;
+    scope.validate_for(&author)?;
+    let transition =
+        reduce_task_execution(&state, &TaskExecutionEvent::PublicationRecheck { author })?;
+    let previous = crate::definitions::workflow_at_revision(tx, candidate.workflow_rev)?;
+    let review = if previous.is_some_and(|old| {
+        old.review == workflow.review && old.gate.accept_review == workflow.gate.accept_review
+    }) {
+        publication_review_on(tx, candidate)?.map(|evidence| evidence.receipt)
+    } else {
+        None
+    };
+    let result = match crate::check_runs::recheck_change_tx(tx, task, revision) {
+        Ok(result) => result,
+        // An unsupported command or an incompatible bound Goal check still
+        // needs a corrected definition. Never fall back to the old evidence.
+        Err(error) if error.code == ErrorCode::Unsupported => {
+            return block_task_tx(tx, task, None, "integration_preflight", now);
+        }
+        Err(error) => return Err(error),
+    };
+    crate::tasks::store_recheck_tx(tx, scope, revision, &result, review.as_ref())?;
+    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    sync_task_wait_tx(tx, task, Some("integration_workflow_changed"), now)?;
+    insert_task_event(
+        tx,
+        now,
+        "task.workflow_recheck",
+        task,
+        json!({
+            "scope":scope,"previous_workflow_rev":candidate.workflow_rev,
+            "workflow_rev":revision,"carried_review":review,
+        }),
+    )
 }
 
 pub(super) fn block_task_tx(
@@ -271,12 +337,17 @@ fn blocked_event_tx(
     now: i64,
 ) -> Result<Event> {
     let task = &state.task_id;
-    let (workflow_rev, registration_rev) = db!(tx.query_row(
+    let (workflow_rev, registration_rev, candidate_workflow_rev) = db!(tx.query_row(
         "SELECT (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'),
-            (SELECT revision FROM project_registrations WHERE id=t.project_id)
+            (SELECT revision FROM project_registrations WHERE id=t.project_id),
+            json_extract(t.result,'$.workflow_rev')
          FROM tasks t WHERE t.id=?1",
         [task],
-        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+        |row| Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, Option<i64>>(2)?
+        ))
     ));
     insert_task_event(
         tx,
@@ -284,7 +355,8 @@ fn blocked_event_tx(
         "task.publication_blocked",
         task,
         json!({"task_id":task,"step_id":step,"reason":reason,"rev":state.rev,"gen":state.r#gen,
-               "workflow_rev":workflow_rev,"registration_rev":registration_rev}),
+               "workflow_rev":workflow_rev,"registration_rev":registration_rev,
+               "candidate_workflow_rev":candidate_workflow_rev}),
     )
 }
 

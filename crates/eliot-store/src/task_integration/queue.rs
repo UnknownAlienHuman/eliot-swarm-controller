@@ -376,11 +376,14 @@ pub(super) fn verify_admission(
         ));
     }
     verify_publication_target(conn, &summary.project_id, transport)?;
-    // The candidate keeps the workflow revision under which its local checks
-    // and review were admitted. A later edit does not invalidate that frozen
-    // evidence. Current merge, forge and target authority is checked at their
-    // live effect boundaries.
     let (workflow_rev, _) = accepted_task_workflow(conn)?;
+    if candidate.workflow_rev < workflow_rev {
+        return Err(stale("Candidate checks predate the current workflow")
+            .with_where("publication.admission.workflow"));
+    }
+    if candidate.workflow_rev != workflow_rev {
+        return Err(stale("Candidate workflow revision is unavailable"));
+    }
     let ResultEvidence { checks, review } = result_evidence_on(conn, candidate, summary.review)?;
     Ok(json!({
         "workflow_rev":workflow_rev,"merge_gate":"auto",
@@ -628,7 +631,9 @@ pub(super) fn publication_review_on(
     if rebuild.base != candidate.base
         || rebuild.tree != candidate.tree
         || rebuild.commit != candidate.commit
-        || check_runs != candidate.check_runs
+        || (check_runs != candidate.check_runs
+            && crate::tasks::recheck_review_on(conn, scope, candidate.workflow_rev)?.as_ref()
+                != Some(&evidence.receipt))
         || check_runs.is_empty()
         || rebuild.original_patch.is_none()
         || rebuild.original_patch != rebuild.rebuilt_patch

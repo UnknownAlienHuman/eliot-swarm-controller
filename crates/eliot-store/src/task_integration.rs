@@ -307,6 +307,9 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
     if step.phase.effect_pending() {
         return Err(stale("An authorized push requires publication readback"));
     }
+    if step.phase == IntegrationPhase::PushPlanned {
+        crate::check_runs::close_external_ci_tx(tx, &step.candidate.author.task, id, now, false)?;
+    }
     if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
         return Ok(events);
     }

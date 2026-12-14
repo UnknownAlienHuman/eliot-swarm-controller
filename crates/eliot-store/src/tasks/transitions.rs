@@ -643,7 +643,7 @@ pub(crate) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,
-             queue_ticket=CASE WHEN ?2 IN ('held','done','cancelled') THEN 0 ELSE queue_ticket END,
+             queue_ticket=CASE WHEN ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
              counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
                  ELSE counters END,'$.launch_failures',?4,'$.false_done',?9),held_reason=?5,
@@ -751,6 +751,63 @@ pub(crate) fn replace_task_check_result_tx(
     db!(tx.execute(
         "UPDATE tasks SET result=?2 WHERE id=?1",
         params![task, encode_json(result)?]
+    ));
+    Ok(())
+}
+
+/// A compatible Verdict survives retries of this exact result. A later
+/// submission or workflow revision must establish its own review basis.
+pub(crate) fn recheck_review_on(
+    conn: &Connection,
+    scope: &eliot_core::CommandScope,
+    workflow: i64,
+) -> Result<Option<(String, String)>> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(counters,'$.recheck_review.receipt') FROM tasks
+             WHERE id=?1 AND rev=?2 AND gen=?3 AND workflow_rev=?4
+               AND json_extract(counters,'$.recheck_review.workflow_rev')=?4
+               AND json_extract(counters,'$.recheck_review.op_id')=?5
+               AND json_extract(counters,'$.recheck_review.attempt_id')=?6",
+            params![
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                workflow,
+                scope.op_id,
+                scope.attempt_id
+            ],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    raw.as_deref().map(decode).transpose()
+}
+
+pub(crate) fn store_recheck_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    workflow: i64,
+    result: &TaskResult,
+    review: Option<&(String, String)>,
+) -> Result<()> {
+    let basis = review.map(|receipt| {
+        json!({
+            "op_id": scope.op_id, "attempt_id": scope.attempt_id,
+            "workflow_rev": workflow, "receipt": receipt,
+        })
+    });
+    db!(tx.execute(
+        "UPDATE tasks SET result=?2,workflow_rev=?3,
+           counters=CASE WHEN ?4 IS NULL THEN json_remove(counters,'$.recheck_review')
+                    ELSE json_set(counters,'$.recheck_review',json(?4)) END
+         WHERE id=?1",
+        params![
+            scope.task,
+            encode_json(result)?,
+            workflow,
+            basis.map(|value| value.to_string())
+        ],
     ));
     Ok(())
 }

@@ -1182,7 +1182,7 @@ impl Store {
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
-            let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
+            let (status, exit_code, findings, reason, output_digest, mut disposition, event_kind) = match outcome {
                 TaskCheckOutcome::Passed { output_digest, .. } => (
                     "passed", Some(0), None, None, output_digest,
                     if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
@@ -1241,6 +1241,12 @@ impl Store {
                 if status == "passed" && !run.last {
                     return Ok(Vec::new());
                 }
+            }
+            if disposition == TaskCheckTransition::GreenReview
+                && let TaskResult::Change { workflow_rev, .. } = &work.result
+                && super::tasks::recheck_review_on(tx, scope, *workflow_rev)?.is_some()
+            {
+                disposition = TaskCheckTransition::GreenQueue;
             }
             if status != "passed" && let Some(ids) = check_run_ids {
                 db!(tx.execute(
@@ -1620,6 +1626,25 @@ pub(crate) fn task_scope_workspace_on(
     if let Some(handoff) = stored.handoff {
         preparation.base_oid = handoff.comparison_base;
     }
+    // A rebuild replaces the result range without moving the executor
+    // worktree. Only recheck the exact journaled output on that new base.
+    if let Some(base) = db!(conn
+        .query_row(
+            "SELECT s.observed_oid FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+         WHERE s.id=?1 AND s.task_id=?2 AND s.rev=?3 AND s.gen=?4
+           AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'
+           AND t.status='checking' AND t.rev=s.rev AND t.gen=s.gen
+           AND json_extract(t.result,'$.scope.op_id')=s.id
+           AND json_extract(t.result,'$.commit')=s.new_oid
+           AND json_extract(t.result,'$.tree')=json_extract(s.admissions,'$.rebuild.tree')
+           AND json_extract(t.result,'$.base')=s.observed_oid",
+            params![scope.op_id, scope.task, scope.rev, scope.r#gen],
+            |row| row.get::<_, String>(0),
+        )
+        .optional())
+    {
+        preparation.base_oid = base;
+    }
     if let Some(rework) = task_integration_rework_on(conn, scope)? {
         if core::workspace_path_key(&preparation.repo_common_dir)
             != core::workspace_path_key(&rework.common_dir)
@@ -1879,6 +1904,44 @@ fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool 
             .is_some_and(|(operation, name)| name == check && validate_ulid(operation).is_ok())
 }
 
+/// A workflow edit changes the CheckRun subject even for unchanged commands.
+/// Preserve the submission scope and keep the old receipts as historical facts.
+pub(super) fn recheck_change_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+) -> Result<TaskResult> {
+    let mut result = super::tasks::task_result_on(tx, task)?
+        .ok_or_else(|| Error::new(ErrorCode::StaleSubject, "Missing queued result"))?;
+    let TaskResult::Change { workflow_rev, .. } = &mut result else {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Expected a queued change",
+        ));
+    };
+    *workflow_rev = revision;
+    let subject = check_result_subject(&result);
+    if let TaskResult::Change {
+        scope,
+        check_run_ids,
+        check_run_id,
+        ..
+    } = &mut result
+    {
+        let retry = CommandScope {
+            op_id: format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate()),
+            ..scope.clone()
+        };
+        let fresh = required_result_checks(tx, task, revision)?
+            .into_iter()
+            .map(|(id, command)| insert_check_run(tx, &retry, &subject, &id, &command, ""))
+            .collect::<Result<Vec<_>>>()?;
+        *check_run_ids = Some(fresh);
+        *check_run_id = None;
+    }
+    Ok(result)
+}
+
 pub(super) fn retry_task_checks_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -1891,41 +1954,20 @@ pub(super) fn retry_task_checks_tx(
             "The infrastructure hold has no frozen check subject",
         )
     })?;
-    let (scope, ids, workflow_rev, subject) = match &mut result {
+    let subject = check_result_subject(&result);
+    let (scope, ids, workflow_rev) = match &mut result {
         TaskResult::Change {
             scope,
             check_run_ids,
             workflow_rev,
-            base,
-            tree,
-            commit,
             ..
-        } => (
-            &*scope,
-            check_run_ids,
-            *workflow_rev,
-            json!({
-                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-                "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
-            }),
-        ),
-        TaskResult::NoChange {
+        }
+        | TaskResult::NoChange {
             scope,
             check_run_ids,
             workflow_rev,
-            base_oid,
-            tree,
-            payload_digest,
             ..
-        } => (
-            &*scope,
-            check_run_ids,
-            *workflow_rev,
-            json!({
-                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-                "kind":"no_change","base":base_oid,"tree":tree,"commit":base_oid,"payload_digest":payload_digest,"workflow_rev":workflow_rev,
-            }),
-        ),
+        } => (&*scope, check_run_ids, *workflow_rev),
         TaskResult::Report { .. } => {
             return Err(Error::new(
                 ErrorCode::StaleSubject,

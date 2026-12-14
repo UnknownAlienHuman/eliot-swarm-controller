@@ -985,7 +985,8 @@ impl Router {
         let events = if remote {
             store.wait_for_integration_origin(&step.id, reason, now_ms())?
         } else if location == Some("publication.admission.workflow") {
-            // Train membership changed. Rebuild from the current eligible prefix.
+            // Retire the unsent step. The queued head will refresh stale
+            // evidence or rebuild just the eligible prefix if membership changed.
             store.requalify_unpublished_integration(&step.id, "queued", now_ms())?
         } else {
             store.hold_unsent_publication(&step.id, reason, now_ms())?
@@ -1095,6 +1096,7 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
 
 fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
+        Some("publication.admission.workflow") => "integration_workflow_changed",
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
         }

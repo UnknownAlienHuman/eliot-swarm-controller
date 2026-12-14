@@ -185,15 +185,12 @@ impl Train {
         let mut evidence = Vec::with_capacity(self.members.len());
         let mut parent = &head.squash.base;
         let checks = required_result_checks(conn, &stack.author.task, stack.workflow_rev)?;
-        let ci = frozen_ci_on(conn, &transport.repository, stack.workflow_rev)?;
         for member in &self.members {
             let source = &member.candidate;
-            // A retained unsent train can predate frozen CI admission. Rebuild
-            // its compatible prefix instead of applying the head's CI to all.
-            if source.workflow_rev != stack.workflow_rev
-                && frozen_ci_on(conn, &transport.repository, source.workflow_rev)? != ci
-            {
-                return Err(stale("Train members require different external CI")
+            // Retained trains may still mix revisions. Rebuild their prefix
+            // before admitting any member under the head's workflow.
+            if source.workflow_rev != stack.workflow_rev {
+                return Err(stale("Train members have different workflow revisions")
                     .with_where("publication.admission.workflow"));
             }
             let squash = &member.squash;
@@ -280,7 +277,6 @@ impl Store {
         ));
         let mut rows = db!(statement.query(params![step.transport.common_dir, ticket, end]));
         let checks = required_result_checks(conn, &head.author.task, head.workflow_rev)?;
-        let ci = frozen_ci_on(conn, &step.transport.repository, head.workflow_rev)?;
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
             if db!(row.get::<_, String>(2)) != step.transport.repository
@@ -312,9 +308,6 @@ impl Store {
             bytes += member_bytes(&candidate, &proof, false)?;
             if bytes > MAX_TOOL_GROUP_BYTES
                 || required_result_checks(conn, &task, candidate.workflow_rev)? != checks
-                || (candidate.workflow_rev != head.workflow_rev
-                    && frozen_ci_on(conn, &step.transport.repository, candidate.workflow_rev)?
-                        != ci)
             {
                 break;
             }

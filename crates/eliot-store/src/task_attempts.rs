@@ -6540,23 +6540,10 @@ pub(crate) fn load_task_execution_state_on(
                 "stored Task launch failure counter is invalid",
             )
         })?;
-    let current_attempt = attempt_id.map(|attempt_id| {
-        conn.query_row(
-            "SELECT gen,authorized_rev,role,n,status,budget_charge,native_work,deadline_ms,route_binding_json,independence
-             FROM task_attempts WHERE task_id=?1 AND attempt_id=?2",
-            params![task_id,attempt_id],
-            |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,
-                row.get::<_,String>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?,row.get::<_,i64>(7)?,row.get::<_,String>(8)?,row.get::<_,Option<String>>(9)?)),
-        ).optional().map_err(sql_error!())?.map(|(attempt_gen,authorized_rev,role,n,status,_charge,native_work,deadline_ms,route,independence)| {
-            Ok(TaskAttempt { id:attempt_id, task:task_id.to_owned(), r#gen:attempt_gen, authorized_rev,
-                role:read_task_enum_value(&role).map_err(sql_error!())?, n,
-                status:read_task_enum_value(&status).map_err(sql_error!())?,
-                native_work:read_task_enum_value(&native_work).map_err(sql_error!())?, deadline_ms,
-                independence:independence.as_deref().map(read_task_enum_value).transpose().map_err(sql_error!())?,
-                route_binding:serde_json::from_str(&route).map_err(|_| Error::new(ErrorCode::SourceIntegrity,
-                    "stored Task route binding is invalid"))? })
-        }).transpose()
-    }).transpose()?.flatten();
+    let current_attempt = attempt_id
+        .map(|id| load_task_attempt_on(conn, task_id, id))
+        .transpose()?
+        .flatten();
     Ok(TaskExecutionState {
         task_id: task_id.to_owned(),
         status: read_task_enum_value(&status).map_err(sql_error!())?,
@@ -6578,6 +6565,52 @@ pub(crate) fn load_task_execution_state_on(
         current_attempt,
         pending_cancel: false,
     })
+}
+
+pub(crate) fn load_task_attempt_on(
+    conn: &Connection,
+    task_id: &str,
+    attempt_id: String,
+) -> Result<Option<TaskAttempt>> {
+    let row = db!(conn.query_row(
+        "SELECT gen,authorized_rev,role,n,status,native_work,deadline_ms,route_binding_json,independence
+         FROM task_attempts WHERE task_id=?1 AND attempt_id=?2",
+        params![task_id,attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?, read_task_enum(row,2)?, row.get(3)?,
+            read_task_enum(row,4)?, read_task_enum(row,5)?, row.get(6)?,
+            row.get::<_, String>(7)?, row.get::<_, Option<String>>(8)?)),
+    ).optional());
+    let Some((
+        r#gen,
+        authorized_rev,
+        role,
+        n,
+        status,
+        native_work,
+        deadline_ms,
+        route,
+        independence,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    Ok(Some(TaskAttempt {
+        id: attempt_id,
+        task: task_id.to_owned(),
+        r#gen,
+        authorized_rev,
+        role,
+        n,
+        status,
+        native_work,
+        deadline_ms,
+        independence: independence
+            .as_deref()
+            .map(read_task_enum_value)
+            .transpose()
+            .map_err(sql_error!())?,
+        route_binding: runtime::decode_runtime_json(&route)?,
+    }))
 }
 
 // Cancellation revokes sends that have not started, including on replay of a
@@ -10576,72 +10609,10 @@ impl Store {
             .optional()
             .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
-        let attempt = if let Some(attempt_id) = current_attempt {
-            let row = self
-                .connection
-                .query_row(
-                    "SELECT gen,authorized_rev,role,n,status,budget_charge,native_work,
-                        deadline_ms,route_binding_json,independence
-                 FROM task_attempts WHERE task_id=?1 AND attempt_id=?2",
-                    params![task_id, attempt_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, String>(5)?,
-                            row.get::<_, String>(6)?,
-                            row.get::<_, i64>(7)?,
-                            row.get::<_, String>(8)?,
-                            row.get::<_, Option<String>>(9)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            row.map(
-                |(
-                    generation,
-                    authorized_rev,
-                    role,
-                    n,
-                    status,
-                    _charge,
-                    native_work,
-                    deadline_ms,
-                    route,
-                    independence,
-                )| {
-                    Ok(TaskAttempt {
-                        id: attempt_id,
-                        task: task_id.to_owned(),
-                        role: read_task_enum_value(&role).map_err(sql_error!())?,
-                        n,
-                        r#gen: generation,
-                        authorized_rev,
-                        route_binding: serde_json::from_str(&route).map_err(|_| {
-                            Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "stored Task route binding is invalid",
-                            )
-                        })?,
-                        deadline_ms,
-                        status: read_task_enum_value(&status).map_err(sql_error!())?,
-                        native_work: read_task_enum_value(&native_work).map_err(sql_error!())?,
-                        independence: independence
-                            .as_deref()
-                            .map(read_task_enum_value)
-                            .transpose()
-                            .map_err(sql_error!())?,
-                    })
-                },
-            )
+        let attempt = current_attempt
+            .map(|id| load_task_attempt_on(&self.connection, task_id, id))
             .transpose()?
-        } else {
-            None
-        };
+            .flatten();
         let blocker =
             if status == TaskStatus::Ready {
                 let receipt: Option<String> = self.connection.query_row(

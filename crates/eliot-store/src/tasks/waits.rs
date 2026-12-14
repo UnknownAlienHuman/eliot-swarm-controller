@@ -246,6 +246,10 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will read the recorded origin ref again before allowing another push in this repository.",
             None,
         ),
+        "integration_workflow_changed" => (
+            "Swarm is rerunning checks under the updated workflow. The change keeps its queue ticket.",
+            None,
+        ),
         "integration_preflight" => (
             "Swarm will recheck the frozen Candidate, its admissions and the registered publication target.",
             Some(
