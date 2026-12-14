@@ -1111,6 +1111,7 @@ mod writer {
             continue_task_retained_route(refused: &CommandScope, qualification: &RouteQualificationBinding;) -> Vec<Event>;
             decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
             decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
+            defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
             defer_harness_check_profile(harness: &str, reason: &str, now: i64) -> ();
             defer_provider_probe(expected: &ProviderHold; reason: &str) -> Vec<eliot_core::Event>;
             defer_remote_task_import(binding: &TaskRemoteImportBinding, error: Option<ErrorCode>;) -> Vec<Event>;
@@ -1209,7 +1210,8 @@ mod writer {
             set_git_source_status(agent: &str, generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome) -> ();
-            settle_git_removal(row: &GitResource, wait: Option<&OwnerWait>;) -> Option<Event>;
+            settle_git_removal(row: &GitResource, outcome: &GitRemovalOutcome;) -> Option<Event>;
+            rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;
             settle_journal_turn(agent: &str, generation: i64, command: Option<&str>, expected_task_ref: &str, completed_at: i64) -> bool;

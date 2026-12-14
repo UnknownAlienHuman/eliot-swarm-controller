@@ -140,6 +140,46 @@ pub(crate) fn backfill_task_remote_resources_tx(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Scalar head of one due ledger row. Discovery never decodes the body.
+pub struct DueGitResourceHead {
+    pub id: String,
+    pub common: String,
+    pub due_at: i64,
+}
+
+/// How one Git removal attempt settled. Final facts leave the ledger;
+/// conditional facts park without a clock until their deciding input
+/// re-arms them; only genuinely transient failures keep a recheck delay.
+pub enum GitRemovalOutcome {
+    Removed,
+    /// The pin vanished before any removal was recorded. No longer owned.
+    Lost,
+    /// The published head (or local pin) belongs to someone else now.
+    /// Preserved and no longer owned.
+    Foreign,
+    Retained {
+        wait: OwnerWait,
+        parked: Option<GitParkReason>,
+    },
+}
+
+/// The deciding input a parked row waits for. Parked rows carry no due
+/// instant; the matching input re-arms them instead of a fixed clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GitParkReason {
+    MergeProof,
+    NotAllowed,
+}
+
+impl GitParkReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MergeProof => "merge_proof",
+            Self::NotAllowed => "not_allowed",
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct GitResource {
     pub kind: String,
@@ -254,7 +294,7 @@ impl Store {
                 if kind=="remote_branch" && target.is_none() {continue;}
                 let id=ref_id(op,&format!("{}:{reference}",git.common));
                 record_git_tx(tx,&id,&id,json!({"kind":kind,"op_id":op,"state":"planned",
-                    "agent":artifact.agent,"gen":artifact.generation,"branch":artifact,"due_at":now.saturating_add(60_000),
+                    "agent":artifact.agent,"gen":artifact.generation,"branch":artifact,"due_at":now,
                     "preserve":target.is_none() && !creating,
                     "repo":git.repo,"common":git.common,"reference":reference,"oid":artifact.identity,
                     "remote":target.map(|t|t.0),"endpoint_digest":target.map(|t|core::task_revision_digest(t.1.as_bytes()))}))?;
@@ -280,6 +320,10 @@ impl Store {
         })
     }
 }
+
+// One worker slot per repository common directory. Rows without a recorded
+// common share the empty slot instead of blocking every repository.
+const GIT_COMMON_SQL: &str = "COALESCE(json_extract(a.body,'$.common'),'')";
 
 // Workspace deletion and publication are separate authorities. A generation
 // alone never proves that its writer or handoff has finished.
@@ -351,25 +395,114 @@ impl Store {
         )
     }
 
-    pub fn git_resource_deadline(&self) -> Result<Option<i64>> {
+    /// Earliest due instant over released rows outside the excluded
+    /// repositories. Busy repositories keep their own worker slot; their
+    /// dues must not mask an idle repository's deadline.
+    pub fn git_resource_deadline_excluding(&self, exclude: &str) -> Result<Option<i64>> {
         let mut stmt = db!(self.connection.prepare_cached(&format!(
-            "SELECT MIN(COALESCE(json_extract(a.body,'$.due_at'),0)) {RELEASED_GIT}"
+            "SELECT MIN(CASE WHEN json_extract(a.body,'$.parked') IS NULL
+                THEN COALESCE(json_extract(a.body,'$.due_at'),0) END) {RELEASED_GIT}
+               AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?1))"
         )));
-        Ok(db!(stmt.query_row([], |r| r.get(0))))
+        Ok(db!(stmt.query_row([exclude], |r| r.get(0))))
     }
 
-    pub fn due_git_resource(&self, now: i64) -> Result<Option<GitResource>> {
+    /// Oldest due rows as scalar heads, without decoding. A row whose body
+    /// no longer decodes still reports its id and repository so the daemon
+    /// can fence exactly that row instead of failing discovery.
+    pub fn due_git_resource_heads(
+        &self,
+        now: i64,
+        exclude: &str,
+        limit: i64,
+    ) -> Result<Vec<DueGitResourceHead>> {
         let mut stmt = db!(self.connection.prepare_cached(&format!(
-            "SELECT json_set(a.body,'$.id',a.id) {RELEASED_GIT}
+            "SELECT a.id,{GIT_COMMON_SQL},COALESCE(json_extract(a.body,'$.due_at'),0) {RELEASED_GIT}
                AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
+               AND json_extract(a.body,'$.parked') IS NULL
+               AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
+             ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
+        )));
+        let mut rows = db!(stmt.query(params![now, exclude, limit]));
+        let mut heads = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            heads.push(DueGitResourceHead {
+                id: db!(row.get(0)),
+                common: db!(row.get(1)),
+                due_at: db!(row.get(2)),
+            });
+        }
+        Ok(heads)
+    }
+
+    /// Oldest due row in one repository, undecided until the worker decodes
+    /// it. The worker re-selects at dispatch so a stale head never acts.
+    pub fn due_git_resource_raw_in(
+        &self,
+        now: i64,
+        common: &str,
+    ) -> Result<Option<(String, String)>> {
+        let mut stmt = db!(self.connection.prepare_cached(&format!(
+            "SELECT a.id,json_set(a.body,'$.id',a.id) {RELEASED_GIT}
+               AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
+               AND json_extract(a.body,'$.parked') IS NULL
+               AND {GIT_COMMON_SQL}=?2
              ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT 1"
         )));
-        let raw: Option<String> = db!(stmt.query_row([now], |r| r.get(0)).optional());
-        raw.map(|s| {
-            serde_json::from_str(&s)
-                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Invalid Git resource"))
+        Ok(db!(stmt
+            .query_row(params![now, common], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()))
+    }
+
+    /// Fence one row the worker could not decode. The row keeps its state;
+    /// only its due instant and wait move, and the creating operation's
+    /// Owner wait stays in sync exactly like a settled retention.
+    pub fn defer_git_resource(&mut self, id: &str, wait: &OwnerWait, now: i64) -> Result<()> {
+        self.task_write(|tx| {
+            let changed = db!(tx.execute(
+                "UPDATE artifacts SET body=json_set(body,'$.due_at',?2,'$.wait',json(?3))
+                 WHERE agent IS NULL AND json_valid(body) AND id=?1
+                   AND cleanup_state IN ('planned','live','removing','retained')",
+                params![id, wait.next_at_ms, encode_json(wait)?]
+            ));
+            if changed == 0 {
+                return Ok(());
+            }
+            let op: Option<String> = db!(tx
+                .query_row(
+                    "SELECT json_extract(body,'$.op_id') FROM artifacts WHERE id=?1",
+                    [id],
+                    |r| r.get(0)
+                )
+                .optional());
+            let Some(op) = op else { return Ok(()) };
+            let pending: Option<String> = db!(tx
+                .query_row(
+                    "SELECT json_extract(body,'$.wait') FROM artifacts
+                     WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1
+                       AND json_type(body,'$.wait')='object'
+                       AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
+                    [&op],
+                    |r| r.get(0)
+                )
+                .optional());
+            crate::coordination::sync_owner_wait_tx(
+                tx,
+                &format!(
+                    "git:retention:{}",
+                    core::task_revision_digest(op.as_bytes())
+                ),
+                pending
+                    .as_deref()
+                    .map(decode_typed_json)
+                    .transpose()?
+                    .as_ref(),
+                now,
+            )?;
+            Ok(())
         })
-        .transpose()
     }
 
     pub fn bind_git_sender(
@@ -418,19 +551,40 @@ impl Store {
     pub fn settle_git_removal(
         &mut self,
         row: &GitResource,
-        wait: Option<&OwnerWait>,
+        outcome: &GitRemovalOutcome,
         now: i64,
     ) -> Result<Option<Event>> {
         self.task_write(|tx| {
-            let changed=db!(tx.execute(
-                "UPDATE artifacts SET body=json_set(body,'$.state',CASE WHEN ?2 IS NULL THEN 'removed'
-                    WHEN json_extract(body,'$.armed') THEN 'removing'
-                    WHEN cleanup_state='planned' AND json_type(body,'$.branch')='object' THEN 'planned'
-                    ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2))
-                WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?4
-                  AND (cleanup_state=?5 OR cleanup_state='removing')",
-                params![row.id,wait.map(encode_json).transpose()?,wait.and_then(|w|w.next_at_ms),row.oid,row.state]
-            ));
+            // Terminal states leave the released set, which only admits
+            // planned/live/removing/retained. A terminal row drops its due
+            // instant, wait and park marker with the same write.
+            let terminal = match outcome {
+                GitRemovalOutcome::Removed => Some("removed"),
+                GitRemovalOutcome::Lost => Some("lost"),
+                GitRemovalOutcome::Foreign => Some("foreign"),
+                GitRemovalOutcome::Retained { .. } => None,
+            };
+            let changed = if let Some(state) = terminal {
+                db!(tx.execute(
+                    "UPDATE artifacts SET body=json_set(json_remove(body,'$.due_at','$.wait','$.parked'),'$.state',?2)
+                     WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?3
+                       AND (cleanup_state=?4 OR cleanup_state='removing')",
+                    params![row.id, state, row.oid, row.state]
+                ))
+            } else {
+                let GitRemovalOutcome::Retained { wait, parked } = outcome else {
+                    unreachable!("terminal outcomes settle above")
+                };
+                db!(tx.execute(
+                    "UPDATE artifacts SET body=json_set(body,'$.state',CASE
+                        WHEN json_extract(body,'$.armed') THEN 'removing'
+                        WHEN cleanup_state='planned' AND json_type(body,'$.branch')='object' THEN 'planned'
+                        ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2),'$.parked',?4)
+                    WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?5
+                      AND (cleanup_state=?6 OR cleanup_state='removing')",
+                    params![row.id,encode_json(wait)?,wait.next_at_ms,parked.map(GitParkReason::as_str),row.oid,row.state]
+                ))
+            };
             if changed==0 {return Ok(None);}
             // One wait per creating operation, even for a whole reflog.
             let pending:Option<String>=db!(tx.query_row(
@@ -441,10 +595,46 @@ impl Store {
             crate::coordination::sync_owner_wait_tx(tx,
                 &format!("git:retention:{}",core::task_revision_digest(row.op_id.as_bytes())),
                 pending.as_deref().map(decode_typed_json).transpose()?.as_ref(),now)?;
-            wait.is_none().then(||crate::insert_daemon_event(tx,now,
-                if row.task.is_some() {"task.artifact_removed"} else {"artifact.removed"},"cleanup",None,None,
-                json!({"artifact_id":row.id,"op_id":row.op_id,"task_id":row.task}))).transpose()
+            terminal.map(|state| {
+                let mut data=json!({"artifact_id":row.id,"op_id":row.op_id,"task_id":row.task,"state":state});
+                // A lost pin is the visible signal of a vanished ref.
+                if matches!(outcome, GitRemovalOutcome::Lost) {
+                    data["reference"]=json!(row.reference);
+                    data["oid"]=json!(row.oid);
+                }
+                crate::insert_daemon_event(tx,now,
+                    if row.task.is_some() {"task.artifact_removed"} else {"artifact.removed"},"cleanup",None,None,data)
+            }).transpose()
         })
+    }
+
+    /// Re-arm parked rows whose deciding input just landed: an integration
+    /// commit that recorded a new merged_oid re-arms that repository's
+    /// merge-proof parks; a settings save, mode restore or boot re-arms
+    /// every not-allowed park. The rows keep their Owner wait and go due.
+    pub(crate) fn rearm_parked_git_resources_tx(
+        tx: &Transaction<'_>,
+        common: Option<&str>,
+        parked: GitParkReason,
+        now: i64,
+    ) -> Result<usize> {
+        Ok(db!(tx.execute(
+            "UPDATE artifacts SET body=json_remove(json_set(body,'$.due_at',?3),'$.parked')
+             WHERE agent IS NULL AND json_valid(body)
+               AND cleanup_state IN ('planned','live','removing','retained')
+               AND json_extract(body,'$.parked')=?2
+               AND (?1 IS NULL OR COALESCE(json_extract(body,'$.common'),'')=?1)",
+            params![common, parked.as_str(), now]
+        )))
+    }
+
+    pub fn rearm_parked_git_resources(
+        &mut self,
+        common: Option<&str>,
+        parked: GitParkReason,
+        now: i64,
+    ) -> Result<usize> {
+        self.task_write(|tx| Self::rearm_parked_git_resources_tx(tx, common, parked, now))
     }
 }
 

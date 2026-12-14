@@ -6,6 +6,19 @@ use eliot_core::{Error, ErrorCode, Result};
 use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 
+/// How a Git resource removal attempt ended. A foreign tip is final: the
+/// ref belongs to someone else now and must be preserved, never deleted.
+pub(crate) enum GitRemovalFailure {
+    ForeignTip(Error),
+    Failed(Error),
+}
+
+impl From<Error> for GitRemovalFailure {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Strict branch names for local retirement and cleanup transport.
 pub(crate) fn valid_cleanup_branch(branch: &str) -> bool {
     !branch.is_empty()
@@ -156,7 +169,8 @@ pub(crate) async fn delete_local_branch(
 pub(crate) async fn retire_pin(
     row: &eliot_store::GitResource,
     authorize: impl AsyncFnOnce() -> Result<()>,
-) -> Result<()> {
+) -> std::result::Result<(), GitRemovalFailure> {
+    let failed = GitRemovalFailure::Failed;
     let reference = &row.reference;
     let oid = &row.oid;
     if !valid_cleanup_branch(reference)
@@ -170,10 +184,10 @@ pub(crate) async fn retire_pin(
         .iter()
         .any(|prefix| reference.starts_with(prefix))
     {
-        return Err(Error::new(
+        return Err(failed(Error::new(
             ErrorCode::InvalidBranch,
             "Unrecognized retained ref",
-        ));
+        )));
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let probe = crate::git_monitor::GitProbe::new()?;
@@ -185,20 +199,24 @@ pub(crate) async fn retire_pin(
         return if row.removal.is_some() {
             Ok(())
         } else {
-            Err(Error::new(
+            Err(failed(Error::new(
                 ErrorCode::BranchAbsent,
                 "Retained Git pin disappeared before retirement",
-            ))
+            )))
         };
     };
     if observed != *oid {
-        return Err(Error::new(ErrorCode::IdentityChanged, "Retained ref moved"));
+        // Someone else holds this ref now. Preserve it; our pin is gone.
+        return Err(GitRemovalFailure::ForeignTip(Error::new(
+            ErrorCode::IdentityChanged,
+            "Retained ref moved",
+        )));
     }
     let keep = || {
-        Error::new(
+        failed(Error::new(
             ErrorCode::MergeProofUnavailable,
             "Commit is not proven reachable from local main",
-        )
+        ))
     };
     let main = read("refs/heads/main").await?.ok_or_else(keep)?;
     if probe
@@ -229,10 +247,10 @@ pub(crate) async fn retire_pin(
     );
     run_branch_ref_transaction(&probe, &row.repo, common, &transaction, deadline).await?;
     if read(reference).await?.is_some() {
-        return Err(Error::new(
+        return Err(failed(Error::new(
             ErrorCode::BranchDeleteRefused,
             "Retained ref still present",
-        ));
+        )));
     }
     Ok(())
 }

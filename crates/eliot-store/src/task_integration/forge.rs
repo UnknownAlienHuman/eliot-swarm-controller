@@ -862,7 +862,7 @@ fn settle_forge(
             .as_ref()
             .ok_or_else(|| stale("Reconciled step has no queue ticket"))?
             .queue_ticket;
-        set_publication_result_tx(tx, task, ticket, None)?;
+        set_publication_result_tx(tx, task, ticket, None, now)?;
     }
     let mut events = vec![integration_event(tx, task, &step.id, event_kind, now)?];
     let mut successor = None;

@@ -435,7 +435,13 @@ pub(super) fn settle_train_tx(
             TaskStatus::Integrating => member.ticket,
             _ => 0,
         };
-        set_publication_result_tx(tx, task, ticket, published.then_some(&member.squash.commit))?;
+        set_publication_result_tx(
+            tx,
+            task,
+            ticket,
+            published.then_some(&member.squash.commit),
+            now,
+        )?;
         events.push(event);
         if published {
             events.extend(settle_deferred_integration_controls_tx(

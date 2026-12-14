@@ -149,7 +149,7 @@ pub(super) fn readmit_tx(
         task,
         json!({"task_id":task}),
     )?;
-    set_publication_result_tx(tx, task, event.seq, None)?;
+    set_publication_result_tx(tx, task, event.seq, None, now)?;
     events.push(event);
     let candidate = current_candidate(tx, task)?;
     let (revision, workflow) = accepted_task_workflow(tx)?;

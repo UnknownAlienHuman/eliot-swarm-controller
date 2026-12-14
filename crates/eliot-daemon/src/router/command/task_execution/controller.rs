@@ -32,6 +32,21 @@ struct Wakes {
     check_results: Vec<String>,
 }
 
+/// Resource reconciliation slots. Git cleanup is serialized per repository
+/// common directory; missing-worktree readback runs in its own slot so a
+/// slow worktree never holds unrelated Git cleanup. A slot holds at most
+/// one worker; different slots reconcile independently.
+const RESOURCE_WORKTREES_SLOT: &str = "worktrees";
+const RESOURCE_GIT_PREFIX: &str = "git:";
+const RESOURCE_DISCOVERY_PAGE: i64 = 64;
+const RESOURCE_SCOPED_RETRY: Duration = Duration::from_secs(30);
+
+struct ResourceWakes {
+    next: Option<i64>,
+    git: Vec<String>,
+    worktrees: bool,
+}
+
 impl TaskQueue {
     fn task_event(&mut self, task: &str, seq: i64) {
         if let Some(rows) = self.suppressed.get_mut(task) {
@@ -141,7 +156,9 @@ impl Router {
         let mut reconciles = JoinSet::new();
         let mut claims = HashMap::new();
         let mut workers = JoinSet::new();
-        let mut resources = JoinSet::new();
+        let mut resources = JoinSet::<(String, Result<()>)>::new();
+        let mut resource_running: HashSet<String> = HashSet::new();
+        let mut resource_retry: HashMap<String, Instant> = HashMap::new();
         let mut progress = self.progress_receiver();
         let mut dispatches: HashMap<Id, (String, TaskDispatch)> = HashMap::new();
         loop {
@@ -152,8 +169,16 @@ impl Router {
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
             }
-            let (next, resource_next, in_flight) = self
-                .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight)
+            resource_retry.retain(|_, at| *at > Instant::now());
+            let mut resource_excluded = resource_running.clone();
+            resource_excluded.extend(resource_retry.keys().cloned());
+            let (next, resource_wakes, in_flight) = self
+                .read_task_wakes(
+                    &mut queue,
+                    std::mem::take(&mut wakes),
+                    in_flight,
+                    &resource_excluded,
+                )
                 .await?;
             if initial {
                 self.note_worker_task_running(Self::TASK_CONTROLLER);
@@ -162,8 +187,20 @@ impl Router {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            let resource_next = resource_next.filter(|_| resources.is_empty());
-            let next = next.into_iter().chain(resource_next).min();
+            // A slot that failed with a scoped error retries on its own
+            // timer. Other slots keep their own deadlines meanwhile.
+            let retry_next = resource_retry
+                .values()
+                .filter_map(|at| at.checked_duration_since(Instant::now()))
+                .map(|left| {
+                    now_ms().saturating_add(i64::try_from(left.as_millis()).unwrap_or(i64::MAX))
+                })
+                .min();
+            let next = next
+                .into_iter()
+                .chain(resource_wakes.next)
+                .chain(retry_next)
+                .min();
             for key in queue.ready.drain() {
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
@@ -212,17 +249,52 @@ impl Router {
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
                 () = deadline, if next.is_some() => {
-                    if resource_next.is_some_and(|at| at <= now_ms()) {
+                    if resource_wakes.worktrees
+                        && resource_running.insert(RESOURCE_WORKTREES_SLOT.to_owned())
+                    {
                         let router = self.clone();
                         resources.spawn(async move {
-                            router.reconcile_missing_worktrees().await?;
-                            router.reconcile_git_resources().await
+                            let outcome = router.reconcile_missing_worktrees().await;
+                            (RESOURCE_WORKTREES_SLOT.to_owned(), outcome)
+                        });
+                    }
+                    for common in &resource_wakes.git {
+                        let slot = format!("{RESOURCE_GIT_PREFIX}{common}");
+                        if !resource_running.insert(slot.clone()) {
+                            continue;
+                        }
+                        let router = self.clone();
+                        let common = common.clone();
+                        resources.spawn(async move {
+                            let outcome = router.reconcile_git_repository(&common).await;
+                            (slot, outcome)
                         });
                     }
                 }
-                Ok(()) = progress.changed(), if resources.is_empty() => {}
+                Ok(()) = progress.changed() => {}
                 Some(result) = resources.join_next(), if !resources.is_empty() => {
-                    result.map_err(|_| Error::new(ErrorCode::WorkerTaskFailed, "Resource reconciliation worker failed"))??;
+                    let (slot, outcome) = result.map_err(|_| Error::new(ErrorCode::WorkerTaskFailed, "Resource reconciliation worker failed"))?;
+                    resource_running.remove(&slot);
+                    if let Err(error) = outcome {
+                        // A scoped readback or ledger failure stays with its
+                        // slot and retries there. Only a faulted Store writer
+                        // fails the controller closed like every other path.
+                        if self.inner.store.admission().await.is_write_faulted() {
+                            return Err(error);
+                        }
+                        resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
+                        let mut diagnostic = error;
+                        *diagnostic.message =
+                            format!("Resource {slot}: {}", diagnostic.message);
+                        crate::logging::record(
+                            &self.secret_policy_snapshot(),
+                            "resource.reconcile_failed",
+                            &[],
+                            Some(&diagnostic),
+                        );
+                    } else {
+                        resource_retry.remove(&slot);
+                    }
                 }
                 (scope, identity) = self.inner.plugin_host.next_task_exit() => {
                     queue.wake(&scope.task);
@@ -391,6 +463,12 @@ impl Router {
                 .push((scope, None));
         }
         self.inner.store.rearm_task_planned_claims_on_boot().await?;
+        // Boot re-reads automation policy and restores open mode: re-arm
+        // the removal rows a previous life parked as not allowed.
+        self.inner
+            .store
+            .rearm_parked_git_resources(None, GitParkReason::NotAllowed)
+            .await?;
         for (task, scopes) in by_task {
             queue.reconciling.insert(task.clone(), false);
             self.spawn_task_recovery(workers, task, scopes);
@@ -434,7 +512,8 @@ impl Router {
         queue: &mut TaskQueue,
         wakes: Wakes,
         in_flight: HashMap<String, bool>,
-    ) -> Result<(Option<i64>, Option<i64>, HashMap<String, bool>)> {
+        resource_excluded: &HashSet<String>,
+    ) -> Result<(Option<i64>, ResourceWakes, HashMap<String, bool>)> {
         let scan = wakes.rebuild || wakes.shared;
         let durable = if scan {
             let boundary = self
@@ -505,57 +584,50 @@ impl Router {
                     .map(|(kind, id)| (task.clone(), *kind, id.clone()))
             })
             .collect();
-        let (keys, parents, next, resource_next, in_flight, through) =
-            tokio::task::spawn_blocking(move || {
-                readers.read(|store| {
-                    let now = now_ms();
-                    let mut keys = Vec::new();
-                    let through = if scan {
-                        let high_water = store.high_water()?;
-                        keys = store.task_controller_keys(now, !wakes.rebuild)?;
-                        keys.extend(store.task_aggregate_work_keys()?);
-                        keys.extend(store.task_result_work_keys(now)?);
-                        // A control may have committed after the barrier. Leave
-                        // its wake pending until the journal has caught up.
-                        (durable && store.pending_task_control(None)?.is_none())
-                            .then_some(high_water)
-                    } else {
-                        None
-                    };
-                    if wakes.rebuild {
-                        keys.extend(store.due_remote_task_keys(now)?);
-                        keys.extend(store.task_replacement_disk_wait_keys()?);
+        let (keys, parents, next, in_flight, through) = tokio::task::spawn_blocking(move || {
+            readers.read(|store| {
+                let now = now_ms();
+                let mut keys = Vec::new();
+                let through = if scan {
+                    let high_water = store.high_water()?;
+                    keys = store.task_controller_keys(now, !wakes.rebuild)?;
+                    keys.extend(store.task_aggregate_work_keys()?);
+                    keys.extend(store.task_result_work_keys(now)?);
+                    // A control may have committed after the barrier. Leave
+                    // its wake pending until the journal has caught up.
+                    (durable && store.pending_task_control(None)?.is_none()).then_some(high_water)
+                } else {
+                    None
+                };
+                if wakes.rebuild {
+                    keys.extend(store.due_remote_task_keys(now)?);
+                    keys.extend(store.task_replacement_disk_wait_keys()?);
+                }
+                // A failed follow-up read is not a failed Runtime operation.
+                for task in wakes.check_intents {
+                    if store.next_task_runtime_intent(&task, now)?.is_some() {
+                        keys.push(task);
                     }
-                    // A failed follow-up read is not a failed Runtime operation.
-                    for task in wakes.check_intents {
-                        if store.next_task_runtime_intent(&task, now)?.is_some() {
-                            keys.push(task);
-                        }
+                }
+                for task in wakes.check_results {
+                    if store.has_task_result_work(&task, now)? {
+                        keys.push(task);
                     }
-                    for task in wakes.check_results {
-                        if store.has_task_result_work(&task, now)? {
-                            keys.push(task);
-                        }
+                }
+                let mut parents = Vec::new();
+                for child in wakes.children {
+                    if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
+                        parents.push(parent);
                     }
-                    let mut parents = Vec::new();
-                    for child in wakes.children {
-                        if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
-                            parents.push(parent);
-                        }
-                    }
-                    let (due, next) =
-                        store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
-                    keys.extend(due);
-                    let resource_next = store
-                        .git_resource_deadline()?
-                        .into_iter()
-                        .chain(store.worktree_observation_deadline()?)
-                        .min();
-                    Ok((keys, parents, next, resource_next, in_flight, through))
-                })
+                }
+                let (due, next) =
+                    store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
+                keys.extend(due);
+                Ok((keys, parents, next, in_flight, through))
             })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
         queue.ready.extend(keys);
         for parent in parents {
             queue.wake(&parent);
@@ -563,7 +635,65 @@ impl Router {
         if let Some(through) = through {
             queue.shared_through = through;
         }
-        Ok((next, resource_next, in_flight))
+        let resource_wakes = self.read_resource_wakes(resource_excluded).await?;
+        Ok((next, resource_wakes, in_flight))
+    }
+
+    /// Discover due resource work outside busy slots. A discovery failure
+    /// with a healthy writer skips this pass and logs; only a faulted
+    /// Store writer fails the controller closed.
+    async fn read_resource_wakes(&self, excluded: &HashSet<String>) -> Result<ResourceWakes> {
+        let idle = ResourceWakes {
+            next: None,
+            git: Vec::new(),
+            worktrees: false,
+        };
+        let git_excluded: Vec<&str> = excluded
+            .iter()
+            .filter_map(|slot| slot.strip_prefix(RESOURCE_GIT_PREFIX))
+            .collect();
+        let exclude = serde_json::to_string(&git_excluded)
+            .map_err(|_| Error::new(ErrorCode::Internal, "resource exclusion cannot encode"))?;
+        let worktrees_idle = !excluded.contains(RESOURCE_WORKTREES_SLOT);
+        let now = now_ms();
+        let discovered = self.inner.store.read(|snapshot| {
+            let heads = snapshot.due_git_resource_heads(now, &exclude, RESOURCE_DISCOVERY_PAGE)?;
+            let git_next = snapshot.git_resource_deadline_excluding(&exclude)?;
+            let worktree_next = if worktrees_idle {
+                snapshot.worktree_observation_deadline()?
+            } else {
+                None
+            };
+            Ok((heads, git_next, worktree_next))
+        });
+        let (heads, git_next, worktree_next) = match discovered {
+            Ok(found) => found,
+            Err(error) => {
+                if self.inner.store.last_write_faulted() {
+                    return Err(error);
+                }
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "resource.discovery_failed",
+                    &[],
+                    Some(&error),
+                );
+                return Ok(idle);
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut git = Vec::new();
+        for head in heads {
+            // One worker per repository; the worker drains that repository.
+            if seen.insert(head.common.clone()) {
+                git.push(head.common);
+            }
+        }
+        Ok(ResourceWakes {
+            next: git_next.into_iter().chain(worktree_next).min(),
+            git,
+            worktrees: worktrees_idle && worktree_next.is_some_and(|at| at <= now),
+        })
     }
 
     async fn run_task_dispatch(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::rpc_latency::StoreChecks as _;
-use crate::workspace_git::branch_retirement::delete_local_branch;
+use crate::workspace_git::branch_retirement::{GitRemovalFailure, delete_local_branch};
 
 pub(super) const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 
@@ -83,15 +83,57 @@ pub(super) fn cleanup_operation_failed(code: &str) -> bool {
 }
 
 impl Router {
-    pub(crate) async fn reconcile_git_resources(&self) -> Result<()> {
-        let Some(row) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.due_git_resource(now_ms()))?
-        else {
-            return Ok(());
-        };
-        let result = if let Some(branch) = &row.branch
+    /// Drain the due ledger rows of one repository. Each row re-selects at
+    /// dispatch and settles or fences itself out of the due set, so the
+    /// drain ends; a row this worker cannot decode is fenced by id while
+    /// the repository's other rows still settle.
+    pub(crate) async fn reconcile_git_repository(&self, common: &str) -> Result<()> {
+        loop {
+            let now = now_ms();
+            let Some((id, raw)) = self
+                .inner
+                .store
+                .read(|snapshot| snapshot.due_git_resource_raw_in(now, common))?
+            else {
+                return Ok(());
+            };
+            let row: eliot_store::GitResource = match serde_json::from_str(&raw) {
+                Ok(row) => row,
+                Err(_) => {
+                    let error =
+                        Error::new(ErrorCode::SourceIntegrity, "Git resource row cannot decode");
+                    self.inner
+                        .store
+                        .defer_git_resource(
+                            &id,
+                            &OwnerWait {
+                                reason: format!(
+                                    "git resource {id} retained ({})",
+                                    error.code.as_str()
+                                ),
+                                next_step:
+                                    "Recheck the frozen Git resource and its owner before removal."
+                                        .into(),
+                                next_at_ms: Some(now.saturating_add(60_000)),
+                                owner_action: None,
+                            },
+                        )
+                        .await?;
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "resource.git_unreadable",
+                        &[("operation", &id), ("repository", common)],
+                        Some(&error),
+                    );
+                    continue;
+                }
+            };
+            self.reconcile_one_git_resource(row).await?;
+        }
+    }
+
+    async fn reconcile_one_git_resource(&self, row: eliot_store::GitResource) -> Result<()> {
+        let removal: std::result::Result<(), GitRemovalFailure> = if let Some(branch) = &row.branch
             && row.state == "planned"
         {
             let git = branch
@@ -106,59 +148,84 @@ impl Router {
                     .await
                 {
                     Ok(()) => return Ok(()),
-                    Err(error) => Err(error),
+                    Err(error) => Err(error.into()),
                 },
-                Err(error) => Err(error),
+                Err(error) => Err(error.into()),
             }
         } else {
             self.remove_git_resource(&row).await
         };
-        let now = now_ms();
-        let wait = result.err().map(|error| OwnerWait {
-            reason: format!(
-                "{} {} retained ({})",
-                row.kind,
-                row.reference,
-                error.code.as_str()
-            ),
-            next_step: match error.code {
-                ErrorCode::BranchAbsent => {
-                    "Recheck for the missing pin at its recorded OID before authorizing cleanup."
-                }
-                ErrorCode::MergeProofUnavailable => {
-                    "Recheck whether the retained commit is reachable from main."
-                }
-                ErrorCode::IdentityChanged => {
-                    "Recheck the published head and endpoint. Preserve foreign tips."
-                }
-                _ => "Recheck the frozen Git resource and its owner before removal.",
+        // Final facts settle the row; conditional facts park without a
+        // clock until their deciding input re-arms them. Only genuinely
+        // transient failures keep a bounded recheck delay.
+        let outcome = match removal {
+            Ok(()) => eliot_store::GitRemovalOutcome::Removed,
+            Err(GitRemovalFailure::ForeignTip(error)) => {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "resource.git_foreign",
+                    &[("operation", &row.id)],
+                    Some(&error),
+                );
+                eliot_store::GitRemovalOutcome::Foreign
             }
-            .into(),
-            next_at_ms: Some(now.saturating_add(
-                if matches!(
-                    error.code,
-                    ErrorCode::MergeProofUnavailable | ErrorCode::NotAllowed
-                ) {
-                    3_600_000
-                } else {
-                    60_000
-                },
-            )),
-            owner_action: None,
-        });
-        if let Some(event) = self
-            .inner
-            .store
-            .settle_git_removal(&row, wait.as_ref())
-            .await?
-        {
+            Err(GitRemovalFailure::Failed(error)) => {
+                let wait_for = |next_at_ms: Option<i64>| {
+                    OwnerWait {
+                    reason: format!(
+                        "{} {} retained ({})",
+                        row.kind,
+                        row.reference,
+                        error.code.as_str()
+                    ),
+                    next_step: match error.code {
+                        ErrorCode::BranchAbsent => {
+                            "Recheck for the missing pin at its recorded OID before authorizing cleanup."
+                        }
+                        ErrorCode::MergeProofUnavailable => {
+                            "Recheck whether the retained commit is reachable from main."
+                        }
+                        ErrorCode::IdentityChanged => {
+                            "Recheck the published head and endpoint. Preserve foreign tips."
+                        }
+                        _ => "Recheck the frozen Git resource and its owner before removal.",
+                    }
+                    .into(),
+                    next_at_ms,
+                    owner_action: None,
+                }
+                };
+                match error.code {
+                    ErrorCode::BranchAbsent if row.removal.is_none() => {
+                        eliot_store::GitRemovalOutcome::Lost
+                    }
+                    ErrorCode::MergeProofUnavailable => eliot_store::GitRemovalOutcome::Retained {
+                        wait: wait_for(None),
+                        parked: Some(eliot_store::GitParkReason::MergeProof),
+                    },
+                    ErrorCode::NotAllowed => eliot_store::GitRemovalOutcome::Retained {
+                        wait: wait_for(None),
+                        parked: Some(eliot_store::GitParkReason::NotAllowed),
+                    },
+                    _ => eliot_store::GitRemovalOutcome::Retained {
+                        wait: wait_for(Some(now_ms().saturating_add(60_000))),
+                        parked: None,
+                    },
+                }
+            }
+        };
+        if let Some(event) = self.inner.store.settle_git_removal(&row, &outcome).await? {
             self.publish_locked(&[event]);
         }
         Ok(())
     }
 
-    async fn remove_git_resource(&self, row: &eliot_store::GitResource) -> Result<()> {
+    async fn remove_git_resource(
+        &self,
+        row: &eliot_store::GitResource,
+    ) -> std::result::Result<(), GitRemovalFailure> {
         use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
+        let failed = GitRemovalFailure::Failed;
         let id = ulid::Ulid::generate().to_string();
         let boot = boot_id()?;
         let root = &self.inner.data_root;
@@ -189,10 +256,10 @@ impl Router {
                 row.armed,
                 row.process.as_ref(),
             )? {
-                return Err(Error::new(
+                return Err(failed(Error::new(
                     ErrorCode::Unknown,
                     "Previous Git sender is still active",
-                ));
+                )));
             }
             task_publication::cleanup(root, old);
         }
@@ -216,11 +283,11 @@ impl Router {
         let result = async {
             let observed = git.remote_tip(&row.reference).await?;
             if observed.as_ref().is_some_and(|oid| oid != &row.oid) {
-                return Err(changed());
+                return Err(GitRemovalFailure::ForeignTip(changed()));
             }
             let closing = row.pr.zip(row.repository_id);
             if row.kind == "pull_request" && closing.is_none() {
-                return Err(changed());
+                return Err(changed().into());
             }
             let read_pr = async || {
                 let gh = github.as_ref().ok_or_else(changed)?;
@@ -238,7 +305,9 @@ impl Router {
             if github.is_some() {
                 match (row.pr, read_pr().await?) {
                     (Some(_), None) => return Ok(()),
-                    (expected, found) if expected != found => return Err(changed()),
+                    (expected, found) if expected != found => {
+                        return Err(GitRemovalFailure::ForeignTip(changed()));
+                    }
                     _ => {}
                 }
             }
@@ -255,7 +324,10 @@ impl Router {
                 )
                 .await?;
                 if protected == head {
-                    return Err(Error::new(ErrorCode::NotAllowed, "Protected remote branch"));
+                    return Err(failed(Error::new(
+                        ErrorCode::NotAllowed,
+                        "Protected remote branch",
+                    )));
                 }
             } else {
                 git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
@@ -288,19 +360,19 @@ impl Router {
                     )
                     .await?;
                 if reply == PushReply::Unsettled {
-                    return Err(Error::new(
+                    return Err(failed(Error::new(
                         ErrorCode::Unknown,
                         "Git sender custody is unsettled",
-                    ));
+                    )));
                 }
                 sending = false;
                 git.remote_tip(&row.reference).await?.is_none()
             };
             if !absent {
-                return Err(Error::new(
+                return Err(failed(Error::new(
                     ErrorCode::RemoteCheckFailed,
                     "Publication removal not confirmed",
-                ));
+                )));
             }
             Ok(())
         }
@@ -315,12 +387,13 @@ impl Router {
         &self,
         row: &eliot_store::GitResource,
         remote: &str,
-    ) -> Result<FrozenGitFetch> {
+    ) -> std::result::Result<FrozenGitFetch, GitRemovalFailure> {
+        // Frozen-vs-live divergence means someone else owns this head now.
         let changed = || {
-            Error::new(
+            GitRemovalFailure::ForeignTip(Error::new(
                 ErrorCode::IdentityChanged,
                 "Remote branch or endpoint moved",
-            )
+            ))
         };
         let artifact = row.branch.as_ref().ok_or_else(changed)?;
         let branch = artifact.git.as_ref().ok_or_else(changed)?;

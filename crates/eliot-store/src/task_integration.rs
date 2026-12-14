@@ -415,7 +415,7 @@ impl Store {
             })?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             let event = integration_event(tx, task, id, "task.integration_origin_restored", now)?;
-            set_publication_result_tx(tx, task, event.seq, None)?;
+            set_publication_result_tx(tx, task, event.seq, None, now)?;
             Ok(vec![event])
         })
     }
@@ -1172,7 +1172,7 @@ fn settle_empty_squash_tx(
         },
     )?;
     apply_task_execution_state_tx(tx, &transition.state, now)?;
-    set_publication_result_tx(tx, task, 0, Some(observed))?;
+    set_publication_result_tx(tx, task, 0, Some(observed), now)?;
     sync_task_wait_tx(tx, task, None, now)?;
     let mut events = vec![integration_event(
         tx,

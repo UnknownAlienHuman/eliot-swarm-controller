@@ -19,9 +19,9 @@ use eliot_core::{
     TaskRevisionChangedParams, TaskRouteWait,
 };
 use eliot_store::{
-    TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
-    TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRevisionOutcome, TaskRuntimeIntent,
-    TaskStopProof,
+    GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer,
+    TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRevisionOutcome,
+    TaskRuntimeIntent, TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;

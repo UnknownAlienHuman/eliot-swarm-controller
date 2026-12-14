@@ -212,7 +212,7 @@ impl Store {
             persist_task_execution_transition_tx(tx, &transition, None, now)?;
             clear_gate_tx(tx, task)?;
             reject_main_step_tx(tx, &step.id, now)?;
-            set_publication_result_tx(tx, task, 0, None)?;
+            set_publication_result_tx(tx, task, 0, None, now)?;
             sync_task_wait_tx(tx, task, None, now)?;
         } else {
             gate.view.state = TaskGateState::Approved;

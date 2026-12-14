@@ -1008,11 +1008,30 @@ pub(crate) fn set_publication_result_tx(
     task: &str,
     ticket: i64,
     merged_oid: Option<&str>,
+    now: i64,
 ) -> Result<()> {
     db!(tx.execute(
         "UPDATE tasks SET queue_ticket=?2,merged_oid=?3 WHERE id=?1",
         params![task, ticket, merged_oid],
     ));
+    // A new merged main OID is the deciding input for merge-proof parks:
+    // re-arm that repository's pins in the same transaction.
+    if merged_oid.is_some() {
+        let common: Option<String> = db!(tx
+            .query_row(
+                "SELECT r.repo_common_dir FROM tasks t
+                 JOIN project_registrations r ON r.id=t.project_id WHERE t.id=?1",
+                [task],
+                |r| r.get(0)
+            )
+            .optional());
+        Store::rearm_parked_git_resources_tx(
+            tx,
+            common.as_deref(),
+            GitParkReason::MergeProof,
+            now,
+        )?;
+    }
     Ok(())
 }
 

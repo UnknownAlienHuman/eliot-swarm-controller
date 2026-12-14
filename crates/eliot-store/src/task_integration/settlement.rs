@@ -253,7 +253,7 @@ pub(super) fn settle_integration_tx(
         } else {
             None
         };
-        set_publication_result_tx(tx, task, ticket, merged)?;
+        set_publication_result_tx(tx, task, ticket, merged, now)?;
     }
     if result == IntegrationTaskOutcome::Rejected {
         set_integration_task_result_tx(tx, task, None)?;

@@ -364,7 +364,36 @@ impl Router {
         // Publication and application share the settings gate. A later
         // save cannot publish or apply a newer level before this one applies.
         drop(publication);
-        if notices_changed || !events.is_empty() {
+        // An automation save can flip automatic cleanup: re-arm the rows it
+        // gates. A failed re-arm leaves them safely parked for the next
+        // save or boot, so it logs instead of failing the saved reply.
+        let mut rearmed = false;
+        if reply.saved
+            && !request.dry_run
+            && request
+                .sections
+                .contains_key(&eliot_core::api::SettingsSection::Automation)
+        {
+            match self
+                .inner
+                .store
+                .rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed)
+                .await
+            {
+                Ok(_) => rearmed = true,
+                Err(error) => {
+                    let policy = self.secret_policy_snapshot();
+                    let error = error.sanitized(&policy);
+                    crate::logging::record(
+                        &policy,
+                        "resource.rearm_failed",
+                        &[("parked", "not_allowed")],
+                        Some(&error),
+                    );
+                }
+            }
+        }
+        if notices_changed || !events.is_empty() || rearmed {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {

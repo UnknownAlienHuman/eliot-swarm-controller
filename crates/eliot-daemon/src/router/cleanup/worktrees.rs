@@ -362,95 +362,112 @@ impl Router {
 
     /// Reconcile disappearance independently of the retention cleanup policy.
     /// The ordinary removal command binds generation and rechecks absence.
+    /// One artifact's failure stays with that artifact: its due instant was
+    /// already fenced by the take, and the remaining page still reconciles.
+    /// Only a faulted Store writer escapes to the controller's fail-closed path.
     pub(crate) async fn reconcile_missing_worktrees(&self) -> Result<()> {
         let artifacts = self.inner.store.take_due_worktrees().await?;
         for artifact in artifacts {
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
-            let Some(workspace) = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.get_workspace(&artifact.agent))?
-            else {
-                continue;
-            };
-            if check_worktree_binding(&artifact, &workspace).is_err() {
-                continue;
-            }
-            if workspace.phase == WorkspacePhase::Unknown {
-                let command = match workspace.outcome.as_ref() {
-                    Some(marker)
-                        if let Some(id) = marker["command_id"].as_str()
-                            && eliot_store::Store::is_no_write_unknown_removal(marker, id) =>
-                    {
-                        self.inner.store.read(|snapshot| snapshot.get_command(id))?
-                    }
-                    _ => None,
-                };
-                if let Some(command) = command.filter(|command| {
-                    command.verb == "worktree.remove"
-                        && command.state == CommandState::Unknown
-                        && command.outcome.as_ref().is_some_and(|outcome| {
-                            eliot_store::Store::is_no_write_unknown_removal(outcome, &command.id)
-                        })
-                }) && self
-                    .inner
-                    .workspaces
-                    .reconcile_no_write_removal(&command, &workspace)
-                    .await?
-                {
-                    self.signal_progress();
+            if let Err(error) = self.reconcile_one_missing_worktree(&artifact).await {
+                if self.inner.store.admission().await.is_write_faulted() {
+                    return Err(error);
                 }
-                continue;
+                let policy = self.secret_policy_snapshot();
+                let error = error.sanitized(&policy);
+                crate::logging::record(
+                    &policy,
+                    "resource.worktree_unreconciled",
+                    &[("artifact", &artifact.id)],
+                    Some(&error),
+                );
             }
-            if artifact.state != "registered"
-                || workspace.phase != WorkspacePhase::Ready
-                || !matches!(
-                    crate::workspace_git::observe_worktree_absence(Path::new(
-                        &workspace.worktree_path
-                    )),
-                    Ok(Some(_))
-                )
-            {
-                continue;
-            }
-            let mut request =
-                SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
-            request.target = Some(workspace.agent);
-            request.expected_generation = Some(workspace.target_generation);
-            request.args = json!({"observe_missing": true});
-            let admission = {
-                let mut store = self.inner.store.admission().await;
-                match self.admit_prepared_submission(
-                    &mut store,
-                    "owner",
-                    PreparedSubmission {
-                        request,
-                        workspace: None,
-                        owner_rules: None,
-                        disk_available: None,
-                    },
-                    SubmissionContext::default(),
-                ) {
-                    Ok(admission) => {
-                        self.publish_locked(&admission.events);
-                        admission
-                    }
-                    Err(error)
-                        if matches!(
-                            error.code.as_str(),
-                            "busy" | "bad_state" | "not_found" | "invalid"
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            self.schedule_admission(&admission);
-            self.signal_progress();
         }
+        Ok(())
+    }
+
+    async fn reconcile_one_missing_worktree(&self, artifact: &ArtifactView) -> Result<()> {
+        let Some(workspace) = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.get_workspace(&artifact.agent))?
+        else {
+            return Ok(());
+        };
+        if check_worktree_binding(artifact, &workspace).is_err() {
+            return Ok(());
+        }
+        if workspace.phase == WorkspacePhase::Unknown {
+            let command = match workspace.outcome.as_ref() {
+                Some(marker)
+                    if let Some(id) = marker["command_id"].as_str()
+                        && eliot_store::Store::is_no_write_unknown_removal(marker, id) =>
+                {
+                    self.inner.store.read(|snapshot| snapshot.get_command(id))?
+                }
+                _ => None,
+            };
+            if let Some(command) = command.filter(|command| {
+                command.verb == "worktree.remove"
+                    && command.state == CommandState::Unknown
+                    && command.outcome.as_ref().is_some_and(|outcome| {
+                        eliot_store::Store::is_no_write_unknown_removal(outcome, &command.id)
+                    })
+            }) && self
+                .inner
+                .workspaces
+                .reconcile_no_write_removal(&command, &workspace)
+                .await?
+            {
+                self.signal_progress();
+            }
+            return Ok(());
+        }
+        if artifact.state != "registered"
+            || workspace.phase != WorkspacePhase::Ready
+            || !matches!(
+                crate::workspace_git::observe_worktree_absence(Path::new(&workspace.worktree_path)),
+                Ok(Some(_))
+            )
+        {
+            return Ok(());
+        }
+        let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
+        request.target = Some(workspace.agent.clone());
+        request.expected_generation = Some(workspace.target_generation);
+        request.args = json!({"observe_missing": true});
+        let admission = {
+            let mut store = self.inner.store.admission().await;
+            match self.admit_prepared_submission(
+                &mut store,
+                "owner",
+                PreparedSubmission {
+                    request,
+                    workspace: None,
+                    owner_rules: None,
+                    disk_available: None,
+                },
+                SubmissionContext::default(),
+            ) {
+                Ok(admission) => {
+                    self.publish_locked(&admission.events);
+                    admission
+                }
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "busy" | "bad_state" | "not_found" | "invalid"
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        self.schedule_admission(&admission);
+        self.signal_progress();
         Ok(())
     }
 

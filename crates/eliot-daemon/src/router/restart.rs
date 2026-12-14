@@ -582,6 +582,9 @@ impl Router {
             ));
         }
         self.publish_locked(&restart_events);
+        // Reopening after quiesce re-arms the removal rows it parked. The
+        // re-arm runs after the guards below drop: it needs the writer.
+        let mut rearm_parked = false;
         if admission.is_new {
             match action {
                 ShutdownMode::PrepareRestart => {
@@ -599,6 +602,7 @@ impl Router {
                     self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
                     self.signal_launch_wake();
                     self.spawn_update_stop_recovery(request.restart_id);
+                    rearm_parked = true;
                 }
                 ShutdownMode::Restart => {
                     // A definite pre-seal failure leaves native intake live.
@@ -616,41 +620,101 @@ impl Router {
                 _ => unreachable!("ordinary shutdown handled separately"),
             }
         }
+        // The guards above are not Send: re-arm detached. The task signals
+        // after the re-arm lands, so discovery re-reads past it. A failed
+        // re-arm leaves the rows parked for the next save or boot.
+        if rearm_parked {
+            let router = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = router
+                    .inner
+                    .store
+                    .rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed)
+                    .await
+                {
+                    let policy = router.secret_policy_snapshot();
+                    let error = error.sanitized(&policy);
+                    crate::logging::record(
+                        &policy,
+                        "resource.rearm_failed",
+                        &[("parked", "not_allowed")],
+                        Some(&error),
+                    );
+                }
+                router.signal_progress();
+            });
+        }
         self.signal_progress();
         RpcReply::from_stored(admission.result)
     }
 
     async fn expire_restart_lease(&self, id: &str, mut expires: tokio::time::Instant) {
+        enum ExpiryStep {
+            Return,
+            Wait(tokio::time::Instant),
+            Expired(Option<Error>),
+        }
         loop {
             tokio::time::sleep_until(expires).await;
-            let (mut store, mode_change) = self.inner.store.mode_change().await;
-            let mut current = self.inner.restart_lease.lock_recover();
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_QUIESCE {
-                return;
-            }
-            let Some(lease) = current.as_ref().filter(|lease| lease.id == id) else {
-                return;
-            };
-            if lease.active(tokio::time::Instant::now()) {
-                expires = lease.expires;
-                continue;
-            }
-            let unpark_error = if lease.lossless {
-                match store.expire_parked_restart(id, now_ms()) {
-                    Ok(change) => {
-                        self.publish_locked(&change.events);
-                        change.value
+            // The lease and admission guards never cross an await: the
+            // guarded section computes one step and drops them first.
+            let step = {
+                let (mut store, mode_change) = self.inner.store.mode_change().await;
+                let mut current = self.inner.restart_lease.lock_recover();
+                let step = if self.inner.mode.load(Ordering::SeqCst) != MODE_QUIESCE {
+                    ExpiryStep::Return
+                } else if let Some(lease) = current.as_ref().filter(|lease| lease.id == id) {
+                    if lease.active(tokio::time::Instant::now()) {
+                        ExpiryStep::Wait(lease.expires)
+                    } else {
+                        let unpark_error = if lease.lossless {
+                            match store.expire_parked_restart(id, now_ms()) {
+                                Ok(change) => {
+                                    self.publish_locked(&change.events);
+                                    change.value
+                                }
+                                Err(error) => Some(error),
+                            }
+                        } else {
+                            None
+                        };
+                        *current = None;
+                        self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
+                        ExpiryStep::Expired(unpark_error)
                     }
-                    Err(error) => Some(error),
-                }
-            } else {
-                None
+                } else {
+                    ExpiryStep::Return
+                };
+                drop(current);
+                drop(store);
+                drop(mode_change);
+                step
             };
-            *current = None;
-            self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
-            drop(current);
-            drop(store);
-            drop(mode_change);
+            let unpark_error = match step {
+                ExpiryStep::Return => return,
+                ExpiryStep::Wait(next) => {
+                    expires = next;
+                    continue;
+                }
+                ExpiryStep::Expired(unpark_error) => unpark_error,
+            };
+            // The expired lease restores open mode: re-arm the rows quiesce
+            // parked. A failed re-arm only logs; they stay parked.
+            if let Err(error) = self
+                .inner
+                .store
+                .rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed)
+                .await
+            {
+                let policy = self.secret_policy_snapshot();
+                let error = error.sanitized(&policy);
+                crate::logging::record(
+                    &policy,
+                    "resource.rearm_failed",
+                    &[("parked", "not_allowed")],
+                    Some(&error),
+                );
+            }
             self.signal_launch_wake();
             self.signal_progress();
             if let Some(error) = unpark_error {
