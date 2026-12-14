@@ -64,6 +64,7 @@ pub(super) struct RouterInner {
     pub(super) restart_lease: Arc<Mutex<Option<RestartLease>>>,
     pub(super) restart_writes: RwLock<()>,
     pub(super) shutdown_ready: AtomicBool,
+    custody_wake: tokio::sync::Notify,
     pub(super) progress: watch::Sender<u64>,
     pub(super) operation_cancellation: watch::Sender<bool>,
     pub(super) inference_ops: AsyncMutex<()>,
@@ -227,6 +228,7 @@ impl Router {
                 restart_lease: Arc::default(),
                 restart_writes: RwLock::new(()),
                 shutdown_ready: AtomicBool::new(false),
+                custody_wake: tokio::sync::Notify::new(),
                 progress,
                 operation_cancellation,
                 inference_ops: AsyncMutex::new(()),
@@ -240,6 +242,10 @@ impl Router {
             }),
         };
         Ok((router, workspaces))
+    }
+
+    pub(crate) fn custody_wake(&self) -> &tokio::sync::Notify {
+        &self.inner.custody_wake
     }
 
     pub(crate) fn progress_receiver(&self) -> watch::Receiver<u64> {

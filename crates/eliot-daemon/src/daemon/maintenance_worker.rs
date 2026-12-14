@@ -522,5 +522,8 @@ async fn run_retention(
         )
         .await
         .ok();
+        // Retention can change the process inventory without a process event.
+        // Also re-arm failed reads and waits when no handle could be pinned.
+        router.custody_wake().notify_one();
     }
 }

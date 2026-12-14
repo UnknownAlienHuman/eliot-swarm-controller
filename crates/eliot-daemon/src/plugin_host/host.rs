@@ -37,12 +37,12 @@ use actor::run_agent_inner;
 use dispatch::*;
 use environment::*;
 use instance_dir::*;
-#[cfg(target_os = "linux")]
-use launch::is_retained_runtime;
 use process_exit::*;
 use protocol::*;
 use recovery::*;
 use runtime_call::{RuntimeEffect, read_runtime_start};
+#[cfg(any(windows, target_os = "linux"))]
+use runtime_retirement::RecordedStop;
 use source_gaps::*;
 use source_intake::serve_plugin_requests;
 use source_reader::*;

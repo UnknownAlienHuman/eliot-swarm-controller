@@ -1,10 +1,5 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
-pub(super) fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {
-    Ok(runtime_platform::is_retained_runtime(identity))
-}
-
 pub(super) enum StartingPlugin {
     Owned(OwnedChild),
     #[cfg(windows)]
@@ -216,7 +211,7 @@ impl PluginHost {
             scope,
             Some(&eliot_core::api::OwnerWait {
                 reason: format!("{owner}: {cause} for Runtime PID {} (birth {}).", identity.pid, identity.start_time),
-                next_step: "Swarm automatically retries the exit check on progress and blocks replacement until it confirms family exit and drains the retained source.".to_owned(),
+                next_step: "Swarm rechecks on process exit or a custody change and blocks replacement until it confirms family exit and drains the retained source.".to_owned(),
                 next_at_ms: None,
                 owner_action: owner_action.map(str::to_owned),
             }),
@@ -234,133 +229,114 @@ impl PluginHost {
         identity: &ProcessIdentity,
         #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
     ) -> Result<()> {
-        let result = self
-            .stop_retained_runtime(
-                namespace,
-                key,
-                generation,
-                identity,
-                #[cfg(windows)]
-                scope,
-                #[cfg(windows)]
-                original_task_start,
-            )
-            .await;
-        if let Err(error) = &result {
-            self.report_runtime_custody(scope, identity, error).await?;
-        }
-        result
-    }
+        let result = async {
+            {
+                let store = self.state.store.lock().await;
+                crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
+            }
+            #[cfg(windows)]
+            {
+                use eliot_plugin::peer::journal::Binding;
 
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(super) async fn stop_retained_runtime(
-        &self,
-        namespace: &str,
-        key: &str,
-        generation: i64,
-        identity: &ProcessIdentity,
-        #[cfg(windows)] scope: &ExecutionScope,
-        #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
-    ) -> Result<()> {
-        {
-            let store = self.state.store.lock().await;
-            crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
-        }
-        #[cfg(windows)]
-        {
-            use eliot_plugin::peer::journal::Binding;
-
-            let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
-            let attached = self.state.agent_custodies.detached_runtime(&job, identity);
-            let legacy_bootstrap = async {
-                let binding = match scope {
-                    ExecutionScope::AgentGeneration {
-                        agent_id,
+                let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
+                let attached = self.state.agent_custodies.detached_runtime(&job, identity);
+                let legacy_bootstrap = async {
+                    let binding = match scope {
+                        ExecutionScope::AgentGeneration {
+                            agent_id,
+                            generation,
+                        } => self
+                            .state
+                            .store
+                            .lock()
+                            .await
+                            .generation_start_command(agent_id, *generation)?
+                            .map(|start| Binding {
+                                scope: scope.clone(),
+                                start_op_id: start.id,
+                                start_rev: None,
+                            }),
+                        ExecutionScope::TaskAttempt { .. } => {
+                            original_task_start.map(Binding::from)
+                        }
+                    }
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::ProcessCustodyUnrecorded,
+                            "Legacy Runtime stop requires its original start binding",
+                        )
+                    })?;
+                    if binding.scope != *scope {
+                        return Err(Error::new(
+                            ErrorCode::ScopeMismatch,
+                            "Legacy Runtime stop named another execution scope",
+                        ));
+                    }
+                    self.runtime_bootstrap(
+                        binding,
+                        namespace,
+                        key,
                         generation,
-                    } => self
+                        identity.host_boot_id.clone(),
+                    )
+                };
+                runtime_platform::terminate_retained(
+                    identity,
+                    &job,
+                    attached,
+                    legacy_bootstrap,
+                    Instant::now() + STOP_GRACE + STOP_GRACE,
+                )
+                .await?;
+                if let ExecutionScope::AgentGeneration { agent_id, .. } = scope {
+                    let (processes, processes_truncated) = self
                         .state
                         .store
                         .lock()
                         .await
-                        .generation_start_command(agent_id, *generation)?
-                        .map(|start| Binding {
-                            scope: scope.clone(),
-                            start_op_id: start.id,
-                            start_rev: None,
-                        }),
-                    ExecutionScope::TaskAttempt { .. } => original_task_start.map(Binding::from),
+                        .recorded_custody_processes(agent_id, generation)?;
+                    let retained = eliot_store::RetainedGeneration {
+                        agent: agent_id.clone(),
+                        generation,
+                        custody_namespace: Some(namespace.to_owned()),
+                        processes,
+                        processes_truncated,
+                    };
+                    if let crate::platform::RestartCustody::Retained { missing } =
+                        crate::platform::restart_custody(&retained)?
+                    {
+                        return Err(Error::new(
+                            ErrorCode::ProcessCustodyUnproven,
+                            format!("Windows Runtime family exit is unproven ({missing})"),
+                        ));
+                    }
                 }
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ProcessCustodyUnrecorded,
-                        "Legacy Runtime stop requires its original start binding",
-                    )
-                })?;
-                if binding.scope != *scope {
-                    return Err(Error::new(
-                        ErrorCode::ScopeMismatch,
-                        "Legacy Runtime stop named another execution scope",
-                    ));
-                }
-                self.runtime_bootstrap(
-                    binding,
-                    namespace,
-                    key,
-                    generation,
-                    identity.host_boot_id.clone(),
-                )
-            };
-            runtime_platform::terminate_retained(
-                identity,
-                &job,
-                attached,
-                legacy_bootstrap,
-                Instant::now() + STOP_GRACE + STOP_GRACE,
-            )
-            .await?;
-            if let ExecutionScope::AgentGeneration { agent_id, .. } = scope {
-                let (processes, processes_truncated) = self
-                    .state
-                    .store
-                    .lock()
-                    .await
-                    .recorded_custody_processes(agent_id, generation)?;
-                let retained = eliot_store::RetainedGeneration {
-                    agent: agent_id.clone(),
-                    generation,
-                    custody_namespace: Some(namespace.to_owned()),
-                    processes,
-                    processes_truncated,
-                };
-                if let crate::platform::RestartCustody::Retained { missing } =
-                    crate::platform::restart_custody(&retained)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::ProcessCustodyUnproven,
-                        format!("Windows Runtime family exit is unproven ({missing})"),
-                    ));
-                }
+                Ok(())
             }
-            Ok(())
+            #[cfg(target_os = "linux")]
+            {
+                let _ = (key, generation);
+                if runtime_platform::namespace_ended(identity)? {
+                    return Ok(());
+                }
+                // A live sibling can be signalled by pinned birth. Its
+                // escaped descendants cannot be ruled out in this image.
+                match runtime_platform::DetachedProcess::open(identity.clone()) {
+                    Ok(process) => process.terminate()?,
+                    Err(error) if error.code == ErrorCode::ProcessGone => {}
+                    Err(error) => return Err(error),
+                }
+                Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Runtime custody stays reserved until its old PID namespace exits",
+                ))
+            }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = (key, generation);
-            if runtime_platform::namespace_ended(identity)? {
-                return Ok(());
-            }
-            // A live sibling can be signalled by pinned birth. Its
-            // escaped descendants cannot be ruled out in this image.
-            match runtime_platform::DetachedProcess::open(identity.clone()) {
-                Ok(process) => process.terminate()?,
-                Err(error) if error.code == ErrorCode::ProcessGone => {}
-                Err(error) => return Err(error),
-            }
-            Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Runtime custody stays reserved until its old PID namespace exits",
-            ))
+        .await;
+        if let Err(error) = &result {
+            self.report_runtime_custody(scope, identity, error).await?;
         }
+        result
     }
 
     #[expect(

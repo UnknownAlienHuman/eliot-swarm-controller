@@ -1027,7 +1027,7 @@ async fn spawn_workers(
             owner_router.recover_owner_batches().await;
         }
     });
-    // Finish boot evidence before retrying retained generations so each
+    // Finish boot evidence before following custody changes so each
     // pass sees durable outcomes.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
@@ -1073,9 +1073,7 @@ async fn spawn_workers(
             );
         }
         restart_ready.send_replace(true);
-        if report.retained > 0 || retry_resume {
-            restart_recovery::recheck(capacity, retry_resume).await;
-        }
+        restart_recovery::follow(capacity, report, retry_resume).await;
     });
     let operations_router = router.clone();
     let operations_root = data_dir.path().to_path_buf();

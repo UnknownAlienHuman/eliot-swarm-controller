@@ -416,25 +416,10 @@ impl PluginHost {
             )?;
             snapshot
         };
-        if self.detached_runtime_enabled(&agent.harness)
-            && let Some(identity) = self.agent_plugin_identity(agent).await?
-        {
-            let key = AgentKey {
-                id: agent.id.clone(),
-                generation: agent.generation,
-            };
-            let namespace = snapshot
-                .retained
-                .custody_namespace
-                .as_deref()
-                .unwrap_or_default();
-            self.terminate_detached_runtime(
-                &key.execution_scope(),
-                namespace,
-                &key.id,
-                key.generation,
-                &identity,
-                None,
+        if let Some(namespace) = snapshot.retained.custody_namespace.as_ref() {
+            self.stop_recorded_agent_runtime(
+                agent,
+                RecordedStop::RootOnly(Some(namespace.clone())),
             )
             .await?;
         }
@@ -557,43 +542,27 @@ impl PluginHost {
             .monitoring
             .close_exited_generation_job(agent)
             .await?;
-        if !already_exited {
-            if self.detached_runtime_enabled(&agent.harness)
-                && let Some(identity) = self.agent_plugin_identity(agent).await?
-            {
-                let scope = ExecutionScope::AgentGeneration {
-                    agent_id: agent.id.clone(),
-                    generation: agent.generation,
-                };
-                self.terminate_detached_runtime(
-                    &scope,
-                    &namespace,
-                    &agent.id,
-                    agent.generation,
-                    &identity,
-                    None,
+        if !already_exited
+            && !self
+                .stop_recorded_agent_runtime(agent, RecordedStop::RootOnly(Some(namespace.clone())))
+                .await?
+        {
+            let name = crate::platform::custody::agent_custody_name(
+                &namespace,
+                &agent.id,
+                agent.generation,
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::platform::windows::terminate_named_generation_job(&name)
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unknown, "force-stop Job termination task failed"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "force-stop could not verify an empty generation Job",
                 )
-                .await?;
-            } else {
-                let name = crate::platform::custody::agent_custody_name(
-                    &namespace,
-                    &agent.id,
-                    agent.generation,
-                );
-                tokio::task::spawn_blocking(move || {
-                    crate::platform::windows::terminate_named_generation_job(&name)
-                })
-                .await
-                .map_err(|_| {
-                    Error::new(ErrorCode::Unknown, "force-stop Job termination task failed")
-                })?
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "force-stop could not verify an empty generation Job",
-                    )
-                })?;
-            }
+            })?;
         }
         wait_for_stop_exit_proof(&Arc::downgrade(&self.state), agent, until).await?;
         let mut outcome = json!({

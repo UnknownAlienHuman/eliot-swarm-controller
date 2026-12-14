@@ -594,6 +594,33 @@ impl LocalPeer {
     }
 }
 
+/// A wait is only a wake hint. Never keep the Runtime's Job open across await.
+pub(crate) async fn wait_restart_exit(
+    generation: &eliot_store::RetainedGeneration,
+    missing: &str,
+) -> Result<bool> {
+    for record in &generation.processes {
+        if let Some(process) = pin_process(&record.identity) {
+            runtime::wait_process(Arc::new(Mutex::new(process.handle))).await?;
+            return Ok(true);
+        }
+    }
+    if missing == "windows_process_live" {
+        // Exit raced registration, or the snapshot saw an inaccessible process.
+        return Ok(!super::custody::windows_recorded_process_live(generation)?);
+    }
+    if missing != "windows_job_live" {
+        return Ok(false);
+    }
+    let Some(namespace) = &generation.custody_namespace else {
+        return Ok(false);
+    };
+    let name =
+        super::custody::agent_custody_name(namespace, &generation.agent, generation.generation);
+    JobMembership::runtime(name.clone()).wait_empty().await?;
+    Ok(!named_job_exists(&name)?)
+}
+
 pub(crate) struct JobMembership(JobQuery);
 
 enum JobQuery {

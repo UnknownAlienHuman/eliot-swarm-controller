@@ -282,15 +282,13 @@ impl Router {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) async fn reap_refused_runtime(
+    pub(crate) async fn drain_retired_runtime(
         &self,
         generation: &eliot_store::RetainedGeneration,
-        exit_proven: bool,
-        allow_stop: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.inner
             .plugin_host
-            .reap_refused_runtime(generation, exit_proven, allow_stop)
+            .drain_retired_runtime(&generation.agent, generation.generation)
             .await
     }
 

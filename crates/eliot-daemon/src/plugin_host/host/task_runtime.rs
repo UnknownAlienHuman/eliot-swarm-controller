@@ -1591,7 +1591,7 @@ impl PluginHost {
             identity.host_boot_id.clone(),
         )?;
         #[cfg(target_os = "linux")]
-        if !super::is_retained_runtime(&identity)? {
+        if !super::runtime_platform::is_retained_runtime(&identity) {
             return Ok(None);
         }
         #[cfg(windows)]
@@ -1700,7 +1700,7 @@ impl PluginHost {
         #[cfg(windows)]
         let detached = self.detached_runtime_enabled(&intent.attempt.route_binding.harness);
         #[cfg(target_os = "linux")]
-        let detached = !matches!(super::is_retained_runtime(identity), Ok(false));
+        let detached = super::runtime_platform::is_retained_runtime(identity);
         #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
             && error.code != ErrorCode::ProcessCustodyForeign
@@ -1879,7 +1879,7 @@ impl PluginHost {
         self.require_local_task_custody(namespace).await?;
         let owner = scope.execution_scope();
         #[cfg(target_os = "linux")]
-        let detached = super::is_retained_runtime(identity)?;
+        let detached = super::runtime_platform::is_retained_runtime(identity);
         #[cfg(not(target_os = "linux"))]
         let detached = false;
         #[cfg(target_os = "linux")]

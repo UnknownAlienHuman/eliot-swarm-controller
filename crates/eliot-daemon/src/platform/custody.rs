@@ -1337,7 +1337,9 @@ pub(crate) fn recheck_failed_job(generation: &eliot_store::RetainedGeneration) -
 }
 
 #[cfg(windows)]
-fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
+pub(super) fn windows_recorded_process_live(
+    generation: &eliot_store::RetainedGeneration,
+) -> Result<bool> {
     let identities: Vec<_> = generation
         .processes
         .iter()

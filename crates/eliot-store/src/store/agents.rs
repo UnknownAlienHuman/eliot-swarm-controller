@@ -747,6 +747,26 @@ impl Store {
 }
 
 impl Store {
+    /// Fence adoption before the external stop. A crash before recover_on_restart
+    /// leaves the same generation and recorded custody, but no attachment token.
+    pub fn fence_refused_runtime(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        namespace: &str,
+    ) -> Result<bool> {
+        self.ensure_writer_healthy()?;
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE agents SET token = NULL WHERE id = ?1 AND generation = ?2
+             AND observe_only = 0 AND custody_namespace = ?3 AND capacity_generation = generation",
+                params![parse_agent_id(agent)?, generation, namespace],
+            )
+            .map_err(sql_error!())?;
+        Ok(changed == 1)
+    }
+
     /// Keep only the live generations whose authenticated Runtime readback
     /// still matches the committed start and process identities. Settle the
     /// other generations through the existing restart recovery path.
@@ -970,7 +990,7 @@ impl Store {
             {
                 let wait = core::api::OwnerWait {
                     reason: format!("Runtime adoption refused. {reason}."),
-                    next_step: "Swarm will verify the old process family exited before resuming or releasing its custody.".to_owned(),
+                    next_step: "Swarm rechecks on process exit, custody changes, maintenance or daemon restart before releasing capacity.".to_owned(),
                     next_at_ms: None,
                     owner_action: None,
                 };

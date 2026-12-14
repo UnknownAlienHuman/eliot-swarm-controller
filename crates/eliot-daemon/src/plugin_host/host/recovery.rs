@@ -254,8 +254,6 @@ impl PluginHost {
         let mut attachments = Vec::new();
         #[cfg(any(windows, target_os = "linux"))]
         let mut readbacks = Vec::new();
-        #[cfg(any(windows, target_os = "linux"))]
-        let mut retired_exited = 0usize;
         #[cfg(not(any(windows, target_os = "linux")))]
         let readbacks = [];
         loop {
@@ -273,15 +271,17 @@ impl PluginHost {
                 if agent.observe_only || agent.generation == 0 {
                     continue;
                 }
+                // Restart custody owns the final replay for these producers.
+                // Replaying a closed source as live can reject a pending tail.
                 #[cfg(any(windows, target_os = "linux"))]
-                if self.has_refused_runtime_retirement(&agent)? {
-                    readbacks.push(eliot_store::AgentRuntimeReadback {
-                        agent: agent.id,
-                        generation: agent.generation,
-                        outcome: eliot_store::RuntimeReadback::Refused(
-                            "The retained Runtime is pending retirement",
-                        ),
-                    });
+                if matches!(agent.state, AgentState::Lost | AgentState::Stopped)
+                    && self
+                        .state
+                        .store
+                        .lock()
+                        .await
+                        .holds_generation_capacity(&agent.id, agent.generation)?
+                {
                     continue;
                 }
                 let source = replay_agent_source(
@@ -317,10 +317,10 @@ impl PluginHost {
                             proof
                         }
                         Err(error) => {
-                            let retired = self.retire_refused_agent(&agent).await;
-                            if error.code == ErrorCode::ProcessGone && matches!(retired, Ok(true)) {
-                                retired_exited += 1;
-                            } else {
+                            let retired = self
+                                .stop_recorded_agent_runtime(&agent, RecordedStop::Refused)
+                                .await?;
+                            if error.code != ErrorCode::ProcessGone || !retired {
                                 crate::logging::record(
                                     &SecretPolicy::new(self.state.secrets.lock_recover().iter()),
                                     "daemon.runtime_adoption_refused",
@@ -331,7 +331,6 @@ impl PluginHost {
                                     Some(&error),
                                 );
                             }
-                            retired?;
                             let reason = match error.code {
                                 ErrorCode::ProcessGone => "The recorded Runtime already exited",
                                 ErrorCode::ProcessCustodyUnrecorded => {
@@ -372,15 +371,6 @@ impl PluginHost {
             .await
             .recover_on_restart(&readbacks, now_ms())?;
         #[cfg(any(windows, target_os = "linux"))]
-        if retired_exited > 0 {
-            crate::logging::record(
-                &SecretPolicy::default(),
-                "daemon.runtime_adoption_exited",
-                &[("suppressed_refusals", &retired_exited.to_string())],
-                None,
-            );
-        }
-        #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {
                 event.kind == "agent.runtime_adopted"
@@ -389,46 +379,11 @@ impl PluginHost {
             }) {
                 self.install_adopted_agent(attachment).await?;
             } else {
-                self.retire_refused_agent(&attachment.agent).await?;
+                self.stop_recorded_agent_runtime(&attachment.agent, RecordedStop::Refused)
+                    .await?;
             }
         }
         Ok(events)
-    }
-
-    #[cfg(windows)]
-    pub(super) async fn stop_recorded_agent_runtime(
-        &self,
-        agent: &Agent,
-    ) -> Result<Option<ProcessIdentity>> {
-        if !self.detached_runtime_enabled(&agent.harness) {
-            return Ok(None);
-        }
-        let namespace = {
-            let store = self.state.store.lock().await;
-            let Some(namespace) = store.process_custody_namespace(&agent.id, agent.generation)?
-            else {
-                return Ok(None);
-            };
-            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
-            namespace
-        };
-        let Some(identity) = self.agent_plugin_identity(agent).await? else {
-            return Ok(None);
-        };
-        let key = AgentKey {
-            id: agent.id.clone(),
-            generation: agent.generation,
-        };
-        self.terminate_detached_runtime(
-            &key.execution_scope(),
-            &namespace,
-            &key.id,
-            key.generation,
-            &identity,
-            None,
-        )
-        .await?;
-        Ok(Some(identity))
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -463,7 +418,7 @@ impl PluginHost {
                     #[cfg(target_os = "linux")]
                     let runtime = [&previous, &record.identity]
                         .into_iter()
-                        .find(|item| !matches!(is_retained_runtime(item), Ok(false)));
+                        .find(|item| runtime_platform::is_retained_runtime(item));
                     if let Some(identity) = runtime {
                         let scope = ExecutionScope::AgentGeneration {
                             agent_id: agent.id.clone(),
@@ -537,7 +492,7 @@ impl PluginHost {
             identity.host_boot_id.clone(),
         )?;
         #[cfg(target_os = "linux")]
-        if !is_retained_runtime(&identity)? {
+        if !runtime_platform::is_retained_runtime(&identity) {
             return Err(missing());
         }
         #[cfg(windows)]

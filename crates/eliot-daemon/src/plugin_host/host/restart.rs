@@ -73,7 +73,8 @@ impl PluginHost {
                 && !agent.observe_only
                 && agent.generation == key.generation
             {
-                self.stop_recorded_agent_runtime(&agent).await?;
+                self.stop_recorded_agent_runtime(&agent, RecordedStop::RootOnly(None))
+                    .await?;
             }
             Ok(())
         };
@@ -97,21 +98,12 @@ impl PluginHost {
 
     #[cfg(windows)]
     async fn force_detached_agent(&self, key: &AgentKey, agent: &Agent) -> Result<()> {
-        let Some(identity) = self.stop_recorded_agent_runtime(agent).await? else {
+        if !self
+            .stop_recorded_agent_runtime(agent, RecordedStop::Detached)
+            .await?
+        {
             return Ok(());
-        };
-        let replay = replay_agent_source(
-            &self.state,
-            &key.id,
-            key.generation,
-            AgentSourceReplay::ProducerExited,
-        )
-        .await;
-        if let Err(error) = &replay {
-            self.report_runtime_custody(&key.execution_scope(), &identity, error)
-                .await?;
         }
-        replay?;
         let mut store = self.state.store.lock().await;
         let events = store.mark_lost_with_exit(
             &key.id,

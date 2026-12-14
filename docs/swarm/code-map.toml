@@ -2061,7 +2061,7 @@ path = "crates/eliot-daemon/src/daemon/restart_recovery.rs"
 fate = "keep"
 stage = 6
 target = "daemon.md"
-take = "Keep startup reconciliation and the delayed recheck loop in daemon recovery."
+take = "Reconcile retained generations at startup and on process exits and committed custody changes."
 why = "Daemon startup sequences custody probes, Runtime retirement, committed event publication and Agent resume."
 src = "checked"
 
@@ -2545,7 +2545,7 @@ path = "crates/eliot-daemon/src/plugin_host/host/runtime_retirement.rs"
 fate = "keep"
 stage = 6
 target = "runtime.md"
-take = "Persist and recheck exact refused Runtime retirement until confirmed exit and journal settlement."
+take = "Fence refused Runtime adoption in Store, stop the exact process and drain its journal after family exit."
 why = "Retains refused detached Runtime retirement across daemon restarts and settles it through the existing generation custody recheck."
 src = "checked"
 
@@ -2649,7 +2649,7 @@ target = "daemon.md"
 take = "Keep restart custody probes and retained-generation capacity settlement together."
 why = "The daemon recovery passes use the same custody and Store operations before releasing a reservation."
 src = "checked"
-edits = [{ stage = 6, what = "Change startup reconciliation and delayed rechecks to adopt live, exact-scope Runtime identities. Use old retained-generation exit proof for legacy records and keep unknown custody reserved.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:12", "crates/eliot-daemon/src/daemon/restart_recovery.rs:41", "crates/eliot-daemon/src/daemon/restart_recovery.rs:93", "crates/eliot-daemon/src/daemon/restart_recovery.rs:142"] }, { stage = 9, what = "Use committed capacity facts for restart reconciliation and submit its state changes through the writer.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:27", "crates/eliot-daemon/src/daemon/restart_recovery.rs:45"], symbols = ["restart_capacity::commit", "reconcile_pass"] }]
+edits = [{ stage = 6, what = "Change startup reconciliation and custody readback to adopt live, exact-scope Runtime identities. Use old retained-generation exit proof for legacy records and keep unknown custody reserved.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:13", "crates/eliot-daemon/src/daemon/restart_recovery.rs:31", "crates/eliot-daemon/src/daemon/restart_recovery.rs:57", "crates/eliot-daemon/src/daemon/restart_recovery.rs:135"] }, { stage = 9, what = "Use committed capacity facts for restart reconciliation and submit its state changes through the writer.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:30", "crates/eliot-daemon/src/daemon/restart_recovery.rs:162"], symbols = ["restart_capacity::commit", "restart_recovery::reconcile"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router.rs"

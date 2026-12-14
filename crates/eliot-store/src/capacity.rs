@@ -940,6 +940,13 @@ impl Store {
         Ok(Some(namespace))
     }
 
+    pub fn holds_generation_capacity(&self, agent: &str, generation: i64) -> Result<bool> {
+        Ok(
+            reservation_generation_tx(&self.connection, parse_agent_id(agent)?)?
+                == Some(generation),
+        )
+    }
+
     /// One page, ordered by Agent, of lost or stopped generations that still
     /// hold their reservation (a forced stop records no `session.ended`). Call it
     /// at startup before any new generation can start.
@@ -1271,13 +1278,14 @@ impl Store {
             .map_err(sql_error!())?;
             source_state::close_os(&tx, now, agent_num, generation).map_err(sql_error!())?;
             let mut events = Vec::new();
+            // A pending Resume transfers the slot, but also ends this wait.
+            coordination::sync_owner_wait_tx(
+                &tx,
+                &format!("runtime-adoption:agent:{agent}:{generation}"),
+                None,
+                now,
+            )?;
             if release_proven_generation_tx(&tx, agent_num, generation)? {
-                coordination::sync_owner_wait_tx(
-                    &tx,
-                    &format!("runtime-adoption:agent:{agent}:{generation}"),
-                    None,
-                    now,
-                )?;
                 let custody = if orphan_possible { "degraded" } else { "exact" };
                 events.push(generation_release_event_tx(
                     &tx,
@@ -1321,6 +1329,33 @@ impl Store {
                 .map_err(sql_error!())?;
             if reservation_generation_tx(&tx, agent_num)? != Some(generation) {
                 return Ok(Vec::new());
+            }
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT json_extract(data,'$.missing') FROM events
+                 WHERE agent=?1 AND generation=?2 AND source='daemon' AND kind='capacity.retained'
+                 ORDER BY seq DESC LIMIT 1",
+                    params![agent_num, generation],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            let subject = format!("runtime-adoption:agent:{agent}:{generation}");
+            if coordination::owner_wait_delivery_on(&tx, &subject)?.is_none() {
+                let wait = core::api::OwnerWait {
+                    reason: format!(
+                        "{agent} generation {generation} retains capacity because {}.",
+                        core::reason_words(missing)
+                    ),
+                    next_step: "Swarm rechecks on process exit, custody changes, maintenance or daemon restart."
+                        .to_owned(),
+                    next_at_ms: None,
+                    owner_action: None,
+                };
+                coordination::sync_owner_wait_tx(&tx, &subject, Some(&wait), now)?;
+            }
+            if previous.as_deref() == Some(missing) {
+                return commit_transaction(tx, &self.write_faulted).map(|()| Vec::new());
             }
             let event = insert_daemon_event(
                 &tx,

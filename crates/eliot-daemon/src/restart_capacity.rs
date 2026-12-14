@@ -14,24 +14,23 @@ pub(crate) async fn probe_custody(
     store: &StoreHandle,
     generation: Arc<RetainedGeneration>,
 ) -> Result<RestartCustody> {
-    #[cfg(windows)]
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = store;
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(namespace) = generation.custody_namespace.as_deref() {
         let store = store.lock().await;
         crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
     }
-    #[cfg(not(windows))]
-    let _ = store;
     tokio::task::spawn_blocking(move || restart_custody(&generation))
         .await
         .map_err(|error| crate::maintenance::maintenance_join_error("restart custody", &error))?
 }
 
-/// Release proven-closed capacity or record the reason for first-pass retention.
+/// Release proven-closed capacity or record a change in the missing proof.
 pub(crate) fn commit(
     store: &mut eliot_store::Store,
     generation: &RetainedGeneration,
     custody: RestartCustody,
-    first_pass: bool,
 ) -> Result<Vec<Event>> {
     let now = now_ms();
     match custody {
@@ -45,13 +44,11 @@ pub(crate) fn commit(
             orphan_possible,
             now,
         ),
-        RestartCustody::Retained { missing } if first_pass => store
-            .record_restart_capacity_retained(
-                &generation.agent,
-                generation.generation,
-                missing,
-                now,
-            ),
-        RestartCustody::Retained { .. } => Ok(Vec::new()),
+        RestartCustody::Retained { missing } => store.record_restart_capacity_retained(
+            &generation.agent,
+            generation.generation,
+            missing,
+            now,
+        ),
     }
 }

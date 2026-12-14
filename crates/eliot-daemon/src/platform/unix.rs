@@ -234,6 +234,62 @@ pub(crate) fn host_boot_id() -> Result<String> {
     Ok(boot_id.to_owned())
 }
 
+/// Pin a current birth if possible, even when the inventory is incomplete.
+#[cfg(target_os = "linux")]
+pub(crate) async fn wait_restart_exit(
+    generation: &eliot_store::RetainedGeneration,
+    missing: &str,
+) -> Result<bool> {
+    use eliot_client::platform::linux_process::recorded_process_alive;
+    let boot = host_boot_id()?;
+    for record in generation.processes.iter().rev() {
+        let id = &record.identity;
+        if missing == "unix_group_live" {
+            if record.role != "plugin" || id.host_boot_id != boot {
+                continue;
+            }
+            let group = ProcessGroupIdentity {
+                pid: id.pid,
+                pgid: id.pid as i32,
+                start_ticks: id.start_time,
+            };
+            group.wait_empty(true).await?;
+            return recorded_process_group_empty(id.pid);
+        }
+        let alive = || {
+            if runtime::is_retained_runtime(id) {
+                runtime::recorded_member_alive(id)
+            } else {
+                Ok(id.host_boot_id == boot && recorded_process_alive(id.pid, id.start_time)?)
+            }
+        };
+        if !record.exited && alive()? {
+            wait_member_exit(id.pid, alive).await?;
+            return Ok(true);
+        }
+    }
+    // Only a previously live process disappearing is exit evidence.
+    Ok(missing == "unix_process_live")
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_member_exit(pid: u32, current: impl FnOnce() -> Result<bool>) -> Result<()> {
+    let fd = match runtime::process_fd(pid) {
+        Ok(fd) => fd,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(error) => return Err(io_error("pin process", error)),
+    };
+    if current()? {
+        let fd = tokio::io::unix::AsyncFd::new(fd)
+            .map_err(|error| io_error("register process exit", error))?;
+        let _ready = fd
+            .readable()
+            .await
+            .map_err(|error| io_error("wait for process exit", error))?;
+    }
+    Ok(())
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn host_boot_id() -> Result<String> {
     // Other Unix targets lack a shared boot UUID API. Keep the approximation
@@ -315,22 +371,11 @@ impl ProcessGroupIdentity {
             let Some((pid, birth)) = self.live_member()? else {
                 return Ok(());
             };
-            let fd = match runtime::process_fd(pid) {
-                Ok(fd) => fd,
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
-                Err(error) => return Err(io_error("pin process group member", error)),
-            };
-            // A recycled PID must never keep the wait attached to a stranger.
-            if !matches!(read_linux_process_identity(pid), Ok((group, start)) if group == self.pgid && start == birth)
-            {
-                continue;
-            }
-            let fd = tokio::io::unix::AsyncFd::new(fd)
-                .map_err(|error| io_error("register process group exit", error))?;
-            let _ready = fd
-                .readable()
-                .await
-                .map_err(|error| io_error("wait for process group exit", error))?;
+            wait_member_exit(pid, || {
+                Ok(read_linux_process_identity(pid)
+                    .is_ok_and(|member| member == (self.pgid, birth)))
+            })
+            .await?;
         }
     }
 
