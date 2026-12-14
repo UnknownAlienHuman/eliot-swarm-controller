@@ -424,12 +424,14 @@ impl Router {
             let exit = match result {
                 Ok(exit) => exit,
                 Err(error) => {
+                    let error = router.publication_error(&id, error);
                     // A committed send always retains its readback path, even
                     // if the worker failed before returning its next Step.
                     if scheduled_step && !publication_stopping(&shutdown) {
                         let recorded = router.inner.store.lock().await.record_publication_failure(
                             &id,
                             publication_wait_reason(&error),
+                            &error,
                             now_ms(),
                         );
                         match recorded {
@@ -442,13 +444,7 @@ impl Router {
                             ),
                         }
                     }
-                    crate::logging::record(
-                        &router.secret_policy_snapshot(),
-                        "task.publication_failed",
-                        &[("operation", &id)],
-                        Some(&error),
-                    );
-                    PublicationExit::RecheckHead
+                    PublicationExit::Waiting
                 }
             };
             (repository, exit)
@@ -506,7 +502,7 @@ impl Router {
             Ok(candidate) => candidate,
             Err(error) => {
                 return self
-                    .record_preflight_error(task, None, wake_ticket, &error)
+                    .record_preflight_error(task, None, wake_ticket, error)
                     .await;
             }
         };
@@ -539,11 +535,22 @@ impl Router {
                     task,
                     Some((&candidate, registration.revision)),
                     wake_ticket,
-                    &error,
+                    error,
                 )
                 .await
             }
         }
+    }
+
+    fn publication_error(&self, id: &str, error: Error) -> Error {
+        let policy = self.secret_policy_snapshot();
+        crate::logging::record(
+            &policy,
+            "task.publication_failed",
+            &[("operation", id)],
+            Some(&error),
+        );
+        error.sanitized(&policy)
     }
 
     async fn record_preflight_error(
@@ -551,20 +558,23 @@ impl Router {
         task: &str,
         attempted: Option<(&TaskPublicationCandidate, i64)>,
         ticket: Option<i64>,
-        error: &Error,
+        error: Error,
     ) -> Result<PublicationExit> {
+        let error = self.publication_error(task, error);
+        let reason = match publication_wait_reason(&error) {
+            Some(reason) => reason,
+            // The Store rechecks that this FIFO head still lacks a valid Candidate.
+            None if attempted.is_none() && error.code == ErrorCode::StaleSubject => {
+                "integration_preflight"
+            }
+            None => return Ok(PublicationExit::Waiting),
+        };
         let Some(events) = self
             .inner
             .store
             .lock()
             .await
-            .wait_for_publication_preflight(
-                task,
-                attempted,
-                ticket,
-                publication_wait_reason(error),
-                now_ms(),
-            )?
+            .wait_for_publication_preflight(task, attempted, ticket, reason, &error, now_ms())?
         else {
             // This exact queued head is waiting for a remote probe.
             return Ok(PublicationExit::Waiting);
@@ -996,7 +1006,6 @@ impl Router {
         if *shutdown.borrow() {
             return Ok(());
         }
-        let reason = publication_wait_reason(&error);
         let location = error.failure_where.as_deref();
         if location == Some("publication.admission.refresh_ci") {
             // A fresh exact observation is required again before sending.
@@ -1007,6 +1016,12 @@ impl Router {
                 .finish_publication(step, IntegrationOutcome::Rejected, None, true)
                 .await;
         }
+        let error = self.publication_error(&step.id, error);
+        let Some(reason) = publication_wait_reason(&error) else {
+            // Keep the exact journal phase. Recovery will re-read custody and
+            // admission on its next tick, including a send that raced us.
+            return Ok(());
+        };
         let remote = matches!(
             reason,
             "integration_target_access" | "integration_origin_unreadable"
@@ -1015,7 +1030,7 @@ impl Router {
         let events = if remote {
             store.wait_for_integration_origin(&step.id, reason, now_ms())?
         } else {
-            store.hold_unsent_publication(&step.id, reason, now_ms())?
+            store.hold_unsent_publication(&step.id, reason, &error, now_ms())?
         };
         drop(store);
         self.publish_locked(&events);
@@ -1120,8 +1135,27 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
     })
 }
 
-fn publication_wait_reason(error: &Error) -> &'static str {
-    match error.failure_where.as_deref() {
+// None leaves the current head or Step eligible for periodic recovery.
+fn publication_wait_reason(error: &Error) -> Option<&'static str> {
+    let refusal = matches!(
+        error.code,
+        ErrorCode::Invalid
+            | ErrorCode::NotAllowed
+            | ErrorCode::SourceIntegrity
+            | ErrorCode::Unsupported
+            | ErrorCode::OutputTooLarge
+    );
+    Some(match error.failure_where.as_deref() {
+        _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
+        Some("publication.origin.read" | "publication.hardened.unreadable") => {
+            "integration_origin_unreadable"
+        }
+        // Registration and helper resolution also perform fallible local IO.
+        Some("publication.target.registration" | "publication.target.helper")
+            if !refusal && !matches!(error.code, ErrorCode::StaleSubject | ErrorCode::NotFound) =>
+        {
+            return None;
+        }
         Some("publication.admission.workflow") => "integration_workflow_changed",
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
@@ -1146,12 +1180,9 @@ fn publication_wait_reason(error: &Error) -> &'static str {
             | "publication.target.configuration"
             | "publication.target.helper",
         ) => "integration_target_configuration",
-        _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
-        Some("publication.origin.read" | "publication.hardened.unreadable") => {
-            "integration_origin_unreadable"
-        }
-        _ => "integration_preflight",
-    }
+        _ if refusal => "integration_preflight",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

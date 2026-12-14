@@ -523,7 +523,7 @@ fn settle_ci_policy_error_tx(
         Some("publication.admission.ci_configuration") => "integration_ci_configuration",
         _ => return Err(error),
     };
-    hold_publication_tx(tx, step, reason, now)
+    hold_publication_tx(tx, step, reason, &error, now)
 }
 
 fn settle_ci_verdict(
@@ -542,7 +542,16 @@ fn settle_ci_verdict(
         .as_ref()
         .is_some_and(|t| t.members.len() > 1);
     if !rejected && !combined {
-        return hold_publication_tx(tx, step, "integration_ci_deadline", now);
+        return hold_publication_tx(
+            tx,
+            step,
+            "integration_ci_deadline",
+            &Error::new(
+                ErrorCode::CheckTimeout,
+                "External CI did not settle before the integration deadline",
+            ),
+            now,
+        );
     }
     crate::check_runs::close_external_ci_tx(
         tx,
@@ -622,7 +631,16 @@ fn settle_forge(
     let unknown_reason = match outcome {
         Conflict if !step.phase.effect_pending() => {
             return Ok((
-                hold_publication_tx(tx, step, "integration_forge_conflict", now)?,
+                hold_publication_tx(
+                    tx,
+                    step,
+                    "integration_forge_conflict",
+                    &Error::new(
+                        ErrorCode::Conflict,
+                        "The observed forge state conflicts with the frozen publication intent",
+                    ),
+                    now,
+                )?,
                 None,
             ));
         }
@@ -805,6 +823,7 @@ fn settle_forge(
                         task,
                         Some(&step.id),
                         "integration_target_configuration",
+                        &error,
                         now,
                     )?);
                     return Ok((events, None));

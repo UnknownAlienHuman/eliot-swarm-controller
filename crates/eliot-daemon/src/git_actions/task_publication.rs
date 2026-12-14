@@ -828,7 +828,7 @@ impl PublicationGit {
     }
 
     async fn patch_id(&self, base: &str, commit: &str) -> Result<Option<String>> {
-        let diff = self
+        let diff = match self
             .require_success(&[
                 "diff",
                 "-U0",
@@ -840,7 +840,19 @@ impl PublicationGit {
                 commit,
                 "--",
             ])
-            .await?;
+            .await
+        {
+            Ok(diff) => diff,
+            // Patch IDs only permit carrying a review. An incomplete diff
+            // cannot prove equivalence, so use the ordinary recheck path.
+            Err(error)
+                if error.code == ErrorCode::OutputTooLarge
+                    && error.failure_where.as_deref() == Some("git.stdout") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if diff.is_empty() {
             return Ok(None);
         }
