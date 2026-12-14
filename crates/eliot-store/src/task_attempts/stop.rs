@@ -1,0 +1,371 @@
+use super::*;
+
+impl Store {
+    pub fn record_task_stop_proof(
+        &mut self,
+        scope: &CommandScope,
+        proof: &TaskStopProof,
+        wip: Option<&TaskWip>,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        scope.validate()?;
+        if let TaskStopProof::ProcessExited { identity, .. } = proof {
+            validate_process_identity(identity)?;
+        }
+        self.task_write(|tx| Self::record_task_stop_proof_on(tx, scope, proof, wip, now))
+    }
+
+    pub(super) fn record_task_stop_proof_on(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        proof: &TaskStopProof,
+        wip: Option<&TaskWip>,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        NativeOperation::task(tx, scope, TaskIntentKind::Stop)?
+            .require(&[CommandState::Dispatched, CommandState::Unknown])?;
+        let (process, existing): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql_error!())?;
+        let stored_identity: Option<ProcessIdentity> =
+            process.as_deref().map(decode_runtime_json).transpose()?;
+        let canonical_proof = match (proof, stored_identity.as_ref()) {
+            (
+                TaskStopProof::ProcessExited {
+                    identity,
+                    exit_code,
+                    observed_at_ms,
+                },
+                Some(stored),
+            ) if stored == identity => TaskStopProof::ProcessExited {
+                identity: stored.clone(),
+                exit_code: *exit_code,
+                observed_at_ms: *observed_at_ms,
+            },
+            _ => proof.clone(),
+        };
+        let encoded = encode_runtime_json(&canonical_proof)?;
+        if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
+            require_task_terminal_turn(tx, scope)?;
+        }
+        let stop_reason = TaskIntentReason::read(
+            tx.query_row(
+                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                [&scope.op_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?,
+        )?;
+        if stop_reason
+            .recovery_exit
+            .as_ref()
+            .is_some_and(|retained| retained != proof)
+        {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task stop proof does not match its retained process exit",
+            ));
+        }
+        if let Some(existing) = &existing {
+            let retained: TaskStopProof = decode_runtime_json(existing)?;
+            if retained != canonical_proof {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task Attempt already has different stop proof",
+                ));
+            }
+            let start_open: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1 AND gen=?2
+                     AND attempt_id=?3 AND kind='start' AND state IN ('sending','unknown'))",
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error!())?;
+            if start_open
+                || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some())
+            {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task stop proof cannot settle custody while a start is unresolved",
+                ));
+            }
+        } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+            // An unspawned replacement has no turn to settle. Recovery
+            // already proved the retained turn and drained its source
+            // when it committed the preceding stop.
+            task_terminal_turn_binding(tx, scope)?;
+            let absent: bool = tx.query_row(
+                    "SELECT i.state IN ('planned','superseded','refused')
+                       AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
+                       AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+                         WHERE pending.task_id=i.task_id AND pending.gen=i.gen AND pending.attempt_id=i.attempt_id
+                           AND pending.kind='start' AND pending.state IN ('sending','unknown'))
+                       AND ((a.native_work IN ('not_observed','confirmed_absent')
+                             AND c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL)
+                            OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
+                              SELECT 1 FROM task_runtime_intents s
+                              WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                                AND s.kind='stop' AND s.state='confirmed_absent' AND s.updated_at<=i.created_at)))
+                     FROM task_runtime_intents i JOIN task_attempts a
+                       ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+                     JOIN task_custody_with_workspace c
+                       ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+                     WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
+                     ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| row.get(0),
+                ).map_err(sql_error!())?;
+            if !absent {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task Attempt absence is not proven by its exact dispatch and Workspace custody",
+                ));
+            }
+        }
+        if let TaskStopProof::ProcessExited { identity, .. } = proof {
+            let stored: Option<ProcessIdentity> =
+                process.as_deref().map(decode_runtime_json).transpose()?;
+            if stored.as_ref() != Some(identity) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task stop proof does not match recorded process",
+                ));
+            }
+        }
+        if existing.is_none() {
+            transitions::record_stop_proof_tx(tx, scope, &encoded, now)?;
+        }
+        let state = load_task_execution_state_on(tx, &scope.task)?;
+        let attempt = state.current_attempt.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task stop has no current Attempt",
+            )
+        })?;
+        scope.validate_owner(attempt)?;
+        // The receipt still belongs to the original Stop. A continuation
+        // must use the revision the Attempt is now authorized to execute.
+        let current_scope = CommandScope {
+            rev: attempt.authorized_rev,
+            ..scope.clone()
+        };
+        let native_session: bool = tx.query_row(
+                "SELECT native_scope IS NOT NULL AND native_ref IS NOT NULL FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            ).map_err(sql_error!())?;
+        let result_stop = matches!(
+            stop_reason.reason.as_deref(),
+            Some("task_result" | "false_done")
+        );
+        let park = native_session
+            && result_stop
+            && !matches!(
+                state.status,
+                TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done
+            )
+            && state.current_attempt.as_ref().is_some_and(|attempt| {
+                attempt.native_work == core::NativeWorkEvidence::Observed
+                    && (attempt.status == AttemptStatus::Stopping
+                        || result_stop && attempt.status == AttemptStatus::Lost)
+            });
+        let event = if park && result_stop {
+            TaskExecutionEvent::ResultParked {
+                scope: current_scope.clone(),
+            }
+        } else {
+            TaskExecutionEvent::StopConfirmed {
+                scope: current_scope.clone(),
+                native_work: if native_session {
+                    NativeWorkEvidence::Observed
+                } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+                    NativeWorkEvidence::ConfirmedAbsent
+                } else {
+                    NativeWorkEvidence::Unknown
+                },
+                now_ms: now,
+                retry_start_op_id: None,
+            }
+        };
+        let mut transition = reduce_task_execution(&state, &event)?;
+        for fact in &mut transition.facts {
+            if let TaskExecutionFact::StopConfirmed { scope: confirmed } = fact {
+                *confirmed = scope.clone();
+            }
+        }
+        if let Some(attempt) = transition.state.current_attempt.as_mut()
+            && attempt.role == AttemptRole::Executor
+            && attempt.status == AttemptStatus::Parked
+            && attempt.authorized_rev < state.rev
+        {
+            attempt.authorized_rev = state.rev;
+            authorize_edited_attempt_tx(tx, attempt, now)?;
+        }
+        let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        settle_task_stop_on(tx, scope, stop_wip_json(tx, scope, proof, wip)?, now)?;
+        events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
+        super::super::coordination::sync_owner_wait_tx(
+            tx,
+            &task_custody_wait_thread(scope),
+            None,
+            now,
+        )?;
+        if stop_reason.reason.as_deref() == Some("analysis_verdict") {
+            events.extend(super::analysis::resolve_analysis_stop_tx(tx, scope, now)?);
+        }
+        if stop_reason.reason.as_deref() == Some("review_verdict") {
+            events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
+        }
+        if stop_reason.reason.as_deref() == Some("false_done")
+            && transition.state.status == TaskStatus::Running
+        {
+            let continuation = park.then(|| {
+                    let detail = if scope.op_id.starts_with(detector::MISSING_SUBMISSION_STOP) {
+                        "Your last turn ended without a Task result. Continue the Task and submit task.done when the result is ready, or report the blocker."
+                    } else if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                        super::super::check_runs::MISSING_REPORT_DETAIL
+                    } else {
+                        "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
+                    };
+                    task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
+                }).transpose()?;
+            let next = reduce_task_execution(
+                &transition.state,
+                &TaskExecutionEvent::ContinueFalseDone {
+                    scope: current_scope,
+                    continuation,
+                },
+            )?;
+            events.extend(persist_task_result_transition_tx(tx, &next, now)?);
+            events.push(insert_task_event(
+                tx,
+                now,
+                "task.false_done_continuation",
+                &scope.task,
+                json!({"scope":scope}),
+            )?);
+        }
+        Ok(Change {
+            value: true,
+            events,
+        })
+    }
+
+    /// Select the original writer start after terminal source proof. Both
+    /// normal stop and recovery therefore reconcile the same Git plan.
+    pub fn task_wip_source(
+        &self,
+        scope: &CommandScope,
+        identity: &ProcessIdentity,
+    ) -> Result<(CommandScope, Option<TaskWip>)> {
+        self.ensure_task_control_durable()?;
+        let (start, wip) = wip_start_on(&self.connection, scope)?;
+        let source = load_task_runtime_intent_on(&self.connection, &start)?;
+        let operation = load_task_runtime_intent_on(&self.connection, scope)?;
+        if source
+            .as_ref()
+            .and_then(|intent| intent.process_identity.as_ref())
+            != Some(identity)
+            || start.execution_scope() != scope.execution_scope()
+            || !operation.is_some_and(|intent| match intent.intent_kind {
+                TaskIntentKind::Start => start == *scope,
+                TaskIntentKind::Stop => matches!(
+                    intent.dispatch_state,
+                    TaskDispatchState::Sending | TaskDispatchState::Unknown
+                ),
+                _ => false,
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task WIP writer does not match its retained start",
+            ));
+        }
+        require_task_terminal_turn(&self.connection, scope)?;
+        Ok((start, wip))
+    }
+
+    /// Return the previous receipt. Only Accepted authorizes a shutdown
+    /// RPC. Dispatched and Unknown authorize exact family readback only.
+    pub fn begin_task_stop(
+        &mut self,
+        scope: &CommandScope,
+        now: i64,
+    ) -> Result<Option<CommandState>> {
+        scope.validate()?;
+        self.task_write(|tx| begin_task_stop_on(tx, scope, now))
+    }
+
+    /// Preserve the custody fence and report an unresolved exact operation once.
+    pub fn mark_task_custody_unknown(
+        &mut self,
+        scope: &CommandScope,
+        kind: TaskIntentKind,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        scope.validate()?;
+        let event = match kind {
+            TaskIntentKind::Stop => "task.stop_unknown",
+            TaskIntentKind::Readback => "task.custody_readback_unknown",
+            TaskIntentKind::RevisionChanged => {
+                return Err(Error::invalid_field(
+                    "intent_kind",
+                    "Task stop or readback custody operation",
+                ));
+            }
+            TaskIntentKind::Start => {
+                return Err(Error::invalid_field("kind", "Task custody operation"));
+            }
+        };
+        self.task_write(|tx| {
+                if !NativeOperation::task(tx, scope, kind)?.transition(tx, CommandState::Unknown, now)? {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![insert_task_event(tx, now, event, &scope.task, json!({"task_id":scope.task,"attempt_id":scope.attempt_id,"operation_id":scope.op_id}))?])
+            })
+    }
+}
+
+pub(super) fn begin_task_stop_on(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<Option<CommandState>> {
+    let stop = NativeOperation::task(tx, scope, TaskIntentKind::Stop)?;
+    let prior = stop.receipt().0;
+    match prior {
+        Some(CommandState::Dispatched | CommandState::Unknown) => Ok(prior),
+        _ if stop.transition(tx, CommandState::Dispatched, now)? => Ok(prior),
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn close_pending_on(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    kind: TaskIntentKind,
+    next: CommandState,
+    now: i64,
+) -> Result<()> {
+    for original in read_intent_scopes(
+        tx,
+        "SELECT scope_json FROM task_runtime_intents WHERE task_id=?1 AND gen=?2
+             AND attempt_id=?3 AND kind=?4 AND state IN ('sending','unknown')",
+        params![
+            scope.task,
+            scope.r#gen,
+            scope.attempt_id,
+            runtime_enum_text(kind)?
+        ],
+    )? {
+        NativeOperation::task(tx, &original, kind)?.transition(tx, next, now)?;
+    }
+    Ok(())
+}

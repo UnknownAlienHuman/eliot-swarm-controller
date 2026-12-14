@@ -800,7 +800,7 @@ callers = ["src/router/task_records.rs", "src/router/work_truth.rs"]
 
 [[table]]
 name = "task_attempts"
-owner = "src/task_attempts.rs"
+owner = "src/task_attempts/transitions.rs"
 legacy_writers = []
 callers = ["src/router/command/task_execution.rs", "src/router/patch_digest.rs", "src/router/task_records.rs"]
 
@@ -830,13 +830,13 @@ callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_exec
 
 [[table]]
 name = "task_attempt_custody"
-owner = "src/task_attempts.rs"
+owner = "src/task_attempts/transitions.rs"
 legacy_writers = []
 callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_execution.rs", "src/stand_cleanup.rs", "src/workspaces/task.rs"]
 
 [[table]]
 name = "task_runtime_intents"
-owner = "src/task_attempts.rs"
+owner = "src/task_attempts/intents.rs"
 legacy_writers = []
 callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_execution.rs"]
 
@@ -854,13 +854,13 @@ callers = ["src/router/task_records.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "task_adoption_receipts"
-owner = "src/task_attempts.rs"
+owner = "src/task_attempts/adoption.rs"
 legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
 
 [[table]]
 name = "task_adoption_pending"
-owner = "src/task_attempts.rs"
+owner = "src/task_attempts/adoption.rs"
 legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
 

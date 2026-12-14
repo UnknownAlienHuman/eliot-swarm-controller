@@ -225,7 +225,7 @@ why = "The Workspace owner binds Git preparation to the committed Attempt and ch
 src = "checked"
 edits = [
   { stage = 12, what = "P7a1 first slice: pin the registered local checkout for ordinary native launch and legacy infra retry without network fetch. Cloud launch and publication retain the approved remote path; repository identity and actual path custody stay unchanged.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:438-594", "crates/eliot-daemon/src/workspaces/task.rs:667-722", "crates/eliot-daemon/src/git_actions/task_publication.rs:591"], symbols = ["prepare_task_workspace", "probe_task_infra", "fetch_workspace_base"] },
-  { stage = 12, what = "P7a: use the single Workspace record through the existing manager; migrate reserve/confirm, adoption materialization and recovery callers without waiting for a new native Runtime API. Keep Task handoff, WIP and unknown custody.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:577-628", "crates/eliot-store/src/task_attempts.rs:2121-2133", "crates/eliot-store/src/task_attempts.rs:5282-5405", "crates/eliot-store/src/task_attempts.rs:5498-5549"], symbols = ["reserve_task_workspace", "confirm_task_workspace", "TaskRuntimeIntent"] },
+  { stage = 12, what = "P7a: use the single Workspace record through the existing manager; migrate reserve/confirm, adoption materialization and recovery callers without waiting for a new native Runtime API. Keep Task handoff, WIP and unknown custody.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:577-628", "crates/eliot-store/src/task_attempts/intents.rs:70", "crates/eliot-store/src/task_attempts/workspaces.rs:142", "crates/eliot-store/src/task_attempts/workspaces.rs:320"], symbols = ["reserve_task_workspace", "confirm_task_workspace", "TaskRuntimeIntent"] },
   { stage = 7, what = "Enforce the original Task launch base and branch. Transfer verified stopped custody for a bound branch and prove ancestry before using a rejected Candidate seed.", symbols = ["prepare_task_workspace", "task_workspace_branch"] },
   { stage = 9, what = "Use the writer for Task workspace custody and revocation, with committed reads before worktree effects.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:31-32", "crates/eliot-daemon/src/workspaces/task.rs:96-97", "crates/eliot-daemon/src/workspaces/task.rs:116", "crates/eliot-daemon/src/workspaces/task.rs:128-129", "crates/eliot-daemon/src/workspaces/task.rs:337"], symbols = ["reconcile_revoked_task_workspace", "prepare_task_workspace", "create_task_worktree"] },
   { stage = 3, what = "Use existing worktree and published Task card ownership for frozen check subjects and retirement. Preserve the exact process and workspace stop fence.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:6", "crates/eliot-daemon/src/workspaces/task.rs:42", "crates/eliot-daemon/src/workspaces/task.rs:148", "crates/eliot-daemon/src/workspaces/task.rs:193"], symbols = ["prepare_task_workspace", "archive_task_workspace"] },
@@ -255,30 +255,237 @@ path = "crates/eliot-store/src/task_attempts.rs"
 fate = "keep"
 stage = 2
 target = "store.md"
-take = "Own Task Attempt admission, edit authorization and custody. Fence each runtime intent and record revision acknowledgments before new business turns."
+take = "Wire and re-export Task Attempt admission, edit authorization, custody and runtime receipts from task_attempts/."
 why = "The same writer transaction owns claim, accounting, capacity and durable effect intents."
 src = "checked"
 edits = [
-  { stage = 12, what = "P2b on 42d52c8b: advance native start, stop and readback in the same Runtime owner as SEND. Keep the frozen Task scope, first input, exit proof, reducer and Workspace gates separate.", refs = ["crates/eliot-store/src/native_operation.rs:1-171", "crates/eliot-store/src/task_attempts.rs:2184-2225", "crates/eliot-store/src/task_attempts.rs:2732-2775", "crates/eliot-store/src/task_attempts.rs:3883-3995", "crates/eliot-store/src/task_attempts.rs:4112-4206", "crates/eliot-store/src/task_attempts.rs:4788-4859", "crates/eliot-daemon/src/plugin_host/host/runtime_call.rs:1-97", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1128-1193", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1278-1400"], symbols = ["begin_task_start_tx", "record_task_native_session", "begin_task_initial_turn", "settle_task_stop_on", "persist_task_execution_transition_tx"] },
-  { stage = 12, what = "P7a1: remove cross-worktree glob serialization in edit, held resume, start retry and claim, including the separate active-Agent comparison. Keep actual same-path writer custody, capacity and result-scope policy; removing only claim leaves hidden blockers.", refs = ["crates/eliot-store/src/task_attempts.rs:6979", "crates/eliot-store/src/task_attempts.rs:7346", "crates/eliot-store/src/task_attempts.rs:7507-7547", "crates/eliot-store/src/task_attempts.rs:8037", "crates/eliot-store/src/task_attempts.rs:10105-10153"], symbols = ["task_writer_scope_blockers_on"] },
-  { stage = 12, what = "P7a: replace the separately mutable Task Workspace preparation with a reference to the existing shared Workspace owner; adapt intent readback locally. Coordinate only overlapping schema/API changes with P2, not a blanket dependency.", refs = ["crates/eliot-store/src/task_attempts.rs:2121-2133", "crates/eliot-store/src/task_attempts.rs:5282-5405", "crates/eliot-store/src/task_attempts.rs:5498-5549"], symbols = ["reserve_task_workspace", "confirm_task_workspace"] },
+  { stage = 12, what = "P2b on 42d52c8b: advance native start, stop and readback in the same Runtime owner as SEND. Keep the frozen Task scope, first input, exit proof, reducer and Workspace gates separate.", refs = ["crates/eliot-store/src/native_operation.rs:1-171", "crates/eliot-store/src/task_attempts/transitions.rs:465", "crates/eliot-store/src/task_attempts/dispatch.rs:178", "crates/eliot-store/src/task_attempts/intents.rs:903", "crates/eliot-store/src/task_attempts/intents.rs:379", "crates/eliot-store/src/task_attempts/transitions.rs:118", "crates/eliot-daemon/src/plugin_host/host/runtime_call.rs:1-97", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1128-1193", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1278-1400"], symbols = ["begin_task_start_tx", "record_task_native_session", "begin_task_initial_turn", "settle_task_stop_on", "persist_task_execution_transition_tx"] },
+  { stage = 12, what = "P7a1: remove cross-worktree glob serialization in edit, held resume, start retry and claim, including the separate active-Agent comparison. Keep actual same-path writer custody, capacity and result-scope policy; removing only claim leaves hidden blockers.", refs = ["crates/eliot-store/src/task_attempts/edits.rs:3", "crates/eliot-store/src/task_attempts/edits.rs:347", "crates/eliot-store/src/task_attempts/transitions.rs:507", "crates/eliot-store/src/task_attempts/providers.rs:497", "crates/eliot-store/src/task_attempts/claim.rs:42"], symbols = ["task_writer_scope_blockers_on"] },
+  { stage = 12, what = "P7a: replace the separately mutable Task Workspace preparation with a reference to the existing shared Workspace owner; adapt intent readback locally. Coordinate only overlapping schema/API changes with P2, not a blanket dependency.", refs = ["crates/eliot-store/src/task_attempts/intents.rs:70", "crates/eliot-store/src/task_attempts/workspaces.rs:142", "crates/eliot-store/src/task_attempts/workspaces.rs:320"], symbols = ["reserve_task_workspace", "confirm_task_workspace"] },
   { stage = 12, what = "Project retained usage by Attempt and native turn. Reuse route-price estimates and retain unknown cost evidence.", symbols = ["task_attempt_usage", "task_turn_cost", "settle_task_budget_receipt_tx"] },
-  { stage = 11, what = "Extend the Attempt's existing Store Runtime start intent to retain the provider session reference, polling position, last observation, provider state and original operation marker. Use the existing start recovery and exact custody settlement for terminal and orphan readback.", refs = ["crates/eliot-store/src/task_attempts.rs:1683", "crates/eliot-store/src/task_attempts.rs:2572", "crates/eliot-store/src/task_attempts.rs:2708"], symbols = ["begin_task_start", "plan_task_start_readback", "settle_task_start_recovery"] },
+  { stage = 11, what = "Extend the Attempt's existing Store Runtime start intent to retain the provider session reference, polling position, last observation, provider state and original operation marker. Use the existing start recovery and exact custody settlement for terminal and orphan readback.", refs = ["crates/eliot-store/src/task_attempts/dispatch.rs:106", "crates/eliot-store/src/task_attempts/recovery.rs:8", "crates/eliot-store/src/task_attempts/recovery.rs:300"], symbols = ["begin_task_start", "plan_task_start_readback", "settle_task_start_recovery"] },
   { stage = 4, what = "Schedule reviewer TTL on the existing deadline queue and reuse exact stop custody for revocation and recovery.", symbols = ["task_controller_keys", "expire_task_claim", "record_task_stop_proof", "settle_task_start_recovery"] },
   { stage = 3, what = "Settle exact wall and USD evidence for the originating Attempt.", symbols = ["settle_task_budget_receipt_tx"] },
-  { stage = 9, what = "Keep edit, cancel and claim fences, state changes, receipts and intents in their writer transaction. Resolve retries by the original IDs.", refs = ["crates/eliot-store/src/task_attempts.rs:3478", "crates/eliot-store/src/task_attempts.rs:3799", "crates/eliot-store/src/task_attempts.rs:3927", "crates/eliot-store/src/task_attempts.rs:3992-3997"], symbols = ["edit_task", "cancel_task", "claim_task"] },
-  { stage = 3, what = "Extend scheduled work/deadline reads and the existing transition transaction for scoped native evidence, captures, role assignments, expiry and resume. Preserve start/stop readback, shared capacity and exact revision fences.", refs = ["crates/eliot-store/src/task_attempts/runtime/controller.rs:7-125", "crates/eliot-store/src/task_attempts.rs:2576", "crates/eliot-store/src/task_attempts.rs:3104", "crates/eliot-store/src/task_attempts.rs:6516"], symbols = ["authorize_task_runtime_dispatch", "record_task_turn", "task_controller_deadlines", "task_controller_keys", "persist_task_execution_transition_tx"] },
+  { stage = 9, what = "Keep edit, cancel and claim fences, state changes, receipts and intents in their writer transaction. Resolve retries by the original IDs.", refs = ["crates/eliot-store/src/task_attempts/edits.rs:446", "crates/eliot-store/src/task_attempts/edits.rs:649", "crates/eliot-store/src/task_attempts/claim.rs:42", "crates/eliot-store/src/task_attempts/claim.rs:64"], symbols = ["edit_task", "cancel_task", "claim_task"] },
+  { stage = 3, what = "Extend scheduled work/deadline reads and the existing transition transaction for scoped native evidence, captures, role assignments, expiry and resume. Preserve start/stop readback, shared capacity and exact revision fences.", refs = ["crates/eliot-store/src/task_attempts/runtime/controller.rs:7-125", "crates/eliot-store/src/task_attempts/dispatch.rs:129", "crates/eliot-store/src/task_attempts/turns.rs:4", "crates/eliot-store/src/task_attempts/transitions.rs:118"], symbols = ["authorize_task_runtime_dispatch", "record_task_turn", "task_controller_deadlines", "task_controller_keys", "persist_task_execution_transition_tx"] },
   { stage = 3, what = "Fence manager plan application against the original proposal, stop and settled accounting before calling the Task writer. Freeze the aggregate report once the children finish and use shared role admission to reserve and start its independent reviewer when eligible.", symbols = ["apply_drained_task_plan", "task_plan_manager_drained_on", "admit_task_aggregate_reviewer", "task_manager_plan_context"] },
-  { stage = 3, what = "Move new claim-blocker notices and held entry to the owner Envelope transaction, keyed by the committed reason transition. Keep the owner inbox wait readback and exact Workspace archive custody.", refs = ["crates/eliot-store/src/task_attempts.rs:2271", "crates/eliot-store/src/task_attempts.rs:2296", "crates/eliot-store/src/task_attempts.rs:2646", "crates/eliot-store/src/task_attempts.rs:3591-3642"], symbols = ["pending_task_workspace_archives", "owner_inbox_task_waits"] },
-  { stage = 3, what = "Add durable cumulative elapsed and native usage settlement across roles, preserving stale-effect accounting without restoring business authority.", refs = ["crates/eliot-store/src/task_attempts.rs:2850-2908", "crates/eliot-store/src/task_attempts.rs:3216", "crates/eliot-store/src/task_attempts.rs:3280", "crates/eliot-store/src/task_attempts.rs:3440-3470"], symbols = ["record_task_resume", "cancel_task"] },
-  { stage = 3, what = "Commit the cancellation journal obligation with the original receipt and runtime transition under the same Task writer.", refs = ["crates/eliot-store/src/task_attempts.rs:3381"], symbols = ["cancel_task"] },
+  { stage = 3, what = "Move new claim-blocker notices and held entry to the owner Envelope transaction, keyed by the committed reason transition. Keep the owner inbox wait readback and exact Workspace archive custody.", refs = ["crates/eliot-store/src/task_attempts/projections.rs:46", "crates/eliot-store/src/task_attempts/workspaces.rs:382", "crates/eliot-store/src/task_attempts/workspaces.rs:416", "crates/eliot-store/src/task_attempts/claim.rs:64"], symbols = ["pending_task_workspace_archives", "owner_inbox_task_waits"] },
+  { stage = 3, what = "Add durable cumulative elapsed and native usage settlement across roles, preserving stale-effect accounting without restoring business authority.", refs = ["crates/eliot-store/src/task_attempts/usage_history.rs:5", "crates/eliot-store/src/task_attempts/usage_history.rs:177", "crates/eliot-store/src/task_attempts/edits.rs:405", "crates/eliot-store/src/task_attempts/edits.rs:649"], symbols = ["record_task_resume", "cancel_task"] },
+  { stage = 3, what = "Commit the cancellation journal obligation with the original receipt and runtime transition under the same Task writer.", refs = ["crates/eliot-store/src/task_attempts/edits.rs:649"], symbols = ["cancel_task"] },
   { stage = 3, what = "Store the bounded manager assignment and authority, and persist one plan proposal with its exact stop intent and replay receipt.", symbols = ["admit_task_manager", "submit_task_plan", "require_task_manager_authority"] },
   { stage = 4, what = "Reuse Task key/deadline recovery and queue-pressure accounting from the existing Task scheduler. Feed it committed queue and merge outcomes; repository FIFO remains the projection of Tasks and IntegrationSteps.", refs = ["crates/eliot-store/src/task_attempts/runtime/controller.rs:7-125", "crates/eliot-daemon/src/router/command/task_execution/controller.rs:316-395"], symbols = ["task_controller_keys", "task_controller_deadlines"] },
-  { stage = 6, what = "Extend the existing start/revision/stop intent owner with adopted Runtime identity and exact receipts. Keep the Task rev, Workspace, capacity and source fences.", refs = ["crates/eliot-store/src/task_attempts.rs:85", "crates/eliot-store/src/task_attempts.rs:881", "crates/eliot-store/src/task_attempts.rs:996", "crates/eliot-store/src/task_attempts.rs:1234", "crates/eliot-store/src/task_attempts.rs:1274", "crates/eliot-store/src/task_attempts.rs:1446", "crates/eliot-store/src/task_attempts.rs:1562", "crates/eliot-store/src/task_attempts.rs:1951", "crates/eliot-store/src/task_attempts.rs:2088", "crates/eliot-store/src/task_attempts.rs:2206", "crates/eliot-store/src/task_attempts.rs:2477", "crates/eliot-store/src/task_attempts.rs:5428"] },
-  { stage = 7, what = "Reuse claim admission, scoped revision and custody receipt owners for Task controls.", refs = ["crates/eliot-store/src/task_attempts.rs:332", "crates/eliot-store/src/task_attempts.rs:1072", "crates/eliot-store/src/task_attempts.rs:1497", "crates/eliot-store/src/task_attempts.rs:2172", "crates/eliot-store/src/task_attempts.rs:3850", "crates/eliot-store/src/task_attempts.rs:5826"] },
-  { stage = 7, what = "Reuse scope, capacity and parked native custody when a merge rejection can continue the prior executor.", refs = ["crates/eliot-store/src/task_attempts.rs:4502"] },
-  { stage = 7, what = "Check claim and replacement authority while admitting the original start and refund a proven unsent start after supersession.", refs = ["crates/eliot-store/src/task_attempts.rs:1538", "crates/eliot-store/src/task_attempts.rs:6078"], symbols = ["begin_task_start", "claim_task", "settle_task_launch_refused"] },
+  { stage = 6, what = "Extend the existing start/revision/stop intent owner with adopted Runtime identity and exact receipts. Keep the Task rev, Workspace, capacity and source fences.", refs = ["crates/eliot-store/src/task_attempts/adoption.rs:7", "crates/eliot-store/src/task_attempts/adoption.rs:56", "crates/eliot-store/src/task_attempts/adoption.rs:323", "crates/eliot-store/src/task_attempts/adoption.rs:541", "crates/eliot-store/src/task_attempts/runtime.rs:135", "crates/eliot-store/src/task_attempts/dispatch.rs:106", "crates/eliot-store/src/task_attempts/intents.rs:536", "crates/eliot-store/src/task_attempts/stop.rs:4", "crates/eliot-store/src/task_attempts/recovery.rs:300", "crates/eliot-store/src/task_attempts/transitions.rs:465", "crates/eliot-store/src/task_attempts/dispatch.rs:178", "crates/eliot-store/src/task_attempts/workspaces.rs:142"] },
+  { stage = 7, what = "Reuse claim admission, scoped revision and custody receipt owners for Task controls.", refs = ["crates/eliot-store/src/task_attempts/claim.rs:42", "crates/eliot-store/src/task_attempts/intents.rs:536", "crates/eliot-store/src/task_attempts/transitions.rs:359", "crates/eliot-store/src/task_attempts/transitions.rs:720", "crates/eliot-store/src/task_attempts/intents.rs:844", "crates/eliot-store/src/task_attempts/facts.rs:24"] },
+  { stage = 7, what = "Reuse scope, capacity and parked native custody when a merge rejection can continue the prior executor.", refs = ["crates/eliot-store/src/task_attempts/edits.rs:347"] },
+  { stage = 7, what = "Check claim and replacement authority while admitting the original start and refund a proven unsent start after supersession.", refs = ["crates/eliot-store/src/task_attempts/transitions.rs:507", "crates/eliot-store/src/task_attempts/launch.rs:80"], symbols = ["begin_task_start", "claim_task", "settle_task_launch_refused"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/adoption.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Admit external sessions and persist pending adoptions and replay receipts."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/claim.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Validate and commit a claim with its route, capacity and revision fences."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/dispatch.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Read due runtime operations and authorize dispatch for the retained scope."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/edits.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Apply edits, dependency gates, resume and cancellation under the current revision."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/facts.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Verify Attempt credentials and commit authenticated runtime facts."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/intents.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Persist runtime intents, delivery state, input retries and revision receipts."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/launch.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Apply launch configuration and settle proven start refusals."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/management.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Admit managers and record plan submissions and replay receipts."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/projections.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Read owner waits, stop status and execution state and recover legacy waits."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/providers.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Maintain provider waits and continue eligible settled Attempts."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/recovery.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Plan start readback and reconcile exit, adoption and recovery evidence."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/restart_cleanup.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Verify restart-clean release authority against the retained verdict and custody."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/runtime.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Load runtime intents, validate launch bindings and project due work."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/scheduling.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Select expired claims and project manager and remote import work."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/source.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Resolve runtime sources, terminal turns and retained WIP evidence."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/stop.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Reconcile stop proof, pending commands and workspace snapshots."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/transitions.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Persist Attempt transitions and custody, including session and process receipts."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/turns.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Record observed turns, settle delivery and acknowledge revision input."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/usage_history.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Settle usage and project scoped Attempt history and cost evidence."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/workspaces.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Reserve, confirm and read Workspace custody and handoffs."
+why = "Part of the Task Attempt Store owner split from task_attempts.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/analysis/admission.rs"
+fate = "keep"
+stage = 3
+target = "task-controller.md"
+take = "Admit independent analyst and reviewer Attempts against the frozen subject."
+why = "Analysis and review use the same serialized Task Attempt writer."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/analysis/review.rs"
+fate = "keep"
+stage = 3
+target = "task-controller.md"
+take = "Record reviewer assignments and resolve review gates and stop outcomes."
+why = "Analysis and review use the same serialized Task Attempt writer."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/admission_gate/replacement.rs"
+fate = "keep"
+stage = 7
+target = "task-controller.md"
+take = "Reconcile executor replacement proposals and recheck custody and approval before claim."
+why = "Replacement decisions use the existing claim gate transaction."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/task_attempts/"
@@ -4354,7 +4561,7 @@ src = "checked"
 take = "Use a single transactional capacity API for Task Attempts and ordinary Agent generations."
 edits = [
   { stage = 2, what = "Use one transactional Account capacity API from Task claim and admission admit_start_postlude_tx. Count Attempt and Runtime as one slot, retain existing reservations after limit lowering, reacquire proven-released local slots on resume and restrict reserve to explicit interactive Owner launches.", refs = ["crates/eliot-store/src/capacity.rs:931", "crates/eliot-store/src/capacity.rs:1109", "crates/eliot-store/src/capacity.rs:1262"], symbols = ["reserve_tx", "require_account_room", "release_unstarted_tx"] },
-  { stage = 6, what = "Retain local Runtime reservations until qualified stop or terminal evidence. Use the same ledger for adopted scopes and retained generations.", refs = ["crates/eliot-store/src/capacity.rs:361", "crates/eliot-store/src/capacity.rs:849", "crates/eliot-store/src/capacity.rs:1254", "crates/eliot-store/src/capacity.rs:1721", "crates/eliot-store/src/task_attempts.rs:1642"] },
+  { stage = 6, what = "Retain local Runtime reservations until qualified stop or terminal evidence. Use the same ledger for adopted scopes and retained generations.", refs = ["crates/eliot-store/src/capacity.rs:361", "crates/eliot-store/src/capacity.rs:849", "crates/eliot-store/src/capacity.rs:1254", "crates/eliot-store/src/capacity.rs:1721", "crates/eliot-store/src/task_attempts/source.rs:215-233"] },
   { stage = 12, what = "Remove Run-specific custody conversion with the executor. Keep exact runtime custody and shared capacity release.", refs = ["crates/eliot-store/src/capacity.rs:5", "crates/eliot-store/src/capacity.rs:818", "crates/eliot-store/src/capacity.rs:820", "crates/eliot-store/src/capacity.rs:1529", "crates/eliot-store/src/capacity.rs:1531"], symbols = ["eliot_core::ScriptCustody", "eliot_core::ScriptCustody::Degraded", "eliot_core::ScriptCustody::Exact"] },
 ]
 
@@ -4529,7 +4736,7 @@ take = "Accepted-to-dispatched transition and durable command acknowledgement un
 why = "commands, writes и events уже durable-очередь"
 src = "checked"
 edits = [
-  { stage = 12, what = "P2a/P2b: bind Agent launch, resume, SEND and stop to the same native-effect owner as Task operations; keep the existing Agent launch/linked-SEND business receipts, frozen payload and exact unknown readback. Remove only the replaced native state transitions, not targetless or ordinary Agent command semantics.", refs = ["crates/eliot-store/src/dispatch.rs:145-247", "crates/eliot-store/src/dispatch.rs:296-580", "crates/eliot-store/src/dispatch.rs:848-941", "crates/eliot-daemon/src/plugin_host/host/actor.rs:896-907", "crates/eliot-daemon/src/plugin_host/host/actor.rs:1333-1358", "crates/eliot-store/src/dispatch.rs:721-841", "crates/eliot-store/src/native_operation.rs:1-171", "crates/eliot-store/src/native_events.rs:759-982", "crates/eliot-store/src/store/commands.rs:845-919", "crates/eliot-store/src/task_attempts.rs:2775-2971", "crates/eliot-daemon/src/router/command_verbs.rs:441-504"], symbols = ["dispatch_launch_tx", "dispatch_resume_tx", "dispatch_stop_tx", "dispatch_send_tx", "begin_task_initial_turn"] },
+  { stage = 12, what = "P2a/P2b: bind Agent launch, resume, SEND and stop to the same native-effect owner as Task operations; keep the existing Agent launch/linked-SEND business receipts, frozen payload and exact unknown readback. Remove only the replaced native state transitions, not targetless or ordinary Agent command semantics.", refs = ["crates/eliot-store/src/dispatch.rs:145-247", "crates/eliot-store/src/dispatch.rs:296-580", "crates/eliot-store/src/dispatch.rs:848-941", "crates/eliot-daemon/src/plugin_host/host/actor.rs:896-907", "crates/eliot-daemon/src/plugin_host/host/actor.rs:1333-1358", "crates/eliot-store/src/dispatch.rs:721-841", "crates/eliot-store/src/native_operation.rs:1-171", "crates/eliot-store/src/native_events.rs:759-982", "crates/eliot-store/src/store/commands.rs:845-919", "crates/eliot-store/src/task_attempts/intents.rs:903", "crates/eliot-daemon/src/router/command_verbs.rs:441-504"], symbols = ["dispatch_launch_tx", "dispatch_resume_tx", "dispatch_stop_tx", "dispatch_send_tx", "begin_task_initial_turn"] },
   { stage = 9, what = "Run command dispatch transitions in the shared write transaction and release events and effects only after their commit boundary.", refs = ["crates/eliot-store/src/dispatch.rs:1211", "crates/eliot-store/src/dispatch.rs:1221", "crates/eliot-store/src/dispatch.rs:1292", "crates/eliot-store/src/dispatch.rs:1304", "crates/eliot-store/src/dispatch.rs:1386", "crates/eliot-store/src/dispatch.rs:1393-1404", "crates/eliot-store/src/dispatch.rs:1425-1429", "crates/eliot-store/src/dispatch.rs:1584-1594"], symbols = ["dispatch_interrupt_stop", "dispatch_stop_interrupt", "dispatch_inner"] },
   { stage = 2, what = "Use current scope and committed start intent for Task dispatch. Preserve Agent launch/resume/stop. Keep dispatch authorization separate from replay of the frozen native receipt.", refs = ["crates/eliot-store/src/dispatch.rs:1391", "crates/eliot-store/src/dispatch.rs:139", "crates/eliot-store/src/dispatch.rs:245", "crates/eliot-store/src/dispatch.rs:754"], symbols = ["dispatch_inner", "dispatch_launch_tx", "dispatch_resume_tx", "dispatch_stop_tx"] },
   { stage = 6, what = "Preserve the frozen config revision and effort on send while moving effect dispatch to the shared Runtime. Wait for exact readback of earlier unresolved configure.", refs = ["crates/eliot-store/src/dispatch.rs:662-715"] },
@@ -5021,7 +5228,7 @@ edits = [
   { stage = 2, what = "Use one Hold owner for claim and retained Agent admission. Check the selected route and qualified Account together, preserve attribution and retry/probe ownership, and keep unqualified 429 or text from becoming Account-wide restrictions.", refs = ["crates/eliot-store/src/provider_holds/writes.rs:613", "crates/eliot-store/src/provider_holds/management.rs:119", "crates/eliot-store/src/provider_holds/admission.rs:143", "crates/eliot-store/src/provider_holds/admission.rs:430", "crates/eliot-store/src/provider_holds/writes.rs:1134"], symbols = ["migrate_legacy_holds", "provider_holds_for_scopes", "require_unheld_tx", "require_dispatch_tx", "record_restriction_tx"] },
   { stage = 3, what = "Read authenticated terminal Attempt facts, count route failures, and reserve or settle the exact Task probe. Commit one owner Envelope per Hold episode.", refs = ["crates/eliot-store/src/provider_holds/task_outcomes.rs:168", "crates/eliot-store/src/provider_holds/task_outcomes.rs:279", "crates/eliot-store/src/provider_holds/writes.rs:105", "crates/eliot-store/src/provider_holds/writes.rs:286"], symbols = ["read_task_turn_outcomes", "apply_task_turn_outcome_tx", "reserve_task_probe_tx", "settle_task_provider_probe_tx"] },
   { stage = 12, what = "P8a: retain provider origin but exclude only the normalized Codex generic-429 ambiguity code from inferred Task Outage. Consume the existing native_error.code; preserve explicit quota codes and other outage behavior, without a new schema field or retry owner.", refs = ["crates/eliot-store/src/provider_holds/task_outcomes.rs:378", "crates/eliot-store/src/provider_holds/task_outcomes.rs:87"], symbols = ["apply_task_turn_outcome_tx", "TaskNativeError"] },
-  { stage = 12, what = "Trace exact Task probe readback. Interruption reschedules the retained Hold before the success-only delete. Only live events move the cursor.", refs = ["crates/eliot-store/src/task_attempts.rs:8004", "crates/eliot-store/src/provider_holds/task_probes.rs:14", "crates/eliot-store/src/provider_holds/task_probes.rs:56", "crates/eliot-store/src/provider_holds/writes.rs:308", "crates/eliot-store/src/provider_holds/writes.rs:352", "crates/eliot-store/src/provider_holds/writes.rs:508", "crates/eliot-store/src/task_attempts.rs:7600"] },
+  { stage = 12, what = "Trace exact Task probe readback. Interruption reschedules the retained Hold before the success-only delete. Only live events move the cursor.", refs = ["crates/eliot-store/src/task_attempts/providers.rs:196", "crates/eliot-store/src/provider_holds/task_probes.rs:14", "crates/eliot-store/src/provider_holds/task_probes.rs:56", "crates/eliot-store/src/provider_holds/writes.rs:308", "crates/eliot-store/src/provider_holds/writes.rs:352", "crates/eliot-store/src/provider_holds/writes.rs:508", "crates/eliot-store/src/task_attempts/providers.rs:92"] },
   { stage = 12, what = "Preserve hold map updates during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-store/src/provider_holds/admin.rs:86"], symbols = ["BTreeMap::entry"] },
 ]
 
@@ -6187,7 +6394,7 @@ edits = [
   { stage = 7, what = "Retain the exact native.turn_evidence source for original-turn readback.", refs = ["plugins/codex/src/host/dispatch.rs:501"], symbols = ["crate::history::read"] },
   { stage = 12, what = "Keep Codex notifications on the Codex native client. The scanner matches notify by name against the Antigravity client.", refs = ["plugins/codex/src/host/native_setup.rs:260"], symbols = ["NativeClient::notify"] },
   { stage = 12, what = "Replace the in-host Codex session watcher with bounded read-only session inventory and observation. Keep managed runtime source receipts on the shared path.", symbols = ["crate::observe", "crate::observe::ObserverSession", "crate::observe::ObserverSession::live_poll_enabled", "ObserverSession::poll_live", "crate::observe::failed_attach_result", "crate::observe::ObserverSession::attach"] },
-  { stage = 12, what = "P1b: retain the returned thread for shutdown. Only the original start and exact resume identity can supply Task custody. Replay requires separate readiness evidence.", refs = ["plugins/codex/src/host/dispatch.rs:418-482", "plugins/codex/src/host/task_start.rs:642-829", "plugins/codex/src/host/task_input.rs:164-179", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1128-1159", "crates/eliot-daemon/src/plugin_host/host/runtime_call.rs:1-46", "crates/eliot-store/src/task_attempts.rs:4207-4249"] },
+  { stage = 12, what = "P1b: retain the returned thread for shutdown. Only the original start and exact resume identity can supply Task custody. Replay requires separate readiness evidence.", refs = ["plugins/codex/src/host/dispatch.rs:418-482", "plugins/codex/src/host/task_start.rs:642-829", "plugins/codex/src/host/task_input.rs:164-179", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1128-1159", "crates/eliot-daemon/src/plugin_host/host/runtime_call.rs:1-46", "crates/eliot-store/src/task_attempts/dispatch.rs:178"] },
 ]
 
 [[entry]]
@@ -7486,8 +7693,8 @@ take = "Bind executor claim and replacement Gates to the selected route, proposa
 why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
 src = "checked"
 edits = [
-  { stage = 12, what = "Select only allowed fallbacks on qualification failure. Check pins, custody and profile failure evidence at the next claim.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:675", "crates/eliot-store/src/task_attempts/admission_gate.rs:1644", "crates/eliot-store/src/task_attempts/infra.rs:110", "crates/eliot-daemon/src/router/command/task_execution.rs:2280", "crates/eliot-store/src/task_attempts.rs:9990", "crates/eliot-store/src/task_attempts/claim_admission.rs:241"] },
-  { stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:129", "crates/eliot-store/src/task_attempts/admission_gate.rs:816", "crates/eliot-store/src/task_attempts/admission_gate.rs:1136"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }
+  { stage = 12, what = "Select only allowed fallbacks on qualification failure. Check pins, custody and profile failure evidence at the next claim.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:611", "crates/eliot-store/src/task_attempts/admission_gate.rs:833", "crates/eliot-store/src/task_attempts/infra.rs:110", "crates/eliot-daemon/src/router/command/task_execution.rs:2280", "crates/eliot-store/src/task_attempts/claim.rs:251", "crates/eliot-store/src/task_attempts/claim_admission.rs:241"] },
+  { stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:294", "crates/eliot-store/src/task_attempts/admission_gate/replacement.rs:616", "crates/eliot-store/src/task_attempts/admission_gate.rs:1084"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }
 ]
 
 [[entry]]
