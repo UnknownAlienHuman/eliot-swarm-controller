@@ -430,6 +430,7 @@ impl Router {
         let retention = crate::config::load_daemon_config(&self.inner.data_root)?.retention;
         let report = crate::maintenance::run_now(
             &self.inner.store,
+            self.projection_readers(),
             &self.inner.data_root,
             &retention,
             &policy,

@@ -3,7 +3,7 @@
 use crate::logging;
 use eliot_core as core;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
-use eliot_store::{RetentionReport, Store};
+use eliot_store::{ProjectionReaders, RetentionReport, Store};
 use serde::Deserialize;
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -130,16 +130,25 @@ pub(crate) fn store_file_sizes(data_root: &Path) -> (u64, u64) {
 /// `maintenance.run`. A larger backlog continues on the configured tick.
 pub(crate) async fn run_now(
     store: &crate::rpc_latency::StoreLock,
+    readers: &Arc<ProjectionReaders>,
     data_root: &Path,
     retention: &RetentionConfig,
     policy: &Arc<SecretPolicy>,
     now: i64,
 ) -> Result<RetentionReport> {
     let mut epochs = 0;
-    let report = run_epochs(store, data_root, retention, policy, now, move || {
-        epochs += 1;
-        epochs > 1
-    })
+    let report = run_epochs(
+        store,
+        readers,
+        data_root,
+        retention,
+        policy,
+        now,
+        move || {
+            epochs += 1;
+            epochs > 1
+        },
+    )
     .await?;
     crate::work_truth_repo::collect_garbage(data_root).await?;
     Ok(report)
@@ -152,6 +161,7 @@ pub(crate) async fn run_now(
 /// to daemon shutdown, the RPC path stops after its first epoch.
 pub(crate) async fn run_epochs(
     store: &crate::rpc_latency::StoreLock,
+    readers: &Arc<ProjectionReaders>,
     data_root: &Path,
     retention: &RetentionConfig,
     policy: &Arc<SecretPolicy>,
@@ -168,7 +178,7 @@ pub(crate) async fn run_epochs(
             return Ok(total);
         }
         let epoch_start = std::time::Instant::now();
-        let mut report = match run_once(store, &mut remaining, policy, now).await {
+        let mut report = match run_once(store, readers, &mut remaining, policy, now).await {
             Ok(report) => report,
             Err(error) => {
                 logging::record(
@@ -275,6 +285,7 @@ pub(crate) async fn run_epochs(
 /// time budgets.
 async fn run_once(
     store: &crate::rpc_latency::StoreLock,
+    readers: &Arc<ProjectionReaders>,
     retention: &mut RetentionConfig,
     policy: &SecretPolicy,
     now: i64,
@@ -284,13 +295,24 @@ async fn run_once(
     let start = Instant::now();
     let mut total = RetentionReport::default();
     loop {
+        let commands = if let Some(days) = retention.commands_days {
+            let cursor = store.lock().await.command_retention_cursor();
+            Some(
+                crate::common::read_snapshot(readers, move |reader| {
+                    reader.discover_command_retention(cursor, days, now)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         let queued = Instant::now();
         let mut guard = store.lock().await;
         let acquired = Instant::now();
         let pass = guard.prune_retention(
             Some(retention.events_retention_seconds()),
             retention.processes_seconds,
-            retention.commands_days,
+            commands,
             retention.mail_days,
             now,
         );

@@ -63,7 +63,7 @@ const MAX_SET_DEPTH: i64 = 1_000;
 const MAX_SET_MEMBERS: usize = RETENTION_BATCH_ENTRIES as usize;
 /// Prunable roots deleted per pass. The candidate sweep skips kept roots in
 /// place and stops here, so kept sets never starve the pass.
-const MAX_PRUNE_ROOTS: i64 = 50;
+const MAX_PRUNE_ROOTS: usize = 50;
 /// Expired root candidates, oldest first: the first page and the keyed
 /// continuation past the last examined `(created_at, id)`. Both ride the
 /// `commands_prune_roots` partial index and stop at the batch bound, so no
@@ -160,6 +160,15 @@ impl RetentionReport {
     }
 }
 
+/// Advisory results from one committed snapshot. Only the writer advances
+/// the cursor, and only current rows can authorize deletion.
+pub struct CommandRetention {
+    cutoff: i64,
+    start: Option<(i64, String)>,
+    next: Option<(i64, String)>,
+    roots: Vec<(String, std::collections::HashSet<String>)>,
+}
+
 struct SubtreeMember {
     id: String,
     depth: i64,
@@ -200,28 +209,9 @@ fn retention_cutoffs(
         ));
     }
     let seconds_cutoff = |seconds: i64| now.saturating_sub(seconds.saturating_mul(MS_PER_SECOND));
-    let commands_cutoff = match commands_days {
-        Some(days) => {
-            if days <= 0 {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "retention windows must be positive days",
-                ));
-            }
-            // Command/write bindings must outlive the retry window no
-            // matter how short the configured window is: a pruned id
-            // must read back as id_expired, never as a new request.
-            // The floor adds the allowed generator-clock skew, plus one
-            // millisecond so the integer-millisecond boundary favors
-            // retention: a ULID generated exactly the skew ahead of its
-            // row still reads expired after pruning.
-            let window = days
-                .saturating_mul(MS_PER_DAY)
-                .max(EXTERNAL_CALL_RETENTION_MS);
-            Some(now.saturating_sub(window))
-        }
-        None => None,
-    };
+    let commands_cutoff = commands_days
+        .map(|days| command_cutoff(days, now))
+        .transpose()?;
     let mail_cutoff = match mail_days {
         Some(days) => {
             if days <= 0 {
@@ -252,6 +242,21 @@ fn retention_cutoffs(
         deliveries: now.saturating_sub(DELIVERY_RETENTION_MS),
         writes: now.saturating_sub(EXTERNAL_CALL_RETENTION_MS),
     })
+}
+
+fn command_cutoff(days: i64, now: i64) -> Result<i64> {
+    if days <= 0 {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "retention windows must be positive days",
+        ));
+    }
+    // Even a ULID generated the full allowed skew ahead must read back as
+    // id_expired after pruning. The retry floor includes that skew plus 1 ms.
+    let window = days
+        .saturating_mul(MS_PER_DAY)
+        .max(EXTERNAL_CALL_RETENTION_MS);
+    Ok(now.saturating_sub(window))
 }
 
 impl Store {
@@ -314,18 +319,13 @@ impl Store {
         &mut self,
         events_seconds: Option<i64>,
         processes_seconds: Option<i64>,
-        commands_days: Option<i64>,
+        commands: Option<CommandRetention>,
         mail_days: Option<i64>,
         now: i64,
     ) -> Result<RetentionReport> {
         self.ensure_writer_healthy()?;
-        let result = self.prune_retention_inner(
-            events_seconds,
-            processes_seconds,
-            commands_days,
-            mail_days,
-            now,
-        );
+        let result =
+            self.prune_retention_inner(events_seconds, processes_seconds, commands, mail_days, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -334,25 +334,20 @@ impl Store {
         &mut self,
         events_seconds: Option<i64>,
         processes_seconds: Option<i64>,
-        commands_days: Option<i64>,
+        commands: Option<CommandRetention>,
         mail_days: Option<i64>,
         now: i64,
     ) -> Result<RetentionReport> {
-        let cutoffs = retention_cutoffs(
-            events_seconds,
-            processes_seconds,
-            commands_days,
-            mail_days,
-            now,
-        )?;
+        let cutoffs = retention_cutoffs(events_seconds, processes_seconds, None, mail_days, now)?;
         let (events_deleted, pruned_through) = match cutoffs.events {
             Some(cutoff) => self.prune_events(cutoff)?,
             None => (0, coverage_pruned_through(&self.connection)?),
         };
         let (cleanup_plans_deleted, artifact_tombstones_deleted) =
             self.prune_cleanup_metadata(now)?;
-        let commands_deleted = match cutoffs.commands {
-            Some(cutoff) => self.prune_commands(cutoff)?,
+        let scan_commands = commands.is_some();
+        let commands_deleted = match commands {
+            Some(plan) => self.prune_commands(plan)?,
             None => 0,
         };
         let writes_deleted = self.prune_writes(cutoffs.writes)?;
@@ -371,8 +366,7 @@ impl Store {
             events_deleted,
             pruned_through,
             commands_deleted,
-            command_scan_more: cutoffs.commands.is_some()
-                && self.retention_commands_cursor.is_some(),
+            command_scan_more: scan_commands && self.retention_commands_cursor.is_some(),
             writes_deleted,
             mail_deleted,
             digests_deleted,
@@ -517,25 +511,25 @@ impl Store {
         Ok((released + deleted as i64, last_deleted))
     }
 
-    fn prune_commands(&mut self, cutoff: i64) -> Result<i64> {
-        // Bounded candidate sweep through the persistent keyset cursor:
-        // successive passes resume past the last examined expired root instead
-        // of restarting at the oldest, so kept roots are not revisited every
-        // pass under the Store lock. Each pass pages expired roots in bounded
-        // batches and walks one bounded subtree per candidate. Kept or
-        // oversize sets are skipped in place so they never starve later
-        // eligible roots, and the pass stops at the root/row/examination
-        // budgets with each set pruned atomically. No pass
-        // materializes every expired command tree: each candidate costs one
-        // bounded subtree walk, and the sweep stops early once the root
-        // budget is doomed or the examination bound is reached.
+    pub fn command_retention_cursor(&self) -> Option<(i64, String)> {
+        self.retention_commands_cursor.clone()
+    }
+
+    /// Scan on a projection reader, resuming at the writer's last examined
+    /// root. Protected and oversized trees never enter the writer's batch.
+    pub fn discover_command_retention(
+        &self,
+        start: Option<(i64, String)>,
+        days: i64,
+        now: i64,
+    ) -> Result<CommandRetention> {
         const CANDIDATE_BATCH: i64 = 64;
         const MAX_CANDIDATES_EXAMINED: i64 = 256;
-        let mut doomed: Vec<SubtreeMember> = Vec::new();
-        let mut doomed_roots: i64 = 0;
+        let cutoff = command_cutoff(days, now)?;
+        let mut roots = Vec::new();
+        let mut member_count = 0;
         let mut examined: i64 = 0;
-        let mut cursor: Option<(i64, String)> = self.retention_commands_cursor.clone();
-        let mut exhausted = false;
+        let mut cursor = start.clone();
         'sweep: loop {
             let (sql, mut candidate_params): (&str, Vec<rusqlite::types::Value>) = match &cursor {
                 None => (
@@ -560,57 +554,78 @@ impl Store {
                 .map_err(sql_error!())?
                 .collect::<rusqlite::Result<_>>()
                 .map_err(sql_error!())?;
-            if batch.is_empty() {
-                exhausted = true;
-                cursor = None;
-                break;
-            }
             for (root, root_created) in &batch {
-                if doomed_roots >= MAX_PRUNE_ROOTS {
+                if roots.len() >= MAX_PRUNE_ROOTS || examined >= MAX_CANDIDATES_EXAMINED {
                     break 'sweep;
                 }
                 examined += 1;
-                if examined > MAX_CANDIDATES_EXAMINED {
-                    break 'sweep;
-                }
                 // Advance the persistent cursor past every examined root so
                 // a budget stop resumes at the first unexamined root instead
                 // of skipping the rest of this batch on the next pass.
                 let previous_cursor = cursor.replace((*root_created, root.clone()));
-                let Some(members) = bounded_command_set(&self.connection, root, true)? else {
+                let Some(members) =
+                    prunable_command_set(&self.connection, root, cutoff, MAX_SET_MEMBERS)?
+                else {
                     continue;
                 };
-                if command_set_protection(&members, cutoff).is_some()
-                    || members.iter().all(|member| member.first_owner_message_ref)
-                {
-                    continue;
-                }
-                if members.len() + doomed.len() > MAX_SET_MEMBERS {
+                if members.len() + member_count > MAX_SET_MEMBERS {
                     // This eligible set fits a fresh batch. Revisit it first.
                     cursor = previous_cursor;
                     break 'sweep;
                 }
-                doomed_roots += 1;
-                doomed.extend(members);
-                if doomed.len() >= MAX_SET_MEMBERS {
+                member_count += members.len();
+                roots.push((root.clone(), members.into_iter().map(|m| m.id).collect()));
+                if member_count >= MAX_SET_MEMBERS {
                     break 'sweep;
                 }
             }
             if batch.len() < CANDIDATE_BATCH as usize {
-                exhausted = true;
                 cursor = None;
                 break;
             }
         }
-        // Persist the sweep position: the next pass resumes past the last
-        // examined root, wrapping to the oldest only once the eligible set is
-        // exhausted. Examination stays bounded per pass by the budgets above.
-        self.retention_commands_cursor = if exhausted { None } else { cursor };
-        doomed.sort_by_key(|member| std::cmp::Reverse(member.depth));
+        Ok(CommandRetention {
+            cutoff,
+            start,
+            next: cursor,
+            roots,
+        })
+    }
+
+    fn prune_commands(&mut self, plan: CommandRetention) -> Result<i64> {
+        // Periodic maintenance and maintenance.run can overlap. A losing
+        // scan must neither rewind the cursor nor skip another scan's work.
+        if self.retention_commands_cursor != plan.start {
+            return Ok(0);
+        }
+        if plan.roots.is_empty() {
+            self.retention_commands_cursor = plan.next;
+            return Ok(0);
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
+        let mut doomed = Vec::new();
+        for (root, expected) in plan.roots {
+            let still_root: bool = db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND parent_command IS NULL)",
+                [&root],
+                |row| row.get(0)
+            ));
+            if !still_root {
+                continue;
+            }
+            // Bound even a growing tree by its share of the original batch.
+            // Recompute depth, first-message references and every keep signal.
+            if let Some(members) = prunable_command_set(&tx, &root, plan.cutoff, expected.len())?
+                && members.len() == expected.len()
+                && members.iter().all(|m| expected.contains(&m.id))
+            {
+                doomed.extend(members);
+            }
+        }
+        doomed.sort_by_key(|member| std::cmp::Reverse(member.depth));
         // Preserve the input rows and retire the expansion before deleting its other members.
         detach_first_message_commands(
             &tx,
@@ -629,9 +644,10 @@ impl Store {
         )
         .map_err(sql_error!())?;
         if deleted > 0 {
-            advance_external_call_id_fence_tx(&tx, cutoff).map_err(sql_error!())?;
+            advance_external_call_id_fence_tx(&tx, plan.cutoff).map_err(sql_error!())?;
         }
         commit_transaction(tx, &self.write_faulted)?;
+        self.retention_commands_cursor = plan.next;
         Ok(deleted)
     }
 
@@ -824,12 +840,27 @@ fn legacy_advisory_retention_candidates(bounded: bool) -> String {
     )
 }
 
+fn prunable_command_set(
+    connection: &Connection,
+    root: &str,
+    cutoff: i64,
+    limit: usize,
+) -> Result<Option<Vec<SubtreeMember>>> {
+    Ok(
+        bounded_command_set(connection, root, true, limit)?.filter(|members| {
+            command_set_protection(members, cutoff).is_none()
+                && members.iter().any(|member| !member.first_owner_message_ref)
+        }),
+    )
+}
+
 fn bounded_command_set(
     connection: &Connection,
     root: &str,
     has_first_owner_message: bool,
+    limit: usize,
 ) -> Result<Option<Vec<SubtreeMember>>> {
-    match subtree_members_tx(connection, root, has_first_owner_message) {
+    match subtree_members_tx(connection, root, has_first_owner_message, limit) {
         Ok((members, false)) => Ok(Some(members)),
         Ok((_, true)) => Ok(None),
         // Preserve a set past the traversal bound without failing the pass.
@@ -1110,9 +1141,10 @@ fn subtree_members_tx(
     connection: &Connection,
     root: &str,
     has_first_owner_message: bool,
+    limit: usize,
 ) -> Result<(Vec<SubtreeMember>, bool)> {
     use std::collections::{HashMap, HashSet, VecDeque};
-    let cap = MAX_SET_MEMBERS + 1;
+    let cap = limit + 1;
     let mut visited: HashSet<String> = HashSet::new();
     let mut depth_of: HashMap<String, i64> = HashMap::new();
     let mut frontier: VecDeque<String> = VecDeque::new();
@@ -1120,6 +1152,9 @@ fn subtree_members_tx(
     depth_of.insert(root.to_owned(), 0);
     frontier.push_back(root.to_owned());
     let mut truncated = false;
+    let mut statement = connection
+        .prepare_cached("SELECT id FROM commands WHERE parent_command = ?1 LIMIT ?2")
+        .map_err(sql_error!())?;
     while let Some(parent) = frontier.pop_front() {
         let depth = depth_of[&parent];
         if depth >= MAX_SET_DEPTH {
@@ -1135,9 +1170,6 @@ fn subtree_members_tx(
         }
         // One bounded child page per parent: an oversize fan-out reports
         // truncation without fetching the whole child list.
-        let mut statement = connection
-            .prepare("SELECT id FROM commands WHERE parent_command = ?1 LIMIT ?2")
-            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![parent, (remaining as i64) + 1], |row| {
                 row.get::<_, String>(0)
@@ -1162,7 +1194,7 @@ fn subtree_members_tx(
             break;
         }
     }
-    if truncated || visited.len() > MAX_SET_MEMBERS {
+    if truncated || visited.len() > limit {
         return Ok((Vec::new(), true));
     }
     let depth_of_snapshot = depth_of;

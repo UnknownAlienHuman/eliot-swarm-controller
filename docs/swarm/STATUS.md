@@ -257,6 +257,35 @@ All 20 controls retained the Agent and returned `Unknown` twice. The missing com
 
 Swarm task notes record the base reproduction in `01M9R46R2SM73ZTR8P187J612V` (764490) and the port results in `01M9R49G36EBJ5Y4K9XM0DC5C8` (764724). The earlier run on `2944e4aa2` is recorded in `01M9QJ0MQPRSYG7RRNQ2X7SWHB` (730238) and `01M9QJ9PN0T9EREQJ2GK9JPHD1` (730596). These are Store restart measurements. No live harness, Git removal or production backup restore ran.
 
+### Command retention under foreground writes (#2433), 2026-12-13
+
+**Measured on Windows with Rust 1.100.1 and SQLite 3.54.1.** A temporary debug Rust probe compared `063bd392d` and `bbfd1715e` back to back on the same machine. Each run opened a fresh WAL database with `Store::open`. Two threads shared a mutex around the writer. Five milliseconds after the start barrier the foreground thread submitted a Stop for an idle Agent, released the writer, then acquired it again for `record_write`. The candidate used `ProjectionReaders::read` between copying the cursor and applying the batch. Times cover Store calls and mutex contention. No daemon IPC or live harness ran.
+
+All 257 expired roots shared a timestamp and each had 127 children. The last child of each of the first 256 roots was unknown. Both runs deleted zero commands on the first pass and all 128 commands of the final tree on the next pass. The candidate resumed from `(1, r255)`. Readback found all 32,768 protected commands, one accepted Stop and one write receipt.
+
+| Writer acquisition | Base wait (µs) | Base hold (µs) | Candidate wait (µs) | Candidate hold (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Copy first cursor | — | — | 8 | 2 |
+| Pass 1, protected trees | 5 | 479841 | 0 | 2829 |
+| Foreground Stop | 474479 | 12430 | 2 | 13262 |
+| Foreground receipt | 14975 | 3363 | 1 | 4253 |
+| Copy continuation cursor | — | — | 1 | 1 |
+| Pass 2, eligible tree | 12423 | 14976 | 0 | 16080 |
+
+The candidate spent 213,897 µs before taking the first apply lock, including cursor copy and snapshot discovery. Timings varied. In the earlier separate runs, protected-pass holds were 748,331 and 1,856 µs and eligible-pass holds were 17,079 and 83,752 µs respectively. These samples show the effect of moving discovery off the writer. They establish no bound on deletion latency.
+
+For the stale-snapshot case, two scans started at `(1, r256)` and selected five eligible two-row trees. After both reads ended, a separate transaction changed four trees before the writer applied the first plan.
+
+| Change after discovery | Rows remaining after apply |
+| --- | ---: |
+| Mark a child unknown | 2 of 2 |
+| Add an expired child | 3 of 3 |
+| Replace a child ID at unchanged size | 2 of 2 |
+| Reparent the root under a protected tree | 2 of 2 |
+| Leave the control tree unchanged | 0 of 2 |
+
+The writer reported two deletions. Applying the competing plan deleted zero and left the cursor at the beginning. `PRAGMA foreign_key_check` returned no violations.
+
 ### Legacy project check evidence after pruning (#2425), 2026-12-13
 
 **Measured on Windows with Rust 1.100.1 and SQLite 3.54.1.** A temporary Rust probe used `Store::open` at `18916164c` to create a disposable v211 database. On a clean copy, `Store::prune_retention` with a 60-second event window removed events 31–34 and all four linked obligations. Fresh event 35 and its obligation remained.

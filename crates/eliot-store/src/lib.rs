@@ -70,7 +70,9 @@ pub use projects::ProjectRegistrationInput;
 pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };
-pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
+pub use retention::{
+    CommandRetention, RetentionReport, RetentionSpaceStatus, StoreCompactionReport,
+};
 pub use turn_recovery::{
     ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
     TurnStallEvidence,

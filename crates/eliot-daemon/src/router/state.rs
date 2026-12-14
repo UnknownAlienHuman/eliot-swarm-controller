@@ -108,6 +108,10 @@ pub(super) struct PluginCrashStatus {
 }
 
 impl Router {
+    pub(crate) fn projection_readers(&self) -> &Arc<eliot_store::ProjectionReaders> {
+        &self.inner.projection_readers
+    }
+
     /// Pin one committed snapshot for the projection and its authority checks.
     /// Mutations still recheck authority on the writer at admission.
     pub(super) async fn read_snapshot<T: Send + 'static>(
