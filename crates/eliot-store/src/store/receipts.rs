@@ -227,11 +227,7 @@ impl Store {
             }
         }
         validate_external_call_id(&tx, id, now)?;
-        let pending = match method {
-            "cleanup.apply_all" => result["state"] == "running",
-            "goal.round" => result["outcome"] == "Running",
-            _ => false,
-        };
+        let pending = method == "cleanup.apply_all" && result["state"] == "running";
         let effect = WriteEffect {
             id,
             effect_id: id,
