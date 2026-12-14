@@ -23,6 +23,7 @@ use eliot_plugin::{
         validate_source_plan, with_claimed_context, with_context_points, with_safe_point_steer,
     },
     skill,
+    start_classification::{StartPoint, format_start_reason, start_failure},
 };
 use serde_json::{Value, json};
 use std::{
@@ -30,10 +31,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-use tokio::{
-    sync::{mpsc, oneshot},
-    time::Instant,
-};
+use tokio::{sync::mpsc, time::Instant};
 
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -54,94 +52,81 @@ struct Initialized {
     instance_dir: String,
 }
 
-struct FailedStart {
-    /// Retained after native exit and output drain; retirement does not
-    /// depend on delivery of the start RPC response. Proven-no-effect
-    /// starts never spawn, so this stays false for them: the daemon
-    /// retires the plugin on the failed value instead.
-    endpoint_exited: bool,
-}
-
-/// Where a start failure happened relative to the first native CLI spawn.
-/// Every variant except `PostSpawn` proves no native process exists yet:
-/// plan validation runs before any native resource, the MCP config write
-/// and skill-root check only touch the private instance tree, and a failed
-/// spawn by definition produced no child. `PostSpawn` is the boundary pin: anything
-/// at or after a live child keeps its honest classification and never
-/// converts. Only constructed in tests to pin the boundary: production
-/// never converts a post-spawn failure into a proven-no-effect value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartPhase {
-    /// Frozen-profile/workspace/cmd/settings validation in `plan_start`,
-    /// including the `inherit` owner-scan refusal, MCP policy checks, and
-    /// the resume-scope check. Covers the cmd-resolution and settings
-    /// pre-spawn refusals.
-    Plan,
-    /// Private per-session MCP config file creation (MCP config write).
-    McpConfig,
-    /// Private per-session file for Claude's append-system-prompt option.
-    OwnerRules,
-    /// Daemon-materialized skill-root availability check (skill
-    /// materialization) before `--plugin-dir` is passed to the CLI.
-    Skill,
-    /// Owned CLI spawn failure with no child produced.
-    Spawn,
-    /// At or after a live native child. Never proven-no-effect.
-    PostSpawn,
-}
-
-/// Whether a failure in this start phase proves no native process was
-/// spawned by this generation, so the launch settles as a definite failed
-/// start instead of unknown. This is the regression anchor for the
-/// pre-spawn rule: every phase before the first spawn maps here, and no
-/// post-spawn phase may. Validation and private-tree file preparation happen
-/// before any session effect, so all pre-spawn
-/// codes (including `unknown`) settle failed. Adding a phase forces an
-/// explicit entry in the classification test below.
-fn start_point_for_phase(phase: StartPhase) -> eliot_plugin::start_classification::StartPoint {
-    use eliot_plugin::start_classification::StartPoint;
-    match phase {
-        StartPhase::Plan | StartPhase::McpConfig | StartPhase::OwnerRules | StartPhase::Skill => {
-            StartPoint::BeforeSpawn
-        }
-        StartPhase::Spawn => StartPoint::SpawnRefused,
-        StartPhase::PostSpawn => StartPoint::AfterDispatch,
-    }
-}
-
-fn start_failure_is_proven_no_effect(phase: StartPhase, _code: &str) -> bool {
-    eliot_plugin::start_classification::is_proven_no_effect(start_point_for_phase(phase))
-}
-
-/// One pre-spawn failure: where it happened and the triggering error. The
-/// caller converts this into the authoritative proven-no-effect failed
-/// start instead of an error, so the daemon settles the launch failed and
-/// retires the plugin instead of pinning an unknown Agent.
-struct PhaseFailure {
-    phase: StartPhase,
-    // Boxed: the diagnostics-carrying Error is large (clippy result_large_err).
-    error: Box<Error>,
+enum FailedStart {
+    AwaitingRetirement,
+    Exited,
 }
 
 const INHERIT_MCP_CHECK: &str = "plugin.claude.start.plan.inherit_mcp";
 
-/// Typed reason for one proven-no-effect failed start. Static per phase
-/// plus the triggering error code. Use a fixed reason unless the refusal
-/// carries an explicitly safe owner action.
-fn prespawn_reason(phase: StartPhase, code: &str) -> String {
-    let what = match phase {
-        StartPhase::Plan => "Claude start refused pre-spawn",
-        StartPhase::McpConfig => "Claude MCP config could not be prepared",
-        StartPhase::OwnerRules => "Claude owner rules could not be prepared",
-        StartPhase::Skill => "Claude skill root is unavailable",
-        StartPhase::Spawn => "Claude CLI failed to spawn",
-        StartPhase::PostSpawn => "Claude start failed after native spawn",
-    };
-    eliot_plugin::start_classification::format_start_reason(
-        what,
-        code,
-        "no native process was spawned by this generation",
-    )
+enum StartPhase {
+    Plan,
+    McpConfig,
+    OwnerRules,
+    Skill,
+    Spawn,
+    PostSpawn,
+}
+
+struct PhaseFailure {
+    phase: StartPhase,
+    error: Box<Error>,
+}
+
+impl PhaseFailure {
+    /// Describe Claude's launch boundary. Runtime settles the command after
+    /// checking its own process custody and output drain.
+    fn report(self, params: &AgentStartParams) -> Result<Value> {
+        let mut error = *self.error;
+        let (phase, what) = match self.phase {
+            StartPhase::Plan => ("plan", "Claude start refused pre-spawn"),
+            StartPhase::McpConfig => ("mcp_config", "Claude MCP config could not be prepared"),
+            StartPhase::OwnerRules => ("owner_rules", "Claude owner rules could not be prepared"),
+            StartPhase::Skill => ("skill", "Claude skill root is unavailable"),
+            StartPhase::Spawn => ("spawn", "Claude CLI failed to spawn"),
+            StartPhase::PostSpawn => {
+                return start_failure(
+                    params,
+                    "claude",
+                    "post_spawn",
+                    StartPoint::AfterDispatch,
+                    error,
+                    None,
+                    None,
+                );
+            }
+        };
+        let point = if matches!(self.phase, StartPhase::Spawn) {
+            StartPoint::SpawnRefused
+        } else {
+            StartPoint::BeforeSpawn
+        };
+        let mut reason = format_start_reason(
+            what,
+            error.code.as_str(),
+            "no native process was spawned by this generation",
+        );
+        if error.failure_where.as_deref() == Some(INHERIT_MCP_CHECK) {
+            reason.push_str(
+                ". Set mcp = \"minimal\" in the Claude profile, or start an ad-hoc Claude chat",
+            );
+        }
+        if error.origin.is_none() && !matches!(self.phase, StartPhase::Plan) {
+            error = error.with_origin(
+                eliot_core::FailureOrigin::Environment,
+                "native executable or private file preparation failed",
+            );
+        }
+        start_failure(
+            params,
+            "claude",
+            phase,
+            point,
+            error.with_message(reason),
+            None,
+            None,
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,51 +167,8 @@ struct AgentSession {
     native: ClaudeProcess,
     // Keep the private per-session MCP config alive with the owned CLI.
     mcp_config: Option<ClaudeMcpConfigFile>,
-    native_client: ClaudeClient,
     events: EventHandle,
-    pending_turn: PendingTurn,
     stop_command_id: Option<String>,
-}
-
-/// A send deadline ends the RPC wait, not the native input. Keep its exact
-/// receiver until the event task commits an association or a definite refusal.
-#[derive(Default)]
-struct PendingTurn {
-    pending: Option<TurnWaiter>,
-}
-
-struct TurnWaiter {
-    outcome: oneshot::Receiver<TurnOutcome>,
-}
-
-impl PendingTurn {
-    fn finish(&mut self, outcome: TurnOutcome) -> Value {
-        self.pending
-            .take()
-            .expect("registered send owns its waiter");
-        match outcome {
-            TurnOutcome::Associated(turn_id) => {
-                json!({"state": "applied", "turn_id": turn_id})
-            }
-            TurnOutcome::Rejected(reason) => rejected_control(&reason),
-            TurnOutcome::Unknown(reason) => {
-                send_unknown("claude_turn_association_unknown", &reason)
-            }
-        }
-    }
-
-    fn reconcile(&mut self) {
-        let Some(pending) = self.pending.as_mut() else {
-            return;
-        };
-        match pending.outcome.try_recv() {
-            Ok(outcome) => {
-                self.finish(outcome);
-            }
-            Err(oneshot::error::TryRecvError::Empty) => {}
-            Err(oneshot::error::TryRecvError::Closed) => self.pending = None,
-        }
-    }
 }
 
 fn send_unknown(cause: &str, reason: &str) -> Value {
@@ -267,46 +209,10 @@ struct StartPlan {
     resume_ref: Option<String>,
 }
 
-/// One unconfirmed stage of the shared uncommitted-session rollback.
-/// The event consumer stays alive through termination and drain while
-/// suppressed, then closes: closing first drops the frame queue and a
-/// late trailing record overflows even with a confirmed child exit.
-struct RollbackCleanup {
-    stage: &'static str,
-    error: Error,
-}
-
-/// Pure stage selection for the shared rollback: the first unconfirmed
-/// stage wins, in execution order. Callers keep their own failure
-/// classification and retained session state.
-fn select_rollback_failure(
-    begin_error: Option<Error>,
-    exit_error: Option<Error>,
-    drain_error: Option<Error>,
-) -> Option<RollbackCleanup> {
-    if let Some(error) = begin_error {
-        Some(RollbackCleanup {
-            stage: "begin_stop",
-            error,
-        })
-    } else if let Some(error) = exit_error {
-        Some(RollbackCleanup {
-            stage: "terminate",
-            error,
-        })
-    } else {
-        drain_error.map(|error| RollbackCleanup {
-            stage: "drain",
-            error,
-        })
-    }
-}
-
-/// Serve one request, then continue the loop or end it, with whether a
-/// shutdown reply completed.
-enum Serve {
-    Continue,
-    End(bool),
+enum CloseMode {
+    Rollback,
+    Graceful,
+    Shutdown,
 }
 
 struct TargetEnvironment {
@@ -316,28 +222,15 @@ struct TargetEnvironment {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let mut peer = Peer::stdio();
-    let client = peer.client();
     let (request_tx, mut requests) = mpsc::channel(16);
-    let reader = tokio::spawn(async move {
-        while let Some(request) = peer.next_request().await {
-            if request_tx.send(request).await.is_err() {
-                break;
-            }
-        }
-    });
-
+    let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
     let mut plugin = ClaudePlugin::default();
     let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
     let mut pending_request = None;
     loop {
-        if plugin
-            .failed_start
-            .as_ref()
-            .is_some_and(|failed| failed.endpoint_exited)
-        {
+        if matches!(plugin.failed_start, Some(FailedStart::Exited)) {
             native_endpoint_retired = true;
             break;
         }
@@ -362,20 +255,47 @@ pub(crate) async fn run() -> Result<()> {
                 request = requests.recv() => request,
             }
         };
-        let Some(request) = request else {
+        let Some((request, client)) = request else {
             break;
         };
-        let (serve, next) =
-            serve_request_preemptible(&mut plugin, &client, &mut requests, request).await;
-        if let Some(next) = next {
-            pending_request = Some(next);
+        if client.is_retired() {
+            break;
         }
-        match serve {
-            Serve::Continue => {}
-            Serve::End(done) => {
-                completed_shutdown = done;
-                break;
+        let compact = eliot_plugin::is_compact_command(&request);
+        let dispatch = Box::pin(plugin.dispatch(&request, &client));
+        let result = if compact {
+            dispatch_compact(&mut requests, dispatch).await
+        } else if request.method == "agent.snapshot" {
+            eliot_plugin::preemptible_snapshot(&mut requests, dispatch).await
+        } else {
+            eliot_plugin::SnapshotDispatch::Ready(dispatch.await)
+        };
+        let result = match result {
+            eliot_plugin::SnapshotDispatch::Ready(result) => result,
+            eliot_plugin::SnapshotDispatch::Preempted(next) => {
+                if compact && let Some(session) = plugin.session.as_ref() {
+                    session.events.abort_compact().await;
+                }
+                let Some(next) = next else { break };
+                pending_request = Some(next);
+                let reason = if compact {
+                    "compact was preempted by host control"
+                } else {
+                    "status snapshot was preempted by a host request"
+                };
+                Err(Error::new(ErrorCode::Busy, reason))
             }
+        };
+        if client
+            .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if request.method == "shutdown" {
+            completed_shutdown = true;
+            break;
         }
     }
 
@@ -385,14 +305,13 @@ pub(crate) async fn run() -> Result<()> {
                 &mut session.native.transport,
                 async {
                     session.events.drain_native().await?;
-                    session.events.close().await;
-                    Ok(())
+                    session.events.close().await
                 },
             )
             .await;
         }
     } else if !completed_shutdown {
-        plugin.shutdown_owned().await;
+        let _ = plugin.shutdown_paths(true).await;
     }
     reader.abort();
     let _ = reader.await;
@@ -408,141 +327,33 @@ pub(crate) async fn run() -> Result<()> {
     }
 }
 
-/// Serve one ordinary request: dispatch it, reply, and report whether the loop
-/// must end.
-async fn serve_request(
-    plugin: &mut ClaudePlugin,
-    client: &PeerClient,
-    request: RpcRequest,
-) -> Serve {
-    let is_shutdown = request.method == "shutdown";
-    let result = plugin.dispatch(&request, client).await;
-    let response = client
-        .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
-        .await;
-    if is_shutdown {
-        Serve::End(response.is_ok())
-    } else if response.is_err() {
-        Serve::End(false)
-    } else {
-        Serve::Continue
-    }
-}
-
-/// Serve one ordinary request, preempting a status snapshot or a compact
-/// verb: a host control arriving during their dispatch answers the
-/// in-flight request `busy` and is retained for the next iteration, so
-/// Stop always wins over a hung compaction. Every other method dispatches
-/// to completion, so no mutating effect is dropped or canceled. A dead
-/// transport ends the loop.
-async fn serve_request_preemptible(
-    plugin: &mut ClaudePlugin,
-    client: &PeerClient,
-    requests: &mut mpsc::Receiver<RpcRequest>,
-    request: RpcRequest,
-) -> (Serve, Option<RpcRequest>) {
-    if eliot_plugin::is_compact_command(&request) {
-        return serve_compact_preemptible(plugin, client, requests, request).await;
-    }
-    if request.method != "agent.snapshot" {
-        return (serve_request(plugin, client, request).await, None);
-    }
-    match eliot_plugin::preemptible_snapshot(requests, plugin.dispatch(&request, client)).await {
-        eliot_plugin::SnapshotDispatch::Ready(result) => {
-            let response = client
-                .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
-                .await;
-            if response.is_err() {
-                (Serve::End(false), None)
-            } else {
-                (Serve::Continue, None)
-            }
-        }
-        eliot_plugin::SnapshotDispatch::Preempted(next) => {
-            let preempted = client
-                .respond(
-                    request.id.clone(),
-                    Err(Error::new(
-                        ErrorCode::Busy,
-                        "status snapshot was preempted by a host request",
-                    )),
-                    Instant::now() + RPC_TIMEOUT,
-                )
-                .await;
-            if preempted.is_err() {
-                (Serve::End(false), None)
-            } else if let Some(next) = next {
-                (Serve::Continue, Some(next))
-            } else {
-                (Serve::End(false), None)
-            }
-        }
-    }
-}
-
-/// Serve one compact verb while host control stays live: stop, shutdown
-/// and interrupt preempt the boundary wait, anything else is answered
-/// busy immediately. A preempted compact cannot prove a later compact.
-async fn serve_compact_preemptible(
-    plugin: &mut ClaudePlugin,
-    client: &PeerClient,
-    requests: &mut mpsc::Receiver<RpcRequest>,
-    request: RpcRequest,
-) -> (Serve, Option<RpcRequest>) {
-    // Boxed (not stack-pinned) so dropping the task on preemption ends
-    // its plugin borrow and the gate cleanup below compiles.
-    let mut task = Box::pin(plugin.dispatch(&request, client));
+/// Keep the exact compact waiter live across unrelated requests. Only
+/// Stop, Shutdown, Interrupt or peer loss can preempt the native wait.
+async fn dispatch_compact(
+    requests: &mut mpsc::Receiver<(RpcRequest, PeerClient)>,
+    dispatch: impl Future<Output = Result<Value>>,
+) -> eliot_plugin::SnapshotDispatch<Result<Value>, (RpcRequest, PeerClient)> {
+    use eliot_plugin::{ControlPoll, SnapshotDispatch};
+    let mut dispatch = std::pin::pin!(dispatch);
     loop {
-        match eliot_plugin::poll_control(requests, task.as_mut(), eliot_plugin::is_control_request)
-            .await
+        match eliot_plugin::poll_control(requests, dispatch.as_mut(), |(request, _)| {
+            eliot_plugin::is_control_request(request)
+        })
+        .await
         {
-            eliot_plugin::ControlPoll::Ready(result) => {
-                drop(task);
-                let response = client
-                    .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
-                    .await;
-                if response.is_err() {
-                    return (Serve::End(false), None);
-                } else {
-                    return (Serve::Continue, None);
-                }
-            }
-            eliot_plugin::ControlPoll::Preempted(next) => {
-                drop(task);
-                if let Some(session) = plugin.session.as_ref() {
-                    session.events.abort_compact().await;
-                }
-                let preempted = client
-                    .respond(
-                        request.id.clone(),
-                        Err(Error::new(
-                            ErrorCode::Busy,
-                            "compact was preempted by host control",
-                        )),
-                        Instant::now() + RPC_TIMEOUT,
-                    )
-                    .await;
-                if preempted.is_err() {
-                    return (Serve::End(false), None);
-                } else if let Some(next) = next {
-                    return (Serve::Continue, Some(next));
-                } else {
-                    return (Serve::End(false), None);
-                }
-            }
-            eliot_plugin::ControlPoll::Busy(other) => {
-                let busy = client
-                    .respond(
-                        other.id,
-                        Err(Error::new(
-                            ErrorCode::Busy,
-                            "plugin is busy with compaction; retry the request",
-                        )),
-                        Instant::now() + RPC_TIMEOUT,
-                    )
-                    .await;
-                if busy.is_err() {
-                    return (Serve::End(false), None);
+            ControlPoll::Ready(result) => return SnapshotDispatch::Ready(result),
+            ControlPoll::Preempted(next) => return SnapshotDispatch::Preempted(next),
+            ControlPoll::Busy((other, client)) => {
+                let busy = Error::new(
+                    ErrorCode::Busy,
+                    "plugin is busy with compaction; retry the request",
+                );
+                if client
+                    .respond(other.id, Err(busy), Instant::now() + RPC_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    return SnapshotDispatch::Preempted(None);
                 }
             }
         }
@@ -550,79 +361,19 @@ async fn serve_compact_preemptible(
 }
 
 impl ClaudePlugin {
-    /// Called only after native exit and reader cleanup succeeded. Keep this
-    /// exited-start latch until the host loop retires, even if its RPC reply
-    /// is late.
-    fn retain_exited_start(&mut self, error: Error) -> Error {
-        self.failed_start = Some(FailedStart {
-            endpoint_exited: true,
-        });
-        error
-    }
-
-    /// Retain a proven-no-effect start failure and build its failed-state
-    /// result: no native process was spawned and no prompt was sent, so the
-    /// launch is definitely failed, never unknown. The reason names the
-    /// failed check in short non-secret words; it is persisted in the daemon
-    /// outcome, so it must never carry credentials or raw native output.
-    fn retain_proven_no_effect_start(&mut self, params: &AgentStartParams, error: Error) -> Value {
-        let value = eliot_plugin::session::failed_start_value(params, error);
-        self.failed_start = Some(FailedStart {
-            endpoint_exited: false,
-        });
-        value
-    }
-
-    /// Convert one pre-spawn failure into its retained failed-state result.
-    /// By construction the failure happened before the native CLI was
-    /// spawned and carries no uncertain effect, so the launch is definitely
-    /// failed: the daemon settles failed, retires the plugin, and releases
-    /// capacity on proven exit instead of pinning an unknown Agent that
-    /// blocks drain.
-    fn proven_no_effect_start(
-        &mut self,
-        params: &AgentStartParams,
-        failure: PhaseFailure,
-    ) -> Value {
-        debug_assert!(start_failure_is_proven_no_effect(
-            failure.phase,
-            failure.error.code.as_str()
-        ));
-        let mut reason = prespawn_reason(failure.phase, failure.error.code.as_str());
-        if failure.error.failure_where.as_deref() == Some(INHERIT_MCP_CHECK) {
-            reason.push_str(
-                ". Set mcp = \"minimal\" in the Claude profile, or start an ad-hoc Claude chat",
-            );
-        }
-        let phase = match failure.phase {
-            StartPhase::Plan => "plan",
-            StartPhase::McpConfig => "mcp_config",
-            StartPhase::OwnerRules => "owner_rules",
-            StartPhase::Skill => "skill",
-            StartPhase::Spawn => "spawn",
-            StartPhase::PostSpawn => "post_spawn",
-        };
-        let mut error = *failure.error;
-        if error.origin.is_none()
-            && matches!(
-                failure.phase,
-                StartPhase::McpConfig
-                    | StartPhase::OwnerRules
-                    | StartPhase::Skill
-                    | StartPhase::Spawn
-            )
-        {
-            error = error.with_origin(
-                eliot_core::FailureOrigin::Environment,
-                "native executable or private file preparation failed",
-            );
-        }
-        let error = eliot_plugin::session::classify_start_failure(error, "claude", phase);
-        self.retain_proven_no_effect_start(params, error.with_message(reason))
-    }
-
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
-        let result = match request.method.as_str() {
+        let method = request.method.as_str();
+        if matches!(
+            method,
+            "model.list" | "native.turn_evidence" | "native.delete"
+        ) {
+            ensure_dedicated_reader(
+                self.session.is_some() || self.failed_start.is_some(),
+                "Claude",
+                method,
+            )?;
+        }
+        let result = match method {
             "initialize" => self.initialize(&request.params),
             "quota.read" => Err(Error::new(
                 ErrorCode::Unsupported,
@@ -636,7 +387,7 @@ impl ClaudePlugin {
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "native.delete" => crate::history::delete(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
-            "shutdown" => self.shutdown().await,
+            "shutdown" => self.shutdown_paths(false).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Claude plugin method is not implemented",
@@ -654,7 +405,7 @@ impl ClaudePlugin {
             result,
             method,
             "Claude",
-            |error| session.native_client.diagnostic_error(error),
+            |error| session.native.client().diagnostic_error(error),
             |_| Error::new(ErrorCode::Unknown, ""),
         )
     }
@@ -664,11 +415,6 @@ impl ClaudePlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Claude"))?;
-        ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Claude",
-            "model.list",
-        )?;
         crate::native::models::read(raw, Path::new(&initialized.instance_dir)).await
     }
 
@@ -875,87 +621,51 @@ impl ClaudePlugin {
         })
     }
 
-    /// Shared rollback for a session whose readiness never committed: begin
-    /// stop, terminate the owned CLI, drain its output, then close the event
-    /// consumer. Returns the first unconfirmed cleanup stage, if any.
-    async fn rollback_uncommitted_session(session: &mut AgentSession) -> Option<RollbackCleanup> {
-        let begin_error = session.events.begin_stop().await.err();
-        let exit_error = session
-            .native
-            .terminate(false, Instant::now() + RPC_TIMEOUT)
-            .await
-            .err();
-        let drain_error = session
-            .native
-            .await_output_drained(Instant::now() + RPC_TIMEOUT)
-            .await
-            .err();
-        session.events.close().await;
-        select_rollback_failure(begin_error, exit_error, drain_error)
-    }
-
-    /// Settle a start whose native process the host would not register. No
-    /// session or input was sent; if the owned CLI's cleanup is unconfirmed
-    /// the session is kept unknown instead of dropped. The event consumer
-    /// stays alive through termination+drain (suppressed, so no readiness or
-    /// input can commit), then closes: closing first drops the frame queue
-    /// and a late trailing record overflows even with a confirmed child exit.
-    async fn fail_unregistered_start(&mut self, mut session: AgentSession, error: Error) -> Error {
-        if let Some(cleanup) = Self::rollback_uncommitted_session(&mut session).await {
-            self.session = Some(session);
-            let message = format!(
-                "{}; owned CLI cleanup is unconfirmed at {} ({}): {}; no session or input was sent",
-                error.message, cleanup.stage, cleanup.error.code, cleanup.error.message
-            );
-            return contextual_error(error, ErrorCode::Unknown, message);
-        }
-        let error = session.native_client.diagnostic_error(error);
-        self.retain_exited_start(error)
-    }
-
-    /// Discard a failed start and latch its native exit. A start
-    /// whose cleanup is unconfirmed is `unknown`: the session is kept
-    /// instead of dropped (like `fail_unregistered_start`). The event
-    /// consumer stays alive through termination+drain (suppressed, so no
-    /// readiness or input can commit), then closes. PR284's exact CI cause
-    /// was dropped by `.is_err()`, so the close-before-drain race is
-    /// source-proven but exact CI causality is not fully proven.
-    async fn reject_start(&mut self, mut session: AgentSession, error: Error) -> Error {
-        if let Some(cleanup) = Self::rollback_uncommitted_session(&mut session).await {
-            session.phase = SessionPhase::Unknown;
-            self.session = Some(session);
-            let message = format!(
-                "{}; owned CLI cleanup is unconfirmed at {} ({}): {}; session.ready was never committed",
-                error.message, cleanup.stage, cleanup.error.code, cleanup.error.message
-            );
-            return contextual_error(error, ErrorCode::Unknown, message);
-        }
-        // Cleanup proved native exit and reader drain. Keep the dispatched
-        // initialize/resume effect unknown while the daemon separately proves
-        // plugin custody exit and settles this starting generation.
-        let error = if error.code == ErrorCode::Unknown {
-            error.with_code(ErrorCode::NativeEndpointExited)
-        } else {
-            error
-        };
-        let error = session.native_client.diagnostic_error(error);
-        self.retain_exited_start(error)
-    }
-
-    /// Run `initialize` and check the effective profile BEFORE readiness: on
-    /// any mismatch no `session.ready` is published. A resume realigns the
-    /// retained session with the frozen profile after the idle preflight. The
-    /// session moves through: on success it comes back with the effective
-    /// profile, on failure it is discarded (or kept unknown when its cleanup
-    /// is unconfirmed).
-    async fn read_effective_profile(
+    /// Before readiness, terminate and drain without publishing session.ended.
+    /// Keep the owned session if retirement cannot be proved.
+    async fn reject_start(
         &mut self,
-        session: AgentSession,
+        mut session: AgentSession,
+        params: &AgentStartParams,
         plan: &StartPlan,
-    ) -> Result<(AgentSession, Value)> {
+        phase: &str,
+        error: Error,
+    ) -> Result<Value> {
+        let pid = session.native.pid();
+        if terminate_session(&mut session, CloseMode::Rollback)
+            .await
+            .is_err()
+        {
+            self.session = Some(session);
+            let message = format!(
+                "{}; Claude CLI cleanup is unconfirmed before readiness",
+                error.message
+            );
+            return Err(contextual_error(error, ErrorCode::Unknown, message));
+        }
+        self.failed_start = Some(FailedStart::Exited);
+        let status = session.events.status();
+        let subject = status
+            .session_id
+            .as_deref()
+            .filter(|id| *id == plan.session_id)
+            .map(|id| (session.native_scope.as_str(), id));
+        start_failure(
+            params,
+            "claude",
+            phase,
+            StartPoint::AfterDispatch,
+            session.native.client().diagnostic_error(error),
+            subject,
+            pid,
+        )
+    }
+
+    async fn read_effective_profile(session: &AgentSession, plan: &StartPlan) -> Result<Value> {
         let callback_id = session.events.hook_callback_id().to_owned();
-        let readback = match session
-            .native_client
+        let readback = session
+            .native
+            .client()
             .control(
                 "initialize",
                 json!({
@@ -977,61 +687,36 @@ impl ClaudePlugin {
                 Instant::now() + RPC_TIMEOUT,
             )
             .await
-        {
-            Ok(value) => value,
-            // A lost initialize reply leaves the CLI state uncertain: never
-            // recode unknown as rejected.
-            Err(error) => {
-                return Err(self
-                    .reject_start(session, setter_error(error, "initialize"))
-                    .await);
-            }
-        };
+            .map_err(|error| setter_error(error, "initialize"))?;
         if plan.require_shell_credential_protection {
             let settings = session
-                .native_client
+                .native
+                .client()
                 .control("get_settings", json!({}), Instant::now() + RPC_TIMEOUT)
                 .await;
-            let proof = settings
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unsupported,
-                        "Claude shell credential protection settings could not be read back. Retry the qualified route.",
-                    )
-                })
-                .and_then(|settings| crate::native::check_shell_credential_settings(&readback, &settings));
-            if let Err(error) = proof {
-                return Err(self.reject_start(session, error).await);
-            }
+            let settings = settings.map_err(|_| {
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "Claude shell credential protection settings could not be read back. Retry the qualified route.",
+                )
+            })?;
+            crate::native::check_shell_credential_settings(&readback, &settings)?;
         }
-        let readback: InitializeReadback = match serde_json::from_value(readback) {
-            Ok(readback) => readback,
-            Err(_) => {
-                return Err(self
-                    .reject_start(
-                        session,
-                        Error::new(
-                            ErrorCode::ProfileError,
-                            "Claude initialize readback did not match its envelope",
-                        ),
-                    )
-                    .await);
-            }
-        };
+        let readback: InitializeReadback = serde_json::from_value(readback).map_err(|_| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "Claude initialize readback did not match its envelope",
+            )
+        })?;
         let catalogue_omits_model = plan
             .requested_model
             .as_deref()
             .is_some_and(|model| claude_model_selection(&readback, model).catalogue_omits_model());
         if readback.session_state.as_deref() != Some("idle") {
-            return Err(self
-                .reject_start(
-                    session,
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "Claude initialize did not report an idle session",
-                    ),
-                )
-                .await);
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Claude initialize did not report an idle session",
+            ));
         }
         // Resume realigns the retained session with the frozen profile. The
         // initialize idle readback above is only the preflight: the old
@@ -1040,30 +725,19 @@ impl ClaudePlugin {
         // this readback alone.
         let mut effective_mode = readback.current_permission_mode.clone();
         if plan.resume_ref.is_some() {
-            match realign_resumed_settings(
-                &session.native_client,
+            effective_mode = realign_resumed_settings(
+                session.native.client(),
                 plan.requested_model.as_deref(),
                 plan.requested_permission_mode.as_deref(),
                 effective_mode.clone(),
             )
-            .await
-            {
-                Ok(mode) => effective_mode = mode,
-                Err(error) => {
-                    return Err(self.reject_start(session, error).await);
-                }
-            }
+            .await?;
         }
         if readback.hooks_applied != Some(true) {
-            return Err(self
-                .reject_start(
-                    session,
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "Claude initialize did not apply the registered tool callbacks",
-                    ),
-                )
-                .await);
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Claude initialize did not apply the registered tool callbacks",
+            ));
         }
         // The CLI does not report the serving model at initialize. Only an
         // actual native assistant record supplies the effective model.
@@ -1079,9 +753,9 @@ impl ClaudePlugin {
         // An absent or malformed init inventory stays unknown.
         let effective =
             start_effective_settings(&readback, effective_mode, plan.requested_mcp_policy);
-        Ok((
-            session,
-            session::with_model_catalogue_diagnostic(effective, catalogue_omits_model),
+        Ok(session::with_model_catalogue_diagnostic(
+            effective,
+            catalogue_omits_model,
         ))
     }
 
@@ -1101,7 +775,7 @@ impl ClaudePlugin {
                 session.native_scope.clone(),
                 plan.session_id.clone(),
                 effective.clone(),
-                session.native_client.clone(),
+                session.native.client().clone(),
             )
             .await
         {
@@ -1111,9 +785,9 @@ impl ClaudePlugin {
             // `Unknown`. Clean up the spawned CLI first; unconfirmed cleanup
             // stays unknown.
             if eliot_plugin::is_definite_batch_rejection(error.code.as_str()) {
-                if Self::rollback_uncommitted_session(&mut session)
+                if terminate_session(&mut session, CloseMode::Rollback)
                     .await
-                    .is_some()
+                    .is_err()
                 {
                     session.phase = SessionPhase::Unknown;
                     self.session = Some(session);
@@ -1136,7 +810,8 @@ impl ClaudePlugin {
                         eliot_core::FailureOrigin::Swarm,
                         "daemon rejected the session.ready batch before its transaction",
                     );
-                return Ok(self.retain_proven_no_effect_start(params, error));
+                self.failed_start = Some(FailedStart::AwaitingRetirement);
+                return Ok(session::failed_start_value(params, error));
             }
             session.phase = SessionPhase::Unknown;
             self.session = Some(session);
@@ -1171,48 +846,38 @@ impl ClaudePlugin {
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        self.guard_start()?;
-        let params: AgentStartParams = decode(raw, "Claude agent.start params are invalid")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Claude",
-        )?;
-        // Every failure before the native CLI is spawned proves no native
-        // effect exists, so it settles as a definite failed start (never
-        // unknown) with a typed reason. Failures at or after spawn keep
-        // their honest classification below.
+        let params = self.start_params(raw)?;
         let plan = match self.plan_start(&params) {
             Ok(plan) => plan,
             Err(error) => {
-                return Ok(self.proven_no_effect_start(
-                    &params,
-                    PhaseFailure {
-                        phase: StartPhase::Plan,
-                        error: Box::new(error),
-                    },
-                ));
+                self.failed_start = Some(FailedStart::AwaitingRetirement);
+                return PhaseFailure {
+                    phase: StartPhase::Plan,
+                    error: Box::new(error),
+                }
+                .report(&params);
             }
         };
         if plan.require_shell_credential_protection
             && let Err(error) =
                 crate::native::probe_shell_credentials(Instant::now() + RPC_TIMEOUT).await
         {
-            let error = eliot_plugin::session::classify_start_failure(
-                error,
+            self.failed_start = Some(FailedStart::AwaitingRetirement);
+            return start_failure(
+                &params,
                 "claude",
                 "shell_credential_protection",
+                StartPoint::BeforeSpawn,
+                error,
+                None,
+                None,
             );
-            return Ok(self.retain_proven_no_effect_start(&params, error));
         }
         let session = match launch_session(&plan, &params, peer).await {
             Ok(session) => session,
             Err(failure) => {
-                if start_failure_is_proven_no_effect(failure.phase, failure.error.code.as_str()) {
-                    return Ok(self.proven_no_effect_start(&params, failure));
-                }
-                return Err(*failure.error);
+                self.failed_start = Some(FailedStart::AwaitingRetirement);
+                return failure.report(&params);
             }
         };
         if let Err(error) = register_native_process(
@@ -1228,16 +893,38 @@ impl ClaudePlugin {
         )
         .await
         {
-            return Err(self.fail_unregistered_start(session, error).await);
+            return self
+                .reject_start(session, &params, &plan, "register", error)
+                .await;
         }
 
-        let (session, effective) = self.read_effective_profile(session, &plan).await?;
+        let effective = match Self::read_effective_profile(&session, &plan).await {
+            Ok(effective) => effective,
+            Err(error) => {
+                return self
+                    .reject_start(session, &params, &plan, "initialize", error)
+                    .await;
+            }
+        };
         self.commit_readiness(session, &params, &plan, effective)
             .await
     }
 
     fn validate_start(&self, raw: &Value) -> Result<Value> {
-        self.guard_start()?;
+        let params = self.start_params(raw)?;
+        self.plan_start(&params)?;
+        Ok(json!({"validated": true}))
+    }
+
+    /// The daemon sends agent.start exactly once per freshly spawned plugin
+    /// process: a bound or settled plugin never starts again.
+    fn start_params(&self, raw: &Value) -> Result<AgentStartParams> {
+        if self.session.is_some() || self.failed_start.is_some() {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Claude plugin already received agent.start",
+            ));
+        }
         let params: AgentStartParams = decode(raw, "Claude agent.start params are invalid")?;
         validate_identity(
             &params.agent_id,
@@ -1245,20 +932,7 @@ impl ClaudePlugin {
             &params.command_id,
             "Claude",
         )?;
-        self.plan_start(&params)?;
-        Ok(json!({"validated": true}))
-    }
-
-    /// The daemon sends agent.start exactly once per freshly spawned plugin
-    /// process: a bound or settled plugin never starts again.
-    fn guard_start(&self) -> Result<()> {
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Claude plugin already received agent.start",
-            ));
-        }
-        Ok(())
+        Ok(params)
     }
 
     async fn command(&mut self, request: &RpcRequest) -> Result<Value> {
@@ -1303,9 +977,8 @@ impl ClaudePlugin {
 
     async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         let session = self.command_session(&params)?;
-        let context = params.context.clone();
         let text = match send_text(&params) {
-            Ok(text) => text.to_owned(),
+            Ok(text) => text,
             Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(rejected_control(&error.message));
             }
@@ -1313,18 +986,18 @@ impl ClaudePlugin {
         };
         // These are pre-write refusals. Generic `busy`/`unknown` errors after
         // daemon dispatch would incorrectly turn them into uncertain effects.
-        session.pending_turn.reconcile();
+
         if let Err(error) = check_send_ready(session) {
             return Ok(rejected_control(&error.message));
         }
-        let native_content = match with_claimed_context(&text, &context, "Claude") {
+        let native_content = match with_claimed_context(text, &params.context, "Claude") {
             Ok(native_content) => native_content,
             Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(rejected_control(&error.message));
             }
             Err(error) => return Err(error),
         };
-        dispatch_send(session, &params.command_id, native_content, context).await
+        dispatch_send(session, &params.command_id, native_content, params.context).await
     }
 
     /// Change the selector only after confirming the owned CLI is idle.
@@ -1344,11 +1017,8 @@ impl ClaudePlugin {
                 "Claude session identity is unresolved",
             ));
         }
-        session.pending_turn.reconcile();
-        if let Some(reason) = configure_input_refusal(
-            &session.events.status(),
-            session.pending_turn.pending.is_some(),
-        ) {
+
+        if let Some(reason) = configure_input_refusal(&session.events.status()) {
             return Ok(json!({"state": "rejected", "reason": reason}));
         }
         let model = match Self::parse_configure_model(&params.args) {
@@ -1360,7 +1030,7 @@ impl ClaudePlugin {
                 }));
             }
         };
-        let before = match read_configure_state(&session.native_client).await {
+        let before = match read_configure_state(session.native.client()).await {
             Ok(before) => before,
             Err(_) => {
                 return Ok(json!({
@@ -1373,14 +1043,12 @@ impl ClaudePlugin {
         if let Err(error) = check_configure_preflight(&before, &selection) {
             return Ok(json!({"state": "rejected", "reason": error.message}));
         }
-        if let Some(reason) = configure_input_refusal(
-            &session.events.status(),
-            session.pending_turn.pending.is_some(),
-        ) {
+        if let Some(reason) = configure_input_refusal(&session.events.status()) {
             return Ok(json!({"state": "rejected", "reason": reason}));
         }
         match session
-            .native_client
+            .native
+            .client()
             .control(
                 "set_model",
                 json!({"model": model}),
@@ -1389,7 +1057,7 @@ impl ClaudePlugin {
             .await
         {
             Ok(_) => {
-                let after = read_configure_state(&session.native_client).await.map_err(|error| {
+                let after = read_configure_state(session.native.client()).await.map_err(|error| {
                     contextual_error(
                         error,
                         ErrorCode::Unknown,
@@ -1461,7 +1129,7 @@ impl ClaudePlugin {
         }
         let session = self.command_session(&params)?;
         let command_id = params.command_id.clone();
-        session.pending_turn.reconcile();
+
         if let Err(error) = check_send_ready(session) {
             return Ok(json!({
                 "state": "rejected",
@@ -1492,7 +1160,8 @@ impl ClaudePlugin {
         };
         let mut write_error = None;
         match session
-            .native_client
+            .native
+            .client()
             .send_user(input, Instant::now() + SEND_TIMEOUT)
             .await
         {
@@ -1581,14 +1250,13 @@ impl ClaudePlugin {
         }
         let command_id = params.command_id.clone();
         let Some(turn_id) = params.turn_id.as_deref() else {
-            session.pending_turn.reconcile();
             return eliot_plugin::session::idle_interrupt_result(
                 &command_id,
                 params.owner_control
                     && session.phase == SessionPhase::Ready
                     && status.active_command_id.is_none()
                     && status.active_turn_id.is_none()
-                    && session.pending_turn.pending.is_none()
+                    && !status.input_pending
                     && !status.source_unknown
                     && !status.batch_unknown
                     && status.failure.is_none(),
@@ -1625,7 +1293,8 @@ impl ClaudePlugin {
             }
         }
         let response = match session
-            .native_client
+            .native
+            .client()
             .control("interrupt", json!({}), Instant::now() + RPC_TIMEOUT)
             .await
         {
@@ -1667,7 +1336,7 @@ impl ClaudePlugin {
         let (turn_id, request_id) = request_reply_ids(&params, "Claude")?;
         // The event task owns no transport client: the native decision
         // travels on this call, serialized behind queued frames.
-        let native = session.native_client.clone();
+        let native = session.native.client().clone();
         let result = match session
             .events
             .reply_request(
@@ -1694,15 +1363,12 @@ impl ClaudePlugin {
             params.generation,
             &params.command_id,
         )?;
-        // PR1 has no live native session poll: the snapshot is the committed
-        // stream position (session/turn bindings plus the latest terminal
-        // facts), never a fresh native query.
+        // Snapshot one publication of the native bindings and terminal facts.
         let event_status = session.events.status();
         let mut snapshot =
             if let Some(stopped) = stopped_stop_snapshot(session, &params, &event_status) {
                 stopped
             } else {
-                session.pending_turn.reconcile();
                 live_session_snapshot(session, &params, &event_status)?
             };
         snapshot["eliot_skill_plugin_load"] = json!(event_status.eliot_skill_plugin_load);
@@ -1726,22 +1392,11 @@ impl ClaudePlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::Unknown, "stop lost its retained native session")
-        })?;
         // The router owns interrupt/wait and daemon force custody. This
         // adapter only performs the graceful native close and verifies the
         // event/source drain; force custody remains in the daemon.
-        terminate_session(session, false, true).await?;
+        terminate_session(session, CloseMode::Graceful).await?;
         Ok(json!({"state": "applied"}))
-    }
-
-    async fn shutdown(&mut self) -> Result<Value> {
-        self.shutdown_paths(false).await
-    }
-
-    async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_paths(true).await;
     }
 
     async fn shutdown_paths(&mut self, best_effort: bool) -> Result<Value> {
@@ -1752,10 +1407,12 @@ impl ClaudePlugin {
                 if session.phase == SessionPhase::Stopped {
                     Ok(())
                 } else {
-                    terminate_session(session, true, false).await
+                    terminate_session(session, CloseMode::Shutdown).await
                 }
             },
-            async |session| session.events.close().await,
+            async |session| {
+                let _ = session.events.close().await;
+            },
         )
         .await
     }
@@ -1833,7 +1490,10 @@ fn live_session_snapshot(
             "Claude turn snapshot could not be encoded",
         )
     })?;
-    let mut state = if event_status.batch_unknown || event_status.source_unknown {
+    let mut state = if event_status.batch_unknown
+        || event_status.source_unknown
+        || event_status.input_pending
+    {
         "unknown"
     } else if event_status.active_turn_id.is_some() {
         "busy"
@@ -1986,7 +1646,7 @@ fn snapshot_turn_facts<'a>(
     Ok(retained)
 }
 
-async fn terminate_session(session: &mut AgentSession, force: bool, graceful: bool) -> Result<()> {
+async fn terminate_session(session: &mut AgentSession, mode: CloseMode) -> Result<()> {
     let AgentSession {
         phase,
         mcp_config,
@@ -1999,17 +1659,24 @@ async fn terminate_session(session: &mut AgentSession, force: bool, graceful: bo
         None,
         events.begin_stop(),
         async {
-            let process_exit = if graceful {
-                native.close_gracefully(Instant::now() + RPC_TIMEOUT).await
-            } else {
-                native.terminate(force, Instant::now() + RPC_TIMEOUT).await
+            let deadline = Instant::now() + RPC_TIMEOUT;
+            let process_exit = match mode {
+                CloseMode::Graceful => native.close_gracefully(deadline).await,
+                CloseMode::Rollback => native.terminate(false, deadline).await,
+                CloseMode::Shutdown => native.terminate(true, deadline).await,
             };
             let drained = native
                 .await_output_drained(Instant::now() + RPC_TIMEOUT)
                 .await;
             (process_exit, drained)
         },
-        events.end_stop(),
+        async {
+            if matches!(mode, CloseMode::Rollback) {
+                events.close().await
+            } else {
+                events.end_stop().await
+            }
+        },
     )
     .await;
     if let Err(error) = result {
@@ -2063,7 +1730,7 @@ fn check_send_ready(session: &AgentSession) -> Result<()> {
             "Claude already has an active turn",
         ));
     }
-    if session.pending_turn.pending.is_some() {
+    if event_status.input_pending {
         return Err(Error::new(
             ErrorCode::Busy,
             "Claude prior input has no exact native turn association",
@@ -2072,33 +1739,16 @@ fn check_send_ready(session: &AgentSession) -> Result<()> {
     Ok(())
 }
 
-/// Mint the exact turn association before the write and register it with
-/// the event task first: an early lifecycle can never miss its waiter, and
-/// a lost association retains its exact waiter without a rewrite or a
-/// session-wide latch. Only later native evidence may retire that waiter.
+/// Only the event actor owns the registration. Ending this RPC wait leaves
+/// the UUID fenced until a native lifecycle record settles it.
 async fn dispatch_send(
-    session: &mut AgentSession,
+    session: &AgentSession,
     command_id: &str,
     content: String,
     context: Vec<ContextItem>,
 ) -> Result<Value> {
-    let turn_id = new_uuid();
-    let outcome = match session
-        .events
-        .expect_turn(command_id.to_owned(), turn_id.clone(), context)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // No user record was written, even if registration itself lost
-            // its reply. Withdraw only this never-written registration.
-            session.events.cancel_turn(command_id.to_owned()).await;
-            let result = rejected_control(&error.message);
-            return Ok(result);
-        }
-    };
     let deadline = Instant::now() + SEND_TIMEOUT;
-    session.pending_turn.pending = Some(TurnWaiter { outcome });
+    let turn_id = new_uuid();
     let input = OutboundUserInput {
         kind: "user",
         uuid: turn_id.clone(),
@@ -2111,47 +1761,43 @@ async fn dispatch_send(
             content,
         },
     };
-    if let Err(error) = session.native_client.send_user(input, deadline).await {
+    let outcome = match session
+        .events
+        .expect_turn(command_id.to_owned(), turn_id.clone(), context, deadline)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // A lost registration reply can leave this never-written UUID reserved.
+            session.events.cancel_turn(turn_id).await;
+            return Ok(rejected_control(&error.message));
+        }
+    };
+    if let Err(error) = session.native.client().send_user(input, deadline).await {
         if native_no_write(error.code.as_str()) {
-            // Proven never dispatched: withdraw the pending turn before
-            // answering, or every later send wedges `busy` behind it.
-            session.events.cancel_turn(command_id.to_owned()).await;
-            session.pending_turn.pending = None;
-            let result = rejected_control(&error.message);
-            return Ok(result);
+            session.events.cancel_turn(turn_id).await;
+            return Ok(rejected_control(&error.message));
         }
-        let result = send_unknown("claude_input_write_unknown", &error.message);
-        session.pending_turn.reconcile();
-        return Ok(result);
+        return Ok(send_unknown("claude_input_write_unknown", &error.message));
     }
-    let pending = session
-        .pending_turn
-        .pending
-        .as_mut()
-        .expect("send registered its waiter");
-    let result = match tokio::time::timeout_at(deadline, &mut pending.outcome).await {
-        Ok(Ok(outcome)) => return Ok(session.pending_turn.finish(outcome)),
-        Ok(Err(_)) => {
-            session.pending_turn.pending = None;
-            send_unknown(
-                "claude_turn_association_lost",
-                "Claude event task closed without settling the input; it will not be repeated",
-            )
+    Ok(match tokio::time::timeout_at(deadline, outcome).await {
+        Ok(Ok(TurnOutcome::Associated(turn_id))) => json!({"state": "applied", "turn_id": turn_id}),
+        Ok(Ok(TurnOutcome::Rejected(reason))) => rejected_control(&reason),
+        Ok(Ok(TurnOutcome::Unknown(reason))) => {
+            send_unknown("claude_turn_association_unknown", &reason)
         }
+        Ok(Err(_)) => send_unknown(
+            "claude_turn_association_lost",
+            "Claude event task closed without settling the input; it will not be repeated",
+        ),
         Err(_) => send_unknown(
             "claude_turn_association_timeout",
             "Claude turn association was not observed before the deadline; the input will not be repeated",
         ),
-    };
-    Ok(result)
+    })
 }
 
-/// Spawn the owned CLI and bind the event task: the only start phase that
-/// creates native resources. Every failure before the spawn (MCP config
-/// write, skill-root check, and the spawn itself) returns a
-/// `PhaseFailure` the caller converts into the proven-no-effect failed
-/// start; a failure after the child exists keeps its honest error and the
-/// child is ended before returning.
+/// Preserve the native spawn boundary for Runtime start settlement.
 async fn launch_session(
     plan: &StartPlan,
     params: &AgentStartParams,
@@ -2301,7 +1947,6 @@ async fn launch_session(
         }
     };
     let stream = native.stream_state();
-    let native_client = native.client();
     let events = events::spawn(
         frames,
         stream,
@@ -2311,9 +1956,9 @@ async fn launch_session(
             agent_id: params.agent_id.clone(),
             generation: params.generation,
             secrets: plan.secrets.clone(),
-            native: native_client.clone(),
+            native: native.client().clone(),
             workspace: plan.workspace.clone(),
-            expected_session_id: plan.resume_ref.as_ref().unwrap_or(&plan.session_id).clone(),
+            expected_session_id: plan.session_id.clone(),
             skill_plugin_dirs: [skill_root, resolved_skill_root],
         },
     );
@@ -2326,9 +1971,7 @@ async fn launch_session(
         native_scope: crate::history::claude_scope(plan.config_dir.as_deref()),
         native,
         mcp_config: Some(mcp_config),
-        native_client,
         events,
-        pending_turn: PendingTurn::default(),
         stop_command_id: None,
     })
 }
@@ -2380,10 +2023,7 @@ async fn realign_resumed_settings(
     Ok(effective_mode)
 }
 
-fn configure_input_refusal(
-    status: &crate::events::EventStatus,
-    pending_send: bool,
-) -> Option<&str> {
+fn configure_input_refusal(status: &crate::events::EventStatus) -> Option<&str> {
     if let Some(reason) = status.failure.as_deref() {
         return Some(reason);
     }
@@ -2392,7 +2032,7 @@ fn configure_input_refusal(
             "Claude already has an active turn or background continuation; configure between turns",
         );
     }
-    pending_send.then_some(
+    status.input_pending.then_some(
         "Claude prior input has no exact native turn association; configure between turns",
     )
 }

@@ -87,6 +87,7 @@ impl EventProcessor {
         &mut self,
         command_id: String,
         turn_id: String,
+        context: Vec<ContextItem>,
         outcome: oneshot::Sender<TurnOutcome>,
     ) -> Result<()> {
         if !self.status.ready
@@ -129,17 +130,17 @@ impl EventProcessor {
             command_id,
             turn_id,
             overlaps_native: self.status.native_unbound || self.status.background_continuation,
-            context: Vec::new(),
-            outcome: Some(outcome),
+            context,
+            outcome,
         });
         Ok(())
     }
 
-    pub(super) fn cancel_turn(&mut self, command_id: &str) {
+    pub(super) fn cancel_turn(&mut self, turn_id: &str) {
         let pending_matches = self
             .pending_turn
             .as_ref()
-            .is_some_and(|pending| pending.command_id == command_id);
+            .is_some_and(|pending| pending.turn_id == turn_id);
         if pending_matches {
             // The input was proven never dispatched, so no lifecycle for its
             // turn can ever arrive; dropping the waiter unwedges the session.
@@ -522,163 +523,90 @@ impl EventProcessor {
         let Some(pending) = self.pending_turn.take() else {
             return Ok(());
         };
-        let PendingTurn {
-            command_id,
-            turn_id,
-            context,
-            outcome,
-            ..
-        } = pending;
-        let settle = |outcome: Option<oneshot::Sender<TurnOutcome>>, settled: TurnOutcome| {
-            if let Some(sender) = outcome {
-                let _ = sender.send(settled);
-            }
-        };
+        use crate::native::types::CommandLifecycleState;
         match state {
-            crate::native::types::CommandLifecycleState::Queued
-            | crate::native::types::CommandLifecycleState::Started => {
-                if self.writes_blocked {
-                    settle(
-                        outcome,
-                        TurnOutcome::Unknown(
-                            "Claude event source acknowledgement is unresolved".to_owned(),
-                        ),
-                    );
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Claude event source acknowledgement is unresolved",
-                    ));
-                }
-                if self.status.native_unbound
-                    && let Some(native_turn) = self.status.active_turn_id.clone()
-                {
-                    return self
-                        .bind_input_to_native_turn(
-                            command_id,
-                            turn_id,
-                            native_turn,
-                            context,
-                            outcome,
-                        )
-                        .await;
-                }
-                self.status.active_command_id = Some(command_id.clone());
-                self.status.active_turn_id = Some(turn_id.clone());
-                self.active_input = Some(turn_id.clone());
-                self.latest_context_message = None;
-                self.first_call_usage = FirstCallUsage::default();
-                self.native_failure = None;
-                self.native_provider_restriction = None;
-                self.native_rate_limit_event = None;
-                self.final_text = None;
-                self.publish_now();
-                let session_id = self.status.session_id.as_deref().unwrap_or_default();
-                let native_id = format!("claude:{session_id}:{turn_id}:turn.started");
-                let context_outcomes = next_input_outcomes(&context, &command_id);
-                let mut data = json!({
-                    "command_id": command_id,
-                    "turn_id": turn_id,
-                });
-                if !context_outcomes.is_empty() {
-                    data["context_outcomes"] = json!(context_outcomes);
-                }
-                if let Err(error) = self.commit_event("turn.started", native_id, data).await {
-                    self.settle_turn_started_persistence(outcome, &error);
-                    return Err(error);
-                }
-                settle(outcome, TurnOutcome::Associated(turn_id));
-                // Buffered assistant text drains in the caller's trailing
-                // flush, not here, keeping the commit path non-recursive.
-                Ok(())
+            CommandLifecycleState::Queued | CommandLifecycleState::Started => {
+                self.associate_input(pending).await
             }
-            crate::native::types::CommandLifecycleState::Cancelled => {
+            CommandLifecycleState::Cancelled => {
                 self.cancelled_hook_requests.clear();
-                settle(
-                    outcome,
+                self.settle_pending(
+                    pending,
                     TurnOutcome::Rejected("Claude did not admit the input".to_owned()),
                 );
                 Ok(())
             }
-            crate::native::types::CommandLifecycleState::Completed
-            | crate::native::types::CommandLifecycleState::Other => {
+            CommandLifecycleState::Completed | CommandLifecycleState::Other => {
                 self.cancelled_hook_requests.clear();
-                settle(
-                    outcome,
-                    TurnOutcome::Unknown(
-                        "Claude lifecycle carried an unknown turn state".to_owned(),
-                    ),
-                );
-                self.record_gap("Claude lifecycle carried an unknown turn state")
-                    .await
+                let reason = "Claude lifecycle carried an unknown turn state";
+                self.settle_pending(pending, TurnOutcome::Unknown(reason.to_owned()));
+                self.record_gap(reason).await
             }
         }
     }
 
-    /// Claude queued this input into its running self-started turn, so the
-    /// send joins that turn. The turn stays open until a result names the
-    /// input; its command then carries the terminal and final text.
-    async fn bind_input_to_native_turn(
-        &mut self,
-        command_id: String,
-        input_id: String,
-        turn_id: String,
-        context: Vec<ContextItem>,
-        outcome: Option<oneshot::Sender<TurnOutcome>>,
-    ) -> Result<()> {
-        self.status.active_command_id = Some(command_id.clone());
-        self.status.native_unbound = false;
-        self.status.wake_cancel_pending = false;
+    /// A queued input either opens its own turn or joins a self-started
+    /// native turn. Both receipts follow the same source commit, keyed by
+    /// the submitted UUID even when the native turn has a different ID.
+    async fn associate_input(&mut self, pending: PendingTurn) -> Result<()> {
+        if self.writes_blocked {
+            let reason = "Claude event source acknowledgement is unresolved";
+            self.settle_pending(pending, TurnOutcome::Unknown(reason.to_owned()));
+            return Err(Error::new(ErrorCode::Unknown, reason));
+        }
+        let input_id = &pending.turn_id;
+        let (kind, turn_id) = if self.status.native_unbound
+            && let Some(native_turn) = self.status.active_turn_id.clone()
+        {
+            self.status.native_unbound = false;
+            self.status.wake_cancel_pending = false;
+            ("turn.input_bound", native_turn)
+        } else {
+            self.status.active_turn_id = Some(input_id.clone());
+            self.latest_context_message = None;
+            self.first_call_usage = FirstCallUsage::default();
+            self.native_failure = None;
+            self.native_provider_restriction = None;
+            self.native_rate_limit_event = None;
+            self.final_text = None;
+            ("turn.started", input_id.clone())
+        };
+        self.status.active_command_id = Some(pending.command_id.clone());
         self.active_input = Some(input_id.clone());
         self.publish_now();
         let session_id = self.status.session_id.as_deref().unwrap_or_default();
-        let native_id = format!("claude:{session_id}:{input_id}:turn.input_bound");
-        let context_outcomes = next_input_outcomes(&context, &command_id);
+        let native_id = format!("claude:{session_id}:{input_id}:{kind}");
         let mut data = json!({
-            "command_id": command_id,
+            "command_id": pending.command_id,
             "turn_id": turn_id,
-            "input_id": input_id,
         });
-        if !context_outcomes.is_empty() {
-            data["context_outcomes"] = json!(context_outcomes);
+        if kind == "turn.input_bound" {
+            data["input_id"] = json!(input_id);
         }
-        if let Err(error) = self.commit_event("turn.input_bound", native_id, data).await {
-            self.settle_turn_started_persistence(outcome, &error);
+        let outcomes = next_input_outcomes(&pending.context, &pending.command_id);
+        if !outcomes.is_empty() {
+            data["context_outcomes"] = json!(outcomes);
+        }
+        if let Err(error) = self.commit_event(kind, native_id, data).await {
+            // Rejecting the batch cannot undo the native input.
+            let reason = (*error.message).clone();
+            self.stream_source()
+                .note_event_failure(&error, "Claude input association was not confirmed")
+                .await;
+            self.settle_pending(pending, TurnOutcome::Unknown(reason));
             return Err(error);
         }
-        if let Some(sender) = outcome {
-            let _ = sender.send(TurnOutcome::Associated(turn_id));
-        }
+        self.settle_pending(pending, TurnOutcome::Associated(turn_id));
         Ok(())
     }
 
-    /// Settle a post-dispatch `turn.started` persistence failure. The input
-    /// was already written to the CLI, so even a definite batch rejection
-    /// proves only that the batch was never committed (a gap covers it),
-    /// never a definite native outcome. The command stays `Unknown` with its
-    /// exact binding, and fresh input is fenced via `source_unknown`/`failure`
-    /// until reconciliation. Only `session.ready` before any input may settle
-    /// definite `failed`; the commit latch itself stays clear (no
-    /// `writes_blocked`/`batch_unknown`) because the batch is known
-    /// uncommitted.
-    fn settle_turn_started_persistence(
-        &mut self,
-        outcome: Option<oneshot::Sender<TurnOutcome>>,
-        error: &Error,
-    ) {
-        let reason = (*error.message).clone();
-        self.status.source_unknown = true;
-        if self.status.failure.is_none() {
-            self.status.failure = Some(reason.clone());
+    pub(super) fn settle_pending(&self, pending: PendingTurn, outcome: TurnOutcome) {
+        // Publish a proven association or refusal before waking the caller.
+        // On loss, keep the fence until the source gap has been processed.
+        if !matches!(outcome, TurnOutcome::Unknown(_)) {
+            self.publish_now();
         }
-        if let Some(sender) = outcome {
-            let _ = sender.send(TurnOutcome::Unknown(reason));
-        }
-    }
-
-    pub(super) fn settle_pending(&mut self, pending: PendingTurn, outcome: TurnOutcome) {
-        if let Some(sender) = pending.outcome {
-            let _ = sender.send(outcome);
-        }
+        let _ = pending.outcome.send(outcome);
     }
 
     /// A queued turn the CLI cancels reaches its terminal state instead of

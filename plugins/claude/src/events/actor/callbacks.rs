@@ -8,7 +8,7 @@ use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
 use eliot_core::{
     ContextItem, ContextOutcome, Error, ErrorCode, InjectPoint, Result, SecretPolicy,
 };
-use eliot_plugin::protocol::{HookEvent, HookResponse};
+use eliot_plugin::protocol::HookEvent;
 use eliot_plugin::session::{native_no_write, with_claimed_context};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -145,24 +145,6 @@ impl EventProcessor {
             turn_id: turn_id.clone(),
             consumer_id: consumer_id.clone(),
         };
-        let mut params = match serde_json::to_value(event) {
-            Ok(params) => params,
-            Err(_) => {
-                self.finish_available_tool_use_hook(&tool_use_id, hook);
-                return self.write_hook_pass(&native, request_id, deadline).await;
-            }
-        };
-        let Some(params_object) = params.as_object_mut() else {
-            self.finish_available_tool_use_hook(&tool_use_id, hook);
-            return self.write_hook_pass(&native, request_id, deadline).await;
-        };
-        // This private IPC envelope field is stripped by the host before the
-        // shared HookEvent DTO is decoded. It never enters native input or
-        // persisted event data.
-        params_object.insert(
-            "credential".to_owned(),
-            Value::String(self.credential.clone()),
-        );
         if let Some(binding) = self.tool_use_turns.get_mut(&tool_use_id) {
             // The start callback corroborates the completion-time shell cwd.
             match hook {
@@ -181,15 +163,12 @@ impl EventProcessor {
         let callback_request_id = request_id.to_owned();
         let callback_consumer_id = consumer_id.clone();
         let callback_deadline = deadline;
+        let callback_credential = self.credential.clone();
         let task = tokio::spawn(async move {
-            let result = match host.call("hook.event", params, callback_deadline).await {
-                Ok(response) => serde_json::from_value::<HookResponse>(response)
-                    .map(|response| response.context)
-                    .map_err(|_| {
-                        Error::new(ErrorCode::Invalid, "Claude hook response was malformed")
-                    }),
-                Err(error) => Err(error),
-            };
+            let result = host
+                .hook_event(event, &callback_credential, callback_deadline)
+                .await
+                .map(|response| response.context);
             control_actor
                 .deliver(Control::HookResponseReady {
                     request_id: callback_request_id,

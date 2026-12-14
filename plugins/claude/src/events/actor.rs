@@ -9,7 +9,7 @@ use super::hooks::HookToolFacts;
 use crate::native::types::{InitMcpServer, ResultRecord};
 use crate::native::{ClaudeClient, ClaudeFrame};
 use eliot_core::{ContextItem, Error, ErrorCode, Result, TurnUsage};
-use eliot_plugin::event_actor::{EventActor, StopDrain, StopRequest};
+use eliot_plugin::event_actor::{EventActor, StopDrain, StopRequest, wait_for_status};
 use eliot_plugin::event_buffer::EarlyEventBuffer;
 use eliot_plugin::native_stdio::StreamState;
 use eliot_plugin::native_transport::NativeFrameReceiver;
@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 const CONTROL_QUEUE: usize = 16;
 
@@ -50,6 +50,8 @@ pub(crate) struct EventStatus {
     /// can take one input and its facts name no command.
     pub native_unbound: bool,
     pub wake_cancel_pending: bool,
+    /// Projected from the actor's registration, including after an RPC timeout.
+    pub input_pending: bool,
     pub last_turn: Option<TurnFacts>,
     pub failure: Option<String>,
     pub batch_unknown: bool,
@@ -262,7 +264,7 @@ enum Control {
         outcome: oneshot::Sender<TurnOutcome>,
     },
     CancelTurn {
-        command_id: String,
+        turn_id: String,
         reply: oneshot::Sender<()>,
     },
     /// Track one compact-verb input identity. Its lifecycle echo and
@@ -325,7 +327,7 @@ struct PendingTurn {
     turn_id: String,
     overlaps_native: bool,
     context: Vec<ContextItem>,
-    outcome: Option<oneshot::Sender<TurnOutcome>>,
+    outcome: oneshot::Sender<TurnOutcome>,
 }
 
 /// One open `can_use_tool` permission, keyed by the CLI's exact native
@@ -623,31 +625,17 @@ impl EventHandle {
         effective: Value,
         native: ClaudeClient,
     ) -> Result<()> {
-        let deadline = Instant::now() + EVENT_DEADLINE;
         let mut status = self.actor.watch().clone();
-        loop {
-            {
-                let current = status.borrow();
-                if current.session_id.is_some() || current.failure.is_some() {
-                    break;
-                }
-            }
-            match timeout_at(deadline, status.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Claude event task ended before session proof",
-                    ));
-                }
-                Err(_) => {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Claude session proof was not observed before readiness",
-                    ));
-                }
-            }
-        }
+        wait_for_status(&mut status, Instant::now() + EVENT_DEADLINE, |view| {
+            (view.session_id.is_some() || view.failure.is_some()).then_some(())
+        })
+        .await
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Claude session proof was not observed before readiness",
+            )
+        })?;
         self.actor
             .call(|reply| Control::Ready {
                 native_scope,
@@ -667,24 +655,24 @@ impl EventHandle {
         command_id: String,
         turn_id: String,
         context: Vec<ContextItem>,
+        deadline: Instant,
     ) -> Result<oneshot::Receiver<TurnOutcome>> {
         let mut status = self.actor.watch().clone();
         loop {
-            status
-                .wait_for(|view| {
-                    !view.wake_cancel_pending || view.failure.is_some() || view.stopped
-                })
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "Claude event task closed before input registration",
-                    )
-                })?;
+            wait_for_status(&mut status, deadline, |view| {
+                (!view.wake_cancel_pending || view.failure.is_some() || view.stopped).then_some(())
+            })
+            .await
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "Claude event task did not become available for input registration",
+                )
+            })?;
             let (outcome_tx, outcome_rx) = oneshot::channel();
             match self
                 .actor
-                .call(|registered| Control::ExpectTurn {
+                .call_by(deadline, |registered| Control::ExpectTurn {
                     command_id: command_id.clone(),
                     turn_id: turn_id.clone(),
                     context: context.clone(),
@@ -704,12 +692,12 @@ impl EventHandle {
 
     /// Withdraw a pending turn whose input was proven never dispatched
     /// (rejected), so the session never wedges `busy` behind it. Only the
-    /// exact pending command is cleared; an associated turn is untouched.
+    /// exact input UUID is cleared; an associated turn is untouched.
     /// The ack is awaited so a following send cannot race the clear.
-    pub async fn cancel_turn(&self, command_id: String) {
+    pub async fn cancel_turn(&self, turn_id: String) {
         let _ = self
             .actor
-            .call(|reply| Control::CancelTurn { command_id, reply })
+            .call(|reply| Control::CancelTurn { turn_id, reply })
             .await;
     }
 
@@ -816,8 +804,8 @@ impl EventHandle {
         self.send(|reply| Control::EndStop { reply }).await
     }
 
-    pub async fn close(&self) {
-        let _ = self.actor.call(|reply| Control::Close { reply }).await;
+    pub async fn close(&self) -> Result<()> {
+        self.actor.call(|reply| Control::Close { reply }).await
     }
 
     pub async fn drain_native(&self) -> Result<()> {
@@ -913,6 +901,7 @@ async fn run(
 fn publish(processor: &EventProcessor, status: &watch::Sender<EventStatus>) {
     let mut current = processor.status.clone();
     current.native_drained = processor.stop_drain.is_drained();
+    current.input_pending = processor.pending_turn.is_some();
     let _ = status.send_replace(current);
 }
 
@@ -943,22 +932,12 @@ async fn dispatch_control(
             registered,
             outcome,
         } => {
-            let mut result = processor.register_turn(command_id, turn_id, outcome);
-            if result.is_ok() {
-                if let Some(pending) = processor.pending_turn.as_mut() {
-                    pending.context = context;
-                } else {
-                    result = Err(Error::new(
-                        ErrorCode::Internal,
-                        "Claude pending turn disappeared during context registration",
-                    ));
-                }
-            }
+            let result = processor.register_turn(command_id, turn_id, context, outcome);
             publish(processor, status);
             let _ = registered.send(result);
         }
-        Control::CancelTurn { command_id, reply } => {
-            processor.cancel_turn(&command_id);
+        Control::CancelTurn { turn_id, reply } => {
+            processor.cancel_turn(&turn_id);
             publish(processor, status);
             let _ = reply.send(());
         }
@@ -1138,7 +1117,7 @@ impl EventProcessor {
     /// this the host can receive a batch, ack it and snapshot before the
     /// status the batch proves is visible.
     fn publish_now(&self) {
-        let _ = self.status_tx.send_replace(self.status.clone());
+        publish(self, &self.status_tx);
     }
 }
 

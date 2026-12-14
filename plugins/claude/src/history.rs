@@ -4,6 +4,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::TurnResolveStatus};
 use eliot_plugin::{
     protocol::{NativeDeleteParams, NativeTurnEvidenceRequest},
+    session::decode,
     turn_readback::{find_exact_history, is_native_uuid, read_history_records},
 };
 use serde_json::{Value, json};
@@ -39,8 +40,7 @@ pub(crate) fn claude_scope(config_dir: Option<&str>) -> String {
 }
 
 pub(crate) async fn read(raw: &Value) -> Result<Value> {
-    let request: NativeTurnEvidenceRequest = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid Claude history binding"))?;
+    let request: NativeTurnEvidenceRequest = decode(raw, "Invalid Claude history binding")?;
     tokio::task::spawn_blocking(move || {
         let outcome = interrupted(&request)?;
         Ok(
@@ -59,8 +59,7 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
 /// cleanup replays stay idempotent. Never touches transcripts for
 /// sessions this binding did not name.
 pub(crate) async fn delete(raw: &Value) -> Result<Value> {
-    let params: NativeDeleteParams = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid Claude delete binding"))?;
+    let params: NativeDeleteParams = decode(raw, "Invalid Claude delete binding")?;
     tokio::task::spawn_blocking(move || {
         delete_transcript(&params)?;
         Ok(json!({"deleted": true}))

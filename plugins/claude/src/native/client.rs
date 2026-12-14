@@ -101,8 +101,8 @@ impl ClaudeProcess {
         self.transport.pid()
     }
 
-    pub fn client(&self) -> ClaudeClient {
-        self.client.clone()
+    pub fn client(&self) -> &ClaudeClient {
+        &self.client
     }
 
     pub fn take_frames(&mut self) -> Result<NativeFrameReceiver<ClaudeFrame>> {

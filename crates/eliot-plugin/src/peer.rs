@@ -1,5 +1,5 @@
 use crate::protocol::{
-    DecodeErrorKind, EncodeErrorKind, MAX_EVENT_BYTES, MAX_FRAME_BYTES,
+    DecodeErrorKind, EncodeErrorKind, HookEvent, HookResponse, MAX_EVENT_BYTES, MAX_FRAME_BYTES,
     PrivateIncoming as Incoming, RpcError, RpcRequest, RpcResponse, SessionUsageSampleAck,
     SessionUsageSampleRequest, decode_private_frame, encode_private_frame,
 };
@@ -512,6 +512,33 @@ impl PeerClient {
         let permit = peer.acquire_pending(deadline).await?;
         let prepared = peer.prepare_call(method, params)?;
         peer.call_prepared(prepared, deadline, permit).await
+    }
+
+    /// Send an authenticated hook event to the host and decode its response.
+    /// The credential is carried only in the private RPC envelope.
+    pub async fn hook_event(
+        &self,
+        event: HookEvent,
+        credential: &str,
+        deadline: Instant,
+    ) -> Result<HookResponse> {
+        let params = serde_json::to_value(event)
+            .map_err(|_| Error::new(ErrorCode::Internal, "hook event could not be encoded"))?;
+        let Value::Object(mut params) = params else {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "hook event was not an object",
+            ));
+        };
+        params.insert(
+            "credential".to_owned(),
+            Value::String(credential.to_owned()),
+        );
+        let response = self
+            .call("hook.event", Value::Object(params), deadline)
+            .await?;
+        serde_json::from_value(response)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "hook response was malformed"))
     }
 
     /// Respond to a host request before its absolute deadline.

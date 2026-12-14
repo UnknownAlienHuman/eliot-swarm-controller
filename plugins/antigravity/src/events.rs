@@ -17,7 +17,7 @@ use eliot_plugin::{
         NativeFrameReceiver, NativeStreamFault, ProcessBirthIdentity, StreamState,
         process_birth_identity,
     },
-    protocol::{HookEvent, HookResponse},
+    protocol::HookEvent,
     session::{
         EVENT_DEADLINE, StreamSource, attach_final_text, event_id, is_blank_native_text,
         next_input_outcomes, rejected_control, request_event_id, unknown_control,
@@ -3429,34 +3429,11 @@ async fn handle_hook_callback(
         turn_id: binding.turn.clone(),
         consumer_id: consumer_id.clone(),
     };
-    let mut params = match serde_json::to_value(event) {
-        Ok(params) => params,
-        Err(_) => {
-            let _ = callback.respond(HookOutput::empty()).await;
-            return Ok(());
-        }
-    };
-    let Some(params) = params.as_object_mut() else {
-        let _ = callback.respond(HookOutput::empty()).await;
-        return Ok(());
-    };
-    params.insert(
-        "credential".to_owned(),
-        serde_json::Value::String(credential),
-    );
-
     let (context, selection_known) = match host
-        .call(
-            "hook.event",
-            serde_json::Value::Object(std::mem::take(params)),
-            Instant::now() + EVENT_DEADLINE,
-        )
+        .hook_event(event, &credential, Instant::now() + EVENT_DEADLINE)
         .await
     {
-        Ok(response) => match serde_json::from_value::<HookResponse>(response) {
-            Ok(response) => (response.context, true),
-            Err(_) => (Vec::new(), false),
-        },
+        Ok(response) => (response.context, true),
         Err(_) => (Vec::new(), false),
     };
 
