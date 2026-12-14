@@ -1,0 +1,133 @@
+//! The Qwen Code description for the shared ACP driver.
+
+use eliot_core::{Error, ErrorCode, Result};
+use eliot_plugin::{
+    acp::{
+        InitializeResult,
+        vendor::{AcpVendor, BoxFuture, FutureExt},
+    },
+    native_transport::NativeLabels,
+    protocol::NativeDeleteParams,
+    session::required_native_cmd,
+};
+use serde_json::{Value, json};
+
+/// Native file mutation tools of Qwen Code.
+const FILE_EDIT_TOOLS: &[&str] = &["edit", "write_file", "replace", "multi_edit"];
+
+pub(crate) static VENDOR: AcpVendor = AcpVendor {
+    harness: "qwen-code",
+    label: "Qwen Code",
+    client_name: "eliot-qwen-code",
+    labels: NativeLabels {
+        short: "Qwen Code",
+        server: "Qwen Code ACP server",
+    },
+    id_prefix: "qwen",
+    effort_option: crate::profile::EFFORT_OPTION,
+    always_checked_efforts: &[],
+    effort_in_model_name: false,
+    compact_command: Some("/compress"),
+    file_edit_tools: FILE_EDIT_TOOLS,
+    background_open_tools: false,
+    text_quota_hint: None,
+    runtime_quota: None,
+    owner_rules_meta,
+    plan: crate::profile::plan,
+    resolve_configure_target: crate::profile::resolve_configure_target,
+    model_list,
+    native_delete,
+    quota_read: None,
+    hooks: None,
+};
+
+/// Owner rules reach Qwen Code as the first input, never as session `_meta`.
+fn owner_rules_meta(_: &InitializeResult, _: Option<&str>) -> Result<Option<Value>> {
+    Ok(None)
+}
+
+/// The model catalogue from `qwen/status/workspace/providers`: every
+/// configured provider's advertised model ids, read without a session.
+fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
+    async move {
+        let program = required_native_cmd(
+            &snapshot,
+            "Qwen Code model.list requires a frozen native cmd",
+        )?;
+        let program = std::path::PathBuf::from(program);
+        let entry = crate::install::entry_for(&program).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Qwen Code cli-entry.js beside the pinned runtime is unavailable",
+            )
+        })?;
+        let profile = eliot_plugin::acp::env::reader_environment(&snapshot)?.variables;
+        let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        let mut environment: Vec<_> = crate::install::platform_environment()
+            .into_iter()
+            .filter(|(name, _)| !profile.iter().any(|(key, _)| same(key, name)))
+            .collect();
+        environment.extend(profile);
+        let replies = eliot_plugin::acp::probe::exchange(
+            program.as_os_str(),
+            &[entry.into_os_string(), "--acp".into()],
+            &environment,
+            &std::env::temp_dir(),
+            &[("qwen/status/workspace/providers", json!({}))],
+            "Qwen Code",
+        )
+        .await?;
+        let providers = replies.first().cloned().unwrap_or(Value::Null);
+        let mut models = Vec::new();
+        for provider in providers["providers"].as_array().into_iter().flatten() {
+            for model in provider["models"].as_array().into_iter().flatten() {
+                let Some(id) = model["modelId"].as_str().filter(|id| !id.trim().is_empty()) else {
+                    continue;
+                };
+                let mut entry = json!({
+                    "id": id,
+                    "display_name": model["name"].as_str().unwrap_or(id),
+                    "default": model["isCurrent"].as_bool().unwrap_or(false),
+                });
+                let effort = model["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|option| option["id"] == crate::profile::EFFORT_OPTION);
+                if let Some(effort) = effort {
+                    let values: Vec<&str> = effort["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|option| option["value"].as_str())
+                        .collect();
+                    entry["efforts"] = json!(values);
+                    if let Some(current) = effort["currentValue"].as_str() {
+                        entry["default_effort"] = json!(current);
+                    }
+                }
+                models.push(entry);
+            }
+        }
+        Ok(json!({
+            "models": models,
+            "default": providers["current"]["modelId"].as_str(),
+        }))
+    }
+    .boxed()
+}
+
+/// Qwen Code deletes sessions only within the native project of the process
+/// cwd; Swarm does not yet bind that, so cleanup leaves native sessions.
+fn native_delete(_: NativeDeleteParams, _: String) -> BoxFuture<'static, Result<Value>> {
+    async {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "Qwen Code native session delete is not supported",
+        ))
+    }
+    .boxed()
+}

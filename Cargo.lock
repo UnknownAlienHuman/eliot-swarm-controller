@@ -427,6 +427,7 @@ dependencies = [
  "eliot-plugin-copilot",
  "eliot-plugin-muse",
  "eliot-plugin-opencode",
+ "eliot-plugin-qwen-code",
  "futures-util",
  "jiff",
  "jsonwebtoken",
@@ -608,6 +609,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "eliot-plugin-qwen-code"
+version = "0.2.0-dev"
+dependencies = [
+ "eliot-core",
+ "eliot-plugin",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

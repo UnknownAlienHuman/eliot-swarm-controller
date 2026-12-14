@@ -538,8 +538,8 @@ pub fn require_agent_mcp_root(
     environment: &[(OsString, OsString)],
     agent_id: &str,
     generation: i64,
-    identity_message: &'static str,
-    data_root_message: &'static str,
+    identity_message: &str,
+    data_root_message: &str,
 ) -> Result<PathBuf> {
     let expected_generation = generation.to_string();
     let matches_agent = unique_environment_value(environment, "ELIOT_AGENT_ID")

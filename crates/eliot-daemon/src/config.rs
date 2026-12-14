@@ -860,10 +860,10 @@ impl DesktopSettings {
         for entry in self.favorite_models.iter().chain(self.recent_models.iter()) {
             let harness = entry.harness.as_str();
             if !core::api::is_supported_harness(harness) {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: desktop model harness must be codex, claude, muse, opencode or antigravity",
-                ));
+                return Err(desktop_error(&format!(
+                    "desktop model harness must be one of {}",
+                    core::api::SUPPORTED_HARNESSES.join(", ")
+                )));
             }
             let model = entry.model.as_str();
             if model.is_empty()
@@ -920,9 +920,10 @@ impl DesktopSettings {
         }
         for entry in &self.model_visibility {
             if !core::api::is_supported_harness(&entry.harness) {
-                return Err(desktop_error(
-                    "desktop model_visibility harness must be codex, claude, muse, opencode or antigravity",
-                ));
+                return Err(desktop_error(&format!(
+                    "desktop model_visibility harness must be one of {}",
+                    core::api::SUPPORTED_HARNESSES.join(", ")
+                )));
             }
             match (entry.model.as_deref(), entry.provider.as_deref()) {
                 (Some(value), None) | (None, Some(value)) if desktop_key_valid(value) => {}

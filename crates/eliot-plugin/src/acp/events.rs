@@ -5,12 +5,7 @@ use std::{
     time::Duration,
 };
 
-use eliot_core::{
-    ContextItem, ContextOutcome, Error, InjectPoint, Result, SecretPolicy, SessionUsage,
-    SourceHealthUpdate, TurnOutcome,
-    requests::{ApprovalArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest},
-};
-use eliot_plugin::{
+use crate::{
     CommitSink, MAX_EVENT_BYTES, MAX_FRAME_BYTES, PeerClient,
     native_lifecycle::{OrderedStop, StopCandidate, StopProvenance, bind_stop},
     native_transport::{
@@ -24,6 +19,11 @@ use eliot_plugin::{
     },
     settle::{PermissionRefusal, permission_fallback},
 };
+use eliot_core::{
+    ContextItem, ContextOutcome, Error, InjectPoint, Result, SecretPolicy, SessionUsage,
+    SourceHealthUpdate, TurnOutcome,
+    requests::{ApprovalArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -31,13 +31,13 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{
+use super::{
     hooks::{
         HookCallback, HookInput, HookOutput, HookServer, HookStep, IpcQueryResponse,
         MAX_HOOK_FRAME_BYTES,
     },
     native::{
-        AcpUpdate, AgyClient, AgyFrame, FencedGuard, FencedKind, PermissionAsk, PermissionOption,
+        AcpChannel, AcpFrame, AcpUpdate, FencedGuard, FencedKind, PermissionAsk, PermissionOption,
         PermissionOptionKind, PromptResult, PromptTerminalStatus, ToolDiffPaths, classify_update,
         default_permission_option, parse_permission_request, permission_option_grants,
         prompt_turn_usage, session_usage_from_update,
@@ -47,8 +47,7 @@ use crate::{
 
 use ulid::Ulid;
 
-pub(crate) const FAMILIES: &[&str] = &["session", "turn", "message", "tool", "request"];
-pub(crate) const STEER_MECHANISM: &str = "antigravity.PreInvocation.injectSteps.systemMessage";
+pub const FAMILIES: &[&str] = &["session", "turn", "message", "tool", "request"];
 pub(crate) type Shared = Arc<Mutex<State>>;
 
 /// Maximum redacted assistant text retained for a final response. If the
@@ -65,72 +64,25 @@ const MAX_STOP_REASON_BYTES: usize = 64;
 const MAX_STOP_ERROR_BYTES: usize = 2_048;
 const NATIVE_TRIGGER: &str = "PreInvocation";
 
-/// agy 1.5.10 emits this complete assistant warning before `end_turn`, with
-/// no structured quota error. Match the whole assembled answer only; never
-/// search arbitrary model prose for this phrase.
-fn quota_warning_hint(text: &str) -> Option<Value> {
-    let text = text.trim();
-    let text = text.strip_prefix("⚠ ").unwrap_or(text);
-    let suffix = text
-        .strip_prefix(
-            "Individual quota reached. Please upgrade your subscription to increase your limits.",
-        )
-        .or_else(|| {
-            text.strip_prefix(
-                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.",
-            )
-        })?;
-    let mut hint = json!({
-        "kind": "quota_exhausted",
-        "source": "text_warning",
-    });
-    if !suffix.is_empty() {
-        let duration = suffix.strip_prefix(" Resets in ")?.strip_suffix('.')?;
-        if let Some(delay) = reset_delay_ms(duration) {
-            hint["retry_after_ms"] = json!(delay);
-        }
-    }
-    Some(hint)
-}
-
-/// Parse the warning's restricted h/m/s duration form. Whitespace may
-/// separate components; unit order and all other syntax stay exact.
-fn reset_delay_ms(mut text: &str) -> Option<i64> {
-    let mut delay = 0_i64;
-    let mut found = false;
-    for (unit, scale) in [('h', 3_600_000_i64), ('m', 60_000), ('s', 1_000)] {
-        if let Some((number, rest)) = text.split_once(unit) {
-            if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            delay = delay.checked_add(number.parse::<i64>().ok()?.checked_mul(scale)?)?;
-            text = rest.trim_start();
-            found = true;
-        }
-    }
-    (found && text.is_empty()).then_some(delay)
-}
-
 fn quota_warning_error() -> Value {
     json!({"code":"quota_exhausted", "message":"provider quota exhausted"})
 }
 
 fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
-    if has_error {
-        return TurnOutcome::Failure;
-    }
-    match reason.to_ascii_uppercase().as_str() {
-        "NO_TOOL_CALL" | "MODEL_STOP" => TurnOutcome::Success,
-        "USER_CANCELED" => TurnOutcome::Interrupted,
-        "ERROR"
-        | "MAX_STEPS_EXCEEDED"
-        | "MAX_INVOCATIONS"
-        | "MAX_FORCED_INVOCATIONS"
-        | "MAX_TOKEN_BUDGET_EXCEEDED" => TurnOutcome::Failure,
-        // A custom hook or injected response may end execution without
-        // establishing whether the work completed.
-        _ => TurnOutcome::Unknown,
-    }
+    super::vendor::vendor()
+        .hooks
+        .as_ref()
+        .map_or(TurnOutcome::Unknown, |hooks| {
+            (hooks.stop_outcome)(reason, has_error)
+        })
+}
+
+/// The steer mechanism named in steer and context receipts.
+pub(crate) fn steer_mechanism() -> &'static str {
+    super::vendor::vendor()
+        .hooks
+        .as_ref()
+        .map_or("", |hooks| hooks.steer_mechanism)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,14 +114,6 @@ struct NativeToolState {
     edit_kind: bool,
     diff_paths: ToolDiffPaths,
 }
-
-/// Native file mutation tool names documented by the AGY CLI.
-const NATIVE_FILE_EDIT_TOOLS: &[&str] = &[
-    "write_file",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-];
 
 pub(crate) type LoadOutcome = (String, Result<Value>);
 
@@ -322,7 +266,7 @@ struct AcceptedHook {
 
 pub(crate) struct State {
     host: PeerClient,
-    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
+    progress: crate::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
     task_source: Option<TaskSource>,
     task_association: Option<(String, String)>,
@@ -330,7 +274,7 @@ pub(crate) struct State {
     agent: String,
     generation: i64,
     policy: SecretPolicy,
-    runtime_quota: Option<crate::install::RuntimeQuotaReader>,
+    runtime_quota: Option<Box<dyn super::vendor::RuntimeQuota>>,
     quota_model: Option<String>,
     pub conversation: String,
     workspace: String,
@@ -409,8 +353,10 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub fn bind_runtime_quota(&mut self, launch: &eliot_plugin::native_transport::NativeLaunch) {
-        self.runtime_quota = crate::install::RuntimeQuotaReader::for_launch(launch);
+    pub fn bind_runtime_quota(&mut self, launch: &crate::native_transport::NativeLaunch) {
+        self.runtime_quota = super::vendor::vendor()
+            .runtime_quota
+            .and_then(|reader| reader(launch));
     }
 
     pub fn observe_quota_model(&mut self, model: &str) {
@@ -425,14 +371,14 @@ impl State {
             && let Some(model) = self.quota_model.as_deref()
             && !self.policy.contains_text(model)
             && let Some(restriction) = reader.confirm_exhaustion(model).await
-            && eliot_plugin::session::attach_provider_restriction(data, restriction, &self.policy)
+            && crate::session::attach_provider_restriction(data, restriction, &self.policy)
         {
             data["provider_quota_model"] = json!(model);
-            eliot_plugin::session::attach_failure_origin(
+            crate::session::attach_failure_origin(
                 data,
-                "antigravity",
+                super::vendor::vendor().harness,
                 eliot_core::FailureOrigin::Provider,
-                "agy usage --json confirmed an exhausted quota window for the native model",
+                "the native quota readback confirmed an exhausted quota window for the native model",
                 &self.policy,
             );
         }
@@ -474,7 +420,7 @@ impl State {
             task_source: None,
             task_association: None,
             host,
-            progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
+            progress: crate::runtime_progress::RuntimeProgressPulse::default(),
             credential,
             agent,
             generation,
@@ -532,7 +478,7 @@ impl State {
 
     pub(crate) fn bind_agent_journal(
         &mut self,
-        journal: eliot_plugin::peer::journal::Journal,
+        journal: crate::peer::journal::Journal,
         daemon: watch::Receiver<Option<PeerClient>>,
     ) {
         self.host = self.host.clone().following(daemon.clone());
@@ -572,19 +518,22 @@ impl State {
         if conversation.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::NativeProtocol,
-                "Antigravity session id is empty",
+                format!("{} session id is empty", super::vendor::label()),
             ));
         }
         if self.source_unknown || self.failure.is_some() {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity session identity is unresolved",
+                format!("{} session identity is unresolved", super::vendor::label()),
             ));
         }
         if !self.conversation.is_empty() && self.conversation != conversation {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity session identity changed during startup",
+                format!(
+                    "{} session identity changed during startup",
+                    super::vendor::label()
+                ),
             ));
         }
         self.conversation = conversation.to_owned();
@@ -607,7 +556,7 @@ impl State {
         if self.load_request_id.is_some() {
             return Err(Error::new(
                 ErrorCode::BadState,
-                "Antigravity already has a pending load call",
+                format!("{} already has a pending load call", super::vendor::label()),
             ));
         }
         self.load_tx.send_replace(None);
@@ -680,7 +629,10 @@ impl State {
     pub(crate) async fn settle_unanswered_cancel(&mut self, turn_id: &str) -> Result<()> {
         self.settle_unconfirmed_native_turn(
             turn_id,
-            "Antigravity reported no terminal after session/cancel",
+            &format!(
+                "{} reported no terminal after session/cancel",
+                super::vendor::label()
+            ),
         )
         .await
     }
@@ -697,7 +649,7 @@ impl State {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::StaleTurn,
-                    "Antigravity native turn is no longer live",
+                    format!("{} native turn is no longer live", super::vendor::label()),
                 )
             })?;
         if !self.native_stop.mark_turn_unresolved(turn_id) {
@@ -716,7 +668,10 @@ impl State {
             }),
         )
         .await?;
-        self.reject_pending_steer("Antigravity native turn has no terminal");
+        self.reject_pending_steer(&format!(
+            "{} native turn has no terminal",
+            super::vendor::label()
+        ));
         self.unknown_native_turn = Some(UnknownNativeTurn {
             turn_id: turn_id.to_owned(),
             opened_at,
@@ -810,7 +765,7 @@ impl State {
         &mut self,
         input: &HookInput,
         origin: ProcessBirthIdentity,
-        client: &AgyClient,
+        client: &AcpChannel,
     ) -> Result<Option<HookTurnBinding>> {
         if !input.starts_execution()
             || input.conversation_id != self.conversation
@@ -839,7 +794,7 @@ impl State {
         self.clear_fenced();
         self.reset_assistant_text();
         self.assistant_message_seq = 0;
-        let turn = format!("agy-{}", Ulid::generate());
+        let turn = format!("{}-{}", super::vendor::vendor().id_prefix, Ulid::generate());
         self.pending = Some(Pending {
             command: None,
             turn: turn.clone(),
@@ -856,8 +811,8 @@ impl State {
             &turn,
             "started",
             "turn.started",
-            "agy",
-            "Antigravity",
+            super::vendor::vendor().id_prefix,
+            super::vendor::label(),
         )?;
         let cancel = match self
             .source()
@@ -901,7 +856,7 @@ impl State {
         &mut self,
         input: &HookInput,
         origin: ProcessBirthIdentity,
-        client: &AgyClient,
+        client: &AcpChannel,
     ) -> Result<()> {
         if !input.is_stop()
             || input.conversation_id != self.conversation
@@ -989,7 +944,7 @@ impl State {
             .as_ref()
             .map(|unknown| unknown.turn_id.as_str());
         let settlement = self.native_stop.settle(
-            "Antigravity",
+            super::vendor::label(),
             request_id,
             result.map(|_| ()),
             active,
@@ -1049,7 +1004,11 @@ impl State {
         let provider_hint = (self.text_unavailable.is_none()
             && !self.text_truncated
             && matches!(stop.outcome, TurnOutcome::Success | TurnOutcome::Failure))
-        .then(|| quota_warning_hint(&self.text_accum))
+        .then(|| {
+            super::vendor::vendor()
+                .text_quota_hint
+                .and_then(|hint| hint(&self.text_accum))
+        })
         .flatten();
         let quota_warning = provider_hint.is_some();
         let native_error = if quota_warning {
@@ -1097,11 +1056,11 @@ impl State {
         if let Some(hint) = provider_hint {
             self.attach_quota_evidence(&mut data, hint).await;
         } else if status == "failed" {
-            eliot_plugin::session::attach_failure_origin(
+            crate::session::attach_failure_origin(
                 &mut data,
-                "antigravity",
+                super::vendor::vendor().harness,
                 eliot_core::FailureOrigin::Harness,
-                "Antigravity Stop hook reported a failure",
+                &format!("{} Stop hook reported a failure", super::vendor::label()),
                 &self.policy,
             );
         }
@@ -1117,7 +1076,10 @@ impl State {
         }
         let final_text = self.commit_turn_completed(&turn_id, data).await?;
         let session_usage = self.commit_turn_session_usage(&turn_id).await;
-        self.reject_pending_steer("Antigravity run ended before its next PreInvocation");
+        self.reject_pending_steer(&format!(
+            "{} run ended before its next PreInvocation",
+            super::vendor::label()
+        ));
         if let Some(last) = self.last_turn.as_mut() {
             last.final_text = final_text;
         }
@@ -1136,13 +1098,21 @@ impl State {
         if self.pending_steer.is_some() {
             return Err(Error::new(
                 ErrorCode::Busy,
-                "Antigravity already has a steer waiting for PreInvocation",
+                format!(
+                    "{} already has a steer waiting for PreInvocation",
+                    super::vendor::label()
+                ),
             ));
         }
         if !self.hook_turn_is_live(&self.conversation, &turn_id) {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
-                crate::capabilities::STEER_TURN_REFUSAL,
+                super::vendor::vendor()
+                    .hooks
+                    .as_ref()
+                    .map_or("steer does not match the exact active prompt", |hooks| {
+                        hooks.steer_turn_refusal
+                    }),
             ));
         }
         let (reply, receiver) = oneshot::channel();
@@ -1171,17 +1141,26 @@ impl State {
         if self.pending_steer.is_some() {
             return Err(Error::new(
                 ErrorCode::Busy,
-                "Antigravity already has a steer waiting for PreInvocation",
+                format!(
+                    "{} already has a steer waiting for PreInvocation",
+                    super::vendor::label()
+                ),
             ));
         }
         if !self.hook_turn_is_live(&self.conversation, &steer.turn_id) {
             let _ = steer.reply.send(Err(Error::new(
                 ErrorCode::StaleTurn,
-                "Antigravity prompt ended before PreInvocation confirmed steer",
+                format!(
+                    "{} prompt ended before PreInvocation confirmed steer",
+                    super::vendor::label()
+                ),
             )));
             return Err(Error::new(
                 ErrorCode::StaleTurn,
-                "Antigravity prompt ended before PreInvocation confirmed steer",
+                format!(
+                    "{} prompt ended before PreInvocation confirmed steer",
+                    super::vendor::label()
+                ),
             ));
         }
         self.pending_steer = Some(steer);
@@ -1192,7 +1171,10 @@ impl State {
         if let Some(steer) = self.pending_steer.take() {
             let _ = steer.reply.send(Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity stopped before PreInvocation confirmed steer",
+                format!(
+                    "{} stopped before PreInvocation confirmed steer",
+                    super::vendor::label()
+                ),
             )));
         }
     }
@@ -1210,7 +1192,7 @@ impl State {
                 "command_id": steer.command_id,
                 "generation": self.generation,
                 "turn_id": steer.turn_id,
-                "mechanism": STEER_MECHANISM,
+                "mechanism": steer_mechanism(),
                 "native_hook": "PreInvocation",
                 "reason_code": "stale_turn",
                 "reason": reason,
@@ -1231,25 +1213,25 @@ impl State {
         if self.source_unknown || self.failure.is_some() {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity stream is unresolved",
+                format!("{} stream is unresolved", super::vendor::label()),
             ));
         }
         if self.native_stop.is_observed() || self.unknown_native_turn.is_some() {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity native turn is unresolved",
+                format!("{} native turn is unresolved", super::vendor::label()),
             ));
         }
         if self.stopping || self.stopped {
             return Err(Error::new(
                 ErrorCode::BadState,
-                "Antigravity session is stopping",
+                format!("{} session is stopping", super::vendor::label()),
             ));
         }
         if self.pending.is_some() {
             return Err(Error::new(
                 ErrorCode::Busy,
-                "Antigravity has one outstanding input",
+                format!("{} has one outstanding input", super::vendor::label()),
             ));
         }
         let (reply, result) = oneshot::channel();
@@ -1290,7 +1272,7 @@ impl State {
             }
             _ => Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity input association is unresolved",
+                format!("{} input association is unresolved", super::vendor::label()),
             )),
         }
     }
@@ -1307,7 +1289,10 @@ impl State {
         }
         Err(Error::new(
             ErrorCode::Unknown,
-            "Antigravity emitted a turn despite an unwritten input",
+            format!(
+                "{} emitted a turn despite an unwritten input",
+                super::vendor::label()
+            ),
         ))
     }
 
@@ -1315,7 +1300,10 @@ impl State {
         if self.source_unknown || self.failure.is_some() {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity session state is unresolved before startup",
+                format!(
+                    "{} session state is unresolved before startup",
+                    super::vendor::label()
+                ),
             ));
         }
         self.commit(
@@ -1338,7 +1326,7 @@ impl State {
         let pending = self.pending.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity output has no outstanding input",
+                format!("{} output has no outstanding input", super::vendor::label()),
             )
         })?;
         if pending.associated {
@@ -1379,7 +1367,7 @@ impl State {
     /// owner, the manager, or a cancel resolves it.
     async fn open_permission_request(
         &mut self,
-        client: &AgyClient,
+        client: &AcpChannel,
         native_id: Value,
         params: &Value,
     ) -> Result<()> {
@@ -1388,7 +1376,10 @@ impl State {
                 .gap_unanswerable_request(
                     client,
                     native_id,
-                    "Antigravity permission ask did not match its envelope",
+                    &format!(
+                        "{} permission ask did not match its envelope",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         };
@@ -1404,7 +1395,10 @@ impl State {
                     client,
                     native_id,
                     Some(&ask),
-                    "Antigravity permission ask arrived with no prepared input",
+                    &format!(
+                        "{} permission ask arrived with no prepared input",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         };
@@ -1414,7 +1408,10 @@ impl State {
                     client,
                     native_id,
                     Some(&ask),
-                    "Antigravity permission ask did not match the exact session",
+                    &format!(
+                        "{} permission ask did not match the exact session",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         }
@@ -1424,7 +1421,10 @@ impl State {
                     client,
                     native_id,
                     Some(&ask),
-                    "Antigravity permission tool correlation is invalid",
+                    &format!(
+                        "{} permission tool correlation is invalid",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         }
@@ -1436,7 +1436,7 @@ impl State {
                 "turn.notice",
                 &turn_id,
                 &format!("permission-{}", ask.tool_call_id),
-                json!({"turn_id": turn_id, "code": "permission_unavailable", "message": "Antigravity Task could not request interactive approval"}),
+                json!({"turn_id": turn_id, "code": "permission_unavailable", "message": format!("{} Task could not request interactive approval", super::vendor::label())}),
             ).await?;
             return client
                 .respond_permission(
@@ -1456,7 +1456,10 @@ impl State {
             } else {
                 Err(Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity native request id changed binding",
+                    format!(
+                        "{} native request id changed binding",
+                        super::vendor::label()
+                    ),
                 ))
             };
         }
@@ -1470,7 +1473,10 @@ impl State {
                     client,
                     native_id,
                     Some(&ask),
-                    "Antigravity pending native request bound was exceeded",
+                    &format!(
+                        "{} pending native request bound was exceeded",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         }
@@ -1483,7 +1489,10 @@ impl State {
                 .gap_unanswerable_request(
                     client,
                     native_id,
-                    "Antigravity permission offer carried no usable option",
+                    &format!(
+                        "{} permission offer carried no usable option",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         }
@@ -1514,7 +1523,10 @@ impl State {
         .map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
-                "Antigravity approval details could not be encoded",
+                format!(
+                    "{} approval details could not be encoded",
+                    super::vendor::label()
+                ),
             )
         })?;
         let mut data = json!({
@@ -1559,7 +1571,10 @@ impl State {
                     client,
                     native_id,
                     Some(&ask),
-                    "Antigravity normalized request exceeded the persisted-event bound",
+                    &format!(
+                        "{} normalized request exceeded the persisted-event bound",
+                        super::vendor::label()
+                    ),
                 )
                 .await;
         }
@@ -1586,14 +1601,17 @@ impl State {
 
     async fn publish_permission_request(
         &mut self,
-        client: &AgyClient,
+        client: &AcpChannel,
         mut data: Value,
         entry: PendingNativeRequest,
     ) -> Result<()> {
         if !self.valid_tool_id(&entry.tool_call_id, &entry.turn_id) {
             return Err(Error::new(
                 ErrorCode::NativeProtocol,
-                "Antigravity permission tool correlation is invalid",
+                format!(
+                    "{} permission tool correlation is invalid",
+                    super::vendor::label()
+                ),
             ));
         }
         if self.pending.as_ref().is_none_or(|pending| {
@@ -1603,18 +1621,30 @@ impl State {
         }) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity permission turn binding changed",
+                format!("{} permission turn binding changed", super::vendor::label()),
             ));
         }
-        let request_id = format!("agy-request-{}", Ulid::generate());
+        let request_id = format!(
+            "{}-request-{}",
+            super::vendor::vendor().id_prefix,
+            Ulid::generate()
+        );
         data["request_id"] = json!(request_id);
         if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
-                "Antigravity normalized request exceeded its bound",
+                format!(
+                    "{} normalized request exceeded its bound",
+                    super::vendor::label()
+                ),
             ));
         }
-        let native_event = request_event_id(&request_id, "request.opened", "agy", "Antigravity")?;
+        let native_event = request_event_id(
+            &request_id,
+            "request.opened",
+            super::vendor::vendor().id_prefix,
+            super::vendor::label(),
+        )?;
         // The session and pending binding were validated before publication.
         // A native ask is itself evidence that AGY accepted this input.
         self.associate().await?;
@@ -1630,7 +1660,10 @@ impl State {
         }) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity guard refusal did not bind to its exact permission request",
+                format!(
+                    "{} guard refusal did not bind to its exact permission request",
+                    super::vendor::label()
+                ),
             ));
         }
         let outcome = refusal.map(|_| {
@@ -1703,7 +1736,7 @@ impl State {
     /// Never grants anything.
     async fn stray_permission_request(
         &mut self,
-        client: &AgyClient,
+        client: &AcpChannel,
         native_id: Value,
         ask: Option<&PermissionAsk>,
         reason: &str,
@@ -1723,7 +1756,7 @@ impl State {
     /// `cancelled` (no grant; the turn ends visibly instead of hanging).
     async fn gap_unanswerable_request(
         &mut self,
-        client: &AgyClient,
+        client: &AcpChannel,
         native_id: Value,
         reason: &str,
     ) -> Result<()> {
@@ -1749,13 +1782,16 @@ impl State {
         turn_id: &str,
         verb: &str,
         args: &Value,
-        client: &AgyClient,
+        client: &AcpChannel,
     ) -> Result<Value> {
         if command_id.trim().is_empty() || request_id.trim().is_empty() || turn_id.trim().is_empty()
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity request reply requires exact command, request, and turn ids",
+                format!(
+                    "{} request reply requires exact command, request, and turn ids",
+                    super::vendor::label()
+                ),
             ));
         }
         let (turn, native_id, options) = match self.pending_requests.get(request_id) {
@@ -1765,13 +1801,17 @@ impl State {
                 entry.options.clone(),
             ),
             None => {
-                return Ok(rejected_control("Antigravity request is no longer pending"));
+                return Ok(rejected_control(&format!(
+                    "{} request is no longer pending",
+                    super::vendor::label()
+                )));
             }
         };
         if turn != turn_id {
-            return Ok(rejected_control(
-                "Antigravity request reply does not match the captured turn",
-            ));
+            return Ok(rejected_control(&format!(
+                "{} request reply does not match the captured turn",
+                super::vendor::label()
+            )));
         }
         if self
             .pending
@@ -1779,9 +1819,10 @@ impl State {
             .is_none_or(|pending| pending.turn != turn_id)
             || self.has_settlement_for(turn_id)
         {
-            return Ok(rejected_control(
-                "Antigravity request is no longer attached to the active turn",
-            ));
+            return Ok(rejected_control(&format!(
+                "{} request is no longer attached to the active turn",
+                super::vendor::label()
+            )));
         }
         match self
             .pending_requests
@@ -1789,9 +1830,10 @@ impl State {
             .map(|entry| entry.reply_state)
         {
             Some(NativeReplyState::Writing) | Some(NativeReplyState::Unknown) => {
-                return Ok(unknown_control(
-                    "Antigravity request reply outcome is unresolved and will not be repeated",
-                ));
+                return Ok(unknown_control(&format!(
+                    "{} request reply outcome is unresolved and will not be repeated",
+                    super::vendor::label()
+                )));
             }
             _ => {}
         }
@@ -1800,50 +1842,57 @@ impl State {
             || self.stopping
             || self.cancellation_for_pending().is_some()
         {
-            return Ok(rejected_control(
-                "Antigravity request session is no longer writable",
-            ));
+            return Ok(rejected_control(&format!(
+                "{} request session is no longer writable",
+                super::vendor::label()
+            )));
         }
         if self.source_unknown || self.failure.is_some() {
             self.retain_unknown_reply(request_id, command_id);
-            return Ok(unknown_control(
-                "Antigravity request session outcome is unresolved; it will not be repeated",
-            ));
+            return Ok(unknown_control(&format!(
+                "{} request session outcome is unresolved; it will not be repeated",
+                super::vendor::label()
+            )));
         }
         if !matches!(verb, "approve" | "deny") {
-            return Ok(rejected_control(
-                "Antigravity request reply verb is not implemented",
-            ));
+            return Ok(rejected_control(&format!(
+                "{} request reply verb is not implemented",
+                super::vendor::label()
+            )));
         }
         let parsed = match ApprovalArgs::parse(args) {
             Ok(parsed) => parsed,
             Err(_) => {
-                return Ok(rejected_control(
-                    "Antigravity approval reply args are invalid",
-                ));
+                return Ok(rejected_control(&format!(
+                    "{} approval reply args are invalid",
+                    super::vendor::label()
+                )));
             }
         };
         if parsed.feedback.is_some() {
-            return Ok(rejected_control(
-                "Antigravity approvals do not accept feedback",
-            ));
+            return Ok(rejected_control(&format!(
+                "{} approvals do not accept feedback",
+                super::vendor::label()
+            )));
         }
         let approve = verb == "approve";
         let selected = match parsed.choice_id.as_deref() {
             Some(choice) => match options.iter().find(|option| option.option_id == choice) {
                 Some(found) if permission_option_grants(&found.kind) == Some(approve) => found,
                 _ => {
-                    return Ok(rejected_control(
-                        "Antigravity approval choice does not match the reply verb",
-                    ));
+                    return Ok(rejected_control(&format!(
+                        "{} approval choice does not match the reply verb",
+                        super::vendor::label()
+                    )));
                 }
             },
             None => match default_permission_option(&options, approve) {
                 Some(found) => found,
                 None => {
-                    return Ok(rejected_control(
-                        "Antigravity approval has no offered option for the reply verb",
-                    ));
+                    return Ok(rejected_control(&format!(
+                        "{} approval has no offered option for the reply verb",
+                        super::vendor::label()
+                    )));
                 }
             },
         };
@@ -1866,30 +1915,37 @@ impl State {
                     entry.reply_state = NativeReplyState::Available;
                     entry.reply_command_id = None;
                 }
-                return Ok(rejected_control(
-                    "Antigravity request reply was not admitted",
-                ));
+                return Ok(rejected_control(&format!(
+                    "{} request reply was not admitted",
+                    super::vendor::label()
+                )));
             }
             self.retain_unknown_reply(request_id, command_id);
-            return Ok(unknown_control(
-                "Antigravity request reply may have been dispatched; it will not be repeated",
-            ));
+            return Ok(unknown_control(&format!(
+                "{} request reply may have been dispatched; it will not be repeated",
+                super::vendor::label()
+            )));
         }
         let data = json!({
             "command_id": command_id,
             "request_id": request_id,
             "turn_id": turn_id,
         });
-        let native_event =
-            match request_event_id(request_id, "request.resolved", "agy", "Antigravity") {
-                Ok(native_event) => native_event,
-                Err(_) => {
-                    self.retain_unknown_reply(request_id, command_id);
-                    return Ok(unknown_control(
-                        "Antigravity request resolution identity exceeded its bound",
-                    ));
-                }
-            };
+        let native_event = match request_event_id(
+            request_id,
+            "request.resolved",
+            super::vendor::vendor().id_prefix,
+            super::vendor::label(),
+        ) {
+            Ok(native_event) => native_event,
+            Err(_) => {
+                self.retain_unknown_reply(request_id, command_id);
+                return Ok(unknown_control(&format!(
+                    "{} request resolution identity exceeded its bound",
+                    super::vendor::label()
+                )));
+            }
+        };
         if self
             .source()
             .commit_event("request.resolved", native_event, data)
@@ -1897,9 +1953,10 @@ impl State {
             .is_err()
         {
             self.retain_unknown_reply(request_id, command_id);
-            return Ok(unknown_control(
-                "Antigravity request resolution was not committed",
-            ));
+            return Ok(unknown_control(&format!(
+                "{} request resolution was not committed",
+                super::vendor::label()
+            )));
         }
         self.pending_requests.remove(request_id);
         Ok(json!({
@@ -1927,7 +1984,7 @@ impl State {
     /// latches unknown without a rewrite.
     pub async fn answer_pending_cancelled(
         &mut self,
-        client: &AgyClient,
+        client: &AcpChannel,
         command_id: &str,
         turn_id: Option<&str>,
     ) {
@@ -1951,12 +2008,17 @@ impl State {
 
     async fn answer_pending_refusal(
         &mut self,
-        client: &AgyClient,
+        client: &AcpChannel,
         request_id: &str,
         command_id: Option<&str>,
         outcome: Value,
     ) -> Result<()> {
-        let event_id = request_event_id(request_id, "request.closed", "agy", "Antigravity")?;
+        let event_id = request_event_id(
+            request_id,
+            "request.closed",
+            super::vendor::vendor().id_prefix,
+            super::vendor::label(),
+        )?;
         let Some(entry) = self.pending_requests.get_mut(request_id) else {
             return Ok(());
         };
@@ -2014,7 +2076,12 @@ impl State {
                 "request_id": request_id,
                 "turn_id": entry.turn_id,
             });
-            let native_id = request_event_id(&request_id, "request.closed", "agy", "Antigravity")?;
+            let native_id = request_event_id(
+                &request_id,
+                "request.closed",
+                super::vendor::vendor().id_prefix,
+                super::vendor::label(),
+            )?;
             self.source()
                 .commit_event("request.closed", native_id, data)
                 .await?;
@@ -2023,14 +2090,15 @@ impl State {
         Ok(())
     }
 
-    async fn observe(&mut self, frame: AgyFrame, client: &AgyClient) -> Result<()> {
-        if self.failure.is_some() && !matches!(&frame, AgyFrame::ServerRequest { .. }) {
+    async fn observe(&mut self, frame: AcpFrame, client: &AcpChannel) -> Result<()> {
+        if self.failure.is_some() && !matches!(&frame, AcpFrame::ServerRequest { .. }) {
             return Ok(());
         }
         match frame {
-            AgyFrame::OversizedUpdate(detail) => {
+            AcpFrame::OversizedUpdate(detail) => {
                 let reason = format!(
-                    "Antigravity omitted a native update ({})",
+                    "{} omitted a native update ({})",
+                    super::vendor::label(),
                     detail.describe()
                 );
                 if self.pending.is_some() {
@@ -2042,16 +2110,17 @@ impl State {
                 self.record_coverage_gap(&reason, &["session", "message", "tool"])
                     .await
             }
-            AgyFrame::StreamFault(fault) => {
+            AcpFrame::StreamFault(fault) => {
                 self.lose(&format!(
-                    "Antigravity stream contained an invalid frame ({})",
+                    "{} stream contained an invalid frame ({})",
+                    super::vendor::label(),
                     fault.describe()
                 ))
                 .await;
                 Ok(())
             }
-            AgyFrame::Update(params) => self.update(&params).await,
-            AgyFrame::UnclassifiedNotification { method, params } => {
+            AcpFrame::Update(params) => self.update(&params).await,
+            AcpFrame::UnclassifiedNotification { method, params } => {
                 if self.conversation.is_empty() {
                     return Ok(());
                 }
@@ -2060,7 +2129,10 @@ impl State {
                     let Some(session_id) = session_id.as_str() else {
                         return Err(Error::new(
                             ErrorCode::NativeProtocol,
-                            "Antigravity notification session binding was invalid",
+                            format!(
+                                "{} notification session binding was invalid",
+                                super::vendor::label()
+                            ),
                         ));
                     };
                     self.check_conversation(session_id)?;
@@ -2072,11 +2144,14 @@ impl State {
             // update ahead of it on the wire. Publish the outcome for
             // `Session::start` and leave loading mode; nothing here
             // republishes history or creates a turn.
-            AgyFrame::LoadResponse { request_id, result } => {
+            AcpFrame::LoadResponse { request_id, result } => {
                 if self.load_request_id.as_deref() != Some(request_id.as_str()) {
                     return Err(Error::new(
                         ErrorCode::SourceIntegrity,
-                        "Antigravity load reply did not match its armed request",
+                        format!(
+                            "{} load reply did not match its armed request",
+                            super::vendor::label()
+                        ),
                     ));
                 }
                 self.load_request_id = None;
@@ -2084,13 +2159,13 @@ impl State {
                 let _ = self.load_tx.send_replace(Some((request_id, result)));
                 Ok(())
             }
-            AgyFrame::StopBarrierResponse { request_id, result } => {
+            AcpFrame::StopBarrierResponse { request_id, result } => {
                 self.stop_barrier_passed(&request_id, result).await
             }
             // The fenced terminal reply, consumed in wire order behind
             // every preceding update: it settles the prepared turn only
             // after those updates have been applied.
-            AgyFrame::PromptResponse(result) => match result {
+            AcpFrame::PromptResponse(result) => match result {
                 Ok(value) => match serde_json::from_value::<PromptResult>(value) {
                     Ok(prompt) => {
                         self.complete_prompt(&prompt).await;
@@ -2099,7 +2174,10 @@ impl State {
                     Err(_) => {
                         self.fail_prompt(Error::new(
                             ErrorCode::Unknown,
-                            "Antigravity prompt response did not match its envelope",
+                            format!(
+                                "{} prompt response did not match its envelope",
+                                super::vendor::label()
+                            ),
                         ))
                         .await;
                         Ok(())
@@ -2110,7 +2188,7 @@ impl State {
                     Ok(())
                 }
             },
-            AgyFrame::ServerRequest { id, method, params } => {
+            AcpFrame::ServerRequest { id, method, params } => {
                 // `session/request_permission` bridges to an explicit
                 // owner/manager decision; every other agent request
                 // (`fs/*`, `terminal/*`, `elicitation/create` and anything
@@ -2149,7 +2227,10 @@ impl State {
         }
         Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "Antigravity frame belongs to another conversation",
+            format!(
+                "{} frame belongs to another conversation",
+                super::vendor::label()
+            ),
         ))
     }
 
@@ -2157,7 +2238,10 @@ impl State {
         let Some((session_id, update)) = classify_update(params) else {
             return Err(Error::new(
                 ErrorCode::NativeProtocol,
-                "Antigravity session/update did not match its envelope",
+                format!(
+                    "{} session/update did not match its envelope",
+                    super::vendor::label()
+                ),
             ));
         };
         if self.conversation.is_empty() {
@@ -2167,7 +2251,10 @@ impl State {
             {
                 return Err(Error::new(
                     ErrorCode::FrameTooLarge,
-                    "Antigravity pre-session updates exceeded their startup bound",
+                    format!(
+                        "{} pre-session updates exceeded their startup bound",
+                        super::vendor::label()
+                    ),
                 ));
             }
             self.unbound_update_bytes += bytes;
@@ -2217,12 +2304,18 @@ impl State {
                 .await?;
         }
         match update {
+            // An empty chunk carries no output: Qwen Code marks its own
+            // post-turn requests with empty chunks after the prompt reply.
+            AcpUpdate::MessageChunk { text } if self.pending.is_none() && text.is_empty() => Ok(()),
             // AGY can continue natively when an asynchronous tool finishes
             // after the fenced terminal reply. An idle update has no Eliot turn.
             AcpUpdate::MessageChunk { .. } if self.pending.is_none() => {
                 if !self.idle_message_gap_reported {
                     self.record_coverage_gap(
-                        "Antigravity assistant output arrived outside an Eliot prompt",
+                        &format!(
+                            "{} assistant output arrived outside an Eliot prompt",
+                            super::vendor::label()
+                        ),
                         &["message"],
                     )
                     .await?;
@@ -2313,7 +2406,7 @@ impl State {
                 if tool_call_id.trim().is_empty() {
                     return Err(Error::new(
                         ErrorCode::NativeProtocol,
-                        "Antigravity tool call id is absent",
+                        format!("{} tool call id is absent", super::vendor::label()),
                     ));
                 }
                 if let Some(turn) = self.background_tools.get(&tool_call_id).cloned() {
@@ -2372,7 +2465,10 @@ impl State {
             return Ok(());
         }
         self.record_coverage_gap(
-            "Antigravity tool output did not match a tool in the current Eliot prompt",
+            &format!(
+                "{} tool output did not match a tool in the current Eliot prompt",
+                super::vendor::label()
+            ),
             &["tool"],
         )
         .await?;
@@ -2415,7 +2511,12 @@ impl State {
             .pending
             .as_ref()
             .map(|pending| pending.turn.clone())
-            .ok_or_else(|| Error::new(ErrorCode::Unknown, "Antigravity turn is absent"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!("{} turn is absent", super::vendor::label()),
+                )
+            })?;
         let open_tool_ids: Vec<String> = self
             .tools
             .keys()
@@ -2434,12 +2535,17 @@ impl State {
                     .await?;
                 continue;
             }
-            if self.background_tools.len() < MAX_BACKGROUND_TOOLS {
+            if super::vendor::vendor().background_open_tools
+                && self.background_tools.len() < MAX_BACKGROUND_TOOLS
+            {
                 self.tools.remove(&tool_call_id);
                 self.background_tools.insert(tool_call_id, turn.clone());
             } else {
                 self.record_coverage_gap(
-                    "Antigravity background tool tracking bound was exceeded",
+                    &format!(
+                        "{} background tool tracking bound was exceeded",
+                        super::vendor::label()
+                    ),
                     &["tool"],
                 )
                 .await?;
@@ -2513,18 +2619,20 @@ impl State {
         if is_blank_native_text(text) {
             return Ok(());
         }
-        let pending = self
-            .pending
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::Unknown, "Antigravity turn is absent"))?;
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                format!("{} turn is absent", super::vendor::label()),
+            )
+        })?;
         self.assistant_message_seq += 1;
         let native_id = event_id(
             &self.conversation,
             &pending.turn,
             &format!("assistant:{}", self.assistant_message_seq),
             "message.completed",
-            "agy",
-            "Antigravity",
+            super::vendor::vendor().id_prefix,
+            super::vendor::label(),
         )?;
         let mut data = json!({
             "turn_id": pending.turn,
@@ -2644,7 +2752,7 @@ impl State {
         if let Some(name) = tool_name {
             known.native_file_edit_tool = Some(
                 known.native_file_edit_tool.unwrap_or(true)
-                    && NATIVE_FILE_EDIT_TOOLS.contains(&name),
+                    && super::vendor::vendor().file_edit_tools.contains(&name),
             );
         }
         if let Some(tool_kind) = tool_kind {
@@ -2667,8 +2775,8 @@ impl State {
                 turn,
                 &format!("tool-{tool_call_id}"),
                 "tool.completed",
-                "agy",
-                "Antigravity",
+                super::vendor::vendor().id_prefix,
+                super::vendor::label(),
             )
             .is_ok_and(|id| !self.policy.contains_text(&id))
     }
@@ -2684,10 +2792,12 @@ impl State {
             return Ok(());
         }
         self.associate().await?;
-        let pending = self
-            .pending
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::Unknown, "Antigravity turn is absent"))?;
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                format!("{} turn is absent", super::vendor::label()),
+            )
+        })?;
         let command = pending.command.clone();
         let turn = pending.turn.clone();
         let title = self
@@ -2700,7 +2810,7 @@ impl State {
         if let Some(command) = command.as_deref() {
             data["command_id"] = json!(command);
         }
-        if kind == "tool.started" {
+        if kind == "tool.started" && super::vendor::vendor().background_open_tools {
             data["native_auto_background"] = json!(true);
             data["native_wake_scope"] = json!(eliot_core::NATIVE_WAKE_SCOPE_PROCESS_TREE);
         }
@@ -2733,7 +2843,10 @@ impl State {
         let diff_paths = tool.diff_paths.paths.clone();
         if tool.diff_paths.overflowed && !self.tool_edit_gap_reported {
             self.record_coverage_gap(
-                "Antigravity native edit paths overflowed the per-tool bound",
+                &format!(
+                    "{} native edit paths overflowed the per-tool bound",
+                    super::vendor::label()
+                ),
                 &["tool"],
             )
             .await?;
@@ -2745,8 +2858,7 @@ impl State {
             if self.tool_file_edit_emitted.contains(&emitted_key) {
                 continue;
             }
-            let Some(edit_path) =
-                eliot_plugin::edit_path::evidence(&self.workspace, &path, &self.policy)
+            let Some(edit_path) = crate::edit_path::evidence(&self.workspace, &path, &self.policy)
             else {
                 continue;
             };
@@ -2801,7 +2913,11 @@ impl State {
         let provider_hint = (self.text_unavailable.is_none()
             && !self.text_truncated
             && matches!(status, "completed" | "failed"))
-        .then(|| quota_warning_hint(&self.text_accum))
+        .then(|| {
+            super::vendor::vendor()
+                .text_quota_hint
+                .and_then(|hint| hint(&self.text_accum))
+        })
         .flatten();
         let quota_warning = provider_hint.is_some();
         let native_error = quota_warning.then(quota_warning_error);
@@ -2832,10 +2948,12 @@ impl State {
         // A terminal response alone suffices: no intermediate update is
         // required, matching the old stream-json rule.
         self.associate().await?;
-        let pending = self
-            .pending
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::Unknown, "Antigravity turn is absent"))?;
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                format!("{} turn is absent", super::vendor::label()),
+            )
+        })?;
         let turn = pending.turn.clone();
         let command = pending.command.clone();
         let manual_compaction_requested = pending.manual_compaction_requested;
@@ -2886,9 +3004,9 @@ impl State {
             data["native_error"] = quota_warning_error();
             self.attach_quota_evidence(&mut data, hint).await;
         } else if failed {
-            eliot_plugin::session::attach_failure_origin(
+            crate::session::attach_failure_origin(
                 &mut data,
-                "antigravity",
+                super::vendor::vendor().harness,
                 eliot_core::FailureOrigin::Harness,
                 "native ACP terminal refusal; documented ACP surface exposes no structured upstream error",
                 &self.policy,
@@ -2919,9 +3037,10 @@ impl State {
         }
         let final_text = self.commit_turn_completed(&turn, data).await?;
         let session_usage = self.commit_turn_session_usage(&turn).await;
-        self.reject_pending_steer(
-            "Antigravity turn ended before its next PreInvocation steer point",
-        );
+        self.reject_pending_steer(&format!(
+            "{} turn ended before its next PreInvocation steer point",
+            super::vendor::label()
+        ));
         if let Some(last) = self.last_turn.as_mut() {
             last.final_text = final_text;
         }
@@ -2946,7 +3065,10 @@ impl State {
             self.clear_fenced();
             self.fail_pending_steer(Error::new(
                 ErrorCode::StaleTurn,
-                "Antigravity prompt was rejected before admission",
+                format!(
+                    "{} prompt was rejected before admission",
+                    super::vendor::label()
+                ),
             ));
             if let Some(mut pending) = self.pending.take()
                 && let Some(reply) = pending.reply.take()
@@ -2956,11 +3078,14 @@ impl State {
             return;
         }
         let reason = if error.code == ErrorCode::NativeRejected {
-            "Antigravity refused a prompt with committed progress"
+            format!(
+                "{} refused a prompt with committed progress",
+                super::vendor::label()
+            )
         } else {
-            &error.message
+            error.message.to_string()
         };
-        self.lose(reason).await;
+        self.lose(&reason).await;
     }
 
     pub async fn ended(&mut self) -> Result<()> {
@@ -2969,13 +3094,19 @@ impl State {
             self.load_guard = None;
             let _ = self.load_tx.send_replace(Some((
                 request_id,
-                Err(Error::new(ErrorCode::Unknown, "Antigravity ACP load ended")),
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    format!("{} ACP load ended", super::vendor::label()),
+                )),
             )));
         }
         if !self.stopped {
             if self.pending.is_some() {
-                self.lose("Antigravity stopped with an unresolved input")
-                    .await;
+                self.lose(&format!(
+                    "{} stopped with an unresolved input",
+                    super::vendor::label()
+                ))
+                .await;
             }
             if self
                 .pending
@@ -2984,7 +3115,10 @@ impl State {
             {
                 return Err(Error::new(
                     ErrorCode::Unknown,
-                    "Antigravity lost turn has no retained unknown outcome",
+                    format!(
+                        "{} lost turn has no retained unknown outcome",
+                        super::vendor::label()
+                    ),
                 ));
             }
             self.commit("session.ended", "session", "ended", json!({}))
@@ -3022,10 +3156,20 @@ impl State {
         if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
-                "Antigravity normalized fact exceeds event bound",
+                format!(
+                    "{} normalized fact exceeds event bound",
+                    super::vendor::label()
+                ),
             ));
         }
-        let id = event_id(&self.conversation, turn, item, kind, "agy", "Antigravity")?;
+        let id = event_id(
+            &self.conversation,
+            turn,
+            item,
+            kind,
+            super::vendor::vendor().id_prefix,
+            super::vendor::label(),
+        )?;
         if let Some(source) = &self.task_source {
             return source.retain(kind, id, data).await;
         }
@@ -3040,10 +3184,10 @@ impl State {
             native_tag
         };
         self.commit(
-            eliot_plugin::native_data::UNCLASSIFIED_NATIVE_EVENT,
+            crate::native_data::UNCLASSIFIED_NATIVE_EVENT,
             "session",
             &item,
-            eliot_plugin::native_data::unclassified(site, native_tag),
+            crate::native_data::unclassified(site, native_tag),
         )
         .await
     }
@@ -3081,7 +3225,10 @@ impl State {
         self.source_unknown = true;
         self.fail_pending_steer(Error::new(
             ErrorCode::Unknown,
-            format!("Antigravity stream was lost before PreInvocation steer settled: {reason}"),
+            format!(
+                "{} stream was lost before PreInvocation steer settled: {reason}",
+                super::vendor::label()
+            ),
         ));
         self.clear_fenced();
         if let Some(request_id) = self.load_request_id.take() {
@@ -3092,7 +3239,7 @@ impl State {
                 request_id,
                 Err(Error::new(
                     ErrorCode::Unknown,
-                    "Antigravity ACP load failed with the stream",
+                    format!("{} ACP load failed with the stream", super::vendor::label()),
                 )),
             )));
         }
@@ -3148,7 +3295,10 @@ impl State {
         if let Some(reply) = self.pending.as_mut().and_then(|p| p.reply.take()) {
             let _ = reply.send(Err(Error::new(
                 ErrorCode::Unknown,
-                format!("Antigravity input outcome is unknown: {reason}"),
+                format!(
+                    "{} input outcome is unknown: {reason}",
+                    super::vendor::label()
+                ),
             )));
         }
     }
@@ -3173,8 +3323,8 @@ impl State {
             credential: &self.credential,
             agent_id: &self.agent,
             generation: self.generation,
-            harness: "Antigravity",
-            id_prefix: "agy",
+            harness: super::vendor::label(),
+            id_prefix: super::vendor::vendor().id_prefix,
             families: FAMILIES,
             writes_blocked: &mut self.writes_blocked,
             gap_reported: &mut self.gap_reported,
@@ -3187,16 +3337,20 @@ impl State {
 }
 
 pub(crate) fn spawn(
-    mut frames: NativeFrameReceiver<AgyFrame>,
+    mut frames: NativeFrameReceiver<AcpFrame>,
     mut stream: watch::Receiver<StreamState>,
     state: Shared,
-    client: AgyClient,
-    hooks: HookServer,
+    client: AcpChannel,
+    hooks: Option<HookServer>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (hook_tx, mut hook_rx) = mpsc::channel(1);
         let hook_state = state.clone();
+        let mut hooks_open = hooks.is_some();
         let hook_accept_task = tokio::spawn(async move {
+            let Some(hooks) = hooks else {
+                return;
+            };
             loop {
                 let callback = match hooks.accept().await {
                     Ok(callback) => callback,
@@ -3226,11 +3380,10 @@ pub(crate) fn spawn(
         // Only commandless turns use the inactivity deadline. A fenced
         // prompt still settles on its ordered reply or loss.
         let mut stream_open = true;
-        let mut hooks_open = true;
         let mut deferred: Option<AcceptedHook> = None;
         loop {
             enum Next {
-                Frame(Option<AgyFrame>),
+                Frame(Option<AcpFrame>),
                 StreamClosed(bool),
                 Hook(Option<AcceptedHook>),
             }
@@ -3268,7 +3421,7 @@ pub(crate) fn spawn(
                             state
                                 .lock()
                                 .await
-                                .lose("Antigravity received overlapping PreInvocation hooks across a Stop fence")
+                                .lose(&format!("{} received overlapping PreInvocation hooks across a Stop fence", super::vendor::label()))
                                 .await;
                         }
                         continue;
@@ -3325,7 +3478,10 @@ pub(crate) fn spawn(
             let mut state = state.lock().await;
             if !state.stopping {
                 state
-                    .lose("Antigravity stream closed outside a planned stop")
+                    .lose(&format!(
+                        "{} stream closed outside a planned stop",
+                        super::vendor::label()
+                    ))
                     .await;
             }
         }
@@ -3338,7 +3494,10 @@ async fn note_stream_fault(state: &Shared, current: StreamState) {
             state
                 .lock()
                 .await
-                .lose("Antigravity native queue overflowed")
+                .lose(&format!(
+                    "{} native queue overflowed",
+                    super::vendor::label()
+                ))
                 .await
         }
         StreamState::Malformed(NativeStreamFault::FrameOversized(detail)) => {
@@ -3346,7 +3505,8 @@ async fn note_stream_fault(state: &Shared, current: StreamState) {
                 .lock()
                 .await
                 .lose(&format!(
-                    "Antigravity stream ended on an oversized frame ({})",
+                    "{} stream ended on an oversized frame ({})",
+                    super::vendor::label(),
                     detail.describe(),
                 ))
                 .await;
@@ -3356,7 +3516,8 @@ async fn note_stream_fault(state: &Shared, current: StreamState) {
                 .lock()
                 .await
                 .lose(&format!(
-                    "Antigravity stream contained an invalid frame ({})",
+                    "{} stream contained an invalid frame ({})",
+                    super::vendor::label(),
                     fault.describe()
                 ))
                 .await;
@@ -3369,7 +3530,7 @@ async fn handle_hook_callback(
     callback: HookCallback,
     mut binding: Option<HookTurnBinding>,
     state: &Shared,
-    client: &AgyClient,
+    client: &AcpChannel,
 ) -> Result<()> {
     let input = callback.input().clone();
     let origin = *callback.origin();
@@ -3459,7 +3620,8 @@ async fn handle_hook_callback(
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
                 format!(
-                    "Antigravity context response exceeds its reserved combined frame (shared={MAX_FRAME_BYTES}, private={MAX_HOOK_FRAME_BYTES})"
+                    "{} context response exceeds its reserved combined frame (shared={MAX_FRAME_BYTES}, private={MAX_HOOK_FRAME_BYTES})",
+                    super::vendor::label()
                 ),
             ));
         }
@@ -3473,7 +3635,10 @@ async fn handle_hook_callback(
         if let Some(steer) = steer {
             let _ = steer.reply.send(Err(Error::new(
                 ErrorCode::StaleTurn,
-                "Antigravity prompt ended before PreInvocation applied steer",
+                format!(
+                    "{} prompt ended before PreInvocation applied steer",
+                    super::vendor::label()
+                ),
             )));
         }
         return Ok(());
@@ -3481,7 +3646,7 @@ async fn handle_hook_callback(
     // The native runner waits for this first hook's response. Give its
     // later Stop helper a strictly newer birth clock even on a coarse tick.
     if native_execution_open {
-        crate::session::await_newer_hook_tick(
+        super::session::await_newer_hook_tick(
             binding.prompt_opened_at,
             Instant::now() + Duration::from_millis(100),
         )
@@ -3491,7 +3656,10 @@ async fn handle_hook_callback(
         if let Some(steer) = steer {
             let result = unknown_steer_result(
                 &steer,
-                "Antigravity helper did not confirm its stdout response",
+                &format!(
+                    "{} helper did not confirm its stdout response",
+                    super::vendor::label()
+                ),
             );
             let _ = steer.reply.send(Ok(result));
         }
@@ -3503,7 +3671,7 @@ async fn handle_hook_callback(
             "state": "applied",
             "command_id": steer.command_id,
             "turn_id": steer.turn_id,
-            "mechanism": STEER_MECHANISM,
+            "mechanism": steer_mechanism(),
             "native_hook": "PreInvocation",
         });
         let _ = steer.reply.send(Ok(result));
@@ -3519,21 +3687,24 @@ async fn handle_hook_callback(
     });
     if !context.is_empty() {
         let outcome = ContextOutcome {
-            mechanism: STEER_MECHANISM.to_owned(),
+            mechanism: steer_mechanism().to_owned(),
             application_point: InjectPoint::TurnSafePoint,
             consumer_id: consumer_id.clone(),
         };
         let outcome = serde_json::to_value(outcome).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
-                "Antigravity hook outcome could not be encoded",
+                format!(
+                    "{} hook outcome could not be encoded",
+                    super::vendor::label()
+                ),
             )
         })?;
         data.as_object_mut()
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::Internal,
-                    "Antigravity hook receipt is not an object",
+                    format!("{} hook receipt is not an object", super::vendor::label()),
                 )
             })?
             .insert("context_outcome".to_owned(), outcome);
@@ -3550,7 +3721,7 @@ fn unknown_steer_result(steer: &PendingSteer, reason: &str) -> Value {
         "state": "unknown",
         "command_id": steer.command_id,
         "turn_id": steer.turn_id,
-        "mechanism": STEER_MECHANISM,
+        "mechanism": steer_mechanism(),
         "native_hook": "PreInvocation",
         "reason": reason,
     })

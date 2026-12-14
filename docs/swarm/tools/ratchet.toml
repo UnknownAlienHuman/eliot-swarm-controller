@@ -18,11 +18,12 @@ allowed_violations = []
 "plugins/claude/src" = 0
 "apps/swarm-desktop/src" = 10
 "build/swarm-dev/src" = 0
-"plugins/antigravity/src" = 7
+"plugins/antigravity/src" = 2
 "plugins/codex/src" = 5
 "plugins/copilot/src" = 0
 "plugins/muse/src" = 5
 "plugins/opencode/src" = 2
+"plugins/qwen-code/src" = 0
 
 [store_owners]
 max_legacy_writer_pairs = 0
@@ -42,8 +43,9 @@ spec = "docs/swarm/implementation/automata.md"
 "plugins/claude/src" = []
 "apps/swarm-desktop/src" = [["autonomy_view","config_view","controls","monitor_view","ui","views"],["chat","client","monitor","nav","picker","settings","settings_model","shortcuts","startup","state"]]
 "build/swarm-dev/src" = []
-"plugins/antigravity/src" = [["capabilities","events","host","mcp","profile","session","task"]]
+"plugins/antigravity/src" = [["mcp","profile"]]
 "plugins/codex/src" = [["capabilities","discovery","events","history","host"]]
 "plugins/copilot/src" = []
 "plugins/muse/src" = [["capabilities","events","host","native","quota"]]
 "plugins/opencode/src" = [["events","host"],["local_provider","native"]]
+"plugins/qwen-code/src" = []

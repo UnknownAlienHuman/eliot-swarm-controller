@@ -4,19 +4,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use eliot_core::{
-    CommandScope, Error, Result, RuntimeDeadlines, TaskAttemptStartParams, TaskNativeSession,
-};
-use eliot_plugin::{
+use crate::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, Peer, PeerClient, PluginManifest, RpcRequest,
     peer::journal::{self, Binding, Journal},
     protocol::{ManifestFeatures, NativeDeleteParams, PluginProtocolVersion, stream_sources},
     session::{
         decode, ensure_dedicated_reader, ensure_reader_harness, initialize_fields_valid,
-        model_catalogue_profile, not_initialized, required_native_cmd, validate_binding,
-        validate_identity,
+        model_catalogue_profile, not_initialized, validate_binding, validate_identity,
     },
+};
+use eliot_core::{
+    CommandScope, Error, Result, RuntimeDeadlines, TaskAttemptStartParams, TaskNativeSession,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -24,19 +23,18 @@ use tokio::{
     time::{Duration, Instant},
 };
 
-use crate::{
+use super::{
     events::FAMILIES,
     hooks::HookServer,
     session::{DeferredSteer, Session, SteerStart, unknown_steer},
     task,
+    vendor::{AcpVendor, OwnedNativeConfig, PlanInput, vendor},
 };
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
-    PluginManifest::per_agent(
-        "antigravity",
-        env!("CARGO_PKG_VERSION"),
+    let verbs: &[&str] = if vendor().hooks.is_some() {
         &[
             "launch",
             "resume",
@@ -47,7 +45,23 @@ fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
             "approve",
             "deny",
             "stop",
-        ],
+        ]
+    } else {
+        &[
+            "launch",
+            "resume",
+            "send",
+            "configure",
+            "interrupt",
+            "approve",
+            "deny",
+            "stop",
+        ]
+    };
+    PluginManifest::per_agent(
+        vendor().harness,
+        env!("CARGO_PKG_VERSION"),
+        verbs,
         ManifestFeatures {
             start_requires_input: false,
             native_children: false,
@@ -88,7 +102,9 @@ struct DeferredCompletion {
     outcome: Result<Value>,
 }
 
-pub(crate) async fn run() -> Result<()> {
+/// Serve one ACP harness plugin over stdio.
+pub async fn run(vendor: &'static AcpVendor) -> Result<()> {
+    super::vendor::install(vendor)?;
     let (tx, requests) = mpsc::channel(16);
     let reader = tokio::spawn(async move {
         Peer::stdio().forward_requests(tx).await;
@@ -99,18 +115,21 @@ pub(crate) async fn run() -> Result<()> {
     result
 }
 
-pub(crate) async fn run_attached_antigravity(
+/// Serve one ACP harness Runtime attached to the daemon.
+pub async fn run_attached_runtime(
+    vendor: &'static AcpVendor,
     binding: Binding,
     requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    daemon: eliot_plugin::peer::RuntimeAttachment,
+    daemon: crate::peer::RuntimeAttachment,
 ) -> Result<()> {
+    super::vendor::install(vendor)?;
     run_attached(Some(binding), requests, Some(daemon)).await
 }
 
 async fn run_attached(
     binding: Option<Binding>,
     requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
+    attachment: Option<crate::peer::RuntimeAttachment>,
 ) -> Result<()> {
     let mut plugin = Plugin {
         binding,
@@ -124,7 +143,7 @@ async fn run_attached(
 async fn run_loop(
     plugin: &mut Plugin,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
-    attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
+    attachment: Option<crate::peer::RuntimeAttachment>,
 ) -> Result<()> {
     let (deferred_tx, mut deferred_rx) = mpsc::channel(16);
     let mut deferred_count = 0_usize;
@@ -144,7 +163,7 @@ async fn run_loop(
         let next = {
             tokio::select! {
                 biased;
-                result = eliot_plugin::peer::RuntimeAttachment::wait_if_detached(attachment.as_ref()) => Next::DaemonLost(result),
+                result = crate::peer::RuntimeAttachment::wait_if_detached(attachment.as_ref()) => Next::DaemonLost(result),
                 Some(request) = std::future::ready(pending_request.take()) => Next::Request(Some(request)),
                 () = async {
                     match plugin.runtime_session() {
@@ -165,7 +184,10 @@ async fn run_loop(
                         .map_err(|_| {
                             Error::new(
                                 ErrorCode::Unknown,
-                                "Antigravity daemon-loss evidence timed out",
+                                format!(
+                                    "{} daemon-loss evidence timed out",
+                                    super::vendor::label()
+                                ),
                             )
                         })
                         .and_then(|result| result)
@@ -178,7 +200,7 @@ async fn run_loop(
                         .map_err(|_| {
                             Error::new(
                                 ErrorCode::Unknown,
-                                "Antigravity daemon-loss cleanup timed out",
+                                format!("{} daemon-loss cleanup timed out", super::vendor::label()),
                             )
                         })??;
                 }
@@ -186,7 +208,10 @@ async fn run_loop(
                 evidence?;
                 return Err(Error::new(
                     ErrorCode::TransportClosed,
-                    "Antigravity Runtime daemon-loss deadline elapsed",
+                    format!(
+                        "{} Runtime daemon-loss deadline elapsed",
+                        super::vendor::label()
+                    ),
                 ));
             }
             Next::NativeExit => {
@@ -202,20 +227,23 @@ async fn run_loop(
                 }
                 let stopping = request.method == "shutdown";
                 let dispatch = if request.method == "agent.snapshot" {
-                    match eliot_plugin::preemptible_snapshot(
+                    match crate::preemptible_snapshot(
                         &mut requests,
                         plugin.dispatch(&request, &client),
                     )
                     .await
                     {
-                        eliot_plugin::SnapshotDispatch::Ready(result) => result,
-                        eliot_plugin::SnapshotDispatch::Preempted(next) => {
+                        crate::SnapshotDispatch::Ready(result) => result,
+                        crate::SnapshotDispatch::Preempted(next) => {
                             let result = client
                                 .respond(
                                     request.id,
                                     Err(Error::new(
                                         ErrorCode::Busy,
-                                        "Antigravity snapshot was preempted by a host request",
+                                        format!(
+                                            "{} snapshot was preempted by a host request",
+                                            super::vendor::label()
+                                        ),
                                     )),
                                     Instant::now() + TIMEOUT,
                                 )
@@ -341,7 +369,10 @@ async fn run_loop(
     } else {
         Err(Error::new(
             ErrorCode::TransportClosed,
-            "Antigravity plugin input closed before shutdown completed",
+            format!(
+                "{} plugin input closed before shutdown completed",
+                super::vendor::label()
+            ),
         ))
     }
 }
@@ -386,12 +417,21 @@ impl Plugin {
             "runtime.start_readback" => self
                 .runtime_start_readback(&request.params)
                 .map(DispatchOutcome::Immediate),
-            "quota.read" => crate::install::quota_read(&request.params)
-                .await
-                .map(DispatchOutcome::Immediate),
+            "quota.read" => match vendor().quota_read {
+                Some(read) => read(request.params.clone())
+                    .await
+                    .map(DispatchOutcome::Immediate),
+                None => Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!("{} exposes no native quota readback", vendor().label),
+                )),
+            },
             "profile.store" => Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity exposes no verified metadata-only native-store readback",
+                format!(
+                    "{} exposes no verified metadata-only native-store readback",
+                    super::vendor::label()
+                ),
             )),
             "model.list" => self
                 .model_list(&request.params)
@@ -420,13 +460,15 @@ impl Plugin {
                 .await
                 .map(DispatchOutcome::Immediate),
             "agent.command" => {
-                let params: AgentCommandParams =
-                    decode(&request.params, "Invalid Antigravity command")?;
+                let params: AgentCommandParams = decode(
+                    &request.params,
+                    &format!("Invalid {} command", super::vendor::label()),
+                )?;
                 validate_identity(
                     &params.agent_id,
                     params.generation,
                     &params.command_id,
-                    "Antigravity",
+                    super::vendor::label(),
                 )?;
                 let session = self.bound(&params.agent_id, params.generation)?;
                 if params.verb == AgentCommandVerb::Steer {
@@ -441,13 +483,15 @@ impl Plugin {
                 }
             }
             "agent.snapshot" => {
-                let params: AgentSnapshotParams =
-                    decode(&request.params, "Invalid Antigravity snapshot")?;
+                let params: AgentSnapshotParams = decode(
+                    &request.params,
+                    &format!("Invalid {} snapshot", super::vendor::label()),
+                )?;
                 validate_identity(
                     &params.agent_id,
                     params.generation,
                     &params.command_id,
-                    "Antigravity",
+                    super::vendor::label(),
                 )?;
                 self.bound(&params.agent_id, params.generation)?
                     .snapshot(params)
@@ -455,12 +499,15 @@ impl Plugin {
                     .map(DispatchOutcome::Immediate)
             }
             "agent.stop" => {
-                let params: AgentStopParams = decode(&request.params, "Invalid Antigravity stop")?;
+                let params: AgentStopParams = decode(
+                    &request.params,
+                    &format!("Invalid {} stop", super::vendor::label()),
+                )?;
                 validate_identity(
                     &params.agent_id,
                     params.generation,
                     &params.command_id,
-                    "Antigravity",
+                    super::vendor::label(),
                 )?;
                 self.bound(&params.agent_id, params.generation)?
                     .stop(params)
@@ -469,8 +516,10 @@ impl Plugin {
             }
             "shutdown" => {
                 let settlement = if let Some(task) = &mut self.task {
-                    let scope: CommandScope =
-                        decode(&request.params, "invalid Antigravity Task shutdown")?;
+                    let scope: CommandScope = decode(
+                        &request.params,
+                        &format!("invalid {} Task shutdown", super::vendor::label()),
+                    )?;
                     if scope.task != task.scope.task
                         || scope.r#gen != task.scope.r#gen
                         || scope.attempt_id != task.scope.attempt_id
@@ -478,7 +527,10 @@ impl Plugin {
                     {
                         return Err(Error::new(
                             ErrorCode::ScopeMismatch,
-                            "Antigravity Task shutdown names another Attempt",
+                            format!(
+                                "{} Task shutdown names another Attempt",
+                                super::vendor::label()
+                            ),
                         ));
                     }
                     let stop_result = task.session.task_stop(&scope.op_id).await;
@@ -494,7 +546,7 @@ impl Plugin {
             }
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity method is unconnected",
+                format!("{} method is unconnected", super::vendor::label()),
             )),
         }
     }
@@ -511,129 +563,94 @@ impl Plugin {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::Unknown,
-                    "Antigravity session is no longer retained",
+                    format!("{} session is no longer retained", super::vendor::label()),
                 )
             })?
             .settle_steer(generation, command_id, turn_id, outcome)
     }
 
-    /// Read-only native model catalogue for `harness.models`. A dedicated
-    /// reader instance runs the frozen snapshot `cmd` with exact argv
-    /// `models`, bounded by [`crate::native::MODELS_TIMEOUT`] and the output
-    /// cap, with the same environment construction as the launch path. No
-    /// session, no turn, no input and no inference. Ids are returned verbatim;
-    /// `agy models` names no default, so `default` stays null.
+    /// Read-only native model catalogue for `harness.models`, read by a
+    /// dedicated reader instance with no session, turn or inference.
     async fn model_list(&self, raw: &Value) -> Result<Value> {
         let snapshot = model_catalogue_profile(
             raw,
             self.session.is_some() || self.start.is_some(),
-            "antigravity",
-            "Antigravity",
+            vendor().harness,
+            vendor().label,
             false,
         )?;
-        let program = required_native_cmd(
-            snapshot,
-            "Antigravity model.list requires a frozen native cmd",
-        )?;
-        let environment = crate::profile::reader_environment(snapshot)?;
-        // The catalogue errors are static typed strings (stderr is discarded,
-        // like every other helper), so there is no native text to redact.
-        let models = crate::native::run_models(
-            std::ffi::OsStr::new(program),
-            &environment.variables,
-            Instant::now() + crate::native::MODELS_TIMEOUT,
-        )
-        .await?;
-        Ok(json!({"models": models, "default": Value::Null}))
+        (vendor().model_list)(snapshot.clone()).await
     }
 
-    /// Delete one retained conversation through `agy conversations clean`.
-    /// A dedicated reader plugin instance runs the frozen snapshot `cmd`
-    /// with no session, no turn and no inference. A missing conversation
-    /// counts as deleted so cleanup replays stay idempotent. Used by Swarm
-    /// cleanup for terminal Swarm-created Antigravity Agents; raw store
-    /// files are never touched.
+    /// Delete one retained native session from a dedicated reader instance
+    /// with no session, turn or inference. Used by Swarm cleanup for
+    /// terminal Swarm-created Agents; raw store files are never touched.
     async fn native_delete(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
             self.session.is_some() || self.start.is_some(),
-            "Antigravity",
+            vendor().label,
             "native.delete",
         )?;
-        let params: NativeDeleteParams =
-            decode(raw, "Antigravity native.delete params are invalid")?;
+        let params: NativeDeleteParams = decode(
+            raw,
+            &format!("{} native.delete params are invalid", vendor().label),
+        )?;
         ensure_reader_harness(
             &params.profile,
-            "antigravity",
-            "Antigravity",
+            vendor().harness,
+            vendor().label,
             "native.delete",
         )?;
-        if params
-            .native_scope
-            .as_deref()
-            .is_some_and(|scope| scope.contains(crate::profile::ISOLATED_GEMINI_SCOPE))
-        {
-            // Isolated sessions live in a Swarm-managed `--gemini-dir` the
-            // conversations CLI cannot address (no dir flag, home-scoped
-            // store). Nothing in the shared harness store names this ref,
-            // so there is nothing for the harness mechanism to delete.
-            // Refuse before any native effect; the isolated data stays
-            // resumable until instance reaping removes its directory.
-            return Err(Error::new(
-                ErrorCode::NativeDeleteRefused,
-                "Antigravity session lives in an isolated store outside the shared conversations",
-            ));
-        }
-        let program = required_native_cmd(
-            &params.profile,
-            "Antigravity native.delete requires a frozen native cmd",
-        )?;
-        let environment = crate::profile::reader_environment(&params.profile)?;
         let initialized = self
             .initialized
             .as_ref()
-            .ok_or_else(|| not_initialized("Antigravity"))?;
-        crate::native::run_conversation_clean(
-            std::ffi::OsStr::new(program),
-            &environment.variables,
-            &params.native_ref,
-            std::slice::from_ref(&initialized.credential),
-            Instant::now() + crate::native::DELETE_TIMEOUT,
-        )
-        .await?;
-        Ok(json!({"deleted": true}))
+            .ok_or_else(|| not_initialized(vendor().label))?;
+        (vendor().native_delete)(params, initialized.credential.clone()).await
     }
 
     fn bound(&mut self, agent: &str, generation: i64) -> Result<&mut Session> {
         self.initialized
             .as_ref()
-            .ok_or_else(|| not_initialized("Antigravity"))?;
+            .ok_or_else(|| not_initialized(super::vendor::label()))?;
         let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::NotFound, "Antigravity session is not retained")
+            Error::new(
+                ErrorCode::NotFound,
+                format!("{} session is not retained", super::vendor::label()),
+            )
         })?;
         validate_binding(
             &session.agent,
             session.generation,
             agent,
             generation,
-            "Antigravity",
+            super::vendor::label(),
         )?;
         Ok(session)
     }
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
-        let params: InitializeParams = decode(raw, "Invalid Antigravity initialization")?;
+        let params: InitializeParams = decode(
+            raw,
+            &format!("Invalid {} initialization", super::vendor::label()),
+        )?;
         let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity requires a private instance directory and credential",
+                format!(
+                    "{} requires a private instance directory and credential",
+                    super::vendor::label()
+                ),
             ));
         }
         let instance_dir = PathBuf::from(&params.instance_dir);
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity requires an existing absolute private instance directory",
+                format!(
+                    "{} requires an existing absolute private instance directory",
+                    super::vendor::label()
+                ),
             ));
         }
         if let Some(existing) = &self.initialized {
@@ -643,22 +660,35 @@ impl Plugin {
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
-                    "Antigravity already belongs to another instance",
+                    format!(
+                        "{} already belongs to another instance",
+                        super::vendor::label()
+                    ),
                 ));
             }
         } else {
             self.initialized = Some(params);
         }
-        serde_json::to_value(manifest(protocol))
-            .map_err(|_| Error::new(ErrorCode::Internal, "Could not encode Antigravity manifest"))
+        serde_json::to_value(manifest(protocol)).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("Could not encode {} manifest", super::vendor::label()),
+            )
+        })
     }
 
     fn runtime_start_readback(&self, raw: &Value) -> Result<Value> {
-        let offered: Binding = decode(raw, "invalid Antigravity Runtime start readback")?;
+        let offered: Binding = decode(
+            raw,
+            &format!("invalid {} Runtime start readback", super::vendor::label()),
+        )?;
         if self.binding.as_ref() != Some(&offered) {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Runtime readback differs from its original start binding",
+                format!(
+                    "{} Runtime readback differs from its original start binding",
+                    super::vendor::label()
+                ),
             ));
         }
         let Some(initialized) = &self.initialized else {
@@ -695,19 +725,27 @@ impl Plugin {
         let initialized = self
             .initialized
             .as_ref()
-            .ok_or_else(|| not_initialized("Antigravity"))?;
-        // The owned reader shares the real hook directory's parent, so the
-        // retained minimal-mode namespace is checked without staging hooks.
-        let instance =
-            crate::session::without_verbatim_prefix(Path::new(&initialized.instance_dir));
-        let plan = crate::profile::Plan::new(&params, &initialized.credential, None, &instance)?;
-        crate::session::hook_helper_path()?;
+            .ok_or_else(|| not_initialized(vendor().label))?;
+        // A dry plan over the instance directory: nothing is staged.
+        let plan = (vendor().plan)(PlanInput {
+            params: &params,
+            credential: &initialized.credential,
+            hook_token: None,
+            root: Path::new(&initialized.instance_dir),
+            task: None,
+        })?;
+        if vendor().hooks.is_some() {
+            super::hooks::hook_helper_path()?;
+        }
         plan.mcp_server_entry()?;
-        let program = Path::new(&plan.launch.program);
-        if !eliot_plugin::install::is_native_executable(program) {
+        let program = Path::new(&plan.launch().program);
+        if !crate::install::is_native_executable(program) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "The pinned Antigravity CLI is unavailable or cannot execute",
+                format!(
+                    "The pinned {} CLI is unavailable or cannot execute",
+                    vendor().label
+                ),
             )
             .with_origin(
                 eliot_core::FailureOrigin::Swarm,
@@ -722,7 +760,7 @@ impl Plugin {
         let initialized = self
             .initialized
             .as_ref()
-            .ok_or_else(|| not_initialized("Antigravity"))?;
+            .ok_or_else(|| not_initialized(super::vendor::label()))?;
         let credential = initialized.credential.clone();
         let instance_dir = PathBuf::from(&initialized.instance_dir);
         // The daemon sends agent.start exactly once per freshly spawned
@@ -730,35 +768,16 @@ impl Plugin {
         if self.session.is_some() || self.start.is_some() {
             return Err(Error::new(
                 ErrorCode::BadState,
-                "Antigravity plugin already received agent.start",
+                format!(
+                    "{} plugin already received agent.start",
+                    super::vendor::label()
+                ),
             ));
         }
-        let hooks = HookServer::bind().await?;
-        // Stage the dedicated hook-discovery root before planning: it is the
-        // only `--add-dir` native root, and the private instance directory
-        // is never exposed to the native CLI.
-        let helper = crate::session::hook_helper_path()?;
         let workspace_path = params
             .workspace
             .as_deref()
             .map_or_else(PathBuf::new, PathBuf::from);
-        // The bundled skill stages from the daemon-owned copy resolved
-        // through the scoped integration environment; a missing copy fails the
-        // start rather than starting an Agent without its skill.
-        let data_dir = params
-            .mcp_environment
-            .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .and_then(|environment| environment.get("ELIOT_HOME"))
-            .and_then(serde_json::Value::as_str)
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_dir())
-            .ok_or_else(|| {
-                eliot_core::Error::new(
-                    ErrorCode::NotAllowed,
-                    "Antigravity skill staging requires the Agent-bound Eliot data root",
-                )
-            })?;
         let runtime_binding = if let Some(binding) = &self.binding {
             let offered = Binding {
                 scope: eliot_core::ExecutionScope::AgentGeneration {
@@ -771,7 +790,10 @@ impl Plugin {
             if binding != &offered {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
-                    "Antigravity Agent start differs from its Runtime binding",
+                    format!(
+                        "{} Agent start differs from its Runtime binding",
+                        super::vendor::label()
+                    ),
                 ));
             }
             let journal = Journal::open(
@@ -783,13 +805,19 @@ impl Plugin {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity Agent Runtime journal is missing",
+                    format!(
+                        "{} Agent Runtime journal is missing",
+                        super::vendor::label()
+                    ),
                 )
             })?;
             let daemon = self.daemon.clone().ok_or_else(|| {
                 Error::new(
                     ErrorCode::TransportClosed,
-                    "Antigravity Runtime attachment monitor is missing",
+                    format!(
+                        "{} Runtime attachment monitor is missing",
+                        super::vendor::label()
+                    ),
                 )
             })?;
             Some((journal, daemon))
@@ -799,62 +827,94 @@ impl Plugin {
         if let Some((sender, limits)) = self.deadlines.as_ref().zip(params.deadlines) {
             sender.send_replace(limits);
         }
-        let hook_config =
-            crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
-                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-        let plan = crate::profile::Plan::new(
-            &params,
-            &credential,
-            Some(hooks.token()),
-            hook_config.root(),
-        )?;
-        let mcp_config = crate::mcp::install(&plan, &instance_dir)
+        let hooks = match &vendor().hooks {
+            Some(hook_vendor) => {
+                let server = HookServer::bind().await?;
+                // The bundled skill stages from the daemon-owned copy resolved
+                // through the scoped integration environment; a missing copy
+                // fails the start rather than starting an Agent without it.
+                let data_dir = params
+                    .mcp_environment
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|environment| environment.get("ELIOT_HOME"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_absolute() && path.is_dir())
+                    .ok_or_else(|| {
+                        eliot_core::Error::new(
+                            ErrorCode::NotAllowed,
+                            format!(
+                                "{} skill staging requires the Agent-bound Eliot data root",
+                                vendor().label
+                            ),
+                        )
+                    })?;
+                let config = (hook_vendor.stage)(&instance_dir, &workspace_path, &data_dir)
+                    .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+                Some((config, server))
+            }
+            None => None,
+        };
+        let plan = (vendor().plan)(PlanInput {
+            params: &params,
+            credential: &credential,
+            hook_token: hooks.as_ref().map(|(_, server)| server.token()),
+            root: hook_root(hooks.as_ref(), &instance_dir),
+            task: None,
+        })?;
+        let mcp_config = plan
+            .install_native_config(&instance_dir)
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         // Latch before creating a native conversation: this generation
         // never starts a second process on retry.
         self.start = Some(());
-        match Session::spawn(
-            &params,
-            &plan,
-            peer,
-            &credential,
-            hook_config,
-            hooks,
-            mcp_config,
-        )
-        .await
-        {
+        match Session::spawn(&params, plan.as_ref(), peer, &credential, hooks, mcp_config).await {
             Ok(session) => {
                 self.session = Some(session);
                 let session = self.session.as_mut().ok_or_else(|| {
-                    Error::new(ErrorCode::Internal, "Antigravity session disappeared")
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("{} session disappeared", super::vendor::label()),
+                    )
                 })?;
                 if let Some((journal, daemon)) = runtime_binding {
                     session.bind_agent_journal(journal, daemon).await;
                 }
                 let result = session
-                    .start(&plan, peer, &credential, params.owner_rules.as_deref())
+                    .start(
+                        plan.as_ref(),
+                        peer,
+                        &credential,
+                        params.owner_rules.as_deref(),
+                    )
                     .await;
                 match result {
                     Err(error) if error.code == ErrorCode::NativeModelUnavailable => {
                         if session.terminate(true).await.is_ok() {
-                            let error = eliot_plugin::session::classify_start_failure(
+                            let error = crate::session::classify_start_failure(
                                 error,
-                                "antigravity",
+                                super::vendor::vendor().harness,
                                 "session",
                             );
-                            let value = eliot_plugin::session::failed_start_value(&params, error);
+                            let value = crate::session::failed_start_value(&params, error);
                             Ok(value)
                         } else {
                             Err(Error::new(
                                 ErrorCode::Unknown,
-                                "Antigravity start failed and owned cleanup is unconfirmed",
+                                format!(
+                                    "{} start failed and owned cleanup is unconfirmed",
+                                    super::vendor::label()
+                                ),
                             ))
                         }
                     }
                     Err(_) if session.terminate(true).await.is_err() => Err(Error::new(
                         ErrorCode::Unknown,
-                        "Antigravity start failed and owned cleanup is unconfirmed",
+                        format!(
+                            "{} start failed and owned cleanup is unconfirmed",
+                            super::vendor::label()
+                        ),
                     )),
                     other => other,
                 }
@@ -864,13 +924,19 @@ impl Plugin {
     }
 
     async fn task_start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        let params: TaskAttemptStartParams = decode(raw, "invalid Antigravity Task start")?;
+        let params: TaskAttemptStartParams = decode(
+            raw,
+            &format!("invalid {} Task start", super::vendor::label()),
+        )?;
         params.validate()?;
         let binding = Binding::from(&params.scope);
         if self.binding.as_ref() != Some(&binding) {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Task start differs from its Runtime binding",
+                format!(
+                    "{} Task start differs from its Runtime binding",
+                    super::vendor::label()
+                ),
             ));
         }
         if let Some(sender) = &self.deadlines {
@@ -881,7 +947,10 @@ impl Plugin {
             if task.start_digest != digest {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
-                    "Antigravity Task start ID was reused with different input",
+                    format!(
+                        "{} Task start ID was reused with different input",
+                        super::vendor::label()
+                    ),
                 ));
             }
             return task.start_receipt().await;
@@ -889,13 +958,16 @@ impl Plugin {
         if self.session.is_some() || self.start.is_some() {
             return Err(Error::new(
                 ErrorCode::BadState,
-                "Antigravity plugin already received an Agent start",
+                format!(
+                    "{} plugin already received an Agent start",
+                    super::vendor::label()
+                ),
             ));
         }
         let initialized = self
             .initialized
             .as_ref()
-            .ok_or_else(|| not_initialized("Antigravity"))?;
+            .ok_or_else(|| not_initialized(super::vendor::label()))?;
         let instance_dir = PathBuf::from(&initialized.instance_dir);
         let data_dir = PathBuf::from(&params.task_data_root);
         let workspace_path = PathBuf::from(&params.workspace);
@@ -906,14 +978,21 @@ impl Plugin {
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Task workspace or data root is unavailable",
+                format!(
+                    "{} Task workspace or data root is unavailable",
+                    super::vendor::label()
+                ),
             ));
         }
-        let hooks = HookServer::bind().await?;
-        let helper = crate::session::hook_helper_path()?;
-        let hook_config =
-            crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
-                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        let hooks = match &vendor().hooks {
+            Some(hook_vendor) => {
+                let server = HookServer::bind().await?;
+                let config = (hook_vendor.stage)(&instance_dir, &workspace_path, &data_dir)
+                    .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+                Some((config, server))
+            }
+            None => None,
+        };
         let mut agent_params = AgentStartParams::new(
             params.scope.attempt_id.clone(),
             params.scope.r#gen,
@@ -924,19 +1003,23 @@ impl Plugin {
         agent_params.workspace = Some(params.workspace.clone());
         agent_params.target_environment = Some(params.target_environment.clone());
         agent_params.mcp_environment = Some(json!({"ELIOT_HOME": params.task_data_root}));
-        let plan = crate::profile::Plan::for_task(
-            &agent_params,
-            &initialized.credential,
-            hooks.token(),
-            hook_config.root(),
-            &params,
-        )?;
-        let mcp_config = crate::mcp::install(&plan, &instance_dir)
+        let plan = (vendor().plan)(PlanInput {
+            params: &agent_params,
+            credential: &initialized.credential,
+            hook_token: hooks.as_ref().map(|(_, server)| server.token()),
+            root: hook_root(hooks.as_ref(), &instance_dir),
+            task: Some(&params),
+        })?;
+        let mcp_config = plan
+            .install_native_config(&instance_dir)
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         let daemon = self.daemon.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::TransportClosed,
-                "Antigravity Task Runtime attachment monitor is missing",
+                format!(
+                    "{} Task Runtime attachment monitor is missing",
+                    super::vendor::label()
+                ),
             )
         })?;
         let (source, publisher) = task::TaskSource::open(
@@ -951,9 +1034,9 @@ impl Plugin {
         let session = match Session::spawn_task(
             &params,
             &agent_params,
-            &plan,
+            plan.as_ref(),
             peer,
-            (hook_config, hooks),
+            hooks,
             mcp_config,
             source.clone(),
         )
@@ -981,7 +1064,7 @@ impl Plugin {
         let result = task
             .session
             .start(
-                &plan,
+                plan.as_ref(),
                 peer,
                 &params.task_credential,
                 agent_params.owner_rules.as_deref(),
@@ -994,7 +1077,10 @@ impl Plugin {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NativeReadback,
-                    "Antigravity Task start did not prove its native scope",
+                    format!(
+                        "{} Task start did not prove its native scope",
+                        super::vendor::label()
+                    ),
                 )
             })?
             .to_owned();
@@ -1005,7 +1091,10 @@ impl Plugin {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NativeReadback,
-                    "Antigravity Task start did not prove its native session",
+                    format!(
+                        "{} Task start did not prove its native session",
+                        super::vendor::label()
+                    ),
                 )
             })?
             .to_owned();
@@ -1025,13 +1114,19 @@ impl Plugin {
             } else {
                 Err(Error::new(
                     ErrorCode::BadState,
-                    "Antigravity Task has no retained native session",
+                    format!(
+                        "{} Task has no retained native session",
+                        super::vendor::label()
+                    ),
                 ))
             };
         };
         match method {
             "task.start_readback" => {
-                let scope: CommandScope = decode(raw, "invalid Antigravity Task start readback")?;
+                let scope: CommandScope = decode(
+                    raw,
+                    &format!("invalid {} Task start readback", super::vendor::label()),
+                )?;
                 task.readback(&scope)
             }
             "task.initial_send" => task.send(raw).await,
@@ -1039,19 +1134,30 @@ impl Plugin {
             "task.turn_control" => task.control(raw).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity Task operation is unsupported",
+                format!("{} Task operation is unsupported", super::vendor::label()),
             )),
         }
     }
 }
 
+/// The staged hook-discovery root, else the private instance directory.
+fn hook_root<'a>(
+    hooks: Option<&'a (Box<dyn OwnedNativeConfig>, HookServer)>,
+    instance_dir: &'a Path,
+) -> &'a Path {
+    hooks
+        .and_then(|(config, _)| config.root())
+        .unwrap_or(instance_dir)
+}
+
 fn agent_start_params(raw: &Value) -> Result<AgentStartParams> {
-    let params: AgentStartParams = decode(raw, "Invalid Antigravity start")?;
+    let params: AgentStartParams =
+        decode(raw, &format!("Invalid {} start", super::vendor::label()))?;
     validate_identity(
         &params.agent_id,
         params.generation,
         &params.command_id,
-        "Antigravity",
+        super::vendor::label(),
     )?;
     Ok(params)
 }
@@ -1065,7 +1171,10 @@ fn runtime_journal_root(params: &InitializeParams) -> Result<&Path> {
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity Runtime store root is unavailable",
+                format!(
+                    "{} Runtime store root is unavailable",
+                    super::vendor::label()
+                ),
             )
         })
 }

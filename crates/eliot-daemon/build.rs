@@ -4,10 +4,17 @@ mod git_identity;
 use std::{fs, path::Path};
 
 const SHARED_CRATES: &[&str] = &["eliot-core", "eliot-daemon", "eliot-store"];
-const HARNESS_NAMES: &[&str] = &["codex", "claude", "opencode", "muse", "antigravity"];
+const HARNESS_NAMES: &[&str] = &[
+    "codex",
+    "claude",
+    "opencode",
+    "muse",
+    "antigravity",
+    "qwen-code",
+];
 // Exact allowances for remaining configuration identity and display vocabulary.
 const EXISTING: &[(&str, usize)] = &[
-    ("eliot-core/src/api/harness.rs", 6),
+    ("eliot-core/src/api/harness.rs", 7),
     ("eliot-daemon/src/config.rs", 9),
     ("eliot-daemon/src/router/discovery.rs", 5),
 ];

@@ -97,8 +97,8 @@ impl TaskSource {
             committed,
             ACK_BUDGET,
             PublicationErrors {
-                attachment_closed: "Muse Task source attachment closed",
-                non_task_frame: "Muse Task journal contains another source",
+                attachment_closed: "Muse Task source attachment closed".into(),
+                non_task_frame: "Muse Task journal contains another source".into(),
             },
         ));
         Self(Arc::new(Source {

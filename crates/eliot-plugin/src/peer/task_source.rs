@@ -2,22 +2,22 @@
 
 use super::{CommitSink, PeerClient, journal};
 use eliot_core::{Error, ErrorCode, Result};
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 use tokio::{
     sync::watch,
     time::{Instant, timeout_at},
 };
 
 pub struct PublicationErrors {
-    pub attachment_closed: &'static str,
-    pub non_task_frame: &'static str,
+    pub attachment_closed: Cow<'static, str>,
+    pub non_task_frame: Cow<'static, str>,
 }
 
 pub async fn require_settled(
     journal: &journal::Journal,
     mut published: watch::Receiver<bool>,
     ack_budget: Duration,
-    unacknowledged: &'static str,
+    unacknowledged: &str,
 ) -> Result<()> {
     let until = Instant::now() + ack_budget;
     loop {
@@ -43,7 +43,8 @@ pub async fn publish(
     ack_budget: Duration,
     errors: PublicationErrors,
 ) -> Result<()> {
-    let attachment_closed = |_| Error::new(ErrorCode::TransportClosed, errors.attachment_closed);
+    let attachment_closed =
+        |_| Error::new(ErrorCode::TransportClosed, errors.attachment_closed.clone());
     loop {
         let client = daemon
             .wait_for(|peer| peer.as_ref().is_some_and(|peer| !peer.is_retired()))
@@ -62,7 +63,7 @@ pub async fn publish(
             result = async {
                 for (frame, digest, batch) in journal.pending().await? {
                     let journal::Batch::Task(batch) = batch else {
-                        return Err(Error::new(ErrorCode::SourceIntegrity, errors.non_task_frame));
+                        return Err(Error::new(ErrorCode::SourceIntegrity, errors.non_task_frame.clone()));
                     };
                     sink.publish_retained_task(batch, frame, digest, &journal, Instant::now() + ack_budget).await?;
                     published.send_modify(|value| *value = !*value);

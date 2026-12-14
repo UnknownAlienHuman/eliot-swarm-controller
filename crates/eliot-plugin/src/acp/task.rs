@@ -1,18 +1,18 @@
-//! Scoped Task source receipts and the Antigravity Task operation state.
+//! Scoped Task source receipts and the ACP Task operation state.
 
+use crate::{
+    CommitSink, PeerClient,
+    peer::{
+        journal::{self, Journal},
+        task_source::{self, PublicationErrors},
+    },
+};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
     CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy,
     TaskAttemptInitialSendParams, TaskNativeSession, TaskSourceBatch,
-};
-use eliot_plugin::{
-    CommitSink, PeerClient,
-    peer::{
-        journal::{self, Journal},
-        task_source::{self, PublicationErrors},
-    },
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -41,13 +41,13 @@ impl TaskSource {
         peer: PeerClient,
         daemon: watch::Receiver<Option<PeerClient>>,
     ) -> Result<(Self, JoinHandle<Result<()>>)> {
-        let binding = eliot_plugin::peer::journal::Binding::from(&scope);
+        let binding = crate::peer::journal::Binding::from(&scope);
         let journal = Journal::open(binding.path(root)?, binding, false)
             .await?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity Task Runtime journal is missing",
+                    format!("{} Task Runtime journal is missing", super::vendor::label()),
                 )
             })?;
         let (retained, retained_rx) = watch::channel(0_u64);
@@ -69,10 +69,15 @@ impl TaskSource {
             retained_rx,
             daemon,
             published,
-            crate::host::TIMEOUT,
+            super::host::TIMEOUT,
             PublicationErrors {
-                attachment_closed: "Antigravity Runtime attachment closed",
-                non_task_frame: "Antigravity Task journal contains a non-Task frame",
+                attachment_closed: format!("{} Runtime attachment closed", super::vendor::label())
+                    .into(),
+                non_task_frame: format!(
+                    "{} Task journal contains a non-Task frame",
+                    super::vendor::label()
+                )
+                .into(),
             },
         ));
         Ok((source, publisher))
@@ -90,7 +95,10 @@ impl TaskSource {
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
-                "Antigravity Task source contains a secret binding",
+                format!(
+                    "{} Task source contains a secret binding",
+                    super::vendor::label()
+                ),
             ));
         }
         let command_scope = if let Some(command_id) = data.get("command_id").and_then(Value::as_str)
@@ -100,7 +108,7 @@ impl TaskSource {
                 .map_err(|_| {
                     Error::new(
                         ErrorCode::SourceIntegrity,
-                        "Antigravity Task input scope is unavailable",
+                        format!("{} Task input scope is unavailable", super::vendor::label()),
                     )
                 })?
                 .get(command_id)
@@ -115,7 +123,7 @@ impl TaskSource {
                     .map_err(|_| {
                         Error::new(
                             ErrorCode::SourceIntegrity,
-                            "Antigravity Task turn scope is unavailable",
+                            format!("{} Task turn scope is unavailable", super::vendor::label()),
                         )
                     })?
                     .get(turn_id)
@@ -133,7 +141,10 @@ impl TaskSource {
                 if has_turn_binding {
                     Err(Error::new(
                         ErrorCode::SourceIntegrity,
-                        "Antigravity Task event has no exact input scope binding",
+                        format!(
+                            "{} Task event has no exact input scope binding",
+                            super::vendor::label()
+                        ),
                     ))
                 } else {
                     Ok(self.scope.clone())
@@ -178,7 +189,10 @@ impl TaskSource {
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Task input does not name this Attempt",
+                format!(
+                    "{} Task input does not name this Attempt",
+                    super::vendor::label()
+                ),
             ));
         }
         self.input_scopes
@@ -186,7 +200,7 @@ impl TaskSource {
             .map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity Task input scope is unavailable",
+                    format!("{} Task input scope is unavailable", super::vendor::label()),
                 )
             })?
             .insert(operation_id.to_owned(), scope.clone());
@@ -197,13 +211,16 @@ impl TaskSource {
         let mut revision = self.current_rev.lock().map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity Task revision is unavailable",
+                format!("{} Task revision is unavailable", super::vendor::label()),
             )
         })?;
         if scope.rev < *revision {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Task input revision is older than the acknowledged revision",
+                format!(
+                    "{} Task input revision is older than the acknowledged revision",
+                    super::vendor::label()
+                ),
             ));
         }
         self.turn_scopes
@@ -211,7 +228,7 @@ impl TaskSource {
             .map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity Task turn scope is unavailable",
+                    format!("{} Task turn scope is unavailable", super::vendor::label()),
                 )
             })?
             .insert(turn_id.to_owned(), scope.clone());
@@ -220,7 +237,7 @@ impl TaskSource {
             .map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity Task input scope is unavailable",
+                    format!("{} Task input scope is unavailable", super::vendor::label()),
                 )
             })?
             .insert(operation_id.to_owned(), scope.clone());
@@ -239,7 +256,7 @@ impl TaskSource {
             .map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity Task input scope is unavailable",
+                    format!("{} Task input scope is unavailable", super::vendor::label()),
                 )
             })?
             .get(&corrections.operation_id)
@@ -247,7 +264,10 @@ impl TaskSource {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Antigravity correction scope was not registered",
+                    format!(
+                        "{} correction scope was not registered",
+                        super::vendor::label()
+                    ),
                 )
             })?;
         self.retain_scoped(
@@ -263,8 +283,11 @@ impl TaskSource {
         task_source::require_settled(
             &self.journal,
             self.published.clone(),
-            crate::host::TIMEOUT,
-            "Antigravity Task source has unacknowledged facts",
+            super::host::TIMEOUT,
+            &format!(
+                "{} Task source has unacknowledged facts",
+                super::vendor::label()
+            ),
         )
         .await
     }
@@ -278,7 +301,7 @@ pub(crate) struct TaskRuntime {
     pub(crate) publisher: JoinHandle<Result<()>>,
     pub(crate) initial_send: HashMap<String, TaskSendReceipt>,
     pub(crate) current_turn: Option<String>,
-    pub(crate) session: crate::session::Session,
+    pub(crate) session: super::session::Session,
 }
 
 pub(crate) struct TaskSendReceipt {
@@ -305,7 +328,10 @@ impl TaskRuntime {
                 .map_err(|_| {
                     Error::new(
                         ErrorCode::Internal,
-                        "Antigravity Task session readback could not be encoded",
+                        format!(
+                            "{} Task session readback could not be encoded",
+                            super::vendor::label()
+                        ),
                     )
                 })
         } else {
@@ -318,20 +344,28 @@ impl TaskRuntime {
         if self.native.is_none() {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "Antigravity Task session start outcome is unknown",
+                format!(
+                    "{} Task session start outcome is unknown",
+                    super::vendor::label()
+                ),
             ));
         }
         self.readback(&self.scope)
     }
 
     pub(crate) async fn send(&mut self, raw: &Value) -> Result<Value> {
-        let params: TaskAttemptInitialSendParams = serde_json::from_value(raw.clone())
-            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid Antigravity Task input"))?;
+        let params: TaskAttemptInitialSendParams =
+            serde_json::from_value(raw.clone()).map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    format!("invalid {} Task input", super::vendor::label()),
+                )
+            })?;
         params.validate()?;
         let current_rev = *self.source.current_rev.lock().map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity Task scope is unavailable",
+                format!("{} Task scope is unavailable", super::vendor::label()),
             )
         })?;
         if params.scope.task != self.scope.task
@@ -341,13 +375,19 @@ impl TaskRuntime {
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Task input differs from its current Attempt revision",
+                format!(
+                    "{} Task input differs from its current Attempt revision",
+                    super::vendor::label()
+                ),
             ));
         }
         if params.config.effort_override.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity Task detector steer is unsupported",
+                format!(
+                    "{} Task detector steer is unsupported",
+                    super::vendor::label()
+                ),
             ));
         }
         let digest = journal::digest(raw)?;
@@ -366,7 +406,10 @@ impl TaskRuntime {
             if previous.digest != digest || previous.scope != params.scope {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
-                    "Antigravity Task input ID was reused with different content",
+                    format!(
+                        "{} Task input ID was reused with different content",
+                        super::vendor::label()
+                    ),
                 ));
             }
             let turn_id = match &previous.turn_id {
@@ -378,7 +421,10 @@ impl TaskRuntime {
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::Unknown,
-                            "Antigravity Task input outcome is unresolved",
+                            format!(
+                                "{} Task input outcome is unresolved",
+                                super::vendor::label()
+                            ),
                         )
                     })?,
             };
@@ -387,7 +433,10 @@ impl TaskRuntime {
         if params.scope.rev < current_rev {
             return Err(Error::new(
                 ErrorCode::StaleRevision,
-                "Antigravity Task input revision is older than the acknowledged revision",
+                format!(
+                    "{} Task input revision is older than the acknowledged revision",
+                    super::vendor::label()
+                ),
             ));
         }
         self.source
@@ -397,13 +446,16 @@ impl TaskRuntime {
         if !self.session.task_is_idle().await {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
-                "Antigravity Task session is not proven idle",
+                format!("{} Task session is not proven idle", super::vendor::label()),
             ));
         }
         if params.previous_turn_id.as_deref() != self.current_turn.as_deref() {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
-                "Antigravity Task input does not follow the exact retained turn boundary",
+                format!(
+                    "{} Task input does not follow the exact retained turn boundary",
+                    super::vendor::label()
+                ),
             ));
         }
         self.initial_send.insert(
@@ -435,7 +487,10 @@ impl TaskRuntime {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NativeReadback,
-                    "Antigravity Task input omitted its turn identity",
+                    format!(
+                        "{} Task input omitted its turn identity",
+                        super::vendor::label()
+                    ),
                 )
             })?
             .to_owned();
@@ -458,13 +513,17 @@ impl TaskRuntime {
     }
 
     pub(crate) async fn control(&mut self, raw: &Value) -> Result<Value> {
-        let command: TaskTurnCommand = serde_json::from_value(raw.clone())
-            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid Antigravity Task turn control"))?;
+        let command: TaskTurnCommand = serde_json::from_value(raw.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!("invalid {} Task turn control", super::vendor::label()),
+            )
+        })?;
         command.validate()?;
         let current_rev = *self.source.current_rev.lock().map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity Task revision is unavailable",
+                format!("{} Task revision is unavailable", super::vendor::label()),
             )
         })?;
         if command.scope.task != self.scope.task
@@ -475,7 +534,10 @@ impl TaskRuntime {
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Antigravity Task control names another Runtime",
+                format!(
+                    "{} Task control names another Runtime",
+                    super::vendor::label()
+                ),
             ));
         }
         let state = match command.action {
@@ -530,7 +592,10 @@ impl TaskRuntime {
         serde_json::to_value(receipt).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
-                "Antigravity Task control receipt could not be encoded",
+                format!(
+                    "{} Task control receipt could not be encoded",
+                    super::vendor::label()
+                ),
             )
         })
     }
@@ -546,7 +611,7 @@ impl TaskRuntime {
         let request: Request = serde_json::from_value(raw.clone()).map_err(|_| {
             Error::new(
                 ErrorCode::Invalid,
-                "invalid Antigravity Task input readback",
+                format!("invalid {} Task input readback", super::vendor::label()),
             )
         })?;
         if request.scope != self.scope || request.op_id != self.scope.op_id {

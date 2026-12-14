@@ -1,7 +1,7 @@
-//! Antigravity native transport: AGY ACP over the shared child transport.
+//! ACP native transport over the shared child transport.
 //!
 //! The process, pump and correlation machinery live in
-//! [`eliot_plugin::native_transport`]; this module is the ACP framing on
+//! [`crate::native_transport`]; this module is the ACP framing on
 //! top, following the Claude plugin's custom-client precedent instead of
 //! the shared JSON-RPC client. The one protocol-specific piece is the
 //! **fenced prompt call**: a `session/prompt` response is the turn's
@@ -10,7 +10,7 @@
 //! straight to the awaiting task and could settle the turn before queued
 //! updates are consumed (dropping pending text and misattributing late
 //! chunks). Fenced replies therefore re-enter the ordered frame channel
-//! as [`AgyFrame::PromptResponse`] and are consumed by the same event
+//! as [`AcpFrame::PromptResponse`] and are consumed by the same event
 //! task, in wire order. The bounded event queue applies backpressure under
 //! normal pressure, so the ordered fence remains exact; its existing process
 //! exit deadline still bounds shutdown drain. Ordinary correlated replies
@@ -23,26 +23,21 @@ use std::{
     time::Duration,
 };
 
-use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
-use eliot_plugin::{
+use crate::{
     acp::Client as AcpClient,
     native_transport::{
-        NativeChild, NativeFrameReceiver, NativeLabels, NativeLaunch, NativeStreamFault,
-        PendingGuard, PumpAction, PumpMode, spawn_pumped,
+        NativeChild, NativeFrameReceiver, NativeLaunch, NativeStreamFault, PendingGuard,
+        PumpAction, PumpMode, spawn_pumped,
     },
 };
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use serde_json::Value;
 use tokio::{
     sync::watch,
     time::{Instant, timeout_at},
 };
 
-const LABELS: NativeLabels = NativeLabels {
-    short: "Antigravity",
-    server: "Antigravity ACP server",
-};
-pub(crate) use eliot_plugin::native_transport::StreamState;
-const ID_PREFIX: &str = "agy";
+pub(crate) use crate::native_transport::StreamState;
 
 /// Which ordered fence a fenced reply belongs to. Load and resume share the
 /// session-restore fence; neither can be mistaken for a prompt terminal.
@@ -55,8 +50,8 @@ pub(crate) enum FencedKind {
 
 /// One ACP stream record for the event task, in wire order.
 #[derive(Debug)]
-pub(crate) enum AgyFrame {
-    OversizedUpdate(eliot_plugin::native_transport::OversizedFrame),
+pub(crate) enum AcpFrame {
+    OversizedUpdate(crate::native_transport::OversizedFrame),
     /// Ordered record-local fault, behind every retained pre-fault frame.
     StreamFault(NativeStreamFault),
     /// A `session/update` notification body.
@@ -134,15 +129,15 @@ impl Drop for FencedGuard {
 }
 
 #[derive(Clone)]
-pub(crate) struct AgyClient {
+pub(crate) struct AcpChannel {
     acp: AcpClient,
     fenced: Arc<StdMutex<HashMap<String, FencedKind>>>,
 }
 
-pub(crate) struct AgyProcess {
+pub(crate) struct AcpProcess {
     pub transport: NativeChild,
-    client: AgyClient,
-    frames: Option<NativeFrameReceiver<AgyFrame>>,
+    client: AcpChannel,
+    frames: Option<NativeFrameReceiver<AcpFrame>>,
     stream: watch::Receiver<StreamState>,
 }
 
@@ -160,7 +155,7 @@ const OVERSIZED_KNOWN_METHODS: &[&str] = &[
     "session/close",
 ];
 
-impl AgyProcess {
+impl AcpProcess {
     pub async fn spawn(launch: NativeLaunch, policy: SecretPolicy) -> Result<Self> {
         let fenced = Arc::new(StdMutex::new(HashMap::new()));
         let fenced_classify = Arc::clone(&fenced);
@@ -172,22 +167,22 @@ impl AgyProcess {
         let (transport, pending, frame_rx, stream_rx) = spawn_pumped(
             launch,
             policy.clone(),
-            LABELS,
-            ID_PREFIX,
+            super::vendor::vendor().labels,
+            super::vendor::vendor().id_prefix,
             PumpMode::LosslessBackpressure,
             OVERSIZED_KNOWN_METHODS,
-            move |value| classify_agy_frame(value, &fenced_classify),
-            Some(AgyFrame::StreamFault),
-            Some(("session/update", AgyFrame::OversizedUpdate)),
+            move |value| classify_frame(value, &fenced_classify),
+            Some(AcpFrame::StreamFault),
+            Some(("session/update", AcpFrame::OversizedUpdate)),
         )
         .await?;
-        let client = AgyClient {
+        let client = AcpChannel {
             acp: AcpClient::new(
                 transport.writer(),
                 pending,
                 transport.stderr_view(),
                 policy,
-                LABELS,
+                super::vendor::vendor().labels,
             ),
             fenced,
         };
@@ -204,15 +199,18 @@ impl AgyProcess {
         self.transport.pid()
     }
 
-    pub fn client(&self) -> AgyClient {
+    pub fn client(&self) -> AcpChannel {
         self.client.clone()
     }
 
-    pub fn take_frames(&mut self) -> Result<NativeFrameReceiver<AgyFrame>> {
+    pub fn take_frames(&mut self) -> Result<NativeFrameReceiver<AcpFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
-                "Antigravity native event reader already has an owner",
+                format!(
+                    "{} native event reader already has an owner",
+                    super::vendor::label()
+                ),
             )
         })
     }
@@ -232,7 +230,10 @@ impl AgyProcess {
             .map_err(|_| {
                 Error::new(
                     ErrorCode::Unknown,
-                    "Antigravity graceful process exit could not be confirmed",
+                    format!(
+                        "{} graceful process exit could not be confirmed",
+                        super::vendor::label()
+                    ),
                 )
             })?
     }
@@ -251,7 +252,7 @@ impl AgyProcess {
     }
 }
 
-impl AgyClient {
+impl AcpChannel {
     pub(crate) async fn shutdown_input(&self, deadline: Instant) -> Result<()> {
         self.acp.shutdown_input(deadline).await
     }
@@ -334,7 +335,10 @@ impl AgyClient {
                 }
                 Err(Error::new(
                     ErrorCode::Unknown,
-                    format!("Antigravity {method} dispatch outcome is unknown"),
+                    format!(
+                        "{} {method} dispatch outcome is unknown",
+                        super::vendor::label()
+                    ),
                 ))
             }
         }
@@ -381,7 +385,7 @@ impl AgyClient {
 fn map_response_error(code: i64, message: String) -> Result<Value> {
     if matches!(code, -32602..=-32600) {
         Err(Error::new(ErrorCode::NativeRejected, message)
-            .with_where("plugin.antigravity.native.response")
+            .with_where(super::vendor::site("native.response"))
             .with_origin(
                 eliot_core::FailureOrigin::Harness,
                 "ACP validation refusal; no documented upstream error shape",
@@ -389,9 +393,12 @@ fn map_response_error(code: i64, message: String) -> Result<Value> {
     } else {
         Err(Error::new(
             ErrorCode::Unknown,
-            format!("Antigravity ACP call failed with native code {code}"),
+            format!(
+                "{} ACP call failed with native code {code}",
+                super::vendor::label()
+            ),
         )
-        .with_where("plugin.antigravity.native.response")
+        .with_where(super::vendor::site("native.response"))
         .with_origin(
             eliot_core::FailureOrigin::Harness,
             "native ACP error; upstream origin not documented",
@@ -399,13 +406,17 @@ fn map_response_error(code: i64, message: String) -> Result<Value> {
     }
 }
 
-fn classify_agy_frame(
+fn classify_frame(
     value: Value,
     fenced: &Arc<StdMutex<HashMap<String, FencedKind>>>,
-) -> PumpAction<AgyFrame> {
+) -> PumpAction<AcpFrame> {
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return PumpAction::Malformed(
-            "Antigravity stream contained an invalid JSON-RPC version".to_owned(),
+            format!(
+                "{} stream contained an invalid JSON-RPC version",
+                super::vendor::label()
+            )
+            .to_owned(),
         );
     }
     if let Some(id) = value.get("id").cloned() {
@@ -415,7 +426,7 @@ fn classify_agy_frame(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            return PumpAction::Request(AgyFrame::ServerRequest {
+            return PumpAction::Request(AcpFrame::ServerRequest {
                 id,
                 method,
                 params: value.get("params").cloned().unwrap_or(Value::Null),
@@ -430,13 +441,19 @@ fn classify_agy_frame(
                 (Some(code), Some(message)) => map_response_error(code, message.to_owned()),
                 _ => Err(Error::new(
                     ErrorCode::Unknown,
-                    "Antigravity ACP error response did not match its envelope",
+                    format!(
+                        "{} ACP error response did not match its envelope",
+                        super::vendor::label()
+                    ),
                 )),
             },
             _ => {
                 return PumpAction::Malformed(
-                    "Antigravity ACP response did not contain exactly one result or error"
-                        .to_owned(),
+                    format!(
+                        "{} ACP response did not contain exactly one result or error",
+                        super::vendor::label()
+                    )
+                    .to_owned(),
                 );
             }
         };
@@ -453,12 +470,12 @@ fn classify_agy_frame(
             .remove(&key);
         if let Some(kind) = kind {
             return PumpAction::Emit(match kind {
-                FencedKind::Prompt => AgyFrame::PromptResponse(result),
-                FencedKind::Load => AgyFrame::LoadResponse {
+                FencedKind::Prompt => AcpFrame::PromptResponse(result),
+                FencedKind::Load => AcpFrame::LoadResponse {
                     request_id: key,
                     result,
                 },
-                FencedKind::StopBarrier => AgyFrame::StopBarrierResponse {
+                FencedKind::StopBarrier => AcpFrame::StopBarrierResponse {
                     request_id: key,
                     result,
                 },
@@ -467,16 +484,24 @@ fn classify_agy_frame(
         return PumpAction::Route { key, result };
     }
     match value.get("method").and_then(Value::as_str) {
-        Some("session/update") => PumpAction::Emit(AgyFrame::Update(
+        Some("session/update") => PumpAction::Emit(AcpFrame::Update(
             value.get("params").cloned().unwrap_or(Value::Null),
         )),
         Some(method) if method.trim().is_empty() => PumpAction::Malformed(
-            "Antigravity notification did not contain a method name".to_owned(),
+            format!(
+                "{} notification did not contain a method name",
+                super::vendor::label()
+            )
+            .to_owned(),
         ),
         Some(method) => {
             if value.get("result").is_some() || value.get("error").is_some() {
                 return PumpAction::Malformed(
-                    "Antigravity notification also contained a response body".to_owned(),
+                    format!(
+                        "{} notification also contained a response body",
+                        super::vendor::label()
+                    )
+                    .to_owned(),
                 );
             }
             let params = value.get("params").cloned();
@@ -485,16 +510,24 @@ fn classify_agy_frame(
                 .is_some_and(|params| !params.is_object() && !params.is_array())
             {
                 return PumpAction::Malformed(
-                    "Antigravity notification params were not structured".to_owned(),
+                    format!(
+                        "{} notification params were not structured",
+                        super::vendor::label()
+                    )
+                    .to_owned(),
                 );
             }
-            PumpAction::Emit(AgyFrame::UnclassifiedNotification {
+            PumpAction::Emit(AcpFrame::UnclassifiedNotification {
                 method: method.to_owned(),
                 params,
             })
         }
-        None => {
-            PumpAction::Malformed("Antigravity frame was not a notification or response".to_owned())
-        }
+        None => PumpAction::Malformed(
+            format!(
+                "{} frame was not a notification or response",
+                super::vendor::label()
+            )
+            .to_owned(),
+        ),
     }
 }
