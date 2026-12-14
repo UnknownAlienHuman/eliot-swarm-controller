@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
+const REVIEW_REQUEST: &str = "review-report-";
+const EXECUTOR_REQUEST: &str = "executor-report-";
 
 pub(super) fn task_detector_steer_dispatch_sql() -> String {
     format!(
@@ -59,6 +61,18 @@ pub struct TaskDetectorSteer {
     pub previous_turn_id: String,
     pub state: TaskDispatchState,
     pub runtime: Option<CommandScope>,
+}
+
+impl TaskDetectorSteer {
+    pub fn instruction(&self) -> &'static str {
+        if self.op_id.starts_with(REVIEW_REQUEST) {
+            "Your turn ended without a review verdict. Submit task.verdict now with kind=review, the exact assigned subject, accept or reject, and your evidence."
+        } else if self.op_id.starts_with(EXECUTOR_REQUEST) {
+            "Your turn ended without a Task result. Submit task.done with your result now, or task.blocked with the specific blocker."
+        } else {
+            "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria."
+        }
+    }
 }
 
 impl Store {
@@ -328,8 +342,11 @@ impl Store {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
             let current = state.current_attempt.as_ref().filter(|attempt| {
-                state.status == TaskStatus::Running
-                    && attempt.role == AttemptRole::Executor
+                matches!(
+                    (state.status, attempt.role),
+                    (TaskStatus::Running, AttemptRole::Executor)
+                        | (TaskStatus::Review, AttemptRole::Reviewer)
+                ) && state.rev == steer.scope.rev
                     && attempt.status == AttemptStatus::Running
                     && steer.scope.validate_for(attempt).is_ok()
             });
@@ -339,8 +356,10 @@ impl Store {
                  JOIN task_counter_observations o ON o.source_seq=s.source_seq
                  JOIN task_attempt_custody c ON c.attempt_id=s.attempt_id
                  WHERE s.op_id=?1 AND s.scope=?2 AND c.turn_id=o.native_turn_id
-                   AND c.turn_id=?3 AND c.turn_start_state='applied')",
-                params![steer.op_id, scope_json, steer.previous_turn_id],
+                   AND c.turn_id=?3 AND c.turn_start_state='applied'
+                   AND c.stop_proof_json IS NULL AND o.runtime_id=?4)",
+                params![steer.op_id, scope_json, steer.previous_turn_id,
+                    task_source_runtime_on(tx, &steer.scope)?.map(|runtime| runtime.op_id)],
                 |row| row.get(0),
             ));
             let permitted = if let Some(attempt) = current.filter(|_| active) {
@@ -456,7 +475,7 @@ fn settle_task_detector_steer_tx(
     };
     settle_task_detector_turn_tx(tx, steer, turn_id, now)?;
     let mut events = settled_turn
-        .map(|id| settle_projected_missing_submission_tx(tx, &steer.scope, id, now))
+        .map(|id| settle_observed_report_tx(tx, &steer.scope, id, now))
         .transpose()?
         .unwrap_or_default();
     let wait = (events.is_empty()
@@ -833,11 +852,12 @@ pub(crate) fn record_task_turn_observation_tx(
             let last_stop_snapshot = previous_stop_snapshot(tx, scope, event.seq)?;
             counters.observe_stop_progress(last_stop_snapshot.as_ref(), snapshot);
         }
-        // Settlement runs after provider projection. A submitted blocker must
-        // not schedule a competing no-progress steer or analysis first.
+        // A successful turn has its own report decision. Never race its
+        // submission or request with a second, no-progress steer.
         if previous == snapshot
             && snapshot.is_some()
-            && turn_blocker_on(tx, scope, &runtime.op_id, turn_id, event.seq)?.is_some()
+            && (event.data["outcome"] == "success"
+                || turn_blocker_on(tx, scope, &runtime.op_id, turn_id, event.seq)?.is_some())
         {
             None
         } else {
@@ -867,6 +887,9 @@ pub(crate) fn record_task_turn_observation_tx(
     if eligible && snapshot.is_some() {
         super::super::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
     }
+    if event.data["current"] == true && event.data["outcome"] == "success" {
+        return settle_observed_report_tx(tx, scope, turn_id, now);
+    }
     let Some(action) = action else {
         return Ok(Vec::new());
     };
@@ -884,11 +907,7 @@ pub(crate) fn record_task_turn_observation_tx(
     match action {
         TaskDetectorAction::Steer => {
             let op_id = format!("detector-steer-{}", event.seq);
-            db!(tx.execute(
-                "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,'planned',?6)",
-                params![op_id,scope.task,scope.attempt_id,event.seq,encode_json(scope)?,now],
-            ));
+            plan_steer_tx(tx, scope, &op_id, event.seq, now)?;
         }
         TaskDetectorAction::Analysis => {
             let analysis = super::analysis::enter_task_analysis_tx(tx, scope, &events[0], now)?;
@@ -974,9 +993,24 @@ fn turn_blocker_on(
         .optional()))
 }
 
-/// Custody can settle after the provider cursor has passed the exact terminal.
-/// An unprojected terminal still goes through the ordinary provider scan.
-pub(super) fn settle_projected_missing_submission_tx(
+fn plan_steer_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    op_id: &str,
+    source_seq: i64,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
+         VALUES (?1,?2,?3,?4,?5,'planned',?6)",
+        params![op_id,scope.task,scope.attempt_id,source_seq,encode_json(scope)?,now],
+    ));
+    Ok(())
+}
+
+/// Whichever commits last (native terminal or input receipt) owns the decision.
+/// The same outbox row fences replay and identifies a refused report request.
+pub(super) fn settle_observed_report_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     turn_id: &str,
@@ -985,103 +1019,116 @@ pub(super) fn settle_projected_missing_submission_tx(
     let Some(runtime) = task_source_runtime_on(tx, scope)? else {
         return Ok(Vec::new());
     };
-    let terminal: Option<(i64, String)> = db!(tx
+    let terminal: Option<i64> = db!(tx
         .query_row(
-            "SELECT o.source_seq,e.data FROM task_counter_observations o
-         JOIN task_provider_cursor p ON p.id=1 AND p.seq>=o.source_seq
+            "SELECT o.source_seq FROM task_counter_observations o
          JOIN events e ON e.seq=o.source_seq
+         JOIN task_attempt_custody c ON c.attempt_id=o.attempt_id
          WHERE o.attempt_id=?1 AND o.runtime_id=?2 AND o.native_turn_id=?3
-           AND o.rev=?4 AND o.applied=1
-           AND e.kind='turn.completed' AND e.source='runtime'",
-            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional());
-    let Some((seq, data)) = terminal else {
-        return Ok(Vec::new());
-    };
-    settle_missing_submission_tx(tx, seq, &super::runtime::decode_runtime_json(&data)?, now)
-}
-
-pub(super) fn settle_missing_submission_tx(
-    tx: &Transaction<'_>,
-    source_seq: i64,
-    turn: &super::super::provider_holds::TaskTurnOutcome,
-    now: i64,
-) -> Result<Vec<Event>> {
-    let Some((runtime, turn_id)) = turn.successful_current_turn() else {
-        return Ok(Vec::new());
-    };
-    let scope = &turn.scope;
-    let state = load_task_execution_state_on(tx, &scope.task)?;
-    if state.status != TaskStatus::Running
-        || !state.current_attempt.as_ref().is_some_and(|attempt| {
-            attempt.role == AttemptRole::Executor
-                && attempt.status == AttemptStatus::Running
-                && scope.validate_for(attempt).is_ok()
-        })
-        || !task_source_runtime_on(tx, scope)?.is_some_and(|source| source.op_id == runtime)
-    {
-        return Ok(Vec::new());
-    }
-    let exact_boundary: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_attempt_custody c
-         WHERE c.attempt_id=?1 AND c.turn_id=?2 AND c.turn_start_state='applied'
-           AND c.stop_proof_json IS NULL
+           AND o.rev=?4 AND e.kind='turn.completed' AND e.source='runtime' AND e.family='turn'
+           AND e.current=1 AND json_extract(e.data,'$.outcome')='success'
+           AND c.turn_id=?3 AND c.turn_start_state='applied' AND c.stop_proof_json IS NULL
            AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=?1
              AND s.state IN ('planned','sending','unknown'))
            AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=?1
-             AND i.kind IN ('revision_changed','stop') AND i.state IN ('planned','sending','unknown')))",
-        params![scope.attempt_id, turn_id],
-        |row| row.get(0),
-    ));
-    let pending_done_sql = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
-    if !exact_boundary || db!(tx.query_row(&pending_done_sql, [&scope.task], |row| row.get(0))) {
+             AND i.kind IN ('revision_changed','stop') AND i.state IN ('planned','sending','unknown'))",
+            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev],
+            |row| row.get(0),
+        )
+        .optional());
+    let Some(source_seq) = terminal else {
         return Ok(Vec::new());
-    }
-    let mut stop_data = json!({"scope": scope, "source_seq": source_seq});
-    let (result, park_op_id) =
-        if let Some((seq, text)) = turn_blocker_on(tx, scope, runtime, turn_id, source_seq)? {
-            let (blocker, explanation) = TaskBlocker::parse(&text);
-            let mut counters = read_detector_counters(tx, &scope.task)?;
-            let repeated = blocker == TaskBlocker::Cant
-                && counters.cant > 0
-                && crate::tasks::blocker_text_on(tx, &scope.task, blocker.reason())?.is_some_and(
-                    |last| explanation.is_empty() || TaskBlocker::parse(&last).1 == explanation,
-                );
-            counters.cant = if repeated {
-                counters.cant.saturating_add(1)
-            } else {
-                u32::from(blocker == TaskBlocker::Cant)
-            };
-            crate::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
-            stop_data["submission_seq"] = json!(seq);
-            stop_data["reason"] = json!(blocker.reason());
-            stop_data["detail"] = json!(text);
-            stop_data["action"] = json!("hold");
+    };
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        attempt.status == AttemptStatus::Running
+            && scope.validate_for(attempt).is_ok()
+            && state.rev == scope.rev
+    }) else {
+        return Ok(Vec::new());
+    };
+    let (prefix, blocker) = match (state.status, attempt.role) {
+        (TaskStatus::Review, AttemptRole::Reviewer) => (REVIEW_REQUEST, None),
+        (TaskStatus::Running, AttemptRole::Executor) => {
+            let sql = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
+            if db!(tx.query_row(&sql, [&scope.task], |row| row.get(0))) {
+                return Ok(Vec::new());
+            }
             (
-                TaskResultTransition::Blocked { blocker, repeated },
-                format!("result-park-{seq}"),
+                EXECUTOR_REQUEST,
+                turn_blocker_on(tx, scope, &runtime.op_id, turn_id, source_seq)?,
             )
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let mut stop_data = json!({"scope": scope, "source_seq": source_seq, "role":attempt.role});
+    let event = if let Some((seq, text)) = blocker {
+        let (blocker, explanation) = TaskBlocker::parse(&text);
+        let mut counters = read_detector_counters(tx, &scope.task)?;
+        let repeated = blocker == TaskBlocker::Cant
+            && counters.cant > 0
+            && crate::tasks::blocker_text_on(tx, &scope.task, blocker.reason())?.is_some_and(
+                |last| explanation.is_empty() || TaskBlocker::parse(&last).1 == explanation,
+            );
+        counters.cant = if repeated {
+            counters.cant.saturating_add(1)
         } else {
-            let result = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
-                TaskResultTransition::MissingReport
-            } else {
-                TaskResultTransition::MissingChange
-            };
-            stop_data["reason"] = json!("false_done");
-            stop_data["detail"] = json!("The executor's turn ended without a Task result.");
-            stop_data["action"] = json!("steer");
-            (result, format!("{MISSING_SUBMISSION_STOP}{source_seq}"))
+            u32::from(blocker == TaskBlocker::Cant)
         };
-    let transition = reduce_task_execution(
-        &state,
-        &TaskExecutionEvent::ResultSubmitted {
+        crate::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
+        stop_data["submission_seq"] = json!(seq);
+        stop_data["reason"] = json!(blocker.reason());
+        stop_data["detail"] = json!(text);
+        stop_data["action"] = json!("hold");
+        TaskExecutionEvent::ResultSubmitted {
             scope: scope.clone(),
-            result,
-            park_op_id,
-        },
-    )?;
+            result: TaskResultTransition::Blocked { blocker, repeated },
+            park_op_id: format!("result-park-{seq}"),
+        }
+    } else {
+        let prior: Option<TaskDispatchState> = db!(tx
+            .query_row(
+                "SELECT s.state FROM task_counter_observations o
+                 JOIN task_detector_steers s ON s.source_seq=o.source_seq
+                 WHERE o.attempt_id=?1 AND o.runtime_id=?2 AND o.rev=?3
+                   AND s.op_id=(?4 || o.source_seq)",
+                params![scope.attempt_id, runtime.op_id, scope.rev, prefix],
+                |row| read_task_enum(row, 0),
+            )
+            .optional());
+        stop_data["reason"] = json!("missing_report");
+        let Some(prior) = prior else {
+            let op_id = format!("{prefix}{source_seq}");
+            plan_steer_tx(tx, scope, &op_id, source_seq, now)?;
+            stop_data["action"] = json!("steer");
+            stop_data["detail"] =
+                json!("Turn completed without a report. Requesting it once in the same session.");
+            return Ok(vec![insert_task_event(
+                tx,
+                now,
+                "task.stop",
+                &scope.task,
+                stop_data,
+            )?]);
+        };
+        let review_exhausted = attempt.role == AttemptRole::Reviewer
+            && crate::tasks::record_review_restart_tx(tx, &scope.task)?;
+        if review_exhausted {
+            crate::tasks::remember_review_hold_tx(tx, &scope.task)?;
+        }
+        stop_data["action"] = json!(if review_exhausted { "hold" } else { "reassign" });
+        stop_data["detail"] = json!(if prior == TaskDispatchState::Applied {
+            "The follow-up turn also ended without a report. Stopping the Attempt."
+        } else {
+            "The report request could not be dispatched. Stopping the Attempt."
+        });
+        TaskExecutionEvent::ReportMissing {
+            scope: scope.clone(),
+            stop_op_id: format!("missing-report-stop-{source_seq}"),
+            review_exhausted,
+        }
+    };
+    let transition = reduce_task_execution(&state, &event)?;
     let analysis = transition.state.held_reason.as_deref() == Some("analysis");
     if analysis {
         stop_data["action"] = json!("analysis");

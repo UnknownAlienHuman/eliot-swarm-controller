@@ -197,6 +197,7 @@ async fn watch_runtime(
 struct TurnReceipt {
     digest: [u8; 32],
     turn_id: Option<String>,
+    previous_turn_id: Option<String>,
     command_id: String,
     scope: CommandScope,
     corrections: Option<eliot_core::TaskInputCorrections>,
@@ -269,10 +270,10 @@ impl TaskSession {
                 "OpenCode Task input differs from the authorized Attempt",
             ));
         }
-        if params.next_turn_op_id.is_some() || params.config.effort_override.is_some() {
+        if params.config.effort_override.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "OpenCode Task detector steer and per-send effort override are unsupported",
+                "OpenCode Task per-send effort override is unsupported",
             ));
         }
         if self.source.secrets.contains_native_secret(&params.text) {
@@ -291,10 +292,12 @@ impl TaskSession {
                 "OpenCode Task correction contains a Runtime credential",
             ));
         }
-        let command_id = params.corrections.as_ref().map_or_else(
-            || params.scope.op_id.clone(),
-            |proof| proof.operation_id.clone(),
-        );
+        let command_id = params
+            .next_turn_op_id
+            .as_ref()
+            .or_else(|| params.corrections.as_ref().map(|proof| &proof.operation_id))
+            .unwrap_or(&params.scope.op_id)
+            .clone();
         let digest = journal::digest(raw)?;
         if let Some(previous) = self.prior_turns.get(&command_id).or_else(|| {
             self.turn
@@ -339,13 +342,14 @@ impl TaskSession {
                 "OpenCode Task source or execution lane is unavailable",
             ));
         }
-        if params.scope.rev > self.scope.rev
-            && let Some(previous) = &self.turn
-            && params.previous_turn_id != previous.turn_id
+        if (params.next_turn_op_id.is_some()
+            || (params.scope.rev > self.scope.rev && self.turn.is_some()))
+            && params.previous_turn_id.as_ref()
+                != self.turn.as_ref().and_then(|turn| turn.turn_id.as_ref())
         {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
-                "OpenCode Task correction does not follow the exact retained terminal turn",
+                "OpenCode Task input does not follow the exact retained terminal turn",
             ));
         }
         let started = ActiveInstant::now()?;
@@ -361,6 +365,7 @@ impl TaskSession {
         self.turn = Some(TurnReceipt {
             digest,
             turn_id: None,
+            previous_turn_id: params.previous_turn_id,
             command_id: command_id.clone(),
             scope: scope.clone(),
             corrections: params.corrections.clone(),
@@ -511,7 +516,22 @@ impl OpenCodePlugin {
                 }
             }
             "task.initial_send" => task.send(raw).await,
-            "task.initial_readback" => Ok(Value::Null),
+            "task.initial_readback" => {
+                let scope: CommandScope =
+                    decode(&raw["scope"], "invalid OpenCode Task input scope")?;
+                task.require_owner(&scope)?;
+                let receipt = task.turn.as_ref().filter(|turn| {
+                    turn.scope == scope
+                        && raw["op_id"] == turn.command_id
+                        && turn
+                            .previous_turn_id
+                            .as_ref()
+                            .is_some_and(|id| raw["previous_turn_id"] == *id)
+                });
+                Ok(receipt
+                    .and_then(|turn| turn.turn_id.as_ref())
+                    .map_or(Value::Null, |id| json!({"turn_id":id})))
+            }
             "task.turn_control" => task.control(raw).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,

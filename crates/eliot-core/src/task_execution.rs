@@ -665,6 +665,12 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         continuation: Option<TaskCheckContinuation>,
     },
+    /// The one report request ended unanswered or was proven undeliverable.
+    ReportMissing {
+        scope: CommandScope,
+        stop_op_id: String,
+        review_exhausted: bool,
+    },
     Edit {
         expected_rev: i64,
         unmet_dependency: Option<String>,
@@ -1093,6 +1099,9 @@ lifecycle_rules! {
         INTEGRATION_RETRY_EXHAUSTED: [Integrating,Held] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
+        REPORT_RETRY: [Running] "report_missing" ["executor_reassignment"] => Some(TaskStatus::Ready);
+        REVIEW_RETRY: [Review] "report_missing" ["reviewer_reassignment"] => None;
+        REVIEW_LIMIT: [Review] "report_missing" ["reviewer_exhausted"] => Some(TaskStatus::Held), "infra";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
         OWNER_STOP_ACTIVE: [Ready,Claimed,Running,Checking,Review,Queued] "owner_stop" ["direct_pause"] => Some(TaskStatus::Held), "blocked:owner_stop";
@@ -2234,6 +2243,31 @@ pub fn reduce_task_execution(
                 state.status = TaskStatus::Ready;
             }
         }
+        TaskExecutionEvent::ReportMissing {
+            scope,
+            stop_op_id,
+            review_exhausted,
+        } => {
+            let current = validate_current_attempt(&state, scope)?;
+            if current.status != AttemptStatus::Running {
+                return Err(invalid_transition(
+                    "Report request requires a running Attempt",
+                ));
+            }
+            let rule = match current.role {
+                AttemptRole::Executor => REPORT_RETRY,
+                AttemptRole::Reviewer if *review_exhausted => REVIEW_LIMIT,
+                AttemptRole::Reviewer => REVIEW_RETRY,
+                _ => return Err(invalid_transition("No report due from this Attempt")),
+            };
+            rule.apply_task(&mut state)?;
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "missing_report".to_owned(),
+            });
+        }
         TaskExecutionEvent::ReviewExpired {
             scope,
             stop_op_id,
@@ -2245,13 +2279,11 @@ pub fn reduce_task_execution(
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
             if attempt.role != AttemptRole::Reviewer
-                || !matches!(
-                    attempt.status,
-                    AttemptStatus::Starting | AttemptStatus::Running
-                )
+                || !(attempt.status == AttemptStatus::Starting
+                    || *runtime_exited && attempt.status == AttemptStatus::Running)
             {
                 return Err(invalid_transition(
-                    "review TTL requires the active reviewer",
+                    "Only a pending reviewer launch can expire by time",
                 ));
             }
             ATTEMPT_STOP.apply(&mut attempt.status)?;

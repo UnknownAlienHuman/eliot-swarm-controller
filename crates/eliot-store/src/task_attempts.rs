@@ -1824,7 +1824,7 @@ pub(super) mod runtime {
                 OR CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.retry_at_ms') END IS NOT NULL))
             OR ((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
                 AND a.status='starting')
-            OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
+            OR (t.status='review' AND a.role='reviewer' AND a.status='starting')
             OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
                 AND a.status IN ('starting','running')))
           AND i.state IN ('planned','sending','unknown','applied','refused')
@@ -3252,7 +3252,7 @@ pub(super) mod runtime {
                 )?);
             }
             if accepted {
-                events.extend(detector::settle_projected_missing_submission_tx(
+                events.extend(detector::settle_observed_report_tx(
                     tx, scope, turn_id, now,
                 )?);
             }
@@ -4237,15 +4237,21 @@ pub(super) mod runtime {
                     CommandState::Applied,
                     now,
                 )?;
+                let mut events = vec![insert_task_event(
+                    tx,
+                    now,
+                    "task.runtime_adopted",
+                    &start.task,
+                    json!({"start":start,"readback_op_id":readback.op_id,"process":identity}),
+                )?];
+                // An older daemon may have committed the terminal without
+                // requesting a report. Reconcile it when adopting its session.
+                if let Some(turn) = intent.turn_id.as_deref() {
+                    events.extend(detector::settle_observed_report_tx(tx, start, turn, now)?);
+                }
                 Ok(Change {
                     value: true,
-                    events: vec![insert_task_event(
-                        tx,
-                        now,
-                        "task.runtime_adopted",
-                        &start.task,
-                        json!({"start":start,"readback_op_id":readback.op_id,"process":identity}),
-                    )?],
+                    events,
                 })
             })
         }
@@ -4539,18 +4545,18 @@ pub(super) mod runtime {
                             stop_op_id: stop_op_id.to_owned(),
                         }
                     }
-                    // Auxiliary deadlines cover the assignment through its verdict,
-                    // including a running Attempt adopted after a restart.
-                    (
-                        TaskStatus::Review,
-                        AttemptRole::Reviewer,
-                        AttemptStatus::Starting | AttemptStatus::Running,
-                    ) => TaskExecutionEvent::ReviewExpired {
-                        scope: scope.clone(),
-                        stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
-                        exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
-                        runtime_exited: false,
-                    },
+                    // Review TTL fences launch, never an admitted reviewer turn.
+                    (TaskStatus::Review, AttemptRole::Reviewer, AttemptStatus::Starting) => {
+                        TaskExecutionEvent::ReviewExpired {
+                            scope: scope.clone(),
+                            stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
+                            exhausted: super::super::tasks::record_review_restart_tx(
+                                tx,
+                                &scope.task,
+                            )?,
+                            runtime_exited: false,
+                        }
+                    }
                     (
                         TaskStatus::Held,
                         AttemptRole::Analyst,
@@ -7577,7 +7583,6 @@ impl Store {
                     None => {}
                 }
                 if live {
-                    events.extend(detector::settle_missing_submission_tx(tx, *seq, turn, now)?);
                     provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
                 }
             }

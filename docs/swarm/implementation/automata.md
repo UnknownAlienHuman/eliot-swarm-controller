@@ -152,6 +152,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `result_report` | агент: swarm task done для kind = report | running |
 | `result_unavailable` | task controller could not capture or read the submitted result or its verification inputs | running |
 | `continue_false_done` | task controller receives custody proof after a false done | running |
+| `report_missing` | The same-session report request ended without a result or was proven undeliverable | running, review |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
 | `cloud_input` | Exact readback of an active remote executor entering or leaving its input wait | running, held |
 | `cloud_result` | cloud plugin: terminal status всегда закрывает Attempt; immutable result import/SecretScan может быть retried из held(infra) по тому же provider terminal id | running, held |
@@ -165,7 +166,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `check_infra` | раннер упал или вышел check\_ttl | checking |
 | `review_accept` | ревьюер | review |
 | `review_reject` | ревьюер | review |
-| `review_ttl` | таймер review\_ttl | review |
+| `review_ttl` | истёк срок запуска reviewer до подтверждения первого хода | review |
 | `workflow_recheck` | интегратор обнаружил более новую ревизию workflow | queued |
 | `queue_turn` | очередь интегратора | queued |
 | `step_merged` | интегратор: IntegrationStep.new_oid (фактический проверенный squash OID) достижим из origin/main | integrating |
@@ -187,7 +188,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
 | `resume_failed` | supervisor: Runtime того же executor Attempt не смог возобновиться | running |
-| `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также reviewer не ответил к review_ttl, analyst не дал вердикта или manager не дал допустимого плана до deadline | review, held |
+| `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также analyst не дал вердикта или manager не дал допустимого плана до deadline | review, held |
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
 | `owner_resume` | владелец: task.resume | integrating, held |
@@ -263,6 +264,9 @@ P7a1 убирает нынешний glob admission между независи�
 | running | `result_unavailable` | The frozen result or its verification inputs cannot be captured or read <!-- reducer: unreadable_subject --> | held(infra) | — | Preserve the observation and request park. A captured scope violation, newer main history or a no-change result off its frozen base settles through `checks_red` after park (see the result-settlement entry in the [code map](../code-map.toml)). |
 | running | `continue_false_done` | Park proved and a spent Attempt retains its native session <!-- reducer: resumable --> | = | — | Resume that Attempt with the finding for the missing committed diff or report content. |
 | running | `continue_false_done` | No resumable session and attempts remain <!-- reducer: no_session --> | ready | — | Recheck admission for a fresh Attempt. |
+| running | `report_missing` | Executor did not report after one request <!-- reducer: executor_reassignment --> | ready | — | Record missing_report and stop the executor. Recheck writer custody before the next claim. |
+| review | `report_missing` | Reviewer did not report after one request, aux_restarts below 3 after increment <!-- reducer: reviewer_reassignment --> | = | — | Stop the reviewer and release the reservation. Reassign the same subject after stop proof. |
+| review | `report_missing` | Reviewer did not report after one request, aux_restarts reached 3 <!-- reducer: reviewer_exhausted --> | held(infra) | — | Stop the reviewer and retain review as the return state for infrastructure recovery. |
 | checking | `check_outcome_unknown` | Execution cannot be proven, including loss of a running CheckRun at restart <!-- reducer: result_unknown --> | held(infra) | — | Settle the same CheckRun as error and notify the Owner. |
 | checking, held | `secret_scan_finding` | Exact frozen scan records a finding <!-- reducer: secret_found --> | held(blocked:secret_scan) | — | Block result or analyst admission and notify the Owner without recording scanner output. |
 | checking, held | `secret_scan_unavailable` | Scanner is unavailable or its exact CheckRun lacks a proven outcome <!-- reducer: scanner_unavailable --> | held(infra:secret_scan) | — | Hold admission and send one Owner Envelope with the Betterleaks installation or repair step. |
@@ -470,7 +474,7 @@ A native block requires a committed Store decision and the original live callbac
 | false\_done | result\_change без нового коммита, checks\_red после результата, cloud\_result класса missing или успешный завершённый ход текущего executor без принятой подачи результата и без ожидающего продолжения, один раз по terminal id | При checks\_green, который принимает результат, и при gen+1 | подряд, executor Task |
 | review\_rejects | review\_reject от текущего reviewer Attempt | При review\_accept и при gen+1 | подряд, Candidate/Task |
 | launch\_failures | launch\_failed класса other, claim\_ttl, runtime\_died в claimed, resume\_failed класса other | Успешный launch\_ok и infra\_fixed | подряд, executor Task; route/auth/quota Hold не увеличивает |
-| aux\_restarts | review\_ttl, aux\_died reviewer/analyst/manager | Вход в новый review/analysis subject, новый plan subject {task_id, rev} и infra\_fixed; повтор manager_start той же rev серию не сбрасывает | текущий auxiliary subject; предел 3 после increment |
+| aux\_restarts | review\_ttl, report_missing reviewer, aux\_died reviewer/analyst/manager | Вход в новый review/analysis subject, новый plan subject {task_id, rev} и infra\_fixed; повтор manager_start той же rev серию не сбрасывает | текущий auxiliary subject; предел 3 после increment |
 | stop\_blocks | Каждый уникальный Stop hook observation, который блокирует завершение хода | Только когда F и K оба известны и изменились; инструмент, resume и косметический diff не сбрасывают | Task |
 | replacements | replace или restart\_clean, когда выделен gen+1 | Не сбрасывается | Task lifetime |
 | no\_progress\_turns | Каждый уникальный завершённый native turn при том же известном полном F и K и без Candidate/report | Сброс только при доказанном прогрессе (при полных известных F/K изменился F или K либо принят Candidate/report) либо gen+1; неизвестное F/K, resume и дубликат event_id не меняют значение | подряд, executor Task |
