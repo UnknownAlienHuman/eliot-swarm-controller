@@ -21,6 +21,8 @@ pub(super) async fn run_project_operations(
     let policy = router.secret_policy_snapshot();
     let mut events = bus.subscribe();
     let mut launches = router.launch_wake_receiver();
+    // A persisted intent may have missed its release while this worker was down.
+    launches.mark_changed();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
     reconcile.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut cleanup_task: Option<JoinHandle<Option<String>>> = None;
@@ -56,7 +58,6 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
-                drain_requested = true;
                 reconcile_project_configuration(
                     &router,
                     &data_root,
@@ -84,9 +85,7 @@ pub(super) async fn run_project_operations(
             }
             received = events.recv() => match received {
                 Ok(event) => {
-                    if matches!(event.kind.as_str(), "capacity.released" | "provider.hold_cleared" | "project.transferred") {
-                        drain_requested = true;
-                    }
+                    drain_requested = releases_launch(&router, &event).await;
                     bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
                         logging::record(
@@ -105,6 +104,8 @@ pub(super) async fn run_project_operations(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // A lost release must not strand an intent until the next one.
+                    launches.mark_changed();
                     cleanup_requested = cleanup_enabled;
                     router.clear_terminal_unknown_cache().await;
                 }
@@ -164,6 +165,44 @@ pub(super) async fn run_project_operations(
     join_project_cleanup(cleanup_task).await;
     join_project_cleanup(scratch_task).await;
     result
+}
+
+async fn releases_launch(router: &Router, event: &eliot_core::Event) -> bool {
+    match event.kind.as_str() {
+        "capacity.released"
+        | "provider.hold_cleared"
+        | "project.transferred"
+        | "task.route_qualified" => true,
+        // An unstarted launch or resume can release its reservation without a process exit.
+        "command.failed" | "command.rejected" | "command.cancelled" | "command.resolved"
+            if event.agent.is_some() =>
+        {
+            match event.data["command_id"].as_str() {
+                Some(id) => router.may_release_start_reservation(id).await,
+                None => false,
+            }
+        }
+        // Task attempts occupy the same Account slots as Agent generations.
+        "task.stop_confirmed"
+        | "task.launch_failed"
+        | "task.provider_hold"
+        | "task.route_wait"
+        | "task.remote_terminal"
+        | "task.custody_reaped"
+        | "task.cancelled" => true,
+        // Cleanup also publishes dry runs and directory measurements.
+        "cleanup.automatic" => {
+            event.data["reclaimed_bytes"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+                || event.data["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["outcome"] == "removed" && item["reason"] != "already_absent"
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 
 async fn reconcile_project_configuration(

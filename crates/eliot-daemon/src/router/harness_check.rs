@@ -185,7 +185,12 @@ impl Router {
             }
             for harness in eliot_core::api::harness::SUPPORTED_HARNESSES {
                 if let Some(candidate) = inventory.candidate(harness) {
+                    // A version change can restore a prior pass without running a check.
+                    let blocked = store.harness_check_blocks_automatic(harness)?;
                     store.note_harness_installed(harness, candidate.version.as_deref(), now)?;
+                    if blocked && !store.harness_check_blocks_automatic(harness)? {
+                        self.signal_launch_wake();
+                    }
                 }
             }
             if let Some(orphans) =
@@ -458,6 +463,8 @@ impl Router {
                         &[("harness", work.harness.as_str())],
                         Some(&error),
                     );
+                } else {
+                    self.signal_launch_wake();
                 }
             }
             Err(CheckEnd::Shutdown) => {}

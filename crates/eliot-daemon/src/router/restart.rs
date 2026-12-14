@@ -544,6 +544,7 @@ impl Router {
                 ShutdownMode::CancelRestart => {
                     *lease = None;
                     self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
+                    self.signal_launch_wake();
                     self.spawn_update_stop_recovery(request.restart_id);
                 }
                 ShutdownMode::Restart => {
@@ -596,6 +597,7 @@ impl Router {
             self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
             drop(current);
             drop(store);
+            self.signal_launch_wake();
             self.signal_progress();
             if let Some(error) = unpark_error {
                 crate::logging::record(

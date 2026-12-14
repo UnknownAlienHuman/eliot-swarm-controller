@@ -360,6 +360,18 @@ impl Router {
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned()))
     }
 
+    pub(crate) async fn may_release_start_reservation(&self, id: &str) -> bool {
+        let id = id.to_owned();
+        match self
+            .read_snapshot(move |store| store.get_command(&id))
+            .await
+        {
+            Ok(Some(command)) => is_start_verb(&command.verb),
+            // If the command cannot be read, conservatively recheck capacity.
+            Ok(None) | Err(_) => true,
+        }
+    }
+
     pub(crate) async fn drain_launch_accounts(&self) -> Result<()> {
         use futures_util::{StreamExt, stream};
         let accounts = self
@@ -368,7 +380,7 @@ impl Router {
         // A blocked Account never gates another Account, even within a project.
         // Fetch only one request at a time per group outside the writer.
         stream::iter(accounts)
-            .for_each_concurrent(16, |ids| async move {
+            .for_each_concurrent(None, |ids| async move {
                 for id in ids {
                     match self.retry_launch(&id).await {
                         Ok(true) => break,
@@ -549,10 +561,24 @@ impl Router {
         });
         let rejected = wait.is_none()
             && eliot_core::is_deterministic_pre_admission_rejection(error.code.as_str());
-        let reason = wait.unwrap_or_else(|| LaunchWaitReason {
-            code: error.code.as_str().to_owned(),
-            scope: "launch".into(),
-            changed_by: if rejected { "caller" } else { "owner" }.into(),
+        let reason = wait.unwrap_or_else(|| {
+            let (changed_by, scope) = match error.code {
+                _ if rejected => ("caller", "launch"),
+                ErrorCode::WorkspaceUnavailable
+                | ErrorCode::SourceIntegrity
+                | ErrorCode::ProfileError => ("owner", "launch"),
+                ErrorCode::AuthRequired | ErrorCode::ProviderRouteWithheld => {
+                    ("automatic", "provider.hold_cleared")
+                }
+                ErrorCode::InsufficientDiskSpace => ("automatic", "cleanup.automatic"),
+                ErrorCode::ModelUnavailable => ("automatic", "task.route_qualified"),
+                _ => ("automatic", "launch_wake"),
+            };
+            LaunchWaitReason {
+                code: error.code.as_str().to_owned(),
+                scope: scope.into(),
+                changed_by: changed_by.into(),
+            }
         });
         if rejected || intent.view.reason.as_ref() != Some(&reason) || intent.route != route {
             let mut store = self.inner.store.lock().await;
