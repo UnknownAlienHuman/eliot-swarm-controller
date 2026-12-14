@@ -358,11 +358,25 @@ impl Router {
         Ok(())
     }
 
-    async fn recover_task_start(&self, scope: &CommandScope, adopt: bool) -> Result<()> {
+    async fn recover_task_start(
+        &self,
+        scope: &CommandScope,
+        adopt: bool,
+        exited: Option<&eliot_core::ProcessIdentity>,
+    ) -> Result<()> {
         let intent = {
             let store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
-            store.task_runtime_intent(scope)?
+            let intent = store.task_runtime_intent(scope)?;
+            // A continuation can reuse the Attempt with a new start and process.
+            // Never apply an earlier liveness observation to its replacement.
+            if let Some(exited) = exited
+                && (intent.as_ref().and_then(|i| i.process_identity.as_ref()) != Some(exited)
+                    || store.task_source_runtime(scope)?.as_ref() != Some(scope))
+            {
+                return Ok(());
+            }
+            intent
         };
         if let Some(intent) = intent {
             self.reconcile_task_start(&intent, adopt).await?;
@@ -611,7 +625,7 @@ impl Router {
                 TaskIntentKind::Stop | TaskIntentKind::RevisionChanged => {
                     self.stop_cloud_runtime(&intent, shutdown).await
                 }
-                TaskIntentKind::Readback => self.recover_task_start(scope, true).await,
+                TaskIntentKind::Readback => self.recover_task_start(scope, true, None).await,
             };
         }
         if intent.intent_kind == TaskIntentKind::Stop
@@ -649,7 +663,7 @@ impl Router {
                 }
                 // The committed Stop needs proof of closure. Reattaching the old
                 // Runtime would leave the Stop pending and its writer live.
-                let error = match self.recover_task_start(&start, false).await {
+                let error = match self.recover_task_start(&start, false, None).await {
                     Err(error) => error,
                     Ok(()) => {
                         let store = self.inner.store.lock().await;

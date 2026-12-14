@@ -856,21 +856,8 @@ impl PluginHost {
                             Error::new(ErrorCode::NotFound, "Task start intent was not found")
                         })?;
                         let exit_code = self
-                            .prove_task_plugin_exit(
-                                &request.scope,
-                                &intent.custody_namespace,
-                                &identity,
-                                #[cfg(windows)]
-                                self.detached_runtime_enabled(harness)
-                                    .then_some(&request.scope),
-                            )
+                            .recover_task_exit(&intent, Some(&request.scope), &identity)
                             .await?;
-                        self.recover_task_pending_source(
-                            &request.scope,
-                            Some(&request.scope),
-                            &identity,
-                        )
-                        .await?;
                         Ok::<_, Error>((exit_code, now_ms()))
                     }
                     .await;
@@ -1299,8 +1286,12 @@ impl PluginHost {
             self.require_local_task_custody(&intent.custody_namespace)
                 .await?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
-            receipt.process = intent.process_identity;
-            let proof = if let Some(proof) = intent.workspace.and_then(|work| work.stop_proof) {
+            receipt.process = intent.process_identity.clone();
+            let proof = if let Some(proof) = intent
+                .workspace
+                .as_ref()
+                .and_then(|work| work.stop_proof.clone())
+            {
                 // A parked Attempt can already have closed custody from a different stop operation.
                 proof
             } else if let Some(identity) = &receipt.process {
@@ -1309,24 +1300,9 @@ impl PluginHost {
                 {
                     self.request_task_shutdown(&scope, identity).await?;
                 }
-                #[cfg(windows)]
-                let original_start =
-                    if self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
-                        self.state.store.lock().await.task_source_runtime(&scope)?
-                    } else {
-                        None
-                    };
-                let exit_code = self
-                    .prove_task_plugin_exit(
-                        &scope,
-                        &intent.custody_namespace,
-                        identity,
-                        #[cfg(windows)]
-                        original_start.as_ref(),
-                    )
-                    .await?;
                 let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
-                self.recover_task_pending_source(&scope, runtime.as_ref(), identity)
+                let exit_code = self
+                    .recover_task_exit(&intent, runtime.as_ref(), identity)
                     .await?;
                 eliot_store::TaskStopProof::ProcessExited {
                     identity: identity.clone(),
@@ -1685,22 +1661,9 @@ impl PluginHost {
         let Some(identity) = &intent.process_identity else {
             return Ok(receipt);
         };
-        let recovered = async {
-            receipt.exit_code = self
-                .prove_task_plugin_exit(
-                    &intent.scope,
-                    &intent.custody_namespace,
-                    identity,
-                    #[cfg(windows)]
-                    self.detached_runtime_enabled(&intent.attempt.route_binding.harness)
-                        .then_some(original_start),
-                )
-                .await?;
-            receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
-            self.recover_task_pending_source(&intent.scope, Some(original_start), identity)
-                .await
-        }
-        .await;
+        let recovered = self
+            .recover_task_exit(intent, Some(original_start), identity)
+            .await;
         #[cfg(windows)]
         let detached = self.detached_runtime_enabled(&intent.attempt.route_binding.harness);
         #[cfg(target_os = "linux")]
@@ -1713,21 +1676,36 @@ impl PluginHost {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
         }
-        recovered?;
+        receipt.exit_code = recovered?;
+        receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
         receipt.state = TaskRuntimeState::Stopped;
         Ok(receipt)
     }
 
-    async fn recover_task_pending_source(
+    /// Both a committed Stop and original-start recovery need the same
+    /// family exit, source drain and exact turn evidence, for every role.
+    async fn recover_task_exit(
         &self,
-        scope: &CommandScope,
+        intent: &eliot_store::TaskRuntimeIntent,
         runtime: Option<&CommandScope>,
         exited: &ProcessIdentity,
-    ) -> Result<()> {
+    ) -> Result<Option<i32>> {
+        let scope = &intent.scope;
+        let exit_code = self
+            .prove_task_plugin_exit(
+                scope,
+                &intent.custody_namespace,
+                exited,
+                #[cfg(windows)]
+                runtime.filter(|_| {
+                    self.detached_runtime_enabled(&intent.attempt.route_binding.harness)
+                }),
+            )
+            .await?;
         let Some(runtime) = runtime else {
-            return self
-                .prove_task_terminal_or_readback(scope, None, exited)
-                .await;
+            self.prove_task_terminal_or_readback(scope, None, exited)
+                .await?;
+            return Ok(exit_code);
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false).await?;
@@ -1760,7 +1738,8 @@ impl PluginHost {
         self.recover_task_detector_after_exit(scope, runtime, exited)
             .await?;
         self.prove_task_terminal_or_readback(scope, Some(runtime), exited)
-            .await
+            .await?;
+        Ok(exit_code)
     }
 
     async fn recover_task_detector_after_exit(

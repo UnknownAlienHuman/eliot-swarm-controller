@@ -116,7 +116,9 @@ impl Router {
         let mut configuration = self.launch_wake_receiver();
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
-        let mut recoveries = self.recover_task_starts(&mut queue).await?;
+        let mut recoveries = JoinSet::new();
+        self.recover_task_starts(&mut queue, &mut recoveries, None)
+            .await?;
         let mut cursor = None;
         let mut wakes = Wakes {
             rebuild: true,
@@ -134,6 +136,10 @@ impl Router {
             let mut in_flight = HashMap::new();
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
+            }
+            if wakes.recovery {
+                self.recover_task_starts(&mut queue, &mut recoveries, Some(&in_flight))
+                    .await?;
             }
             let (next, in_flight) = self
                 .read_task_wakes(
@@ -275,39 +281,79 @@ impl Router {
     async fn recover_task_starts(
         &self,
         queue: &mut TaskQueue,
-    ) -> Result<JoinSet<Result<(String, bool)>>> {
+        workers: &mut JoinSet<Result<(String, bool)>>,
+        in_flight: Option<&HashMap<String, bool>>,
+    ) -> Result<()> {
         // Read all starts from one snapshot before any adoption changes
         // custody. Keep operation order within each Task, never across Tasks.
         let readers = self.inner.projection_readers.clone();
+        let boot = in_flight.is_none();
         let starts = tokio::task::spawn_blocking(move || {
-            readers.read(|store| {
-                let mut starts: HashMap<String, Vec<CommandScope>> = HashMap::new();
+            let candidates = readers.read(|store| {
+                let mut candidates = Vec::new();
                 for scope in store.task_runtime_recovery_intents()? {
-                    starts.entry(scope.task.clone()).or_default().push(scope);
+                    if boot {
+                        candidates.push((scope, None));
+                    } else if let Some(intent) = store.task_runtime_intent(&scope)?
+                        && matches!(
+                            intent.attempt.status,
+                            AttemptStatus::Running | AttemptStatus::Lost
+                        )
+                        && intent.dispatch_state == TaskDispatchState::Applied
+                        && !intent.recovery_deferred
+                        && intent.attempt.route_binding.harness != cloud::HARNESS
+                        && let Some(identity) = intent.process_identity
+                    {
+                        candidates.push((scope, Some(identity)));
+                    }
                 }
-                Ok(starts)
-            })
+                Ok(candidates)
+            })?;
+            // A disconnected reader can finish before the family exits. Probe
+            // outside Store even if no later event wakes this Task. A missing
+            // root only requests recovery, never proves family or source closure.
+            let mut starts: HashMap<String, Vec<_>> = HashMap::new();
+            for (scope, identity) in candidates {
+                if let Some(identity) = &identity
+                    && !matches!(crate::platform::exact_process_alive(identity), Ok(false))
+                {
+                    continue;
+                }
+                starts
+                    .entry(scope.task.clone())
+                    .or_default()
+                    .push((scope, identity));
+            }
+            Ok::<_, Error>(starts)
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Task recovery reader failed"))??;
 
         // Only wholly planned claims qualify. Rearm them before the first
         // deadline scan, independently of retained Runtime readback.
-        self.inner
-            .store
-            .lock()
-            .await
-            .rearm_task_planned_claims_on_boot(now_ms())?;
+        if boot {
+            self.inner
+                .store
+                .lock()
+                .await
+                .rearm_task_planned_claims_on_boot(now_ms())?;
+        }
 
-        let mut workers = JoinSet::new();
         for (task, scopes) in starts {
             // Use the normal per-Task exclusion for both ready keys and deadlines.
+            if queue.reconciling.contains_key(&task)
+                || in_flight.is_some_and(|busy| busy.contains_key(&task))
+            {
+                continue;
+            }
             queue.reconciling.insert(task.clone(), false);
             let router = self.clone();
             workers.spawn(async move {
                 let mut failures = HashSet::new();
-                for scope in scopes {
-                    if let Err(error) = router.recover_task_start(&scope, true).await
+                for (scope, exited) in scopes {
+                    if let Err(error) = router
+                        .recover_task_start(&scope, boot, exited.as_ref())
+                        .await
                         && let Err(error) = router
                             .defer_task_intent(
                                 &scope,
@@ -325,7 +371,7 @@ impl Router {
                 Ok((task, !failures.is_empty()))
             });
         }
-        Ok(workers)
+        Ok(())
     }
 
     async fn read_task_wakes(
