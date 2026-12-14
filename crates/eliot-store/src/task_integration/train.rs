@@ -2,21 +2,6 @@
 //! admission, followers retain their tickets and can withdraw independently.
 use super::*;
 use crate::check_runs::required_result_checks;
-use eliot_core::limits::MAX_TOOL_GROUP_BYTES;
-
-// Reserve the member keys, ticket and five possible 64-hex squash IDs
-// before Git has produced the actual range.
-// The head also supplies the outer candidate/admission and the checked
-// range's IDs and receipts (including room for a retry suffix per check).
-fn member_bytes(candidate: &TaskPublicationCandidate, proof: &Value, head: bool) -> Result<usize> {
-    let source = encode_json(candidate)?.len() + encode_json(proof)?.len();
-    Ok(1024
-        + if head {
-            3 * source + 128 * candidate.check_runs.len()
-        } else {
-            source
-        })
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Train {
@@ -57,56 +42,68 @@ fn ticket_on(conn: &Connection, task: &str) -> Result<i64> {
     )))
 }
 
-impl TaskIntegrationStep {
-    /// Recheck the snapshot once under the writer and freeze that exact input.
-    /// A withdrawn follower leaves the step available for fresh preparation.
-    pub(super) fn prepared_input(
-        &mut self,
-        conn: &Connection,
-        rebuild: &IntegrationRebuildInput,
+impl Store {
+    /// Freeze the Git range and encode it on a committed reader. Only this
+    /// module can construct a prepared input. It never authorizes a send.
+    pub fn prepare_integration_rebuild(
+        &self,
+        id: &str,
+        rebuild: IntegrationRebuildInput,
         members: Vec<(i64, TaskPublicationCandidate, IntegrationRebuildInput)>,
-    ) -> Result<Option<String>> {
-        if members.is_empty() {
-            verify_admission(conn, &self.candidate, &self.transport)?;
-            return encode_json(&self.candidate).map(Some);
-        }
-        let train = Train {
-            merge_test: self.id.clone(),
-            checked: None,
-            members: members
+    ) -> Result<Option<PreparedIntegrationRebuild>> {
+        let _snapshot = self.begin_projection()?;
+        let mut step = self.integration_step(id)?;
+        if step.phase != IntegrationPhase::MergeTestSending
+            || step.rebuild.is_some()
+            || (members.is_empty() && rebuild.base == step.candidate.base)
+            || [&rebuild.base, &rebuild.tree, &rebuild.commit]
                 .into_iter()
-                .map(|(ticket, candidate, squash)| Member {
-                    ticket,
-                    candidate,
-                    squash,
-                })
-                .collect(),
-        };
-        let head = &train.members[0];
-        let tip = &train.members.last().expect("nonempty train").squash;
-        if head.candidate != self.candidate
-            || head.squash.base != rebuild.base
-            || tip.tree != rebuild.tree
-            || tip.commit != rebuild.commit
+                .any(|oid| !core::api::is_git_oid(oid))
+            || [&rebuild.original_patch, &rebuild.rebuilt_patch]
+                .into_iter()
+                .flatten()
+                .any(|id| !core::api::is_git_oid(id))
         {
-            return Err(stale(
-                "Prepared stack differs from the FIFO head or check range",
-            ));
+            return Err(stale("Merge test has no matching prepared tree"));
         }
-        self.candidate.train = Some(train);
-        let input = encode_json(&self.candidate)?;
-        if input.len() > MAX_TOOL_GROUP_BYTES {
-            return Err(stale("Publication group exceeds the writer byte limit"));
+        if !members.is_empty() {
+            let train = Train {
+                merge_test: step.id.clone(),
+                checked: None,
+                members: members
+                    .into_iter()
+                    .map(|(ticket, candidate, squash)| Member {
+                        ticket,
+                        candidate,
+                        squash,
+                    })
+                    .collect(),
+            };
+            let head = &train.members[0];
+            let tip = &train.members.last().expect("nonempty train").squash;
+            if head.candidate != step.candidate
+                || head.squash.base != rebuild.base
+                || tip.tree != rebuild.tree
+                || tip.commit != rebuild.commit
+            {
+                return Err(stale(
+                    "Prepared stack differs from the FIFO head or check range",
+                ));
+            }
+            if !train.current(&self.connection)? {
+                return Ok(None);
+            }
+            train.verify_members(&self.connection, &step.candidate, &step.transport)?;
+            step.candidate.train = Some(train);
         }
-        let train = self.candidate.train.as_ref().expect("prepared train");
-        if !train.current(conn)? {
-            return Ok(None);
-        }
-        let proof = train.verify_members(conn, &self.candidate, &self.transport)?;
-        if input.len() + encode_json(&proof)?.len() > MAX_TOOL_GROUP_BYTES {
-            return Err(stale("Publication evidence exceeds the writer byte limit"));
-        }
-        Ok(Some(input))
+        let input = encode_json(&step.candidate)?;
+        Ok(Some(PreparedIntegrationRebuild {
+            id: step.id,
+            transport: step.transport,
+            head: step.candidate,
+            input,
+            rebuild,
+        }))
     }
 }
 
@@ -260,12 +257,7 @@ impl Store {
              FROM integration_steps WHERE common_dir=?1 AND outcome='train_split'
              AND ?2 BETWEEN json_extract(admissions,'$.first_ticket') AND json_extract(admissions,'$.right_end')",
             params![step.transport.common_dir,ticket], |r| r.get(0)));
-        let proof = verify_admission(conn, head, &step.transport)?;
-        let mut bytes = member_bytes(head, &proof, true)?;
-        if bytes > MAX_TOOL_GROUP_BYTES {
-            // A large singleton still has the ordinary publication path.
-            return Ok((mode, Vec::new()));
-        }
+        verify_admission(conn, head, &step.transport)?;
         let mut members = vec![(ticket, head.clone())];
         let mut statement = db!(conn.prepare_cached(
             "SELECT t.id,t.queue_ticket,t.project_id,t.status,a.status FROM tasks t
@@ -293,8 +285,8 @@ impl Store {
                 Err(e) if e.code == ErrorCode::StaleSubject => break,
                 Err(e) => return Err(e),
             };
-            let proof = match verify_admission(conn, &candidate, &step.transport) {
-                Ok(proof) => proof,
+            match verify_admission(conn, &candidate, &step.transport) {
+                Ok(_) => {}
                 Err(e)
                     if matches!(
                         e.code,
@@ -305,10 +297,7 @@ impl Store {
                 }
                 Err(e) => return Err(e),
             };
-            bytes += member_bytes(&candidate, &proof, false)?;
-            if bytes > MAX_TOOL_GROUP_BYTES
-                || required_result_checks(conn, &task, candidate.workflow_rev)? != checks
-            {
+            if required_result_checks(conn, &task, candidate.workflow_rev)? != checks {
                 break;
             }
             members.push((db!(row.get(1)), candidate));

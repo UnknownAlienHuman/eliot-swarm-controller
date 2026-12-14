@@ -200,9 +200,9 @@ pub use task_attempts::{
     verdict_assignment_unavailable,
 };
 pub use task_integration::{
-    IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
-    TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
+    IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,
+    TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent,
+    TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
     TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{

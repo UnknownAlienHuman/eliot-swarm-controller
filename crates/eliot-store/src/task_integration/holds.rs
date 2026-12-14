@@ -36,10 +36,18 @@ impl Store {
     /// local check. Candidates must be revalidated before writing.
     pub fn held_rebuilds(&self) -> Result<Vec<(String, String, String)>> {
         self.ensure_committed_reads()?;
-        let mut statement = db!(self.connection.prepare_cached(&format!("{HELD_REBUILDS} ORDER BY s.updated_at,s.id")));
-        let rows = db!(statement.query_map([crate::check_runs::CHECK_INTERRUPTED], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        }));
+        let mut statement = db!(self
+            .connection
+            .prepare_cached(&format!("{HELD_REBUILDS} ORDER BY s.updated_at,s.id")));
+        let rows = db!(
+            statement.query_map([crate::check_runs::CHECK_INTERRUPTED], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+        );
         Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
     }
 
@@ -66,15 +74,26 @@ impl Store {
                 return Ok(None);
             }
             let state = load_task_execution_state_on(tx, task)?;
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
+            let transition =
+                reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             reopen_rebuild_tx(tx, id)?;
             let mut step = read_step(tx, id)?;
-            if let Some(head) = step.candidate.train.as_ref().and_then(|t| t.members.first()) {
+            if let Some(head) = step
+                .candidate
+                .train
+                .as_ref()
+                .and_then(|t| t.members.first())
+            {
                 set_publication_result_tx(tx, task, head.ticket, None)?;
             }
             verify_admission(tx, &step.candidate, &step.transport)?;
-            restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, interrupted)?;
+            restore_unsent_rebuild_checks_tx(
+                tx,
+                &rebuild_scope(&step),
+                &step.rebuild_checks,
+                interrupted,
+            )?;
             let event = retry_rebuild_check(tx, &mut step, interrupted, now)?
                 .ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))?;
             if step.candidate.train.is_none() {
@@ -91,7 +110,10 @@ impl Store {
                         | ErrorCode::NotAllowed
                         | ErrorCode::NotFound
                         | ErrorCode::Unsupported
-                ) => Ok(None),
+                ) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }

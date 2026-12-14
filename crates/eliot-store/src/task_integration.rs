@@ -64,6 +64,14 @@ pub struct TaskPublicationCandidate {
     train: Option<Train>,
 }
 
+pub struct PreparedIntegrationRebuild {
+    id: String,
+    transport: FrozenGitFetch,
+    head: TaskPublicationCandidate,
+    input: String,
+    rebuild: IntegrationRebuildInput,
+}
+
 pub struct TaskIntegrationStep {
     pub id: String,
     pub phase: IntegrationPhase,
@@ -539,30 +547,37 @@ impl Store {
     /// Bind the prepared tree and every required CheckRun before checking it.
     pub fn record_integration_rebuild(
         &mut self,
-        id: &str,
-        rebuild: IntegrationRebuildInput,
-        members: Vec<(i64, TaskPublicationCandidate, IntegrationRebuildInput)>,
+        prepared: PreparedIntegrationRebuild,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
+        let PreparedIntegrationRebuild {
+            id,
+            transport,
+            mut head,
+            input,
+            rebuild,
+        } = prepared;
+        let train = head.train.take();
+        let id = id.as_str();
         self.task_write(|tx| {
-            let mut step = read_step(tx, id)?;
+            let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::MergeTestSending
                 || step.rebuild.is_some()
-                || (members.is_empty() && rebuild.base == step.candidate.base)
-                || [&rebuild.base, &rebuild.tree, &rebuild.commit]
-                    .into_iter().any(|oid| !core::api::is_git_oid(oid))
-                || [&rebuild.original_patch, &rebuild.rebuilt_patch].into_iter()
-                    .flatten().any(|id| !core::api::is_git_oid(id))
+                || step.candidate != head
+                || step.transport != transport
             {
-                return Err(stale("Merge test has no matching prepared tree"));
+                return Err(stale("Merge test changed after preparation"));
             }
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
-            let Some(input) = step.prepared_input(tx, &rebuild, members)? else {
+            // Binding the range admits no sender. Recheck the exact sources
+            // here, then require full live evidence at check and send admission.
+            if let Some(train) = &train && !train.current(tx)? {
                 return Ok(Vec::new());
-            };
+            }
+            verify_admission(tx, &head, &transport)?;
             let scope = rebuild_scope(&step);
             let workflow_rev = step.candidate.workflow_rev;
             let subject = rebuild_check_subject(&scope, &rebuild, workflow_rev);
@@ -672,9 +687,14 @@ impl Store {
 
     pub fn approved_merge_repositories(&self, task: Option<&str>) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
-        let filter = if task.is_some() { "AND s.task_id=?1" } else { "" };
+        let filter = if task.is_some() {
+            "AND s.task_id=?1"
+        } else {
+            ""
+        };
         let mut statement = db!(self.connection.prepare_cached(&format!(
-            "{} {filter} GROUP BY s.common_dir", Self::APPROVED_MERGE
+            "{} {filter} GROUP BY s.common_dir",
+            Self::APPROVED_MERGE
         )));
         let rows = db!(statement.query_map(rusqlite::params_from_iter(task), |row| row.get(1)));
         Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
@@ -690,11 +710,17 @@ impl Store {
             let mut statement = db!(tx.prepare_cached(&format!(
                 "UPDATE integration_steps SET outcome=NULL WHERE id=(
                     SELECT id FROM ({} AND s.common_dir=?1 ORDER BY s.updated_at,s.id LIMIT 1)
-                 ) RETURNING id,common_dir", Self::APPROVED_MERGE
+                 ) RETURNING id,common_dir",
+                Self::APPROVED_MERGE
             )));
-            Ok(db!(statement.query_row([repository], |row| {
-                Ok(TaskPublicationWork::Step { id: row.get(0)?, common_dir: row.get(1)? })
-            }).optional()))
+            Ok(db!(statement
+                .query_row([repository], |row| {
+                    Ok(TaskPublicationWork::Step {
+                        id: row.get(0)?,
+                        common_dir: row.get(1)?,
+                    })
+                })
+                .optional()))
         })
     }
 

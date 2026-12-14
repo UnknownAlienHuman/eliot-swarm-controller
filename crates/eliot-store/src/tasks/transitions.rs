@@ -128,16 +128,26 @@ impl Store {
     }
 
     pub fn release_expired_integration_review_reservation(
-        &mut self, task: &str, now: i64,
+        &mut self,
+        task: &str,
+        now: i64,
     ) -> Result<Option<Event>> {
         self.task_write(|tx| {
             if !rebased_review_deadline(tx, task)?.is_some_and(|deadline| deadline <= now) {
                 return Ok(None);
             }
-            db!(tx.execute("UPDATE tasks SET queue_ticket=0,updated_at=?2 WHERE id=?1", params![task, now]));
+            db!(tx.execute(
+                "UPDATE tasks SET queue_ticket=0,updated_at=?2 WHERE id=?1",
+                params![task, now]
+            ));
             insert_task_event(
-                tx, now, "task.review_reservation_expired", task, json!({"task_id":task}),
-            ).map(Some)
+                tx,
+                now,
+                "task.review_reservation_expired",
+                task,
+                json!({"task_id":task}),
+            )
+            .map(Some)
         })
     }
 
