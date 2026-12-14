@@ -1292,6 +1292,7 @@ impl WorkspaceManager {
     pub(crate) async fn reclaim_terminal_scratch(
         &self,
         preparation: &WorkspacePreparation,
+        on_reclaim: impl Fn(),
     ) -> Result<Option<u64>> {
         use crate::platform::script_file::{CleanupTree, Directory};
 
@@ -1407,6 +1408,9 @@ impl WorkspaceManager {
             })?;
             match removed {
                 Ok(bytes) => {
+                    if bytes > 0 {
+                        on_reclaim();
+                    }
                     let item = eliot_core::api::CleanupWorktreeCache {
                         owner: scope.clone(),
                         worktree: policy.redact_bounded(&preparation.worktree_path, 4096),
@@ -1430,6 +1434,7 @@ impl WorkspaceManager {
     pub(crate) async fn reclaim_terminal_scratch(
         &self,
         _preparation: &WorkspacePreparation,
+        _on_reclaim: impl Fn(),
     ) -> Result<Option<u64>> {
         Ok(None)
     }

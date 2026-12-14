@@ -685,7 +685,7 @@ impl Router {
         match self
             .inner
             .workspaces
-            .reclaim_terminal_scratch(&workspace)
+            .reclaim_terminal_scratch(&workspace, || self.signal_launch_wake())
             .await
         {
             Ok(Some(_)) => {

@@ -304,7 +304,6 @@ impl Store {
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
             clear_custody_namespace(tx, agent_num, generation).map_err(sql_error!())?;
-            capacity::release_unstarted_tx(tx, agent_num, generation, id)?;
         }
         if state == CommandState::Applied
             && record.command.verb == "send"
@@ -417,6 +416,7 @@ impl Store {
             &mut events,
         )?;
         if start_not_spawned && let (Some(agent), Some(generation)) = (target, generation) {
+            capacity::release_unstarted_tx(tx, agent, generation, id, now, &mut events)?;
             events.extend(super::failed_custody::record_failed_exit(
                 tx,
                 agent,
@@ -1199,6 +1199,8 @@ fn release_settle_capacity(
             target.ok_or_else(|| Error::new(ErrorCode::Internal, "launch has no Agent"))?,
             1,
             id,
+            now,
+            events,
         )?;
     } else if unstarted_resume_failure {
         cancel_unstarted_resume_input_tx(
@@ -1243,7 +1245,7 @@ fn release_settle_capacity(
         } else {
             command_generation
         };
-        capacity::release_unstarted_tx(tx, agent, capacity_generation, id)?;
+        capacity::release_unstarted_tx(tx, agent, capacity_generation, id, now, events)?;
     }
     Ok(())
 }
@@ -1540,15 +1542,14 @@ pub(super) fn cancel_unstarted_resume_input_tx(
         now,
         events,
     )?;
-    capacity::release_unstarted_tx(tx, agent_num, next_generation, command_id).and_then(|()| {
-        if let Some((current, restored)) = workspace_restore {
-            workspace::persist_workspace(tx, &current, &restored)?;
-            events.push(workspace::workspace_event(tx, &restored, now)?);
-            Ok(Some(restored))
-        } else {
-            Ok(None)
-        }
-    })
+    capacity::release_unstarted_tx(tx, agent_num, next_generation, command_id, now, events)?;
+    if let Some((current, restored)) = workspace_restore {
+        workspace::persist_workspace(tx, &current, &restored)?;
+        events.push(workspace::workspace_event(tx, &restored, now)?);
+        Ok(Some(restored))
+    } else {
+        Ok(None)
+    }
 }
 
 fn cancel_resume_linked_input_tx(

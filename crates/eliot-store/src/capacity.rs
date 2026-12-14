@@ -1278,13 +1278,11 @@ impl Store {
                     now,
                 )?;
                 let custody = if orphan_possible { "degraded" } else { "exact" };
-                events.push(insert_daemon_event(
+                events.push(generation_release_event_tx(
                     &tx,
                     now,
-                    "capacity.released",
-                    "source",
-                    Some(agent_num),
-                    Some(generation),
+                    agent_num,
+                    generation,
                     json!({
                         "reason": "restart_custody_closed",
                         "evidence": evidence,
@@ -1421,6 +1419,41 @@ pub(super) fn reserve_tx(
     }))
 }
 
+// Admission and release must agree even for Lost Attempts with no native work.
+macro_rules! occupied_attempt {
+    () => {
+        "status IN ('starting','running','stopping','lost')
+         AND NOT (budget_charge='released' AND native_work='confirmed_absent')"
+    };
+}
+
+pub(super) fn attempt_account_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<String>> {
+    tx.prepare_cached(concat!(
+        "SELECT json_extract(route_binding_json,'$.account_id') FROM task_attempts
+         WHERE attempt_id=?1 AND ",
+        occupied_attempt!()
+    ))
+    .map_err(sql_error!())?
+    .query_row([id], |row| row.get(0))
+    .optional()
+    .map_err(sql_error!())
+}
+
+pub(super) fn released_attempt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    before: Option<String>,
+    now: i64,
+) -> Result<Option<Event>> {
+    let Some(account) = before else {
+        return Ok(None);
+    };
+    if attempt_account_tx(tx, id)?.is_some() {
+        return Ok(None);
+    }
+    account_release_tx(tx, &account, now).map(Some)
+}
+
 /// Reservations, process-only generations and Attempts are disjoint. A linked
 /// replacement can discount only its exact reservation. Its process witnesses
 /// still match that reservation and must not put it back in the count.
@@ -1448,7 +1481,7 @@ pub(super) fn require_account_room(
     // Keep the Account on the outer loop. In binary order '#'..'$' spans
     // exactly one Agent's owner prefix, including all retained generations.
     let mut statement = conn
-        .prepare_cached(
+        .prepare_cached(concat!(
             "WITH reservations AS NOT MATERIALIZED (
                  SELECT id, capacity_generation AS generation FROM agents
                  WHERE routing_account = :account AND capacity_generation IS NOT NULL
@@ -1462,8 +1495,7 @@ pub(super) fn require_account_room(
              ), attempts AS NOT MATERIALIZED (
                  SELECT attempt_id FROM task_attempts
                  WHERE json_extract(route_binding_json,'$.account_id') = :account
-                   AND status IN ('starting','running','stopping','lost')
-                   AND NOT (budget_charge='released' AND native_work='confirmed_absent')
+                   AND ", occupied_attempt!(), "
              )
              SELECT CASE
                  WHEN :agent IS NOT NULL AND EXISTS (
@@ -1481,7 +1513,7 @@ pub(super) fn require_account_room(
                      LIMIT :allowance
                  )) < :allowance
              END",
-        )
+        ))
         .map_err(sql_error!())?;
     let room: bool = statement
         .query_row(
@@ -1646,11 +1678,97 @@ pub(super) fn release_unstarted_tx(
     agent: i64,
     generation: i64,
     command_id: &str,
+    now: i64,
+    events: &mut Vec<Event>,
 ) -> Result<()> {
-    if has_other_start_claim_tx(tx, agent, generation, command_id)? {
-        return Ok(());
+    if !has_other_start_claim_tx(tx, agent, generation, command_id)?
+        && release_tx(tx, agent, generation)?
+    {
+        events.extend(released_agent_slot_tx(tx, agent, generation, now)?);
     }
-    release_tx(tx, agent, generation)
+    Ok(())
+}
+
+// A generation counts once while either its reservation or any live process
+// remains. Only the writer removing the last witness announces the free slot.
+pub(super) fn released_agent_slot_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    now: i64,
+) -> Result<Option<Event>> {
+    let account: Option<String> = tx
+        .query_row(
+            "SELECT routing_account FROM agents WHERE id=?1 AND routing_account IS NOT NULL
+           AND capacity_generation IS NOT ?2 AND NOT EXISTS (
+               SELECT 1 FROM processes WHERE owner=?3 AND state IN ('running','unknown'))",
+            params![
+                agent,
+                generation,
+                format!("agent:{}#{generation}", format_agent_id(agent))
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    account
+        .as_deref()
+        .map(|id| account_release_tx(tx, id, now))
+        .transpose()
+}
+
+// An Account wake alone is not a custody proof. Do not bind it to the
+// Agent/generation index used by restart recovery.
+fn account_release_tx(tx: &Transaction<'_>, account: &str, now: i64) -> Result<Event> {
+    insert_daemon_event(
+        tx,
+        now,
+        "capacity.released",
+        "source",
+        None,
+        None,
+        json!({"account_id":account}),
+    )
+}
+
+// Tree deletion has already ruled out live processes. Capture any retained
+// reservations before the selected Agents and their events are pruned.
+pub(super) fn deleted_account_releases_tx(tx: &Transaction<'_>, now: i64) -> Result<Vec<Event>> {
+    let mut query = tx.prepare(
+        "SELECT DISTINCT routing_account FROM agents WHERE id IN (SELECT id FROM deleted_agents)
+         AND capacity_generation IS NOT NULL AND routing_account IS NOT NULL"
+    ).map_err(sql_error!())?;
+    query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sql_error!())?
+        .map(|account| account_release_tx(tx, &account.map_err(sql_error!())?, now))
+        .collect()
+}
+
+pub(super) fn generation_release_event_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    agent: i64,
+    generation: i64,
+    mut data: Value,
+) -> Result<Event> {
+    let account: Option<String> = tx
+        .query_row(
+            "SELECT routing_account FROM agents WHERE id=?1",
+            [agent],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    data["account_id"] = json!(account);
+    insert_daemon_event(
+        tx,
+        now,
+        "capacity.released",
+        "source",
+        Some(agent),
+        Some(generation),
+        data,
+    )
 }
 
 /// Transfer an old generation's slot to an already-admitted resume, or release
@@ -1665,14 +1783,12 @@ pub(super) fn release_proven_generation_tx(
     }
     if pending_resume_tx(tx, agent, generation)? {
         let Some(next_generation) = generation.checked_add(1) else {
-            release_tx(tx, agent, generation)?;
-            return Ok(true);
+            return release_tx(tx, agent, generation);
         };
         set_reservation_generation_tx(tx, agent, Some(generation), next_generation)?;
         return Ok(false);
     }
-    release_tx(tx, agent, generation)?;
-    Ok(true)
+    release_tx(tx, agent, generation)
 }
 
 pub(super) fn release_owned_exit_tx(
@@ -1727,13 +1843,11 @@ pub(super) fn release_owned_exit_event_tx(
     } else {
         ("degraded", true)
     };
-    let event = insert_daemon_event(
+    let event = generation_release_event_tx(
         tx,
         now,
-        "capacity.released",
-        "source",
-        Some(agent),
-        Some(generation),
+        agent,
+        generation,
         json!({
             "reason": reason,
             "custody": custody,
@@ -2053,7 +2167,6 @@ fn set_reservation_generation_tx(
     Ok(())
 }
 
-fn release_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
-    release_capacity_generation(tx, agent, generation).map_err(sql_error!())?;
-    Ok(())
+fn release_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
+    Ok(release_capacity_generation(tx, agent, generation).map_err(sql_error!())? != 0)
 }

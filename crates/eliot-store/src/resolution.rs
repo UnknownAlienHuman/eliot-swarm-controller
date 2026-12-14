@@ -816,7 +816,14 @@ impl Store {
             super::context::settle_send_claims_tx(&tx, &record, state, now, &mut events)?;
         }
         if workspace_launch && let Some(agent_num) = record.target {
-            super::capacity::release_unstarted_tx(&tx, agent_num, 1, &request.command_id)?;
+            super::capacity::release_unstarted_tx(
+                &tx,
+                agent_num,
+                1,
+                &request.command_id,
+                now,
+                &mut events,
+            )?;
             super::lifecycle::apply_settle_agent_transition(
                 &tx,
                 &record,

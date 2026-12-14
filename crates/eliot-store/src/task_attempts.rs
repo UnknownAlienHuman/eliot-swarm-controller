@@ -133,14 +133,15 @@ fn settle_noncurrent_remote_attempt_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     now: i64,
-) -> Result<()> {
+) -> Result<Option<Event>> {
+    let before = capacity::attempt_account_tx(tx, &scope.attempt_id)?;
     db!(tx.execute(
         "UPDATE task_attempts SET status='stopped',native_work='observed',
             budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,updated_at=?4
          WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND status IN ('starting','running','stopping','lost')",
         params![scope.task,scope.r#gen,scope.attempt_id,now],
     ));
-    Ok(())
+    capacity::released_attempt_tx(tx, &scope.attempt_id, before, now)
 }
 pub use infra::TaskInfraProbe;
 pub use remote::{RemoteProviderStateClass, TaskRemoteImportBinding, TaskRemoteRuntime};
@@ -2675,6 +2676,7 @@ pub(super) mod runtime {
                 CommandState::Unknown,
                 now,
             )? {
+                let before = capacity::attempt_account_tx(tx, &scope.attempt_id)?;
                 tx.execute(
                     "UPDATE task_attempts SET native_work=CASE
                          WHEN native_work='observed' THEN native_work ELSE ?4 END,updated_at=?5
@@ -2701,9 +2703,16 @@ pub(super) mod runtime {
                         "operation_id": scope.op_id,
                     }),
                 )?;
+                let mut events = vec![event];
+                events.extend(capacity::released_attempt_tx(
+                    tx,
+                    &scope.attempt_id,
+                    before,
+                    now,
+                )?);
                 return Ok(Change {
                     value: true,
-                    events: vec![event],
+                    events,
                 });
             }
             Ok(Change::without_events(false))
@@ -6647,7 +6656,12 @@ pub(crate) fn persist_task_execution_transition_tx(
             now,
         )?;
     }
-    if let Some(attempt) = &transition.state.current_attempt {
+    let attempt = transition.state.current_attempt.as_ref();
+    let before = attempt
+        .map(|a| capacity::attempt_account_tx(tx, &a.id))
+        .transpose()?
+        .flatten();
+    if let Some(attempt) = attempt {
         // A replacement planned Start reuses this Attempt. Its original route
         // and deadline stay here, and its prepared checkout stays in custody.
         let route_binding = encode_json(&attempt.route_binding)?;
@@ -6755,6 +6769,9 @@ pub(crate) fn persist_task_execution_transition_tx(
         })
         .collect::<Result<_>>()?;
     events.extend(manager_failed);
+    if let Some(attempt) = attempt {
+        events.extend(capacity::released_attempt_tx(tx, &attempt.id, before, now)?);
+    }
     Ok(events)
 }
 

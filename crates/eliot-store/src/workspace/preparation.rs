@@ -621,6 +621,8 @@ pub(crate) fn settle_preparation_command(
                 parse_agent_id(&agent.id)?,
                 workspace.target_generation,
                 &command.command.id,
+                now,
+                events,
             )?;
         }
         if command.command.verb == "launch" {

@@ -1064,7 +1064,7 @@ impl Router {
                     )?;
                     self.publish_locked(&closed);
                 }
-                store.inspect_agent_delete(id, agent, None, now_ms())
+                self.inspect_agent_delete_locked(&mut store, id, agent, None)
             };
             match inspected {
                 Ok(_) => break,

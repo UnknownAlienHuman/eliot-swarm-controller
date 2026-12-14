@@ -305,7 +305,7 @@ pub(super) fn cancel_unstarted_switch_launch(
             return Ok(false);
         }
         cancel_pending_command_tx(tx, target_num, 0, &launch.id, reason, now, events)?;
-        capacity::release_unstarted_tx(tx, target_num, 1, &launch.id)?;
+        capacity::release_unstarted_tx(tx, target_num, 1, &launch.id, now, events)?;
         fail_unstarted_launch_tx(tx, target_num, &launch.id, now, events)?;
     }
     Ok(true)
@@ -522,7 +522,7 @@ fn release_tx(
             events,
         )?;
         if child.verb == "launch" {
-            capacity::release_unstarted_tx(tx, agent, 1, &child.id)?;
+            capacity::release_unstarted_tx(tx, agent, 1, &child.id, now, events)?;
             fail_unstarted_launch_tx(tx, agent, &child.id, now, events)?;
         }
     }

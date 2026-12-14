@@ -760,8 +760,7 @@ impl Router {
         let agent = required_text(&params, "agent")?;
         let deadline = tokio::time::Instant::now() + PROBE_CLEANUP_WAIT;
         loop {
-            // Inspection commits no effects. Wait for source/process custody
-            // to drain before reserving the one real deletion.
+            // Wait for source/process custody to drain before reserving deletion.
             let inspected = {
                 let mut store = self.inner.store.lock().await;
                 store
@@ -788,7 +787,7 @@ impl Router {
                             )?;
                             self.publish_locked(&closed);
                         }
-                        store.inspect_agent_delete(id, agent, None, now_ms())
+                        self.inspect_agent_delete_locked(&mut store, id, agent, None)
                     })
             };
             match inspected {

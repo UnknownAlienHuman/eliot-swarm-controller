@@ -326,7 +326,7 @@ pub(super) fn record_failed_exit(
     if inserted == 0 {
         return Ok(Vec::new());
     }
-    processes::close_failed_custody_processes(
+    let closed = processes::close_failed_custody_processes(
         tx,
         processes::OwnerProcessExit {
             owner: &format!("agent:{}#{generation}", format_agent_id(agent)),
@@ -344,14 +344,18 @@ pub(super) fn record_failed_exit(
         Some(generation),
         json!({"basis":basis,"reason":reason}),
     )?];
+    // Check for a process-only slot before a possible reservation transfer.
+    if closed != 0 {
+        events.extend(capacity::released_agent_slot_tx(
+            tx, agent, generation, now,
+        )?);
+    }
     if capacity::release_proven_generation_tx(tx, agent, generation)? {
-        events.push(insert_daemon_event(
+        events.push(capacity::generation_release_event_tx(
             tx,
             now,
-            "capacity.released",
-            "source",
-            Some(agent),
-            Some(generation),
+            agent,
+            generation,
             json!({"reason":"failed_custody_resolved","basis":basis}),
         )?);
     }

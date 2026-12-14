@@ -3,6 +3,19 @@ use super::*;
 use eliot_core::ErrorCode;
 
 impl Router {
+    pub(in crate::router) fn inspect_agent_delete_locked(
+        &self,
+        store: &mut eliot_store::Store,
+        id: &str,
+        agent: &str,
+        generation: Option<i64>,
+    ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
+        // An interrupted deletion may finish during inspection.
+        let change = store.inspect_agent_delete(id, agent, generation, now_ms())?;
+        self.publish_locked(&change.events);
+        Ok(change.value)
+    }
+
     pub(in crate::router) async fn agent_delete(
         &self,
         params: RpcParams<'_, AgentDeleteRequest>,
@@ -12,12 +25,15 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
 
-        let (replay, agents) = self.inner.store.lock().await.inspect_agent_delete(
-            &request.id,
-            &request.agent,
-            request.native_subtree_generation,
-            now_ms(),
-        )?;
+        let (replay, agents) = {
+            let mut store = self.inner.store.lock().await;
+            self.inspect_agent_delete_locked(
+                &mut store,
+                &request.id,
+                &request.agent,
+                request.native_subtree_generation,
+            )?
+        };
         if let Some(replay) = replay {
             return cleanup_reply(replay);
         }
@@ -53,12 +69,15 @@ impl Router {
                         .map_err(|error| error.with_code(ErrorCode::Unknown))?;
                     require_agent_delete_cleanup(&plan, &response)?;
                 }
-                router.inner.store.lock().await.finish_agent_delete(
+                let mut store = router.inner.store.lock().await;
+                let change = store.finish_agent_delete(
                     &request.id,
                     &request.agent,
                     request.native_subtree_generation,
                     now_ms(),
-                )
+                )?;
+                router.publish_locked(&change.events);
+                Ok(change.value)
             }
             .await;
             if let Err(error) = &result

@@ -85,7 +85,7 @@ pub(super) async fn run_project_operations(
             }
             received = events.recv() => match received {
                 Ok(event) => {
-                    drain_requested = releases_launch(&router, &event).await;
+                    drain_requested = releases_launch(&event);
                     bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
                         logging::record(
@@ -167,42 +167,11 @@ pub(super) async fn run_project_operations(
     result
 }
 
-async fn releases_launch(router: &Router, event: &eliot_core::Event) -> bool {
-    match event.kind.as_str() {
-        "capacity.released"
-        | "provider.hold_cleared"
-        | "project.transferred"
-        | "task.route_qualified" => true,
-        // An unstarted launch or resume can release its reservation without a process exit.
-        "command.failed" | "command.rejected" | "command.cancelled" | "command.resolved"
-            if event.agent.is_some() =>
-        {
-            match event.data["command_id"].as_str() {
-                Some(id) => router.may_release_start_reservation(id).await,
-                None => false,
-            }
-        }
-        // Task attempts occupy the same Account slots as Agent generations.
-        "task.stop_confirmed"
-        | "task.launch_failed"
-        | "task.provider_hold"
-        | "task.route_wait"
-        | "task.remote_terminal"
-        | "task.custody_reaped"
-        | "task.cancelled" => true,
-        // Cleanup also publishes dry runs and directory measurements.
-        "cleanup.automatic" => {
-            event.data["reclaimed_bytes"]
-                .as_u64()
-                .is_some_and(|n| n > 0)
-                || event.data["items"].as_array().is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item["outcome"] == "removed" && item["reason"] != "already_absent"
-                    })
-                })
-        }
-        _ => false,
-    }
+fn releases_launch(event: &eliot_core::Event) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "capacity.released" | "provider.hold_cleared" | "project.transferred"
+    )
 }
 
 async fn reconcile_project_configuration(

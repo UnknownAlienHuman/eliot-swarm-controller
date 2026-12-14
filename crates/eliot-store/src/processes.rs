@@ -113,6 +113,7 @@ impl Store {
         let source = require_process_source(&tx, agent_num, generation, scope)?;
         let mut events = Vec::new();
         let mut changed = false;
+        let mut exited = false;
         for record in records {
             let start_time = validate_process_identity(&record.identity)?;
             let old = prior_process_record(&tx, record, start_time, &expected_owner)?;
@@ -153,6 +154,10 @@ impl Store {
                 ],
             ));
             changed = true;
+            exited |= next.state == ProcessState::Exited
+                && old
+                    .as_ref()
+                    .is_some_and(|prior| prior.state != ProcessState::Exited);
             // An enumerated descendant (`child`) is a registry row only; heavy
             // descendants surface as `activity.heavy`. Plugin, harness and
             // workspace-runner rows get lifecycle events; a child promoted to
@@ -206,6 +211,10 @@ impl Store {
         }
         if matches!(scope, ProcessSourceKind::Workspace) {
             close_finished_workspace_process_source(&tx, agent_num, generation, now, &mut events)?;
+        } else if exited {
+            events.extend(capacity::released_agent_slot_tx(
+                &tx, agent_num, generation, now,
+            )?);
         }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)

@@ -360,18 +360,6 @@ impl Router {
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned()))
     }
 
-    pub(crate) async fn may_release_start_reservation(&self, id: &str) -> bool {
-        let id = id.to_owned();
-        match self
-            .read_snapshot(move |store| store.get_command(&id))
-            .await
-        {
-            Ok(Some(command)) => is_start_verb(&command.verb),
-            // If the command cannot be read, conservatively recheck capacity.
-            Ok(None) | Err(_) => true,
-        }
-    }
-
     pub(crate) async fn drain_launch_accounts(&self) -> Result<()> {
         use futures_util::{StreamExt, stream};
         let accounts = self
@@ -570,8 +558,6 @@ impl Router {
                 ErrorCode::AuthRequired | ErrorCode::ProviderRouteWithheld => {
                     ("automatic", "provider.hold_cleared")
                 }
-                ErrorCode::InsufficientDiskSpace => ("automatic", "cleanup.automatic"),
-                ErrorCode::ModelUnavailable => ("automatic", "task.route_qualified"),
                 _ => ("automatic", "launch_wake"),
             };
             LaunchWaitReason {

@@ -234,10 +234,7 @@ impl Router {
                     Some(error),
                 );
             }
-            // Only the automatic sweep publishes cleanup.automatic for this page.
-            if !matches!(mode, CleanupApplyMode::Automatic)
-                && matches!(removal, Ok(CleanupRemoval::Removed(_)))
-            {
+            if matches!(removal, Ok(CleanupRemoval::Removed(_))) {
                 self.signal_launch_wake();
             }
             let outcome = match removal {

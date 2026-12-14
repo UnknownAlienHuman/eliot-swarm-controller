@@ -254,6 +254,9 @@ impl Router {
         let (record, event) = store.finish_route_qualification(request, task_id, record)?;
         if let Some(event) = event {
             self.publish_locked(&[event]);
+            if record.refusal.is_none() {
+                self.signal_launch_wake();
+            }
         }
         Ok(record)
     }

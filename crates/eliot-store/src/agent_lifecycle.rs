@@ -399,6 +399,8 @@ struct AgentDeleteBinding {
     cleanup: cleanup::AgentDeleteCleanup,
 }
 
+type DeleteInspection = Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
+
 impl Store {
     /// Read and preflight a tree before the manager plans external cleanup.
     /// A retry can only settle from the original reservation. It never plans
@@ -409,7 +411,7 @@ impl Store {
         agent: &str,
         native_subtree_generation: Option<i64>,
         now: i64,
-    ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
+    ) -> Result<DeleteInspection> {
         self.inspect_or_finish_agent_delete(id, agent, native_subtree_generation, now, true)
     }
 
@@ -422,7 +424,7 @@ impl Store {
         native_subtree_generation: Option<i64>,
         now: i64,
         allow_inspection: bool,
-    ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
+    ) -> Result<DeleteInspection> {
         self.ensure_committed_reads()?;
         let payload = agent_delete_payload(agent, native_subtree_generation);
         let digest = canonical::digest(&payload)?;
@@ -430,7 +432,7 @@ impl Store {
         let preflight =
             match replay_cleanup_write(&self.connection, "owner", id, "agent.delete", &digest)? {
                 Some(AgentDeleteReceipt::Completed(result)) => {
-                    return Ok((Some(result), Vec::new()));
+                    return Ok(Change::without_events((Some(result), Vec::new())));
                 }
                 Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
                 Some(AgentDeleteReceipt::Pending(_)) => false,
@@ -453,10 +455,13 @@ impl Store {
                         binding,
                         now,
                     )?;
-                    return Ok((Some(result), Vec::new()));
+                    return Ok(Change {
+                        value: (Some(result.value), Vec::new()),
+                        events: result.events,
+                    });
                 }
                 Some(AgentDeleteReceipt::Completed(result)) => {
-                    return Ok((Some(result), Vec::new()));
+                    return Ok(Change::without_events((Some(result), Vec::new())));
                 }
                 Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
                 None if !preflight => return Err(cleanup::unproven_agent_delete()),
@@ -477,7 +482,7 @@ impl Store {
             }
             prepare_delete_tree_tx(&tx, &members)?;
             tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
-            Ok((None, current))
+            Ok(Change::without_events((None, current)))
         })();
         self.fault_on_persistence_error(&outcome);
         if outcome.is_err() && !self.connection.is_autocommit() {
@@ -621,10 +626,13 @@ impl Store {
         agent: &str,
         native_subtree_generation: Option<i64>,
         now: i64,
-    ) -> Result<AgentTreeResponse> {
-        self.inspect_or_finish_agent_delete(id, agent, native_subtree_generation, now, false)?
-            .0
-            .ok_or_else(cleanup::unproven_agent_delete)
+    ) -> Result<Change<AgentTreeResponse>> {
+        let change =
+            self.inspect_or_finish_agent_delete(id, agent, native_subtree_generation, now, false)?;
+        Ok(Change {
+            value: change.value.0.ok_or_else(cleanup::unproven_agent_delete)?,
+            events: change.events,
+        })
     }
 
     fn finish_agent_delete_tx(
@@ -635,7 +643,7 @@ impl Store {
         digest: &[u8],
         pending: Value,
         now: i64,
-    ) -> Result<AgentTreeResponse> {
+    ) -> Result<Change<AgentTreeResponse>> {
         // A legacy pending marker has no binding and cannot authorize deletion.
         let binding: AgentDeleteBinding = serde::Deserialize::deserialize(&pending)
             .map_err(|_| cleanup::unproven_agent_delete())?;
@@ -651,7 +659,7 @@ impl Store {
         if binding.tree != agent_delete_tree(&current)? {
             return Err(cleanup::unproven_agent_delete());
         }
-        delete_tree_tx(&tx, &members, &current, now)?;
+        let events = delete_tree_tx(&tx, &members, &current, now)?;
         let result = AgentTreeResponse {
             agent: agent.to_owned(),
             affected: members.len(),
@@ -683,7 +691,10 @@ impl Store {
             }
             return Err(delete_sql_error(error, sql_site!("COMMIT")));
         }
-        Ok(result)
+        Ok(Change {
+            value: result,
+            events,
+        })
     }
 
     /// Retain a definite cleanup refusal while leaving the Agent tree intact.
@@ -1072,8 +1083,9 @@ fn delete_tree_tx(
     members: &[i64],
     current: &[Agent],
     now: i64,
-) -> Result<()> {
+) -> Result<Vec<Event>> {
     let ids = prepare_delete_tree_tx(tx, members)?;
+    let events = capacity::deleted_account_releases_tx(tx, now)?;
     switch::release_deleted_checkout_owners_tx(tx, current)?;
     for agent in members {
         // Delete prunes the tree's history in this transaction.
@@ -1154,7 +1166,7 @@ fn delete_tree_tx(
     delete_db!(clear_deleted_agent_links(tx));
     delete_db!(delete_selected_agents(tx));
     delete_db!(tx.execute_batch("DELETE FROM deleted_commands; DELETE FROM deleted_agents;"));
-    Ok(())
+    Ok(events)
 }
 
 impl Store {

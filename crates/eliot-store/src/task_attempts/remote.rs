@@ -605,7 +605,7 @@ impl Store {
             {
                 events.extend(apply_remote_terminal_task_tx(tx, &state, &runtime, state_class, now)?);
             } else {
-                settle_noncurrent_remote_attempt_tx(tx, scope, now)?;
+                events.extend(settle_noncurrent_remote_attempt_tx(tx, scope, now)?);
             }
             if runtime.orphan {
                 super::super::coordination::sync_owner_wait_tx(
