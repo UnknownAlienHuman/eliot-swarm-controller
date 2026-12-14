@@ -75,9 +75,9 @@ The `merge_test` journal stores the rebuilt base, tree, commit, patch IDs and re
 
 Выбор события после rebase и переход Task выполняются одной Store-транзакцией: если push ещё не начинался и текущие pending содержат cancel/edit/owner_stop, применяется step_cancelled; только иначе — step_rebased. Проверка pending до транзакции недостаточна. Завершённый локальный merge_test остаётся done, даже если Task получает step_cancelled. После sending публикации сначала устанавливается её исход, и уже он определяет продолжение. При успешном push сохраняются done и фактический `merged_oid`; pending cancel подавляет создание follow-up из pending edit. Содержимое и admission pending edit задаёт [контракт отложенной правки](automata.md#отложенная-правка-определения); здесь оно не дублируется. То же правило cancel действует для `step_empty_squash`.
 
-FIFO упорядочивает готовые queued по Task.queue_ticket. Review сохраняет ticket до первого review_ttl, но пропускается при выборе головы и пакета. Уход в held, edit, reject, cancel или истечение резерва снимает ticket. После освобождения слота worker сразу перечитывает голову, в том числе после устаревшего сигнала или ошибки. Если Store подтвердил ожидание remote у той же головы, следующая попытка остаётся на штатной сверке. Периодическая выборка охватывает все репозитории и все наступившие сроки сверки origin.
+FIFO упорядочивает готовые queued по Task.queue_ticket. Review сохраняет ticket до вердикта, но пропускается при выборе головы и пакета. Уход в held, edit, reject или cancel снимает ticket. После освобождения слота worker сразу перечитывает голову, в том числе после устаревшего сигнала или ошибки. Если Store подтвердил ожидание remote у той же головы, следующая попытка остаётся на штатной сверке. Периодическая выборка охватывает все репозитории и все ожидающие сверки origin.
 
-Если workflow новее Candidate, интегратор автоматически перепроверяет голову FIFO. Store сохраняет ticket, автора и диапазон, закрепляет новую ревизию и заново определяет обязательные проверки. При подтверждённом чистом сканировании того же диапазона Store сохраняет ID прошедших CheckRun этого результата с прежними командой, сроком, Gate, требованиями к доказательству, эксклюзивным ресурсом и лимитом вывода. Только недостающие проверки получают новые ID.
+Если workflow новее Candidate, интегратор автоматически перепроверяет голову FIFO. Store сохраняет ticket, автора и диапазон, закрепляет новую ревизию и заново определяет обязательные проверки. При подтверждённом чистом сканировании того же диапазона Store сохраняет ID прошедших CheckRun этого результата с прежними командой, Gate, требованиями к доказательству, эксклюзивным ресурсом и лимитом вывода. Только недостающие проверки получают новые ID.
 
 Принятый Verdict сохраняется только при том же предмете и неизменных `review` и `gate.accept_review`. Если все доказательства уже есть, Store сразу возвращает Task в queued либо направляет её на требуемое ревью в той же транзакции. Неотправленный Step сначала закрывается, а разрешённая отправка требует сверки исхода. Допуск каждого участника проверяется снова перед отправкой.
 
@@ -122,8 +122,8 @@ and corresponding tree, command, environment and rules digests. A receipt on the
 cannot authorize a different outgoing range, including one produced by rebase or squash.
 
 An owner Envelope reports the next automatic action while a Task waits for review,
-preparation or origin readback. A rebased Candidate retains its ticket through the frozen workflow's
-`review_ttl_min`. Other eligible Candidates can publish during review. Publication preflight and Git
+preparation or origin readback. A rebased Candidate retains its ticket until the review
+verdict settles. Other eligible Candidates can publish during review. Publication preflight and Git
 observation run in the repository workers.
 
 ### Журнал шагов
@@ -135,12 +135,12 @@ observation run in the repository workers.
 - Сеть, 5xx, занятый GitHub до отметки sending — повтор с backoff и jitter. После отметки sending ответа нет — это всегда unknown и чтение origin, слепого повтора нет.
 - Красная проверка — один повтор от нестабильного теста, затем задача возвращается исполнителю.
 - Push не fast-forward — не ошибка, а новый круг от свежего main.
-- For an unknown main push, read the frozen remote ref and prove the exact sent `new_oid` is reachable, including after main advances. Store that OID as `merged_oid`. The original Candidate commit may be absent after squash. An unchanged `old_oid` proves `not_sent` only after sender closure and proof that no remote request can still apply. The current runner can establish this for an unstarted sender or a quiescent local file transport. A started network sender needs independent proof of non-application. First apply pending controls transactionally. If continuation is allowed, a proven `not_sent` re-plans with the ticket kept. A second proven `not_sent` releases the ticket and enters `held(infra)`. After backoff the infrastructure probe checks sender custody and the frozen Candidate before assigning a new tail ticket for fresh publication admission. Unreadable origin keeps this repository fenced and expires to `held(integration_unknown)`; unknown outcomes retain the owner Envelope and bounded readback.
+- For an unknown main push, read the frozen remote ref and prove the exact sent `new_oid` is reachable, including after main advances. Store that OID as `merged_oid`. The original Candidate commit may be absent after squash. An unchanged `old_oid` proves `not_sent` only after sender closure and proof that no remote request can still apply. The current runner can establish this for an unstarted sender or a quiescent local file transport. A started network sender needs independent proof of non-application. First apply pending controls transactionally. If continuation is allowed, a proven `not_sent` re-plans with the ticket kept. A second proven `not_sent` releases the ticket and enters `held(infra)`. After backoff the infrastructure probe checks sender custody and the frozen Candidate before assigning a new tail ticket for fresh publication admission. Unreadable origin keeps this repository fenced and waiting; unknown outcomes retain the owner Envelope and bounded readback.
 - Неизвестный исход локальной чистки удерживает Workspace в archived/quarantine до сверки. Удалённая ветка сверяется после завершения локальной чистки.
 
 Незавершённая Task в held(integration\_\*) выходит из активного шага; integration\_unknown продолжает ограниченную сверку источника с backoff. Held\_ttl даёт уведомление владельцу, но не запускает платного разборщика только из-за недоступной сети. Ни время, ни мнение LLM не доказывают исход push. Следующая публикация пересчитывается от фактического origin/main лишь когда remote прочитан и нет неизвестного ещё выполняющегося эффекта; иначе очередь публикации этого репозитория ждёт сверки, агенты и другие репозитории работают. Reconcile cleanup не участвует в этой блокировке: он продвигает только IntegrationStep/Workspace, сохраняя terminal Task. Разбор конкретной неожиданной ошибки может предложить исправление, но переходы reconcile остаются результатом авторитетного readback интегратора.
 
-Expired, unsent origin waits share one publication worker slot. The slot rotates among eligible repositories even when a Step cannot be read. A failed origin probe records its time on the Step and retries after a 30-second backoff.
+Unsent origin waits share one publication worker slot. The slot rotates among eligible repositories even when a Step cannot be read. A failed origin probe records its time on the Step and retries after a 30-second backoff.
 
 Причина выхода кандидата из очереди (красная проверка, конфликт, правка задачи или отмена) пишется в журнал интегратора вместе с исходом шага. GitHub merge queue устроена так же по сути: упавший PR удаляется из очереди, а стоящие за ним перестраиваются без него (исследование 2026-12-01-r3, https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue). Бисекции там не описано; наша очередь последовательная, поэтому разбиение пакета, как в Mergify (https://docs.mergify.com/merge-queue/batches.md), не нужно.
 
@@ -154,10 +154,9 @@ Expired, unsent origin waits share one publication worker slot. The slot rotates
 
 ### Идемпотентность внешних шагов
 
-An unreadable origin keeps the Step open. If a probe still fails at the frozen
-workflow's `integrate_ttl_min` deadline for the current phase, commit
-`step_unknown` and `held(integration_unknown)`. The open Step keeps that repository
-fenced and probes continue in that repository's worker.
+An unreadable origin keeps the Step open and waiting; probes continue in that
+repository's worker with backoff. No wall-clock deadline settles it: the Step ends
+when origin readback succeeds or the Task is cancelled.
 
 - Перед каждой попыткой push ветки интегратор читает точный ref через ls-remote. В sending и --force-with-lease попадает одно наблюдение. Отсутствующая ветка допускает создание, собственный Candidate этого Attempt или последний опубликованный SHA той же ветки на том же origin — замену. Совпадение с tip требует только сверки, чужой SHA останавливает отправку. После подтверждённого lease_lost допускается один повтор для того же шага публикации с новым чтением. После потери ответа сверяется сохранённый ref. Проверка — сопоставить ref, lease и new_oid с последним squash и проверить отсутствие второй отправки при восстановлении. В локальном bare-репозитории 14.12.2026 Git 2.56.1.windows.2 отклонил пустой lease при вершине 7a08ea689, принял переход на 54e48e240 с точным lease, отклонил устаревший lease и после повторного чтения принял 402fa767c. Этот запуск проверяет только Git.
 - push main: только fast-forward на проверенный OID; после потери ответа — проверка достижимости.

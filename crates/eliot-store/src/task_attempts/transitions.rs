@@ -518,7 +518,7 @@ fn task_start_authority_on(
     intent: &TaskRuntimeIntent,
     qualification: &RouteQualificationBinding,
     executable: &RouteExecutableIdentity,
-    now: i64,
+    _now: i64,
 ) -> Result<bool> {
     let scope = &intent.scope;
     if intent.intent_kind != TaskIntentKind::Start
@@ -565,7 +565,6 @@ fn task_start_authority_on(
         .role
         .matches_task(status, held_reason.as_deref())
         || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
-        || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
     {
         return Ok(false);
     }
@@ -781,44 +780,8 @@ impl Store {
         })
     }
 
-    pub fn rearm_task_planned_claims_on_boot(&mut self, now: i64) -> Result<usize> {
-        self.task_write(|tx| {
-            let attempts = tx.prepare_cached(
-                "SELECT a.task_id,a.gen,a.attempt_id,t.workflow_rev FROM task_attempts a
-                 JOIN tasks t ON t.id=a.task_id AND t.current_attempt_id=a.attempt_id
-                 JOIN accepted_definitions w ON w.kind='workflow' AND w.revision=t.workflow_rev
-                 JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
-                 WHERE (t.status='claimed' OR (a.role='manager' AND t.status='held' AND t.held_reason='children'))
-                   AND a.status='starting' AND a.deadline_ms<=?1
-                   AND c.claim_deadline_rearmed=0
-                   AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state='planned')
-                   AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state!='planned')"
-            ).map_err(sql_error!())?.query_map([now], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
-            }).map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
-            let mut rearmed = 0;
-            for (task, generation, attempt, workflow_rev) in &attempts {
-                let workflow = match definitions::workflow_at_revision(tx, *workflow_rev) {
-                    Ok(Some(workflow)) => workflow,
-                    Ok(None) => continue,
-                    Err(error) if definitions::is_definition_decode_failure(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                let ttl = i64::try_from(workflow.limits.claim_ttl_min).map_err(|_| {
-                    Error::new(ErrorCode::SourceIntegrity, "Task claim TTL exceeds Store range")
-                })?.saturating_mul(60_000);
-                tx.execute(
-                    "UPDATE task_attempts SET deadline_ms=?4,updated_at=?5 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![task, generation, attempt, now.saturating_add(ttl), now],
-                ).map_err(sql_error!())?;
-                tx.execute(
-                    "UPDATE task_attempt_custody SET claim_deadline_rearmed=1,updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![task, generation, attempt, now],
-                ).map_err(sql_error!())?;
-                rearmed += 1;
-            }
-            Ok(rearmed)
-        })
+    pub fn rearm_task_planned_claims_on_boot(&mut self, _now: i64) -> Result<usize> {
+        Ok(0)
     }
 }
 

@@ -89,9 +89,10 @@ pub struct GoalDefinition {
     pub check: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_cwd: Option<String>,
+    /// Retired wall-clock bound. Decoded for old goals, never enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_timeout_ms: Option<i64>,
-    /// Owner assertion that this check is safe to rerun after a closed timeout.
+    /// Retired timeout-retry marker. Decoded for old goals, never set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_timeout_retry_safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,14 +223,6 @@ impl GoalDefinition {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "goal check cwd must be nonempty and at most 4 KiB",
-            ));
-        }
-        if self.check_timeout_ms.is_some_and(|timeout_ms| {
-            !(MIN_GOAL_CHECK_TIMEOUT_MS..=MAX_GOAL_CHECK_TIMEOUT_MS).contains(&timeout_ms)
-        }) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal check timeout must be between 1s and 10m",
             ));
         }
         for (name, limit) in [

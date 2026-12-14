@@ -300,22 +300,7 @@ pub(super) fn admit_independent_attempt_tx(
         }
         return Ok(Change::without_events(None));
     };
-    let ttl = if role == AttemptRole::Reviewer {
-        workflow.limits.review_ttl_min
-    } else {
-        workflow.limits.claim_ttl_min
-    };
-    let mut deadline_ms = now.saturating_add(
-        i64::try_from(ttl)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(60_000),
-    );
-    if role == AttemptRole::Reviewer
-        && let Some(reservation) = tasks::rebased_review_deadline(tx, &scope.task)?
-        && reservation > now
-    {
-        deadline_ms = deadline_ms.min(reservation);
-    }
+    let deadline_ms = i64::MAX;
     let attempt = TaskAttempt {
         id: scope.attempt_id.clone(),
         task: scope.task.clone(),

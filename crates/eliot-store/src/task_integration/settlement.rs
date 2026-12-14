@@ -101,18 +101,9 @@ pub(super) fn settle_integration_tx(
             return Ok(Vec::new());
         }
         if outcome == OriginUnreadable {
-            let deadline = integration_deadline(tx, &step)?;
-            if now < deadline {
-                await_push_origin_tx(tx, [id])?;
-                sync_timed_task_wait_tx(
-                    tx,
-                    task,
-                    Some("integration_origin_unreadable"),
-                    Some(deadline),
-                    now,
-                )?;
-                return Ok(Vec::new());
-            }
+            await_push_origin_tx(tx, [id])?;
+            sync_task_wait_tx(tx, task, Some("integration_origin_unreadable"), now)?;
+            return Ok(Vec::new());
         }
     }
     if outcome == NotSent && observed_oid != Some(step.candidate.base.as_str())

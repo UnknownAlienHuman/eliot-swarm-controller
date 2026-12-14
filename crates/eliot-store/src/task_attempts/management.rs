@@ -411,7 +411,7 @@ impl Store {
                         n: ordinal.checked_add(1).ok_or_else(|| Error::new(ErrorCode::Unavailable, "Manager Attempt number exhausted"))?,
                         r#gen: state.r#gen, authorized_rev: state.rev,
                         route_binding: route.clone(), status: AttemptStatus::Starting, native_work: NativeWorkEvidence::NotObserved,
-                        deadline_ms: now.saturating_add(i64::try_from(workflow.limits.claim_ttl_min).unwrap_or(i64::MAX).saturating_mul(60_000)),
+                        deadline_ms: i64::MAX,
                         independence: None,
                     };
                     events.extend(admit_auxiliary_attempt_tx(tx, &state, admitted.clone(), &input.op_id, qualification, now)?);

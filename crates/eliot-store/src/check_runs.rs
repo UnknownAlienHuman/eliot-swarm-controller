@@ -216,16 +216,10 @@ pub enum TaskCheckOutcome {
 
 const CHECK_INTERRUPTED: &str =
     "The check process family stopped without a complete result receipt.";
-pub(super) const CHECK_TIMEOUT_RETRY_SAFE_MARKER: &str =
-    "The approved check timed out after its process family stopped; one retry is allowed.";
 
 impl TaskCheckOutcome {
     pub fn interrupted_without_receipt() -> Self {
         Self::Error(CHECK_INTERRUPTED.to_owned())
-    }
-
-    pub fn retryable_timeout() -> Self {
-        Self::Error(CHECK_TIMEOUT_RETRY_SAFE_MARKER.to_owned())
     }
 }
 
@@ -1170,6 +1164,42 @@ impl Store {
         self.task_write(|tx| sync_check_custody_wait_tx(tx, id, waiting, now))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Stall evidence is a flat Owner-visible fact row."
+    )]
+    pub fn record_task_check_stall(
+        &mut self,
+        id: &str,
+        check_id: &str,
+        quiet_ms: u64,
+        cpu_time_ns: u64,
+        read_bytes: u64,
+        written_bytes: u64,
+        output_bytes: u64,
+        now: i64,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            sync_check_stall_wait_tx(
+                tx,
+                id,
+                Some((
+                    check_id,
+                    quiet_ms,
+                    cpu_time_ns,
+                    read_bytes,
+                    written_bytes,
+                    output_bytes,
+                )),
+                now,
+            )
+        })
+    }
+
+    pub fn clear_task_check_stall(&mut self, id: &str, now: i64) -> Result<()> {
+        self.task_write(|tx| sync_check_stall_wait_tx(tx, id, None, now))
+    }
+
     pub fn set_check_cleanup_wait(
         &mut self,
         run: &TaskCheckRun,
@@ -1276,9 +1306,7 @@ impl Store {
                     return Ok(Vec::new());
                 }
                 if status == "error"
-                    && (reason.as_deref() == Some(CHECK_INTERRUPTED)
-                        || (run.command.check_timeout_retry_safe
-                            && reason.as_deref() == Some(CHECK_TIMEOUT_RETRY_SAFE_MARKER)))
+                    && reason.as_deref() == Some(CHECK_INTERRUPTED)
                     && state.status == TaskStatus::Checking
                     && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result, run)?
                 {
@@ -1568,6 +1596,33 @@ fn sync_check_custody_wait_tx(
     super::coordination::sync_owner_wait_tx(tx, &format!("task-check:{id}"), wait.as_ref(), now)
 }
 
+fn sync_check_stall_wait_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    evidence: Option<(&str, u64, u64, u64, u64, u64)>,
+    now: i64,
+) -> Result<()> {
+    let wait = evidence.map(
+        |(check_id, quiet_ms, cpu_time_ns, read_bytes, written_bytes, output_bytes)| {
+            core::api::OwnerWait {
+                reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.to_owned(),
+                next_step: format!(
+                    "Check {check_id} had no CPU/IO or output growth for {} seconds (quiet {quiet_ms} ms, cpu {cpu_time_ns} ns, read {read_bytes} B, written {written_bytes} B, output {output_bytes} B). The process keeps running; Swarm will accept its exit.",
+                    quiet_ms / 1000,
+                ),
+                next_at_ms: None,
+                owner_action: None,
+            }
+        },
+    );
+    super::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("task-check-stall:{id}"),
+        wait.as_ref(),
+        now,
+    )
+}
+
 fn secret_scan_subject_key(key: &SecretScanKey) -> Result<String> {
     Ok(core::task_revision_digest(encode_json(key)?.as_bytes()))
 }
@@ -1791,7 +1846,7 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
         }
         Ok((id, ProjectPolicyCheck {
             argv,
-            deadline_ms: Some((workflow.limits.check_ttl_min * 60_000) as i64),
+            deadline_ms: None,
             check_timeout_retry_safe: false,
             at_turn_end: None,
         }))
@@ -1807,7 +1862,7 @@ pub(super) fn required_result_checks(
     let mut current = required_task_checks(conn, workflow_rev)?;
     let launch_check = super::tasks::task_launch_check_binding_on(conn, task)?;
     if let Some(binding) = &launch_check {
-        let Some((_, current_command)) = current
+        let Some(_) = current
             .iter()
             .find(|(id, command)| id == &binding.check_id && command.argv == binding.command.argv)
         else {
@@ -1816,14 +1871,10 @@ pub(super) fn required_result_checks(
                 "Restore the bound Goal check name and argv before accepting this Task result.",
             ));
         };
-        if binding.command.fixed_deadline_ms() > current_command.fixed_deadline_ms() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Restore the accepted check deadline before accepting this Task result.",
-            ));
-        }
         if let Some((_, command)) = current.iter_mut().find(|(id, _)| id == &binding.check_id) {
             *command = binding.command.clone();
+            command.deadline_ms = None;
+            command.check_timeout_retry_safe = false;
         }
     }
     let intake_check: Option<(i64, Option<String>)> = conn
@@ -1850,7 +1901,7 @@ pub(super) fn required_result_checks(
             check.as_ref() == Some(&entry.0)
                 && current.iter().any(|(id, command)| {
                     id == &entry.0
-                        && (command == &entry.1
+                        && (command.argv == entry.1.argv
                             || launch_check.as_ref().is_some_and(|binding| {
                                 id == &binding.check_id && command.argv == entry.1.argv
                             }))
@@ -1858,7 +1909,7 @@ pub(super) fn required_result_checks(
         }) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Restore the original required Goal check command and deadline before accepting this Task result.",
+                "Restore the original required Goal check command before accepting this Task result.",
             ));
         }
     }
@@ -2174,8 +2225,6 @@ fn rearm_interrupted_initial_check_tx(
         receipt.completed,
         Some(TaskCheckOutcome::Error(ref reason))
             if reason == CHECK_INTERRUPTED
-                || (run.command.check_timeout_retry_safe
-                    && reason == CHECK_TIMEOUT_RETRY_SAFE_MARKER)
     );
     if receipt.cleanup_pending || !retryable_completion {
         return Ok(None);
@@ -2912,7 +2961,6 @@ struct ExternalCiReceipt {
 }
 
 pub(super) struct ExternalCiProgress {
-    pub deadline_at: i64,
     pub next_probe_at: i64,
     pub state: ExternalCiState,
     pub finding: Option<String>,
@@ -2922,10 +2970,8 @@ type ExternalCiRequirements = std::collections::BTreeMap<String, eliot_core::api
 type ExternalCiObservations = std::collections::BTreeMap<String, ExternalCiObservation>;
 
 impl ExternalCiProgress {
-    pub(super) fn terminal(&self, now: i64) -> bool {
-        // The first read can precede creation of the expected producer's run.
+    pub(super) fn terminal(&self, _now: i64) -> bool {
         self.state == ExternalCiState::Failed
-            || (self.state != ExternalCiState::Passed && now >= self.deadline_at)
     }
 }
 
@@ -2934,16 +2980,15 @@ pub(super) fn close_external_ci_tx(
     task: &str,
     step: &str,
     now: i64,
-    expired: bool,
+    _expired: bool,
 ) -> Result<()> {
     db!(tx.execute(
         "UPDATE check_runs SET status=CASE
-            WHEN NOT ?4 THEN 'superseded'
             WHEN json_extract(ci_receipt,'$.observation.state') IN ('missing','wrong_producer') THEN 'failed'
-            ELSE 'error' END,
-         reason=CASE WHEN ?4 THEN 'external_ci_deadline' END, finished_at=?3
+            ELSE 'superseded' END,
+         reason=NULL, finished_at=?3
          WHERE task_id=?1 AND status='queued' AND json_extract(ci_receipt,'$.subject.step_id')=?2",
-        params![task, step, now, expired],
+        params![task, step, now],
     ));
     Ok(())
 }
@@ -2997,13 +3042,13 @@ pub(super) fn prepare_external_ci_tx(
 fn new_ci_receipt(
     scope: &ExternalCiScope,
     check: &eliot_core::api::ExternalCiCheck,
-    deadline_at: i64,
+    _deadline_at: i64,
     now: i64,
 ) -> ExternalCiReceipt {
     ExternalCiReceipt {
         subject: scope.clone(),
         check: check.clone(),
-        deadline_at,
+        deadline_at: i64::MAX,
         next_probe_at: now,
         observed_at: None,
         repository_id: None,
@@ -3046,35 +3091,21 @@ pub(super) fn settle_external_ci_tx(
                 "Passing CI result differs from the required identity or producer",
             ));
         }
-        let expired = now >= receipt.deadline_at && observation.state != ExternalCiState::Passed;
         let status = match observation.state {
             ExternalCiState::Passed => "passed",
             ExternalCiState::Failed => "failed",
-            ExternalCiState::Missing | ExternalCiState::WrongProducer if expired => "failed",
-            _ if expired => "error",
             _ => "queued",
         };
         let finding = ci_finding(check, &observation, &scope.outgoing_oid);
         receipt.repository_id = repository;
         receipt.observed_at = Some(now);
-        receipt.next_probe_at = now.saturating_add(if now >= receipt.deadline_at {
-            recovery_ms
-        } else {
-            5_000
-        });
+        receipt.next_probe_at = now.saturating_add(recovery_ms);
         receipt.observation = Some(observation);
         db!(tx.execute(
-            "UPDATE check_runs SET status=?2,ci_receipt=?3,findings=?4,reason=?5,
-               finished_at=CASE WHEN ?2='queued' THEN NULL ELSE ?6 END
+            "UPDATE check_runs SET status=?2,ci_receipt=?3,findings=?4,reason=NULL,
+               finished_at=CASE WHEN ?2='queued' THEN NULL ELSE ?5 END
              WHERE id=?1 AND ci_receipt IS NOT NULL AND status='queued'",
-            params![
-                id,
-                status,
-                encode_json(&receipt)?,
-                finding,
-                expired.then_some("external_ci_deadline"),
-                now
-            ],
+            params![id, status, encode_json(&receipt)?, finding, now],
         ));
         rows.push(receipt);
     }
@@ -3196,11 +3227,9 @@ fn external_ci_progress<'a>(
             Passed => 1,
         }
     }
-    let deadline_at = rows
-        .clone()
-        .map(|row| row.deadline_at)
-        .min()
-        .ok_or_else(|| ci_stale("CI policy has no requirements"))?;
+    if rows.clone().next().is_none() {
+        return Err(ci_stale("CI policy has no requirements"));
+    }
     let next_probe_at = rows
         .clone()
         .map(|row| row.next_probe_at)
@@ -3224,7 +3253,6 @@ fn external_ci_progress<'a>(
         .as_ref()
         .and_then(|obs| ci_finding(&worst.check, obs, oid));
     Ok(ExternalCiProgress {
-        deadline_at,
         next_probe_at,
         state,
         finding,

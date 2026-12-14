@@ -91,12 +91,11 @@ impl ScanFiles {
 }
 
 impl PreparedSecretScan {
-    pub(crate) fn receipt(now: i64) -> Result<eliot_store::TaskCheckReceipt> {
+    pub(crate) fn receipt(_now: i64) -> Result<eliot_store::TaskCheckReceipt> {
         Ok(eliot_store::TaskCheckReceipt {
             job_id: ulid::Ulid::generate().to_string(),
             boot_id: boot_id()?,
-            deadline_at: now
-                .saturating_add(i64::try_from(SECRET_SCAN_TIMEOUT.as_millis()).unwrap_or(i64::MAX)),
+            deadline_at: i64::MAX,
             cargo_cache_key: None,
             cleanup_pending: false,
             armed: false,
@@ -158,10 +157,10 @@ impl PreparedSecretScan {
         let output = crate::scripts::process::run_check_process(
             command,
             Vec::new(),
-            SECRET_SCAN_TIMEOUT,
             policy.clone(),
             shutdown.clone(),
             lease.clone(),
+            None,
         )
         .await;
         let mut outcome = settled_secret_scan_outcome(output)?;
@@ -193,10 +192,10 @@ impl PreparedSecretScan {
             let output = crate::scripts::process::run_check_process(
                 command,
                 text.clone(),
-                SECRET_SCAN_TIMEOUT,
                 policy,
                 shutdown,
                 lease,
+                None,
             )
             .await;
             outcome = settled_secret_scan_outcome(output)?;

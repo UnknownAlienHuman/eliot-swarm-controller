@@ -252,16 +252,13 @@ impl Store {
                             && intent.native_ref.is_some()
                             && intent.native_scope.is_some())
                         || (attempt.status == AttemptStatus::Starting
-                            && (now >= attempt.deadline_ms
-                                || (intent.native_ref.is_some()
-                                    && intent.native_scope.is_some()
-                                    && intent.initial_turn_op_id.is_some()
-                                    && matches!(
-                                        intent.initial_turn_state,
-                                        Some(
-                                            TaskDispatchState::Sending | TaskDispatchState::Unknown
-                                        )
-                                    )))))
+                            && intent.native_ref.is_some()
+                            && intent.native_scope.is_some()
+                            && intent.initial_turn_op_id.is_some()
+                            && matches!(
+                                intent.initial_turn_state,
+                                Some(TaskDispatchState::Sending | TaskDispatchState::Unknown)
+                            )))
             }) {
                 return Ok(refused());
             }
@@ -330,18 +327,6 @@ impl Store {
                 return Err(Error::new(ErrorCode::Conflict, "Task recovery proof does not match recorded process"));
             }
             let state = load_task_execution_state_on(tx, &start.task)?;
-            if intent.attempt.role.matches_task(state.status, state.held_reason.as_deref())
-                && state.status != TaskStatus::Running && intent.attempt.status == AttemptStatus::Starting
-                && now < intent.attempt.deadline_ms && intent.native_ref.is_none()
-            {
-                // Process exit leaves native-session correlation unresolved.
-                // Claim TTL still owns revocation of this fenced start.
-                let mut change = Self::mark_task_start_unknown_on(tx, start, NativeWorkEvidence::Unknown, now)?;
-                close_pending_on(tx, start, TaskIntentKind::Readback, CommandState::Rejected, now)?;
-                change.events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"proof":proof}))?);
-                change.value = false;
-                return Ok(change);
-            }
             let (mut stopping, stop_scope, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
                 let (raw, reason): (String, Option<String>) = tx.query_row(
                     "SELECT scope_json,reason FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
@@ -413,11 +398,10 @@ impl Store {
             }
             let retry_manager = intent.attempt.role == AttemptRole::Manager && stop_scope.op_id == stop_op_id
                 && intent.attempt.role.matches_task(stopping.status, stopping.held_reason.as_deref())
-                && now < intent.attempt.deadline_ms
                 && require_task_manager_authority(tx, &start.task, &start.attempt_id).is_ok();
             let retry = trial_hold.is_none() && intent.native_scope.is_some() && intent.native_ref.is_some()
                 && (stopping.status == TaskStatus::Running
-                    || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms)
+                    || stopping.status == TaskStatus::Claimed
                     || retry_manager);
             let interrupted_turn = if retry && let Some(turn) = intent.turn_id.as_deref()
                 && prepared.binding.0.as_deref() == Some(turn)

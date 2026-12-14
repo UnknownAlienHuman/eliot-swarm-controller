@@ -596,6 +596,17 @@ pub(crate) async fn run_integration_process_with_input(
     .await
 }
 
+/// One stall report for a check process: quiet time with no CPU/IO or
+/// output growth. The process keeps running; the caller reports once.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckStallEvidence {
+    pub(crate) quiet_ms: u64,
+    pub(crate) cpu_time_ns: u64,
+    pub(crate) read_bytes: u64,
+    pub(crate) written_bytes: u64,
+    pub(crate) output_bytes: u64,
+}
+
 #[expect(
     clippy::disallowed_types,
     reason = "Local checks run in the same owned process supervisor."
@@ -603,12 +614,56 @@ pub(crate) async fn run_integration_process_with_input(
 pub(crate) async fn run_check_process(
     command: Command,
     stdin: Vec<u8>,
-    timeout: Duration,
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
     lease: Option<ProcessLease>,
+    stall_tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
 ) -> ProcessOutcome {
-    run_supervised_process(command, stdin, timeout, policy, cancellation, lease).await
+    run_supervised_check_process(command, stdin, policy, cancellation, lease, stall_tx).await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Check supervision owns the process command until exit or lost progress."
+)]
+async fn run_supervised_check_process(
+    command: Command,
+    stdin: Vec<u8>,
+    policy: Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    lease: Option<ProcessLease>,
+    stall_tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
+) -> ProcessOutcome {
+    if stdin.len() > MAX_FRAME_BYTES {
+        return ProcessOutcome::Failed {
+            reason: ProcessFailure::InputLimit,
+            capture: None,
+        };
+    }
+    if cancellation_requested(&cancellation) {
+        return ProcessOutcome::Failed {
+            reason: ProcessFailure::Cancelled,
+            capture: None,
+        };
+    }
+    // No wall-clock deadline: a check ends on exit, cancellation or lost
+    // authority. Progress loss is reported through stall_tx, never kills.
+    match tokio::spawn(run_check_process_inner(
+        command,
+        stdin,
+        policy,
+        cancellation,
+        lease.clone(),
+        stall_tx,
+    ))
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => ProcessOutcome::Unknown {
+            reason: ProcessUncertainty::Supervisor,
+            quiescent: false,
+        },
+    }
 }
 
 #[expect(
@@ -704,23 +759,82 @@ async fn wait_root_exit(child: &mut OwnedChild) -> eliot_core::Result<RootExitWa
     }
 }
 
+struct CheckStallWatch {
+    tx: tokio::sync::mpsc::Sender<CheckStallEvidence>,
+    output_bytes: Arc<AtomicU64>,
+    detector: eliot_plugin::process_activity::StallDetector,
+    reported: bool,
+}
+
 #[expect(
     clippy::disallowed_types,
     reason = "This inner runner spawns the resolved command under owned custody."
 )]
 async fn run_owned_process_inner(
-    mut command: Command,
+    command: Command,
     stdin: Vec<u8>,
     timeout: Duration,
     policy: Arc<SecretPolicy>,
-    mut cancellation: watch::Receiver<bool>,
+    cancellation: watch::Receiver<bool>,
     lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
-    let Some(deadline) = Instant::now().checked_add(timeout) else {
-        return ProcessOutcome::Failed {
-            reason: ProcessFailure::InvalidTimeout,
-            capture: None,
-        };
+    run_owned_process_with_deadline(
+        command,
+        stdin,
+        Some(timeout),
+        policy,
+        cancellation,
+        lease,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Check runner spawns without a wall-clock deadline, reporting stalls."
+)]
+async fn run_check_process_inner(
+    command: Command,
+    stdin: Vec<u8>,
+    policy: Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    lease: Option<ProcessLease>,
+    stall_tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
+) -> ProcessOutcome {
+    let stall = stall_tx.map(|tx| CheckStallWatch {
+        tx,
+        output_bytes: Arc::new(AtomicU64::new(0)),
+        detector: eliot_plugin::process_activity::StallDetector::new(Duration::from_secs(15)),
+        reported: false,
+    });
+    run_owned_process_with_deadline(command, stdin, None, policy, cancellation, lease, stall).await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "This inner runner spawns the resolved command under owned custody."
+)]
+async fn run_owned_process_with_deadline(
+    mut command: Command,
+    stdin: Vec<u8>,
+    timeout: Option<Duration>,
+    policy: Arc<SecretPolicy>,
+    mut cancellation: watch::Receiver<bool>,
+    lease: Option<ProcessLease>,
+    mut stall: Option<CheckStallWatch>,
+) -> ProcessOutcome {
+    let deadline = match timeout {
+        Some(timeout) => {
+            let Some(deadline) = Instant::now().checked_add(timeout) else {
+                return ProcessOutcome::Failed {
+                    reason: ProcessFailure::InvalidTimeout,
+                    capture: None,
+                };
+            };
+            Some(deadline)
+        }
+        None => None,
     };
     command
         .stdin(Stdio::piped())
@@ -756,9 +870,9 @@ async fn run_owned_process_inner(
     #[cfg(not(windows))]
     let check_executable: Option<String> = None;
     let custody = child.guarantee();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let observer = child.observer().ok();
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let observer: Option<CustodyObserver> = None;
     #[cfg(target_os = "linux")]
     if let Some(lease) = &lease
@@ -784,15 +898,24 @@ async fn run_owned_process_inner(
         };
     };
 
+    let stall_output = stall.as_ref().map(|watch| watch.output_bytes.clone());
     let (stdout_task, stderr_task) =
         match lease.as_ref().and_then(ProcessLease::policy_output_limit) {
             Some(limit) => (
-                tokio::spawn(capture_check_output(stdout_pipe, stderr_pipe, limit)),
+                tokio::spawn(capture_check_output(
+                    stdout_pipe,
+                    stderr_pipe,
+                    limit,
+                    stall_output.clone(),
+                )),
                 None,
             ),
             None => (
                 tokio::spawn(async move {
                     let stdout = capture_bounded(stdout_pipe, MAX_FRAME_BYTES, 8192).await?;
+                    if let Some(counter) = stall_output {
+                        counter.fetch_add(stdout.bytes.len() as u64, Ordering::Relaxed);
+                    }
                     Ok(CapturedOutput {
                         stdout,
                         check_stderr: None,
@@ -828,6 +951,11 @@ async fn run_owned_process_inner(
         }
     };
     let mut stop = custody_unavailable.then_some(StopReason::Unknown(ProcessUncertainty::Custody));
+    let mut stall_tick = stall.is_some().then(|| {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick
+    });
 
     while stop.is_none() {
         if io.stdin_result.is_some() && io.stdout_result.is_some() && root_exit_observed {
@@ -839,8 +967,21 @@ async fn run_owned_process_inner(
             _ = wait_for_cancellation(&mut cancellation) => {
                 stop = Some(StopReason::Failure(ProcessFailure::Cancelled));
             }
-            _ = sleep_until(deadline) => {
+            _ = async {
+                match deadline {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if deadline.is_some() => {
                 stop = Some(StopReason::Failure(ProcessFailure::Timeout));
+            }
+            _ = async {
+                match stall_tick.as_mut() {
+                    Some(tick) => tick.tick().await,
+                    None => std::future::pending().await,
+                }
+            }, if stall.is_some() => {
+                observe_check_stall(&mut stall, observer.as_ref());
             }
             result = &mut io.stdin_task, if io.stdin_result.is_none() => {
                 let complete = matches!(&result, Ok(Ok(())));
@@ -906,28 +1047,38 @@ async fn run_owned_process_inner(
         .await;
     }
 
-    let quiescence = tokio::select! {
-        biased;
-        _ = wait_for_cancellation(&mut cancellation) => {
-            Err(StopReason::Failure(ProcessFailure::Cancelled))
-        }
-        _ = sleep_until(deadline) => {
-            Err(StopReason::Failure(ProcessFailure::Timeout))
-        }
-        result = wait_for_quiescence(interrupted.child, interrupted.observer, deadline) => {
-            result.map_err(|_| StopReason::Unknown(ProcessUncertainty::Quiescence))
-        }
+    let quiescence = match deadline {
+        Some(at) => tokio::select! {
+            biased;
+            _ = wait_for_cancellation(&mut cancellation) => {
+                Err(StopReason::Failure(ProcessFailure::Cancelled))
+            }
+            _ = sleep_until(at) => {
+                Err(StopReason::Failure(ProcessFailure::Timeout))
+            }
+            result = wait_for_quiescence(interrupted.child, interrupted.observer, at) => {
+                result.map_err(|_| StopReason::Unknown(ProcessUncertainty::Quiescence))
+            }
+        },
+        None => tokio::select! {
+            biased;
+            _ = wait_for_cancellation(&mut cancellation) => {
+                Err(StopReason::Failure(ProcessFailure::Cancelled))
+            }
+            result = wait_for_quiescence_unbounded(interrupted.child, interrupted.observer) => {
+                result.map_err(|_| StopReason::Unknown(ProcessUncertainty::Quiescence))
+            }
+        },
     };
     match quiescence {
         Ok(true) => {}
         Ok(false) => {
             io.stdout_result = Some(Ok(Ok(stdout)));
-            return settle_interrupted(
-                interrupted,
-                StopReason::Failure(ProcessFailure::Timeout),
-                io,
-            )
-            .await;
+            let stop = match deadline {
+                Some(_) => StopReason::Failure(ProcessFailure::Timeout),
+                None => StopReason::Unknown(ProcessUncertainty::Quiescence),
+            };
+            return settle_interrupted(interrupted, stop, io).await;
         }
         Err(stop) => {
             io.stdout_result = Some(Ok(Ok(stdout)));
@@ -937,7 +1088,7 @@ async fn run_owned_process_inner(
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(stop) = pending_interruption(deadline, &cancellation) {
+        if let Some(stop) = pending_interruption_opt(deadline, &cancellation) {
             io.stdout_result = Some(Ok(Ok(stdout)));
             return settle_interrupted(interrupted, stop, io).await;
         }
@@ -961,7 +1112,7 @@ async fn run_owned_process_inner(
             )
             .await;
         }
-        if let Some(stop) = pending_interruption(deadline, &cancellation) {
+        if let Some(stop) = pending_interruption_opt(deadline, &cancellation) {
             io.stdout_result = Some(Ok(Ok(stdout)));
             return settle_interrupted(interrupted, stop, io).await;
         }
@@ -999,7 +1150,7 @@ async fn run_owned_process_inner(
 
     let stderr = finish_stderr(io.stderr_task, Instant::now() + CLEANUP_GRACE).await;
     #[cfg(target_os = "linux")]
-    if let Some(stop) = pending_interruption(deadline, &cancellation) {
+    if let Some(stop) = pending_interruption_opt(deadline, &cancellation) {
         return classify_settled_process(SettledProcess {
             status,
             exit_was_known_before_cleanup: true,
@@ -1034,11 +1185,12 @@ async fn capture_check_output(
     stdout: impl AsyncRead + Unpin,
     stderr: impl AsyncRead + Unpin,
     limit: u64,
+    progress: Option<Arc<AtomicU64>>,
 ) -> io::Result<CapturedOutput> {
     let remaining = AtomicU64::new(limit);
     let output = tokio::try_join!(
-        capture_check_pipe(stdout, &remaining),
-        capture_check_pipe(stderr, &remaining)
+        capture_check_pipe(stdout, &remaining, progress.as_ref()),
+        capture_check_pipe(stderr, &remaining, progress.as_ref())
     );
     match output {
         Ok((bytes, stderr)) => Ok(CapturedOutput {
@@ -1062,6 +1214,7 @@ async fn capture_check_output(
 async fn capture_check_pipe(
     mut input: impl AsyncRead + Unpin,
     remaining: &AtomicU64,
+    progress: Option<&Arc<AtomicU64>>,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
@@ -1069,6 +1222,9 @@ async fn capture_check_pipe(
         let len = input.read(&mut chunk).await?;
         if len == 0 {
             return Ok(bytes);
+        }
+        if let Some(counter) = progress {
+            counter.fetch_add(len as u64, Ordering::Relaxed);
         }
         remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -1087,13 +1243,13 @@ enum StopReason {
 }
 
 #[cfg(target_os = "linux")]
-fn pending_interruption(
-    deadline: Instant,
+fn pending_interruption_opt(
+    deadline: Option<Instant>,
     cancellation: &watch::Receiver<bool>,
 ) -> Option<StopReason> {
     if cancellation_requested(cancellation) {
         Some(StopReason::Failure(ProcessFailure::Cancelled))
-    } else if Instant::now() >= deadline {
+    } else if deadline.is_some_and(|at| Instant::now() >= at) {
         Some(StopReason::Failure(ProcessFailure::Timeout))
     } else {
         None
@@ -1475,6 +1631,87 @@ async fn wait_for_quiescence(
         let _ = (child, observer, deadline);
         Ok(false)
     }
+}
+
+async fn wait_for_quiescence_unbounded(
+    child: &mut OwnedChild,
+    observer: Option<&CustodyObserver>,
+) -> Result<bool, ()> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let _ = observer;
+        loop {
+            match wait_family_empty(child, Duration::from_secs(5)).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => continue,
+                Err(_) => return Err(()),
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = child;
+        let Some(observer) = observer else {
+            return Ok(false);
+        };
+        loop {
+            match observer.known_process_group_empty().map_err(|_| ())? {
+                true => return Ok(true),
+                false => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (child, observer);
+        Ok(false)
+    }
+}
+
+fn observe_check_stall(stall: &mut Option<CheckStallWatch>, observer: Option<&CustodyObserver>) {
+    use eliot_plugin::process_activity::StallObservation;
+
+    let Some(watch) = stall.as_mut() else {
+        return;
+    };
+    if watch.reported {
+        return;
+    }
+    let Some(observer) = observer else {
+        return;
+    };
+    let activity = observer.activity_snapshot();
+    let output = watch.output_bytes.load(Ordering::Relaxed);
+    let observation = watch.detector.observe(
+        std::time::Instant::now(),
+        output,
+        activity,
+        eliot_core::limits::NATIVE_PROGRESS_WINDOW,
+    );
+    if observation != StallObservation::Stalled {
+        return;
+    }
+    let (Some(cpu_time_ns), Some(read_bytes), Some(written_bytes)) = (
+        activity.cpu_time_ns,
+        activity.read_bytes,
+        activity.written_bytes,
+    ) else {
+        return;
+    };
+    let quiet_ms = watch
+        .detector
+        .observed_quiet_duration(std::time::Instant::now())
+        .as_millis() as u64;
+    watch.reported = true;
+    let _ = watch.tx.try_send(CheckStallEvidence {
+        quiet_ms,
+        cpu_time_ns,
+        read_bytes,
+        written_bytes,
+        output_bytes: output,
+    });
 }
 
 pub(crate) async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {

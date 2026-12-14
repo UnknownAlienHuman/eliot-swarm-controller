@@ -146,7 +146,7 @@ impl Store {
         scope: &CommandScope,
         qualification: &RouteQualificationBinding,
         executable: &RouteExecutableIdentity,
-        now: i64,
+        _now: i64,
     ) -> Result<bool> {
         self.ensure_committed_reads()?;
         let intent = load_task_runtime_intent_on(&self.connection, scope)?;
@@ -176,7 +176,6 @@ impl Store {
             .role
             .matches_task(status, held_reason.as_deref())
             || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
-            || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
         {
             return Ok(false);
         }

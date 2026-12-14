@@ -547,13 +547,7 @@ impl Router {
                 .into_iter()
                 .filter(|(_, check)| check.argv == goal.check);
             let (name, check) = match (matching.next(), matching.next()) {
-                (Some((name, check)), None)
-                    if goal
-                        .check_timeout_ms
-                        .is_none_or(|timeout| timeout <= check.fixed_deadline_ms()) =>
-                {
-                    (name, check)
-                }
+                (Some((name, check)), None) => (name, check),
                 _ => {
                     return unmapped_goal("the Goal must match one required workflow check");
                 }
@@ -561,25 +555,17 @@ impl Router {
             (policy, name, check)
         };
         // A Task CheckRun binds the complete frozen commit tree, including all
-        // named check inputs. Its retained command carries the approved shorter
-        // deadline and timeout retry assertion into the Task check runner.
-        let check_binding = (goal.check_timeout_retry_safe
-            || !goal.check_inputs.is_empty()
-            || goal
-                .check_timeout_ms
-                .is_some_and(|deadline| deadline != required_check.fixed_deadline_ms()))
-        .then(|| eliot_store::TaskLaunchCheckBinding {
-            check_id: check.clone(),
-            command: eliot_core::api::ProjectPolicyCheck {
-                deadline_ms: Some(
-                    goal.check_timeout_ms
-                        .unwrap_or_else(|| required_check.fixed_deadline_ms()),
-                ),
-                check_timeout_retry_safe: goal.check_timeout_retry_safe,
-                ..required_check
-            },
-            check_inputs: goal.check_inputs.clone(),
-        });
+        // named check inputs.
+        let check_binding =
+            (!goal.check_inputs.is_empty()).then(|| eliot_store::TaskLaunchCheckBinding {
+                check_id: check.clone(),
+                command: eliot_core::api::ProjectPolicyCheck {
+                    deadline_ms: None,
+                    check_timeout_retry_safe: false,
+                    ..required_check
+                },
+                check_inputs: goal.check_inputs.clone(),
+            });
         let registration = self.verify_folder_task_project(&project).await?;
         let workspace =
             LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;

@@ -159,23 +159,6 @@ pub struct TaskInfraProbe {
     reason: String,
 }
 
-pub(super) fn arm_probe_tx(tx: &Transaction<'_>, scope: &CommandScope, now: i64) -> Result<()> {
-    let raw: Option<String> = db!(tx.query_row(
-        "SELECT reason FROM task_runtime_intents WHERE op_id=?1 AND kind='start' AND state='planned'",
-        [&scope.op_id], |row| row.get(0),
-    ).optional()).flatten();
-    let mut reason = TaskIntentReason::read(raw)?;
-    if let Some(wait) = &mut reason.wait
-        && wait.workspace_base
-    {
-        wait.infra_probe_failures = Some(0);
-        wait.retry_at_ms =
-            provider_holds::task_probe_at(now, 0, &provider_holds::task_probe_policy(tx)?);
-        write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
-    }
-    Ok(())
-}
-
 fn due_probe(conn: &Connection, task: &str, now: i64) -> Result<Option<TaskInfraProbe>> {
     let row = db!(conn
         .query_row(

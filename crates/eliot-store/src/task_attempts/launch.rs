@@ -219,7 +219,6 @@ impl Store {
             let adoption_wait = initial_local_route.filter(|_| intent.external_adoption.is_some());
             let events = if current_start_absent && edited_start {
                 if matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
-                    && (state.status == TaskStatus::Running || now < intent.attempt.deadline_ms)
                     && intent.attempt.status == AttemptStatus::Starting
                     && state.current_attempt.as_ref().is_some_and(|attempt| attempt.id == scope.attempt_id)
                 {
@@ -234,7 +233,7 @@ impl Store {
             } else if current_start_absent
                 && matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost)
             {
-                // A committed Cancel or TTL already owns the stop path. Settle
+                // A committed Cancel already owns the stop path. Settle
                 // only this unspawned start so that stop can prove its absence.
                 Vec::new()
             } else if let TaskLaunchRefusal::LocalRoute(wait) = refusal

@@ -31,7 +31,7 @@ use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on
 use super::tasks::{
     accepted_task_workflow, apply_task_execution_state_tx, set_integration_task_result_tx,
     set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
-    sync_timed_task_wait_tx, task_owner_wait_on, task_result_on, task_summary,
+    task_owner_wait_on, task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -89,6 +89,10 @@ pub struct TaskIntegrationStep {
     pub origin_wait_expired: bool,
     pub access_unknown: bool,
     pub forge: Option<TaskForgeIntent>,
+    #[allow(
+        dead_code,
+        reason = "Step row keeps its write stamp; reads use phase and outcome."
+    )]
     updated_at: i64,
 }
 
@@ -370,39 +374,12 @@ impl Store {
                 return Err(stale("An authorized push requires publication readback"));
             }
             let task = &step.candidate.author.task;
-            if step.origin_wait_expired {
-                db!(tx.execute(
-                    "UPDATE integration_steps SET updated_at=?2 WHERE id=?1",
-                    params![id, now],
-                ));
-                sync_task_wait_tx(tx, task, Some(reason), now)?;
-                return Ok(Vec::new());
-            }
-            let deadline = integration_deadline(tx, &step)?;
-            if now < deadline {
-                sync_timed_task_wait_tx(tx, task, Some(reason), Some(deadline), now)?;
-                return Ok(Vec::new());
-            }
-            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
-                return Ok(events);
-            }
-            let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
-            // Keep the endpoint and local phase as proof that the Step never
-            // authorized a push. The open row still fences the repository.
             db!(tx.execute(
-                "UPDATE integration_steps SET outcome='remote_unreadable',updated_at=?2 WHERE id=?1",
+                "UPDATE integration_steps SET updated_at=?2 WHERE id=?1",
                 params![id, now],
             ));
-            let state = load_task_execution_state_on(tx, task)?;
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled {
-                outcome: IntegrationTaskOutcome::Unknown,
-            })?;
-            apply_task_execution_state_tx(tx, &transition.state, now)?;
-            if reason != "integration_origin_unreadable" {
-                sync_task_wait_tx(tx, task, Some(reason), now)?;
-            }
-            events.push(integration_event(tx, task, id, "task.step_unknown", now)?);
-            Ok(events)
+            sync_task_wait_tx(tx, task, Some(reason), now)?;
+            Ok(Vec::new())
         })
     }
 

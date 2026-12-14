@@ -13,28 +13,11 @@ pub(crate) const REMOTE_IMPORT_WORK: &str = "
 impl Store {
     pub fn due_task_claim_expiration(
         &self,
-        task_id: &str,
-        now: i64,
+        _task_id: &str,
+        _now: i64,
     ) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
-        Self::due_task_claim_expiration_on(&self.connection, task_id, now)
-    }
-
-    fn due_task_claim_expiration_on(
-        conn: &Connection,
-        task_id: &str,
-        now: i64,
-    ) -> Result<Option<CommandScope>> {
-        let scope: Option<String> = conn
-            .prepare_cached(&format!(
-                "SELECT scope_json FROM ({TASK_CLAIM_EXPIRATIONS})
-                 WHERE deadline<=?1 AND task_id=?2"
-            ))
-            .map_err(sql_error!())?
-            .query_row(params![now, task_id], |row| row.get(0))
-            .optional()
-            .map_err(sql_error!())?;
-        scope.as_deref().map(decode_runtime_json).transpose()
+        Ok(None)
     }
 
     pub fn expire_task_claim(
@@ -46,18 +29,11 @@ impl Store {
         scope.validate()?;
         require_nonempty(stop_op_id, "Task stop operation ID")?;
         self.task_write(|tx| {
-            // A late receipt or continuation may have replaced the operation
-            // without changing the Attempt id. Recheck the exact due scope.
-            if Self::due_task_claim_expiration_on(tx, &scope.task, now)?.as_ref() != Some(scope) {
-                return Ok(Change::without_events(false));
-            }
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let Some(attempt) = state.current_attempt.as_ref() else {
                 return Ok(Change::without_events(false));
             };
             if attempt.status == AttemptStatus::Stopping && scope_matches_attempt(scope, attempt) {
-                // Timeout records uncertainty once. The original Stop still
-                // owns proof, WIP capture and any subsequent continuation.
                 let transition = reduce_task_execution(
                     &state,
                     &TaskExecutionEvent::StopTimeout {
@@ -70,54 +46,7 @@ impl Store {
                     events,
                 });
             }
-            if scope.validate_for(attempt).is_err() {
-                return Ok(Change::without_events(false));
-            }
-            let event = match (state.status, attempt.role, attempt.status) {
-                (TaskStatus::Claimed, AttemptRole::Executor, AttemptStatus::Starting)
-                | (TaskStatus::Held, AttemptRole::Manager, AttemptStatus::Starting)
-                    if attempt
-                        .role
-                        .matches_task(state.status, state.held_reason.as_deref()) =>
-                {
-                    TaskExecutionEvent::ClaimTtl {
-                        scope: scope.clone(),
-                        stop_op_id: stop_op_id.to_owned(),
-                    }
-                }
-                // Review TTL fences launch, never an admitted reviewer turn.
-                (TaskStatus::Review, AttemptRole::Reviewer, AttemptStatus::Starting) => {
-                    TaskExecutionEvent::ReviewExpired {
-                        scope: scope.clone(),
-                        stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
-                        runtime_exited: false,
-                    }
-                }
-                (
-                    TaskStatus::Held,
-                    AttemptRole::Analyst,
-                    AttemptStatus::Starting | AttemptStatus::Running,
-                ) if state.held_reason.as_deref() == Some("analysis") => {
-                    TaskExecutionEvent::AnalystExpired {
-                        scope: scope.clone(),
-                        stop_op_id: stop_op_id.to_owned(),
-                    }
-                }
-                _ => {
-                    return Ok(Change::without_events(false));
-                }
-            };
-            let transition = reduce_task_execution(&state, &event)?;
-            if transition.state.held_reason.as_deref() == Some("infra") {
-                infra::arm_probe_tx(tx, scope, now)?;
-            }
-            let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            intents::expire_claim_intents_tx(tx, scope, now)?;
-
-            Ok(Change {
-                value: true,
-                events,
-            })
+            Ok(Change::without_events(false))
         })
     }
 }

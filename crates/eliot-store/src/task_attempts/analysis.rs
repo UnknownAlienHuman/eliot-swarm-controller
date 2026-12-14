@@ -212,9 +212,6 @@ impl Store {
             if (attempt.role == AttemptRole::Analyst) != (request.kind == TaskVerdictKind::Analysis) {
                 return Err(Error::new(ErrorCode::Invalid,"Verdict kind does not match the assigned role"));
             }
-            if attempt.role == AttemptRole::Analyst && now >= attempt.deadline_ms {
-                return Err(Error::new(ErrorCode::StaleSubject, "Verdict assignment has expired"));
-            }
             let independence = attempt.independence.ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity,"Verdict author has no admission independence")
             })?;

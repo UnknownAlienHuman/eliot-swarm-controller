@@ -1882,7 +1882,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::LaunchApplied {
             scope,
             native_work,
-            now_ms,
+            now_ms: _,
             stop_op_id,
         } => {
             if *native_work != NativeWorkEvidence::Observed {
@@ -1914,9 +1914,7 @@ pub fn reduce_task_execution(
                     facts,
                 });
             }
-            let deadline_ms = current.deadline_ms;
             let executor = current.role == AttemptRole::Executor;
-            let late = (state.status == TaskStatus::Claimed || !executor) && *now_ms >= deadline_ms;
             let stop = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
                 if attempt.status != AttemptStatus::Starting {
@@ -1925,7 +1923,7 @@ pub fn reduce_task_execution(
                     ));
                 }
                 attempt.native_work = *native_work;
-                if late || cancelled {
+                if cancelled {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
                     Some(stop_scope(attempt, stop_op_id.clone())?)
                 } else {
@@ -1934,12 +1932,9 @@ pub fn reduce_task_execution(
                 }
             };
             if let Some(stop_scope) = stop {
-                if executor && late && !cancelled {
-                    apply_claim_ttl(&mut state)?;
-                }
                 intents.push(TaskExecutionIntent::Stop {
                     scope: stop_scope,
-                    reason: if cancelled { "cancelled" } else { "claim_ttl" }.to_owned(),
+                    reason: "cancelled".to_owned(),
                 });
                 facts.push(TaskExecutionFact::StopUnknown {
                     scope: scope.clone(),
@@ -2257,50 +2252,35 @@ pub fn reduce_task_execution(
             stop_op_id,
             runtime_exited,
         } => {
+            if !runtime_exited {
+                return Err(invalid_transition(
+                    "Reviewer launches no longer expire by time",
+                ));
+            }
             if state.status != TaskStatus::Review {
                 return Err(invalid_transition("Task is not awaiting review"));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
             if attempt.role != AttemptRole::Reviewer
-                || !(attempt.status == AttemptStatus::Starting
-                    || *runtime_exited && attempt.status == AttemptStatus::Running)
-            {
-                return Err(invalid_transition(
-                    "Only a pending reviewer launch can expire by time",
-                ));
-            }
-            ATTEMPT_STOP.apply(&mut attempt.status)?;
-            intents.push(TaskExecutionIntent::Stop {
-                scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: if *runtime_exited {
-                    "review_runtime_exited"
-                } else {
-                    "review_ttl"
-                }
-                .to_owned(),
-            });
-        }
-        TaskExecutionEvent::AnalystExpired { scope, stop_op_id } => {
-            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("analysis")
-            {
-                return Err(invalid_transition("Task is not awaiting analysis"));
-            }
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Analyst
                 || !matches!(
                     attempt.status,
                     AttemptStatus::Starting | AttemptStatus::Running
                 )
             {
                 return Err(invalid_transition(
-                    "Analysis TTL requires the live analyst assignment",
+                    "Review exit requires the reviewer assignment",
                 ));
             }
             ATTEMPT_STOP.apply(&mut attempt.status)?;
             intents.push(TaskExecutionIntent::Stop {
                 scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: "analysis_ttl".to_owned(),
+                reason: "review_runtime_exited".to_owned(),
             });
+        }
+        TaskExecutionEvent::AnalystExpired { .. } => {
+            return Err(invalid_transition(
+                "Analyst assignments no longer expire by time",
+            ));
         }
         TaskExecutionEvent::AggregateChildrenDone => {
             if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")
@@ -2483,22 +2463,8 @@ pub fn reduce_task_execution(
                 },
             });
         }
-        TaskExecutionEvent::ClaimTtl { scope, stop_op_id } => {
-            if validate_current_attempt_owner(&state, scope)?.role == AttemptRole::Executor {
-                apply_claim_ttl(&mut state)?;
-            }
-            let attempt = current_attempt_mut_owner(&mut state, scope)?;
-            if attempt.status != AttemptStatus::Starting {
-                return Err(invalid_transition("claim TTL requires starting Attempt"));
-            }
-            ATTEMPT_STOP.apply(&mut attempt.status)?;
-            intents.push(TaskExecutionIntent::Stop {
-                scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: "claim_ttl".to_owned(),
-            });
-            facts.push(TaskExecutionFact::StopUnknown {
-                scope: scope.clone(),
-            });
+        TaskExecutionEvent::ClaimTtl { .. } => {
+            return Err(invalid_transition("Claims no longer expire by time"));
         }
         TaskExecutionEvent::ManagerPlan { scope, stop_op_id }
         | TaskExecutionEvent::ManagerFinished { scope, stop_op_id } => {
@@ -2645,7 +2611,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::StopConfirmed {
             scope,
             native_work,
-            now_ms,
+            now_ms: _,
             retry_start_op_id,
         } => {
             let retry = retry_start_op_id.is_some();
@@ -2658,12 +2624,10 @@ pub fn reduce_task_execution(
                     Some("provider" | "analysis" | "blocked:owner_stop")
                 );
             let current = validate_current_attempt(&state, scope)?;
-            let deadline_ms = current.deadline_ms;
             let retry_allowed = state.status == TaskStatus::Running
-                || (current
+                || current
                     .role
-                    .matches_task(state.status, state.held_reason.as_deref())
-                    && *now_ms < deadline_ms);
+                    .matches_task(state.status, state.held_reason.as_deref());
             if retry && !retry_allowed {
                 return Err(invalid_transition(
                     "same-Attempt restart is no longer authorized",
@@ -2744,15 +2708,12 @@ pub fn reduce_task_execution(
         }
         TaskExecutionEvent::Recover {
             scope,
-            now_ms,
+            now_ms: _,
             evidence,
             stop_op_id,
         } => {
             let cancelled = state.status == TaskStatus::Cancelled;
             let current = validate_current_attempt_owner(&state, scope)?;
-            let executor = current.role == AttemptRole::Executor;
-            let expired = (state.status == TaskStatus::Claimed || !executor)
-                && *now_ms >= current.deadline_ms;
             let attempt_status = current.status;
             if attempt_status != AttemptStatus::Starting
                 && !(current
@@ -2764,10 +2725,7 @@ pub fn reduce_task_execution(
                     "start recovery requires starting Attempt",
                 ));
             }
-            if expired || cancelled {
-                if executor && expired && !cancelled {
-                    apply_claim_ttl(&mut state)?;
-                }
+            if cancelled {
                 let stop_scope = {
                     let attempt = current_attempt_mut_owner(&mut state, scope)?;
                     attempt.native_work = match evidence {
@@ -2785,7 +2743,7 @@ pub fn reduce_task_execution(
                 };
                 intents.push(TaskExecutionIntent::Stop {
                     scope: stop_scope,
-                    reason: if cancelled { "cancel" } else { "claim_ttl" }.to_owned(),
+                    reason: "cancel".to_owned(),
                 });
                 if matches!(evidence, RecoveryEvidence::Unknown) {
                     intents.push(TaskExecutionIntent::Readback {
@@ -2903,16 +2861,6 @@ fn edit_scope(state: &TaskExecutionState, rev: i64, op_id: String) -> Result<Com
     };
     scope.validate()?;
     Ok(scope)
-}
-
-fn apply_claim_ttl(state: &mut TaskExecutionState) -> Result<()> {
-    state.launch_failures = state.launch_failures.saturating_add(1);
-    let rule = if state.launch_infra_trial || state.launch_failures >= 3 {
-        CLAIM_TTL_LIMIT
-    } else {
-        CLAIM_TTL_RETRY
-    };
-    rule.apply_task(state)
 }
 
 fn stop_scope(attempt: &TaskAttempt, op_id: String) -> Result<CommandScope> {

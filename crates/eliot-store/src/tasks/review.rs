@@ -64,30 +64,8 @@ pub(crate) fn task_gate_event(
     )
 }
 
-// Keep Tasks before integration_steps in SQLite's join order. Only a review
-// with a reserved ticket needs a lookup of the exact step in its result.
-pub(super) const REBASED_REVIEW_RESERVATIONS: &str = "
-    SELECT t.id,s.common_dir,s.updated_at AS reserved_at,
-           60000*json_extract(workflow.definition,'$.limits.review_ttl_min') AS ttl
-    FROM tasks t
-    CROSS JOIN integration_steps s ON s.id=json_extract(t.result,'$.scope.op_id')
-      AND s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-    JOIN accepted_definitions workflow ON workflow.kind='workflow'
-      AND workflow.revision=json_extract(t.result,'$.workflow_rev')
-    WHERE t.status='review' AND t.queue_ticket>0
-      AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'";
-
-pub(crate) fn rebased_review_deadline(conn: &Connection, task: &str) -> Result<Option<i64>> {
-    conn.prepare_cached(&format!(
-        "SELECT reserved_at,ttl FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE id=?1"
-    ))
-    .map_err(sql_error!())?
-    .query_row([task], |row| {
-        Ok(row.get::<_, i64>(0)?.saturating_add(row.get(1)?))
-    })
-    .optional()
-    .map_err(sql_error!())
-}
+// Review reservations never expire on a clock: a reserved ticket stays
+// until the review verdict settles.
 
 /// Read the frozen result written by completion or by the assigned reviewer.
 /// The older Gate records retain the same result and id without an outer view.

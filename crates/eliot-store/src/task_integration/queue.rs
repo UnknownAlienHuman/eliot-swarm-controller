@@ -1037,15 +1037,6 @@ pub(super) fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationSt
     })
 }
 
-pub(super) fn integration_deadline(conn: &Connection, step: &TaskIntegrationStep) -> Result<i64> {
-    let workflow = crate::definitions::workflow_at_revision(conn, step.candidate.workflow_rev)?
-        .ok_or_else(|| stale("Integration workflow revision is missing"))?;
-    let ttl = i64::try_from(workflow.limits.integrate_ttl_min)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(60_000);
-    Ok(step.updated_at.saturating_add(ttl))
-}
-
 #[cfg(test)]
 mod rebuild_fifo_tests {
     use super::*;

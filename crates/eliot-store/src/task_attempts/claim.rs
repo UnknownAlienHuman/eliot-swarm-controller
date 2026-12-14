@@ -365,12 +365,7 @@ impl Store {
             }
             return finish_waiting_claim(tx, input, gate_events);
         }
-        let claim_ttl_min = workflow.map(|workflow| workflow.limits.claim_ttl_min);
-        let claim_deadline_ms = now.saturating_add(
-            i64::try_from(claim_ttl_min.unwrap_or(0))
-                .unwrap_or(0)
-                .saturating_mul(60_000),
-        );
+        let claim_deadline_ms = i64::MAX;
         let facts = ClaimFacts {
             task_id: input.task_id.clone(),
             expected_rev: input.expected_rev,

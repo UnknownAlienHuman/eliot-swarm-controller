@@ -121,45 +121,17 @@ impl Store {
         })
     }
 
-    pub fn integration_review_reservations(&self, now: i64) -> Result<ReviewReservations> {
+    pub fn integration_review_reservations(&self, _now: i64) -> Result<ReviewReservations> {
         self.ensure_committed_reads()?;
-        let mut statement = db!(self.connection.prepare_cached(&format!(
-            "SELECT id,reserved_at+ttl AS due,common_dir FROM ({REBASED_REVIEW_RESERVATIONS}) ORDER BY due"
-        )));
-        let mut rows = db!(statement.query([]));
-        let mut expired = Vec::new();
-        while let Some(row) = db!(rows.next()) {
-            let due: i64 = db!(row.get(1));
-            if due > now {
-                return Ok((expired, Some(due)));
-            }
-            expired.push((db!(row.get(2)), db!(row.get(0))));
-        }
-        Ok((expired, None))
+        Ok((Vec::new(), None))
     }
 
     pub fn release_expired_integration_review_reservation(
         &mut self,
-        task: &str,
-        now: i64,
+        _task: &str,
+        _now: i64,
     ) -> Result<Option<Event>> {
-        self.task_write(|tx| {
-            if !rebased_review_deadline(tx, task)?.is_some_and(|deadline| deadline <= now) {
-                return Ok(None);
-            }
-            db!(tx.execute(
-                "UPDATE tasks SET queue_ticket=0,updated_at=?2 WHERE id=?1",
-                params![task, now]
-            ));
-            insert_task_event(
-                tx,
-                now,
-                "task.review_reservation_expired",
-                task,
-                json!({"task_id":task}),
-            )
-            .map(Some)
-        })
+        Ok(None)
     }
 
     /// Recheck membership and the committed child outcome before changing the parent.
@@ -730,12 +702,7 @@ pub(crate) fn apply_task_execution_state_tx(
         TaskStatus::Integrating => Some("integration_preparing"),
         _ => None,
     };
-    let deadline = state
-        .current_attempt
-        .as_ref()
-        .filter(|_| wait == Some("review_verdict"))
-        .map(|attempt| attempt.deadline_ms);
-    sync_timed_task_wait_tx(tx, &state.task_id, wait, deadline, now)
+    sync_task_wait_tx(tx, &state.task_id, wait, now)
 }
 
 pub(crate) fn replace_task_check_result_tx(
@@ -1332,11 +1299,9 @@ pub(crate) fn record_review_decision_tx(
     task: &str,
     approved: bool,
     owner_gate: bool,
-    now: i64,
+    _now: i64,
 ) -> Result<()> {
-    let retain_ticket = approved
-        && !owner_gate
-        && rebased_review_deadline(tx, task)?.is_none_or(|deadline| now < deadline);
+    let retain_ticket = approved && !owner_gate;
     db!(tx.execute(
         "UPDATE tasks SET
            counters=json_set(counters,'$.review_rejects',

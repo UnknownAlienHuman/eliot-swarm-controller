@@ -576,7 +576,7 @@ fn workspace_writer_stopped(
 fn planned_workspace_intent(
     conn: &Connection,
     scope: &CommandScope,
-    now: i64,
+    _now: i64,
 ) -> Result<TaskRuntimeIntent> {
     scope.validate()?;
     let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
@@ -605,7 +605,6 @@ fn planned_workspace_intent(
         || intent.attempt.authorized_rev != scope.rev
         || state.is_none_or(|(status, reason)| {
             !intent.attempt.role.matches_task(status, reason.as_deref())
-                || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
         })
     {
         return Err(stale_workspace());

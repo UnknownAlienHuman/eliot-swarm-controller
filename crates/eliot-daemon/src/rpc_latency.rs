@@ -1098,6 +1098,7 @@ mod writer {
             claim_set(principal: &str, request: &ClaimSetRequest;) -> Change<ClaimSetResponse>;
             clear_changed_model_hold(expected: &ProviderHold, revision: &str;) -> Vec<eliot_core::Event>;
             clear_observed_quota_hold(expected: &ProviderHold, observed_at_ms: i64, now: i64) -> Vec<eliot_core::Event>;
+            clear_task_check_stall(id: &str;) -> ();
             clear_task_workspace_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
             clear_workspace_removal_write_guard(expected: &WorkspacePreparation, command_id: &str) -> WorkspacePreparation;
             close_observed_pr_sender(id: &str, boot: &str, process: Option<&ProcessIdentity>) -> bool;
@@ -1163,6 +1164,8 @@ mod writer {
             record_harness_check_failure(harness: &str, version: &str, profile: &str, failure: HarnessCheckFailure<'_>;) -> ();
             record_launch_instruction_delivery(command_id: &str, facts: &InstructionDeliveryView, expected_text: Option<&str>, delivered_text: Option<&str>;) -> bool;
             record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome;) -> ();
+            #[allow(clippy::too_many_arguments, reason = "Stall evidence is a flat Owner-visible fact row.")]
+            record_task_check_stall(id: &str, check_id: &str, quiet_ms: u64, cpu_time_ns: u64, read_bytes: u64, written_bytes: u64, output_bytes: u64;) -> ();
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
             #[expect(clippy::too_many_arguments, reason = "One SQL operation binds all seven frozen remote result inputs")]
             record_remote_task_result(binding: &TaskRemoteImportBinding, base: &str, tree: &str, commit: &str, detector_fingerprint: &str, verification_rejection: Option<&str>, scan_key: &SecretScanKey;) -> Change<bool>;

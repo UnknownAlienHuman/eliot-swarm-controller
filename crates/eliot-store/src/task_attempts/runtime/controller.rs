@@ -80,7 +80,6 @@ impl Store {
             format!(
                 "{TASK_RUNTIME_DISPATCH}
                  {ready}
-                 UNION SELECT task_id FROM ({TASK_CLAIM_EXPIRATIONS})
                  UNION SELECT task_id FROM dispatch
                  UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
                  UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
@@ -140,8 +139,7 @@ impl Store {
                            json_extract(value,'$[2]') AS op_id FROM json_each(?5)
                 ),
                 deadlines AS (
-                    SELECT task_id,deadline FROM ({TASK_CLAIM_EXPIRATIONS})
-                    UNION ALL SELECT task_id,json_extract(blocker,'$.retry_at_ms') FROM claim_waits
+                    SELECT task_id,json_extract(blocker,'$.retry_at_ms') FROM claim_waits
                       WHERE json_extract(blocker,'$.retry_at_ms')>created_at
                     UNION ALL SELECT w.task_id,COALESCE(h.retry_after,h.next_probe_at)
                       FROM claim_waits w

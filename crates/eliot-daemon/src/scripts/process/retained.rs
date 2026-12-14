@@ -6,7 +6,7 @@ use super::{
     local_process_command, run_check_process,
 };
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 
 const MAX_FAILURE_CONTEXT_BYTES: usize = 6 * 1024;
@@ -20,7 +20,7 @@ pub(crate) enum CheckOutcome {
 pub(crate) async fn run_retained_check(
     argv: &[String],
     workspace: &str,
-    deadline_ms: i64,
+    _deadline_ms: i64,
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
     base_oid: &str,
@@ -36,14 +36,13 @@ pub(crate) async fn run_retained_check(
         "GIT_INDEX_FILE",
         crate::git_monitor::git_path_argument(index_file)?,
     );
-    let timeout = Duration::from_millis(deadline_ms as u64);
     let outcome = run_check_process(
         command,
         Vec::new(),
-        timeout,
         policy.clone(),
         cancellation,
         Some(ProcessLease::Integration(lease)),
+        None,
     )
     .await;
     classify_outcome(outcome, &policy)

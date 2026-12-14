@@ -1,7 +1,7 @@
 use super::{Principal, Router};
 use eliot_core::{
     Error, ErrorCode, Result,
-    api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCostLimit, GoalDefinition, ProjectPolicyConfig},
+    api::{GoalCostLimit, GoalDefinition, ProjectPolicyConfig},
 };
 use serde_json::{Map, Value, json};
 
@@ -18,7 +18,6 @@ pub(in crate::router) async fn resolve_task_launch_goal(
         .and_then(Value::as_object);
     let mut defaults = Map::new();
     let mut project_policy = None;
-    let mut retry_approval_identity: Option<(Vec<String>, Option<String>)> = None;
     let project_id = args
         .get("registered_project")
         .filter(|_| args.get("chat") != Some(&Value::Bool(true)))
@@ -61,15 +60,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
                     &registration,
                 )
                 .await?;
-                let approved_argv = check.argv.clone();
                 defaults.insert("check".to_owned(), json!(check.argv));
-                if let Some(deadline_ms) = check.deadline_ms {
-                    defaults.insert("check_timeout_ms".to_owned(), json!(deadline_ms));
-                }
-                if check.check_timeout_retry_safe {
-                    defaults.insert("check_timeout_retry_safe".to_owned(), json!(true));
-                    retry_approval_identity = Some((approved_argv, None));
-                }
                 if let Some(max_cost) = policy.budget.max_cost.as_ref() {
                     defaults.insert("max_cost".to_owned(), json!(max_cost));
                 }
@@ -93,18 +84,8 @@ pub(in crate::router) async fn resolve_task_launch_goal(
             merge_tighter_goal_fields(&mut defaults, explicit)?;
         }
     }
-    if retry_approval_identity.is_some_and(|(approved_argv, approved_cwd)| {
-        defaults.get("check") != Some(&json!(approved_argv))
-            || defaults.get("check_cwd").and_then(Value::as_str) != approved_cwd.as_deref()
-    }) && !(owner
-        && explicit.is_some_and(|goal| {
-            goal.get("check_timeout_retry_safe")
-                .and_then(Value::as_bool)
-                == Some(true)
-        }))
-    {
-        defaults.remove("check_timeout_retry_safe");
-    }
+    defaults.remove("check_timeout_ms");
+    defaults.remove("check_timeout_retry_safe");
     defaults
         .entry("text")
         .or_insert_with(|| json!(crate::common::MANAGED_LAUNCH_DEFAULT_GOAL));
@@ -137,27 +118,18 @@ fn merge_tighter_goal_fields(
             )
         };
         match field.as_str() {
-            "max_rounds" | "check_timeout_ms" => {
+            "max_rounds" => {
                 let requested = value
                     .as_i64()
                     .filter(|limit| *limit > 0)
                     .ok_or_else(refusal)?;
-                let baseline = defaults
-                    .get(field)
-                    .and_then(Value::as_i64)
-                    .or((field == "check_timeout_ms").then_some(DEFAULT_GOAL_CHECK_TIMEOUT_MS));
+                let baseline = defaults.get(field).and_then(Value::as_i64);
                 if baseline.is_some_and(|limit| requested > limit) {
                     return Err(refusal());
                 }
             }
             "check" | "check_cwd" if defaults.get(field).unwrap_or(&Value::Null) != value => {
                 return Err(refusal());
-            }
-            "check_timeout_retry_safe" => {
-                let requested = value.as_bool().ok_or_else(refusal)?;
-                if requested && defaults.get(field).and_then(Value::as_bool) != Some(true) {
-                    return Err(refusal());
-                }
             }
             "max_cost" => {
                 let requested: GoalCostLimit =
@@ -231,20 +203,6 @@ pub(in crate::router) fn validate_launch_inputs(args: &Value, owner: bool) -> Re
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "only the Owner can grant a project policy opt-out",
-        ));
-    }
-    if !owner
-        && args
-            .get("goal")
-            .or_else(|| args.pointer("/assignment/goal"))
-            .and_then(Value::as_object)
-            .and_then(|goal| goal.get("check_timeout_retry_safe"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "only the Owner can approve a Goal check timeout retry",
         ));
     }
     if let Some(goal) = args.get("goal")

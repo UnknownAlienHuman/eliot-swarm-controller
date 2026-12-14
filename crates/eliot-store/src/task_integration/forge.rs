@@ -19,7 +19,7 @@ impl Store {
                 &step.candidate.author,
                 &probe.scope,
                 &probe.requirements,
-                now.saturating_add(probe.recovery_ms),
+                i64::MAX,
                 now,
             )?;
             if progress.terminal(now) {
@@ -32,13 +32,7 @@ impl Store {
             if now < progress.next_probe_at {
                 return Ok(TaskExternalCiWork::Waiting);
             }
-            let remaining = progress.deadline_at.saturating_sub(now);
-            let bound = if remaining > 0 {
-                remaining
-            } else {
-                probe.recovery_ms
-            };
-            probe.timeout_ms = u64::try_from(bound.min(60_000)).unwrap_or_default();
+            probe.timeout_ms = u64::try_from(probe.recovery_ms.min(60_000)).unwrap_or_default();
             Ok(TaskExternalCiWork::Probe(Box::new(probe)))
         })
     }
@@ -504,8 +498,9 @@ pub(super) struct FrozenCi {
     recovery_ms: i64,
 }
 
-/// The candidate owns the checks and their deadline. The target and its
+/// The candidate owns the checks. The target and its
 /// authority are still read from the live registration at each effect.
+/// External CI waits until it reports; polling uses a fixed interval.
 pub(super) fn frozen_ci_on(
     conn: &Connection,
     repository: &str,
@@ -519,9 +514,7 @@ pub(super) fn frozen_ci_on(
         .filter(|checks| !checks.is_empty())
         .map(|requirements| FrozenCi {
             requirements,
-            recovery_ms: i64::try_from(workflow.limits.integrate_ttl_min)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(60_000),
+            recovery_ms: 60_000,
         }))
 }
 
@@ -604,7 +597,7 @@ fn sync_external_ci_wait(
         ExternalCiState::Pending | ExternalCiState::Passed => "integration_ci_pending",
     };
     let mut wait = task_owner_wait_on(tx, &step.candidate.author.task, reason)?;
-    wait.next_at_ms = Some(progress.next_probe_at.min(progress.deadline_at));
+    wait.next_at_ms = Some(progress.next_probe_at);
     crate::coordination::sync_owner_wait_tx(
         tx,
         &format!("task:{}", step.candidate.author.task),
@@ -635,43 +628,16 @@ fn settle_ci_verdict(
     progress: &ExternalCiProgress,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let rejected = matches!(
-        progress.state,
-        ExternalCiState::Failed | ExternalCiState::Missing | ExternalCiState::WrongProducer
-    );
     let combined = step
         .candidate
         .train
         .as_ref()
         .is_some_and(|t| t.members.len() > 1);
-    if !rejected && !combined {
-        return hold_publication_tx(
-            tx,
-            step,
-            "integration_ci_deadline",
-            &Error::new(
-                ErrorCode::CheckTimeout,
-                "External CI did not settle before the integration deadline",
-            ),
-            now,
-        );
-    }
-    crate::check_runs::close_external_ci_tx(
-        tx,
-        &step.candidate.author.task,
-        &step.id,
-        now,
-        now >= progress.deadline_at,
-    )?;
+    crate::check_runs::close_external_ci_tx(tx, &step.candidate.author.task, &step.id, now, false)?;
     // CI identifies the outgoing tip, never an individual member of a stack.
     // Close its runs before releasing either half back to the FIFO.
     if combined {
-        let detail = if rejected {
-            progress.finding.as_deref()
-        } else {
-            Some("integration_ci_deadline")
-        };
-        return release_train_tx(tx, step, true, detail, now);
+        return release_train_tx(tx, step, true, progress.finding.as_deref(), now);
     }
     settle_integration_tx(
         tx,

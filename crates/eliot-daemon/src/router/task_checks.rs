@@ -115,7 +115,7 @@ impl Router {
         let receipt = TaskCheckReceipt {
             job_id,
             boot_id: boot_id()?,
-            deadline_at: now.saturating_add(run.command.fixed_deadline_ms()),
+            deadline_at: i64::MAX,
             cargo_cache_key: cargo.as_ref().map(|target| target.key.clone()),
             cleanup_pending: true,
             armed: false,
@@ -182,27 +182,49 @@ impl Router {
             })?;
             let mut command = environment.command(program);
             command.args(args).current_dir(checkout.check_worktree()?);
-            let timeout =
-                Duration::from_millis(receipt.deadline_at.saturating_sub(now_ms()).max(0) as u64);
             let (cancel, cancellation) = watch::channel(*shutdown.borrow());
+            let (stall_tx, mut stall_rx) = tokio::sync::mpsc::channel(1);
             let execution = run_check_process(
                 command,
                 Vec::new(),
-                timeout,
                 policy.clone(),
                 cancellation,
                 Some(self.check_process_lease(CheckProcessOwner::Policy(Arc::new(run.clone())))),
+                Some(stall_tx),
             );
             let monitor = self
                 .watch_check_authority(shutdown.clone(), |store| store.task_check_is_current(run));
             tokio::pin!(execution);
-            let result = tokio::select! {
-                result = &mut execution => result,
-                () = monitor => {
-                    cancel.send_replace(true);
-                    execution.await
+            tokio::pin!(monitor);
+            let result = loop {
+                tokio::select! {
+                    result = &mut execution => break result,
+                    () = &mut monitor => {
+                        cancel.send_replace(true);
+                        break execution.await;
+                    }
+                    stalled = stall_rx.recv() => {
+                        if let Some(evidence) = stalled {
+                            let id = run.id.clone();
+                            let check_id = run.check_id.clone();
+                            let _ = self
+                                .inner
+                                .store
+                                .record_task_check_stall(
+                                    &id,
+                                    &check_id,
+                                    evidence.quiet_ms,
+                                    evidence.cpu_time_ns,
+                                    evidence.read_bytes,
+                                    evidence.written_bytes,
+                                    evidence.output_bytes,
+                                )
+                                .await;
+                        }
+                    }
                 }
             };
+            let _ = self.inner.store.clear_task_check_stall(&run.id).await;
             let capture = match result {
                 ProcessOutcome::Completed(capture)
                 | ProcessOutcome::Failed {
@@ -226,12 +248,6 @@ impl Router {
                     return Ok(Some(TaskCheckOutcome::Error(
                         policy.redact_bounded(&error.message, 4096),
                     )));
-                }
-                ProcessOutcome::Failed {
-                    reason: ProcessFailure::Timeout,
-                    capture: Some(capture),
-                } if run.command.check_timeout_retry_safe && capture.custody_proven() => {
-                    return Ok(Some(TaskCheckOutcome::retryable_timeout()));
                 }
                 ProcessOutcome::Failed {
                     reason: ProcessFailure::Cancelled,

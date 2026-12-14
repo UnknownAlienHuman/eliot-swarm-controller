@@ -1354,19 +1354,13 @@ impl GateDefinition {
 pub struct LimitsDefinition {
     #[serde(default = "default_daemon_lost")]
     pub daemon_lost_min: u64,
-    pub claim_ttl_min: u64,
-    #[serde(default = "default_check_ttl")]
-    pub check_ttl_min: u64,
     #[serde(default = "default_check_output")]
     pub check_output_max_mib: u64,
-    #[serde(default = "default_review_ttl")]
-    pub review_ttl_min: u64,
-    #[serde(default = "default_integrate_ttl")]
-    pub integrate_ttl_min: u64,
-    /// Removed `held_ttl_min` setting, retained only so stored workflow
-    /// definitions that still carry the key keep decoding under
-    /// `deny_unknown_fields`. Never read, never written: Tasks have no
-    /// wall-clock limits.
+    /// Removed wall-clock TTLs, retained only so stored workflow
+    /// definitions that still carry the keys keep decoding under
+    /// `deny_unknown_fields`. Never read, never written: checks, claims,
+    /// integrations and reviews end on process exit or lost progress,
+    /// never on a fixed clock.
     #[serde(
         default,
         skip_serializing,
@@ -1376,23 +1370,50 @@ pub struct LimitsDefinition {
     #[schemars(skip)]
     #[doc(hidden)]
     pub legacy_held_ttl_min: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "claim_ttl_min",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_claim_ttl_min: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "check_ttl_min",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_check_ttl_min: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "review_ttl_min",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_review_ttl_min: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "integrate_ttl_min",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_integrate_ttl_min: (),
     #[serde(default = "default_disk_reserve")]
     pub disk_reserve_mb: u64,
-}
-fn default_check_ttl() -> u64 {
-    30
 }
 fn default_daemon_lost() -> u64 {
     10
 }
 fn default_check_output() -> u64 {
     64
-}
-fn default_review_ttl() -> u64 {
-    120
-}
-fn default_integrate_ttl() -> u64 {
-    30
 }
 fn default_disk_reserve() -> u64 {
     256
@@ -1401,28 +1422,19 @@ impl Default for LimitsDefinition {
     fn default() -> Self {
         Self {
             daemon_lost_min: default_daemon_lost(),
-            claim_ttl_min: 10,
-            check_ttl_min: default_check_ttl(),
             check_output_max_mib: default_check_output(),
-            review_ttl_min: default_review_ttl(),
-            integrate_ttl_min: default_integrate_ttl(),
             legacy_held_ttl_min: (),
+            legacy_claim_ttl_min: (),
+            legacy_check_ttl_min: (),
+            legacy_review_ttl_min: (),
+            legacy_integrate_ttl_min: (),
             disk_reserve_mb: default_disk_reserve(),
         }
     }
 }
 impl LimitsDefinition {
     fn validate(&self) -> Result<()> {
-        let minutes = [
-            self.daemon_lost_min,
-            self.claim_ttl_min,
-            self.check_ttl_min,
-            self.review_ttl_min,
-            self.integrate_ttl_min,
-        ];
-        if minutes
-            .iter()
-            .any(|value| !(1..=i64::MAX as u64 / 60_000).contains(value))
+        if !(1..=i64::MAX as u64 / 60_000).contains(&self.daemon_lost_min)
             || [self.check_output_max_mib, self.disk_reserve_mb]
                 .iter()
                 .any(|value| !(1..=i64::MAX as u64 / (1024 * 1024)).contains(value))

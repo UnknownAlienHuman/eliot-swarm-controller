@@ -602,8 +602,7 @@ impl Store {
                 && state.current_attempt.as_ref().is_some_and(|attempt| {
                     scope_matches_attempt(&request.scope, attempt)
                         && attempt.authorized_rev == request.scope.rev
-                        && (state.status == TaskStatus::Running
-                            || (state.status == TaskStatus::Claimed && now < attempt.deadline_ms))
+                        && matches!(state.status, TaskStatus::Running | TaskStatus::Claimed)
                 });
             if matches!(outcome, TaskRevisionOutcome::Acknowledged(_)) {
                 if dispatch == "applied" {
@@ -926,11 +925,6 @@ impl Store {
                         .current_attempt
                         .as_ref()
                         .is_none_or(|attempt| attempt.id != scope.attempt_id)
-                    || (state.status != TaskStatus::Running
-                        && now >= intent.attempt.deadline_ms
-                        && state.current_attempt.as_ref().is_none_or(|attempt| {
-                            attempt.status != AttemptStatus::Running
-                        }))
                 {
                     return Ok(None);
                 }
@@ -1251,29 +1245,6 @@ pub(super) fn supersede_recovered_revisions_tx(
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='revision_changed'
                    AND state IN ('planned','sending','unknown','applied')",
         params![start.task, start.r#gen, start.attempt_id, now],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
-pub(super) fn expire_claim_intents_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-        "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
-                 WHERE task_id=?3 AND gen=?5 AND attempt_id=?6
-                   AND ((op_id=?1 AND rev=?4 AND kind='start') OR kind='revision_changed')
-                   AND state='planned'",
-        params![
-            scope.op_id,
-            now,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id
-        ],
     )
     .map_err(sql_error!())?;
     Ok(())

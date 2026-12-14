@@ -564,16 +564,7 @@ fn continue_settled_task_tx(
         now,
     )?);
     if let Some(qualification) = adopted {
-        let (_, workflow) = super::tasks::accepted_task_workflow(tx)?;
-        let ttl = i64::try_from(workflow.limits.claim_ttl_min)
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Task claim TTL exceeds Store range",
-                )
-            })?
-            .saturating_mul(60_000);
-        transitions::rebind_parked_attempt_tx(tx, task, attempt, qualification, ttl, now)?;
+        transitions::rebind_parked_attempt_tx(tx, task, attempt, qualification, i64::MAX, now)?;
     }
     if provider_hold.is_some() || transition.state.status == TaskStatus::Ready {
         return Ok(events);

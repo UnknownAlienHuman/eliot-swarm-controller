@@ -79,10 +79,6 @@ impl TaskLaunchCheckBinding {
         if self.check_id.trim().is_empty()
             || self.command.argv.is_empty()
             || self.command.argv[0].trim().is_empty()
-            || self
-                .command
-                .deadline_ms
-                .is_none_or(|deadline| deadline <= 0)
             || self.command.at_turn_end.is_some()
             || self.check_inputs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
             || self
@@ -122,7 +118,6 @@ fn validate_task_launch_check_binding_tx(
         ));
     };
     let argv = core::split_windows_command_line(&check.run);
-    let ttl_ms = (workflow.limits.check_ttl_min * 60_000) as i64;
     if binding.check_id.trim().is_empty()
         || definition
             .checks
@@ -138,10 +133,6 @@ fn validate_task_launch_check_binding_tx(
             .is_some_and(|resource| resource != "cargo")
         || binding.command.argv.is_empty()
         || binding.command.argv[0].trim().is_empty()
-        || binding
-            .command
-            .deadline_ms
-            .is_none_or(|deadline| deadline <= 0 || deadline > ttl_ms)
         || binding.check_inputs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
         || binding
             .check_inputs

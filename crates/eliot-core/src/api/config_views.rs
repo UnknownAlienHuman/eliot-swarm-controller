@@ -89,8 +89,12 @@ pub struct ProjectPolicyConfig {
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicyCheck {
     pub argv: Vec<String>,
+    /// Retired wall-clock bound. Decoded for old receipts, never written
+    /// for new checks and never used to kill a process: a check ends on
+    /// exit or lost progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<i64>,
+    /// Retired timeout-retry marker. Decoded for old receipts, never set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_timeout_retry_safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,10 +102,10 @@ pub struct ProjectPolicyCheck {
 }
 
 impl ProjectPolicyCheck {
-    /// Project checks outside a Goal round use the fixed default.
+    /// No wall-clock deadline: checks run until exit, cancellation or
+    /// lost authority. Kept for old receipt comparisons only.
     pub fn fixed_deadline_ms(&self) -> i64 {
-        self.deadline_ms
-            .unwrap_or(super::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
+        i64::MAX
     }
 }
 
@@ -198,18 +202,9 @@ pub fn normalize_project_policy(
         }
         configured.argv =
             normalize_project_command_argv(&configured.argv, source, offset, id, field)?;
-        if configured.deadline_ms.is_some_and(|deadline_ms| {
-            !(super::MIN_GOAL_CHECK_TIMEOUT_MS..=super::MAX_GOAL_CHECK_TIMEOUT_MS)
-                .contains(&deadline_ms)
-        }) {
-            return Err(config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.policy.check.deadline_ms"),
-                "must be between 1000 and 600000 milliseconds",
-                ErrorCode::ProfileError,
-            ));
-        }
+        // Retired wall-clock bound: old configs decode, new ones never set it.
+        configured.deadline_ms = None;
+        configured.check_timeout_retry_safe = false;
     }
 
     let legacy_rounds_used = policy.budget.max_rounds.is_none() && legacy_max_rounds.is_some();

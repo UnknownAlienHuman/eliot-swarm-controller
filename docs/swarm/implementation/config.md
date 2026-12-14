@@ -81,7 +81,7 @@ Trigger feedback limitation on main `f0814bc8`: `crates/eliot-daemon/src/router/
 
 `projects.<project>.git.publication.task_publication` defaults to `main`. Choose `branch` to publish the prepared OID to the Task-owned branch on the approved origin before the main step, or `pull_request` to also create or update the PR through the approved `github_cli` repository and base. Both use separate journal admissions. The main step still requires its own Gate and evidence. Hardened publication supports `main` and `pull_request` with the approved GitHub CLI user login. The owned branch and PR use the hardened policy for PR publication. The main step qualifies separately for an exact expected-old update.
 
-An accepted workflow can require external CI only for named projects. Under `[external_ci.<project>.<check>]`, set `kind` to `check_run` or `commit_status` and `name` to the GitHub check name or status context. An optional positive `producer_id` selects the GitHub App for a check run or the creator for a commit status. The project must publish an owned branch and select an approved GitHub repository. `integrate_ttl_min` bounds the initial wait and sets the recovery interval after expiry.
+An accepted workflow can require external CI only for named projects. Under `[external_ci.<project>.<check>]`, set `kind` to `check_run` or `commit_status` and `name` to the GitHub check name or status context. An optional positive `producer_id` selects the GitHub App for a check run or the creator for a commit status. The project must publish an owned branch and select an approved GitHub repository. External CI waits until it reports Passed or Failed; polling uses a fixed 60-second interval.
 
 Config API сохраняет целую проверенную ревизию в Store до применения/экспорта; прямое редактирование экспортного файла не меняет работающий демон. Bootstrap нового data-dir может импортировать первоначальный config.toml один раз. Дальше `config edit` изменяет регистрацию/локальную политику, `routes edit` — accounts/routes, `workflow edit` — конвейер; все используют тот же admission, expected_rev и id. Каждая принятая правка routes.toml получает `routes_rev`. Перед новым запуском, resume и применением Gate вида claim/replace_executor демон сверяет закреплённые `route_binding` с текущими определением выбранного Route, effective ProcessProfile и явным fallback. Binding остаётся действительным после несвязанной правки; смена или удаление выбранного Route, изменение его harness/verified_version/model/account/ProcessProfile либо отзыв fallback требует пересчёта до эффекта. Идентификатор Route сам по себе не даёт права незаметно привязаться к новой конфигурации. Эти проверки используют актуальные применимые Hold, account capacity и reserve с учётом уже принятого резерва по [routing.md](routing.md). Изменение routes.toml не создаёт новый owner prompt, если выбранная привязка и явное разрешение fallback остаются действительными; оно не инвалидирует Gate для artifact/review/merge. Правка Project, Grant или SecretRef не становится доступной через агентский principal. Локальный файл/ACL одного пользователя не защищает от вредоносного процесса того же владельца.
 
@@ -167,12 +167,11 @@ dependency = "auto"            # отказ зависимости: auto — з�
 
 [limits]
 daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше (в протоколе — секунды)
-claim_ttl_min = 10
-check_ttl_min = 30
 check_output_max_mib = 64 # суммарный очищенный stdout+stderr одной проверки; превышение — error
-review_ttl_min = 120
-integrate_ttl_min = 30
 disk_reserve_mb = 256     # минимальный резерв тома; 5% — только предупреждение
+# Проверки, claim, ревью и интеграция не имеют wall-clock TTL: они кончаются
+# выходом процесса или потерей прогресса. Старые workflow с claim/check/
+# review/integrate_ttl_min декодируются, ключи игнорируются.
 ```
 
 Учёт расхода Attempt описан в [task-controller.md](task-controller.md#учёт-расхода-attempt). Доступность провайдера и смену маршрута определяет [routing.md](routing.md#hold-и-квота).

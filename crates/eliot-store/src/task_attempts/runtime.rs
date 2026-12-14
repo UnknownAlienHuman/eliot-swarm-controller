@@ -5,35 +5,6 @@ use super::*;
 mod controller;
 pub(super) use super::transitions::begin_task_start_tx;
 
-// A stopping Attempt keeps the exact pending Stop across restarts. Its
-// readback retry time controls dispatch independently of this deadline.
-// A fresh Stop can postdate the claim deadline. Give it its first
-// dispatch, but include interrupted sends and deferred readbacks on boot.
-// Project the Task key directly so a single expiry check can seek the
-// Task before looking up its latest Start or pending Stop.
-pub(super) const TASK_CLAIM_EXPIRATIONS: &str = "
-        SELECT i.scope_json, t.id AS task_id, i.op_id, CASE WHEN i.kind='start' AND a.role IN ('reviewer','analyst') THEN a.deadline_ms
-            ELSE MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
-                THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) END AS deadline
-        FROM tasks t
-        JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
-        JOIN task_runtime_intents i ON i.op_id=(
-          SELECT latest.op_id FROM task_runtime_intents latest
-          WHERE latest.task_id=t.id AND latest.gen=t.gen AND latest.attempt_id=a.attempt_id
-            AND latest.kind=CASE WHEN a.status='stopping' THEN 'stop' ELSE 'start' END
-            AND (latest.kind='start' OR latest.state IN ('planned','sending','unknown'))
-          ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
-        WHERE ((a.status='stopping' AND (a.deadline_ms>i.created_at OR i.state IN ('sending','unknown')
-                OR CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.retry_at_ms') END IS NOT NULL))
-            OR ((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
-                AND a.status='starting')
-            OR (t.status='review' AND a.role='reviewer' AND a.status='starting')
-            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
-                AND a.status IN ('starting','running')))
-          AND i.state IN ('planned','sending','unknown','applied','refused')
-          AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
-              WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id)";
-
 pub(super) const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
           SELECT i.scope_json, i.task_id, i.op_id, i.created_at, i.kind, i.state,
@@ -116,7 +87,6 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
               AND t.current_attempt_id=i.attempt_id AND t.rev=i.rev AND t.gen=i.gen
               AND t.status IN ('claimed','running') AND a.authorized_rev=i.rev
               AND a.status IN ('starting','running') AND c.process_identity_json IS NOT NULL
-              AND (t.status='running' OR a.deadline_ms>?1)
               AND (
                 (i.state='planned' AND NOT EXISTS (
                    SELECT 1 FROM task_runtime_intents old
@@ -503,7 +473,6 @@ pub(super) fn reconcile_edited_start_on(
         attempt.status,
         AttemptStatus::Starting | AttemptStatus::Running
     ) || !matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
-        || (state.status == TaskStatus::Claimed && now >= attempt.deadline_ms)
     {
         return Ok(());
     }
