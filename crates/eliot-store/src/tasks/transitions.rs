@@ -1312,6 +1312,14 @@ pub(crate) fn record_review_decision_tx(
     Ok(())
 }
 
+pub(crate) fn release_review_reservation_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET queue_ticket=0 WHERE id=?1 AND status='review' AND queue_ticket<>0",
+        [task],
+    ));
+    Ok(())
+}
+
 pub(crate) fn record_review_restart_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
     let restarts: i64 = db!(tx.query_row(
         "UPDATE tasks SET queue_ticket=0,

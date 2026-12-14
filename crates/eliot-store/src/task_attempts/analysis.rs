@@ -421,7 +421,7 @@ impl Store {
                     tx, now, "x.user.notify", &scope.task,
                     json!({
                         "title":"Review assigned to the same model",
-                        "message":"A different model is unavailable. Swarm will run the reviewer in a fresh session.",
+                        "message":"Swarm will run the reviewer in a fresh session using the author's model.",
                         "task_id":scope.task,"attempt_id":scope.attempt_id,"independence":independence,
                     }),
                 )?);
@@ -789,6 +789,15 @@ fn admit_independent_attempt_tx(
     let routes = definitions::routes(tx)?;
     let workflow = task_verdict_workflow(tx, &scope.task)?;
     let author_family = analysis_author_family_on(tx, author)?;
+    let fallback_route = if role == AttemptRole::Reviewer
+        && let Some(previous) = &state.current_attempt
+        && previous.role == AttemptRole::Reviewer
+        && detector::stopped_for_missing_report(tx, previous)?
+    {
+        Some(&previous.route_binding.route_id)
+    } else {
+        None
+    };
     let mut selected = None;
     let mut candidate_count = 0usize;
     let mut held_count = 0usize;
@@ -835,7 +844,10 @@ fn admit_independent_attempt_tx(
             continue;
         }
         selected = Some(choice);
-        break;
+        // Keep the previous route only if no other qualified choice is available.
+        if Some(&choice.binding.route_id) != fallback_route {
+            break;
+        }
     }
     let Some(choice) = selected else {
         if candidate_count > 0

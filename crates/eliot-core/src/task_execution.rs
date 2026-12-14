@@ -681,7 +681,6 @@ pub enum TaskExecutionEvent {
     ReportMissing {
         scope: CommandScope,
         stop_op_id: String,
-        review_exhausted: bool,
     },
     Edit {
         expected_rev: i64,
@@ -1114,7 +1113,6 @@ lifecycle_rules! {
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         REPORT_RETRY: [Running] "report_missing" ["executor_reassignment"] => Some(TaskStatus::Ready);
         REVIEW_RETRY: [Review] "report_missing" ["reviewer_reassignment"] => None;
-        REVIEW_LIMIT: [Review] "report_missing" ["reviewer_exhausted"] => Some(TaskStatus::Held), "infra";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
         CANCEL_INTEGRATION: [Held,Integrating] "cancel" ["integration_owned"] => None;
@@ -2261,11 +2259,7 @@ pub fn reduce_task_execution(
                 state.status = TaskStatus::Ready;
             }
         }
-        TaskExecutionEvent::ReportMissing {
-            scope,
-            stop_op_id,
-            review_exhausted,
-        } => {
+        TaskExecutionEvent::ReportMissing { scope, stop_op_id } => {
             let current = validate_current_attempt(&state, scope)?;
             if current.status != AttemptStatus::Running {
                 return Err(invalid_transition(
@@ -2274,7 +2268,6 @@ pub fn reduce_task_execution(
             }
             let rule = match current.role {
                 AttemptRole::Executor => REPORT_RETRY,
-                AttemptRole::Reviewer if *review_exhausted => REVIEW_LIMIT,
                 AttemptRole::Reviewer => REVIEW_RETRY,
                 _ => return Err(invalid_transition("No report due from this Attempt")),
             };

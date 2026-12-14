@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
+const MISSING_REPORT_STOP: &str = "missing-report-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
 
@@ -1111,12 +1112,10 @@ pub(super) fn settle_observed_report_tx(
                 stop_data,
             )?]);
         };
-        let review_exhausted = attempt.role == AttemptRole::Reviewer
-            && crate::tasks::record_review_restart_tx(tx, &scope.task)?;
-        if review_exhausted {
-            crate::tasks::remember_review_hold_tx(tx, &scope.task)?;
+        if attempt.role == AttemptRole::Reviewer {
+            crate::tasks::release_review_reservation_tx(tx, &scope.task)?;
         }
-        stop_data["action"] = json!(if review_exhausted { "hold" } else { "reassign" });
+        stop_data["action"] = json!("reassign");
         stop_data["detail"] = json!(if prior == TaskDispatchState::Applied {
             "The follow-up turn also ended without a report. Stopping the Attempt."
         } else {
@@ -1124,8 +1123,7 @@ pub(super) fn settle_observed_report_tx(
         });
         TaskExecutionEvent::ReportMissing {
             scope: scope.clone(),
-            stop_op_id: format!("missing-report-stop-{source_seq}"),
-            review_exhausted,
+            stop_op_id: format!("{MISSING_REPORT_STOP}{source_seq}"),
         }
     };
     let transition = reduce_task_execution(&state, &event)?;
@@ -1142,6 +1140,18 @@ pub(super) fn settle_observed_report_tx(
         )?);
     }
     Ok(events)
+}
+
+/// Look up the exact Stop by its source turn, including after daemon recovery.
+pub(super) fn stopped_for_missing_report(conn: &Connection, attempt: &TaskAttempt) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_counter_observations o
+         JOIN task_runtime_intents i ON i.op_id=?1 || o.source_seq
+         WHERE o.attempt_id=?2 AND o.rev=?3 AND i.attempt_id=o.attempt_id
+           AND i.kind='stop' AND i.state='applied')",
+        params![MISSING_REPORT_STOP, attempt.id, attempt.authorized_rev],
+        |row| row.get(0),
+    )))
 }
 
 fn decode_snapshot(encoded: &str) -> Result<TaskTurnSnapshot> {
