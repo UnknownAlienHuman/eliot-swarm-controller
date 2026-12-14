@@ -261,6 +261,39 @@ fn document(
     Ok(())
 }
 
+fn status_entries(text: &str) -> Vec<(usize, &str, Vec<&str>)> {
+    let mut entries = Vec::new();
+    for (i, line) in source::lines(text).enumerate() {
+        if re!(r"^ {0,3}#{2,6}[ \t]+").is_match(line) {
+            entries.push((i + 1, line, Vec::new()));
+        } else if !line.trim().is_empty()
+            && let Some((_, _, body)) = entries.last_mut()
+        {
+            body.push(line);
+        }
+    }
+    entries
+}
+
+pub(crate) fn check_status(ws: &Workspace, commit: &str, errors: &mut Vec<String>) -> Result<()> {
+    const STATUS: &str = "docs/swarm/STATUS.md";
+    let base = ws.capture("git", &["show", &format!("{commit}:{STATUS}")])?;
+    // Preserve each historical report or reference table only while it remains unchanged.
+    let mut historical: BTreeSet<_> = status_entries(std::str::from_utf8(&base)?)
+        .into_iter()
+        .map(|(_, heading, body)| (heading, body))
+        .collect();
+    let current = fs::read_to_string(ws.root.join(STATUS))?;
+    for (line, heading, body) in status_entries(&current) {
+        if body.len() != 1 && !historical.remove(&(heading, body)) {
+            errors.push(format!(
+                "{STATUS}:{line}: expected one nonblank line under '{heading}', keep details in the PR"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check(
     root: &Path,
     sources: &Sources,

@@ -318,6 +318,7 @@ pub(crate) fn run() -> Result<()> {
         true,
     )?);
     problems.extend(target_docs::check(&ws.root, &files, entries)?);
+    target_docs::check_status(&ws, &commit, &mut problems)?;
     problems.extend(codemap::check(&ws, &meta, &files, entries, codemap::Mode::Default)?.errors);
     let base_map = ws.capture("git", &["show", &format!("{commit}:{MAP}")])?;
     removed_map_entries(entries, &base_map, &ws, &mut problems)?;
