@@ -1,8 +1,27 @@
-//! Shared ACP JSON-RPC framing and request correlation over an owned child.
-//!
-//! Adapter-specific notification classification and ordered response fences
-//! stay with the adapter. This module owns the common ACP request, reply, and
-//! notification transport used by ACP profiles.
+//! Shared ACP v1: JSON-RPC framing and request correlation over an owned
+//! child, and the one ACP driver every ACP harness runs. A harness supplies
+//! only its [`vendor::AcpVendor`].
+
+mod events;
+mod frames;
+pub mod hooks;
+pub mod host;
+mod session;
+mod task;
+mod updates;
+pub mod vendor;
+
+/// The event families an ACP Runtime publishes.
+pub use events::FAMILIES;
+
+/// The driver-internal view of the ACP wire and transport types.
+pub(crate) mod native {
+    pub(crate) use super::frames::*;
+    pub(crate) use super::updates::*;
+    pub(crate) use super::{
+        ConfigOption, InitializeResult, LoadSessionResult, SessionResult, prompt_params,
+    };
+}
 
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy, StderrSnapshot};
 use serde::Serialize;

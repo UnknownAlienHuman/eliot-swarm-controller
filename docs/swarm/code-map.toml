@@ -5968,20 +5968,22 @@ why = "Project native Antigravity model selectors into the shared catalogue."
 src = "checked"
 
 [[entry]]
-path = "plugins/antigravity/src/events.rs"
-fate = "rewrite"
+path = "crates/eliot-plugin/src/acp/events.rs"
+fate = "keep"
 stage = 12
-target = "plugins/antigravity.md"
-why = "Translate Antigravity-specific updates, hooks, permission offers and provider evidence into scoped Runtime facts."
+target = "plugins/acp.md"
+take = "Translate ACP v1 session updates, permission offers, prompt fences and native-run evidence into scoped Runtime facts for every ACP vendor."
+why = "Translate ACP v1 session updates, permission offers, prompt fences and native-run evidence into scoped Runtime facts for every ACP vendor."
 src = "checked"
 edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }, { stage = 12, what = "Use shared ordered Stop evidence and keep compaction tied to the exact ACP prompt response.", refs = ["plugins/antigravity/src/events.rs:979", "plugins/antigravity/src/events.rs:2838"], symbols = ["OrderedStop", "bind_stop"] }]
 
 [[entry]]
-path = "plugins/antigravity/src/host.rs"
-fate = "rewrite"
+path = "crates/eliot-plugin/src/acp/host.rs"
+fate = "keep"
 stage = 12
-target = "plugins/antigravity.md"
-why = "Dispatch both Antigravity execution scopes through the shared Runtime and translate commands to the ACP session."
+target = "plugins/acp.md"
+take = "Dispatch both execution scopes of an ACP harness through the shared Runtime and translate commands to the ACP session."
+why = "Dispatch both execution scopes of an ACP harness through the shared Runtime and translate commands to the ACP session."
 src = "checked"
 edits = [{ stage = 0, what = "quota.read (host.rs:239) отвечает unsupported вместо crate::quota::read", refs = ["plugins/antigravity/src/host.rs:239"] }]
 
@@ -6087,12 +6089,12 @@ why = "The scanner only tracked identities of SYSTEM/CHECKPOINT/DONE rows. Manua
 src = "checked"
 
 [[entry]]
-path = "plugins/antigravity/src/hooks.rs"
+path = "crates/eliot-plugin/src/acp/hooks.rs"
 fate = "keep"
 stage = 12
-target = "plugins/antigravity.md"
-take = "Translate Antigravity hook callbacks through authenticated Runtime-owned IPC."
-why = "Translate Antigravity hook callbacks through authenticated Runtime-owned IPC."
+target = "plugins/acp.md"
+take = "Carry ACP vendor command-hook callbacks (Antigravity PreInvocation and Stop) over authenticated Runtime-owned IPC."
+why = "Carry ACP vendor command-hook callbacks (Antigravity PreInvocation and Stop) over authenticated Runtime-owned IPC."
 src = "checked"
 
 [[entry]]
@@ -6114,11 +6116,12 @@ why = "reuse-map: взять native/types.rs как основу общего AC
 src = "reuse-map"
 
 [[entry]]
-path = "plugins/antigravity/src/session.rs"
-fate = "rewrite"
+path = "crates/eliot-plugin/src/acp/session.rs"
+fate = "keep"
 stage = 12
 target = "plugins/acp.md"
-why = "Use the shared ACP wire types and client under Runtime custody. Keep vendor settings, permission and hook policy in the Antigravity profile."
+take = "Drive one ACP v1 session under Runtime custody: setup, resume, prompt, cancel, configure and stop, with vendor settings from the ACP vendor."
+why = "Drive one ACP v1 session under Runtime custody: setup, resume, prompt, cancel, configure and stop, with vendor settings from the ACP vendor."
 src = "checked"
 edits = [
   { stage = 12, what = "Replace the Antigravity cancel refusal with qualified ACP capability gating and runtime confirmation of interruption.", refs = ["plugins/antigravity/src/session.rs:53"], symbols = ["crate::capabilities::CANCEL_TURN_REFUSAL"] },
@@ -7747,7 +7750,7 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-plugin/src/acp.rs"
+path = "crates/eliot-plugin/src/acp/mod.rs"
 fate = "keep"
 stage = 12
 target = "plugins/acp.md"
@@ -7756,25 +7759,25 @@ why = "Shared ACP v1 wire types, bounded requests and response correlation for l
 src = "checked"
 
 [[entry]]
-path = "plugins/antigravity/src/native/frames.rs"
+path = "crates/eliot-plugin/src/acp/frames.rs"
 fate = "keep"
 stage = 12
-target = "plugins/antigravity.md"
-take = "Order terminal responses after session updates on the Antigravity stream."
-why = "Order terminal responses after session updates on the Antigravity stream."
+target = "plugins/acp.md"
+take = "Order ACP terminal responses after the session updates that precede them on the native stream."
+why = "Order ACP terminal responses after the session updates that precede them on the native stream."
 src = "checked"
 
 [[entry]]
-path = "plugins/antigravity/src/native/updates.rs"
+path = "crates/eliot-plugin/src/acp/updates.rs"
 fate = "keep"
 stage = 12
-target = "plugins/antigravity.md"
-take = "Interpret Antigravity native updates, requests and provider usage."
-why = "Interpret Antigravity native updates, requests and provider usage."
+target = "plugins/acp.md"
+take = "Interpret ACP v1 native updates, permission requests and usage."
+why = "Interpret ACP v1 native updates, permission requests and usage."
 src = "checked"
 
 [[entry]]
-path = "plugins/antigravity/src/task.rs"
+path = "crates/eliot-plugin/src/acp/task.rs"
 fate = "keep"
 stage = 12
 target = "runtime.md"
@@ -7934,4 +7937,31 @@ stage = 12
 target = "migration.md"
 take = "One standalone development checker for architecture, ownership, migration, and changed-package build selection. Not linked into Swarm runtime or release CLI."
 why = "Keep the existing developer verification gates without requiring an interpreter."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-plugin/src/acp/vendor.rs"
+fate = "keep"
+stage = 12
+target = "plugins/acp.md"
+take = "Describe what one ACP vendor gives the shared ACP driver: names, launch plan, option ids, hooks and read-only side commands."
+why = "Describe what one ACP vendor gives the shared ACP driver: names, launch plan, option ids, hooks and read-only side commands."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/acp_vendor.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "The Antigravity ACP vendor: quota text, Stop reasons, owner-rules metadata, model catalogue, conversation delete."
+why = "The Antigravity ACP vendor: quota text, Stop reasons, owner-rules metadata, model catalogue, conversation delete."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/hook_config.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Stage and remove the per-generation Antigravity hook-discovery root with its hooks.json and bundled skill."
+why = "Stage and remove the per-generation Antigravity hook-discovery root with its hooks.json and bundled skill."
 src = "checked"

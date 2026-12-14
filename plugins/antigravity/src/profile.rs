@@ -17,11 +17,10 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    events::FAMILIES,
-    native::{InitializeResult, SessionResult},
-    profile_config::ANTIGRAVITY_EFFORTS,
-    session::without_verbatim_prefix,
+use crate::{hook_config::without_verbatim_prefix, profile_config::ANTIGRAVITY_EFFORTS};
+use eliot_plugin::acp::{
+    InitializeResult, SessionResult,
+    vendor::{AcpPlan, ConfigureTarget, OwnedNativeConfig},
 };
 
 pub(crate) const ISOLATED_GEMINI_SCOPE: &str = ":isolated-gemini:";
@@ -244,7 +243,11 @@ impl Plan {
             ));
         }
         if task.is_none() {
-            validate_source_plan("Antigravity", FAMILIES, params.source_plan.as_ref())?;
+            validate_source_plan(
+                "Antigravity",
+                eliot_plugin::acp::FAMILIES,
+                params.source_plan.as_ref(),
+            )?;
         }
         let profile = params
             .profile
@@ -760,24 +763,61 @@ fn isolated_gemini_root(
     Ok(parent.join(format!("{agent}-g{origin}-agy")))
 }
 
-/// A resolved `configure` target: the effective native selectors the
-/// session must prove (the explicit `--effort` wins over a model suffix;
-/// either falls back to the tracked session level, and the base falls
-/// back to the tracked session base for an effort-only change). The
-/// effective model id recombines base and level so the overlay vocabulary
-/// matches the frozen profile ids. The verbatim request stays in the
-/// retained command args; the Router records it from there.
-#[derive(Debug)]
-pub(crate) struct ConfigureTarget {
-    pub base: String,
-    pub level: Option<String>,
-    pub effective_model: String,
-}
-
 /// Resolve one `configure` request against the session's tracked
 /// selectors. Pure and natively ignorant: the caller proves the resolved
 /// values against the advertised options, writes them, and verifies the
 /// echo before the Router stores anything.
+impl AcpPlan for Plan {
+    fn launch(&self) -> &NativeLaunch {
+        &self.launch
+    }
+
+    fn policy(&self) -> &SecretPolicy {
+        &self.policy
+    }
+
+    fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    fn resume(&self) -> Option<&str> {
+        Plan::resume(self)
+    }
+
+    fn hook_discovery(&self) -> Option<&Path> {
+        Some(&self.hook_discovery)
+    }
+
+    fn mcp_server_entry(&self) -> Result<Value> {
+        Plan::mcp_server_entry(self)
+    }
+
+    fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
+        Plan::check_session(self, init, session)
+    }
+
+    fn config_writes(&self) -> Vec<(String, String)> {
+        Plan::config_writes(self)
+    }
+
+    fn mode(&self) -> Option<&str> {
+        Plan::mode(self)
+    }
+
+    fn requested(&self) -> Value {
+        Plan::requested(self)
+    }
+
+    fn effective_target(&self) -> (String, Option<String>) {
+        Plan::effective_target(self)
+    }
+
+    fn install_native_config(&self, instance: &Path) -> Result<Option<Box<dyn OwnedNativeConfig>>> {
+        Ok(crate::mcp::install(self, instance)?
+            .map(|config| Box::new(config) as Box<dyn OwnedNativeConfig>))
+    }
+}
+
 pub(crate) fn resolve_configure_target(
     args: &Value,
     current_base: &str,

@@ -8,7 +8,7 @@ use std::{
 use eliot_core::{Error, Result};
 pub(super) const MCP_CONFIG_FILE: &str = "mcp_config.json";
 
-use crate::{profile::Plan, session::without_verbatim_prefix};
+use crate::{hook_config::without_verbatim_prefix, profile::Plan};
 
 pub(crate) struct OwnedConfig(Option<PathBuf>);
 
@@ -22,6 +22,14 @@ impl OwnedConfig {
 #[cfg(test)]
 pub(super) fn owned_config_fixture(root: PathBuf) -> OwnedConfig {
     OwnedConfig(Some(root))
+}
+
+impl eliot_plugin::acp::vendor::OwnedNativeConfig for OwnedConfig {
+    fn release(self: Box<Self>, process_exit_observed: bool) {
+        if !process_exit_observed {
+            (*self).preserve();
+        }
+    }
 }
 
 impl Drop for OwnedConfig {

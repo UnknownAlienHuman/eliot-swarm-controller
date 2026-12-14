@@ -493,7 +493,9 @@ async fn probe_task_route_capabilities(
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .find(|frame| frame.get("id") == Some(&serde_json::json!(1)))
         .and_then(|frame| frame.get("result").cloned())
-        .and_then(|result| serde_json::from_value::<crate::native::InitializeResult>(result).ok())
+        .and_then(|result| {
+            serde_json::from_value::<eliot_plugin::acp::InitializeResult>(result).ok()
+        })
         .ok_or_else(task_route_probe_error)?;
     if initialize.protocol_version != 1 {
         return Err(task_route_probe_error());

@@ -1,4 +1,5 @@
-//! Vendor command-hook helper and private authenticated IPC for Google Antigravity.
+//! Vendor command-hook helper and private authenticated IPC for ACP vendors
+//! whose CLI runs Eliot on `PreInvocation` and `Stop` (Google Antigravity).
 //!
 //! Antigravity (AGY 1.5.2) supports lifecycle hooks declared in `hooks.json`.
 //! During `PreInvocation`, AGY invokes the configured command hook over stdio,
@@ -19,11 +20,11 @@
 use eliot_core::ErrorCode;
 use std::{ffi::OsString, sync::Arc, time::Duration};
 
-use eliot_core::{Error, Result};
-use eliot_plugin::{
+use crate::{
     MAX_FRAME_BYTES,
     native_transport::{ProcessBirthIdentity, current_process_birth_identity},
 };
+use eliot_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -43,6 +44,19 @@ pub const ENV_HOOK_TOKEN: &str = "ELIOT_AGY_HOOK_TOKEN";
 
 /// Environment variable specifying the path to the Eliot hook helper executable.
 pub const ENV_HOOK_HELPER: &str = "ELIOT_AGY_HOOK_HELPER";
+
+/// The current Eliot executable, which serves as the hook helper.
+pub fn hook_helper_path() -> Result<std::path::PathBuf> {
+    let helper = std::env::current_exe()
+        .map_err(|_| Error::new(ErrorCode::IoError, "Could not locate the Eliot hook helper"))?;
+    if !helper.is_absolute() || !helper.is_file() {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Eliot hook helper path is not an existing absolute executable",
+        ));
+    }
+    Ok(helper)
+}
 
 /// Named group installed in the private per-generation `.agents/hooks.json`.
 pub const DEFAULT_HOOK_NAME: &str = "eliot-system-context";
@@ -66,7 +80,7 @@ pub const IPC_WRAPPER_OVERHEAD_BYTES: usize = br#"{"accepted":true,"output":}"#.
 /// Maximum allowable line length for framed hook IPC messages.
 ///
 /// Derived compositionally from the two shared constituent payload bounds
-/// (`eliot_plugin::MAX_FRAME_BYTES` for claimed context and steer output)
+/// (`crate::MAX_FRAME_BYTES` for claimed context and steer output)
 /// plus the exact fixed `IpcQueryResponse` JSON wrapper and framing newline.
 pub const MAX_HOOK_FRAME_BYTES: usize = 2 * MAX_FRAME_BYTES + IPC_WRAPPER_OVERHEAD_BYTES;
 

@@ -12,10 +12,6 @@ use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 use serde_json::Value;
 
-pub(crate) const CANCEL_TURN_REFUSAL: &str = "cancel does not match a healthy exact native turn";
-pub(crate) const STEER_TURN_REFUSAL: &str =
-    "Antigravity steer does not match the exact active prompt";
-
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         task_route_minimum: Some([1, 5, 23]),
@@ -28,8 +24,14 @@ pub fn declaration() -> HarnessCapabilities {
         // fails with "Agent plugin does not advertise compact".
         compact: false,
         legacy_pre_write_refusals: &[
-            LegacyPreWriteRefusal::StaleTurn(CommandVerb::Interrupt, CANCEL_TURN_REFUSAL),
-            LegacyPreWriteRefusal::StaleTurn(CommandVerb::Steer, STEER_TURN_REFUSAL),
+            LegacyPreWriteRefusal::StaleTurn(
+                CommandVerb::Interrupt,
+                eliot_plugin::acp::vendor::CANCEL_TURN_REFUSAL,
+            ),
+            LegacyPreWriteRefusal::StaleTurn(
+                CommandVerb::Steer,
+                crate::acp_vendor::STEER_TURN_REFUSAL,
+            ),
             LegacyPreWriteRefusal::SendStreamUnresolved("Antigravity stream is unresolved"),
         ],
         oversized_frame_prefixes: &[

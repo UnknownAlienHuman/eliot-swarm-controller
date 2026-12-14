@@ -1,4 +1,4 @@
-//! AGY 1.5.2 ACP (Agent Client Protocol v1) wire types, observed against the
+//! ACP (Agent Client Protocol v1) wire types, first observed against the
 //! pinned schema `v1-7ec5185c.json` and the installed `agy acp` server.
 //!
 //! The ACP server speaks JSON-RPC over stdio: requests are correlated by id
@@ -17,7 +17,7 @@ use eliot_core::{SessionCost, SessionUsage, TurnUsage};
 use serde::Deserialize;
 use serde_json::Value;
 
-use eliot_plugin::acp::ConfigOption;
+use crate::acp::ConfigOption;
 
 /// `session/set_config_option` result: the full echoed option set.
 #[derive(Debug, Deserialize)]
@@ -518,7 +518,7 @@ pub(crate) fn session_usage_from_update(
     if !changed {
         return None;
     }
-    merged.source = Some("antigravity:usage_update".to_owned());
+    merged.source = Some(format!("{}:usage_update", super::vendor::vendor().harness));
     merged.observed_at = None;
     Some(merged)
 }
