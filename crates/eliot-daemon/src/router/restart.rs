@@ -673,7 +673,16 @@ impl Router {
                 let agent = stop.target.as_deref().ok_or_else(|| {
                     Error::new(ErrorCode::SourceIntegrity, "update Stop target is missing")
                 })?;
-                let (parents, done) = order.register(self, agent, depth).await?;
+                let generation = stop
+                    .expected_generation
+                    .or(stop.generation)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "update Stop generation is missing",
+                        )
+                    })?;
+                let (parents, done) = order.register(self, agent, generation, depth).await?;
                 let router = self.clone();
                 workers.spawn(async move {
                     let ready = recovery::ResumeOrder::ready(parents).await;

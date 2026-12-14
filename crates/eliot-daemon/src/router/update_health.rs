@@ -84,16 +84,22 @@ impl Router {
     /// Removing the sender wakes only this generation. The Store still
     /// decides whether the committed evidence permits a Resume.
     pub(super) async fn wait_boot_custody(&self, agent: &str, generation: i64) {
-        let receiver = self
-            .inner
+        if let Some(mut receiver) = self.boot_custody_probe(agent, generation) {
+            let _ = receiver.changed().await;
+        }
+    }
+
+    pub(super) fn boot_custody_probe(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Option<watch::Receiver<()>> {
+        self.inner
             .update_boot
             .lock_recover()
             .probes
             .get(&(agent.to_owned(), generation))
-            .map(watch::Sender::subscribe);
-        if let Some(mut receiver) = receiver {
-            let _ = receiver.changed().await;
-        }
+            .map(watch::Sender::subscribe)
     }
 
     pub(super) fn boot_probes_pending(&self) -> bool {

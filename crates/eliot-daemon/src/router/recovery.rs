@@ -1,14 +1,16 @@
 use super::*;
+use eliot_core::api::{OwnerInboxItemRef, OwnerInboxKind};
 use eliot_store::RestartResumeCandidate;
+use futures_util::future::{BoxFuture, select_all};
 use tokio::task::JoinSet;
 
 /// Accepted Resumes are discovered in command order, independently of depth.
 /// Automatic descendants must wait for every accepted ancestor up to the
 /// nearest depth-ordered worker, which already covers the rest of the chain.
 #[derive(Default)]
-pub(super) struct ResumeOrder {
+pub(crate) struct ResumeOrder {
     accepted: HashMap<String, Vec<(i64, watch::Receiver<bool>)>>,
-    ordered: HashMap<String, Vec<watch::Receiver<bool>>>,
+    ordered: HashMap<String, Vec<(i64, watch::Receiver<bool>)>>,
 }
 
 impl ResumeOrder {
@@ -33,6 +35,7 @@ impl ResumeOrder {
         &mut self,
         router: &Router,
         agent: &str,
+        generation: i64,
         depth: i64,
     ) -> Result<(Vec<watch::Receiver<bool>>, watch::Sender<bool>)> {
         let mut parents = Vec::new();
@@ -53,7 +56,7 @@ impl ResumeOrder {
             }
             if let Some(pending) = self.ordered.get(&parent) {
                 // This worker already waits for the rest of the ancestry.
-                parents.extend_from_slice(pending);
+                parents.extend(pending.iter().map(|(_, pending)| pending.clone()));
                 break;
             }
             id = parent;
@@ -62,7 +65,7 @@ impl ResumeOrder {
         self.ordered
             .entry(agent.to_owned())
             .or_default()
-            .push(pending);
+            .push((generation, pending));
         Ok((parents, done))
     }
 
@@ -73,6 +76,113 @@ impl ResumeOrder {
             }
         }
         true
+    }
+}
+
+pub(super) struct OwnerBoot {
+    order: ResumeOrder,
+    waits: HashMap<(String, i64), BoxFuture<'static, ()>>,
+}
+
+impl OwnerBoot {
+    // A pending probe can temporarily hide the very choice being recovered.
+    // Schedule from the bound ref, never from a fresh recommendation. Only
+    // ordinary Owner admission can authorize the action and its generation.
+    pub(super) fn scope(
+        store: &eliot_store::Store,
+        item: &OwnerInboxItemRef,
+    ) -> Result<Option<(String, i64)>> {
+        let subject = item.subject.as_str();
+        let command = |id: &str| {
+            Ok(store
+                .get_command(id)?
+                .and_then(|c| c.target.zip(c.generation.or(c.expected_generation))))
+        };
+        let key = match item.kind {
+            OwnerInboxKind::Agent => {
+                if eliot_core::parse_agent_id(subject).is_err() {
+                    return Ok(None);
+                }
+                return Ok(store.get_agent(subject)?.map(|a| (a.id, a.generation)));
+            }
+            OwnerInboxKind::UnknownCommand => return command(subject),
+            OwnerInboxKind::HarnessRequest
+            | OwnerInboxKind::UnknownTurn
+            | OwnerInboxKind::WorkNotInGit => subject.split_once(":g"),
+            OwnerInboxKind::Handoff => match subject.split_once(':') {
+                Some(("refusal" | "waiting", key)) => key.split_once(":g"),
+                _ => None,
+            },
+            OwnerInboxKind::Stuck => match subject.split_once(':') {
+                Some(("command" | "switch" | "update-stop", id)) => return command(id),
+                Some(("artifact", id)) => {
+                    return match store.unknown_cleanup_artifact(id) {
+                        Ok(a) => Ok(Some((a.agent, a.generation))),
+                        Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::BadState) => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    };
+                }
+                Some(("restart-capacity", key)) => key.split_once(":g"),
+                Some(("handoff" | "runtime-adoption" | "runtime-journal", key)) => {
+                    key.strip_prefix("agent:").and_then(|s| s.split_once(':'))
+                }
+                _ => subject.split_once(":g"),
+            },
+            _ => None,
+        };
+        Ok(key.and_then(|(agent, tail)| {
+            eliot_core::parse_agent_id(agent).ok()?;
+            let generation = tail.split(':').next()?.parse::<i64>().ok()?;
+            (generation >= 0).then(|| (agent.to_owned(), generation))
+        }))
+    }
+
+    pub(super) fn defer(&mut self, router: &Router, scope: Option<(String, i64)>) -> bool {
+        // Only a proven generation may bypass full coverage. Shared actions
+        // (e.g. clearing a provider Hold) and unknown refs stay in the batch.
+        let Some(scope) = scope else {
+            return true;
+        };
+        // Keep later decisions behind the first deferred member even if
+        // its probe finishes in the middle of this pass.
+        if self.waits.contains_key(&scope) {
+            return true;
+        }
+        let (agent, generation) = &scope;
+        if let Some(mut probe) = router.boot_custody_probe(agent, *generation) {
+            self.waits.insert(
+                scope,
+                Box::pin(async move {
+                    let _ = probe.changed().await;
+                }),
+            );
+            return true;
+        }
+        for group in [&self.order.accepted, &self.order.ordered] {
+            for (source, done) in group.get(agent).into_iter().flatten() {
+                if source != generation {
+                    continue;
+                }
+                if matches!(done.has_changed(), Ok(false)) {
+                    let mut pending = done.clone();
+                    self.waits.insert(
+                        scope,
+                        Box::pin(async move {
+                            let _ = pending.changed().await;
+                        }),
+                    );
+                    return true;
+                }
+                // A dropped worker or an unresolved Resume cannot authorize
+                // early admission. The post-boot pass still uses Store fences.
+                if !*done.borrow() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -184,9 +294,31 @@ impl Router {
             .await
     }
 
+    pub(crate) async fn recover_owner_batches(&self) {
+        // Maintenance cannot overtake startup's scoped admission checks.
+        if self.boot_health().finished {
+            self.scan_owner_batches(None).await;
+        }
+    }
+
+    pub(crate) async fn recover_boot_owner_batches(&self, order: ResumeOrder) {
+        let mut boot = OwnerBoot {
+            order,
+            waits: HashMap::new(),
+        };
+        loop {
+            self.scan_owner_batches(Some(&mut boot)).await;
+            if boot.waits.is_empty() {
+                return;
+            }
+            // No writer or restart lease is held while a member is fenced.
+            select_all(boot.waits.drain().map(|(_, wait)| wait)).await;
+        }
+    }
+
     /// Walk each unfinished ID once per pass. A failed batch stays recoverable
     /// without preventing later batches from making progress.
-    pub(crate) async fn recover_owner_batches(&self) {
+    async fn scan_owner_batches(&self, mut boot: Option<&mut OwnerBoot>) {
         let mut after = String::new();
         loop {
             let id = match self
@@ -211,10 +343,11 @@ impl Router {
             }
             let request = json!({"id": id, "readback": true});
             if let Err(error) = self
-                .owner_decide_bulk(
+                .apply_owner_batch(
                     RpcParams::new(&request),
                     &Principal::Owner,
                     SubmissionContext::default(),
+                    boot.as_deref_mut(),
                 )
                 .await
             {
@@ -233,6 +366,7 @@ impl Router {
         &self,
         update_attempt: Option<&str>,
         on_restart: OnRestart,
+        owner_inventory: tokio::sync::oneshot::Sender<ResumeOrder>,
     ) -> (Result<Option<Error>>, Result<Option<Error>>) {
         let mut workers = JoinSet::new();
         let mut order = ResumeOrder::default();
@@ -255,7 +389,7 @@ impl Router {
                 self.spawn_update_stop_recovery(None);
                 Ok(retry)
             },
-            self.recover_ordered_restart_agents(on_restart, order),
+            self.recover_ordered_restart_agents(on_restart, order, Some(owner_inventory)),
         )
     }
 
@@ -339,20 +473,29 @@ impl Router {
         &self,
         on_restart: OnRestart,
     ) -> Result<Option<Error>> {
-        self.recover_ordered_restart_agents(on_restart, ResumeOrder::default())
+        self.recover_ordered_restart_agents(on_restart, ResumeOrder::default(), None)
             .await
     }
 
     async fn recover_ordered_restart_agents(
         &self,
         on_restart: OnRestart,
-        order: ResumeOrder,
+        mut order: ResumeOrder,
+        owner_inventory: Option<tokio::sync::oneshot::Sender<ResumeOrder>>,
     ) -> Result<Option<Error>> {
-        if on_restart == OnRestart::Hold {
-            return Ok(None);
-        }
         let mut workers = JoinSet::new();
-        let scan = self.scan_restart_agents(&mut workers, order).await;
+        let scan = if on_restart == OnRestart::Hold {
+            Ok(())
+        } else {
+            self.scan_restart_agents(&mut workers, &mut order).await
+        };
+        // Only a complete inventory establishes which scopes have precedence.
+        // Hand off their existing completion watches before draining workers.
+        if scan.is_ok()
+            && let Some(owner) = owner_inventory
+        {
+            let _ = owner.send(order);
+        }
         let result = finish_resumes(workers, scan).await;
         self.signal_progress();
         result
@@ -361,7 +504,7 @@ impl Router {
     async fn scan_restart_agents(
         &self,
         workers: &mut JoinSet<Result<Option<Error>>>,
-        mut order: ResumeOrder,
+        order: &mut ResumeOrder,
     ) -> Result<()> {
         let mut after = None;
         loop {
@@ -384,7 +527,12 @@ impl Router {
                     continue;
                 }
                 let (parents, done) = order
-                    .register(self, &candidate.agent, candidate.depth)
+                    .register(
+                        self,
+                        &candidate.agent,
+                        candidate.generation,
+                        candidate.depth,
+                    )
                     .await?;
                 let router = self.clone();
                 workers.spawn(async move {

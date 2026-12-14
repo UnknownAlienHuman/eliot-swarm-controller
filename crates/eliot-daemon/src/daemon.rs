@@ -1010,9 +1010,15 @@ async fn spawn_workers(
     // closes because the struct declares this field ahead of the listener.
     let mut capacity_recheck = JoinSet::new();
     let owner_router = router.clone();
-    let mut owner_ready = restart_ready.subscribe();
+    let mut owner_coverage = restart_ready.subscribe();
+    let (owner_inventory, owner_ready) = tokio::sync::oneshot::channel();
     capacity_recheck.spawn(async move {
-        if owner_ready.wait_for(|ready| *ready).await.is_ok() {
+        if let Ok(order) = owner_ready.await {
+            owner_router.recover_boot_owner_batches(order).await;
+        }
+        // An incomplete inventory or a member without a proven generation
+        // needs the original post-boot pass. It rereads exact receipts.
+        if owner_coverage.wait_for(|ready| *ready).await.is_ok() {
             owner_router.recover_owner_batches().await;
         }
     });
@@ -1024,9 +1030,11 @@ async fn spawn_workers(
         // waits for its own custody readback and its registered ancestors.
         let (report, (accepted, boot)) = tokio::join!(
             restart_recovery::settle(&capacity, first_pass, true),
-            capacity
-                .router
-                .recover_boot_commands(update_attempt.as_deref(), capacity.on_restart),
+            capacity.router.recover_boot_commands(
+                update_attempt.as_deref(),
+                capacity.on_restart,
+                owner_inventory
+            ),
         );
         let accepted_complete = accepted.is_ok();
         let accepted_retry = matches!(&accepted, Ok(Some(_)));

@@ -1,3 +1,4 @@
+use super::recovery::OwnerBoot;
 use super::{
     Principal, Router, RpcParams, RpcReply, SubmissionContext,
     contains_known_secret_including_keys, require_owner,
@@ -22,6 +23,17 @@ impl Router {
         params: RpcParams<'_, OwnerBulkDecideRequest>,
         principal: &Principal,
         context: SubmissionContext<'_>,
+    ) -> Result<RpcReply<OwnerBulkDecideResponse>> {
+        self.apply_owner_batch(params, principal, context, None)
+            .await
+    }
+
+    pub(super) async fn apply_owner_batch(
+        &self,
+        params: RpcParams<'_, OwnerBulkDecideRequest>,
+        principal: &Principal,
+        context: SubmissionContext<'_>,
+        mut boot: Option<&mut OwnerBoot>,
     ) -> Result<RpcReply<OwnerBulkDecideResponse>> {
         require_owner(principal)?;
         if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
@@ -80,15 +92,32 @@ impl Router {
             let item = decision.item.clone();
             let mutation_id = decision.id.clone();
             let read = decision.clone();
+            let at_boot = boot.is_some();
             let receipt = self
-                .read_snapshot(move |store| store.read_owner_decision(&read, super::now_ms()))
+                .read_snapshot(move |store| {
+                    let receipt = store.read_owner_decision(&read, super::now_ms())?;
+                    let scope = if at_boot && receipt.is_none() {
+                        OwnerBoot::scope(store, &read.item)?
+                    } else {
+                        None
+                    };
+                    Ok((receipt, scope))
+                })
                 .await;
-            let retained = matches!(receipt, Ok(Some(_)));
+            let retained = matches!(receipt, Ok((Some(_), _)));
             let response = match receipt {
                 Err(error) => Err(error),
-                Ok(Some(value)) => Ok(value),
-                Ok(None) if expired => Err(Error::new(ErrorCode::IdExpired, "Batch ID expired.")),
-                Ok(None) => {
+                Ok((Some(value), _)) => Ok(value),
+                Ok((None, _)) if expired => {
+                    Err(Error::new(ErrorCode::IdExpired, "Batch ID expired."))
+                }
+                Ok((None, scope)) => {
+                    if let Some(boot) = boot.as_deref_mut()
+                        && boot.defer(self, scope)
+                    {
+                        retry = true;
+                        continue;
+                    }
                     let params = serde_json::to_value(&decision).or_json_error(
                         ErrorCode::Internal,
                         "owner decision could not be encoded",
