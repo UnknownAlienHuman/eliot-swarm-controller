@@ -1,5 +1,5 @@
 //! A bounded read-only plugin instance, independent of every Agent identity.
-use super::native_reader::{READER_CLOSE_BUDGET, ReaderTransport};
+use super::native_reader::{READER_CLOSE_BUDGET, ReaderCleanup, ReaderTransport};
 use super::{
     AgentKey, PluginHost, build_process_environment, metadata_secret_snapshot, redact_native_error,
     require_proxy_capability, signal_progress,
@@ -41,21 +41,10 @@ const MAX_PAGE_BYTES: usize = 900 * 1024;
 pub(super) struct Reader {
     _launch_slot: Option<OwnedSemaphorePermit>,
     stop: watch::Sender<Option<Instant>>,
-    done: watch::Receiver<ReaderCleanup>,
+    cleanup: ReaderCleanup,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReaderCleanup {
-    Pending,
-    Confirmed,
-    Unknown,
-}
-
-type ReaderRegistration = (
-    String,
-    watch::Receiver<Option<Instant>>,
-    watch::Sender<ReaderCleanup>,
-);
+type ReaderRegistration = (String, watch::Receiver<Option<Instant>>);
 
 struct MetadataRead<T> {
     result: Result<T>,
@@ -122,11 +111,11 @@ impl PluginHost {
                         .close_until(&host, metadata_reader_close_deadline(&stop))
                         .await;
                     MetadataRead {
-                        result: require_reader_cleanup(result, closure.closed, METHOD),
-                        cleanup: cleanup_state(closure.closed),
+                        result: require_reader_cleanup(result, closure.cleanup.confirmed(), METHOD),
+                        cleanup: closure.cleanup,
                     }
                 }
-                Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
+                Err(error) => failed_metadata_open(error, opened.cleanup, METHOD),
             }
         })
             .await
@@ -233,7 +222,7 @@ impl PluginHost {
         };
         let mut reader = match opened.result {
             Ok(reader) => reader,
-            Err(error) => return failed_metadata_open(error, opened.cleanup_confirmed, method),
+            Err(error) => return failed_metadata_open(error, opened.cleanup, method),
         };
         let read = async {
             reader.initialize(harness).await?;
@@ -303,8 +292,8 @@ impl PluginHost {
             .close_until(self, metadata_reader_close_deadline(&stop))
             .await;
         MetadataRead {
-            result: require_reader_cleanup(result, closure.closed, method),
-            cleanup: cleanup_state(closure.closed),
+            result: require_reader_cleanup(result, closure.cleanup.confirmed(), method),
+            cleanup: closure.cleanup,
         }
     }
 
@@ -317,21 +306,39 @@ impl PluginHost {
     }
 
     pub(crate) fn reader_count(&self) -> usize {
-        metadata_reader_count(&self.state.readers)
+        let mut readers = self.state.readers.lock_recover();
+        readers.retain(|_, reader| !matches!(reader.recheck(), Ok(true)));
+        readers.len()
     }
 
     pub(crate) async fn cancel_discoveries(&self) -> bool {
         let close_until = Instant::now() + READER_CLOSE_BUDGET;
-        let readers = {
+        let mut progress = self.state.progress.subscribe();
+        {
             let readers = self.state.readers.lock_recover();
             self.state.discovery_closed.store(true, Ordering::SeqCst);
             self.state.launch_reader_slots.close();
-            readers
-                .values()
-                .map(|reader| (reader.stop.clone(), reader.done.clone()))
-                .collect()
-        };
-        cancel_metadata_readers(readers, close_until).await
+            for reader in readers.values() {
+                reader.stop.send_replace(Some(close_until));
+            }
+        }
+        // Completion updates the registry before signalling progress. Subscribe
+        // before the first check so even the last reader's exit wakes shutdown.
+        while self
+            .state
+            .readers
+            .lock_recover()
+            .values()
+            .any(|reader| matches!(reader.cleanup, ReaderCleanup::Pending))
+        {
+            if !matches!(
+                tokio::time::timeout_at(close_until, progress.changed()).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+        self.reader_count() == 0
     }
 
     pub(crate) async fn discover(
@@ -585,7 +592,7 @@ impl PluginHost {
             .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
-            Err(error) => return failed_metadata_open(error, opened.cleanup_confirmed, method),
+            Err(error) => return failed_metadata_open(error, opened.cleanup, method),
         };
         let result = tokio::select! {
             result = async {
@@ -609,15 +616,11 @@ impl PluginHost {
         let closure = reader
             .close_until(self, metadata_reader_close_deadline(&stop))
             .await;
-        let result = require_reader_cleanup(result, closure.closed, method)
+        let result = require_reader_cleanup(result, closure.cleanup.confirmed(), method)
             .map_err(|error| redact_native_error(error, &secrets));
         MetadataRead {
             result,
-            cleanup: if closure.closed {
-                ReaderCleanup::Confirmed
-            } else {
-                ReaderCleanup::Unknown
-            },
+            cleanup: closure.cleanup,
         }
     }
 
@@ -735,7 +738,7 @@ impl PluginHost {
                     host.close_metadata_reader(reader, &stop, result, METHOD)
                         .await
                 }
-                Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
+                Err(error) => failed_metadata_open(error, opened.cleanup, METHOD),
             }
         })
         .await.map_err(|_| {
@@ -745,16 +748,6 @@ impl PluginHost {
             )
         })?
     }
-}
-
-trait ModelReader: MetadataHost {
-    fn register_metadata_reader(&self) -> Result<ReaderRegistration>;
-
-    fn read_model_catalogue(
-        &self,
-        request: ModelListParams,
-        stop: watch::Receiver<Option<Instant>>,
-    ) -> impl Future<Output = MetadataRead<ModelCatalogue>> + Send;
 
     async fn read_models(
         &self,
@@ -822,7 +815,8 @@ impl PluginHost {
                 "harness.quota needs a supported native profile",
             ));
         }
-        let registration = self.register_reader(None, quota_source)?;
+        let registration =
+            self.register_reader(None, quota_source.map(|source| format!("quota:{source}")))?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_quota(profile, environment, deadline, stop_rx)
                 .await
@@ -875,7 +869,7 @@ impl PluginHost {
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => {
-                return failed_metadata_open(error, opened.cleanup_confirmed, "quota.read");
+                return failed_metadata_open(error, opened.cleanup, "quota.read");
             }
         };
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
@@ -967,7 +961,7 @@ impl PluginHost {
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => {
-                return failed_metadata_open(error, opened.cleanup_confirmed, "native.delete");
+                return failed_metadata_open(error, opened.cleanup, "native.delete");
             }
         };
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
@@ -1040,12 +1034,6 @@ impl PluginHost {
         })
         .await
     }
-}
-
-impl ModelReader for PluginHost {
-    fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
-        PluginHost::register_metadata_reader(self)
-    }
 
     async fn read_model_catalogue(
         &self,
@@ -1063,17 +1051,14 @@ impl ModelReader for PluginHost {
         let mut catalogue = self
             .read_model_catalogue_part(request.clone(), stop.clone())
             .await;
-        if !separate_variant_reader
-            || catalogue.result.is_err()
-            || catalogue.cleanup != ReaderCleanup::Confirmed
-        {
+        if !separate_variant_reader || catalogue.result.is_err() || !catalogue.cleanup.confirmed() {
             return catalogue;
         }
         request.part = ModelListPart::Variants;
         let metadata = self.read_model_catalogue_part(request, stop).await;
         // A missing optional inventory can degrade only after proven cleanup.
         // In particular a cancelled read or unknown family cannot become success.
-        if metadata.cleanup != ReaderCleanup::Confirmed
+        if !metadata.cleanup.confirmed()
             || metadata
                 .result
                 .as_ref()
@@ -1127,7 +1112,7 @@ impl PluginHost {
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => {
-                return failed_metadata_open(error, opened.cleanup_confirmed, "model.list");
+                return failed_metadata_open(error, opened.cleanup, "model.list");
             }
         };
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
@@ -1178,7 +1163,7 @@ impl PluginHost {
         let secrets = reader.secrets.clone();
         let close_until = metadata_reader_close_deadline(stop);
         let closure = reader.close_until(self, close_until).await;
-        let result = finish(result, closure.closed);
+        let result = finish(result, closure.cleanup.confirmed());
         let result = result.map_err(|error| {
             let error = redact_native_error(
                 error.with_stderr(StderrSource::Plugin, closure.stderr),
@@ -1194,27 +1179,22 @@ impl PluginHost {
         });
         MetadataRead {
             result,
-            cleanup: cleanup_state(closure.closed),
+            cleanup: closure.cleanup,
         }
     }
 
     fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
         self.register_reader(None, None)
     }
-}
-
-trait MetadataHost: Clone + Send + Sync + 'static {
-    fn readers(&self) -> &Mutex<HashMap<String, Reader>>;
-    fn admission_closed(&self) -> bool;
-    fn launch_reader_slots(&self) -> std::sync::Arc<tokio::sync::Semaphore>;
-    fn reader_finished(&self) {}
 
     // Admitted launches wait fairly before opening any metadata process. The
     // permit stays with the reader until confirmed custody closure; unknown
     // cleanup never frees capacity. Closing admission wakes all queued waiters.
     async fn wait_launch_reader(&self) -> Result<ReaderRegistration> {
         let slot = self
-            .launch_reader_slots()
+            .state
+            .launch_reader_slots
+            .clone()
             .acquire_owned()
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery admission is closed"))?;
@@ -1224,24 +1204,19 @@ trait MetadataHost: Clone + Send + Sync + 'static {
     fn register_reader(
         &self,
         launch_slot: Option<OwnedSemaphorePermit>,
-        quota_source: Option<String>,
+        key: Option<String>,
     ) -> Result<ReaderRegistration> {
-        // Index verified sources directly so registration never scans unrelated
-        // readers under the shutdown lock. Other reads have unique ULID keys.
-        let id = match quota_source {
-            Some(source) => format!("quota:{source}"),
-            None => Ulid::generate().to_string(),
-        };
+        // Only matching presence and quota keys contend. Other reads are unique.
+        let id = key.unwrap_or_else(|| Ulid::generate().to_string());
         let (stop_tx, stop_rx) = watch::channel(None);
-        let (done_tx, done_rx) = watch::channel(ReaderCleanup::Pending);
-        let mut readers = self.readers().lock_recover();
-        if self.admission_closed() {
+        let mut readers = self.state.readers.lock_recover();
+        if self.state.discovery_closed.load(Ordering::SeqCst) {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "discovery admission is closed",
             ));
         }
-        if let Some(error) = quota_reader_conflict(&readers, &id) {
+        if let Some(error) = reader_conflict(&mut readers, &id) {
             return Err(error);
         }
         readers.insert(
@@ -1249,10 +1224,10 @@ trait MetadataHost: Clone + Send + Sync + 'static {
             Reader {
                 _launch_slot: launch_slot,
                 stop: stop_tx,
-                done: done_rx,
+                cleanup: ReaderCleanup::Pending,
             },
         );
-        Ok((id, stop_rx, done_tx))
+        Ok((id, stop_rx))
     }
 
     // Keep the reader task alive after an RPC disconnect so it can close
@@ -1262,14 +1237,14 @@ trait MetadataHost: Clone + Send + Sync + 'static {
     // remove the registration only after confirmed cleanup.
     fn spawn_metadata_reader<T, F>(
         &self,
-        (id, stop_rx, done_tx): ReaderRegistration,
+        (id, stop_rx): ReaderRegistration,
         read: impl FnOnce(Self, watch::Receiver<Option<Instant>>) -> F + Send + 'static,
     ) -> oneshot::Receiver<Result<T>>
     where
         T: Send + 'static,
         F: Future<Output = MetadataRead<T>> + Send + 'static,
     {
-        let stop_tx = self.readers().lock_recover()[&id].stop.clone();
+        let stop_tx = self.state.readers.lock_recover()[&id].stop.clone();
         let host = self.clone();
         let (mut reply, response) = oneshot::channel();
         tokio::spawn(async move {
@@ -1288,42 +1263,13 @@ trait MetadataHost: Clone + Send + Sync + 'static {
                     read.await
                 }
             };
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
+            settle_metadata_reader(&host.state.readers, &id, completion.cleanup);
+            signal_progress(&host.state);
             let _ = reply.send(completion.result);
         });
         response
     }
 
-    fn finish_metadata_reader(
-        &self,
-        id: &str,
-        done: watch::Sender<ReaderCleanup>,
-        cleanup: ReaderCleanup,
-    ) {
-        settle_metadata_reader(self.readers(), id, done, cleanup);
-        self.reader_finished();
-    }
-}
-
-impl MetadataHost for PluginHost {
-    fn readers(&self) -> &Mutex<HashMap<String, Reader>> {
-        &self.state.readers
-    }
-
-    fn admission_closed(&self) -> bool {
-        self.state.discovery_closed.load(Ordering::SeqCst)
-    }
-
-    fn launch_reader_slots(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
-        self.state.launch_reader_slots.clone()
-    }
-
-    fn reader_finished(&self) {
-        signal_progress(&self.state);
-    }
-}
-
-impl PluginHost {
     async fn read_profile_store(
         &self,
         params: ProfileStoreParams,
@@ -1358,7 +1304,7 @@ impl PluginHost {
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => {
-                return failed_metadata_open(error, opened.cleanup_confirmed, "profile.store");
+                return failed_metadata_open(error, opened.cleanup, "profile.store");
             }
         };
         if stop.borrow().is_some() {
@@ -1461,7 +1407,7 @@ impl PluginHost {
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => {
-                return failed_metadata_open(error, opened.cleanup_confirmed, "discovery");
+                return failed_metadata_open(error, opened.cleanup, "discovery");
             }
         };
         let read = async {
@@ -1506,7 +1452,7 @@ impl PluginHost {
         let metadata_secrets = reader.metadata_secrets.clone();
         let close_until = metadata_reader_close_deadline(&stop);
         let closure = reader.close_until(self, close_until).await;
-        let result = require_reader_cleanup(result, closure.closed, "discovery");
+        let result = require_reader_cleanup(result, closure.cleanup.confirmed(), "discovery");
         let result = match result {
             Ok(mut value) => {
                 if crate::redaction::redact_value(&mut value, &metadata_secrets) {
@@ -1534,7 +1480,7 @@ impl PluginHost {
         };
         MetadataRead {
             result,
-            cleanup: cleanup_state(closure.closed),
+            cleanup: closure.cleanup,
         }
     }
 }
@@ -1616,12 +1562,12 @@ fn metadata_reader_close_deadline(stop: &watch::Receiver<Option<Instant>>) -> In
 
 fn failed_metadata_open<T>(
     error: Error,
-    cleanup_confirmed: bool,
+    cleanup: ReaderCleanup,
     operation: &str,
 ) -> MetadataRead<T> {
     MetadataRead {
-        result: require_reader_cleanup(Err(error), cleanup_confirmed, operation),
-        cleanup: cleanup_state(cleanup_confirmed),
+        result: require_reader_cleanup(Err(error), cleanup.confirmed(), operation),
+        cleanup,
     }
 }
 
@@ -1704,69 +1650,44 @@ async fn bounded_quota_rpc(
     }
 }
 
-fn cleanup_state(cleanup_confirmed: bool) -> ReaderCleanup {
-    if cleanup_confirmed {
-        ReaderCleanup::Confirmed
-    } else {
-        ReaderCleanup::Unknown
+impl Reader {
+    // Keep the owned process and launch permit together until the whole family
+    // is gone. A failed observation leaves the handle available for another sweep.
+    fn recheck(&mut self) -> Result<bool> {
+        if let ReaderCleanup::Closing(child) = &mut self.cleanup
+            && child.try_wait_closed()?
+        {
+            self.cleanup = ReaderCleanup::Confirmed;
+        }
+        Ok(self.cleanup.confirmed())
     }
 }
 
-// Registration owns the source through native cleanup, even after cache invalidation.
-fn quota_reader_conflict(readers: &HashMap<String, Reader>, id: &str) -> Option<Error> {
-    let reader = readers.get(id)?;
-    let unconfirmed =
-        *reader.done.borrow() == ReaderCleanup::Unknown || reader.done.has_changed().is_err();
-    Some(if unconfirmed {
-        Error::new(
+fn reader_conflict(readers: &mut HashMap<String, Reader>, id: &str) -> Option<Error> {
+    let reader = readers.get_mut(id)?;
+    match reader.recheck() {
+        Ok(true) => None,
+        Ok(false) if !matches!(reader.cleanup, ReaderCleanup::Unknown) => {
+            Some(Error::new(ErrorCode::Busy, "native reader is still active"))
+        }
+        _ => Some(Error::new(
             ErrorCode::Unknown,
-            "quota reader cleanup is unconfirmed for this source",
-        )
-    } else {
-        Error::new(ErrorCode::Busy, "quota source already has an owned reader")
-    })
-}
-
-fn metadata_reader_count(readers: &Mutex<HashMap<String, Reader>>) -> usize {
-    readers.lock_recover().len()
+            "native reader cleanup is unconfirmed",
+        )),
+    }
 }
 
 fn settle_metadata_reader(
     readers: &Mutex<HashMap<String, Reader>>,
     id: &str,
-    done: watch::Sender<ReaderCleanup>,
     cleanup: ReaderCleanup,
 ) {
-    if cleanup == ReaderCleanup::Confirmed {
-        readers.lock_recover().remove(id);
+    let mut readers = readers.lock_recover();
+    if cleanup.confirmed() {
+        readers.remove(id);
+    } else if let Some(reader) = readers.get_mut(id) {
+        reader.cleanup = cleanup;
     }
-    done.send_replace(cleanup);
-}
-
-async fn cancel_metadata_readers(
-    readers: Vec<(
-        watch::Sender<Option<Instant>>,
-        watch::Receiver<ReaderCleanup>,
-    )>,
-    close_until: Instant,
-) -> bool {
-    for (stop, _) in &readers {
-        stop.send_replace(Some(close_until));
-    }
-
-    let mut all_confirmed = true;
-    for (_, mut done) in readers {
-        match tokio::time::timeout_at(
-            close_until,
-            done.wait_for(|cleanup| *cleanup != ReaderCleanup::Pending),
-        )
-        .await
-        {
-            Ok(Ok(cleanup)) if *cleanup == ReaderCleanup::Confirmed => {}
-            _ => all_confirmed = false,
-        }
-    }
-    all_confirmed
 }
 
 fn validate_page(
@@ -1839,38 +1760,36 @@ mod quota_deadline_tests {
         let register = |source: &str| {
             let slot = slots.clone().try_acquire_owned().unwrap();
             let (stop, _) = watch::channel(None);
-            let (done, seen) = watch::channel(ReaderCleanup::Pending);
             readers.lock_recover().insert(
                 source.to_owned(),
                 Reader {
                     _launch_slot: Some(slot),
                     stop,
-                    done: seen,
+                    cleanup: ReaderCleanup::Pending,
                 },
             );
-            done
         };
-        let unknown = register("same");
-        let confirmed = register("different");
+        register("same");
+        register("different");
         assert_eq!(
-            quota_reader_conflict(&readers.lock_recover(), "same")
+            reader_conflict(&mut readers.lock_recover(), "same")
                 .unwrap()
                 .code,
             ErrorCode::Busy
         );
-        assert!(quota_reader_conflict(&readers.lock_recover(), "unrelated").is_none());
-        settle_metadata_reader(&readers, "same", unknown, ReaderCleanup::Unknown);
+        assert!(reader_conflict(&mut readers.lock_recover(), "unrelated").is_none());
+        settle_metadata_reader(&readers, "same", ReaderCleanup::Unknown);
         assert_eq!(slots.available_permits(), 0);
         assert_eq!(
-            quota_reader_conflict(&readers.lock_recover(), "same")
+            reader_conflict(&mut readers.lock_recover(), "same")
                 .unwrap()
                 .code,
             ErrorCode::Unknown
         );
-        settle_metadata_reader(&readers, "different", confirmed, ReaderCleanup::Confirmed);
+        settle_metadata_reader(&readers, "different", ReaderCleanup::Confirmed);
         assert_eq!(slots.available_permits(), 1);
-        assert!(quota_reader_conflict(&readers.lock_recover(), "different").is_none());
-        assert!(quota_reader_conflict(&readers.lock_recover(), "same").is_some());
+        assert!(reader_conflict(&mut readers.lock_recover(), "different").is_none());
+        assert!(reader_conflict(&mut readers.lock_recover(), "same").is_some());
     }
 
     #[tokio::test]

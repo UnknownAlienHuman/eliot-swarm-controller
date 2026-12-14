@@ -5,7 +5,7 @@ use super::{
 };
 #[cfg(unix)]
 use crate::platform::CustodyObserver;
-use crate::platform::OwnedChild;
+use crate::platform::{OwnedChild, custody::AgentSpawnError};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
 use eliot_plugin::{PluginManifest, StderrCapture, spawn_stderr, sync::LockExt};
@@ -38,14 +38,38 @@ pub(super) struct ReaderTransport {
     stderr: StderrCapture,
 }
 
+pub(super) enum ReaderCleanup {
+    Pending,
+    Confirmed,
+    // A late leader or family exit can still be proved by this handle.
+    Closing(Box<OwnedChild>),
+    // No process evidence can settle an uncertain spawn or failed directory cleanup.
+    Unknown,
+}
+
+impl ReaderCleanup {
+    pub(super) fn confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+}
+
 pub(super) struct ReaderClose {
-    pub closed: bool,
+    pub cleanup: ReaderCleanup,
     pub stderr: StderrSnapshot,
 }
 
 pub(super) struct ReaderOpen {
     pub result: Result<ReaderTransport>,
-    pub cleanup_confirmed: bool,
+    pub cleanup: ReaderCleanup,
+}
+
+impl ReaderOpen {
+    fn failed(error: Error, cleanup: ReaderCleanup) -> Self {
+        Self {
+            result: Err(error),
+            cleanup,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,15 +78,6 @@ enum ReaderPurpose {
     AccountQuota { deadline: Instant },
     TaskTurn,
     ExternalDiscovery,
-}
-
-impl ReaderOpen {
-    fn failed_spawn(error: Error) -> Self {
-        Self {
-            result: Err(error),
-            cleanup_confirmed: false,
-        }
-    }
 }
 
 impl PluginHost {
@@ -141,10 +156,7 @@ impl PluginHost {
             profile,
             environment.as_object(),
         ) {
-            return ReaderOpen {
-                result: Err(error),
-                cleanup_confirmed: true,
-            };
+            return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
         }
         let credentialless_discovery = matches!(purpose, ReaderPurpose::ExternalDiscovery);
         let instance = if credentialless_discovery {
@@ -157,10 +169,7 @@ impl PluginHost {
         let (instance_dir, credential) = match instance {
             Ok(instance) => instance,
             Err(error) => {
-                return ReaderOpen {
-                    result: Err(error),
-                    cleanup_confirmed: true,
-                };
+                return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
             }
         };
         let mut known = vec![self.state.owner_token.clone()];
@@ -186,21 +195,22 @@ impl PluginHost {
             Ok(command) => command,
             Err(error) => {
                 remove_empty_instance_dir(&instance_dir);
-                return ReaderOpen::failed_spawn(error);
+                return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
             }
         };
         if quota_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             remove_empty_instance_dir(&instance_dir);
-            return ReaderOpen {
-                result: Err(crate::adhoc::discovery_timeout()),
-                cleanup_confirmed: true,
-            };
+            return ReaderOpen::failed(crate::adhoc::discovery_timeout(), ReaderCleanup::Confirmed);
         }
-        let mut child = match OwnedChild::spawn(command) {
+        let mut child = match OwnedChild::spawn_report(command) {
             Ok(child) => child,
             Err(error) => {
                 remove_empty_instance_dir(&instance_dir);
-                return ReaderOpen::failed_spawn(error);
+                let cleanup = match error {
+                    AgentSpawnError::Uncertain(_) => ReaderCleanup::Unknown,
+                    _ => ReaderCleanup::Confirmed,
+                };
+                return ReaderOpen::failed(error.into_error(), cleanup);
             }
         };
         #[cfg(unix)]
@@ -237,15 +247,18 @@ impl PluginHost {
             };
             #[cfg(not(any(unix, windows)))]
             let empty = false;
-            drop(child);
             remove_empty_instance_dir(&instance_dir);
-            return ReaderOpen {
-                result: Err(Error::new(
+            return ReaderOpen::failed(
+                Error::new(
                     ErrorCode::ProcessPipes,
                     "reader plugin pipes are unavailable",
-                )),
-                cleanup_confirmed: reaped && empty,
-            };
+                ),
+                if reaped && empty {
+                    ReaderCleanup::Confirmed
+                } else {
+                    ReaderCleanup::Closing(Box::new(child))
+                },
+            );
         };
         let stderr = spawn_stderr(stderr, Arc::new(SecretPolicy::new(secrets.iter())));
         let mut connection = PluginConnection::new(stdout, stdin);
@@ -282,7 +295,7 @@ impl PluginHost {
                 requests,
                 stderr,
             }),
-            cleanup_confirmed: false,
+            cleanup: ReaderCleanup::Pending,
         }
     }
 }
@@ -404,7 +417,6 @@ impl ReaderTransport {
         if !drained {
             let _ = self.requests.await;
         }
-        drop(self.child);
         let stderr = self
             .stderr
             .finish(bounded_deadline(close_until, RPC_GRACE))
@@ -419,7 +431,14 @@ impl ReaderTransport {
             remove_empty_instance_dir(&self.instance_dir);
         }
         ReaderClose {
-            closed: reaped && empty && drained && removed,
+            cleanup: if !removed {
+                // A later process exit cannot prove catalogue removal.
+                ReaderCleanup::Unknown
+            } else if reaped && empty && drained {
+                ReaderCleanup::Confirmed
+            } else {
+                ReaderCleanup::Closing(Box::new(self.child))
+            },
             stderr,
         }
     }

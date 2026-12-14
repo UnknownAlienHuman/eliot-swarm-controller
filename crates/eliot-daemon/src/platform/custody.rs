@@ -560,7 +560,6 @@ impl OwnedChild {
         ))
     }
 
-    #[cfg(not(target_os = "linux"))]
     fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         #[cfg(windows)]
         let child = match &mut self.windows {
@@ -586,19 +585,37 @@ impl OwnedChild {
             .map_err(|error| io_error("inspect owned child", error))
     }
 
+    /// Recheck a bounded close without waiting or giving up the Job/group.
+    pub(crate) fn try_wait_closed(&mut self) -> Result<bool> {
+        let Some(status) = self.try_wait()? else {
+            return Ok(false);
+        };
+        self.record_exit(status);
+        #[cfg(windows)]
+        return self.family_empty();
+        #[cfg(unix)]
+        return self.observer()?.known_process_group_empty();
+        #[cfg(not(any(windows, unix)))]
+        Ok(false)
+    }
+
+    #[cfg(windows)]
+    fn family_empty(&self) -> Result<bool> {
+        match &self.windows {
+            WindowsChild::Owned { job, .. } => job.is_empty(),
+            WindowsChild::Runtime { job_name, process } => {
+                Ok(process.try_wait()?.is_some() && super::windows::named_job_closed(job_name)?)
+            }
+        }
+    }
+
     /// Separate from leader wait(): only Windows can prove exact family exit.
     /// `false` means the bounded wait expired, never that the family was killed.
     #[cfg(windows)]
     pub async fn wait_family_empty(&mut self, timeout: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let empty = match &self.windows {
-                WindowsChild::Owned { job, .. } => job.is_empty()?,
-                WindowsChild::Runtime { job_name, process } => {
-                    process.try_wait()?.is_some() && super::windows::named_job_closed(job_name)?
-                }
-            };
-            if empty {
+            if self.family_empty()? {
                 return Ok(true);
             }
             let now = tokio::time::Instant::now();
@@ -955,6 +972,11 @@ impl OwnedChild {
             .wait()
             .await
             .map_err(|error| io_error("wait for owned child", error))?;
+        self.record_exit(status);
+        Ok(status)
+    }
+
+    fn record_exit(&mut self, status: ExitStatus) {
         if let Some(observer) = self.observation.lock_recover().as_ref() {
             observer.record_root_exit(self.reported_exit_code(status));
         }
@@ -966,7 +988,6 @@ impl OwnedChild {
                 self.identity = None;
             }
         }
-        Ok(status)
     }
 
     /// Exit codes are unavailable for a Runtime attached after daemon restart.
