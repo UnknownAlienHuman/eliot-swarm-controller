@@ -16,8 +16,11 @@ macro_rules! task_workspace_cleanups {
     LEFT JOIN integration_steps j ON j.id=(
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
+          AND (s.state IN ('planned','sending','unknown')
+               OR json_extract(s.admissions,'$.effect') IS NOT 'remove_remote_branch')
         ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
     WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+      AND json_extract(j.admissions,'$.effect') IS NOT 'remove_remote_branch'
       AND (t.status IN ('done','cancelled') OR EXISTS (
         SELECT 1 FROM integration_steps retained
         WHERE retained.id=j.id AND retained.kind='cleanup'

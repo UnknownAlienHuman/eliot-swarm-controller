@@ -30,8 +30,8 @@ use super::check_runs::{
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
     accepted_task_workflow, apply_task_execution_state_tx, set_integration_task_result_tx,
-    set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
-    sync_timed_task_wait_tx, task_owner_wait_on, task_result_on, task_summary,
+    settle_deferred_integration_controls_tx, sync_task_wait_tx, sync_timed_task_wait_tx,
+    task_owner_wait_on, task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -1391,11 +1391,6 @@ fn plan_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()>
     Ok(())
 }
 
-fn arm_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state='sending',sender_boot=?2,outcome=NULL,updated_at=?3 WHERE id=?1",values));
-    Ok(())
-}
-
 fn retain_cleanup_admission_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
     db!(tx.execute(
         "UPDATE integration_steps SET admissions=?2 WHERE id=?1",
@@ -1464,31 +1459,105 @@ fn defer_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()
     Ok(())
 }
 
-fn plan_remote_cleanup_step_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
-                                      transport,new_oid,admissions,updated_at)
-         SELECT ?1,c.task_id,c.rev,c.gen,c.common_dir,'cleanup','planned',c.input,
-                b.transport,b.new_oid,json_object('effect','remove_remote_branch','workflow_rev',?3,
-                    'local_step',c.id,'branch_step',b.id,'head_ref',json_extract(b.admissions,'$.forge.head_ref')),c.updated_at
-         FROM integration_steps c
-         JOIN tasks t ON t.id=c.task_id AND t.status='done' AND t.rev=c.rev AND t.gen=c.gen
-         JOIN integration_steps b ON b.task_id=c.task_id AND b.rev=c.rev AND b.gen=c.gen
-            AND b.common_dir=c.common_dir AND b.kind='push_branch' AND b.state='done' AND b.outcome='published'
-            AND (b.new_oid=t.merged_oid OR EXISTS (
-                SELECT 1 FROM integration_steps receipt JOIN integration_steps sender
-                  ON sender.id=json_extract(receipt.admissions,'$.train_step')
-                WHERE receipt.task_id=t.id AND receipt.new_oid=t.merged_oid
-                  AND receipt.kind='push_main' AND receipt.state='done' AND receipt.outcome='published'
-                  AND sender.input=b.input AND sender.new_oid=b.new_oid AND sender.state='done'
-                  AND sender.transport=b.transport AND sender.task_id=t.id))
-            AND json_extract(b.input,'$.author.attempt_id')=json_extract(c.input,'$.scope.attempt_id')
-         JOIN integration_steps p ON p.task_id=b.task_id AND p.kind='pr' AND p.state='done'
-            AND p.outcome='published' AND p.input=b.input AND p.transport=b.transport AND p.new_oid=b.new_oid
-            AND json_extract(p.admissions,'$.pr_receipt.head_oid')=b.new_oid
-            AND 'refs/heads/' || json_extract(p.admissions,'$.pr_receipt.head_ref')=json_extract(b.admissions,'$.forge.head_ref')
-         JOIN integration_steps m ON m.task_id=b.task_id AND m.kind='push_main' AND m.state='done'
-            AND m.outcome='published' AND m.input=b.input AND m.transport=b.transport AND m.new_oid=b.new_oid
-         WHERE c.id=?2 ORDER BY b.updated_at DESC,b.id DESC LIMIT 1",values));
+impl Store {
+    /// Commit the scheduler's claim and retirement of its predecessors together.
+    /// Initial adoption has no predecessor and uses the same claim transaction.
+    pub fn claim_task(
+        &mut self,
+        input: &TaskClaimInput,
+        now: i64,
+    ) -> Result<Change<TaskClaimOutcome>> {
+        validate_ulid(&input.op_id)?;
+        validate_ulid(&input.attempt_id)?;
+        let digest = canonical::digest_serializable(input)?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = Self::replay_task_claim_on(&self.connection, input, &digest)? {
+            return Ok(Change::without_events(value));
+        }
+        self.task_write(|tx| {
+            let change = Self::claim_task_tx(tx, input, now, &digest)?;
+            if change.value.task.status == TaskStatus::Claimed
+                && change.value.attempt.as_ref().is_some_and(|a| a.r#gen > 1)
+            {
+                plan_remote_cleanup_tx(tx, &input.task_id)?;
+            }
+            Ok(change)
+        })
+    }
+}
+
+fn set_publication_result_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    ticket: i64,
+    merged_oid: Option<&str>,
+) -> Result<()> {
+    crate::tasks::set_publication_result_tx(tx, task, ticket, merged_oid)?;
+    if merged_oid.is_some() {
+        plan_remote_cleanup_tx(tx, task)?;
+    }
+    Ok(())
+}
+
+/// A train receipt proves landing, not the PR head. Prefer the last successful
+/// branch push. For a candidate published outside the sender, only an exact
+/// generation ref at a recorded candidate commit can be retired.
+fn plan_remote_cleanup_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    let (rev, Some(workflow)) = crate::definitions::workflow_head(tx)? else {
+        return Ok(());
+    };
+    let auto = workflow.gate.cleanup == "auto";
+    let mut sources = db!(tx.prepare_cached(
+        "WITH heads AS (
+           SELECT b.id,b.gen,b.updated_at,b.kind,i.scope_json,
+             CASE WHEN b.kind='push_branch' THEN json_extract(b.admissions,'$.forge.head_ref')
+                  ELSE 'refs/heads/swarm/'||b.task_id||'-g'||b.gen END AS head
+           FROM tasks t JOIN project_registrations r ON r.id=t.project_id
+           JOIN integration_steps b ON b.task_id=t.id
+           JOIN task_runtime_intents i ON i.op_id=(
+             SELECT s.op_id FROM task_runtime_intents s
+             WHERE s.task_id=b.task_id AND s.gen=b.gen AND s.kind='start'
+               AND s.attempt_id=json_extract(b.input,'$.author.attempt_id')
+             ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
+           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+           JOIN workspaces w ON w.id=c.workspace_id AND w.repo_common_dir=b.common_dir
+           WHERE t.id=?1 AND (b.gen<t.gen OR (t.status='done' AND t.merged_oid IS NOT NULL))
+             AND (b.kind IN ('merge_test','push_main') OR
+                  (b.kind='push_branch' AND b.state='done' AND b.outcome='published'))
+             AND json_extract(r.git,'$.publication.task_publication')='pull_request'
+             AND (?2 OR (w.phase='removed' AND EXISTS (
+               SELECT 1 FROM integration_steps l WHERE l.task_id=t.id AND l.kind='cleanup'
+                 AND json_extract(l.input,'$.scope.op_id')=i.op_id AND l.state='done' AND l.outcome='ok'
+                 AND json_extract(l.admissions,'$.gate.view.state')='approved')))
+             AND NOT EXISTS (SELECT 1 FROM integration_steps j WHERE j.kind='cleanup'
+               AND j.state IN ('planned','sending','unknown')
+               AND json_extract(j.input,'$.scope.attempt_id')=i.attempt_id)
+         ), ranked AS (
+           SELECT *,row_number() OVER (PARTITION BY gen ORDER BY kind='push_branch' DESC,updated_at DESC,id DESC) AS n
+           FROM heads h WHERE NOT EXISTS (
+             SELECT 1 FROM integration_steps j WHERE j.task_id=?1 AND j.kind='cleanup'
+               AND json_extract(j.admissions,'$.head_ref')=h.head)
+         ) SELECT id,scope_json,head FROM ranked WHERE n=1"
+    ));
+    let rows = db!(sources.query_map(params![task, auto], |row| Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?
+    ))));
+    let plans = db!(rows.collect::<rusqlite::Result<Vec<_>>>());
+    for (source, scope, head) in plans {
+        db!(tx.execute(
+            "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+                 transport,new_oid,admissions,updated_at)
+             SELECT ?1,b.task_id,b.rev,b.gen,b.common_dir,'cleanup','planned',
+                json_object('scope',json(?2)),b.transport,
+                CASE WHEN b.kind='push_branch' THEN b.new_oid ELSE json_extract(b.input,'$.commit') END,
+                json_object('effect','remove_remote_branch','workflow_rev',?3,
+                  'branch_step',b.id,'head_ref',?4),t.updated_at
+             FROM integration_steps b JOIN tasks t ON t.id=b.task_id WHERE b.id=?5",
+            params![ulid::Ulid::generate().to_string(),scope,rev,head,source]
+        ));
+    }
     Ok(())
 }
 

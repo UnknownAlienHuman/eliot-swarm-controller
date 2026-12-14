@@ -1167,7 +1167,12 @@ impl PublicationGit {
         lease: IntegrationLease,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
-        validate_publication_branch_ref_for_task(scope, full_ref)?;
+        // Only cleanup can retire a journaled pre-generation publication.
+        if full_ref != format!("refs/heads/swarm/{}", scope.task) {
+            validate_publication_branch_ref_for_task(scope, full_ref)?;
+        } else {
+            validate_publication_branch_ref(full_ref)?;
+        }
         if !is_git_oid(expected) {
             return Err(not_allowed(
                 "Task branch deletion requires its published Git object ID",
@@ -1473,6 +1478,6 @@ pub(crate) enum TaskPrRead {
 /// The endpoint check is deliberately performed before any forge effect.
 mod forge;
 pub(crate) use forge::{
-    read_task_external_ci, read_task_pr, send_task_pr, task_github_repository, task_pr_repository,
-    validate_github_paths,
+    close_cleanup_pr, read_cleanup_pr, read_task_external_ci, read_task_pr, send_task_pr,
+    task_github_repository, task_pr_repository, validate_github_paths,
 };

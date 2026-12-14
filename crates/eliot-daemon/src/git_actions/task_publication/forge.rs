@@ -1,4 +1,4 @@
-﻿//! GitHub Task PR and external CI readback operations.
+//! GitHub Task PR and external CI readback operations.
 use super::*;
 
 pub(crate) async fn task_pr_repository(
@@ -273,24 +273,24 @@ fn ci_observation(
     }
 }
 
-pub(crate) async fn read_task_pr(
+async fn list_task_prs(
     gh: &ProjectGitHubCliView,
-    intent: &eliot_store::TaskPrIntent,
+    head_ref: &str,
+    base_ref: &str,
+    state: &str,
     workspace: &str,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
-) -> Result<TaskPrRead> {
-    gh.validate()?;
-    validate_github_paths(gh)?;
+) -> Result<Value> {
     let owner = gh.repository.split('/').next().ok_or_else(|| {
         Error::new(
             ErrorCode::Invalid,
             "GitHub repository must contain an owner",
         )
     })?;
-    let head = format!("{owner}:{}", intent.head_ref);
+    let head = format!("{owner}:{}", head_ref);
     let head_query = format!("head={head}");
-    let base_query = format!("base={}", intent.base_ref);
+    let base_query = format!("base={}", base_ref);
     let path = format!("repos/{}/pulls", gh.repository);
     let args = [
         "api",
@@ -303,7 +303,7 @@ pub(crate) async fn read_task_pr(
         "--paginate",
         "--slurp",
         "-f",
-        "state=all",
+        state,
         "-f",
         "per_page=100",
         "-f",
@@ -312,13 +312,34 @@ pub(crate) async fn read_task_pr(
         base_query.as_str(),
         path.as_str(),
     ];
-    let value = task_gh_json(
+    task_gh_json(
         gh,
         &args,
         Vec::new(),
         workspace,
         policy,
         TASK_PR_TIMEOUT,
+        cancellation,
+    )
+    .await
+}
+
+pub(crate) async fn read_task_pr(
+    gh: &ProjectGitHubCliView,
+    intent: &eliot_store::TaskPrIntent,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+) -> Result<TaskPrRead> {
+    gh.validate()?;
+    validate_github_paths(gh)?;
+    let value = list_task_prs(
+        gh,
+        &intent.head_ref,
+        &intent.base_ref,
+        "state=all",
+        workspace,
+        policy,
         cancellation,
     )
     .await?;
@@ -429,6 +450,133 @@ pub(crate) async fn read_task_pr(
     Ok(TaskPrRead::Absent)
 }
 
+pub(crate) async fn read_cleanup_pr(
+    gh: &ProjectGitHubCliView,
+    remote: &FrozenGitFetch,
+    head: &str,
+    expected: &str,
+    closing: Option<u64>,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+) -> Result<Option<u64>> {
+    gh.validate()?;
+    validate_github_paths(gh)?;
+    remote.validate()?;
+    validate_publication_branch_ref(&format!("refs/heads/{head}"))?;
+    let workspace = &remote.canonical_checkout;
+    let repository_id = task_pr_repository(
+        gh,
+        &remote.endpoint,
+        workspace,
+        policy,
+        cancellation.clone(),
+    )
+    .await?;
+    if gh.base_ref != "main"
+        || remote
+            .hardened
+            .as_ref()
+            .is_some_and(|binding| binding.policy.repository_id != repository_id)
+    {
+        return Err(not_allowed("GitHub cleanup repository or base changed"));
+    }
+    let invalid = || {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub cleanup PR identity or state is ambiguous",
+        )
+    };
+    let check = |row: &Value| -> Result<u64> {
+        if row.pointer("/head/repo/id").and_then(Value::as_u64) != Some(repository_id)
+            || row.pointer("/base/repo/id").and_then(Value::as_u64) != Some(repository_id)
+            || row.pointer("/head/ref").and_then(Value::as_str) != Some(head)
+            || row.pointer("/base/ref").and_then(Value::as_str) != Some("main")
+            || row.pointer("/head/sha").and_then(Value::as_str) != Some(expected)
+        {
+            return Err(invalid());
+        }
+        row["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)
+    };
+    if let Some(number) = closing {
+        let path = format!("repos/{}/pulls/{number}", gh.repository);
+        let args = [
+            "api",
+            "--hostname",
+            &gh.host,
+            "--method",
+            "GET",
+            "-H",
+            TASK_PR_API_VERSION,
+            &path,
+        ];
+        let row = task_gh_json(
+            gh,
+            &args,
+            Vec::new(),
+            workspace,
+            policy,
+            TASK_PR_TIMEOUT,
+            cancellation,
+        )
+        .await?;
+        if check(&row)? != number {
+            return Err(invalid());
+        }
+        return match row["state"].as_str() {
+            Some("closed") => Ok(None),
+            Some("open") => Ok(Some(number)),
+            _ => Err(invalid()),
+        };
+    }
+    let pages = list_task_prs(
+        gh,
+        head,
+        "main",
+        "state=open",
+        workspace,
+        policy,
+        cancellation,
+    )
+    .await?;
+    let mut found = None;
+    for page in pages
+        .as_array()
+        .filter(|pages| !pages.is_empty())
+        .ok_or_else(invalid)?
+    {
+        for row in page.as_array().ok_or_else(invalid)? {
+            if row["state"] != "open" || found.replace(check(row)?).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) async fn close_cleanup_pr(
+    gh: &ProjectGitHubCliView,
+    number: u64,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    lease: IntegrationLease,
+) -> Result<()> {
+    let path = format!("repos/{}/pulls/{number}", gh.repository);
+    send_pr_request(
+        gh,
+        ("PATCH", &path),
+        json!({"state":"closed"}),
+        workspace,
+        policy,
+        cancellation,
+        lease,
+    )
+    .await
+}
+
 fn task_pr_row_has_refs(row: &Value, intent: &eliot_store::TaskPrIntent) -> bool {
     let Some(head) = row.get("head") else {
         return false;
@@ -475,6 +623,27 @@ pub(crate) async fn send_task_pr(
     } else {
         "POST"
     };
+    send_pr_request(
+        gh,
+        (method, &path),
+        payload,
+        workspace,
+        policy,
+        cancellation,
+        lease,
+    )
+    .await
+}
+
+async fn send_pr_request(
+    gh: &ProjectGitHubCliView,
+    (method, path): (&str, &str),
+    payload: Value,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    lease: IntegrationLease,
+) -> Result<()> {
     let args = [
         "api",
         "--hostname",
@@ -485,7 +654,7 @@ pub(crate) async fn send_task_pr(
         TASK_PR_API_VERSION,
         "--input",
         "-",
-        path.as_str(),
+        path,
     ];
     let command = build_task_gh_command(gh, &args, workspace)?;
     let outcome = run_integration_process_with_input(

@@ -285,6 +285,23 @@ fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGit
     {
         return Err(stale("Task has no approved GitHub pull request step"));
     }
+    // Rechecked at send admission. A pending close must be read back before
+    // another generation can create its own PR. Deletion can finish later.
+    let scope = &step.candidate.author;
+    if db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen<?2
+           AND kind='cleanup' AND state IN ('planned','sending','unknown')
+           AND json_extract(admissions,'$.effect')='remove_remote_branch'
+           AND json_extract(admissions,'$.closed_pr') IS NULL
+           AND (state='planned' OR json_extract(admissions,'$.closing_pr') IS NOT NULL))",
+        params![scope.task, scope.r#gen],
+        |row| row.get::<_, bool>(0)
+    )) {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Waiting for the prior generation's PR readback",
+        ));
+    }
     policy.github_cli.ok_or_else(|| {
         stale("GitHub pull request publication is unconfigured")
             .with_where("publication.target.registration")

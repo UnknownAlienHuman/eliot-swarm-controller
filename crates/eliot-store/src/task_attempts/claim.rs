@@ -39,42 +39,28 @@ pub struct TaskClaimCandidate {
 }
 
 impl Store {
-    pub fn claim_task(
-        &mut self,
+    pub(crate) fn replay_task_claim_on(
+        conn: &Connection,
         input: &TaskClaimInput,
-        now: i64,
-    ) -> Result<Change<TaskClaimOutcome>> {
-        validate_ulid(&input.op_id)?;
-        validate_ulid(&input.attempt_id)?;
-        let digest = canonical::digest_serializable(input)?;
-        self.ensure_committed_reads()?;
-        if let Some(value) = super::tasks::replay_with(
-            &self.connection,
-            &input.op_id,
-            "task-scheduler",
-            "task.claim",
-            &digest,
-            decode_legacy_task_claim_value,
-        )? {
-            return Ok(Change::without_events(value));
-        }
-        self.task_write(|tx| Self::claim_task_tx(tx, input, now, &digest))
-    }
-
-    pub(super) fn claim_task_tx(
-        tx: &Transaction<'_>,
-        input: &TaskClaimInput,
-        now: i64,
         digest: &[u8],
-    ) -> Result<Change<TaskClaimOutcome>> {
-        if let Some(value) = super::tasks::replay_with(
-            tx,
+    ) -> Result<Option<TaskClaimOutcome>> {
+        super::tasks::replay_with(
+            conn,
             &input.op_id,
             "task-scheduler",
             "task.claim",
             digest,
             decode_legacy_task_claim_value,
-        )? {
+        )
+    }
+
+    pub(crate) fn claim_task_tx(
+        tx: &Transaction<'_>,
+        input: &TaskClaimInput,
+        now: i64,
+        digest: &[u8],
+    ) -> Result<Change<TaskClaimOutcome>> {
+        if let Some(value) = Self::replay_task_claim_on(tx, input, digest)? {
             return Ok(Change::without_events(value));
         }
         validate_id_age(&input.op_id, now)?;
