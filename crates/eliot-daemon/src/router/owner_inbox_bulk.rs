@@ -219,12 +219,15 @@ impl Router {
                     });
                 }
                 Err(error) => {
-                    // Recovery reuses the same decision ID, so it cannot
-                    // resolve a conflicting binding or renew an expired ID.
-                    retry |= !matches!(error.code, ErrorCode::IdConflict | ErrorCode::IdExpired)
-                        && !eliot_core::is_deterministic_pre_admission_rejection(
-                            error.code.as_str(),
-                        );
+                    retry |= match &error.code {
+                        // Quiesce refused this RPC, but the same bound action
+                        // can still be admitted after the daemon reopens.
+                        ErrorCode::DaemonUpdateInProgress => true,
+                        ErrorCode::IdConflict | ErrorCode::IdExpired => false,
+                        code => {
+                            !eliot_core::is_deterministic_pre_admission_rejection(code.as_str())
+                        }
+                    };
                     result.failed.push(failed_error(item, mutation_id, error));
                 }
             }
