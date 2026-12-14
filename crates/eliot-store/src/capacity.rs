@@ -1504,19 +1504,14 @@ pub(super) fn require_account_room(
         return Ok(());
     }
     Err(core::AdmissionRefusal::Capacity.error(format!(
-        "{ACCOUNT_BOUND}{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
-    )))
+        "configured capacity bound account:{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
+    )).with_wait_account(account))
 }
-
-const ACCOUNT_BOUND: &str = "configured capacity bound account:";
 
 /// A retained generation can also report capacity_unavailable. Only the
 /// Account bound above can create a new launch intent.
 pub fn account_wait(error: &Error) -> Option<core::api::LaunchWaitReason> {
-    let (account, _) = error
-        .message
-        .strip_prefix(ACCOUNT_BOUND)?
-        .split_once(" max_live=")?;
+    let account = error.wait_account()?;
     (error.code == ErrorCode::CapacityUnavailable).then(|| core::api::LaunchWaitReason {
         code: error.code.as_str().to_owned(),
         scope: format!("account:{account}"),

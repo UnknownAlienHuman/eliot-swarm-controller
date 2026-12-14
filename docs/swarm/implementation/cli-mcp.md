@@ -414,7 +414,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm quota --harness <HARNESS>` — read provider-supported account quota with timestamp, scope, status and details when supported.
 - `swarm attach --profile <PROFILE> --harness <HARNESS> --scope <SCOPE> --ref <REF>` — replay a retained observer attach by its original ID.
 - `swarm heavy [AGENT]` — read heavy child-process episodes with per-Agent totals over a window.
-- `swarm launch-queue [INTENT]` — read one queued launch intent or list pending launches and assignment waits.
+- `swarm launch-queue [INTENT]` — read one launch intent or list pending launches and their wait reasons.
 - `swarm ls` — list compact Agent summaries in your scope.
 - `swarm top` — list compact Agent summaries with cached observations in your scope.
 - `swarm show <AGENT>` — show one Agent.

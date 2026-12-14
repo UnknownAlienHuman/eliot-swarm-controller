@@ -818,12 +818,9 @@ fn group_place(
     }
 }
 
-/// The waits of one group, from `launch.queue` plus this window's watched
-/// intents: queued interactive launches and automation assignment waits
-/// with the wait reason and who can change it. A watched intent's reason
-/// renders even beyond the first queue page. A project group shows its
-/// own; the no-project bucket shows chats and launches of unregistered
-/// folders.
+/// Show why each launch in the group is waiting and who can change it.
+/// Include watched intents beyond the first `launch.queue` page.
+/// The no-project group covers chats and unregistered folders.
 pub fn waits(
     queue: Option<&LaunchQueueView>,
     intents: &[eliot_core::api::LaunchIntentView],

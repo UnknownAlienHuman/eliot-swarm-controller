@@ -145,7 +145,7 @@ pub(crate) enum CliCommand {
     Attach(AttachArgs),
     /// Start an Agent using the named profile.
     Launch(LaunchArgs),
-    /// Read one queued launch intent or list pending launches and assignment waits.
+    /// Read one launch intent or list pending launches and their wait reasons.
     LaunchQueue(LaunchQueueArgs),
     /// Send text to an existing Agent.
     Send(SendArgs),

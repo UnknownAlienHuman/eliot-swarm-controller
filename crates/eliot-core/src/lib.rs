@@ -2746,6 +2746,12 @@ struct RpcErrorCode {
     protocol_reply: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalErrorDetails {
+    rpc_code: Option<RpcErrorCode>,
+    wait_account: Option<Box<str>>,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize)]
 // Boxed cold payloads keep `Error` below 128 bytes so every
 // `Result<_, Error>` passes `clippy::result_large_err`; the extra
@@ -2814,7 +2820,7 @@ pub struct Error {
     admission: Option<AdmissionRefusal>,
     #[serde(skip)]
     #[schemars(skip)]
-    rpc_error_code: Option<Box<RpcErrorCode>>,
+    local: Option<Box<LocalErrorDetails>>,
     /// In-process evidence from a storage driver. A retained or remote error
     /// with the same code and location cannot fault a live writer.
     #[serde(skip)]
@@ -2926,9 +2932,19 @@ impl Error {
             origin: None,
             origin_evidence: None,
             admission: None,
-            rpc_error_code: None,
+            local: None,
             persistence_failure: false,
         }
+    }
+
+    pub fn with_wait_account(mut self, account: &str) -> Self {
+        self.local.get_or_insert_with(Default::default).wait_account = Some(account.into());
+        self
+    }
+
+    /// Only a local Account capacity check can supply a launch wait.
+    pub fn wait_account(&self) -> Option<&str> {
+        self.local.as_ref()?.wait_account.as_deref()
     }
 
     pub fn with_persistence_failure(mut self) -> Self {
@@ -2943,33 +2959,37 @@ impl Error {
     /// Retain the numeric JSON-RPC error alongside the received semantic code.
     /// A remote number does not select the response code for another request.
     pub fn with_received_rpc_code(mut self, number: i64) -> Self {
-        self.rpc_error_code = Some(Box::new(RpcErrorCode {
+        self.local.get_or_insert_with(Default::default).rpc_code = Some(RpcErrorCode {
             number,
             protocol_reply: false,
-        }));
+        });
         self
     }
 
     /// Carry a locally selected JSON-RPC protocol reply code to its encoder.
     pub fn with_protocol_reply_code(mut self, number: i64) -> Self {
-        self.rpc_error_code = Some(Box::new(RpcErrorCode {
+        self.local.get_or_insert_with(Default::default).rpc_code = Some(RpcErrorCode {
             number,
             protocol_reply: true,
-        }));
+        });
         self
     }
 
     /// Numeric code of a decoded peer error, never set by a local transport failure.
     pub fn received_rpc_code(&self) -> Option<i64> {
-        self.rpc_error_code
-            .as_deref()
+        self.local
+            .as_ref()?
+            .rpc_code
+            .as_ref()
             .filter(|code| !code.protocol_reply)
             .map(|code| code.number)
     }
 
     pub fn protocol_reply_code(&self) -> Option<i64> {
-        self.rpc_error_code
-            .as_deref()
+        self.local
+            .as_ref()?
+            .rpc_code
+            .as_ref()
             .filter(|code| code.protocol_reply)
             .map(|code| code.number)
     }
