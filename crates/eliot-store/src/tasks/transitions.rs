@@ -617,6 +617,12 @@ pub(crate) fn apply_task_execution_state_tx(
     now: i64,
 ) -> Result<()> {
     let launch_failures = i64::from(state.launch_failures);
+    // A reviewer stopping without approval relinquishes the rebase reservation.
+    let review_stopping = state.status == TaskStatus::Review
+        && state.current_attempt.as_ref().is_some_and(|a| {
+            a.role == eliot_core::AttemptRole::Reviewer
+                && a.status == eliot_core::AttemptStatus::Stopping
+        });
     let current_attempt = state
         .current_attempt
         .as_ref()
@@ -628,7 +634,7 @@ pub(crate) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,
-             queue_ticket=CASE WHEN ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
+             queue_ticket=CASE WHEN ?10 OR ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
              counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
                  ELSE counters END,'$.launch_failures',?4,'$.false_done',?9),held_reason=?5,
@@ -645,6 +651,7 @@ pub(crate) fn apply_task_execution_state_tx(
             now,
             state.rev,
             i64::from(state.false_done),
+            review_stopping,
         ],
     ));
     if changed != 1 {
@@ -1335,30 +1342,6 @@ pub(crate) fn record_review_decision_tx(
          WHERE id=?1 AND status='review'",
         params![task, approved, retain_ticket],
     ));
-    Ok(())
-}
-
-pub(crate) fn release_review_reservation_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE tasks SET queue_ticket=0 WHERE id=?1 AND status='review' AND queue_ticket<>0",
-        [task],
-    ));
-    Ok(())
-}
-
-pub(crate) fn record_review_restart_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
-    let restarts: i64 = db!(tx.query_row(
-        "UPDATE tasks SET queue_ticket=0,
-           counters=json_set(counters,'$.aux_restarts',COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
-         WHERE id=?1 AND status='review' RETURNING json_extract(counters,'$.aux_restarts')",
-        [task],
-        |row| row.get(0),
-    ));
-    Ok(restarts >= 3)
-}
-
-pub(crate) fn remember_review_hold_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
-    db!(tx.execute("UPDATE tasks SET prev_status='review' WHERE id=?1", [task]));
     Ok(())
 }
 

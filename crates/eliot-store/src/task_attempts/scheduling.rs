@@ -90,7 +90,6 @@ impl Store {
                     TaskExecutionEvent::ReviewExpired {
                         scope: scope.clone(),
                         stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
-                        exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
                         runtime_exited: false,
                     }
                 }
@@ -108,15 +107,6 @@ impl Store {
                     return Ok(Change::without_events(false));
                 }
             };
-            if matches!(
-                event,
-                TaskExecutionEvent::ReviewExpired {
-                    exhausted: true,
-                    ..
-                }
-            ) {
-                super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
-            }
             let transition = reduce_task_execution(&state, &event)?;
             if transition.state.held_reason.as_deref() == Some("infra") {
                 infra::arm_probe_tx(tx, scope, now)?;

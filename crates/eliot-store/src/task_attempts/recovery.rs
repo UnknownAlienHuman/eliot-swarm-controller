@@ -373,16 +373,11 @@ impl Store {
                          permanent: false,
                         auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
-                        auxiliary_exhausted: false,
                         gate_superseded:None,
                     }
                 } else if state.status == TaskStatus::Review && intent.attempt.role == AttemptRole::Reviewer {
-                    let exhausted = super::super::tasks::record_review_restart_tx(tx, &start.task)?;
-                    if exhausted {
-                        super::super::tasks::remember_review_hold_tx(tx, &start.task)?;
-                    }
                     TaskExecutionEvent::ReviewExpired {
-                        scope: start.clone(), stop_op_id: stop_op_id.to_owned(), exhausted, runtime_exited: true,
+                        scope: start.clone(), stop_op_id: stop_op_id.to_owned(), runtime_exited: true,
                     }
                 } else {
                     TaskExecutionEvent::Recover {

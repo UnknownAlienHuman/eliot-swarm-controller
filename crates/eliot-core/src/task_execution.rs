@@ -727,7 +727,6 @@ pub enum TaskExecutionEvent {
     ReviewExpired {
         scope: CommandScope,
         stop_op_id: String,
-        exhausted: bool,
         #[serde(default)]
         runtime_exited: bool,
     },
@@ -776,8 +775,6 @@ pub enum TaskExecutionEvent {
         auth_required: bool,
         native_work: NativeWorkEvidence,
         stop_op_id: String,
-        #[serde(default)]
-        auxiliary_exhausted: bool,
         /// An unsent executor start lost its approved admission basis.
         #[serde(default)]
         gate_superseded: Option<ExecutorGateRevocation>,
@@ -2258,7 +2255,6 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::ReviewExpired {
             scope,
             stop_op_id,
-            exhausted,
             runtime_exited,
         } => {
             if state.status != TaskStatus::Review {
@@ -2283,10 +2279,6 @@ pub fn reduce_task_execution(
                 }
                 .to_owned(),
             });
-            if *exhausted {
-                state.status = TaskStatus::Held;
-                state.held_reason = Some("infra".to_owned());
-            }
         }
         TaskExecutionEvent::AnalystExpired { scope, stop_op_id } => {
             if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("analysis")
@@ -2398,13 +2390,13 @@ pub fn reduce_task_execution(
             auth_required,
             native_work,
             stop_op_id,
-            auxiliary_exhausted,
             gate_superseded,
         } => {
             let proven_absent = *native_work == NativeWorkEvidence::ConfirmedAbsent;
             let route_failure = *route_failure || *auth_required;
             let resuming = RESUME_ROUTE.applies(state.status);
             let role = validate_current_attempt(&state, scope)?.role;
+            let review_failure = role == AttemptRole::Reviewer && !route_failure;
             if gate_superseded.is_some()
                 && (role != AttemptRole::Executor
                     || !proven_absent
@@ -2432,16 +2424,18 @@ pub fn reduce_task_execution(
                     (true, false) => ATTEMPT_RESUME_UNCERTAIN,
                 }
                 .apply(&mut attempt.status)?;
-                if proven_absent || auth_resume {
+                // Even an unspawned reviewer needs the settled Stop that
+                // binds this failure to its assignment for route selection.
+                if review_failure && proven_absent {
+                    ATTEMPT_STOP.apply(&mut attempt.status)?;
+                }
+                if (proven_absent && !review_failure) || auth_resume {
                     None
                 } else {
                     Some(stop_scope(attempt, stop_op_id.clone())?)
                 }
             };
-            if role == AttemptRole::Reviewer && *auxiliary_exhausted {
-                state.status = TaskStatus::Held;
-                state.held_reason = Some("infra".to_owned());
-            } else if let Some(revocation) = gate_superseded {
+            if let Some(revocation) = gate_superseded {
                 match revocation {
                     ExecutorGateRevocation::Claim => LAUNCH_CLAIM_GATE_STALE,
                     ExecutorGateRevocation::Replacement => LAUNCH_REPLACEMENT_GATE_STALE,
@@ -2463,12 +2457,19 @@ pub fn reduce_task_execution(
                 .apply_task(&mut state)?;
             }
             if let Some(stop_scope) = stop_scope {
-                intents.push(TaskExecutionIntent::Readback {
-                    scope: scope.clone(),
-                });
+                if !proven_absent {
+                    intents.push(TaskExecutionIntent::Readback {
+                        scope: scope.clone(),
+                    });
+                }
                 intents.push(TaskExecutionIntent::Stop {
                     scope: stop_scope,
-                    reason: "launch_failed".to_owned(),
+                    reason: if review_failure {
+                        "review_launch_failed"
+                    } else {
+                        "launch_failed"
+                    }
+                    .into(),
                 });
             }
             facts.push(TaskExecutionFact::LaunchFailed {

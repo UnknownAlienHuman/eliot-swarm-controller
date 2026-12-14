@@ -86,7 +86,7 @@ candidate = { rev = 5, gen = 3, base = "c3d4...", tree = "e5f6...", commit = "a1
 result = { kind = "change" }     # no_change хранит frozen base_oid/tree/payload_digest/evidence_ref; report — payload_digest/evidence_ref
 review_subject = { kind = "code_candidate", task_id = "T-42", rev = 5, gen = 3, base = "c3d4...", tree = "e5f6...", commit = "a1b2..." } # or report/no_change payload subject below
 hard = false
-counters = { false_done = 0, review_rejects = 0, launch_failures = 0, aux_restarts = 0, stop_blocks = 0, replacements = 0, no_progress_turns = 0, no_progress = 0, restarts_10min = 0, cant = 0 } # launch_failures — bounded запуск executor; aux_restarts — reviewer/analyst по subject; no_progress_turns и no_progress — разные значения
+counters = { false_done = 0, review_rejects = 0, launch_failures = 0, aux_restarts = 0, stop_blocks = 0, replacements = 0, no_progress_turns = 0, no_progress = 0, restarts_10min = 0, cant = 0 } # launch_failures — bounded запуск executor; aux_restarts — только analyst/manager subject; no_progress_turns и no_progress — разные значения
 merged_oid = ""
 ```
 
@@ -282,10 +282,8 @@ P7a1 убирает нынешний glob admission между независи�
 | review | `review_accept` | Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject; ReviewSubject.kind = code\_candidate; kind = change; result != no\_change; queue\_ticket непуст | queued | accept\_review | Verdict записан; при Gate auto сохранить исходный queue\_ticket; если Gate owner, held(gate:accept\_review) очищает ticket/reservation, одобрение вернёт в хвост с новым ticket; reviewer Attempt → stopping |
 | review | `review_accept` | Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject; ReviewSubject.kind = report при kind = report или no\_change при result = no\_change; если parent aggregate, reviewer != split\_by\_attempt\_id; Gate auto | done | accept\_review | Verdict записан; reviewer Attempt → stopping, stop intent в outbox; report родителя закрывает только после проверки исходного запроса/критериев; child completion alone не done |
 | review | `review_accept` | Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject; ReviewSubject.kind = report при kind = report или no\_change при result = no\_change; если parent aggregate, reviewer != split\_by\_attempt\_id; Gate owner | held(gate:accept_review) | accept\_review | Verdict записан; reviewer Attempt → stopping, stop intent в outbox; report родителя закрывает только после проверки исходного запроса/критериев и требуемого решения владельца; child completion alone не done |
-| review | `review_ttl` | aux\_restarts < 3 после этого | = | — | aux\_restarts += 1; сбросить queue\_ticket и отпустить ограниченную rebase-review reservation; старый reviewer отзывается и останавливается; новый reviewer attempt\_id назначается на том же ReviewSubject после admission; поздний Verdict старого id отклоняется |
-| review | `review_ttl` | aux\_restarts >= 3 после этого | held(infra) | — | prev = review; aux\_restarts += 1; очистить queue\_ticket/reservation; старый reviewer отзывается и останавливается; новый attempt\_id не назначать до infra\_fixed; Stop aux\_failed; уведомить владельца |
-| review | `aux_died` | aux\_restarts < 3 после этого | = | — | aux\_restarts += 1; очистить queue\_ticket/reservation; reviewer Attempt → lost; новый reviewer назначается на том же ReviewSubject после admission |
-| review | `aux_died` | aux\_restarts >= 3 после этого | held(infra) | — | prev = review; aux\_restarts += 1; очистить queue\_ticket/reservation; reviewer Attempt → lost; Stop aux\_failed; уведомить владельца |
+| review | `review_ttl` | reviewer в starting | = | — | Старый reviewer отзывается и останавливается, reservation снимается. После подтверждения custody новый attempt\_id выбирается по [правилу отсутствующего вердикта](task-controller.md) на том же ReviewSubject. |
+| review | `aux_died` | Ошибка запуска вне provider Hold или подтверждён выход Runtime reviewer | = | — | Освободить reservation. После подтверждения custody назначить новый attempt\_id на том же ReviewSubject. Повтор одинакового исхода на каждом доступном маршруте ведёт в analysis. |
 | queued | `workflow_recheck` | Ревизия Candidate старше принятой workflow, его автор и последняя попытка остановлены, нет pending <!-- reducer: stale_workflow --> | checking | — | Сохранить queue_ticket, rev, gen и диапазон. Вернуть авторство исполнителю, сохранить применимые CheckRun и назначить только недостающие. Если все доказательства есть, применить checks_green в той же транзакции. См. [допуск интегратора](integrator.md). |
 | queued | `queue_turn` | — <!-- reducer: unconditional --> | integrating | merge | сохранить queue\_ticket; для головы создать IntegrationStep planned; остальные участники переходят по queue_turn при общей записи push_main sending |
 | integrating | `step_merged` | pending содержит cancel | done | — | merged\_oid = фактический проверенный IntegrationStep.new_oid; очистить queue\_ticket; follow-up не создавать, pending edit завершить suppressed_by_cancel; сообщить, что опубликованный merge не откатывается; pending снять |
@@ -475,7 +473,7 @@ A native block requires a committed Store decision and the original live callbac
 | false\_done | result\_change без нового коммита, checks\_red после результата, cloud\_result класса missing или успешный завершённый ход текущего executor без принятой подачи результата и без ожидающего продолжения, один раз по terminal id | При checks\_green, который принимает результат, и при gen+1 | подряд, executor Task |
 | review\_rejects | review\_reject от текущего reviewer Attempt | При review\_accept и при gen+1 | подряд, Candidate/Task |
 | launch\_failures | launch\_failed класса other, claim\_ttl, runtime\_died в claimed, resume\_failed класса other | Успешный launch\_ok и infra\_fixed | подряд, executor Task; route/auth/quota Hold не увеличивает |
-| aux\_restarts | review\_ttl, aux\_died reviewer/analyst/manager | Вход в новый review/analysis subject, новый plan subject {task_id, rev} и infra\_fixed; повтор manager_start той же rev серию не сбрасывает | текущий auxiliary subject; предел 3 после increment |
+| aux\_restarts | aux\_died analyst/manager | Вход в новый analysis subject, новый plan subject {task_id, rev} и infra\_fixed; повтор manager_start той же rev серию не сбрасывает | текущий analyst/manager subject; предел 3 после increment |
 | stop\_blocks | Каждый уникальный Stop hook observation, который блокирует завершение хода | Только когда F и K оба известны и изменились; инструмент, resume и косметический diff не сбрасывают | Task |
 | replacements | replace или restart\_clean, когда выделен gen+1 | Не сбрасывается | Task lifetime |
 | no\_progress\_turns | Каждый уникальный завершённый native turn при том же известном полном F и K и без Candidate/report | Сброс только при доказанном прогрессе (при полных известных F/K изменился F или K либо принят Candidate/report) либо gen+1; неизвестное F/K, resume и дубликат event_id не меняют значение | подряд, executor Task |
@@ -535,7 +533,7 @@ Attempt создаётся в состоянии starting; единственн�
 | Из | Событие | Условие | В | Gate | Что пишется |
 | --- | --- | --- | --- | --- | --- |
 | starting | `launch_ok` | A fenced launch or same-Attempt resume receipt is accepted <!-- reducer: start_or_resume_applied --> | running | — | Record the active Runtime identity. A resume retains the original Attempt. |
-| starting | `launch_failed` | Native work is confirmed absent <!-- reducer: native_work_absent --> | lost | — | Record the refusal and settle capacity. |
+| starting | `launch_failed` | Native work is confirmed absent <!-- reducer: native_work_absent --> | lost | — | A non-provider reviewer refusal also requests Stop to confirm absence before reassignment. |
 | starting | `launch_failed` | Native work is not proven absent <!-- reducer: native_work_not_proven_absent --> | stopping | — | Preserve custody and write readback and stop intents. |
 | starting | `resume_failed` | Native work is confirmed absent <!-- reducer: native_work_absent --> | lost | — | Record the refusal after the old Runtime is confirmed gone. |
 | starting | `resume_failed` | Authentication refused before reopening a retained session <!-- reducer: auth_required --> | parked | — | Keep the original session binding and Attempt history. |
@@ -692,7 +690,7 @@ Stop пишет task controller; в колонке «Кто ставит» и в
 | harness\_died | supervisor | resume | = (тот же gen) |
 | restart\_limit | supervisor: 3 падения за 10 минут | analysis | held(analysis) |
 | launch\_failed | supervisor: третья подряд ошибка запуска/resume класса other | hold | held(infra) |
-| aux\_failed | supervisor/review TTL: исчерпана серия aux restart | hold | held(infra), held(analysis) либо прежний held(children) |
+| aux\_failed | supervisor: исчерпана серия analyst/manager restart | hold | held(analysis) либо прежний held(children) |
 | blocked:\<тип> | агент; blocked:permission, blocked:secret\_scan и blocked:owner\_stop — swarm | hold | held(blocked:\<тип>) |
 | dependency | task controller | hold | held(dependency) |
 | provider\_hint | runtime/classifier: Event `error` с текстом или без structured provider code | none | нет; только Event/Stop, не создаёт Hold и не меняет route |

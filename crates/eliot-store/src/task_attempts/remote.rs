@@ -726,7 +726,7 @@ impl Store {
                 let transition = reduce_task_execution(&state,&TaskExecutionEvent::LaunchRefused {
                     scope:scope.clone(),route_failure:false,auth_required:false,permanent:false,
                     native_work:NativeWorkEvidence::ConfirmedAbsent,stop_op_id:format!("remote-refuse-{}",scope.op_id),
-                    auxiliary_exhausted:false,gate_superseded:None,
+                    gate_superseded:None,
                 })?;
                 events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
             }

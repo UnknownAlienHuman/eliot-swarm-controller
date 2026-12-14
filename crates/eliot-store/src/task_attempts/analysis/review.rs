@@ -120,7 +120,7 @@ impl Store {
     }
 }
 
-/// Preserve the delivery evidence for diagnosis without inferring a
+/// Preserve the failure evidence for diagnosis without inferring a
 /// persistent cause, recording a rejection or sending another Stop.
 pub(super) fn diagnose_missing_verdict_tx(
     tx: &Transaction<'_>,
@@ -137,7 +137,7 @@ pub(super) fn diagnose_missing_verdict_tx(
         &state.task_id,
         json!({"scope":scope,"role":AttemptRole::Reviewer,"reason":"missing_report","action":"analysis",
                "subject":review.subject,"failures":repeats,
-               "detail":"Review stalled. Refused requests were unsent and may have unrelated transient causes. Diagnose delivery and reviewer readiness before deciding how to continue."}),
+               "detail":"Review stalled. Check the repeated launch, runtime or report outcomes on each eligible route before deciding how to continue."}),
     )?;
     let transition = reduce_task_execution(
         state,

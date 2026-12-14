@@ -258,13 +258,6 @@ impl Store {
                     &encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now)?;
                 persist_task_execution_transition_tx(tx, &transition, None, now)?
             } else {
-                let auxiliary_exhausted = provider_failure.is_none()
-                    && state.status == TaskStatus::Review
-                    && intent.attempt.role == AttemptRole::Reviewer
-                    && super::super::tasks::record_review_restart_tx(tx, &scope.task)?;
-                if auxiliary_exhausted {
-                    super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
-                }
                 let mut gate_events = Vec::new();
                 let gate_superseded = if !permanent
                     && state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
@@ -283,7 +276,6 @@ impl Store {
                         auth_required,
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
-                        auxiliary_exhausted,
                         gate_superseded,
                     }
                 };
@@ -310,7 +302,8 @@ impl Store {
                 }
                 events.extend(persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?);
                 events.extend(gate_events);
-                if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
+                if initial_route_wait || intent.attempt.role == AttemptRole::Reviewer
+                    || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
                 let detail;

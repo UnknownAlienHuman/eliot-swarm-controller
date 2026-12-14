@@ -182,7 +182,7 @@ pub(super) fn admit_independent_attempt_tx(
     let (role, failures) = if let Some(review) = review {
         (
             AttemptRole::Reviewer,
-            detector::review_report_failures_on(tx, &review.subject)?,
+            detector::review_failures_on(tx, &review.subject)?,
         )
     } else {
         (AttemptRole::Analyst, Vec::new())
@@ -252,8 +252,7 @@ pub(super) fn admit_independent_attempt_tx(
             selected = Some(choice);
             break;
         };
-        // Refused proves no send. The underlying causes can differ, so
-        // recurrence is evidence for the analyst, never a route ban.
+        // Recurrence is evidence for the analyst, never a route ban.
         if stopped.is_some()
             && let Some((_, earlier)) = history.find(|(_, prior)| {
                 prior.outcome == latest.outcome && prior.stop.attempt_id != latest.stop.attempt_id

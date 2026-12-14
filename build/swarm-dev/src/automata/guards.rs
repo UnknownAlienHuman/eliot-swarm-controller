@@ -566,7 +566,7 @@ fn numeric_required(
         ("running", "runtime_died") => &[("restarts_10min", THREE)],
         ("claimed", "launch_failed" | "claim_ttl" | "runtime_died")
         | ("running", "resume_failed") => &[("launch_failures", THREE)],
-        ("review", "review_ttl" | "aux_died") | ("held", "aux_died") => &[("aux_restarts", THREE)],
+        ("held", "aux_died") => &[("aux_restarts", THREE)],
         _ => &[],
     }
 }

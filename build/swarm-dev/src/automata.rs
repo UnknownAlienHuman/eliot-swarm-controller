@@ -457,20 +457,26 @@ fn contracts(md: &str, transitions: &[Option<&Table>], problems: &mut Vec<String
         if source.contains("held") && event == "verdict" && !guard.contains("author_attempt_id") {
             problems.push("analyst Verdict не привязан к текущему author_attempt_id".into());
         }
-        if source.contains("review") && event == "review_ttl" {
-            if !writes.contains("отзывается") || !writes.contains("останавливается")
+        if source.contains("review") && matches!(event, "review_ttl" | "aux_died") {
+            if guard.contains("aux_restarts")
+                || writes.contains("aux_restarts")
+                || cell(&row, "В") != "="
             {
-                problems.push("review_ttl должен отозвать и остановить старый reviewer".into());
+                problems.push(format!(
+                    "{event} должен оставить Task в review без счётчика"
+                ));
             }
-            if guard.contains("aux_restarts >= 3") {
-                if !writes.contains("не назначать") || !writes.contains("infra_fixed") {
-                    problems.push("review_ttl на пределе должен оставить Task held(infra) без нового reviewer".into());
-                }
-            } else if !writes.contains("новый reviewer") || !writes.contains("attempt_id") {
-                problems.push(
-                    "review_ttl ниже предела должен назначить нового reviewer attempt_id".into(),
-                );
+            if event == "review_ttl"
+                && (!guard.contains("starting") || !writes.contains("останавливается"))
+            {
+                problems.push("review_ttl должен останавливать только запуск reviewer".into());
             }
+            required(
+                writes,
+                &["custody", "attempt_id"],
+                |term| format!("{event}: нет {term}"),
+                problems,
+            );
         }
         if source == BTreeSet::from(["integrating"])
             && event == "step_merged"
@@ -573,7 +579,7 @@ fn counters(
             "false_done" => &["checks_green", "gen+1"],
             "review_rejects" => &["review_accept", "gen+1"],
             "launch_failures" => &["успешный launch_ok", "infra_fixed"],
-            "aux_restarts" => &["вход в новый review/analysis subject"],
+            "aux_restarts" => &["вход в новый analysis subject", "новый plan subject"],
             "stop_blocks" => &["f", "k", "оба известны и изменились"],
             "replacements" => &["не сбрасывается"],
             "no_progress_turns" | "no_progress" => &["доказанном прогрессе", "gen+1"],
