@@ -1205,7 +1205,7 @@ fn publication_wait_reason(error: &Error) -> Option<&'static str> {
         Some("publication.origin.read" | "publication.hardened.unreadable") => {
             "integration_origin_unreadable"
         }
-        _ if error.code.is_transient() => return None,
+        _ if error.code.is_transient() || error.code.is_stale() => return None,
         Some("publication.admission.workflow") => "integration_workflow_changed",
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"

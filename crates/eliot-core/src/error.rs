@@ -682,8 +682,26 @@ error_codes! {
 }
 
 impl ErrorCode {
-    /// Can a controller try again with the same inputs? Only explicit refusals
-    /// stop recovery. Unknown codes, including those from a newer peer, retry.
+    /// The inputs changed. Re-read them before retrying the operation.
+    pub fn is_stale(&self) -> bool {
+        matches!(
+            self,
+            Self::StaleAssignment
+                | Self::StaleCursor
+                | Self::StaleGeneration
+                | Self::StaleGoal
+                | Self::StaleItem
+                | Self::StaleRevision
+                | Self::StaleRound
+                | Self::StaleSubject
+                | Self::StaleTurn
+                | Self::StaleWorkspace
+                | Self::VersionConflict
+        )
+    }
+
+    /// Can a controller try again with the same inputs? Unknown codes,
+    /// including those from a newer peer, retry.
     /// This never authorizes repeating an effect whose outcome is unknown.
     pub fn is_transient(&self) -> bool {
         !matches!(
