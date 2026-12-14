@@ -197,17 +197,28 @@ impl PluginHost {
                 format!("Task {task_id} generation {gen} Attempt {attempt_id}")
             }
         };
+        // The Store deduplicates waits by reason, including across changes
+        // between automatic retries and requests for Owner action.
+        let (cause, owner_action) = match error.code {
+            ErrorCode::ProcessIdentity => (
+                "process identity could not be verified",
+                Some("Verify the original Runtime and preserve its journal."),
+            ),
+            ErrorCode::ProcessCustodyForeign => (
+                "custody belongs to another data directory",
+                Some(
+                    "Check the Runtime from the original data directory and preserve its journal.",
+                ),
+            ),
+            _ => ("custody could not be confirmed", None),
+        };
         self.state.store.lock().await.sync_runtime_custody_wait(
             scope,
             Some(&eliot_core::api::OwnerWait {
-                reason: format!("{owner}: custody is unproven for Runtime PID {} (birth {}).", identity.pid, identity.start_time),
-                next_step: "Swarm keeps the old custody reserved and blocks replacement until it can prove exit and drain the retained source.".to_owned(),
+                reason: format!("{owner}: {cause} for Runtime PID {} (birth {}).", identity.pid, identity.start_time),
+                next_step: "Swarm automatically retries the exit check on progress and blocks replacement until it confirms family exit and drains the retained source.".to_owned(),
                 next_at_ms: None,
-                owner_action: Some(match error.code {
-                    ErrorCode::ProcessIdentity => "The recorded process identity could not be verified. Verify the original Runtime and preserve its journal.",
-                    ErrorCode::ProcessCustodyForeign => "This Runtime belongs to another data directory. Check it from the original data directory and preserve its journal.",
-                    _ => "Verify whether the original Runtime and its harness have stopped, and preserve the source journal for readback.",
-                }.to_owned()),
+                owner_action: owner_action.map(str::to_owned),
             }),
             now_ms(),
         )

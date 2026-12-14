@@ -1476,27 +1476,28 @@ impl PluginHost {
             endpoint.client.wait_closed().await;
             // A disconnected reader is not an exit. Leave the child available
             // to Stop while the custody handle waits for the last member.
-            let wait = {
-                let Some(process) = process.upgrade() else {
+            let mut progress = None;
+            let (process, state) = loop {
+                let wait = {
+                    let Some(process) = process.upgrade() else {
+                        return;
+                    };
+                    let guard = process.lock().await;
+                    if guard.family_closed {
+                        return;
+                    }
+                    guard.child.family_exit_wait()
+                };
+                let result = wait.await;
+                let (Some(process), Some(state)) = (process.upgrade(), state.upgrade()) else {
                     return;
                 };
-                let guard = process.lock().await;
-                if guard.family_closed {
-                    return;
-                }
-                guard.child.family_exit_wait()
-            };
-            let result = wait.await;
-            let (Some(process), Some(state)) = (process.upgrade(), state.upgrade()) else {
-                return;
-            };
-            if let Err(error) = result {
-                #[cfg(any(windows, target_os = "linux"))]
-                let _ = PluginHost {
-                    state: state.clone(),
-                }
-                .report_runtime_custody(&owner, &attachment.identity, &error)
-                .await;
+                let Err(error) = result else {
+                    break (process, state);
+                };
+                drop(process);
+                let retrying = progress.is_some();
+                let progress = progress.get_or_insert_with(|| state.progress.subscribe());
                 crate::logging::record(
                     &SecretPolicy::new(endpoint.source_credentials.iter()),
                     "task.plugin_exit_recovery",
@@ -1506,8 +1507,16 @@ impl PluginHost {
                     ],
                     Some(&error),
                 );
-                return;
-            }
+                #[cfg(any(windows, target_os = "linux"))]
+                let _ = PluginHost { state }
+                    .report_runtime_custody(&owner, &attachment.identity, &error)
+                    .await;
+                // Re-arm once even on an idle daemon: a family exit alone
+                // won't signal progress. Pace further failures by host events.
+                if retrying && progress.changed().await.is_err() {
+                    return;
+                }
+            };
             // Preserve exit status and diagnostics before readback can take
             // the termination path. Only readback may release the Attempt.
             process.lock().await.observe_exit(&owner, &endpoint).await;
