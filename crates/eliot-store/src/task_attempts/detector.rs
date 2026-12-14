@@ -1168,8 +1168,8 @@ pub(super) fn review_report_failures_on(
            AND terminal.runtime_id=o.runtime_id AND terminal.rev=o.rev
          JOIN task_runtime_intents i ON i.op_id=?6 || terminal.source_seq
            AND i.attempt_id=a.attempt_id AND i.rev=o.rev AND i.kind='stop' AND i.state='applied'
-         WHERE a.task_id=?1 AND a.gen=?2 AND a.role='reviewer' AND a.status='stopped'
-           AND a.authorized_rev=?3 AND o.rev=?3 AND r.digest=?4 AND r.method=?7
+         WHERE a.task_id=?1 AND a.authorized_rev=?2 AND o.rev=?2 AND a.gen=?3
+           AND a.role='reviewer' AND a.status='stopped' AND r.digest=?4 AND r.method=?7
            AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
            AND ((s.state='refused' AND terminal.source_seq=o.source_seq)
              OR (s.state='applied' AND terminal.source_seq>o.source_seq))
