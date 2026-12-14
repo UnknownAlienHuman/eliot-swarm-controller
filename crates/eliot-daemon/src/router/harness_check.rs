@@ -83,11 +83,10 @@ impl Router {
         let mut after = None;
         loop {
             let (page, truncated) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .list_agents(after.as_deref(), CLEANUP_CANDIDATE_PAGE)?;
+                .read_snapshot(move |store| {
+                    store.list_agents(after.as_deref(), CLEANUP_CANDIDATE_PAGE)
+                })
+                .await?;
             let Some(last) = page.last() else {
                 return Ok(());
             };

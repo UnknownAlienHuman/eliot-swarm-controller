@@ -449,15 +449,16 @@ impl Router {
         let mut branch_updates = Vec::new();
         for row in retained.rows {
             let Some(git) = row.git.clone() else { continue };
-            if planning
-                && !self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .cleanup_agent_quiescent(&row)?
-            {
-                continue;
+            if planning {
+                // This only selects Git probes. The writer rechecks the exact
+                // branch registration before recording a changed tip.
+                let candidate = row.clone();
+                if !self
+                    .read_snapshot(move |store| store.cleanup_agent_quiescent(&candidate))
+                    .await?
+                {
+                    continue;
+                }
             }
             if self.require_cleanup_ownership(&row).await.is_err() {
                 continue;

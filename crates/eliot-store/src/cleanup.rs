@@ -4333,35 +4333,50 @@ fn cleanup_terminal(state: AgentState) -> bool {
 /// the custody registry by path instead of by agent. Stores without Task
 /// execution tables hold no such attempt.
 fn open_task_attempt_holds_path(connection: &Connection, path: &str) -> Result<bool> {
-    for table in ["task_attempts", "task_attempt_custody"] {
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !exists {
-            return Ok(false);
-        }
+    let (present, legacy): (bool, bool) = db!(connection.query_row(
+        "SELECT count(*)=2,
+                EXISTS(SELECT 1 FROM pragma_table_info('task_attempt_custody') WHERE name='workspace_json')
+         FROM sqlite_schema WHERE type='table' AND name IN ('task_attempts','task_attempt_custody')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    if !present {
+        return Ok(false);
     }
+    // Offline cleanup can still read pre-migration custody. Otherwise scan
+    // only the live path index. Probing every custody row or materializing
+    // the Workspace JSON view per artifact dominates the writer hold.
+    let sql = if legacy {
+        "SELECT json_extract(c.workspace_json,'$.worktree_path')
+         FROM task_attempts a JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
+         WHERE a.status <> 'stopped' AND c.workspace_state NOT IN ('not_reserved','removed')
+           AND json_extract(c.workspace_json,'$.worktree_path') IS NOT NULL"
+    } else {
+        "SELECT worktree_path FROM workspaces INDEXED BY workspaces_live_path WHERE phase<>'removed'"
+    };
     let wanted = cleanup_path(path);
-    let mut statement = connection
-        .prepare(
-            "SELECT DISTINCT json_extract(c.workspace_json,'$.worktree_path')
-             FROM task_attempts a
-             JOIN task_custody_with_workspace c
-               ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-             WHERE a.status <> 'stopped'
-               AND c.workspace_state NOT IN ('not_reserved','removed')
-               AND json_extract(c.workspace_json,'$.worktree_path') IS NOT NULL",
-        )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error!())?;
+    let mut statement = db!(connection.prepare_cached(sql));
+    let rows = db!(statement.query_map([], |row| row.get::<_, String>(0)));
     for row in rows {
-        if cleanup_path(&row.map_err(sql_error!())?) == wanted {
+        let candidate = db!(row);
+        // Compare in Rust first: distinct SQLite keys can name the same
+        // Windows path. Keep the scan open for the exact custody lookup.
+        if cleanup_path(&candidate) != wanted {
+            continue;
+        }
+        if legacy
+            || db!(connection.query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM workspaces w
+                 JOIN task_attempt_custody c ON c.workspace_id=w.id
+                    AND c.attempt_id=substr(w.id,length('task:')+1)
+                 JOIN task_attempts a USING(task_id,gen,attempt_id)
+                 WHERE w.worktree_path=?1 AND w.phase<>'removed' AND w.agent IS NULL
+                   AND a.status<>'stopped')",
+                [candidate],
+                |row| row.get::<_, bool>(0),
+            ))
+        {
             return Ok(true);
         }
     }
