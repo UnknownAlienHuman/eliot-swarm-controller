@@ -1604,8 +1604,8 @@ fn unproven_task_terminal_turn() -> Error {
 
 type TaskTurnBinding = (Option<String>, Option<String>, Option<String>);
 
-/// Identify the last admitted native turn from committed Runtime evidence.
-fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
+/// Exit readback needs the admitted turn's identity even when its outcome is missing.
+fn task_admitted_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
     let (turn, state, runtime_id, possible_new_turn): (_, Option<String>, Option<String>, bool) =
         db!(conn.query_row(
             "SELECT c.turn_id,c.turn_start_state,
@@ -1629,6 +1629,11 @@ fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result
     if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
         return Err(unproven_task_terminal_turn());
     }
+    Ok((turn, state, runtime_id))
+}
+
+fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
+    let (turn, state, runtime_id) = task_admitted_turn_binding(conn, scope)?;
     if let Some(turn) = &turn {
         let runtime_id = runtime_id
             .as_deref()
@@ -1728,7 +1733,7 @@ fn task_terminal_readback_on(
     original: Option<&CommandScope>,
     process: &ProcessIdentity,
 ) -> Result<Option<TaskTerminalReadback>> {
-    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
+    let (turn, state, runtime_id) = task_admitted_turn_binding(conn, scope)?;
     let (Some(turn_id), Some("applied"), Some(runtime_id)) = (turn, state.as_deref(), runtime_id)
     else {
         return Ok(None);
