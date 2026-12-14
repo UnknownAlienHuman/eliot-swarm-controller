@@ -1,7 +1,8 @@
 use super::owner_inbox::OwnerInboxItemSink;
 use super::{
     Error, Result, Store, TransactionBehavior, canonical, command_binding, commit_transaction,
-    decode_json, digest_id_bound, encode_json, insert_write_tx, validate_id_age, write_binding,
+    decode_json, digest_id_bound, encode_json, insert_write_tx, validate_external_call_id,
+    validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
@@ -658,10 +659,10 @@ impl Store {
     }
 
     /// Verify the ordered payload against the original batch reservation.
-    pub fn owner_decision_batch_bound(&self, id: &str, payload: &Value) -> Result<bool> {
+    pub fn check_owner_decision_batch(&self, id: &str, payload: &Value, now: i64) -> Result<()> {
         self.ensure_committed_reads()?;
         let Some((principal, method, digest, _)) = write_binding(&self.connection, id)? else {
-            return Ok(false);
+            return validate_external_call_id(&self.connection, id, now);
         };
         if principal != "owner"
             || method != "owner.decide.bulk"
@@ -669,14 +670,20 @@ impl Store {
         {
             return Err(decision_id_conflict());
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Follow the original admission to its receipt. This path cannot run an action.
-    pub fn read_owner_decision(&self, request: &OwnerDecideRequest) -> Result<Option<Value>> {
+    /// Follow retained authority before checking age. None permits an explicit
+    /// same-ID retry through normal admission, never an inference of failure.
+    pub fn read_owner_decision(
+        &self,
+        request: &OwnerDecideRequest,
+        now: i64,
+    ) -> Result<Option<Value>> {
         self.ensure_committed_reads()?;
         let digest = canonical::digest_serializable(request)?;
         let Some(admission) = retained_decision(&self.connection, request, &digest)? else {
+            validate_id_age(&request.id, now)?;
             return Ok(None);
         };
         match admission {
@@ -687,7 +694,8 @@ impl Store {
             OwnerDecisionAdmission::Action { id, action } => {
                 let receipt =
                     if action.method.starts_with("task.") {
-                        super::tasks::owner_task_receipt(&self.connection, &id, &action)?
+                        self.ensure_task_control_receipt_durable(&id)?;
+                        self.owner_task_action_receipt(&id, &action)?
                     } else if action.method == "command.submit" {
                         self.get_command(&id)?.map(|command| json!({
                         "command_id":id, "state":command.state, "agent":null,
@@ -695,13 +703,29 @@ impl Store {
                     }))
                     } else if let Some((principal, method, _, raw)) =
                         write_binding(&self.connection, &id)?
-                        && principal == "owner"
-                        && method == action.method
                     {
+                        if principal != "owner" || method != action.method {
+                            return Err(decision_id_conflict());
+                        }
                         Some(decode_json(&raw)?)
                     } else {
                         None
                     };
+                if receipt.is_none() {
+                    // The outer choice can predate its inner admission. Follow
+                    // the same fence as the action that would accept that ID.
+                    if action.method == "command.submit" {
+                        validate_external_call_id(&self.connection, &id, now)?;
+                    } else if action.method == "auth.login" {
+                        // Sign-in has no mutation ID at the native boundary.
+                        return Err(Error::new(
+                            ErrorCode::Unknown,
+                            "Check the harness sign-in status.",
+                        ));
+                    } else {
+                        validate_id_age(&id, now)?;
+                    }
+                }
                 Ok(receipt.map(|result| json!({"snoozed":false,"result":result})))
             }
         }

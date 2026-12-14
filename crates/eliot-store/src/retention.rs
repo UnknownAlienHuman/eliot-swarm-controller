@@ -1321,24 +1321,38 @@ fn has_retention_table(connection: &Connection, table: &str) -> Result<bool> {
         .map_err(sql_error!())
 }
 
-pub(super) fn prune_write_select(
-    plans: &str,
-    has_triggers: bool,
-    has_legacy_restores: bool,
-) -> String {
-    let trigger_pin = if has_triggers {
+pub(super) fn prune_write_select(db: &Connection, plans: &str) -> Result<String> {
+    let trigger_pin = if has_retention_table(db, "trigger_checkpoints")? {
         "AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)"
     } else {
         ""
     };
     // A retained restore intent still owns its original receipt, even though
     // fresh checkpoint restore requests are no longer admitted.
-    let restore_pin = if has_legacy_restores {
+    let restore_pin = if has_retention_table(db, "checkpoint_restore_intents")? {
         "AND NOT EXISTS (SELECT 1 FROM checkpoint_restore_intents r WHERE r.id = writes.id)"
     } else {
         ""
     };
-    format!(
+    // An owner.decide write is the only link from the caller's decision
+    // to the generated action ID. Keep it while that action is unresolved.
+    let task_pin = if has_retention_table(db, "task_admissions")? {
+        "OR EXISTS (
+            SELECT 1 FROM task_admissions a
+            WHERE a.id=json_extract(writes.result,'$.Action.id')
+              AND (a.control_record IS NOT NULL OR EXISTS (
+                  SELECT 1 FROM tasks t WHERE t.id=a.task_id AND (
+                      t.pending_edit_id=a.id OR EXISTS (
+                          SELECT 1 FROM json_each(t.pending) p
+                          WHERE p.type='object' AND json_extract(p.value,'$.id')=a.id
+                      )
+                  )
+              ))
+        )"
+    } else {
+        ""
+    };
+    Ok(format!(
         "SELECT id FROM writes WHERE {WRITE_AGE}
                AND {WRITE_INCLUDED}
                AND NOT ({UNKNOWN_RESTORE})
@@ -1347,6 +1361,11 @@ pub(super) fn prune_write_select(
                {restore_pin}
                AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
                                AND c.state IN ('accepted','queued','dispatched','unknown'))
+               AND NOT (method='owner.decide' AND (
+                   EXISTS (SELECT 1 FROM commands c WHERE c.id=json_extract(writes.result,'$.Action.id')
+                           AND c.state IN ('accepted','queued','dispatched','unknown'))
+                   {task_pin}
+               ))
                AND NOT (method = 'mail.send' AND EXISTS (
                    SELECT 1 FROM messages m WHERE m.read_at IS NULL
                    AND m.delivery_id IN (writes.id, CASE WHEN writes.principal='trigger'
@@ -1370,7 +1389,7 @@ pub(super) fn prune_write_select(
                    OR COALESCE(json_extract(result, '$.finished_at'), created_at) > :write_cutoff
                ))
              ORDER BY created_at, id LIMIT :write_limit"
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -1413,11 +1432,7 @@ mod legacy_restore_receipt_tests {
         .unwrap();
 
         let preview = |db: &Connection| {
-            let sql = prune_write_select(
-                "cleanup_plans",
-                has_retention_table(db, "trigger_checkpoints").unwrap(),
-                has_retention_table(db, "checkpoint_restore_intents").unwrap(),
-            );
+            let sql = prune_write_select(db, "cleanup_plans").unwrap();
             db.prepare(&sql)
                 .unwrap()
                 .query_map(

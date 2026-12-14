@@ -529,7 +529,7 @@ pub(crate) fn delete_expired_writes(
     tx.execute(
         &format!(
             "DELETE FROM writes WHERE id IN ({})",
-            retention::prune_write_select("cleanup_plans", true, true)
+            retention::prune_write_select(tx, "cleanup_plans")?
         ),
         rusqlite::named_params! {
             ":write_cutoff": batch.cutoff,

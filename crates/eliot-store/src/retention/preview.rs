@@ -87,11 +87,7 @@ impl Store {
                 "writes",
                 "mutation receipts",
                 write_ledger,
-                &prune_write_select(
-                    &kept_plans,
-                    has_retention_table(db, "trigger_checkpoints")?,
-                    has_retention_table(db, "checkpoint_restore_intents")?,
-                ),
+                &prune_write_select(db, &kept_plans)?,
                 named_params! {
                     ":write_cutoff": cutoff,
                     ":write_limit": ALL_ROWS,

@@ -303,11 +303,22 @@ pub struct OwnerBulkDecideRequest {
     /// Read retained decisions without admitting or dispatching any action.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readback: bool,
+    /// Resume only this explicit decision ID. The full ordered snapshot stays bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recover: Option<String>,
 }
 
 impl OwnerBulkDecideRequest {
     pub fn validate(&self) -> Result<()> {
         crate::ids::validate_mutation_id(&self.id)?;
+        if let Some(id) = &self.recover
+            && (self.readback || !self.decisions.iter().any(|decision| decision.id == *id))
+        {
+            return Err(Error::invalid_field(
+                "recover",
+                "one submitted decision ID without readback",
+            ));
+        }
         if !self.decisions.is_empty() {
             if !self.items.is_empty() || self.decisions.len() > MAX_BULK_OWNER_DECISIONS {
                 return Err(Error::invalid_field(

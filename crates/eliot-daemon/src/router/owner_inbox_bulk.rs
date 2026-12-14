@@ -40,21 +40,30 @@ impl Router {
             json!({"items": &request.items})
         };
         // Bind the ordered snapshot before the first action can have an effect.
-        let bound = {
+        let followup = request.readback || request.recover.is_some();
+        let binding = {
             let mut store = self.inner.store.lock().await;
             if request.readback {
-                store.owner_decision_batch_bound(&request.id, &semantic_payload)?
+                store.check_owner_decision_batch(&request.id, &semantic_payload, super::now_ms())
             } else {
-                store.record_write(
-                    &request.id,
-                    "owner",
-                    "owner.decide.bulk",
-                    &semantic_payload,
-                    &json!({"bound": true}),
-                    super::now_ms(),
-                )?;
-                true
+                store
+                    .record_write(
+                        &request.id,
+                        "owner",
+                        "owner.decide.bulk",
+                        &semantic_payload,
+                        &json!({"bound": true}),
+                        super::now_ms(),
+                    )
+                    .map(|_| ())
             }
+        };
+        // The batch reservation can expire before a retained item. Never let
+        // that hide a live command, or admit more work under an expired batch.
+        let expired = match binding {
+            Ok(()) => false,
+            Err(error) if followup && error.code == ErrorCode::IdExpired => true,
+            Err(error) => return Err(error),
         };
         let decisions = if explicit {
             request.decisions
@@ -76,26 +85,39 @@ impl Router {
         for decision in decisions {
             let item = decision.item.clone();
             let mutation_id = decision.id.clone();
-            let response = if request.readback {
-                let receipt = if bound {
-                    self.inner.store.lock().await.read_owner_decision(&decision)
-                } else {
-                    Ok(None)
-                };
-                receipt.and_then(|value| {
-                    value.ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::AdmissionUnknown,
-                            "Retained decision receipt is unavailable.",
-                        )
-                    })
-                })
-            } else {
-                let params = serde_json::to_value(&decision)
-                    .or_json_error(ErrorCode::Internal, "owner decision could not be encoded")?;
-                self.owner_decide(RpcParams::new(&params), principal, context)
+            let receipt = if followup {
+                self.inner
+                    .store
+                    .lock()
                     .await
-                    .map(RpcReply::into_value)
+                    .read_owner_decision(&decision, super::now_ms())
+            } else {
+                Ok(None)
+            };
+            let retained = matches!(receipt, Ok(Some(_)));
+            let response = match receipt {
+                Err(error) => Err(error),
+                Ok(Some(value)) => Ok(value),
+                Ok(None) if expired => Err(Error::new(ErrorCode::IdExpired, "Batch ID expired.")),
+                Ok(None) if followup && request.recover.as_ref() != Some(&mutation_id) => {
+                    result.failed.push(OwnerBulkDecisionFailed {
+                        item,
+                        mutation_id,
+                        code: "recovery_available".to_owned(),
+                        message: "No receipt. Recover the original choice to continue.".to_owned(),
+                        uncertain: true,
+                    });
+                    continue;
+                }
+                Ok(None) => {
+                    let params = serde_json::to_value(&decision).or_json_error(
+                        ErrorCode::Internal,
+                        "owner decision could not be encoded",
+                    )?;
+                    self.owner_decide(RpcParams::new(&params), principal, context)
+                        .await
+                        .map(RpcReply::into_value)
+                }
             };
             match response {
                 Ok(value) => match serde_json::from_value::<OwnerDecideResponse>(value) {
@@ -109,7 +131,7 @@ impl Router {
                                 || (decision.choice == "cancel_task"
                                     && value["status"].as_str().is_some()
                                     && value["status"].as_str() != Some("cancelled")
-                                    && !request.readback)
+                                    && !retained)
                         });
                         match submit_ack.map(|ack| ack.state) {
                             Some(CommandState::Rejected) => {
@@ -245,7 +267,6 @@ fn failed_error(
             | ErrorCode::Conflict
             | ErrorCode::FrameTooLarge
             | ErrorCode::IdConflict
-            | ErrorCode::IdExpired
             | ErrorCode::Invalid
             | ErrorCode::NativeNotDispatched
             | ErrorCode::NotAllowed
@@ -259,7 +280,11 @@ fn failed_error(
         item,
         mutation_id,
         code: bounded_text(error.code.as_str(), 64),
-        message: bounded_text(&error.message, 256),
+        message: if error.code == ErrorCode::IdExpired {
+            "Decision history expired. Review the current item before choosing again.".to_owned()
+        } else {
+            bounded_text(&error.message, 256)
+        },
         uncertain,
     }
 }

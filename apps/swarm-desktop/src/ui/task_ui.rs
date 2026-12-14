@@ -617,6 +617,9 @@ impl DesktopApp {
             items.push(KeyedView::new("turn-controls", turn_controls));
         }
         if let Some(snapshot) = &state.snapshot {
+            if let Some(recovery) = self.decision_recovery_panel(Some(&state.id), context) {
+                items.push(KeyedView::new("decision-recovery", recovery));
+            }
             if let Some(enabled) = self.pending_task_read_enabled(&state.id) {
                 items.push(KeyedView::new(
                     "pending-decision",
