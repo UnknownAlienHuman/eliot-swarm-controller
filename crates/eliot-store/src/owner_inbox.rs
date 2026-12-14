@@ -501,7 +501,7 @@ fn project_task_controls(
         || (task
             .held_reason
             .as_deref()
-            .is_some_and(eliot_core::TaskExecutionState::terminal_publication_hold)
+            .is_some_and(eliot_core::TaskExecutionState::publication_verdict)
             && !task_has_open_integration_tx(db, task_id)?);
     if resumable || pause_pending {
         if !resumable || !super::tasks::task_infra_custody_open_on(db, task_id)? {

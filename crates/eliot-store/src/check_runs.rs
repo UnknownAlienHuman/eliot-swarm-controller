@@ -214,7 +214,7 @@ pub enum TaskCheckOutcome {
     Error(String),
 }
 
-pub(super) const CHECK_INTERRUPTED: &str =
+const CHECK_INTERRUPTED: &str =
     "The check process family stopped without a complete result receipt.";
 pub(super) const CHECK_TIMEOUT_RETRY_SAFE_MARKER: &str =
     "The approved check timed out after its process family stopped; one retry is allowed.";
@@ -2251,43 +2251,6 @@ pub(super) fn retry_interrupted_integration_check_tx(
         "integration",
     )
     .map(Some)
-}
-
-pub(super) fn restore_unsent_rebuild_checks_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    ids: &[String],
-    interrupted: &str,
-) -> Result<()> {
-    let keys = encode_json(&ids)?;
-    let pending = db!(tx.execute(
-        "UPDATE check_runs SET status='queued',finished_at=NULL
-         WHERE id IN (SELECT value FROM json_each(?1)) AND id<>?2
-           AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-           AND status='superseded' AND started_at IS NULL AND local_receipt IS NULL",
-        params![
-            keys,
-            interrupted,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id
-        ],
-    ));
-    let passed = db!(tx.query_row(
-        "SELECT COUNT(*) FROM check_runs WHERE status='passed'
-           AND id IN (SELECT value FROM json_each(?1))
-           AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5",
-        params![keys, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-        |row| row.get::<_, i64>(0),
-    ));
-    if pending as i64 + passed + 1 != ids.len() as i64 {
-        return Err(Error::new(
-            ErrorCode::StaleSubject,
-            "Rebuild has other unsettled check runs",
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn integration_check_work_on(

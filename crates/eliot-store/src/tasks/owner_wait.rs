@@ -218,9 +218,7 @@ pub(crate) fn task_owner_wait_on(
         );
         return Ok(wait);
     }
-    if eliot_core::TaskExecutionState::terminal_publication_hold(reason) {
-        return Ok(wait);
-    } else if reason == "infra:cloud_import" {
+    if reason == "infra:cloud_import" {
         wait.next_at_ms = db!(conn
             .query_row(
                 "SELECT rr.next_poll_at_ms FROM tasks t JOIN task_remote_runtimes rr

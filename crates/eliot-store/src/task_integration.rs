@@ -24,8 +24,8 @@ use super::check_runs::{
     TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
     clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
     passing_external_ci_on, prepare_external_ci_tx, publication_check_receipts_on,
-    restore_unsent_rebuild_checks_tx, retry_interrupted_integration_check_tx,
-    settle_external_ci_tx, settle_integration_check_tx, supersede_integration_checks_tx,
+    retry_interrupted_integration_check_tx, settle_external_ci_tx, settle_integration_check_tx,
+    supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
@@ -1123,14 +1123,6 @@ fn reject_main_step_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
         "UPDATE integration_steps SET state='cancelled',outcome='gate_rejected',updated_at=?2
          WHERE id=?1 AND kind='push_main' AND state='planned'",
         params![id, now],
-    )))
-}
-
-fn reopen_rebuild_tx(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    require_sender_write(db!(tx.execute(
-        "UPDATE integration_steps SET state='sending',outcome=NULL WHERE id=?1
-         AND kind='merge_test' AND state='failed' AND outcome='unexpected'",
-        [id],
     )))
 }
 

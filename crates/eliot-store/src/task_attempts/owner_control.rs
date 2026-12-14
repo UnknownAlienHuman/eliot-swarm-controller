@@ -311,7 +311,7 @@ fn resume_tx(
     if state
         .held_reason
         .as_deref()
-        .is_some_and(TaskExecutionState::terminal_publication_hold)
+        .is_some_and(TaskExecutionState::publication_verdict)
     {
         if task_has_open_integration_tx(tx, task)? || task_infra_custody_open_on(tx, task)? {
             return Err(Error::new(

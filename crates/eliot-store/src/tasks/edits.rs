@@ -218,7 +218,7 @@ pub(crate) fn held_publication_settled_tx(tx: &Transaction<'_>, task: &str) -> R
     ));
     Ok(reason
         .as_deref()
-        .is_some_and(core::TaskExecutionState::terminal_publication_hold)
+        .is_some_and(core::TaskExecutionState::publication_verdict)
         && !task_has_open_integration_tx(tx, task)?)
 }
 

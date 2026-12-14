@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = OWNER_DECISION_BATCHES_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = UNSENT_PUBLICATION_RETRY_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -112,6 +112,7 @@ const ACCOUNT_ADMISSION_VERSION: i64 = 214;
 const PUBLICATION_VERDICT_VERSION: i64 = 215;
 const WRITE_EFFECT_VERSION: i64 = 216;
 const OWNER_DECISION_BATCHES_VERSION: i64 = 217;
+const UNSENT_PUBLICATION_RETRY_VERSION: i64 = 218;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -613,35 +614,7 @@ impl Store {
                  WHERE status='held';
                  DROP INDEX events_publication_blocked;"
             ));
-            Self::migrate_interrupted_rebuilds_tx(&tx, now)?;
-            let retries = {
-                let mut stmt = db!(tx.prepare(
-                    "UPDATE tasks SET
-                       held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN 'infra' ELSE held_reason_before END,
-                       held_reason=CASE WHEN held_reason='blocked:owner_stop' THEN held_reason ELSE 'infra' END,
-                       updated_at=?1
-                     WHERE status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
-                        THEN held_reason_before ELSE held_reason END) IN
-                        ('integration_unexpected','integration_forge_failed','integration_ci_deadline','integration_failed')
-                     RETURNING id,rev,held_reason"
-                ));
-                let rows = db!(stmt.query_map([now], |r| Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?
-                ))));
-                db!(rows.collect::<rusqlite::Result<Vec<_>>>())
-            };
-            for (task, rev, reason) in retries {
-                task_attempts::schedule_local_retry_tx(
-                    &tx,
-                    &task,
-                    rev,
-                    tasks::InfraRetryKind::Integration,
-                    now,
-                )?;
-                tasks::sync_task_wait_tx(&tx, &task, Some(&reason), now)?;
-            }
+            Self::retry_unsent_publications_tx(&tx, now)?;
             db!(tx.execute_batch("DROP INDEX integration_steps_recoverable"));
             db!(tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
@@ -689,6 +662,53 @@ impl Store {
              DROP TABLE legacy_owner_batches;
              DROP INDEX IF EXISTS pending_owner_batches;",
         );
+        if current < UNSENT_PUBLICATION_RETRY_VERSION {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            // Upgrades from before 215 already converted these holds above.
+            if current >= PUBLICATION_VERDICT_VERSION {
+                let now = db!(tx.query_row("SELECT unixepoch()*1000", [], |row| row.get(0)));
+                Self::retry_unsent_publications_tx(&tx, now)?;
+            }
+            db!(tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [UNSENT_PUBLICATION_RETRY_VERSION]
+            ));
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
+        Ok(())
+    }
+
+    fn retry_unsent_publications_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+        let retries = {
+            let mut stmt = db!(tx.prepare(
+                "UPDATE tasks SET
+                   held_reason_before=CASE WHEN held_reason='blocked:owner_stop' THEN 'infra' ELSE held_reason_before END,
+                   held_reason=CASE WHEN held_reason='blocked:owner_stop' THEN held_reason ELSE 'infra' END,
+                   updated_at=?1
+                 WHERE status='held' AND (CASE WHEN held_reason='blocked:owner_stop'
+                    THEN held_reason_before ELSE held_reason END) IN
+                    ('integration_unexpected','integration_forge_failed','integration_ci_deadline','integration_failed')
+                 RETURNING id,rev,held_reason"
+            ));
+            let rows = db!(stmt.query_map([now], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?
+            ))));
+            db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+        };
+        for (task, rev, reason) in retries {
+            task_attempts::schedule_local_retry_tx(
+                tx,
+                &task,
+                rev,
+                tasks::InfraRetryKind::Integration,
+                now,
+            )?;
+            tasks::sync_task_wait_tx(tx, &task, Some(&reason), now)?;
+        }
         Ok(())
     }
 

@@ -499,18 +499,6 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
-    /// Legacy failures allow Owner controls without enabling configuration retries.
-    pub fn terminal_publication_hold(reason: &str) -> bool {
-        Self::publication_verdict(reason)
-            || matches!(
-                reason,
-                "integration_unexpected"
-                    | "integration_failed"
-                    | "integration_forge_failed"
-                    | "integration_ci_deadline"
-            )
-    }
-
     /// Configuration verdicts wait for a change to their publication inputs.
     /// Unknown effects keep their exclusive reconciliation path.
     pub fn publication_verdict(reason: &str) -> bool {
@@ -613,7 +601,6 @@ pub enum TaskExecutionEvent {
     PublicationBlocked {
         reason: String,
     },
-    IntegrationChecksRecovered,
     IntegrationChecksRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
@@ -1108,7 +1095,6 @@ lifecycle_rules! {
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
-        INTEGRATION_CHECKS_RECOVERED: [Held] "rebuild_check_recovered" ["settled_check_custody"] => Some(TaskStatus::Integrating);
         INTEGRATION_RETRY_EXHAUSTED: [Integrating,Held] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
@@ -1206,7 +1192,7 @@ pub fn reduce_task_execution(
         .held_reason
         .as_deref()
         .filter(|_| current.status == TaskStatus::Held);
-    let publication = hold.is_some_and(TaskExecutionState::terminal_publication_hold);
+    let publication = hold.is_some_and(TaskExecutionState::publication_verdict);
     let defer = |rev| {
         rev == current.rev
             && (current.status == TaskStatus::Integrating
@@ -1238,7 +1224,7 @@ pub fn reduce_task_execution(
             state.current_attempt = Some(author.clone());
         }
         TaskExecutionEvent::PublicationInputsChanged => {
-            if !hold.is_some_and(TaskExecutionState::publication_verdict) {
+            if !publication {
                 return Err(invalid_transition(
                     "Task has no terminal publication verdict",
                 ));
@@ -1294,15 +1280,6 @@ pub fn reduce_task_execution(
                     state.status = TaskStatus::Ready;
                 }
             }
-        }
-        TaskExecutionEvent::IntegrationChecksRecovered => {
-            if state.held_reason.as_deref() != Some("integration_unexpected") {
-                return Err(invalid_transition(
-                    "Task has no interrupted rebuild check hold",
-                ));
-            }
-            INTEGRATION_CHECKS_RECOVERED.apply_task(&mut state)?;
-            state.held_reason = None;
         }
         TaskExecutionEvent::IntegrationSettled { outcome } => {
             let reconciling = hold == Some("integration_unknown");
