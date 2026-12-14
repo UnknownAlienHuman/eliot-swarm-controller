@@ -41,7 +41,7 @@ fn migration_helper(path: &str, function: &str) -> bool {
                 "src/organization/membership.rs",
                 "refresh" | "membership_index_migration"
             )
-            | ("src/provider_holds.rs", "migrate_legacy_holds")
+            | ("src/provider_holds/writes.rs", "migrate_legacy_holds")
     )
 }
 
