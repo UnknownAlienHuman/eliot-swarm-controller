@@ -77,7 +77,7 @@ struct ReviewInput {
     clean_scan_key: Option<Box<SecretScanKey>>,
 }
 
-const REVIEW_ASSIGNMENT: &str = "task.review.assign";
+pub(super) const REVIEW_ASSIGNMENT: &str = "task.review.assign";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAnalysisRoute {
@@ -360,18 +360,19 @@ impl Store {
             r#gen: subject.r#gen,
             attempt_id: attempt_id.to_owned(),
         };
-        let Some((independence, mut events)) = admit_independent_attempt_tx(
+        let admission = admit_independent_attempt_tx(
             tx,
             &state,
             &admission.route.executor,
             choices,
             &scope,
-            AttemptRole::Analyst,
+            None,
             now,
-        )?
-        else {
+        )?;
+        let Some(independence) = admission.value else {
             return Ok(Change::without_events(false));
         };
+        let mut events = admission.events;
         let changed = db!(tx.execute(
             "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
              WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",

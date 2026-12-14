@@ -52,17 +52,12 @@ impl Store {
                 }
             }
             let author = review_author_route(tx, &review.author)?;
-            let Some((independence, mut events)) = admit_independent_attempt_tx(
-                tx, &state, &author, choices, scope, AttemptRole::Reviewer, now,
-            )? else {
-                let workflow = task_verdict_workflow(tx, &scope.task)?;
-                let reason = if workflow.review.independence == "require" {
-                    "review_independent_route"
-                } else {
-                    "review_route"
-                };
-                tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
-                return Ok(Vec::new());
+            let admission = admit_independent_attempt_tx(
+                tx, &state, &author, choices, scope, Some(&review), now,
+            )?;
+            let mut events = admission.events;
+            let Some(independence) = admission.value else {
+                return Ok(events);
             };
             record_review_assignment_tx(tx, scope, subject, now)?;
             if independence == RouteIndependence::SameModel {
@@ -123,6 +118,49 @@ impl Store {
             .optional());
         Ok(row)
     }
+}
+
+/// A delivered follow-up without a verdict needs diagnosis. Keep the
+/// reviewed result and its author, without recording a rejection or a new Stop intent.
+pub(super) fn diagnose_missing_verdict_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    scope: &CommandScope,
+    review: &ReviewInput,
+    repeats: Vec<Value>,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let stop = insert_task_event(
+        tx,
+        now,
+        "task.stop",
+        &state.task_id,
+        json!({"scope":scope,"role":AttemptRole::Reviewer,"reason":"missing_report","action":"analysis",
+               "subject":review.subject,"failures":repeats,
+               "detail":"Eligible reviewers repeatedly failed to return a verdict."}),
+    )?;
+    let transition = reduce_task_execution(
+        state,
+        &TaskExecutionEvent::EnterAnalysis {
+            scope: scope.clone(),
+            stop_op_id: scope.op_id.clone(),
+        },
+    )?;
+    let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
+    // Aggregate review has no executor. Use the drained reviewer as in
+    // aggregate rejection, keeping the manager out of executor recovery.
+    let source = if task_summary(tx, &state.task_id)?.mode == TaskMode::Aggregate {
+        scope.clone()
+    } else {
+        CommandScope {
+            rev: state.rev,
+            r#gen: state.r#gen,
+            ..review.author.clone()
+        }
+    };
+    events.extend(enter_task_analysis_tx(tx, &source, &stop, now)?);
+    events.insert(0, stop);
+    Ok(events)
 }
 
 fn require_review_input(

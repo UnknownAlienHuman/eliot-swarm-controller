@@ -165,9 +165,9 @@ pub(super) fn admit_independent_attempt_tx(
     author: &AcceptedRouteBinding,
     choices: &[TaskAnalysisRoute],
     scope: &CommandScope,
-    role: AttemptRole,
+    review: Option<&ReviewInput>,
     now: i64,
-) -> Result<Option<(RouteIndependence, Vec<Event>)>> {
+) -> Result<Change<Option<RouteIndependence>>> {
     scope.validate()?;
     let project_id: String = tx
         .query_row(
@@ -179,16 +179,18 @@ pub(super) fn admit_independent_attempt_tx(
     let routes = definitions::routes(tx)?;
     let workflow = task_verdict_workflow(tx, &scope.task)?;
     let author_family = analysis_author_family_on(tx, author)?;
-    let fallback_route = if role == AttemptRole::Reviewer
-        && let Some(previous) = &state.current_attempt
-        && previous.role == AttemptRole::Reviewer
-        && detector::stopped_for_missing_report(tx, previous)?
-    {
-        Some(&previous.route_binding.route_id)
+    let (role, failures) = if let Some(review) = review {
+        (
+            AttemptRole::Reviewer,
+            detector::review_report_failures_on(tx, &review.subject)?,
+        )
     } else {
-        None
+        (AttemptRole::Analyst, Vec::new())
     };
     let mut selected = None;
+    let mut retry = None;
+    let mut repeats = Vec::new();
+    let mut delivered = false;
     let mut candidate_count = 0usize;
     let mut held_count = 0usize;
     let mut held_scope = None;
@@ -233,20 +235,66 @@ pub(super) fn admit_independent_attempt_tx(
             }
             continue;
         }
-        selected = Some(choice);
-        // Keep the previous route only if no other qualified choice is available.
-        if Some(&choice.binding.route_id) != fallback_route {
+        // Qualification includes the effective profile, executable and hook
+        // configuration. An unrelated routes revision changes none of them.
+        let mut history = failures
+            .iter()
+            .enumerate()
+            .filter(|(_, failure)| failure.qualification == choice.qualification);
+        let Some((position, latest)) = history.next() else {
+            selected = Some(choice);
             break;
+        };
+        if let Some((_, earlier)) = history.find(|(_, prior)| {
+            prior.outcome == latest.outcome && prior.stop.attempt_id != latest.stop.attempt_id
+        }) {
+            delivered |= latest.outcome == TaskDispatchState::Applied;
+            repeats.push(json!({
+                "route": choice.binding.route_id, "request": latest.outcome,
+                "attempts": [earlier.stop.attempt_id, latest.stop.attempt_id],
+            }));
+        } else if retry.is_none_or(|(index, _)| position > index) {
+            // Prefer a new path, then the least recently tried transient miss.
+            retry = Some((position, choice));
         }
     }
-    let Some(choice) = selected else {
+    let Some(choice) = selected.or_else(|| retry.map(|(_, choice)| choice)) else {
         if candidate_count > 0
-            && candidate_count == held_count
+            && candidate_count == held_count + repeats.len()
             && let Some(scope) = held_scope
         {
             provider_holds::activate_task_route_hold_wait_tx(tx, &scope, now)?;
         }
-        return Ok(None);
+        if let Some(review) = review {
+            if delivered
+                && let Some(previous) = &state.current_attempt
+                && let Some(failure) = failures
+                    .iter()
+                    .find(|failure| failure.stop.attempt_id == previous.id)
+            {
+                let events = review::diagnose_missing_verdict_tx(
+                    tx,
+                    state,
+                    &failure.stop,
+                    review,
+                    repeats,
+                    now,
+                )?;
+                return Ok(Change {
+                    value: None,
+                    events,
+                });
+            }
+            let reason = if !repeats.is_empty() {
+                "review_report_delivery"
+            } else if workflow.review.independence == "require" {
+                "review_independent_route"
+            } else {
+                "review_route"
+            };
+            tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
+        }
+        return Ok(Change::without_events(None));
     };
     let ttl = if role == AttemptRole::Reviewer {
         workflow.limits.review_ttl_min
@@ -283,7 +331,10 @@ pub(super) fn admit_independent_attempt_tx(
     };
     let events =
         admit_auxiliary_attempt_tx(tx, state, attempt, &scope.op_id, &choice.qualification, now)?;
-    Ok(Some((choice.independence, events)))
+    Ok(Change {
+        value: Some(choice.independence),
+        events,
+    })
 }
 
 pub(super) fn analysis_author_family_on(
