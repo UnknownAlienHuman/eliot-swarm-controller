@@ -821,13 +821,17 @@ async fn check_health(
                 "replacement exited during the health check",
             ));
         }
-        let readiness = if versioned_readiness {
-            health::readiness(path).await
-        } else {
-            status(path)
-                .await
-                .map(|status| (status.admission, status.store_write_faulted))
-        };
+        let readiness = timeout_at(readiness_deadline, async {
+            if versioned_readiness {
+                health::readiness(path).await
+            } else {
+                status(path)
+                    .await
+                    .map(|status| (status.admission, status.store_write_faulted))
+            }
+        })
+        .await
+        .map_err(|_| Failure::new(5, "daemon update readiness timed out"))?;
         match readiness {
             Ok((admission, false)) if admission == "open" => {
                 let since = healthy_since.get_or_insert_with(Instant::now);
@@ -847,12 +851,14 @@ async fn check_health(
             }
             Err(error)
                 if update_result_decode_failed(&error)
-                    || healthy_since.is_some()
+                    || (healthy_since.is_some() && error.exit_code != 5)
                     || Instant::now() >= readiness_deadline =>
             {
                 return Err(error);
             }
-            Err(_) => {}
+            // A missed sample breaks the streak. Require a fresh three
+            // seconds of healthy replies within the original startup budget.
+            Err(_) => healthy_since = None,
         }
         #[expect(
             clippy::disallowed_methods,

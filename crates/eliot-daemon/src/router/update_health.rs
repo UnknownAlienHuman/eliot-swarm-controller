@@ -130,13 +130,12 @@ impl Router {
         let request: UpdateHealthRequest = params.decode()?;
         request.validate()?;
         let response = match request {
-            UpdateHealthRequest::ReadinessV1 => {
-                let store = self.inner.store.lock().await;
-                UpdateHealthResponse::ReadinessV1 {
-                    admission: self.mode_name().into(),
-                    store_write_faulted: store.is_write_faulted(),
-                }
-            }
+            // Same last-released writer sample as daemon.status. Actual
+            // admission still checks the Store under its writer lock.
+            UpdateHealthRequest::ReadinessV1 => UpdateHealthResponse::ReadinessV1 {
+                admission: self.mode_name().into(),
+                store_write_faulted: self.inner.store.last_write_faulted(),
+            },
             UpdateHealthRequest::Inventory => {
                 let (live, samples) = self.inner.store.lock().await.update_readiness_agents()?;
                 UpdateHealthResponse::Inventory {

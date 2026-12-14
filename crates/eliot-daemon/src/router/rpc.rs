@@ -1,5 +1,7 @@
 use super::*;
+use eliot_core::api::UpdateHealthRequest;
 use eliot_core::api::discovery::MethodHandler;
+use serde::Deserialize;
 
 /// Build an error from a code read back from retained or peer supplied data.
 /// Unknown bounded codes remain forward compatible; an overlong value is a
@@ -221,9 +223,18 @@ impl Router {
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
         validate_rpc_intent(method, intent)?;
+        // The mixed update method also runs adapter probes. Its in-memory
+        // snapshots submit nothing and must not queue an audit write behind
+        // the recovery work they observe. Keep the method's admission fence.
+        let update_snapshot = method == "daemon.update.health"
+            && matches!(
+                UpdateHealthRequest::deserialize(&params),
+                Ok(UpdateHealthRequest::ReadinessV1 | UpdateHealthRequest::Boot)
+            );
         let owner_process = (matches!(principal, Principal::Owner)
-            && registered_method(method).is_some_and(|method| method.mutates))
-        .then(|| self.owner_process(owner_peer.as_ref()));
+            && registered_method(method).is_some_and(|method| method.mutates)
+            && !update_snapshot)
+            .then(|| self.owner_process(owner_peer.as_ref()));
         let remote: Option<eliot_core::RemoteCallContext> = remote
             .map(serde_json::from_value)
             .transpose()

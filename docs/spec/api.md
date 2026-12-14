@@ -3542,10 +3542,19 @@ in the Owner Inbox. Custody alone never counts as a successful native start.
 Compare the two replies during recovery against the shared
 [boot snapshot](../../crates/eliot-daemon/src/router/update_health.rs#L62).
 
-The CLI observes the initial `on_restart` continuation outcomes for up to
-30 seconds. An outstanding start has `pending: true` and keeps the existing
-`unknown` state for older readers. A settled unknown outcome has no pending
-flag. When the completed pass requested no
+The updater checks the replacement's identity and samples open admission and
+the last released Store writer's fault flag over authenticated IPC. A missed
+three-second reply restarts the healthy interval within the original 30-second
+startup budget. The [readiness check](../../crates/eliot/src/cli/update.rs#L808)
+requires three seconds of healthy replies and verifies the image again.
+
+The CLI observes initial `on_restart` outcomes for up to 30 seconds. A fresh
+[boot reply](../../crates/eliot/src/cli/update/health.rs#L230) can confirm the
+daemon as `ready` while individual custody checks or starts are pending.
+The decision keeps `coverage_complete: false` and each outstanding start
+remains `unknown` with `pending: true`. Retained custody, refusals, settled
+unknowns and missing evidence preclude this early confirmation. Check
+`daemon.status.boot_recovery` for later outcomes. When the completed pass requested no
 continuations, it checks one retained managed subject per harness against
 the same adapter start-plan validator used by Resume or Launch, through a
 bounded adapter reader. These probes create no Agent, dispatch no native

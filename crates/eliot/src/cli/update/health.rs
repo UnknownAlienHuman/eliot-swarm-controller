@@ -225,6 +225,22 @@ pub(super) async fn capture_previous(
     }
 }
 
+// Only a fresh boot reply can distinguish an in-flight Agent from a settled
+// unknown or missing evidence. Never infer this from a failed observation.
+fn only_agent_recovery_pending(boot: &UpdateBootHealth) -> bool {
+    let pending = boot
+        .attempts
+        .iter()
+        .filter(|row| row.pending && row.state == UpdateStartState::Unknown)
+        .count();
+    !boot.finished
+        && (boot.custody.pending > 0 || pending > 0)
+        && boot.custody.retained == 0
+        && boot.summary.total() == boot.requested
+        && boot.summary.refused == 0
+        && boot.summary.unknown == pending
+}
+
 pub(super) async fn assess_update(
     path: &Path,
     backup_id: &str,
@@ -235,15 +251,10 @@ pub(super) async fn assess_update(
     let (mut last_requested, mut last_attempts, mut last_summary) =
         (0, Vec::new(), UpdateStartSummary::default());
     let mut custody = BootCustody::default();
+    let mut recovering = false;
     let (source, complete, requested, evidence, summary) = loop {
-        let Some(UpdateHealthResponse::Boot(UpdateBootHealth {
-            finished,
-            complete,
-            requested,
-            attempts,
-            summary,
-            custody: observed,
-        })) = read(path, &UpdateHealthRequest::Boot, deadline).await
+        let Some(UpdateHealthResponse::Boot(boot)) =
+            read(path, &UpdateHealthRequest::Boot, deadline).await
         else {
             break (
                 "boot_continuations",
@@ -253,7 +264,21 @@ pub(super) async fn assess_update(
                 last_summary,
             );
         };
+        recovering = only_agent_recovery_pending(&boot);
+        let UpdateBootHealth {
+            finished,
+            complete,
+            requested,
+            attempts,
+            summary,
+            custody: observed,
+        } = boot;
         custody = observed;
+        if recovering {
+            // The daemon passed check_health. Keep the pending rows and
+            // incomplete rollback coverage without waiting on native starts.
+            break ("boot_continuations", false, requested, attempts, summary);
+        }
         if finished {
             if !complete || requested > 0 {
                 let summary = if summary.total() == 0 && requested > 0 {
@@ -344,10 +369,11 @@ pub(super) async fn assess_update(
         } else {
             "incomplete_refusal_evidence"
         };
-    } else if complete
-        && result.summary.total() == result.requested
-        && result.summary.unknown == 0
-        && result.summary.refused == 0
+    } else if recovering
+        || (complete
+            && result.summary.total() == result.requested
+            && result.summary.unknown == 0
+            && result.summary.refused == 0)
     {
         result.state = "ready";
     }
