@@ -28,13 +28,59 @@ macro_rules! publication_queue_heads {
 }
 
 impl Store {
-    pub fn task_publication_work(
-        &mut self,
-        now: i64,
-    ) -> Result<(Vec<TaskPublicationWork>, Vec<Event>)> {
+    // Requalify legacy, unlabelled preflight failures once. Both discovery and
+    // readmission require the exact failed local Step, never a pending sender.
+    const CHANGED_VERDICTS: &str = "SELECT t.id,t.held_reason FROM tasks t
+        JOIN project_registrations p ON p.id=t.project_id
+        WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
+          AND (t.verdict_publication_rev IS NOT COALESCE(p.publication_since,p.revision)
+            OR t.verdict_workflow_rev IS NOT
+               (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
+            OR (t.held_reason='integration_preflight' AND EXISTS (
+                SELECT 1 FROM events e JOIN integration_steps s
+                  ON s.id=json_extract(e.data,'$.step_id')
+                WHERE e.kind='task.publication_blocked' AND e.source='daemon'
+                  AND e.ts=t.updated_at AND json_extract(e.data,'$.task_id')=t.id
+                  AND json_extract(e.data,'$.error_code') IS NULL
+                  AND s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+                  AND s.state='failed' AND s.outcome=t.held_reason
+                  AND s.kind IN ('merge_test','squash') AND s.sender_started=0
+                  AND s.sender_armed=0 AND s.sender_process IS NULL)))";
+
+    pub fn changed_publication_inputs(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
-        // Requalify legacy, unlabelled preflight failures once. Require the
-        // exact failed local Step and its verdict, never a pending sender.
+        let mut statement = db!(self.connection.prepare_cached(Self::CHANGED_VERDICTS));
+        let mut rows = db!(statement.query([]));
+        let mut changed = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            if core::TaskExecutionState::publication_verdict(&db!(row.get::<_, String>(1))) {
+                changed.push(db!(row.get(0)));
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn recheck_publication_inputs(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            // A resume, a new verdict or another readmission can overtake discovery.
+            let mut statement =
+                db!(tx.prepare_cached(&format!("{} AND t.id=?1", Self::CHANGED_VERDICTS)));
+            let reason: Option<String> =
+                db!(statement.query_row([task], |row| row.get(1)).optional());
+            let mut events = Vec::new();
+            if reason
+                .as_deref()
+                .is_some_and(core::TaskExecutionState::publication_verdict)
+            {
+                readmit_tx(tx, task, now, &mut events)?;
+            }
+            Ok(events)
+        })
+    }
+
+    pub fn task_publication_work(&self, now: i64) -> Result<Vec<TaskPublicationWork>> {
+        self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{}, work AS (
                  SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
@@ -43,23 +89,6 @@ impl Store {
                    AND (outcome IS NOT 'remote_unreadable' OR state='unknown' OR updated_at<=?1)
                  UNION ALL
                  SELECT common_dir,task_id,project_id FROM queued_publications
-                 UNION ALL
-                 SELECT NULL,t.id,t.held_reason FROM tasks t
-                 JOIN project_registrations p ON p.id=t.project_id
-                 WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
-                   AND (t.verdict_publication_rev IS NOT COALESCE(p.publication_since,p.revision)
-                     OR t.verdict_workflow_rev IS NOT
-                        (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
-                     OR (t.held_reason='integration_preflight' AND EXISTS (
-                         SELECT 1 FROM events e JOIN integration_steps s
-                           ON s.id=json_extract(e.data,'$.step_id')
-                         WHERE e.kind='task.publication_blocked' AND e.source='daemon'
-                           AND e.ts=t.updated_at AND json_extract(e.data,'$.task_id')=t.id
-                           AND json_extract(e.data,'$.error_code') IS NULL
-                           AND s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-                           AND s.state='failed' AND s.outcome=t.held_reason
-                           AND s.kind IN ('merge_test','squash') AND s.sender_started=0
-                           AND s.sender_armed=0 AND s.sender_process IS NULL)))
              )
              SELECT common_dir,operation_id,project_id FROM work
              ORDER BY common_dir,operation_id",
@@ -68,48 +97,31 @@ impl Store {
         let rows = db!(statement.query_map(
             [now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS)],
             |row| Ok((
-                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?
+                row.get::<_, Option<String>>(2)?,
             ))
         ));
-        let mut work = Vec::new();
-        let mut changed = Vec::new();
-        for row in rows {
-            let (dir, id, project) = db!(row);
-            match (dir, project) {
-                (Some(common_dir), Some(project_id)) => work.push(TaskPublicationWork::Candidate {
+        rows.map(|row| {
+            let (common_dir, id, project_id) = row.map_err(sql_error!())?;
+            match project_id {
+                Some(project_id) => Ok(TaskPublicationWork::Candidate {
                     task_id: id,
                     project_id,
                     common_dir,
                 }),
-                (Some(common_dir), None) => work.push(TaskPublicationWork::Step { id, common_dir }),
-                (None, Some(reason)) if core::TaskExecutionState::publication_verdict(&reason) => {
-                    changed.push(id)
-                }
-                _ => {}
+                None => Ok(TaskPublicationWork::Step { id, common_dir }),
             }
-        }
-        drop(statement);
-        let mut events = Vec::new();
-        if !changed.is_empty() {
-            self.ensure_task_control_durable()?;
-            self.task_write(|tx| {
-                for task in changed {
-                    readmit_tx(tx, &task, now, &mut events)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok((work, events))
+        })
+        .collect()
     }
 
     /// A committed hint can wake only its exact ready FIFO head. Report its
-    /// verified repository before checking the head so a busy slot can coalesce it.
+    /// verified repository before filtering out followers and occupied slots.
     pub fn publication_wake_work(
         &self,
         event: &Event,
-        repository_idle: impl FnOnce(&str) -> bool,
+        wake_preview: impl FnOnce(&str),
     ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate, i64)>> {
         if !matches!(
             event.kind.as_str(),
@@ -119,10 +131,8 @@ impl Store {
             return Ok(None);
         }
         self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
+        let _snapshot = self.begin_projection()?;
+        let tx = &self.connection;
         let row: Option<String> = db!(tx
             .query_row(
                 "SELECT data FROM events
@@ -153,16 +163,17 @@ impl Store {
         let Some((repository, ticket)) = repository else {
             return Ok(None);
         };
-        let candidate = match current_candidate(&tx, task) {
+        let candidate = match current_candidate(tx, task) {
             Ok(candidate) => candidate,
             Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        if !wake.matches_candidate(&tx, &candidate)? || !repository_idle(&repository) {
+        if !wake.matches_candidate(tx, &candidate)? {
             return Ok(None);
         }
+        wake_preview(&repository);
 
         let mut statement = db!(tx.prepare_cached(&format!(
             "{} SELECT project_id FROM queued_publications WHERE task_id=?2",
@@ -216,6 +227,7 @@ impl Store {
         ticket: i64,
     ) -> Result<Option<(String, TaskPublicationCandidate)>> {
         self.ensure_committed_reads()?;
+        let _snapshot = self.begin_projection()?;
         publication_after_rebuild_on(&self.connection, step_id, repository, ticket)
     }
 
@@ -250,10 +262,10 @@ impl Store {
         read_step(&self.connection, id)
     }
 
-    pub fn verify_integration_target(&self, step: &TaskIntegrationStep) -> Result<()> {
+    pub fn verify_integration_target(&self, task: &str, transport: &FrozenGitFetch) -> Result<()> {
         self.ensure_committed_reads()?;
-        let summary = task_summary(&self.connection, &step.candidate.author.task)?;
-        verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
+        let summary = task_summary(&self.connection, task)?;
+        verify_publication_target(&self.connection, &summary.project_id, transport)?;
         Ok(())
     }
 }
@@ -711,8 +723,7 @@ fn publication_after_rebuild_on(
     repository: &str,
     ticket: i64,
 ) -> Result<Option<(String, TaskPublicationCandidate)>> {
-    let tx = conn.unchecked_transaction().map_err(sql_error!())?;
-    let mut statement = db!(tx.prepare_cached(&format!(
+    let mut statement = db!(conn.prepare_cached(&format!(
         "{} SELECT q.task_id,q.project_id,s.input,s.admissions,s.new_oid
              FROM queued_publications q JOIN integration_steps s ON s.task_id=q.task_id
              JOIN tasks t ON t.id=q.task_id AND t.rev=s.rev AND t.gen=s.gen
@@ -739,7 +750,7 @@ fn publication_after_rebuild_on(
     };
     let original: TaskPublicationCandidate = decode_step(&original)?;
     let receipt: RebuildAdmission = decode_step(&proof)?;
-    let candidate = match current_candidate(&tx, &task) {
+    let candidate = match current_candidate(conn, &task) {
         Ok(candidate) => candidate,
         Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
             return Ok(None);
@@ -857,6 +868,15 @@ fn drained_result_on(
     }) {
         return Err(stale("Task has no drained queued Candidate"));
     }
+    result_candidate(task, state.rev, state.r#gen, task_result_on(conn, task)?)
+}
+
+pub(super) fn result_candidate(
+    task: &str,
+    rev: i64,
+    generation: i64,
+    result: Option<TaskResult>,
+) -> Result<TaskPublicationCandidate> {
     let Some(TaskResult::Change {
         scope,
         base,
@@ -865,11 +885,11 @@ fn drained_result_on(
         workflow_rev,
         check_run_ids: Some(check_runs),
         ..
-    }) = task_result_on(conn, task)?
+    }) = result
     else {
         return Err(stale("Task has no frozen Candidate and required checks"));
     };
-    if scope.task != task || scope.rev != state.rev || scope.r#gen != state.r#gen {
+    if scope.task != task || scope.rev != rev || scope.r#gen != generation {
         return Err(stale("Task result has a stale revision or generation"));
     }
     Ok(TaskPublicationCandidate {

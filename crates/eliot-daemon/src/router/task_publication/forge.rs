@@ -181,7 +181,7 @@ impl Router {
                 )
                 .await;
         }
-        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let current = self.publication_step(step.id.clone()).await?;
         self.read_publication(&current, &git, matches!(reply, Ok(PushReply::AccessDenied)))
             .await
     }
@@ -456,7 +456,7 @@ impl Router {
         new_oid: &str,
         lease_rejected: bool,
     ) -> Result<PublicationProgress> {
-        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let current = self.publication_step(step.id.clone()).await?;
         let sender_gone = sender_closed(
             &current.id,
             current.sender_boot.as_deref().unwrap_or_default(),
@@ -696,7 +696,7 @@ impl Router {
         intent: &eliot_store::TaskPrIntent,
         shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationProgress> {
-        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let current = self.publication_step(step.id.clone()).await?;
         let policy = self.secret_policy_snapshot();
         let read = task_publication::read_task_pr(
             gh,
