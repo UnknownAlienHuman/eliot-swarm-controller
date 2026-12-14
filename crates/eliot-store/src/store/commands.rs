@@ -1,5 +1,13 @@
 use super::*;
 
+#[cfg(feature = "inert-wake-test")]
+pub(crate) fn seed_wake_launch(tx: &Transaction<'_>) {
+    tx.execute(
+        "INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,args,state,created_at,updated_at)
+         VALUES('start','owner','command.submit',zeroblob(32),1,1,'launch','{}','applied',1,1)", [],
+    ).unwrap();
+}
+
 pub(super) const UPDATE_LINKED_INPUT_SQL: &str = "UPDATE commands SET args = ?1, updated_at = ?2
                          WHERE id = ?3 AND state IN ('accepted', 'queued')";
 pub(super) const UPDATE_SEND_ARGS_SQL: &str =

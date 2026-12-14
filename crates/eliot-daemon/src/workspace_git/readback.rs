@@ -1391,6 +1391,7 @@ fn gitfile_target(root: &Path) -> Option<PathBuf> {
 pub(crate) fn watch_checkout(
     workspace: &str,
     common: Option<&str>,
+    wake: impl Fn() + Send + 'static,
 ) -> Result<WorkspaceInvalidation> {
     use notify::RecursiveMode;
 
@@ -1430,7 +1431,7 @@ pub(crate) fn watch_checkout(
         }
         scope.linked = Some((admin, common));
     }
-    WorkspaceInvalidation::watch_paths(paths, None, move |path, _kind| {
+    WorkspaceInvalidation::watch_paths(paths, wake, move |path, _kind| {
         if scope.binding_changed(path) {
             WatchChange::Lost
         } else if scope.includes(path) {
@@ -1445,6 +1446,7 @@ pub(crate) fn watch_checkout(
 pub(crate) fn watch_checkout(
     _workspace: &str,
     _common: Option<&str>,
+    _wake: impl Fn() + Send + 'static,
 ) -> Result<WorkspaceInvalidation> {
     Err(Error::new(
         ErrorCode::Unavailable,
@@ -1686,7 +1688,7 @@ fn project_watcher(
     let registry = key(&registry);
     let watcher = WorkspaceInvalidation::watch_paths(
         paths.into_iter().collect(),
-        Some(wake),
+        move || wake.notify_one(),
         move |path, kind| {
             if path.to_str().is_none() {
                 return WatchChange::Lost;

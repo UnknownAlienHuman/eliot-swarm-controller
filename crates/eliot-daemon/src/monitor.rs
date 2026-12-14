@@ -156,7 +156,7 @@ mod patch_reads;
 mod wakes;
 
 struct State {
-    wakes: wakes::WakeHints,
+    wakes: Arc<wakes::WakeHints>,
     store: crate::rpc_latency::StoreHandle,
     bus: Bus,
     secrets: SecretSet,
@@ -369,7 +369,7 @@ impl Monitoring {
     ) -> Self {
         Self {
             inner: Arc::new(State {
-                wakes: wakes::WakeHints::default(),
+                wakes: Arc::default(),
                 store,
                 bus,
                 secrets,
@@ -1708,6 +1708,7 @@ impl Monitoring {
     }
 
     fn update_watcher(
+        &self,
         target: &GitWorkspace,
         workspace: &str,
         common_dir: Option<&str>,
@@ -1760,12 +1761,18 @@ impl Monitoring {
         if let Some(sender) = registration {
             let workspace = workspace.to_owned();
             let common_dir = common_dir.map(str::to_owned);
+            // The backend retains only the hint sink, never its own monitor.
+            let wakes = Arc::clone(&self.inner.wakes);
             // Registration may block in recursive filesystem I/O. Its detached
             // thread never holds Tokio shutdown, Store, cache, or watcher locks.
             if std::thread::Builder::new()
                 .name("eliot-fs-watch".to_owned())
                 .spawn(move || {
-                    let _ = sender.send(watch_checkout(&workspace, common_dir.as_deref()));
+                    let path = workspace.clone();
+                    let watcher = watch_checkout(&workspace, common_dir.as_deref(), move || {
+                        wakes.workspace_changed(&path);
+                    });
+                    let _ = sender.send(watcher);
                 })
                 .is_err()
             {
@@ -1799,14 +1806,14 @@ impl Monitoring {
                 .entry(workspace.clone())
                 .or_insert_with(|| Arc::new(GitWorkspace::default()))
                 .clone();
-            let (dirty, healthy) = Self::update_watcher(
+            let (dirty, healthy) = self.update_watcher(
                 &target,
                 &workspace,
                 group.common_dir.as_deref(),
                 live_workspaces.contains(&workspace),
             );
             if dirty {
-                self.workspace_changed(&group.inputs);
+                self.inner.wakes.workspace_changed(&workspace);
             }
             let (due, earliest, quiet, history_cursor) = {
                 let mut cache = target.cache.lock_recover();
@@ -1851,7 +1858,7 @@ impl Monitoring {
             // Reuse the monitor's fallback observation when native coverage
             // is unavailable. The wake worker never schedules file polling.
             if !healthy && !dirty {
-                self.workspace_changed(&group.inputs);
+                self.inner.wakes.workspace_changed(&workspace);
             }
             if final_flush && let Some(earliest) = earliest {
                 // A final read may bypass error backoff, but never the minimum probe interval.

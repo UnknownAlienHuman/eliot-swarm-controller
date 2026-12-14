@@ -1,6 +1,23 @@
 use super::preparation::{finalize_generated_naming, require_workspace_sources_ready};
 use super::*;
 
+#[cfg(feature = "inert-wake-test")]
+impl Store {
+    pub fn seed_file_wake_test(&mut self, path: &str) {
+        let tx = self.connection.transaction().unwrap();
+        seed_wake_agent(&tx, path);
+        seed_wake_launch(&tx);
+        seed_wake_turn(&tx);
+        tx.execute(
+            "INSERT INTO workspaces(id,agent,target_generation,start_command_id,project,repo_path,
+                 repo_common_dir,requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+             VALUES('agent:1',1,1,'start','inert',?1,?1||'/.git','main',
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?1,'[]','ready',1)", [path],
+        ).unwrap();
+        tx.commit().unwrap();
+    }
+}
+
 pub(crate) fn delete_agent_tree_workspaces_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM workspaces WHERE agent IN (SELECT id FROM deleted_agents)",

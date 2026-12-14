@@ -13,6 +13,11 @@ impl From<Option<Value>> for SettlementPayload {
 
 impl Router {
     pub(crate) fn schedule_command(&self, id: String, linked_id: Option<String>) {
+        #[cfg(test)]
+        if let Some(test) = &self.wake_test {
+            test.send(wake::WakeTestEvent::Command(id)).unwrap();
+            return;
+        }
         tokio::spawn(self.clone().process_command(id, linked_id));
     }
 

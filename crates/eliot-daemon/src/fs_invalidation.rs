@@ -55,7 +55,7 @@ impl WorkspaceInvalidation {
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn watch_paths(
         paths: Vec<(PathBuf, RecursiveMode)>,
-        wake: Option<Arc<tokio::sync::Notify>>,
+        wake: impl Fn() + Send + 'static,
         classify: impl Fn(&Path, &EventKind) -> WatchChange + Send + 'static,
     ) -> core::Result<Self> {
         use eliot_plugin::edit_path::reject_links;
@@ -84,9 +84,7 @@ impl WorkspaceInvalidation {
                 if change != WatchChange::Ignore {
                     callback_revision.fetch_add(1, Ordering::AcqRel);
                     callback_dirty.store(true, Ordering::Release);
-                    if let Some(wake) = &wake {
-                        wake.notify_one();
-                    }
+                    wake();
                 }
             },
             Config::default().with_follow_symlinks(false),

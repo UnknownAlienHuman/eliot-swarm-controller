@@ -6,16 +6,56 @@ use super::*;
 pub(super) struct WakeHints {
     pending: Mutex<Pending>,
     changed: tokio::sync::Notify,
+    #[cfg(test)]
+    native_time: Mutex<Option<tokio::sync::oneshot::Sender<Instant>>>,
 }
 
 #[derive(Default)]
 struct Pending {
     armed: HashSet<String>,
-    files: HashSet<i64>,
+    files: HashSet<String>,
     processes: HashSet<i64>,
 }
 
+impl WakeHints {
+    pub(super) fn workspace_changed(&self, workspace: &str) {
+        #[cfg(test)]
+        if let Some(sender) = self.native_time.lock_recover().take() {
+            let _ = sender.send(Instant::now());
+        }
+        if self
+            .pending
+            .lock_recover()
+            .files
+            .insert(workspace.to_owned())
+        {
+            self.changed.notify_one();
+        }
+    }
+}
+
 impl Monitoring {
+    // Exercise the real asynchronous registration, then hold the checkout
+    // slot alive without advancing sample_git or consuming its dirty bit.
+    #[cfg(test)]
+    pub(crate) async fn hold_git_sample(
+        &self,
+        path: &str,
+    ) -> (impl Sized, tokio::sync::oneshot::Receiver<Instant>) {
+        let slot = GitWorkspace::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.update_watcher(&slot, path, None, true).1 {
+            assert!(
+                Instant::now() < deadline,
+                "native checkout watch never became healthy"
+            );
+            sleep_until(Instant::now() + Duration::from_millis(10)).await;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.inner.wakes.native_time.lock_recover() = Some(tx);
+        (slot, rx)
+    }
+
     /// The caller signals progress after arming. A condition may already hold.
     pub(crate) fn note_armed_wake(&self, id: String) {
         self.inner.wakes.pending.lock_recover().armed.insert(id);
@@ -28,20 +68,10 @@ impl Monitoring {
     pub(crate) fn take_wake_hints(
         &self,
         recheck: &mut HashSet<String>,
-    ) -> (HashSet<i64>, HashSet<i64>) {
+    ) -> (HashSet<String>, HashSet<i64>) {
         let pending = std::mem::take(&mut *self.inner.wakes.pending.lock_recover());
         recheck.extend(pending.armed);
         (pending.files, pending.processes)
-    }
-
-    pub(super) fn workspace_changed(&self, inputs: &[GitBindingInput]) {
-        let mut pending = self.inner.wakes.pending.lock_recover();
-        pending.files.extend(
-            inputs
-                .iter()
-                .filter_map(|input| eliot_core::parse_agent_id(&input.key.0).ok()),
-        );
-        self.inner.wakes.changed.notify_one();
     }
 
     // Child samples can be committed without a process.exited Event. Signal
