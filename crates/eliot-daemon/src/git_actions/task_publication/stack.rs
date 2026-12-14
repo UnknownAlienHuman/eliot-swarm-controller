@@ -101,7 +101,7 @@ impl PublicationGit {
         if count == 0 || oid != step.candidate.commit {
             return Err(invalid());
         }
-        // Keep the screened checks and issue directives with their own Task.
+        // Keep the screened checks and issue references with their own Task.
         // This same text goes to both the scanner and the journaled PR intent.
         let mut description = String::new();
         for (candidate, rebuilt) in step.candidate.train_members() {

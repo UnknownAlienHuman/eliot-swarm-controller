@@ -170,8 +170,7 @@ fn publication_text(
             description.push_str(&format!("\n\nOther local checks passed: {scrubbed}."));
         }
     }
-    // The subject and body both go into the squash commit. Neutralize even
-    // references formed by joining screened lines before adding any directives.
+    // Joining screened lines can form a closing reference across a line break.
     if let std::borrow::Cow::Owned(neutral) = CLOSING_REFERENCE.replace_all(&description, "Refs $1")
     {
         description = neutral;
@@ -188,7 +187,8 @@ static CLOSING_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
     .expect("fixed GitHub closing reference")
 });
 
-// Only numeric references may leave the private parts of the definition.
+// A manager can supply the entire child definition. Freezing it proves the
+// revision, not approval to close an issue. Export only numeric references.
 fn append_issue_links(
     description: &mut String,
     definition: &TaskDefinition,
@@ -199,18 +199,8 @@ fn append_issue_links(
         regex::Regex::new(r"(?i)\b(?:issue|refs|closes|fixes):?[ \t]+#([1-9][0-9]*)\b")
             .expect("fixed issue reference")
     });
-    // Consume examples before looking for clause boundaries inside them.
-    // Only an unquoted directive captures an issue number.
-    static DIRECTIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"(?im)(?s:```.*?(?:```|\z)|~~~.*?(?:~~~|\z))|",
-            r#"`[^`\n]*`|"[^"\n]*"|\B'[^'\n]*'|“[^”\n]*”|‘[^’\n]*’|«[^»\n]*»|"#,
-            r"(?:^|[.:;,!])[ \t]*(?:closes|fixes)[ \t]+#([1-9][0-9]*)\b",
-        ))
-        .expect("fixed issue directive")
-    });
-    fn numbers<'a>(pattern: &'a regex::Regex, text: &'a str) -> impl Iterator<Item = u64> + 'a {
-        pattern.captures_iter(text).filter_map(|m| {
+    fn numbers(text: &str) -> impl Iterator<Item = u64> + '_ {
+        ISSUE.captures_iter(text).filter_map(|m| {
             let number = m.get(1)?;
             // A redacted suffix must not turn a longer number into a different issue.
             if text[number.end()..].starts_with("[REDACTED]") {
@@ -219,24 +209,19 @@ fn append_issue_links(
             number.as_str().parse().ok()
         })
     }
-    let mut references: BTreeSet<_> = numbers(&ISSUE, result).collect();
-    let mut closes = BTreeSet::new();
-    for text in std::iter::once(&definition.goal).chain(&definition.criteria) {
-        let text = policy.redact_text(text);
-        closes.extend(numbers(&DIRECTIVE, &text));
-        references.extend(numbers(&ISSUE, &text));
+    let mut references: BTreeSet<_> = numbers(result).collect();
+    for text in [&definition.goal, &definition.source_request]
+        .into_iter()
+        .chain(&definition.criteria)
+        .chain(&definition.constraints)
+    {
+        references.extend(numbers(&policy.redact_text(text)));
     }
-    for text in std::iter::once(&definition.source_request).chain(&definition.constraints) {
-        references.extend(numbers(&ISSUE, &policy.redact_text(text)));
-    }
-    for number in numbers(&ISSUE, description) {
+    for number in numbers(description) {
         references.remove(&number);
     }
-    for number in references.difference(&closes) {
+    for number in references {
         description.push_str(&format!("\n\nRefs #{number}"));
-    }
-    for number in closes {
-        description.push_str(&format!("\n\nCloses #{number}"));
     }
 }
 
