@@ -1134,7 +1134,13 @@ impl WorkspaceGit {
     ) -> WorkspaceCreationOutcome {
         let readback = async {
             let deadline = Instant::now() + READ_TIME;
-            let subject = self.subject(preparation, deadline).await?;
+            // A registry scan visits every sibling worktree. Bracket one full
+            // registration check with two reads of this checkout's identity.
+            // Creation and removal still check registration on both sides of IO.
+            let (source, path) = self.checkout_paths(preparation, deadline).await?;
+            let subject = self
+                .linked_checkout(preparation, source, &path, deadline, false)
+                .await?;
             self.confirm_subject(preparation, &subject, deadline)
                 .await?;
             Ok::<_, Error>(WorkspaceCreationOutcome::Verified {
@@ -3625,9 +3631,7 @@ impl WorkspaceGit {
         deadline: Instant,
         allow_branch_drift: bool,
     ) -> Result<Subject> {
-        let source = self.source(preparation, deadline).await?;
-        let target_path = destination_path(&preparation.worktree_path)?;
-        separate_target(&source, &target_path)?;
+        let (source, target_path) = self.checkout_paths(preparation, deadline).await?;
         let entries = self.entries(&source.root, deadline).await?;
         let mut matches = entries.iter().filter(|entry| entry.path == target_path);
         let entry = matches.next().ok_or_else(|| {
@@ -3642,8 +3646,54 @@ impl WorkspaceGit {
                 "workspace registration is duplicate, locked, prunable, or incomplete",
             ));
         }
-        let registered_branch = entry.branch.as_deref();
-        let target = self.repository(&path_text(&target_path)?, deadline).await?;
+        let subject = self
+            .linked_checkout(
+                preparation,
+                source,
+                &target_path,
+                deadline,
+                allow_branch_drift,
+            )
+            .await?;
+        if entry.head.as_deref() != Some(subject.head.as_str()) {
+            return Err(problem(
+                ErrorCode::SourceIntegrity,
+                "workspace HEAD or registration head disagree",
+            ));
+        }
+        if entry.branch != subject.branch || entry.detached != subject.branch.is_none() {
+            return Err(problem(
+                ErrorCode::SourceIntegrity,
+                &format!(
+                    "registered branch '{}' differs from observed HEAD branch '{}'",
+                    entry.branch.as_deref().unwrap_or("<detached>"),
+                    subject.branch.as_deref().unwrap_or("<detached>")
+                ),
+            ));
+        }
+        Ok(subject)
+    }
+
+    async fn checkout_paths(
+        &self,
+        preparation: &WorkspacePreparation,
+        deadline: Instant,
+    ) -> Result<(Repository, PathBuf)> {
+        let source = self.source(preparation, deadline).await?;
+        let target_path = destination_path(&preparation.worktree_path)?;
+        separate_target(&source, &target_path)?;
+        Ok((source, target_path))
+    }
+
+    async fn linked_checkout(
+        &self,
+        preparation: &WorkspacePreparation,
+        source: Repository,
+        target_path: &Path,
+        deadline: Instant,
+        allow_branch_drift: bool,
+    ) -> Result<Subject> {
+        let target = self.repository(&path_text(target_path)?, deadline).await?;
         let registry_root = canonical_root(&path_text(&source.common_dir.join("worktrees"))?)?;
         if target.common_dir != source.common_dir
             || target.git_dir.parent() != Some(registry_root.as_path())
@@ -3681,20 +3731,10 @@ impl WorkspaceGit {
                 deadline,
             )
             .await?;
-        if !is_git_oid(&head) || entry.head.as_deref() != Some(head.as_str()) {
+        if !is_git_oid(&head) {
             return Err(problem(
                 ErrorCode::SourceIntegrity,
-                "workspace HEAD or registration head disagree",
-            ));
-        }
-        if registered_branch != branch.as_deref() || entry.detached != branch.is_none() {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                &format!(
-                    "registered branch '{}' differs from observed HEAD branch '{}'",
-                    registered_branch.unwrap_or("<detached>"),
-                    branch.as_deref().unwrap_or("<detached>")
-                ),
+                "workspace HEAD is malformed",
             ));
         }
         let full_ref = branch_ref(&preparation.requested_branch);

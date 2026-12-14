@@ -293,17 +293,11 @@ impl WorkspaceManager {
             WorkspacePhase::Ready,
             0,
         );
-        let WorkspaceCreationOutcome::Verified { head: commit, .. } =
-            WorkspaceGit::new()?.inspect_retained(&preparation).await
-        else {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "Task result Workspace identity could not be verified",
-            ));
-        };
+        let readback = WorkspaceGit::new()?.inspect_retained(&preparation).await;
+        let (commit, _) = verified_checkout(&readback)?;
         let git = GitProbe::new()?;
         let state = git.scope_state(&input.worktree_path).await?;
-        if state.head.as_deref() != Some(&commit)
+        if state.head.as_deref() != Some(commit)
             || require_clean && state.changed.iter().any(|path| path != ".swarm/task.md")
         {
             return Err(problem(
@@ -339,7 +333,7 @@ impl WorkspaceManager {
                 let ancestry = git
                     .workspace_command(
                         &state.root,
-                        &["merge-base", "--is-ancestor", &input.base_oid, &commit],
+                        &["merge-base", "--is-ancestor", &input.base_oid, commit],
                         Instant::now() + CLEANUP_TIME,
                     )
                     .await?;
@@ -358,13 +352,30 @@ impl WorkspaceManager {
             true
         };
         let paths = if rework_complete {
-            git.scope_committed(&state.root, &input.base_oid, &commit)
+            git.scope_committed(&state.root, &input.base_oid, commit)
                 .await?
         } else {
             Vec::new()
         };
+        // A replacement can carry a copy of the original .git pointer.
+        #[cfg(windows)]
+        let creation_identity = self
+            .inner
+            .store
+            .lock()
+            .await
+            .worktree_cache_identity(&scope.execution_scope(), &input.worktree_path)?;
+        #[cfg(windows)]
+        if let Some(expected) = creation_identity
+            && crate::workspace_git::worktree_directory_identity(&preparation)? != expected
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task result directory is not the originally created worktree",
+            ));
+        }
         Ok(TaskWorkspaceResult {
-            commit,
+            commit: commit.to_owned(),
             tree: tree_oid.to_owned(),
             paths,
             rework_complete,
