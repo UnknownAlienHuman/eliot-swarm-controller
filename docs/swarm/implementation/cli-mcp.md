@@ -366,7 +366,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm project assignment launch --profile <PROFILE> <PROJECT>` — reserve and launch the manager using an approved profile.
 - `swarm project assignment release --epoch <EPOCH> <PROJECT>` — release an assignment using its current epoch.
 - `swarm project broadcast <PROJECT> [text]` — queue soonest context for every visible working Agent in a project.
-- `swarm project budget --revision <REVISION> <PROJECT>` — change unused manager capacity or priority within the Owner grant.
 - `swarm project transfer --revision <REVISION> <PROJECT>` — transfer an assignment to another manager.
 - `swarm project transfer --revision <REVISION> <PROJECT> begin` — fence the current manager and report drain blockers.
 - `swarm project transfer --revision <REVISION> <PROJECT> launch --profile <PROFILE> <INTENT>` — select an eligible idle manager or provision a replacement under policy.

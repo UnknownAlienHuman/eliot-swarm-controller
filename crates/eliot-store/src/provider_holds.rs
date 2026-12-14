@@ -1665,7 +1665,6 @@ impl Store {
                     None,
                     now,
                     self.hierarchy_limits,
-                    self.capacity_policy.as_deref(),
                 )?;
                 tx.execute(
                     "UPDATE provider_holds SET attention_notified = 1 WHERE scope = ?1",

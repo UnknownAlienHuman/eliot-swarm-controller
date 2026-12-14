@@ -447,19 +447,15 @@ Profile {
   harness, extends?, cmd?, model?, effort?, permissions [workspace-write],
   args [], env {}, pass_env [], secret_env [], inherit_env [false], proxy?,
   workspace_mode [shared], control [self], git_identity [agent],
-  system_note?, labels {}, stall_after [5m], max_live?, account?, billing?,
+  system_note?, labels {}, stall_after [5m], account?, billing?,
   setup [], scratch ["target/","node_modules/"],
   notify_parent [true], wake_on_mail [true]
 }
 ```
 
 Model/effort are native values. Display requested/effective values separately. The frozen
-profile snapshot carries an optional shared Core `RouteBinding` and a vector of
-[`CapacityScope` values](../../crates/eliot-core/src/routing.rs); their field catalog
-is canonical there. Admission checks every configured profile/account/proxy scope
-before controlled dispatch. An
-omitted `max_live` is unlimited and zero disables that scope. These are Eliot workload
-limits, not vendor entitlement or quota. Reservations survive restart when closure is
+profile snapshot carries the optional shared Core [`RouteBinding`](../../crates/eliot-core/src/routing.rs).
+Admission checks the selected Account's live limit and reserve. Reservations survive restart when closure is
 uncertain and release only after the owned generation is proven closed. Provider holds
 are durable local scope state, separate from capacity caps and vendor entitlement. The
 canonical Core types (`ProviderRestrictionKind`, `ProviderRestriction`,

@@ -17,7 +17,6 @@ pub(crate) struct IndependentTaskRouteCandidate {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct LaunchRouting<'a> {
-    pub(super) arbitrated: bool,
     pub(super) owner_automation: bool,
     pub(super) provider_source: Option<&'a Value>,
     pub(super) switch_source: Option<&'a Agent>,
@@ -151,7 +150,6 @@ fn withheld_role(source: &Agent) -> Option<&str> {
 #[derive(Default)]
 struct RoutePreflight {
     preview: bool,
-    arbitrated: bool,
     automatic: bool,
     provider_switch: bool,
     offer_due_probe: bool,
@@ -182,10 +180,6 @@ impl RoutePreflight {
                 RouteSkipReason::ProviderHold
             }
         }
-    }
-
-    fn check_candidate_holds(&self) -> bool {
-        !self.arbitrated || self.automatic
     }
 }
 
@@ -393,7 +387,6 @@ impl Router {
                 && routing.auto_handoff()
                 && routing.provider_failover()
                 && matches!(principal, Principal::Owner)
-                && !mode.arbitrated
                 && request.args.get("chat") != Some(&Value::Bool(true)))
             .then(|| routing.handoff_fallback.clone()),
             owner_automation: mode.owner_automation,
@@ -402,7 +395,6 @@ impl Router {
         // harness. Policy may still select a different native harness.
         let preflight = RoutePreflight {
             preview: mode.preview,
-            arbitrated: mode.arbitrated,
             automatic: mode.automatic(principal),
             offer_due_probe: mode.preview
                 || request.args["text"]
@@ -890,8 +882,6 @@ impl Router {
             decision.profile = Some(name.clone());
             decision.reason = if preflight.provider_switch {
                 format!("{}. Continuing on {name}", decision.reason)
-            } else if preflight.arbitrated {
-                "first policy candidate for the selected project".into()
             } else {
                 "first available candidate".into()
             };
@@ -904,12 +894,14 @@ impl Router {
             return Ok((name, harness, snapshot));
         }
         let wait = preflight.capacity_refusal.or_else(|| {
-            (preflight.arbitrated
-                || preflight.provider_refusal.as_ref().is_some_and(|error| {
+            preflight
+                .provider_refusal
+                .as_ref()
+                .is_some_and(|error| {
                     error.failure_where.as_deref() == Some("provider.model_mismatch")
-                }))
-            .then_some(preflight.provider_refusal)
-            .flatten()
+                })
+                .then_some(preflight.provider_refusal)
+                .flatten()
         });
         let routing_error = Error::new(
             ErrorCode::RoutingUnavailable,
@@ -978,10 +970,8 @@ impl Router {
         {
             return Ok(Err(RouteSkipReason::HarnessCheckFailed));
         }
-        if let Some(parent) = parent
-            && hierarchy::inherit_child_launch_bounds(&mut snapshot, parent).is_err()
-        {
-            return Ok(Err(RouteSkipReason::Unauthorized));
+        if let Some(parent) = parent {
+            hierarchy::inherit_child_launch_bindings(&mut snapshot, parent);
         }
         let configured_pin = crate::adhoc::explicit_profile_command(&snapshot, &harness).is_some();
         let command_source = preflight
@@ -1102,7 +1092,7 @@ impl Router {
             .await;
         *quota_status = quota.status;
         // Passive reads can take time. Recheck live state before freezing.
-        if preflight.check_candidate_holds() {
+        {
             if !preflight.preview {
                 self.refresh_model_hold(name, &snapshot).await;
             }

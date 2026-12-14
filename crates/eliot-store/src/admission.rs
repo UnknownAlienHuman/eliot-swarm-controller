@@ -96,9 +96,6 @@ pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>>
         args.remove("instruction_sources");
         args.remove(LAUNCH_SOURCE_RULES_ARG);
         args.remove(STAND_CHAT_PARENT_IDENTITY_ARG);
-        if args.get("admission_mode").and_then(Value::as_str) == Some("arbitrated_direct") {
-            args.remove("admission_mode");
-        }
     }
     if request.verb == "launch"
         && semantic_args
@@ -786,6 +783,12 @@ fn admit_launch_tx(
         .unwrap_or_else(|| scope.clone()),
     };
     let project_scope = (scope != project).then_some(&scope);
+    if !project.is_empty()
+        && !linked_switch_launch
+        && request.args.get(project_transfer::LAUNCH_ARG).is_none()
+    {
+        project_transfer::require_no_intent(tx, &project)?;
+    }
     let harness =
         LaunchCommandArgs::required_text(launch.harness.as_deref(), "harness")?.to_owned();
     if !eliot_core::api::is_supported_harness(&harness) {
@@ -1150,13 +1153,6 @@ fn admit_launch_tx(
         )?);
     }
     let mut accepted_data = json!({"command_id": request.id, "verb": "launch"});
-    if launch.owner_override == Some(true) && principal == "owner" {
-        accepted_data["admission_mode"] = json!("owner_override");
-    } else if let Some(mode @ ("arbitrated" | "arbitrated_direct")) =
-        launch.admission_mode.as_deref()
-    {
-        accepted_data["admission_mode"] = json!(mode);
-    }
     if let Some(choice) = request.args.get("profile_choice") {
         accepted_data["profile_choice"] = choice.clone();
     }
@@ -2122,7 +2118,6 @@ fn admit_start_postlude_tx(
     linked: &Option<String>,
     now: i64,
     events: &mut Vec<Event>,
-    policy: Option<&capacity::PolicyLoader>,
     interactive_owner_launch: bool,
     replacement: Option<(i64, i64)>,
 ) -> Result<(Command, Option<Command>)> {
@@ -2160,7 +2155,6 @@ fn admit_start_postlude_tx(
             tx,
             &agent,
             generation,
-            policy,
             interactive_owner_launch,
             replacement,
         )? {
@@ -2185,7 +2179,6 @@ pub(super) fn submit_tx(
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
-    policy: Option<&capacity::PolicyLoader>,
 ) -> Result<Admission> {
     submit_tx_mode(
         tx,
@@ -2194,7 +2187,6 @@ pub(super) fn submit_tx(
         preparation,
         now,
         limits,
-        policy,
         StartAdmission::Ordinary,
     )
 }
@@ -2209,7 +2201,6 @@ pub(super) fn submit_switch_launch_tx(
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
-    policy: Option<&capacity::PolicyLoader>,
     replacement: Option<(i64, i64)>,
 ) -> Result<Admission> {
     if submission.request().verb != "launch" {
@@ -2225,7 +2216,6 @@ pub(super) fn submit_switch_launch_tx(
         preparation,
         now,
         limits,
-        policy,
         StartAdmission::SwitchLaunch { replacement },
     )
 }
@@ -2237,7 +2227,6 @@ pub(super) fn submit_restart_resume_tx(
     startup_through: Option<i64>,
     now: i64,
     limits: core::api::HierarchyLimits,
-    policy: Option<&capacity::PolicyLoader>,
 ) -> Result<Admission> {
     let command_id = request.id.clone();
     let admission = submit_tx_mode(
@@ -2247,7 +2236,6 @@ pub(super) fn submit_restart_resume_tx(
         None,
         now,
         limits,
-        policy,
         StartAdmission::RestartResume { startup_through },
     )?;
     if admission.is_new {
@@ -2274,7 +2262,6 @@ fn submit_tx_mode(
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
-    policy: Option<&capacity::PolicyLoader>,
     start: StartAdmission,
 ) -> Result<Admission> {
     let CommandSubmission {
@@ -2284,6 +2271,7 @@ fn submit_tx_mode(
         event,
         continuation_text,
         launch_owner_rules,
+        disk_available,
     } = submission;
     let startup_through = match start {
         StartAdmission::RestartResume { startup_through } => startup_through,
@@ -2306,6 +2294,20 @@ fn submit_tx_mode(
     let (payload_digest, replay) = submit_head_tx(tx, principal, &request, reserved_launch, now)?;
     if let Some(admission) = replay {
         return Ok(admission);
+    }
+    if let Some(available) = disk_available {
+        let reserve = definitions::workflow_head(tx)?
+            .1
+            .map(|workflow| workflow.limits)
+            .unwrap_or_default()
+            .disk_reserve_mb
+            .saturating_mul(1024 * 1024);
+        if available < reserve {
+            return Err(Error::new(
+                ErrorCode::InsufficientDiskSpace,
+                format!("Launch requires {reserve} free bytes on the Store and workspace volumes"),
+            ));
+        }
     }
     if matches!(
         request.verb.as_str(),
@@ -2533,7 +2535,6 @@ fn submit_tx_mode(
         &linked,
         now,
         &mut events,
-        policy,
         interactive_owner_launch,
         match start {
             StartAdmission::SwitchLaunch { replacement } => replacement,

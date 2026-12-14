@@ -257,7 +257,6 @@ impl Store {
         request.validate()?;
         let write = AssignmentWrite::new(&request.id, LAUNCH, "owner", request, now)?;
         let limits = self.hierarchy_limits;
-        let policy = self.capacity_policy.clone();
         self.change_project_assignment(write, |tx| {
             let (registration, _) = authorize_project(tx, "owner", &request.project)?;
             let current = read_assignment(tx, &request.project)?;
@@ -317,15 +316,8 @@ impl Store {
             if request.task_authority {
                 launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
             }
-            let mut admission = admission::submit_tx(
-                tx,
-                "owner",
-                submission,
-                preparation,
-                now,
-                limits,
-                policy.as_deref(),
-            )?;
+            let mut admission =
+                admission::submit_tx(tx, "owner", submission, preparation, now, limits)?;
             annotate_owner_events(tx, &mut admission.events, owner_process)?;
             let bound_path = match adopted_path {
                 Some(workspace) => workspace,

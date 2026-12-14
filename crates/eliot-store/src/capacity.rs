@@ -1,8 +1,8 @@
 //! Durable Store reservations for configured live Agent capacity.
 use super::*;
+use eliot_core::AcceptedRouteBinding;
 use eliot_core::ErrorCode;
-use eliot_core::api::{AccountDefinition, RoutesDefinition, ScopeLimits};
-use eliot_core::{AcceptedRouteBinding, CapacityScope};
+use eliot_core::api::{AccountDefinition, RoutesDefinition};
 
 /// Loss labels of one physical event: the plugin process family exited
 /// without a native session terminal. The actor records whichever of root
@@ -50,8 +50,6 @@ pub(super) fn process_exit_gap_turn(
         .optional()
         .map_err(sql_error!())
 }
-
-pub(super) type PolicyLoader = dyn Fn() -> Result<ScopeLimits> + Send + Sync;
 
 /// Capacity ownership is disjoint between Agent generations and Task Attempts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1362,46 +1360,10 @@ pub(super) fn create_store_identity_tx(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn scopes(agent: &Agent) -> Result<Vec<CapacityScope>> {
-    let mut scopes: Vec<CapacityScope> = match agent.profile_snapshot.get("capacity_scopes") {
-        None => Vec::new(),
-        Some(value) => serde_json::from_value(value.clone())
-            .map_err(|_| Error::new(ErrorCode::Invalid, "frozen capacity scopes are malformed"))?,
-    };
-    let profile_scope = format!("profile:{}", agent.profile);
-    if !scopes.iter().any(|scope| scope.scope == profile_scope) {
-        scopes.push(CapacityScope {
-            scope: profile_scope.clone(),
-            max_live: None,
-        });
-    }
-
-    // Cross-harness children keep both their own account/proxy scopes and
-    // inherited shared bounds. Distinct scopes of one kind are legitimate;
-    // duplicate scope identities and another profile's scope are not.
-    let mut seen = HashSet::new();
-    for scope in &scopes {
-        scope.validate()?;
-        let kind = scope
-            .scope
-            .split_once(':')
-            .map(|(kind, _)| kind)
-            .unwrap_or("");
-        if !seen.insert(&scope.scope) || kind == "profile" && scope.scope != profile_scope {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "capacity scopes do not match the frozen profile",
-            ));
-        }
-    }
-    Ok(scopes)
-}
-
 pub(super) fn reserve_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
     generation: i64,
-    policy: Option<&PolicyLoader>,
     interactive_owner_launch: bool,
     replacement: Option<(i64, i64)>,
 ) -> Result<Option<Value>> {
@@ -1434,7 +1396,6 @@ pub(super) fn reserve_tx(
     // The switch's checkout fence grants this credit only to its own linked
     // launch. Retain the source reservation until its custody actually exits.
     let replacement = reserved_replacement(tx, replacement)?;
-    let replaced_id = replacement.map(|(source, _)| source);
     let original = definitions::frozen_binding(agent)?;
     require_account_room(
         tx,
@@ -1448,53 +1409,6 @@ pub(super) fn reserve_tx(
         interactive_owner_launch,
         replacement,
     )?;
-    require_free(tx, agent, id, replaced_id)?;
-    if let Some(load) = policy {
-        let limits = load()?;
-        let scope = CapacityScope::global_scope();
-        if let Some(limit) = limits.global {
-            require_scope_free(
-                &scope,
-                limit,
-                capacity_scope_usage_excluding(tx, &scope, replaced_id)?,
-            )?;
-        }
-        if let Some(limits) = limits.projects.get(&agent.project) {
-            if let Some(limit) = limits.project {
-                let scope = CapacityScope::project_scope(&agent.project);
-                require_scope_free(
-                    &scope,
-                    limit,
-                    capacity_scope_usage_excluding(tx, &scope, replaced_id)?,
-                )?;
-            }
-            if let Some(limit) = launch_queue::effective_manager_limit(tx, &agent.project, limits)?
-            {
-                let (usage, member) =
-                    assignment_usage(tx, &agent.project, Some((id, generation)), replaced_id)?;
-                if member {
-                    let scope = CapacityScope::manager_assignment_scope(&agent.project);
-                    let paused = launch_queue::manager_paused(tx, &agent.project)?;
-                    require_scope_free(&scope, limit, usage).map_err(|mut error| {
-                        if paused {
-                            error.message.push_str(
-                                "; the current manager paused new admissions (project budget --resume lifts it)",
-                            );
-                        } else if limits.manager_min_live.is_some()
-                            && limits
-                                .manager_assignment
-                                .is_some_and(|ceiling| limit < ceiling)
-                        {
-                            error
-                                .message
-                                .push_str("; current manager can change the delegated limit");
-                        }
-                        error
-                    })?;
-                }
-            }
-        }
-    }
     // A renamed route authorizes admission without rewriting the identity of
     // a retained native session or dropping its old provider restriction scopes.
     bind_agent_account_tx(tx, id, original.as_ref().unwrap_or(&binding))?;
@@ -1590,8 +1504,24 @@ pub(super) fn require_account_room(
         return Ok(());
     }
     Err(core::AdmissionRefusal::Capacity.error(format!(
-        "configured capacity bound account:{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
+        "{ACCOUNT_BOUND}{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
     )))
+}
+
+const ACCOUNT_BOUND: &str = "configured capacity bound account:";
+
+/// A retained generation can also report capacity_unavailable. Only the
+/// Account bound above can create a new launch intent.
+pub fn account_wait(error: &Error) -> Option<core::api::LaunchWaitReason> {
+    let (account, _) = error
+        .message
+        .strip_prefix(ACCOUNT_BOUND)?
+        .split_once(" max_live=")?;
+    (error.code == ErrorCode::CapacityUnavailable).then(|| core::api::LaunchWaitReason {
+        code: error.code.as_str().to_owned(),
+        scope: format!("account:{account}"),
+        changed_by: "owner".into(),
+    })
 }
 
 pub(super) fn migrate_account_bindings_tx(
@@ -1636,265 +1566,6 @@ fn bind_agent_account_tx(
     let encoded = encode_json(binding)?;
     set_accepted_routing_account(tx, &binding.account_id, &encoded, id).map_err(sql_error!())?;
     Ok(())
-}
-
-/// Whether `agent` occupies any scope in `blocked_scopes` under the current
-/// capacity policy, used by the fair launch arbiter so a later project in the
-/// same pass cannot claim a shared scope freed while an earlier project was blocked.
-pub(super) fn agent_uses_any_scope_tx(
-    tx: &Transaction<'_>,
-    agent: &Agent,
-    generation: i64,
-    policy: Option<&PolicyLoader>,
-    blocked_scopes: &std::collections::HashSet<String>,
-) -> Result<bool> {
-    if blocked_scopes.is_empty() || agent.observe_only {
-        return Ok(false);
-    }
-    let id = parse_agent_id(&agent.id)?;
-    if let Some(binding) = definitions::frozen_binding(agent)?
-        && blocked_scopes.contains(&format!("account:{}", binding.account_id))
-    {
-        return Ok(true);
-    }
-    for scope in scopes(agent)? {
-        if scope.max_live.is_some()
-            && scope.scope.starts_with("proxy:")
-            && blocked_scopes.contains(&scope.scope)
-        {
-            return Ok(true);
-        }
-    }
-    if let Some(load) = policy {
-        let limits = load()?;
-        if limits.global.is_some() && blocked_scopes.contains(&CapacityScope::global_scope()) {
-            return Ok(true);
-        }
-        if let Some(project_limits) = limits.projects.get(&agent.project) {
-            if project_limits.project.is_some()
-                && blocked_scopes.contains(&CapacityScope::project_scope(&agent.project))
-            {
-                return Ok(true);
-            }
-            if launch_queue::effective_manager_limit(tx, &agent.project, project_limits)?.is_some()
-                && blocked_scopes.contains(&CapacityScope::manager_assignment_scope(&agent.project))
-                && assignment_usage(tx, &agent.project, Some((id, generation)), None)?.1
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-pub(super) fn reject_if_uses_blocked_scope_tx(
-    tx: &Transaction<'_>,
-    target: Option<&str>,
-    policy: Option<&PolicyLoader>,
-    blocked_scopes: &std::collections::HashSet<String>,
-) -> Result<()> {
-    if blocked_scopes.is_empty() {
-        return Ok(());
-    }
-    let Some(target) = target else {
-        return Ok(());
-    };
-    let agent = load_agent_by_num(tx, parse_agent_id(target)?)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "admitted queued launch Agent disappeared",
-        )
-    })?;
-    if agent_uses_any_scope_tx(tx, &agent, 1, policy, blocked_scopes)? {
-        return Err(Error::new(
-            ErrorCode::ArbitrationRetry,
-            "blocked capacity scope became available during arbitration pass",
-        ));
-    }
-    Ok(())
-}
-
-/// Reservations belonging to the current assignment, including the staged
-/// successor's slot during transfer. Managed launch and resume can reserve
-/// before dispatch installs the new generation. The candidate is evaluated by
-/// the same predicate as the retained reservations.
-fn assignment_usage(
-    conn: &Connection,
-    project: &str,
-    candidate: Option<(i64, i64)>,
-    replaced: Option<i64>,
-) -> Result<(usize, bool)> {
-    let (candidate_id, candidate_generation) = candidate.unwrap_or((0, 0));
-    conn.query_row(
-        "WITH members AS (
-             SELECT a.id, p.manager, p.manager_generation, m.generation AS current_generation,
-                    CASE WHEN a.id = ?2 THEN ?3 ELSE a.capacity_generation END AS reserved
-             FROM project_assignments p
-             JOIN agents m ON m.id = p.manager AND m.project = p.project
-             LEFT JOIN project_transfers transfer ON transfer.project = p.project
-             LEFT JOIN commands successor ON successor.id = transfer.launch_command
-             JOIN agents a ON a.project = p.project
-                 AND (a.root = p.manager OR a.id = successor.target)
-             WHERE p.project = ?1 AND (
-                 m.generation = p.manager_generation OR
-                 (m.generation = 0 AND p.manager_generation = 1 AND p.start_command IS NOT NULL)
-             )
-         )
-         SELECT COUNT(*) FILTER (WHERE id <> ?2), COUNT(*) FILTER (WHERE id = ?2) > 0
-         FROM members WHERE id <> ?4 AND reserved IS NOT NULL AND (
-             id <> manager OR reserved = manager_generation OR
-             (current_generation = manager_generation AND reserved - 1 = manager_generation)
-         )",
-        params![
-            project,
-            candidate_id,
-            candidate_generation,
-            replaced.unwrap_or(0)
-        ],
-        |row| Ok((row.get::<_, i64>(0)? as usize, row.get(1)?)),
-    )
-    .map_err(sql_error!())
-}
-
-pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usize> {
-    capacity_scope_usage_excluding(conn, scope, None)
-}
-
-fn capacity_scope_usage_excluding(
-    conn: &Connection,
-    scope: &str,
-    replaced: Option<i64>,
-) -> Result<usize> {
-    let replaced_id = replaced.unwrap_or(0);
-    if scope == "global:swarm" {
-        return conn
-            .query_row(
-                "SELECT COUNT(*) FROM (
-                     SELECT 'agent:'||id||'#'||capacity_generation AS owner
-                       FROM agents WHERE capacity_generation IS NOT NULL AND id <> ?1
-                     UNION
-                     SELECT 'task:'||attempt_id FROM task_attempts
-                      WHERE status IN ('starting','running','stopping','lost')
-                        AND NOT (budget_charge='released' AND native_work='confirmed_absent')
-                 )",
-                [replaced_id],
-                |row| Ok(row.get::<_, i64>(0)? as usize),
-            )
-            .map_err(sql_error!());
-    }
-    if let Some(project) = scope.strip_prefix("project:") {
-        return conn
-            .query_row(
-                "SELECT COUNT(*) FROM (
-                     SELECT 'agent:'||id||'#'||capacity_generation AS owner FROM agents
-                      WHERE project = ?1 AND capacity_generation IS NOT NULL AND id <> ?2
-                     UNION
-                     SELECT 'task:'||a.attempt_id FROM task_attempts a JOIN tasks t ON t.id=a.task_id
-                      WHERE t.project_id = ?1
-                        AND a.status IN ('starting','running','stopping','lost')
-                        AND NOT (a.budget_charge='released' AND a.native_work='confirmed_absent')
-                 )",
-                params![project, replaced_id],
-                |row| Ok(row.get::<_, i64>(0)? as usize),
-            )
-            .map_err(sql_error!());
-    }
-    if let Some(project) = scope.strip_prefix("manager_assignment:") {
-        return Ok(assignment_usage(conn, project, None, replaced)?.0);
-    }
-    Err(Error::new(
-        ErrorCode::Internal,
-        "invalid daemon capacity scope",
-    ))
-}
-
-fn frozen_scope_usage(
-    conn: &Connection,
-    id: i64,
-    scope: &str,
-    replaced: Option<i64>,
-) -> Result<usize> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM agents a
-         WHERE a.capacity_generation IS NOT NULL AND a.id NOT IN (?1, ?3)
-           AND (?2 = 'profile:' || a.profile OR EXISTS (
-               SELECT 1 FROM json_each(a.profile_snapshot, '$.capacity_scopes') s
-               WHERE CASE WHEN s.type = 'object'
-                          THEN json_extract(s.value, '$.scope') END = ?2
-           ))",
-        params![id, scope, replaced.unwrap_or(0)],
-        |row| Ok(row.get::<_, i64>(0)? as usize),
-    )
-    .map_err(sql_error!())
-}
-
-fn require_free(conn: &Connection, agent: &Agent, id: i64, replaced: Option<i64>) -> Result<()> {
-    for scope in scopes(agent)? {
-        if let Some(max_live) = scope.max_live
-            && !CapacityScope::is_daemon_owned(&scope.scope)
-            && scope.scope.starts_with("proxy:")
-        {
-            let usage = frozen_scope_usage(conn, id, &scope.scope, replaced)?;
-            require_scope_free(&scope.scope, max_live, usage)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn require_assignment_fits(
-    tx: &Transaction<'_>,
-    project: &str,
-    policy: Option<&PolicyLoader>,
-) -> Result<()> {
-    if let Some(load) = policy
-        && let Some(limit) = load()?
-            .projects
-            .get(project)
-            .and_then(|limits| limits.manager_assignment)
-    {
-        let usage = assignment_usage(tx, project, None, None)?.0;
-        if usage as u64 > limit {
-            return Err(scope_capacity_error(
-                &CapacityScope::manager_assignment_scope(project),
-                limit,
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn require_scope_free(scope: &str, max_live: u64, usage: usize) -> Result<()> {
-    if (usage as u64) < max_live {
-        return Ok(());
-    }
-    Err(scope_capacity_error(scope, max_live))
-}
-
-fn scope_capacity_error(scope: &str, max_live: u64) -> Error {
-    let (kind, name) = scope.split_once(':').unwrap_or_default();
-    let name = toml_key(name);
-    let setting = match kind {
-        "profile" => format!("[profiles.{name}] max_live"),
-        "account" => format!("[accounts.{name}] max_live"),
-        "proxy" => format!("[proxies.{name}] max_live"),
-        "project" => format!("[capacity.projects.{name}] max_live"),
-        "manager_assignment" => format!("[capacity.projects.{name}] manager_max_live"),
-        _ => "[capacity] global_max_live".to_owned(),
-    };
-    core::AdmissionRefusal::Capacity.error(format!(
-        "configured capacity bound {scope} max_live={max_live} is reserved; Owner may raise it in config.toml {setting}"
-    ))
-}
-
-fn toml_key(name: &str) -> String {
-    if name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        name.to_owned()
-    } else {
-        format!("{name:?}")
-    }
 }
 
 impl Store {
@@ -1955,15 +1626,7 @@ impl Store {
             [],
             interactive_owner_launch,
             replacement,
-        )
-        .and_then(|()| {
-            require_free(
-                &self.connection,
-                &candidate,
-                0,
-                replacement.map(|(id, _)| id),
-            )
-        }) {
+        ) {
             Ok(()) => Ok(None),
             Err(error) if error.code == ErrorCode::CapacityUnavailable => Ok(Some(error)),
             Err(error) => Err(error),

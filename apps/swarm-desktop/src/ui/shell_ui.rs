@@ -1319,7 +1319,7 @@ impl DesktopApp {
                 // launch or a state change while the desktop is open
                 // arrives without a manual refresh. The queue state polls on
                 // its own worker, so the grouping reads never delay an
-                // arbiter's admission or refusal.
+                // daemon's admission or refusal.
                 // Every message renders the whole window (k209), so the
                 // refresh's reads reply together, as one message, and the
                 // next refresh is planned when they did. While no daemon
@@ -2268,7 +2268,7 @@ impl DesktopApp {
 
     /// Re-read the queue state (`launch.queue` waits and this window's
     /// queued intents) on a worker of its own, so the grouping reads never
-    /// delay an arbiter's admission or refusal.
+    /// delay the daemon's admission or refusal.
     pub(super) fn load_queue(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;

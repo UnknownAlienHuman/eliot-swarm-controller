@@ -223,12 +223,10 @@ impl Store {
             let admission = Store::submit_one_command_tx(
                 &tx,
                 self.hierarchy_limits,
-                self.capacity_policy.as_deref(),
                 self.remote_manager_policy.as_deref(),
                 principal,
                 request.into(),
                 preparation,
-                None,
                 None,
                 None,
                 restart_send,

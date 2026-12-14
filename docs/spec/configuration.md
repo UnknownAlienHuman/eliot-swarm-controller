@@ -555,9 +555,7 @@ native-store bindings are never copied across harnesses. An approved same-harnes
 profile can set its model and effort. Same-harness children
 inherit captured credential bindings and the frozen executable. Control remains equal or narrower on
 every harness; workspace and project
-remain inherited. A cross-harness child retains its own capacity scopes and every
-non-profile scope of the parent with the same bounds; conflicting bounds reject.
-The parent's own profile scope is replaced by the child's. See the launch authority
+remain inherited. Each child reserves a slot on its accepted Account. See the launch authority
 check in [api](api.md) and [coordination](coordination.md#claims-and-hierarchy).
 
 A profile selects its harness-native subagent surface in `native_subagents`:
@@ -1333,7 +1331,7 @@ ProfileSnapshot {
   literal_env, pass_env_values, native_route_identity?, native_route_home?,
   native_route_fingerprints?, secret_env_names, inherit_env,
   account?, proxy?, billing?, workspace_mode, git_identity,
-  route_binding?, capacity_scopes[], labels, stall_after, notify_parent, wake_on_mail,
+  route_binding?, labels, stall_after, notify_parent, wake_on_mail,
   system_note?, setup[], scratch, source_files
 }
 PluginBinding { name, kind: builtin|external, cmd?, private_config,
@@ -1341,12 +1339,9 @@ PluginBinding { name, kind: builtin|external, cmd?, private_config,
 FrozenFile { canonical_path, size, digest, private_copy? }
 ```
 
-The optional `route_binding` and `capacity_scopes` values use the shared Core
-[`RouteBinding` and `CapacityScope` DTOs](../../crates/eliot-core/src/routing.rs); that code
-is their canonical field catalog. Snapshots preserve selected account/proxy names and
-local cap-scope names. These names and caps do not establish vendor identity, entitlement
-or quota. A route binding is captured at admission and is never inferred again after
-reload.
+The optional [`RouteBinding`](../../crates/eliot-core/src/routing.rs) and selected
+account and proxy names are frozen at admission. They do not establish vendor
+identity, entitlement or quota.
 
 Builtin plugins are linked in the installed binary. External plugin bindings resolve an
 absolute executable plus explicit argv/private config; capture local entry files used by
@@ -1657,7 +1652,7 @@ An automatic role with an explicitly configured positive reserve or
 usage, using the most-used applicable weekly window for a route. Candidates with a
 weekly reading precede those without one, and configured order breaks ties.
 The built-in reserve alone preserves configured order among eligible routes.
-Arbitration retains the
+Routing retains the
 automation class of waiting work. A waiting automatic role launch evaluates
 its configured candidates again on each attempt. A waiting explicit profile
 launch keeps its original route binding.
@@ -1933,59 +1928,16 @@ prevents Agent authentication from that shell.
 
 ## Accounts and configured capacity
 
-Configured profile, account and selected-proxy `max_live` caps are local admission
-limits. An omitted cap (`None`) is unlimited; `0` disables that scope. The snapshot
-freezes the scope names and configured values. Cross-harness children reserve
-their own scopes and inherited parent
-account/proxy scopes together, so multiple distinct scopes of one kind are allowed;
-duplicate scope identities reject. The daemon-wide `global:swarm` scope, the per-registered-project
-`project:<id>` scope and the per-project `manager_assignment:<id>` scope join
-the profile, account and proxy scopes. The Owner sets their bounds in the one
-config store:
-
-```toml
-[capacity]
-global_max_live = 3
-
-[capacity.projects.app]
-max_live = 2
-manager_max_live = 2
-manager_min_live = 1
-manager_priority_max = 3
-```
-
-A missing bound is unlimited; zero disables new admissions to that scope.
-The Store loads the current daemon-owned limits inside the reservation
-transaction for each fresh start, including resume, managed manager launch
-and automated launch. This read follows workspace and rule preparation.
-Profile, account and proxy bounds remain frozen in the native profile and
-are the capacity bounds used in routing candidate checks.
-
-The unit is a controlled generation or reservation, including an idle
-manager. Every reservation counts in the fleet and its execution project.
-Assignment usage follows the current assigned manager generation and its
-team. Releasing the assignment removes that team's charge to the assignment
-scope while its reservations still count in the project and fleet. Overview
-uses the same reservation membership as admission.
-
-A full scope refuses admission with `capacity_unavailable` and names the
-blocking scope and its Owner setting in `config.toml`. A directly refused
-request creates no command, Agent, event or reservation and can be submitted
-with the same ID after capacity changes. A scheduled assignment or explicit launch
-intent in the arbiter retains its place and wait reason. The wait readback names the
-blocking scope and who can change it. Profile, account, proxy, project, global,
-workspace and transfer gates are Owner-controlled. The current manager can change
-a manager-assignment limit only within the Owner's delegated range.
-
-`manager_min_live` enables adjustment within the inclusive range through
-`manager_max_live`. A current manager can release unused budget or request an
-increase when the project and daemon have room. `manager_priority_max` delegates
-priority from zero through that value. The Store binds both settings to the exact
-manager generation and verifies the current assignment revision. A budget change
-affects future eligibility. A slot is reserved when a launch is admitted.
+The [Account limit](../swarm/implementation/routing.md) applies across all routes
+using that Account. Automatic launches and Task claims reserve from `max_live - reserve`.
+Explicit interactive Owner launches may use the reserve up to `max_live`.
+The [Store](../../crates/eliot-store/src/capacity.rs) checks occupancy when it
+reserves the slot. A full Account leaves a launch intent with the Account name
+and `capacity_unavailable`. Other Accounts continue independently.
+Use `routes.edit` to change the limit.
 
 Lowering a limit keeps current generations running and blocks new admissions until
-usage drops. Retained unknown reservations keep occupying their scopes. An already admitted command retains its result under its ID, and
+usage drops. Retained unknown reservations keep occupying their Account slots. An already admitted command retains its result under its ID, and
 replay never starts another native generation or reservation. A capacity reservation is
 released only after the owned generation is proven closed: the OS source closed
 with every recorded process of the generation exited (at least one plugin or

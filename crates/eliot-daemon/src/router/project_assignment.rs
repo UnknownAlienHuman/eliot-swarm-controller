@@ -54,7 +54,8 @@ impl Router {
                             "replacement launch contains a known credential",
                         ));
                     }
-                    Ok(launch)
+                    let available = self.launch_disk_available(&launch).await?;
+                    Ok(CommandSubmission::from(launch).with_launch_inputs(None, Some(available)))
                 }
                 .await,
             ),
@@ -100,7 +101,7 @@ impl Router {
         });
         drop(store);
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         if let Some(recipient) = wake_recipient {
             self.offer_notice(recipient).await;
         }
@@ -160,7 +161,7 @@ impl Router {
         };
         self.publish_locked(&change.events);
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         encode_assignment(change.value)
     }
 
@@ -192,7 +193,7 @@ impl Router {
             store.release_project_manager(&principal_name(principal), &request, now_ms())?;
         self.publish_locked(&change.events);
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         encode_assignment(change.value)
     }
 
@@ -297,7 +298,8 @@ impl Router {
             launch.args["registered_project"] = json!(registration.id);
             self.reject_secret_command_args(&launch)?;
             let owner_rules = self.prepare_launch_owner_rules(&mut launch)?;
-            Ok((CommandSubmission::from(launch).with_launch_owner_rules(owner_rules), preparation))
+            let available = self.launch_disk_available(&launch).await?;
+            Ok((CommandSubmission::from(launch).with_launch_inputs(owner_rules, Some(available)), preparation))
         }
         .await;
         let mut store = self.inner.store.lock().await;
@@ -322,7 +324,7 @@ impl Router {
             }
         }
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         encode_assignment(change.value)
     }
 }

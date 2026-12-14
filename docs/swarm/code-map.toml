@@ -955,7 +955,7 @@ take = "Separate Task admission and readiness from interactive Agent launch inte
 why = "Store and Desktop read interactive launch intents. AssignmentWaitView remains as an empty compatibility field for older launch queue readers."
 src = "checked"
 edits = [
-  { stage = 4, what = "Read folder waits through Task and trigger state. Preserve interactive queue intents and manager budget DTOs.", symbols = ["LaunchQueueRequest", "LaunchQueueView"] },
+  { stage = 4, what = "Read folder waits through Task and trigger state. Preserve interactive queue intents.", symbols = ["LaunchQueueRequest", "LaunchQueueView"] },
 ]
 
 [[entry]]
@@ -1515,7 +1515,7 @@ path = "crates/eliot-daemon/src/daemon/project_operations.rs"
 fate = "keep"
 stage = 12
 target = "daemon.md"
-take = "Project registration reconciliation, launch arbitration, and supervised cleanup scheduling."
+take = "Project registration reconciliation, Account wait retries, and supervised cleanup scheduling."
 why = "The daemon supervises project registration and cleanup scheduling."
 src = "checked"
 
@@ -3095,13 +3095,13 @@ path = "crates/eliot-daemon/src/router/launch_queue.rs"
 fate = "rewrite"
 stage = 4
 target = "task-controller.md"
-take = "Preserve interactive plain-Agent arbitration, retained launch replay and route digest fencing. Route new managed Goals to Task admission before enqueuing an Agent."
+take = "Preserve interactive plain-Agent admission, retained launch replay and route digest fencing. Route new managed Goals to Task admission before enqueuing an Agent."
 why = "Only folder launch preparation and its new waits move to Task. Interactive Agent and project-manager callers still use the launch queue and qualified Holds."
 src = "checked"
 edits = [
-  { stage = 9, what = "Use the writer for launch queue admission, reservation and settlement. Read committed arbitration inputs.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:145", "crates/eliot-daemon/src/router/launch_queue.rs:235", "crates/eliot-daemon/src/router/launch_queue.rs:257", "crates/eliot-daemon/src/router/launch_queue.rs:265", "crates/eliot-daemon/src/router/launch_queue.rs:283-284", "crates/eliot-daemon/src/router/launch_queue.rs:299-300", "crates/eliot-daemon/src/router/launch_queue.rs:314", "crates/eliot-daemon/src/router/launch_queue.rs:327-328", "crates/eliot-daemon/src/router/launch_queue.rs:366", "crates/eliot-daemon/src/router/launch_queue.rs:382-383", "crates/eliot-daemon/src/router/launch_queue.rs:392", "crates/eliot-daemon/src/router/launch_queue.rs:489-490", "crates/eliot-daemon/src/router/launch_queue.rs:514", "crates/eliot-daemon/src/router/launch_queue.rs:560", "crates/eliot-daemon/src/router/launch_queue.rs:575", "crates/eliot-daemon/src/router/launch_queue.rs:589"], symbols = ["try_direct_launch_in_pass", "enqueue_launch", "read_launch_intent", "read_launch_queue", "set_manager_budget", "queued_launch_project", "launch_arbitration", "rule_has_open_actions", "arbitration_timer_wait", "try_launch_intent_in_pass"] },
+  { stage = 9, what = "Use the writer for launch queue admission, reservation and settlement. Read Account waits from committed snapshots.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:145", "crates/eliot-daemon/src/router/launch_queue.rs:235", "crates/eliot-daemon/src/router/launch_queue.rs:257", "crates/eliot-daemon/src/router/launch_queue.rs:265", "crates/eliot-daemon/src/router/launch_queue.rs:283-284", "crates/eliot-daemon/src/router/launch_queue.rs:299-300", "crates/eliot-daemon/src/router/launch_queue.rs:314", "crates/eliot-daemon/src/router/launch_queue.rs:327-328", "crates/eliot-daemon/src/router/launch_queue.rs:366", "crates/eliot-daemon/src/router/launch_queue.rs:382-383", "crates/eliot-daemon/src/router/launch_queue.rs:392", "crates/eliot-daemon/src/router/launch_queue.rs:489-490", "crates/eliot-daemon/src/router/launch_queue.rs:514", "crates/eliot-daemon/src/router/launch_queue.rs:560", "crates/eliot-daemon/src/router/launch_queue.rs:575", "crates/eliot-daemon/src/router/launch_queue.rs:589"], symbols = ["enqueue_launch", "read_launch_intent", "read_launch_queue", "queued_launch_project", "drain_launch_accounts", "retry_launch"] },
   { stage = 0, what = "сохранить auth-hold preflight через harness_auth_applies, где external_route проверяется независимо от quota_readback", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:507"], symbols = ["harness_auth_applies"] },
-  { stage = 4, what = "Remove the folder-only launch preparer after manual and scheduled folder sources switch together. Replace the new folder wait projection while keeping Agent arbitration, exact readback and existing route auth preflight. The scheduled path calls prepare_assignment_launch. The manual path uses assignment::prepare and Router::prepare_owner_submission. Interactive enqueue and the Agent arbiter keep their existing scope and route checks.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:224", "crates/eliot-daemon/src/router/launch_queue.rs:388", "crates/eliot-daemon/src/router/launch_queue.rs:395", "crates/eliot-daemon/src/router/launch_queue.rs:440", "crates/eliot-daemon/src/automation.rs:2564", "crates/eliot-daemon/src/router/rules.rs:441"], symbols = ["prepare_assignment_launch", "prepare_arbitrated_launch", "try_launch_intent_in_pass", "enqueue_launch"] },
+  { stage = 4, what = "Remove the folder-only launch preparer after manual and scheduled folder sources switch together. Replace the new folder wait projection while keeping Agent Account waits, exact readback and existing route auth preflight. The scheduled path calls prepare_assignment_launch. The manual path uses assignment::prepare and Router::prepare_owner_submission. Interactive enqueue and the retry path keep their existing scope and route checks.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:224", "crates/eliot-daemon/src/router/launch_queue.rs:388", "crates/eliot-daemon/src/router/launch_queue.rs:395", "crates/eliot-daemon/src/router/launch_queue.rs:440", "crates/eliot-daemon/src/automation.rs:2564", "crates/eliot-daemon/src/router/rules.rs:441"], symbols = ["prepare_assignment_launch", "prepare_queued_launch", "retry_launch", "enqueue_launch"] },
   { stage = 6, what = "Resolve ProcessProfile before dispatch of ordinary Agent starts and preserve the account reservation and existing auth preflight while replacing the native launch port.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:440-542"] },
   { stage = 5, what = "Move queued Agent launch validation with the shared validation helper.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:244"], symbols = ["validate_launch_inputs"] },
 ]
@@ -4221,11 +4221,11 @@ path = "crates/eliot-store/src/capacity.rs"
 fate = "rewrite"
 stage = 2
 target = "routing.md"
-why = "admit_start_postlude_tx calls reserve_tx with the Agent's frozen scopes. launch_queue and lifecycle callers use the related capacity checks and release path."
+why = "admit_start_postlude_tx calls reserve_tx with the Agent's route binding. launch_queue and lifecycle callers use the related capacity checks and release path."
 src = "checked"
 take = "Use a single transactional capacity API for Task Attempts and ordinary Agent generations."
 edits = [
-  { stage = 2, what = "Use one transactional Account capacity API from Task claim and admission admit_start_postlude_tx. Count Attempt and Runtime as one slot, retain existing reservations after limit lowering, reacquire proven-released local slots on resume and restrict reserve to explicit interactive Owner launches.", refs = ["crates/eliot-store/src/capacity.rs:931", "crates/eliot-store/src/capacity.rs:1109", "crates/eliot-store/src/capacity.rs:1262"], symbols = ["reserve_tx", "capacity_scope_usage", "release_unstarted_tx"] },
+  { stage = 2, what = "Use one transactional Account capacity API from Task claim and admission admit_start_postlude_tx. Count Attempt and Runtime as one slot, retain existing reservations after limit lowering, reacquire proven-released local slots on resume and restrict reserve to explicit interactive Owner launches.", refs = ["crates/eliot-store/src/capacity.rs:931", "crates/eliot-store/src/capacity.rs:1109", "crates/eliot-store/src/capacity.rs:1262"], symbols = ["reserve_tx", "require_account_room", "release_unstarted_tx"] },
   { stage = 6, what = "Retain local Runtime reservations until qualified stop or terminal evidence. Use the same ledger for adopted scopes and retained generations.", refs = ["crates/eliot-store/src/capacity.rs:361", "crates/eliot-store/src/capacity.rs:849", "crates/eliot-store/src/capacity.rs:1254", "crates/eliot-store/src/capacity.rs:1721", "crates/eliot-store/src/task_attempts.rs:1642"] },
   { stage = 12, what = "Remove Run-specific custody conversion with the executor. Keep exact runtime custody and shared capacity release.", refs = ["crates/eliot-store/src/capacity.rs:5", "crates/eliot-store/src/capacity.rs:818", "crates/eliot-store/src/capacity.rs:820", "crates/eliot-store/src/capacity.rs:1529", "crates/eliot-store/src/capacity.rs:1531"], symbols = ["eliot_core::ScriptCustody", "eliot_core::ScriptCustody::Degraded", "eliot_core::ScriptCustody::Exact"] },
 ]
@@ -4577,7 +4577,7 @@ path = "crates/eliot-store/src/launch_queue.rs"
 fate = "rewrite"
 stage = 4
 target = "task-controller.md"
-why = "Cut over folder wait and admission callers while preserving interactive launch intents, project-manager capacity and unrelated timer arbitration."
+why = "Cut over folder wait and admission callers while preserving interactive launch intents, Account reservations and unrelated timer handling."
 src = "checked"
 edits = [
   { stage = 2, what = "Use queue pressure from committed Store state in Task scheduler admission.", refs = ["crates/eliot-store/src/launch_queue.rs:671"], symbols = ["queue_usage"] },

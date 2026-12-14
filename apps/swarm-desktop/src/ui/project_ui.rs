@@ -1,8 +1,8 @@
 //! The project page (`Project.dc.html`, brand book §12.1): its header
 //! (path, Open folder, New task, the project's menu), then one summary
 //! group ([`super::assignment_ui`]: the manager or Choose a manager, the
-//! assignment and transfer state with their actions, the team and
-//! capacity), then two columns. Left: the tasks by state read from the
+//! assignment and transfer state with their actions and the team),
+//! then two columns. Left: the tasks by state read from the
 //! daemon (`agent.list` with `project`, paged, so a project is never
 //! limited to the sidebar's loaded rows) with queued launches, and the
 //! project check. Right: who works where (`who`, by Git) with Note to
@@ -521,14 +521,7 @@ impl DesktopApp {
                 )
             }
         });
-        // The summary group: the manager, assignment and transfer, team
-        // and capacity (with the working tasks holding its slots).
-        let live: Vec<String> = groups
-            .iter()
-            .filter(|group| group.group == Group::Working)
-            .flat_map(|group| group.rows.iter().map(|line| line.title.clone()))
-            .collect();
-        let manager = self.manager_view(live);
+        let manager = self.manager_view();
         let trigger_rows: Vec<(String, crate::controls::StatusTone)> = self
             .triggers
             .checkpoints

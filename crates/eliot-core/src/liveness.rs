@@ -331,10 +331,10 @@ pub fn mover(object: &LivenessObject, now: i64) -> Mover {
                         item: OwnerInboxKind::LaunchQueue,
                     }
                 } else if *command_active {
-                    moving_or_long(*since, now, DAY_MS, "queued_launch_arbitration", None)
+                    moving_or_long(*since, now, DAY_MS, "queued_launch_wake", None)
                 } else {
                     Mover::Stuck {
-                        reason: "queued_launch_without_arbitration",
+                        reason: "queued_launch_without_retry",
                     }
                 }
             }

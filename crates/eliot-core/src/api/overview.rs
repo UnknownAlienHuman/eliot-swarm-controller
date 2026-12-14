@@ -1,9 +1,8 @@
 //! Committed fleet totals and paged project overview details.
 use crate::ErrorCode;
-use crate::{AgentState, CapacityScope, Error, Result, parse_agent_id};
+use crate::{AgentState, Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// `project.overview {project?}`: one project team, or every visible project
 /// plus the whole-fleet totals when omitted.
@@ -36,18 +35,6 @@ impl ProjectOverviewRequest {
 
     pub fn validate_response(&self, reply: &ProjectOverviewResponse) -> Result<()> {
         reply.validate()?;
-        let scope = &reply.fleet.capacity.scope;
-        if scope != "global:swarm"
-            && self
-                .project
-                .as_ref()
-                .is_none_or(|project| scope != &CapacityScope::project_scope(project))
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "project.overview response is outside the requested Project",
-            ));
-        }
         if let Some(project) = &self.project
             && (reply.projects.iter().any(|entry| &entry.project != project)
                 || self.after.is_none() && reply.projects.is_empty()
@@ -62,49 +49,6 @@ impl ProjectOverviewRequest {
                 "project.overview response is invalid",
             ));
         }
-        Ok(())
-    }
-}
-
-/// Current Owner limits for the 2c scopes, built by the daemon from its
-/// config store. The Store fills usage beside them; a missing limit means
-/// unlimited, as for every other configured capacity bound.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScopeLimits {
-    pub global: Option<u64>,
-    pub projects: BTreeMap<String, ProjectScopeLimits>,
-}
-
-/// Per-project Owner limits: the project cap and the manager-assignment cap.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProjectScopeLimits {
-    pub project: Option<u64>,
-    pub manager_assignment: Option<u64>,
-    pub manager_min_live: Option<u64>,
-    pub manager_priority_max: Option<u8>,
-}
-
-/// One scope's live usage beside its current Owner limit.
-#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScopeUsage {
-    #[schemars(description = "global:swarm, project:<id> or manager_assignment:<id>.")]
-    pub scope: String,
-    #[schemars(description = "Live reservations occupying this scope.")]
-    pub usage: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Current Owner limit; absent means unlimited.")]
-    pub limit: Option<u64>,
-}
-
-impl ScopeUsage {
-    pub fn validate(&self) -> Result<()> {
-        CapacityScope {
-            scope: self.scope.clone(),
-            max_live: self.limit,
-        }
-        .validate()
-        .map_err(|_| Error::new(ErrorCode::Unknown, "project.overview response is invalid"))?;
         Ok(())
     }
 }
@@ -332,10 +276,6 @@ pub struct ProjectOverviewEntry {
     #[schemars(description = "Queued work for this project.")]
     pub queue: usize,
     pub totals: ProjectTotals,
-    #[schemars(
-        description = "Exactly the project and manager_assignment usages for this project."
-    )]
-    pub capacity: Vec<ScopeUsage>,
 }
 
 impl ProjectOverviewEntry {
@@ -370,9 +310,6 @@ impl ProjectOverviewEntry {
                 .assignment
                 .as_ref()
                 .is_some_and(|assignment| assignment.project != self.project)
-            || self.capacity.len() != 2
-            || self.capacity[0].scope != CapacityScope::project_scope(&self.project)
-            || self.capacity[1].scope != CapacityScope::manager_assignment_scope(&self.project)
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -399,9 +336,6 @@ impl ProjectOverviewEntry {
                 ));
             }
             usage.turns.validate()?;
-        }
-        for scope in &self.capacity {
-            scope.validate()?;
         }
         Ok(())
     }
@@ -440,10 +374,6 @@ pub struct FleetTotals {
     pub native_child_total: usize,
     pub native_children_truncated: bool,
     #[schemars(
-        description = "Usage for the fleet or authorized project scope beside its Owner limit."
-    )]
-    pub capacity: ScopeUsage,
-    #[schemars(
         description = "Exact project count for the fleet or authorized project scope, independent of paging."
     )]
     pub projects: usize,
@@ -470,13 +400,6 @@ impl FleetTotals {
         }
         for child in &self.native_children {
             child.validate()?;
-        }
-        self.capacity.validate()?;
-        if self.capacity.scope != "global:swarm" && !self.capacity.scope.starts_with("project:") {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "project.overview response is invalid",
-            ));
         }
         Ok(())
     }

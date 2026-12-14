@@ -632,8 +632,7 @@ unknown reservations use their respective committed generation, command, turn
 and reservation evidence. The fleet separately counts distinct observed native
 children, including any without a project. Observation coverage describes what
 the daemon can observe. The page continuation describes which authorized rows
-remain. Queue-depth reporting carries no scheduling promise; fairness and
-queued interactive launch follow [command admission](api.md#command-admission).
+remain. See [command admission](api.md#command-admission) for Account waits.
 
 The current workspace binding to the assignment is recorded separately from
 the historical creator receipt, so a later transfer can move the binding without
@@ -1129,9 +1128,8 @@ freshly frozen harness, model, permissions and MCP policy. The child gets its ow
 credential/selector bindings; parent bindings and native policy names never cross
 harnesses. Approved same-harness profiles can set their model and effort under the parent's
 native authority and captured credential bindings.
-Every frozen account or proxy capacity scope of the parent
-is kept with the same bounds, alongside the child's own scopes; conflicting bounds
-reject. Control is narrowed or equal. The daemon freezes `profile_snapshot`. A fresh Agent-issued child
+The child reserves its own Account slot. Control is narrowed or equal.
+The daemon freezes `profile_snapshot`. A fresh Agent-issued child
 launch creates its own Swarm-managed worktree and branch in the same repository.
 A supplied workspace must match the parent's source checkout; it is not the child's
 destination. The parent must be on a local branch.
@@ -1278,9 +1276,9 @@ a native recipient and a retained native source.
   A has a workspace. Idle alone supplies no writer-exit evidence.
 - **Launch**, if needed, prefers a compatible idle root in A's actual workspace
   on the requested approved profile. A new root uses ordinary launch admission
-  and reservations. The staged replacement holds a slot in the current
-  assignment as well as in the project and fleet. A full capacity scope returns
-  a capacity wait after continuation policy and source blockers have been checked.
+  and reservations. The staged replacement uses ordinary Account admission. A full
+  Account capacity returns a capacity wait after continuation policy and source
+  blockers have been checked.
   The Owner may authorize provisioning after stop by supplying saved
   continuation context at Begin, with the project launch action permitted.
   The daemon requires owned-process exit, reader drain and closure of A's
@@ -1550,7 +1548,7 @@ A held account is never replaced by another account of the same harness.
 
 A source generation has at most one open switch. The Store records the canonical source
 checkout at reservation and rechecks its current owner at reservation and launch
-admission. Plain Owner launches, including `owner_override`, and resumes compare the
+admission. Plain Owner launches and resumes compare the
 canonical workspace identity with settled owner rows, matching the canonical checkout
 root and its subdirectories. A launch or resume by a different Agent, including a child
 borrowing that checkout, is refused while the owner is nonterminal or process-custody
@@ -1761,7 +1759,7 @@ the target registration revision and assignment epoch. An active local
 assignment accepts a projectless root chat with no controlled children or
 transferable SENDs. Its successor is a new worker of the recorded manager
 generation, in a separate prepared worktree of the target repository and
-under that project's profile and capacity gates. The Owner supplies a
+using the project's profile and the selected Account's limit. The Owner supplies a
 project-approved named profile at reservation. The switch rechecks the
 binding during preparation, before launch, at dispatch and before handoff.
 Worktree and capacity reservations commit with launch admission. A refusal

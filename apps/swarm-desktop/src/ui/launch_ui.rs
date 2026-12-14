@@ -157,7 +157,7 @@ pub(super) enum LaunchMsg {
     /// queued intent (`launch.enqueue`).
     QueueRequested,
     /// Start task's menu Queue it: the composer's task as a queued intent
-    /// (`launch.enqueue`), started when the arbiter admits it.
+    /// (`launch.enqueue`), started when the daemon admits it.
     QueueDraft,
     /// `launch.enqueue` settled.
     Queued(MutationResult<eliot_core::api::LaunchIntentView>),
@@ -299,7 +299,7 @@ pub(super) struct LaunchState {
     pub(super) submission: Option<(u64, QueueOffer)>,
     /// A capacity refusal's Queue it offer.
     pub(super) queue_offer: Option<QueueOffer>,
-    /// Intents this window queued, with their text, until the arbiter
+    /// Intents this window queued, with their text, until the daemon
     /// admits or refuses them.
     pub(super) watched: Vec<(String, String)>,
 }
@@ -1831,7 +1831,7 @@ impl DesktopApp {
             Ok(intent) => {
                 let offer = self.launch.queue_offer.take();
                 // The queued intent carries the text now; it comes back if
-                // the arbiter refuses the intent.
+                // the daemon refuses the intent.
                 if let Some(offer) = offer {
                     let mut drafts = self.chat.drafts.borrow_mut();
                     if offer.launch_rev == drafts.launch_rev() {
@@ -1841,7 +1841,7 @@ impl DesktopApp {
                     if offer.goal.is_some() && self.launch.goal == offer.goal {
                         self.launch.goal = None;
                     }
-                    if intent.task_id.is_none() {
+                    if intent.task_id.is_none() && intent.command_id.is_none() {
                         self.launch.watched.push((intent.id.clone(), offer.text));
                     }
                 }
@@ -1850,10 +1850,15 @@ impl DesktopApp {
                     self.open_admitted_task_launch(task_id, context);
                     return;
                 }
-                let wait = intent
-                    .reason
-                    .as_ref()
-                    .map_or_else(|| "waiting for its turn".to_owned(), nav::wait_reason_words);
+                if let Some(command_id) = intent.command_id {
+                    self.set_status(format!("Launch {command_id} admitted."));
+                    self.load_agents(context, None);
+                    return;
+                }
+                let wait = intent.reason.as_ref().map_or_else(
+                    || "waiting for an Account slot".to_owned(),
+                    nav::wait_reason_words,
+                );
                 self.set_status(format!("Queued launch {}: {wait}.", intent.id));
                 // The project's queued launches show their wait reason.
                 self.load_organization(context);

@@ -93,10 +93,8 @@ pub(super) struct RouterInner {
     /// corruption finding forever. Entries only exist for corrupt rows, so
     /// the set stays tiny; a restart re-reports whatever is still fenced.
     pub(super) digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
-    /// Bumped when queued launch arbitration inputs change (enqueued intent,
-    /// budget, settings, assignment, hold clear, or admitted slot) so `stop`
-    /// acceptance never wakes arbitration ahead of committed `capacity.released`.
-    pub(super) launch_arbitration: watch::Sender<u64>,
+    /// Wake Account waiters and Task scheduling on committed routing changes.
+    pub(super) launch_wake: watch::Sender<u64>,
 }
 
 pub(super) const STATUS_BLOCKER_MAX: usize = 64;
@@ -136,7 +134,7 @@ impl Router {
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
         let (progress, _) = watch::channel(0_u64);
         let (operation_cancellation, _) = watch::channel(false);
-        let (launch_arbitration, _) = watch::channel(0_u64);
+        let (launch_wake, _) = watch::channel(0_u64);
         let monitoring = Monitoring::new(Arc::clone(&store), bus.clone(), Arc::clone(&secrets));
         let acl_notices = Arc::new(crate::acl_notice::AclNotices::default());
         let projection_readers = Arc::new(
@@ -238,7 +236,7 @@ impl Router {
                 digest_poll_cursor: Mutex::new(None),
                 digest_sweep_end: Mutex::new(None),
                 digest_quarantine_noted: Mutex::new(HashSet::new()),
-                launch_arbitration,
+                launch_wake,
             }),
         };
         Ok((router, workspaces))
@@ -248,12 +246,12 @@ impl Router {
         self.inner.progress.subscribe()
     }
 
-    pub(crate) fn launch_arbitration_receiver(&self) -> watch::Receiver<u64> {
-        self.inner.launch_arbitration.subscribe()
+    pub(crate) fn launch_wake_receiver(&self) -> watch::Receiver<u64> {
+        self.inner.launch_wake.subscribe()
     }
 
-    pub(crate) fn signal_launch_arbitration(&self) {
-        self.inner.launch_arbitration.send_modify(|value| {
+    pub(crate) fn signal_launch_wake(&self) {
+        self.inner.launch_wake.send_modify(|value| {
             *value = value.wrapping_add(1);
         });
     }

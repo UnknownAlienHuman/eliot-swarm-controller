@@ -1210,7 +1210,7 @@ pub async fn submit_launch(
 }
 
 /// `launch.enqueue`: the same launch arguments as a durable intent the
-/// daemon's fair arbiter admits when capacity frees (`docs/spec/api.md`,
+/// daemon admits when the Account has room (`docs/spec/api.md`,
 /// Command admission). The intent has no Agent or command until admitted;
 /// an exact retry with the same id reads the current intent back.
 pub async fn enqueue_launch(
@@ -1275,7 +1275,7 @@ pub async fn chat_organization(
 }
 
 /// `launch.intent.get`: one queued launch intent's current state, also
-/// after the arbiter admitted or refused it.
+/// after the daemon admitted or refused it.
 pub async fn launch_intent(data_dir: &Path, id: &str) -> Result<LaunchIntentView> {
     let request = LaunchIntentGetRequest { id: id.to_owned() };
     request.validate()?;

@@ -770,9 +770,8 @@ pub fn is_unattributed_provider_hold(scope: &str) -> bool {
 }
 
 /// Resolve the hold scope from the Agent's frozen account and harness, or profile only.
-/// A shared adopted proxy (`route_binding`/`proxy`) is a capacity scope, never
-/// a provider-hold scope: a per-turn restriction proves only the admitted
-/// account/profile restriction, not that the whole proxy service is held.
+/// A per-turn restriction applies to the admitted account or profile.
+/// It does not establish a hold on a shared proxy.
 pub fn frozen_provider_scope(agent: &Agent) -> Result<String> {
     frozen_provider_scope_for(&agent.profile, &agent.harness, &agent.profile_snapshot)
 }

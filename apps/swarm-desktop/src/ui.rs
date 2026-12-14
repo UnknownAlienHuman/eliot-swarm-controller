@@ -531,7 +531,7 @@ pub(super) struct QueueRead {
 
 /// The sidebar's queue state on a worker, polled independently of the
 /// grouping read: every `launch.queue` page and this window's watched
-/// intents (`launch.intent.get`), so an arbiter's decision reports without
+/// intents (`launch.intent.get`), so the launch outcome reports without
 /// waiting on the project read. A watched intent the daemon does not know
 /// is reported missing; any other failed intent read keeps it watched and
 /// the next read retries.

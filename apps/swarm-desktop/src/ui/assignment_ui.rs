@@ -1,11 +1,11 @@
 //! The project page's summary group (brand book §12.1): the manager, the
-//! assignment and transfer state, the team and capacity; manager
+//! assignment and transfer state and the team; manager
 //! assignment and change (§12.2, §18.2 "Замена manager") and Note to
 //! project agents (§12.3).
 //!
 //! Reads: `chat.organization`'s group header (manager, assignment,
-//! `needs_assignment`, `conflicting_roots`, `transfer`, team `totals`,
-//! `capacity`), and `daemon.sidebar` for the fleet command count. The
+//! `needs_assignment`, `conflicting_roots`, `transfer`, team `totals`),
+//! and `daemon.sidebar` for the fleet command count. The
 //! group carries the assignment revision and epoch. Mutations, each with
 //! one mutation id kept until a settled reply (an uncertain outcome
 //! chosen again reuses it and is never a second effect; a settled one
@@ -164,7 +164,6 @@ pub(super) struct ManagerView {
     outcome: Option<(String, bool)>,
     team: Option<String>,
     queued_commands_count: Option<usize>,
-    capacity: Option<CapacityView>,
     read_error: Option<String>,
 }
 
@@ -183,14 +182,6 @@ struct Candidate {
     generation: i64,
     title: String,
     words: String,
-}
-
-#[derive(Clone, PartialEq)]
-struct CapacityView {
-    scope: String,
-    usage: usize,
-    limit: Option<u64>,
-    live: String,
 }
 
 /// A transfer outcome in words, with its successor's title.
@@ -938,8 +929,8 @@ impl DesktopApp {
 
     /// The summary group the project page shows (§12.1): the manager or
     /// "Choose a manager" with its candidates, the assignment and transfer
-    /// state, the team and capacity.
-    pub(super) fn manager_view(&self, live: Vec<String>) -> Option<ManagerView> {
+    /// state and the team.
+    pub(super) fn manager_view(&self) -> Option<ManagerView> {
         let project = self.project.id.as_str();
         let group = self.org_group(project)?;
         let title = |agent: &str| self.agent_title(agent);
@@ -1057,12 +1048,6 @@ impl DesktopApp {
             ]
             .join(" · ")
         });
-        let capacity = group.capacity.as_ref().map(|scope| CapacityView {
-            scope: scope.scope.clone(),
-            usage: scope.usage,
-            limit: scope.limit,
-            live: live.join(", "),
-        });
         let busy = self.assignment_busy(project);
         let active =
             assignment.is_some_and(|assignment| assignment.state == ProjectAssignmentState::Active);
@@ -1104,7 +1089,6 @@ impl DesktopApp {
                 .map(|(text, error, _)| (text.clone(), *error)),
             team,
             queued_commands_count: self.inbox.queued_commands_count,
-            capacity,
             read_error: self.nav.organization.errors.first().cloned(),
         })
     }
@@ -1659,7 +1643,7 @@ fn note_digest(text: &str) -> u64 {
 }
 
 /// The summary group (§12.1): the manager row or "Choose a manager", the
-/// assignment and transfer state with their actions, team and capacity.
+/// assignment and transfer state with their actions and team.
 pub(super) fn summary_panel(
     manager: Option<&ManagerView>,
     context: &mut ViewContext<ProjectView>,
@@ -1881,48 +1865,5 @@ pub(super) fn summary_panel(
             ),
         ),
     ));
-    match &manager.capacity {
-        None => rows.push(KeyedView::new(
-            "capacity",
-            page_ui::kv_text("At once", "Not read yet"),
-        )),
-        Some(capacity) => {
-            let at_once = match capacity.limit {
-                Some(0) => "Closed: new launches wait".to_owned(),
-                Some(limit) => format!("{} of {limit}", capacity.usage),
-                None => format!("{} · no limit", capacity.usage),
-            };
-            let at_once = if capacity.live.is_empty() {
-                at_once
-            } else {
-                format!("{at_once} · {}", capacity.live)
-            };
-            let edit: View = controls::text_button()
-                .automation_name("Open config.toml in default app")
-                .on_click(context.message(Message::Settings(SettingsMsg::OpenConfig)))
-                .content(controls::link_content("Open config"))
-                .tooltip("Open config.toml in the default app to view [capacity]");
-            rows.push(KeyedView::new(
-                "capacity",
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        page_ui::kv_text("At once", at_once),
-                        Border::new().grid_column(1).content(edit),
-                    )),
-            ));
-            rows.push(KeyedView::new(
-                "scope",
-                page_ui::quiet(format!("Capacity scope {}", capacity.scope)),
-            ));
-            if let Some(limit) = capacity.limit.filter(|limit| *limit > 0) {
-                let share = capacity.usage as f64 * 100.0 / limit as f64;
-                rows.push(KeyedView::new(
-                    format!("meter:{}", share.round()),
-                    controls::meter(share, false),
-                ));
-            }
-        }
-    }
     page_ui::panel(tokens::spacing::SM, rows)
 }

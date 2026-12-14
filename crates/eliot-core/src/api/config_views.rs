@@ -759,8 +759,6 @@ pub struct ProfileSummary {
     /// Selected account name, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_live: Option<u64>,
     #[serde(default)]
     pub child_profiles: Vec<String>,
     /// True when launch-time resolution of this profile succeeds now.

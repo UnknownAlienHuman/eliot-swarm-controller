@@ -757,7 +757,7 @@ pub(crate) fn wait_deadline(seconds: u64) -> Result<Instant, Failure> {
         .ok_or_else(|| Failure::new(2, "--timeout-seconds is too large"))
 }
 
-/// A deferred launch has an intent but no linked input until arbitration.
+/// A deferred launch has an intent but no linked input until Account admission.
 pub(super) async fn finish_launch(
     data_dir: &Path,
     submitted: CommandSubmitResponse,

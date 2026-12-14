@@ -11,7 +11,7 @@
 
 use super::{
     agent_lifecycle::ArchivedFilter,
-    overview::{OverviewManagerView, ProjectTotals, ScopeUsage},
+    overview::{OverviewManagerView, ProjectTotals},
     project_assignment::ProjectAssignment,
     waits::WaitTurnRef,
 };
@@ -295,10 +295,6 @@ pub struct OrgGroupView {
     /// sidebar header and its totals. Absent without a registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totals: Option<ProjectTotals>,
-    /// A registered project's slot use beside its Owner limit (the
-    /// `project:<id>` capacity scope). Absent without a registration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capacity: Option<ScopeUsage>,
 }
 
 impl OrgGroupView {
@@ -323,7 +319,6 @@ impl OrgGroupView {
             || self.manager.is_some()
             || self.transfer.is_some()
             || self.totals.is_some()
-            || self.capacity.is_some()
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -345,18 +340,6 @@ impl OrgGroupView {
                     "organization response manager is invalid",
                 )
             })?;
-        }
-        if let Some(capacity) = &self.capacity
-            && (capacity.validate().is_err()
-                || self
-                    .project
-                    .as_ref()
-                    .is_none_or(|project| capacity.scope != format!("project:{project}")))
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "organization response capacity is invalid",
-            ));
         }
         if self
             .transfer

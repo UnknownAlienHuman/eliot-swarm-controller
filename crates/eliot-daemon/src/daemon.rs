@@ -647,8 +647,6 @@ async fn initialize_runtime(
     }
     // Startup phase markers: a readiness timeout names the phase that stalled.
     logging::record(&policy, "daemon.store_opened", &[], None);
-    let capacity_root = data_dir.path().to_path_buf();
-    store.set_capacity_policy(move || crate::config::load_scope_limits(&capacity_root));
     let remote_manager_root = data_dir.path().to_path_buf();
     store.set_remote_manager_policy(move || {
         crate::config::load_remote_manager_grants(&remote_manager_root)

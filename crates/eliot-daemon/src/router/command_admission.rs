@@ -20,6 +20,7 @@ pub(crate) struct PreparedSubmission {
     pub(crate) request: SubmitCommand,
     pub(crate) workspace: Option<WorkspacePreparationInput>,
     pub(super) owner_rules: Option<eliot_store::OwnerRulesSnapshot>,
+    pub(super) disk_available: Option<u64>,
 }
 
 pub(super) enum SubmissionScope {
@@ -168,15 +169,6 @@ impl Router {
             ));
         }
 
-        if let Some(flag) = request.args.get("owner_override") {
-            require_owner(principal)?;
-            if flag != &Value::Bool(true) || request.verb != "launch" {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "owner_override is an explicit Owner launch flag",
-                ));
-            }
-        }
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
@@ -209,11 +201,7 @@ impl Router {
         {
             return Ok(task_launch_submit_result(receipt));
         }
-        let defer = || self.defer_direct_launch(&replay_request, principal, context);
-        let ordered_launch = launch && request.args["owner_override"] != true;
-        if ordered_launch && self.inner.store.lock().await.has_pending_launches()? {
-            return defer().await;
-        }
+        let defer = |reason| self.defer_direct_launch(&replay_request, principal, context, reason);
         let (submission, workspace) = match async {
             if is_user_event_verb(&request.verb) {
                 request.validate_no_agent_bindings(
@@ -259,6 +247,7 @@ impl Router {
                     request,
                     workspace,
                     owner_rules,
+                    disk_available,
                 } = self
                     .prepare_submission_with_routing(
                         request,
@@ -269,11 +258,15 @@ impl Router {
                         } else {
                             SubmissionScope::Verified
                         },
-                        routing::LaunchRouting::default(),
+                        routing::LaunchRouting {
+                            owner_automation: context.owner_automation,
+                            ..Default::default()
+                        },
                     )
                     .await?;
                 Ok((
-                    CommandSubmission::from(request).with_launch_owner_rules(owner_rules),
+                    CommandSubmission::from(request)
+                        .with_launch_inputs(owner_rules, disk_available),
                     workspace,
                 ))
             }
@@ -289,8 +282,8 @@ impl Router {
                 {
                     return Ok(result);
                 }
-                if launch && error.code == ErrorCode::CapacityUnavailable {
-                    return defer().await;
+                if launch && let Some(reason) = eliot_store::account_wait(&error) {
+                    return defer(reason).await;
                 }
                 return Err(error);
             }
@@ -299,21 +292,13 @@ impl Router {
             Some(claim) => submission.with_notice(claim),
             None => submission,
         };
-        let submitted = if ordered_launch {
-            self.try_direct_launch(principal, submission, workspace, context)
-                .await
-        } else {
-            self.admit_grouped_submission(principal, submission, workspace, context)
-                .await
-                .map(Some)
-        };
-        let admission = match submitted {
-            Ok(Some(admission)) => admission,
-            Ok(None) => return defer().await,
-            // Owner overrides bypass ordering on the first attempt, but a
-            // rolled-back group item needs the same durable capacity wait.
-            Err(error) if launch && error.code == ErrorCode::CapacityUnavailable => {
-                return defer().await;
+        let admission = match self
+            .admit_grouped_submission(principal, submission, workspace, context)
+            .await
+        {
+            Ok(admission) => admission,
+            Err(error) if launch && let Some(reason) = eliot_store::account_wait(&error) => {
+                return defer(reason).await;
             }
             Err(error) => {
                 let mut retry = replay_request;
@@ -323,7 +308,6 @@ impl Router {
                 return settle_admission_reply(error, replay);
             }
         };
-        // Both paths publish and schedule only committed work.
         self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         crate::logging::record_debug(
@@ -361,11 +345,12 @@ impl Router {
             request,
             workspace,
             owner_rules,
+            disk_available,
         } = prepared;
         self.admit_submission(
             store,
             principal,
-            CommandSubmission::from(request).with_launch_owner_rules(owner_rules),
+            CommandSubmission::from(request).with_launch_inputs(owner_rules, disk_available),
             workspace,
             context,
         )
@@ -1315,10 +1300,16 @@ impl Router {
 
         self.refresh_model_hold_for_submission(&request, principal)
             .await;
+        let disk_available = if request.verb == "launch" {
+            Some(self.launch_disk_available(&request).await?)
+        } else {
+            None
+        };
         Ok(PreparedSubmission {
             request,
             workspace,
             owner_rules,
+            disk_available,
         })
     }
 
@@ -2040,7 +2031,8 @@ impl Router {
         // child profile resolves now, before any native effect, and must use
         // its own harness policy. Same-harness children retain the existing
         // credential and model-only confinement; cross-harness children use
-        // the Owner-approved profile's bindings and inherit capacity bounds.
+        // the Owner-approved profile's bindings. Each child reserves a slot
+        // on the Account selected by its own route.
         let agent_child_snapshot = if matches!(principal, Principal::Agent { .. })
             && request.args.get("parent").is_some()
         {
@@ -2095,7 +2087,7 @@ impl Router {
                         Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
                     })?
                     .to_owned();
-                hierarchy::inherit_child_launch_bounds(&mut snapshot, &parent)?;
+                hierarchy::inherit_child_launch_bindings(&mut snapshot, &parent);
                 let command_bound = harness == parent.harness;
                 if command_bound {
                     crate::adhoc::inherit_profile_command(

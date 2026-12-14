@@ -177,7 +177,7 @@ impl Store {
     pub fn project_transfer(
         &mut self,
         request: &ProjectTransferRequest,
-        launch: Option<Result<SubmitCommand>>,
+        launch: Option<Result<CommandSubmission>>,
         policy: &core::SecretPolicy,
         mail_limits: core::api::MailLimits,
         owner_process: Option<&OwnerProcess>,
@@ -193,7 +193,6 @@ impl Store {
         let write =
             AssignmentWrite::new(&request.id, PROJECT_TRANSFER_METHOD, "owner", request, now)?;
         let limits = self.hierarchy_limits;
-        let capacity_policy = self.capacity_policy.clone();
         let remote_manager_policy = self.remote_manager_policy.clone();
         self.change_project_assignment(write, |tx| {
             if policy.contains_value(&payload) {
@@ -253,7 +252,7 @@ impl Store {
                     let from = source(tx, &value.assignment)?;
                     let transfer = required_intent(tx, &request.project, intent)?;
                     value.intent = transfer.id.clone();
-                    stage_launch(tx, limits, &from, &transfer, profile, launch, now, &mut value, &mut events, capacity_policy.as_deref())?;
+                    stage_launch(tx, limits, &from, &transfer, profile, launch, now, &mut value, &mut events)?;
                 }
                 ProjectTransferAction::Commit { intent, destination, task_command, commands } => {
                     let from = transfer_source(tx, &value.assignment)?;
@@ -281,7 +280,7 @@ impl Store {
                         if task_command.is_some() || !commands.is_empty() {
                             return Err(Error::new(ErrorCode::Invalid, "native delivery requires a retained native source"));
                         }
-                        finish_anchorless_transfer(tx, &to, &mut value, now, &mut events, capacity_policy.as_deref())?;
+                        finish_anchorless_transfer(tx, &to, &mut value, now, &mut events)?;
                         annotate_owner_events(tx, &mut events, owner_process)?;
                         return Ok((value, events));
                     };
@@ -296,7 +295,7 @@ impl Store {
                         db!(tx.execute_batch("SAVEPOINT project_transfer_commit"));
                         let mut committed = value.clone();
                         let attempt = (|| {
-                            let mut events = commit_transfer(tx, &from, &to, &mut committed, limits, policy, mail_limits, now, capacity_policy.as_deref())?;
+                            let mut events = commit_transfer(tx, &from, &to, &mut committed, limits, policy, mail_limits, now)?;
                             if committed.saved_context.is_some() || task_command.is_some() || !commands.is_empty() {
                                 let handoff = handoff::handoff_tx(
                                     tx,
@@ -437,7 +436,6 @@ fn finish_anchorless_transfer(
     value: &mut ProjectTransferResult,
     now: i64,
     events: &mut Vec<Event>,
-    capacity_policy: Option<&capacity::PolicyLoader>,
 ) -> Result<()> {
     let project = &value.assignment.project;
     let registration = projects::project_registration_tx(tx, project)?
@@ -489,7 +487,6 @@ fn finish_anchorless_transfer(
     if let Some(workspace) = workspace {
         project_assignment::bind_manager_workspace(tx, project, &workspace.worktree_path, false)?;
     }
-    capacity::require_assignment_fits(tx, project, capacity_policy)?;
     finish_remote_endpoint(tx, value, now, events)
 }
 
@@ -714,11 +711,10 @@ fn stage_launch(
     from: &Agent,
     transfer: &Intent,
     profile: &str,
-    launch: Option<Result<SubmitCommand>>,
+    launch: Option<Result<CommandSubmission>>,
     now: i64,
     value: &mut ProjectTransferResult,
     events: &mut Vec<Event>,
-    capacity_policy: Option<&capacity::PolicyLoader>,
 ) -> Result<()> {
     let registration = projects::project_registration_tx(tx, &from.project)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
@@ -796,12 +792,13 @@ fn stage_launch(
     if !value.blockers.is_empty() {
         return Ok(());
     }
-    let mut launch = launch.ok_or_else(|| {
+    let mut submission = launch.ok_or_else(|| {
         Error::new(
             ErrorCode::Internal,
             "missing replacement launch preparation",
         )
     })??;
+    let launch = &mut submission.request;
     if launch.verb != "launch"
         || launch.args["profile"].as_str() != Some(profile)
         || launch.args["workspace"].as_str() != from.workspace.as_deref()
@@ -838,21 +835,20 @@ fn stage_launch(
         "UPDATE project_transfers SET launch_command=?1 WHERE project=?2",
         params![launch.id, from.project],
     ));
-    let admission =
-        match admission::submit_tx(tx, "owner", launch, None, now, limits, capacity_policy) {
-            Ok(admission) => admission,
-            Err(error) if error.code == ErrorCode::CapacityUnavailable => {
-                db!(tx.execute_batch(
-                    "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
-                ));
-                value.outcome = ProjectTransferOutcome::WaitingCapacity;
-                value
-                    .blockers
-                    .push(blocker(error.code.as_str(), Some(*error.message)));
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
+    let admission = match admission::submit_tx(tx, "owner", submission, None, now, limits) {
+        Ok(admission) => admission,
+        Err(error) if error.code == ErrorCode::CapacityUnavailable => {
+            db!(tx.execute_batch(
+                "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
+            ));
+            value.outcome = ProjectTransferOutcome::WaitingCapacity;
+            value
+                .blockers
+                .push(blocker(error.code.as_str(), Some(*error.message)));
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     db!(tx.execute_batch("RELEASE project_transfer_launch"));
     events.extend(admission.events);
     value.launch_command = Some(admission.command.id);
@@ -873,7 +869,6 @@ fn commit_transfer(
     policy: &core::SecretPolicy,
     mail_limits: core::api::MailLimits,
     now: i64,
-    capacity_policy: Option<&capacity::PolicyLoader>,
 ) -> Result<Vec<Event>> {
     if value.assignment.workspace.is_some() && value.assignment.workspace != from.workspace {
         return Err(Error::new(
@@ -950,7 +945,6 @@ fn commit_transfer(
         &mut events,
     )?;
     delete_intent(tx, &from.project)?;
-    capacity::require_assignment_fits(tx, &from.project, capacity_policy)?;
     let assignment = read_assignment(tx, &from.project)?;
     events.push(insert_daemon_event(
         tx, now, "project.transferred", "coordination", Some(parse_agent_id(&to.id)?), Some(to.generation),

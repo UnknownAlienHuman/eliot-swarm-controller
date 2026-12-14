@@ -238,8 +238,8 @@ pub use organization::{
 pub use overview::{
     FleetTotals, HarnessCount, LifecycleTotals, NativeChildView, OverviewCoverage,
     OverviewManagerView, OverviewWorkerView, ProjectDirtyState, ProjectDirtyView,
-    ProjectOverviewEntry, ProjectOverviewRequest, ProjectOverviewResponse, ProjectScopeLimits,
-    ProjectTotals, ProjectUsageView, ScopeLimits, ScopeUsage,
+    ProjectOverviewEntry, ProjectOverviewRequest, ProjectOverviewResponse, ProjectTotals,
+    ProjectUsageView,
 };
 pub use provider::{
     ProviderClearHoldRequest, ProviderClearHoldResponse, ProviderCorrectiveEvidence,

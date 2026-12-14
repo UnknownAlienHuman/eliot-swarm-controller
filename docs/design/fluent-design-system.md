@@ -80,7 +80,7 @@
 
 | Термин UI | Значение | Где показывать техническую точность |
 |---|---|---|
-| Project | Зарегистрированный проект и его рабочая команда | Путь, manager assignment, capacity и worktrees на странице проекта. |
+| Project | Зарегистрированный проект и его рабочая команда | Путь, manager assignment, команда и worktrees на странице проекта. |
 | Task | Managed work tracked by the daemon Task record | Show Task id, revision and assigned Attempt in Details. An ordinary Agent chat keeps its own identity. `crates/eliot-core/src/api/task.rs:1009` |
 | Chat | Беседа без исполнения в зарегистрированном проекте | Расположение в Projects может быть только организационной привязкой. |
 | Agent / Worker | Управляемый Swarm исполнитель; worker подчинён manager | Native subagents отмечать `Observed`: набор допустимых действий у них иной. |
@@ -344,7 +344,7 @@ Window position, maximized state и размеры сохраняются сущ
 
 ### 7.3. Источник организации
 
-`chat.organization` возвращает группы, manager assignment, transfer, totals и capacity. Desktop не ищет Git repositories заново и не вычисляет команды из одних parent links. Пагинация групп и членов обязательна; обрезанная выдача не называется полным парком. В текущем контракте группы ограничены 200 members, проекция — 1000; authoritative значения читать из DTO/spec. [R5] In Stage 7, group managed Tasks by the Project binding returned by the Task reads. Keep chat placement and manager leases on `chat.organization`. `crates/eliot-core/src/api/task.rs:914`, `crates/eliot-core/src/api/task.rs:919` and `crates/eliot-core/src/api/discovery.rs:497`.
+`chat.organization` возвращает группы, manager assignment, transfer и totals. Desktop не ищет Git repositories заново и не вычисляет команды из одних parent links. Пагинация групп и членов обязательна; обрезанная выдача не называется полным парком. В текущем контракте группы ограничены 200 members, проекция — 1000; authoritative значения читать из DTO/spec. [R5] In Stage 7, group managed Tasks by the Project binding returned by the Task reads. Keep chat placement and manager leases on `chat.organization`. `crates/eliot-core/src/api/task.rs:914`, `crates/eliot-core/src/api/task.rs:919` and `crates/eliot-core/src/api/discovery.rs:497`.
 
 **Attach to project** меняет расположение чата в интерфейсе. Оно не меняет execution scope, worktree и историю. **Continue in project** запускает предусмотренное daemon продолжение в рабочем контексте проекта/активного manager. В меню это разные команды с коротким пояснением; перенос строки drag-and-drop не должен тайно менять рабочую папку. [R5], [R7]
 
@@ -570,19 +570,18 @@ Task detail читает историю Attempt, квитанции источн
 
 ### 12.1. Страница Project
 
-Шапка: project name, короткий путь, Open folder, New task, More. Под ней одна компактная summary group: manager, состояние assignment/transfer, команда и capacity. Затем список задач; Worktrees, Coordination и Project settings доступны как разделы той же страницы. Не превращать overview в набор одинаковых больших KPI-карточек.
+Шапка: project name, короткий путь, Open folder, New task, More. Под ней одна компактная summary group: manager, состояние assignment/transfer и команда. Затем список задач; Worktrees, Coordination и Project settings доступны как разделы той же страницы. Не превращать overview в набор одинаковых больших KPI-карточек.
 
 | Область | Содержание |
 |---|---|
 | Tasks | Группы Active / Needs attention / Completed / Archived по реальным состояниям, search/filter и pagination. Название, состояние, model, workspace, last activity. |
 | Manager | Назначенный Agent, состояние, Open task; Claim/Assign/Launch/Release/Transfer только при допустимости. |
-| Capacity | Использовано/доступно с scope. Отличать общий лимит проекта, grant manager и текущую занятость. Значение 0 трактуется по полю API, не как универсальное Unlimited. |
 | Worktrees | Путь, branch/base, owner, состояние работы/cleanup; Open folder, Open task, maintenance flow. |
 | Who works where | Git paths и claims с источником/свежестью. Common workspace и unattributed changes обозначаются явно. |
 | Automations | Применимые rules/timers/assignments; переход в общий редактор с project filter. |
 | Policy | Краткая сводка проверок Task, доступа и публикации. Edit project settings открывает единственный редактор. |
 
-Для sidebar использовать `chat.organization`: он уже возвращает group headers, manager assignment, team totals/capacity и transfer; строки задач подгружаются страницами. Общая численность и загруженная часть различаются. Не выполнять `agent.get` для каждой строки ради счётчика и не опрашивать каждый Git worktree при раскрытии sidebar. `project.overview` существует для подробного чтения; его наличие не требует дублировать все сведения на главном экране. [R5], [C14]
+Для sidebar использовать `chat.organization`: он уже возвращает group headers, manager assignment, team totals и transfer; строки задач подгружаются страницами. Общая численность и загруженная часть различаются. Не выполнять `agent.get` для каждой строки ради счётчика и не опрашивать каждый Git worktree при раскрытии sidebar. `project.overview` существует для подробного чтения; его наличие не требует дублировать все сведения на главном экране. [R5], [C14]
 
 ### 12.2. Назначение и смена manager
 
@@ -662,7 +661,7 @@ Settings заменяет обычную навигацию на список к
 | Projects | Регистрации, paths, проверки Task, policy, permissions, publish/integrate configuration | Редактор задаёт команду и лимиты управляемой проверки. Обычные чаты не запускают проверку при правках или завершении хода. |
 | Worktrees & cleanup | Root/placement settings, retention по поддерживаемым полям, plan/apply, исключения и результат | Удаление проходит через backend plan, не файловые операции desktop. |
 | Attention | Существующие no-progress/no-code/children/turn/other thresholds и соответствующие enabled policies | Подпись содержит единицу, scope и смысл zero/default из схемы. |
-| Capacity внутри Project / Usage | Global/project/manager limits, reservations/priorities и применимые quotas по действующему владельцу поля | Отдельной Settings page сейчас нет; не создавать её ради дублирования. Не приравнивать capacity slots к provider token quota. |
+| Capacity в Usage | Занятость и резерв Account по данным маршрутизации | Не складывать слоты исполнения с квотой токенов провайдера. |
 | Accounts & proxies | Provider auth/status, Sign in; разрешённые endpoints/proxy configuration | Credentials обслуживает vendor/native flow. Secrets не выводятся в diagnostic copy. |
 | Cloud MCP | Remote owner connection/configuration и состояние | Не притворяется локальным Agent/PID. |
 | Daemon | Версия/связь, data directory, restart policy continue/hold, log level, chats folder, Stop Swarm | Stop/drain/force имеют разные последствия и результат. |

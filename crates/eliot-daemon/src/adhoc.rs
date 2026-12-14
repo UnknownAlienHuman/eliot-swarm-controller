@@ -284,10 +284,6 @@ pub(crate) fn adhoc_snapshot(
     );
     snapshot.insert("pass_env".to_owned(), json!(defaults.pass_env));
     snapshot.insert("scratch".to_owned(), json!(["target/", "node_modules/"]));
-    snapshot.insert(
-        "capacity_scopes".to_owned(),
-        json!([{"scope": format!("profile:{profile_name}")}]),
-    );
     Ok(Value::Object(snapshot))
 }
 

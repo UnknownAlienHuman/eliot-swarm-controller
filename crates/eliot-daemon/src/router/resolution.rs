@@ -273,7 +273,7 @@ impl Router {
             .await?;
         self.publish_locked(&change.events);
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         RpcReply::encode_internal(change.value, "custody resolution could not be encoded")
     }
 

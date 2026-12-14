@@ -554,8 +554,7 @@ Agent Goal records through `goal.get`.
 | `launch.enqueue` | Owner or Agent submits an explicit durable launch intent |
 | `launch.intent.get` | Read the exact intent and its current state |
 | `launch.queue` | Read one page of scoped interactive launch intents and their wait reasons |
-| `project.budget.set` | Current manager adjusts free budget or priority within the Owner's grant |
-| `project.overview` | Owner or Agent read of project teams with workspace Git status, token usage, queue, capacity and whole-fleet totals; a manager sees its own team in full and aggregates for other projects |
+| `project.overview` | Owner or Agent read of project teams with workspace Git status, token usage, queue and whole-fleet totals; a manager sees its own team in full and aggregates for other projects |
 | `triggers.get/edit/folder_intake` | Owner-only accepted trigger definition and firing-checkpoint read, revision-guarded replace, and manual folder-brief intake |
 | `profile.list` | owner-only sanitized configured-profile summaries with launch-time resolvability |
 | `harness.list/models/quota` | owner-only installed harness inventory with versions, per-harness read-only native catalogues and provider-supported quota readback; no model turn or inference |
@@ -661,9 +660,7 @@ reports its own snapshot watermark. A page contains at most 16 projects and
 may contain fewer when the detail reaches a page bound. CLI callers use
 `swarm project overview [--project ID] [--after CURSOR]`. See
 [project manager assignment](coordination.md#project-manager-assignment) for
-detail visibility and capacity semantics.
-`project.overview` and `chat.organization` read scope limits before their
-Store projections. Response encoding runs after the Store mutex is released.
+detail visibility. Response encoding runs after the Store mutex is released.
 
 ### Chat organization
 
@@ -705,8 +702,7 @@ verbatim prefix is dropped, `\` and `/` compare equal and ASCII case is
 folded; on other platforms case and a literal backslash stay significant.
 A registered group carries its header in the same read: the manager (with
 its managed worktree `branch`), the assignment, `needs_assignment`, and its
-exact team `totals` and project slot use (`capacity`), the numbers
-`project.overview` reports for it, so the desktop sidebar reads every header
+exact team `totals`, the numbers `project.overview` reports for it, so the desktop sidebar reads every header
 and total in one bounded read. For a vacant assignment, independent roots
 with current control or retained custody are candidates. When several
 compete, the group has `needs_assignment` and lists their IDs in
@@ -860,13 +856,11 @@ Errors include
 was signed out before any session or prompt was dispatched. Swarm records
 the failure and queues the [Owner sign-in](#owner-harness-sign-in).
 
-`capacity_unavailable` is a pre-effect rejection from a retained prior-generation
-reservation or a configured Eliot `max_live` scope, not a vendor quota or entitlement
-result. A capacity-rejected request is not admitted:
-there is no command row to read back, and the same ID may be submitted again once the
-scope frees. Once a command is admitted, its same-ID readback returns the retained result
-and never retries the native effect. Provider-hold methods are defined below;
-service-management APIs remain `unsupported` in this increment.
+`capacity_unavailable` reports a retained generation or an Account at its limit.
+A launch waiting for an Account slot has an intent and no command yet. Retry the
+original request with the same ID to read its current outcome. Once admitted,
+same-ID readback never repeats the native effect. Provider-hold methods are defined below.
+Service-management APIs remain `unsupported` in this increment.
 
 [`Error.code`](../../crates/eliot-core/src/lib.rs) is an open string, not a closed wire
 enum; plugin-specific codes may be preserved. Unfamiliar post-I/O error codes classify
@@ -1570,12 +1564,12 @@ the pending page. The queue reports the wait code, scope and actor who can
 change that scope. `project.overview` reports live harnesses, active turns, queued
 work and retained unknown reservations as distinct counts.
 
-An ordinary direct `launch` can reserve capacity immediately when there is
-no pending launch. Otherwise the [router](../../crates/eliot-daemon/src/router/launch_queue.rs)
-commits a durable intent under the original command ID. The response has
-`state=queued`, a `launch_intent` in `outcome`, and null Agent, generation and
-linked command. This also applies when routing or reservation reports
-`capacity_unavailable`. Use `swarm launch-queue ID` to inspect the wait.
+Ordinary direct launches and explicit `launch.enqueue` requests try admission
+immediately. Only a full Account creates a durable wait. The
+[router](../../crates/eliot-daemon/src/router/launch_queue.rs) retries those waits
+per Account. A deferred direct reply has `state=queued`, a `launch_intent` in
+`outcome`, and null Agent, generation and linked command. Use
+`swarm launch-queue ID` to inspect the wait.
 The CLI prints the intent unless `--wait` requests settlement. Desktop
 watches the same ID. A pending `child.run` returns `still_running` without
 an Agent and can be continued by ID.
@@ -1588,20 +1582,7 @@ to the command's method and prepared payload digest. The admitted view
 remains available through `launch.intent.get`. Exact submit replay uses the
 retained command and returns the normal command response. A rejected intent
 retains its reason and has no command. Explicit intents still allocate a
-separate command ID. Owner `--owner-override` bypasses ordering on the
-initial attempt. If routing or grouped admission finds no capacity, the
-[router](../../crates/eliot-daemon/src/router/command_admission.rs) queues
-the original request with the override intact. Explicit `launch.enqueue`
-still rejects `owner_override`.
-
-A manager uses `swarm project budget PROJECT --revision REV` with `--max-live`,
-`--priority`, `--pause` or `--resume` to apply an Owner-granted change to its current
-assignment. `--pause` is a strict pause of new work for integration capacity. While it
-holds, the assignment scope's effective limit is 0, so no new admission takes a slot,
-including queued launch intents and a slot a finished child frees. Running children
-continue. The pause lives in the same epoch-bound budget row, so a new manager or epoch
-never inherits it. Lifting it restores the delegated limit without an increase check,
-because a pause gives no capacity away.
+separate command ID, including when admitted immediately.
 
 `command.submit` uses `CommandSubmitRequest` (the Core `SubmitCommand` alias) and
 `CommandSubmitResponse` from the canonical mutation DTOs. `id` and `verb` are required;
@@ -1843,11 +1824,11 @@ its redacted text fits in full.
 A file that is missing, outside the workspace, not regular, binary (including NUL bytes) or larger than 8 MiB
 gets a `not delivered (reason)` line instead of being skipped. Delivery proves the text
 reached the input. A same-ID retry of an admitted request reuses its retained text.
-A queued launch freezes its required-source snapshot on the first arbitration attempt
+A queued launch freezes its required-source snapshot on the first admission attempt
 that materializes it. The retained intent stores each source's path, availability,
 original size and digest when available, redacted text size and a redacted UTF-8
 prefix of at most 64 KiB per source. A
-transactional first-writer update makes later arbitration attempts render the same
+transactional first-writer update makes later admission attempts render the same
 source version; after admission, the bounded snapshot is rendered into the input and
 removed from command arguments. The final source excerpt may be shorter to leave room
 for the primary instruction and frozen Owner rules.
@@ -1936,9 +1917,9 @@ verbatim. An approved
 same-harness profile can set its model and effort.
 An allow-listed different harness is an explicit Owner grant of that
 profile's own native policy and bindings; parent credential/native-store bindings
-are never copied across harnesses. Capacity scopes keep every non-profile scope
-of the parent with the same bounds alongside the child's own scopes; conflicting
-bounds reject. Control is narrowed or equal. New child worktrees use the ordinary
+are never copied across harnesses. Each child reserves a slot on the Account
+selected by its route. A parent and child using the same Account count against
+the same limit. Control is narrowed or equal. New child worktrees use the ordinary
 managed preparation, environment and cleanup path.
 See [coordination](coordination.md#claims-and-hierarchy).
 
@@ -2433,8 +2414,8 @@ prevents the clear. See the canonical
 their field list.
 
 A provider scope comes from the frozen explicitly selected account, otherwise the
-exact profile; a shared adopted proxy is only a capacity scope, never a provider
-hold scope. Eliot never guesses a vendor account. A held scope gates launch/send
+exact profile. A shared adopted proxy does not identify a provider account.
+A held scope gates launch/send
 before native I/O and is rechecked when queued work dispatches. Bounded maintenance removes a
 rate-limit/quota hold at or after its known `retry_after` and publishes the automatic
 lift. Launch with linked input and
@@ -2948,13 +2929,13 @@ on the route, and exposes the profile's unknown-quota policy.
 
 An automatic launch refused by the reserve or unknown-reading policy returns
 `quota_reserve` or `quota_unknown`. Role-routed refusals include the typed
-candidate skips in `Error.routing`. A queued launch or arbitrated assignment
+candidate skips in `Error.routing`. A queued launch or scheduled assignment
 can publish either code as its waiting reason before admission.
 
 `profile.list` (`ProfileListRequest`/`ProfileListResponse`, no params) returns the
 current `config.toml` revision, whether it parses, and per profile the name,
 harness, requested model/effort (absent = native default), permissions,
-approval policy (the resolved harness-native value: Codex `approval_policy`, Muse `approval`, Claude `permission_mode`; absent when the harness has no mapping or the profile does not resolve), control, proxy/account names, `max_live`, `child_profiles`, `launch_models`
+approval policy (the resolved harness-native value: Codex `approval_policy`, Muse `approval`, Claude `permission_mode`; absent when the harness has no mapping or the profile does not resolve), control, proxy/account names, `child_profiles`, `launch_models`
 and whether launch-time resolution succeeds now (`launchable`, else `error`).
 It reads no environment value, and a profile whose summary would carry a value
 known to the daemon's secret policy is omitted from the list; parse diagnostics
@@ -3870,7 +3851,7 @@ swarm cleanup apply-all [--scope all|project] [--project PROJECT] [--older-than 
 swarm cleanup status <ID>
 swarm artifact register <PATH> --kind build|data_dir|temp|other --purpose TEXT [--ttl DURATION]
 swarm artifact reconcile <ARTIFACT_ID> [--release-custody REASON]
-swarm launch [--profile P | --role R | --harness H] [--model M] [--effort E] [--auth INTEGRATION] [--access ask|auto|full] [--cmd PATH] --workspace PATH [--worktree [BRANCH] [--base REF]] [--parent AGENT] [--source PATH]... [--no-policy REASON] [--goal-json JSON_OBJECT] [PROMPT] [--queue] [--owner-override] [--wait] [--timeout-seconds N]
+swarm launch [--profile P | --role R | --harness H] [--model M] [--effort E] [--auth INTEGRATION] [--access ask|auto|full] [--cmd PATH] --workspace PATH [--worktree [BRANCH] [--base REF]] [--parent AGENT] [--source PATH]... [--no-policy REASON] [--goal-json JSON_OBJECT] [PROMPT] [--queue] [--wait] [--timeout-seconds N]
 swarm launch [--workspace PATH | --chat] [--parent AGENT] [--no-policy REASON] [--goal-json JSON_OBJECT] [PROMPT] [--queue] [--wait] [--timeout-seconds N]
 swarm settings read
 swarm settings save FILE [--dry-run]
@@ -3916,7 +3897,7 @@ swarm var set KEY [VALUE | --value-file PATH] [--as-json] [...] | var get ... | 
 swarm claim set GLOB [AGENT] [--note TEXT] [--ttl-secs N] | claim list [AGENT] [--project P] | claim release GLOB [AGENT]
 swarm project list | show ID | overview [--project P] [--after C]
 swarm project assignment get PROJECT | usage PROJECT [--epoch E] [--after A] | release PROJECT --epoch E
-swarm project budget PROJECT --revision REV [...] | transfer PROJECT --revision REV (begin|launch|commit|cancel) ...
+swarm project transfer PROJECT --revision REV (begin|launch|commit|cancel) ...
 swarm triggers get | edit FILE | --inline TOML --expected-rev REV | folder-intake TRIGGER --expected-rev REV [--include BRIEF]
 swarm discover --profile P [--harness H] [--scope S] [--after C] [--archived] [--limit N]
 swarm attach --profile P --harness H --scope S --ref R [--project LABEL]

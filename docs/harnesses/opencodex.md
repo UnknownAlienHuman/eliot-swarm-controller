@@ -49,7 +49,6 @@ signals the shared service. Managed service launch and service-management APIs r
 attach = "http://127.0.0.1:10300"
 health = "/readyz"
 base_url_for = { codex = "http://127.0.0.1:10300/v1" }
-max_live = 8
 # Optional; store only the environment-variable name, never its value.
 # api_key_env = "OPENCODEX_API_KEY"
 ```
@@ -64,13 +63,10 @@ requested collaboration mode, carrying the actual native readback effort in
 the replacement settings instead of clearing it), and the
 effective native readback is reported separately; Eliot never fabricates a
 `medium`/`xhigh` value for an omitted effort. The frozen snapshot
-captures the selected names, optional shared Core `RouteBinding`, and configured
-`CapacityScope` values. The canonical Core DTOs own their field catalog. `None` means
-unlimited; `max_live = 0` disables that configured scope. These local workload limits
-do not describe OpenCodex account entitlement or vendor quota, and neither does the
-ChatGPT account's `account/rateLimits/read`: `harness.quota` and routing report a
-proxied profile's quota `unknown` instead of the direct account's limits. Named native profiles may
-exercise profile/account caps; only an explicitly proxy-selected profile acquires a proxy route.
+captures the selected names and optional shared Core `RouteBinding`. The
+Account limit applies across routes. OpenCodex quota cannot be inferred from
+the direct ChatGPT account's `account/rateLimits/read`. For proxied profiles,
+`harness.quota` and routing report quota as `unknown`.
 
 ## Codex wiring and limits
 

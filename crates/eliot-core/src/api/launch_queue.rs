@@ -12,10 +12,7 @@ pub struct LaunchQueueRequest {
 impl LaunchQueueRequest {
     pub fn validate(&self) -> Result<()> {
         validate_mutation_id(&self.id)?;
-        if !self.args.is_object()
-            || self.args.get("assignment").is_some()
-            || self.args.get("owner_override").is_some()
-        {
+        if !self.args.is_object() || self.args.get("assignment").is_some() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "queue requires interactive launch arguments",
@@ -107,44 +104,4 @@ pub struct LaunchQueueView {
     /// Empty on Task-capable daemons. Kept for older launch queue readers.
     pub assignments: Vec<AssignmentWaitView>,
     pub next_after: Option<String>,
-}
-
-#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagerBudgetRequest {
-    pub id: String,
-    pub project: String,
-    pub expected_revision: i64,
-    pub max_live: Option<u64>,
-    pub priority: Option<u8>,
-    /// Strict pause of new admissions in the manager's assignment scope,
-    /// queued launch intents included; running children keep running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paused: Option<bool>,
-}
-
-impl ManagerBudgetRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_mutation_id(&self.id)?;
-        if self.project.is_empty()
-            || self.expected_revision <= 0
-            || (self.max_live.is_none() && self.priority.is_none() && self.paused.is_none())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "budget change requires project, assignment revision and a value",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagerBudgetView {
-    pub project: String,
-    /// The effective assignment limit; 0 while paused.
-    pub max_live: Option<u64>,
-    pub priority: u8,
-    #[serde(default)]
-    pub paused: bool,
 }

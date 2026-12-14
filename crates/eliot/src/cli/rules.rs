@@ -59,36 +59,6 @@ pub(crate) async fn run_project(
             let text = super::support::required_text(text)?;
             super::project_broadcast::run(project, text, &data_dir, json_output, id).await
         }
-        ProjectCommand::Budget {
-            project,
-            revision,
-            max_live,
-            priority,
-            pause,
-            resume,
-        } => {
-            let request = eliot_core::api::ManagerBudgetRequest {
-                id: mutation_id(id)?,
-                project,
-                expected_revision: revision,
-                max_live,
-                priority,
-                paused: (pause || resume).then_some(pause),
-            };
-            request.validate().map_err(Failure::for_mutation)?;
-            let reply: eliot_core::api::ManagerBudgetView =
-                crate::cli::support::call_typed(&data_dir, "project.budget.set", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            if reply.project != request.project {
-                return Err(Failure::new(
-                    4,
-                    "project.budget.set response project differs",
-                ));
-            }
-            print_value(&json!(reply), json_output);
-            Ok(0)
-        }
         ProjectCommand::List => {
             let response = eliot_client::client_call(&data_dir, "project.list", json!({}))
                 .await

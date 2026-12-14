@@ -575,7 +575,7 @@ pub(crate) fn read_snapshot(
         }
         if matches!(
             section,
-            SettingsSection::Profiles | SettingsSection::Accounts
+            SettingsSection::Profiles | SettingsSection::Accounts | SettingsSection::Proxies
         ) {
             strip_retired_capacity(&mut value);
         }
@@ -1277,7 +1277,7 @@ fn replacements(
         let value = merged_rules.as_ref().unwrap_or(value);
         if matches!(
             section,
-            SettingsSection::Profiles | SettingsSection::Accounts
+            SettingsSection::Profiles | SettingsSection::Accounts | SettingsSection::Proxies
         ) && value.as_object().is_some_and(|entries| {
             entries.values().any(|entry| {
                 entry.get("max_live").is_some()
@@ -1287,7 +1287,7 @@ fn replacements(
         }) {
             return Err(core::Error::new(
                 ErrorCode::Invalid,
-                "account capacity is configured by routes.edit; remove the retired profile or account limits",
+                "account capacity is configured by routes.edit; remove retired limits from settings",
             ));
         }
         if *section == SettingsSection::OwnerRules
@@ -1523,12 +1523,6 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
         route.validate().map_err(|_| {
             core::Error::new(ErrorCode::ProfileError, "invalid adopted proxy route")
         })?;
-        core::CapacityScope {
-            scope: format!("proxy:{name}"),
-            max_live: proxy.max_live,
-        }
-        .validate()
-        .map_err(|_| core::Error::new(ErrorCode::ProfileError, "invalid proxy capacity"))?;
         if proxy
             .api_key_env
             .as_deref()

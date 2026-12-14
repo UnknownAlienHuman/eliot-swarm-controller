@@ -45,7 +45,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         RpcReply::encode_internal(change.value, "provider correction could not be encoded")
     }
 

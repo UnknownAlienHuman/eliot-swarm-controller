@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = PUBLICATION_REGISTRATION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = ACCOUNT_ADMISSION_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -103,6 +103,7 @@ const WORKSPACE_VERSION: i64 = 210;
 const PUBLICATION_GATE_VERSION: i64 = 211;
 const LEGACY_PROJECT_CHECK_EVIDENCE_VERSION: i64 = 212;
 const PUBLICATION_REGISTRATION_VERSION: i64 = 213;
+const ACCOUNT_ADMISSION_VERSION: i64 = 214;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -577,6 +578,13 @@ impl Store {
         migrate!(PUBLICATION_REGISTRATION_VERSION =>
             "ALTER TABLE project_registrations ADD COLUMN publication_since INTEGER
                  CHECK (publication_since BETWEEN 1 AND revision);",
+        );
+        // Earlier releases stored project rotation and manager limits separately
+        // from launch intents and their receipts. Preserve every pending launch.
+        migrate!(ACCOUNT_ADMISSION_VERSION =>
+            "DROP INDEX IF EXISTS launch_intents_fifo;
+             DROP TABLE IF EXISTS arbitration_cursor;
+             DROP TABLE IF EXISTS manager_budgets;",
         );
         Ok(())
     }
@@ -2019,18 +2027,6 @@ impl Store {
                      reason TEXT NOT NULL,
                      route TEXT
                  );
-                 CREATE TABLE arbitration_cursor (
-                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                     project TEXT NOT NULL
-                 );
-                 CREATE TABLE manager_budgets (
-                     project TEXT PRIMARY KEY,
-                     manager INTEGER NOT NULL,
-                     generation INTEGER NOT NULL,
-                     epoch INTEGER NOT NULL,
-                     max_live INTEGER,
-                     priority INTEGER NOT NULL
-                 );
                 INSERT INTO schema_migrations(version) VALUES (62);",
             ),
             // The sidebar's recent order reads one activity key the Store
@@ -2126,13 +2122,8 @@ impl Store {
                      WHERE state = 'exited' AND role = 'child';
                  INSERT INTO schema_migrations(version) VALUES (68);",
             ),
-            // A manager's strict pause of new admissions, bound to its epoch
-            // through the same row as its delegated limit.
-            (
-                69,
-                "ALTER TABLE manager_budgets ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
-                 INSERT INTO schema_migrations(version) VALUES (69);",
-            ),
+            // Keep the receipt sequence intact after retiring the budget table.
+            (69, "INSERT INTO schema_migrations(version) VALUES (69);"),
             // The code that skipped or rejected a timer's last scheduled
             // slot; NULL once a slot admits its action.
             (

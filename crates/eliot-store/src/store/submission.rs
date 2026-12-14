@@ -106,7 +106,6 @@ impl Store {
         let SubmissionContext {
             remote,
             owner_process,
-            direct_launch,
             restart_send,
             ..
         } = context;
@@ -114,10 +113,7 @@ impl Store {
             context.validate(principal)?;
         }
         self.ensure_writer_healthy()?;
-        let mut submission = request.into();
-        if direct_launch.is_some() {
-            submission.request.args["admission_mode"] = json!("arbitrated_direct");
-        }
+        let submission = request.into();
         let result = (|| {
             let tx = self
                 .connection
@@ -126,24 +122,15 @@ impl Store {
             let admission = Self::submit_one_command_tx(
                 &tx,
                 self.hierarchy_limits,
-                self.capacity_policy.as_deref(),
                 self.remote_manager_policy.as_deref(),
                 principal,
                 submission,
                 preparation,
                 remote,
                 owner_process,
-                direct_launch,
                 restart_send,
                 now,
             )?;
-            // Immediate direct admission owns this transaction. Deferred
-            // launches rotate in settle_intent, together with their receipt.
-            if admission.is_new
-                && let Some(pass) = direct_launch
-            {
-                launch_queue::advance_cursor(&tx, pass.project)?;
-            }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(admission)
         })();
@@ -178,7 +165,6 @@ impl Store {
                 remote: item.remote.as_ref(),
                 owner_process: item.owner_process.as_ref(),
                 owner_automation: item.owner_automation,
-                direct_launch: None,
                 direct_command_rpc: item.direct_command_rpc,
                 restart_send: item.restart_send.as_deref(),
             };
@@ -210,14 +196,12 @@ impl Store {
                 let outcome = Self::submit_one_command_tx(
                     &tx,
                     self.hierarchy_limits,
-                    self.capacity_policy.as_deref(),
                     self.remote_manager_policy.as_deref(),
                     &item.principal,
                     item.submission,
                     item.workspace,
                     item.remote.as_ref(),
                     item.owner_process.as_ref(),
-                    None,
                     item.restart_send.as_deref(),
                     now,
                 );
@@ -267,20 +251,15 @@ impl Store {
     pub(crate) fn submit_one_command_tx(
         tx: &Transaction<'_>,
         hierarchy_limits: core::api::HierarchyLimits,
-        capacity_policy: Option<&capacity::PolicyLoader>,
         remote_manager_policy: Option<&remote_managers::PolicyLoader>,
         principal: &str,
         submission: CommandSubmission,
         preparation: Option<WorkspacePreparationInput>,
         remote: Option<&core::RemoteCallContext>,
         owner_process: Option<&OwnerProcess>,
-        direct_launch: Option<DirectLaunchArbitration<'_>>,
         restart_send: Option<&str>,
         now: i64,
     ) -> Result<Admission> {
-        if let Some(pass) = direct_launch {
-            launch_queue::check_arbitrated_project(tx, pass.project)?;
-        }
         if restart_send.is_some() {
             restart_queue::validate_new_send(submission.request())?;
         }
@@ -308,35 +287,10 @@ impl Store {
             preparation,
             now,
             hierarchy_limits,
-            capacity_policy,
         )?;
         if admission.is_new {
             if let Some(restart_id) = restart_send {
                 restart_queue::park_new(tx, restart_id, &admission.command.id)?;
-            }
-            if let Some(pass) = direct_launch {
-                let admitted_project = admission
-                    .command
-                    .target
-                    .as_deref()
-                    .map(parse_agent_id)
-                    .transpose()?
-                    .map(|agent| load_agent_by_num(tx, agent))
-                    .transpose()?
-                    .flatten()
-                    .map(|agent| agent.project);
-                if admitted_project.as_deref() != Some(pass.project) {
-                    return Err(Error::new(
-                        ErrorCode::BadState,
-                        "direct launch project identity changed during arbitration",
-                    ));
-                }
-                capacity::reject_if_uses_blocked_scope_tx(
-                    tx,
-                    admission.command.target.as_deref(),
-                    capacity_policy,
-                    pass.blocked_scopes,
-                )?;
             }
             if let Some((remote, rowid)) = remote.zip(previous_command_rowid) {
                 annotate_remote_submission(tx, &mut admission, remote, rowid)?;
@@ -525,7 +479,6 @@ impl Store {
             self.startup_recovery.map(|startup| startup.through),
             now,
             self.hierarchy_limits,
-            self.capacity_policy.as_deref(),
         )?;
         if admission.is_new
             && let (Some(agent), Some(generation)) = (
@@ -656,8 +609,7 @@ pub struct OwnerProcess {
 
 /// One already-preflighted command submission queued for grouped admission,
 /// with owned provenance so it can wait for the writer across awaits.
-/// Grouped items are never arbitrated launches: arbitration keeps its own
-/// single admission through the launch worker.
+/// Grouped items retain their independent idempotency outcome.
 pub struct CommandSubmitGroupItem {
     pub principal: String,
     pub submission: CommandSubmission,
@@ -675,17 +627,10 @@ pub struct SubmissionContext<'a> {
     pub owner_process: Option<&'a OwnerProcess>,
     /// Internal admission provenance for a deferred launch.
     pub owner_automation: bool,
-    pub direct_launch: Option<DirectLaunchArbitration<'a>>,
     /// Admission came through the authenticated command submission RPC.
     pub direct_command_rpc: bool,
     /// The Router's live lossless preparation, selected under the Store lock.
     pub restart_send: Option<&'a str>,
-}
-
-#[derive(Clone, Copy)]
-pub struct DirectLaunchArbitration<'a> {
-    pub project: &'a str,
-    pub blocked_scopes: &'a std::collections::HashSet<String>,
 }
 
 /// A durable envelope with any local event already decoded at preflight.
@@ -698,6 +643,7 @@ pub struct CommandSubmission {
     pub(crate) event: Option<core::api::UserEventCommand>,
     pub(crate) continuation_text: Option<String>,
     pub(crate) launch_owner_rules: Option<OwnerRulesSnapshot>,
+    pub(crate) disk_available: Option<u64>,
 }
 
 impl CommandSubmission {
@@ -716,6 +662,7 @@ impl CommandSubmission {
             notice: None,
             continuation_text: None,
             launch_owner_rules: None,
+            disk_available: None,
         })
     }
 
@@ -734,11 +681,17 @@ impl CommandSubmission {
             continuation_text: Some(text),
             notice: None,
             launch_owner_rules: None,
+            disk_available: None,
         })
     }
 
-    pub fn with_launch_owner_rules(mut self, snapshot: Option<OwnerRulesSnapshot>) -> Self {
+    pub fn with_launch_inputs(
+        mut self,
+        snapshot: Option<OwnerRulesSnapshot>,
+        disk_available: Option<u64>,
+    ) -> Self {
         self.launch_owner_rules = snapshot;
+        self.disk_available = disk_available;
         self
     }
 
@@ -760,6 +713,7 @@ impl From<SubmitCommand> for CommandSubmission {
             notice: None,
             continuation_text: None,
             launch_owner_rules: None,
+            disk_available: None,
         }
     }
 }

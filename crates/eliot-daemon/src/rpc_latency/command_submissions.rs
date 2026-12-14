@@ -384,7 +384,6 @@ impl StoreLock {
                 remote: pending.item.remote.as_ref(),
                 owner_process: pending.item.owner_process.as_ref(),
                 owner_automation: pending.item.owner_automation,
-                direct_launch: None,
                 direct_command_rpc: pending.item.direct_command_rpc,
                 restart_send: None,
             };

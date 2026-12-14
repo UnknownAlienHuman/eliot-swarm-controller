@@ -278,7 +278,6 @@ pub struct Store {
     pub(crate) retention_attention_advisory_cursor: Option<(i64, i64)>,
     pub(crate) hierarchy_limits: core::api::HierarchyLimits,
     pub(crate) startup_recovery: Option<capacity::StartupRecovery>,
-    pub(crate) capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
     pub(crate) remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     pub(crate) remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
     /// Armed only for one synchronous remote manager mutation.
@@ -354,7 +353,6 @@ impl Store {
             retention_attention_advisory_cursor: None,
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
-            capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
             delegated_task_fence: None,
@@ -463,7 +461,6 @@ impl Store {
             git_observed_at: BTreeMap::new(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
-            capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
             delegated_task_fence: None,
@@ -473,13 +470,10 @@ impl Store {
             .connection
             .execute_batch(cleanup::PENDING_CLEANUP_INDEX)
             .map_err(sql_error!())?;
-        // The project-only index orders peers by rowid for FIFO head reads.
-        // The older (project, id) index orders by caller-supplied ID instead.
         store
             .connection
             .execute_batch(
-                "CREATE INDEX IF NOT EXISTS launch_intents_fifo ON launch_intents(project);
-             CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
+                "CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
                  WHERE method='var.set.pending';
              CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
                  WHERE length(id)=26 AND id<>upper(id);
@@ -550,14 +544,5 @@ impl Store {
             ));
         }
         Ok(())
-    }
-
-    /// Install the daemon-owned policy reader. The Store calls it only for a
-    /// fresh start, while holding the same writer transaction that reserves it.
-    pub fn set_capacity_policy(
-        &mut self,
-        load: impl Fn() -> Result<core::api::ScopeLimits> + Send + Sync + 'static,
-    ) {
-        self.capacity_policy = Some(std::sync::Arc::new(load));
     }
 }

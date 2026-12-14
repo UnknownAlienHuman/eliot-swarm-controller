@@ -172,7 +172,7 @@ impl Router {
         durability?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         task_reply(change.value)
     }
 
@@ -279,7 +279,7 @@ impl Router {
         durability?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         task_reply(change.value)
     }
 
@@ -441,7 +441,7 @@ impl Router {
             &selection,
             principal,
         )?;
-        if ["auth", "access", "cmd", "owner_override"]
+        if ["auth", "access", "cmd"]
             .iter()
             .any(|key| launch.args.get(key).is_some())
             || selection.effort.is_some()

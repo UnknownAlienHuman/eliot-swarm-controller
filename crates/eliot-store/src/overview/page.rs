@@ -64,11 +64,6 @@ impl Cursor {
 
 struct PageBudget(usize);
 
-struct OverviewLimits<'a> {
-    capacity: &'a ScopeLimits,
-    usage_agents: i64,
-}
-
 impl PageBudget {
     fn take(&mut self, item: &impl serde::Serialize) -> Result<bool> {
         let bytes = encode_json(item)?.len() + 1;
@@ -83,7 +78,6 @@ impl PageBudget {
 impl Store {
     pub fn project_overview(
         &self,
-        limits: &ScopeLimits,
         request: &ProjectOverviewRequest,
         principal: &str,
         project_only: bool,
@@ -114,7 +108,7 @@ impl Store {
                 format!("project {project} was not found"),
             ));
         }
-        let (fleet, coverage) = read_fleet(db, limits, fleet_project)?;
+        let (fleet, coverage) = read_fleet(db, fleet_project)?;
         let event_watermark = if project_only {
             0
         } else {
@@ -147,10 +141,7 @@ impl Store {
                     db,
                     filter,
                     &access,
-                    &OverviewLimits {
-                        capacity: limits,
-                        usage_agents: self.hierarchy_limits.max_selector_targets,
-                    },
+                    self.hierarchy_limits.max_selector_targets,
                     cursor,
                     &mut budget,
                     &mut response.projects,
@@ -175,7 +166,7 @@ fn page_projects(
     conn: &Connection,
     filter: Option<&str>,
     access: &DetailAccess,
-    limits: &OverviewLimits<'_>,
+    usage_agents: i64,
     cursor: Option<Cursor>,
     budget: &mut PageBudget,
     page: &mut Vec<ProjectOverviewEntry>,
@@ -185,7 +176,7 @@ fn page_projects(
         Some(Cursor::Team { project, offsets }) => {
             if !list_overview_projects(conn, Some(project), None)?.is_empty()
                 && let Some(cursor) =
-                    page_team(conn, project, limits, access, *offsets, budget, page)?
+                    page_team(conn, project, usage_agents, access, *offsets, budget, page)?
             {
                 return Ok(Some(cursor));
             }
@@ -203,7 +194,7 @@ fn page_projects(
         if let Some(cursor) = page_team(
             conn,
             &project,
-            limits,
+            usage_agents,
             access,
             TeamOffsets::START,
             budget,
@@ -218,7 +209,7 @@ fn page_projects(
 fn page_team(
     conn: &Connection,
     project: &str,
-    limits: &OverviewLimits<'_>,
+    usage_agents: i64,
     access: &DetailAccess,
     offsets: TeamOffsets,
     budget: &mut PageBudget,
@@ -227,8 +218,7 @@ fn page_team(
     let mut team = project_team(
         conn,
         project,
-        limits.capacity,
-        limits.usage_agents,
+        usage_agents,
         access,
         offsets.workers,
         offsets.workspaces,

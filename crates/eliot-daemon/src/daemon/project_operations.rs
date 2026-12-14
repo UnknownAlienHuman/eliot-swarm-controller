@@ -1,12 +1,6 @@
-use crate::{
-    bus::Bus,
-    logging,
-    project_registration::resolve_registrations,
-    router::{Router, launch_queue::LaunchArbitrationAttempt},
-};
+use crate::{bus::Bus, logging, project_registration::resolve_registrations, router::Router};
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -17,8 +11,6 @@ use tokio::{
 };
 
 const PROJECT_OPERATIONS_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_ARBITRATION_RETRIES: usize = 8;
-const PRIORITY_WAIT_LIMIT_MS: i64 = 30_000;
 
 pub(super) async fn run_project_operations(
     router: Router,
@@ -28,8 +20,7 @@ pub(super) async fn run_project_operations(
 ) -> Result<()> {
     let policy = router.secret_policy_snapshot();
     let mut events = bus.subscribe();
-    let mut arbitration = router.launch_arbitration_receiver();
-    let mut progress = router.progress_receiver();
+    let mut launches = router.launch_wake_receiver();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
     reconcile.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut cleanup_task: Option<JoinHandle<Option<String>>> = None;
@@ -57,7 +48,7 @@ pub(super) async fn run_project_operations(
             break Ok(());
         }
 
-        let mut arbitration_requested = false;
+        let mut drain_requested = false;
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -65,7 +56,7 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
-                arbitration_requested = true;
+                drain_requested = true;
                 reconcile_project_configuration(
                     &router,
                     &data_root,
@@ -85,22 +76,16 @@ pub(super) async fn run_project_operations(
                     cleanup_requested = true;
                 }
             }
-            changed = arbitration.changed() => {
+            changed = launches.changed() => {
                 if changed.is_err() {
-                    break Err(Error::new(ErrorCode::Unavailable, "launch arbitration signal is closed"));
+                    break Err(Error::new(ErrorCode::Unavailable, "launch wake signal is closed"));
                 }
-                arbitration_requested = true;
-            }
-            changed = progress.changed() => {
-                if changed.is_err() {
-                    break Err(Error::new(ErrorCode::Unavailable, "project progress signal is closed"));
-                }
-                arbitration_requested = true;
+                drain_requested = true;
             }
             received = events.recv() => match received {
                 Ok(event) => {
                     if matches!(event.kind.as_str(), "capacity.released" | "provider.hold_cleared" | "project.transferred") {
-                        arbitration_requested = true;
+                        drain_requested = true;
                     }
                     bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
@@ -150,18 +135,8 @@ pub(super) async fn run_project_operations(
             }
         }
 
-        if arbitration_requested {
-            match arbitrate_project_launches(&router).await {
-                Ok(()) => {}
-                Err(error) => {
-                    logging::record(
-                        &policy,
-                        "daemon.launch_arbitration_failed",
-                        &[],
-                        Some(&error),
-                    );
-                }
-            }
+        if drain_requested && let Err(error) = router.drain_launch_accounts().await {
+            logging::record(&policy, "daemon.launch_drain_failed", &[], Some(&error));
         }
 
         if cleanup_enabled && cleanup_requested && cleanup_task.is_none() {
@@ -259,87 +234,6 @@ fn report_project_configuration_error(
         );
         *last_error = Some(message);
     }
-}
-
-async fn arbitrate_project_launches(router: &Router) -> Result<()> {
-    use futures_util::{StreamExt, stream::FuturesOrdered};
-    let prepare = |project: String, through| async move {
-        let Some((intent, request)) = router.pending_launch(&project, through).await? else {
-            return Ok::<_, Error>(None);
-        };
-        let prepared = router.prepare_launch_intent(&intent, request).await;
-        Ok(Some((intent, prepared, through)))
-    };
-    for _ in 0..MAX_ARBITRATION_RETRIES {
-        let (cursor, priorities, mut projects) = router.launch_arbitration().await?;
-        let now = crate::common::now_ms();
-        projects.sort_by_cached_key(|(project, ready_at, _)| {
-            arbitration_order(project, *ready_at, now, cursor.as_deref(), &priorities)
-        });
-        let mut blocked_scopes = HashSet::new();
-        let mut retry_pass = false;
-        // Prepare independent project heads concurrently. Only reservation
-        // and cursor advancement must observe the fair project order.
-        let mut ready: FuturesOrdered<_> = projects
-            .into_iter()
-            .map(|(project, _, through)| prepare(project, through))
-            .collect();
-        while let Some(result) = ready.next().await {
-            let Some((intent, prepared, through)) = result? else {
-                continue;
-            };
-            if intent.view.reason.as_ref().is_some_and(|reason| {
-                intent.route.is_some()
-                    && reason.code == "capacity_unavailable"
-                    && blocked_scopes.contains(&reason.scope)
-            }) {
-                continue;
-            }
-            match router
-                .try_launch_intent_in_pass(&intent, prepared, &blocked_scopes)
-                .await?
-            {
-                LaunchArbitrationAttempt::CapacityWait(scope) => {
-                    blocked_scopes.insert(scope);
-                }
-                LaunchArbitrationAttempt::RetryPass => {
-                    retry_pass = true;
-                    break;
-                }
-                LaunchArbitrationAttempt::Admitted | LaunchArbitrationAttempt::Rejected => {
-                    ready.push_back(prepare(intent.view.project, through));
-                }
-                LaunchArbitrationAttempt::Other => {}
-            }
-        }
-        if !retry_pass {
-            return Ok(());
-        }
-    }
-    router.signal_launch_arbitration();
-    Ok(())
-}
-
-fn arbitration_order(
-    project: &str,
-    ready_at: i64,
-    now: i64,
-    cursor: Option<&str>,
-    priorities: &std::collections::HashMap<String, u8>,
-) -> (bool, std::cmp::Reverse<u8>, bool, String) {
-    let protected = priorities.values().any(|&priority| priority > 0)
-        && now.saturating_sub(ready_at) >= PRIORITY_WAIT_LIMIT_MS;
-    let priority = if protected {
-        0
-    } else {
-        priorities.get(project).copied().unwrap_or(0)
-    };
-    (
-        !protected,
-        std::cmp::Reverse(priority),
-        cursor.is_some_and(|cursor| project <= cursor),
-        project.to_owned(),
-    )
 }
 
 fn load_cleanup_enabled(

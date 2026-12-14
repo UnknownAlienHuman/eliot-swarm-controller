@@ -113,7 +113,7 @@ impl Router {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut events = bus.subscribe();
-        let mut configuration = self.launch_arbitration_receiver();
+        let mut configuration = self.launch_wake_receiver();
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
         let mut recoveries = self.recover_task_starts(&mut queue).await?;

@@ -1981,15 +1981,8 @@ impl Store {
             stop.target = Some(source.id.clone());
             stop.expected_generation = Some(source.generation);
             stop.args = json!({"force": true});
-            let admitted = admission::submit_tx(
-                &tx,
-                "owner",
-                stop,
-                None,
-                now,
-                self.hierarchy_limits,
-                self.capacity_policy.as_deref(),
-            )?;
+            let admitted =
+                admission::submit_tx(&tx, "owner", stop, None, now, self.hierarchy_limits)?;
             record_switch_source_stop(&tx, &source_stop_command, id).map_err(sql_error!())?;
             link_switch_source_stop(&tx, id, &source_stop_command).map_err(sql_error!())?;
             events.extend(admitted.events);
@@ -2443,7 +2436,6 @@ impl Store {
                 preparation,
                 now,
                 self.hierarchy_limits,
-                self.capacity_policy.as_deref(),
                 before_stop.then_some((source_num, agent.generation)),
             )?;
             let target_num =
@@ -2886,7 +2878,6 @@ impl Store {
                                 None,
                                 now,
                                 self.hierarchy_limits,
-                                self.capacity_policy.as_deref(),
                             )?;
                             link_switch_disposal(&tx, id, &admitted.command.id)
                                 .map_err(sql_error!())?;

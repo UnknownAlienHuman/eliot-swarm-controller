@@ -119,7 +119,6 @@ impl Store {
                     None,
                     now,
                     self.hierarchy_limits,
-                    self.capacity_policy.as_deref(),
                 )?;
                 recipients.push(ProjectBroadcastRecipient {
                     agent: agent.id,

@@ -842,7 +842,7 @@ pub fn waits(
                 .filter(|intent| intent.state == LaunchIntentState::Queued && here(&intent.project))
                 .map(|intent| match &intent.reason {
                     Some(reason) => format!("Queued launch: {}", wait_reason_words(reason)),
-                    None => "Queued launch: waiting for its turn".to_owned(),
+                    None => "Queued launch: waiting for an Account slot".to_owned(),
                 })
                 .collect::<Vec<_>>()
         })
@@ -870,7 +870,7 @@ pub fn waits(
                 Some(reason) => {
                     format!("Queued launch {}: {}", intent.id, wait_reason_words(reason))
                 }
-                None => format!("Queued launch {}: waiting for its turn", intent.id),
+                None => format!("Queued launch {}: waiting for an Account slot", intent.id),
             }),
     );
     lines
@@ -882,11 +882,8 @@ pub fn wait_reason_words(reason: &LaunchWaitReason) -> String {
     let capacity = reason.code == "capacity_unavailable";
     let what = match reason.code.as_str() {
         "capacity_unavailable" => match reason.scope.split_once(':') {
-            Some(("global", _)) => "Swarm capacity is full".to_owned(),
-            Some(("project", _)) => "the project budget is full".to_owned(),
-            Some(("manager_assignment", _)) => "the manager budget is full".to_owned(),
-            Some((kind, name)) => format!("{kind} {name} is at its limit"),
-            None => "launch capacity is full".to_owned(),
+            Some(("account", account)) => format!("Account {account} capacity is full"),
+            _ => "launch capacity is full".to_owned(),
         },
         "provider_held" => format!("{} is on hold at the provider", reason.scope),
         "transfer_in_progress" => "a project transfer is in progress".to_owned(),
@@ -896,9 +893,6 @@ pub fn wait_reason_words(reason: &LaunchWaitReason) -> String {
     let what_changes = if capacity { "the limit" } else { "this" };
     let who = match reason.changed_by.as_str() {
         "owner" => format!("the Owner can change {what_changes}"),
-        "owner_or_delegated_manager" => {
-            format!("the Owner or the project manager can change {what_changes}")
-        }
         "caller" => "change the request and queue it again".to_owned(),
         other => format!("{} can change {what_changes}", other.replace('_', " ")),
     };

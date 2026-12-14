@@ -26,7 +26,7 @@ mod hierarchy;
 mod inference;
 mod insertion_facts;
 mod instructions;
-pub(crate) mod launch_queue;
+mod launch_queue;
 mod launch_refusal;
 mod loss_recovery;
 mod observations;

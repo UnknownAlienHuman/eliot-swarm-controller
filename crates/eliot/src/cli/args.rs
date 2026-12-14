@@ -707,9 +707,6 @@ pub(crate) struct LaunchArgs {
     /// Enqueue durable launch intent and return its receipt immediately.
     #[arg(long, conflicts_with = "wait")]
     pub(crate) queue: bool,
-    /// Explicitly mark a direct Owner launch outside fair arbitration.
-    #[arg(long, conflicts_with = "queue")]
-    pub(crate) owner_override: bool,
     #[arg(long)]
     pub(crate) wait: bool,
     #[arg(long, default_value_t = DEFAULT_WAIT_SECONDS, value_name = "SECONDS")]
@@ -2265,23 +2262,6 @@ pub(crate) enum ProjectCommand {
         text: Option<String>,
         #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
         text_file: Option<PathBuf>,
-    },
-    /// Change unused manager capacity or priority within the Owner grant.
-    Budget {
-        project: String,
-        #[arg(long)]
-        revision: i64,
-        #[arg(long)]
-        max_live: Option<u64>,
-        #[arg(long)]
-        priority: Option<u8>,
-        /// Pause new admissions in the assignment scope (queued intents
-        /// included); running children keep running.
-        #[arg(long, conflicts_with = "resume")]
-        pause: bool,
-        /// Lift the pause.
-        #[arg(long)]
-        resume: bool,
     },
     /// Transfer an assignment to another manager.
     Transfer(ProjectTransferArgs),

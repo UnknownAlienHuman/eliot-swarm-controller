@@ -400,7 +400,7 @@ impl Router {
             self.inner.catalog_refresh.notify_one();
         }
         if resolved {
-            self.signal_launch_arbitration();
+            self.signal_launch_wake();
         }
         Ok(RpcReply::encode(response).expect("serializable auth response"))
     }

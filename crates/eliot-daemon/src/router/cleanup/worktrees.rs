@@ -435,6 +435,7 @@ impl Router {
                         request,
                         workspace: None,
                         owner_rules: None,
+                        disk_available: None,
                     },
                     SubmissionContext::default(),
                 ) {
@@ -683,6 +684,7 @@ impl Router {
                         request,
                         workspace: None,
                         owner_rules: None,
+                        disk_available: None,
                     },
                     SubmissionContext::default(),
                 )?

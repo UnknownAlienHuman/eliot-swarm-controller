@@ -305,7 +305,6 @@ pub(crate) async fn run_launch(
         no_policy,
         goal_json,
         queue,
-        owner_override,
         wait,
         timeout_seconds,
     }: LaunchArgs,
@@ -415,7 +414,6 @@ pub(crate) async fn run_launch(
         sources,
         goal,
         no_policy,
-        owner_override: owner_override.then_some(true),
         ..Default::default()
     });
     if !chat && args.get("parent").is_none() {

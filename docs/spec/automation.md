@@ -574,7 +574,7 @@ as a floor. A name at or below that floor requires explicit Owner inclusion with
 Explicit inclusion uses the same readiness and deduplication checks. Names
 above the floor can arrive in any order. New queues have no legacy floor.
 
-### Legacy assignment timers and launch arbitration
+### Legacy assignment timers and Account waits
 
 A capacity, provider, workspace or transfer wait keeps the due slot. Timer and
 rule-list readback report the current wait code in `last_outcome` while the
@@ -610,31 +610,15 @@ Manual timer runs use the same readiness and admission checks. Store serializes
 simultaneous firings using the unique assignment key and filename.
 The ordinary command ID remains the timer child ID, preserving exact same-ID replay.
 
-The existing Owner timer worker arbitrates due assignments and explicit interactive
-launch intents. It uses the oldest eligible due timer or enqueued intent within each
-project. A timer with an open action keeps its due slot and yields to other work in
-its project until the action settles. Ties between
-assignment timers use their rule IDs. An interactive intent wins an exact timestamp
-tie with a timer. Ready, unadmitted briefs within an assignment are considered in
-filename order. A head waiting on
-capacity, a provider, a workspace or transfer keeps its position within its project
-and other projects still get a chance.
-
-After choosing a project, routing selects an eligible installed candidate using
-the [routing policy](configuration.md#routing-policy-s3). Waiting automatic role
-launches re-evaluate candidate capacity and provider holds on every visit. They
-also evaluate quota reserve and unknown readback when configured. An explicit
-profile keeps its model, account and route binding. The
-manager's Owner-granted priority orders fresh heads from highest to lowest. Within
-each priority tier, projects rotate after the last successful admission. At 30 seconds
-of waiting, heads take precedence in a single project rotation, so repeated priority
-changes cannot keep overtaking them. Store checks admission history,
-all applicable capacity bounds and provider holds in the normal launch transaction.
-A full scope keeps the due slot available for the next arbitration pass. Capacity waits
-re-arbitrate on committed `capacity.released` (not on `stop` acceptance), and a
-`capacity_unavailable` probe neither advances the rotation cursor nor lets a later
-project in the same pass claim a slot on the blocked shared scope ahead of the waiting
-project. An already-dispatched or unknown command retains its reservation until verified closure.
+Routing selects an eligible installed candidate using the
+[routing policy](configuration.md#routing-policy-s3). Waiting automatic role launches
+re-evaluate candidate capacity and provider holds. They also evaluate quota reserve
+and unknown readback when configured. An explicit profile keeps its model, account
+and route binding. Store checks admission history, Account
+capacity, disk and provider holds in the launch transaction. Only a full Account
+creates a launch intent. Each Account retries its waits independently when
+capacity is released. An already-dispatched or unknown command retains its
+reservation until verified closure.
 
 A completed Codex turn can carry the typed `provider_response_withheld_fact`, whose
 optional `reset_at` is an absolute Unix timestamp in milliseconds supplied and
@@ -721,11 +705,8 @@ Managed project automation uses the existing timer, routing and command path.
 Project-owned rules keep their registered policy. Manager-directed work must
 carry the current [assignment](coordination.md#project-manager-assignment) binding
 through admission and dispatch, including queued launch. An epoch change does not
-rewrite pending work or replay an uncertain effect. The timer arbiter visits one
-launch head per project per pass across assignments, queued intents, and ordinary
-direct requests. It retains the project rotation cursor with each admission and
-checks overlapping reservation scopes in the same transaction. A capacity release
-wakes the same arbiter.
+rewrite pending work or replay an uncertain effect. The daemon retries pending
+launches per Account when capacity is released.
 
 ### Resume a retained Agent
 

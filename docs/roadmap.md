@@ -69,9 +69,7 @@ trigger formatting, checks, review or continuation.
       corrections. The successor continues from those facts and the files on disk.
 - [x] **A7–A8 Cost and escalation.** Historical Agent Goals retain the cost
       observations and escalation history recorded by the former driver.
-- [x] **A9 Flow control and review digest.** A manager's epoch-bound
-      `project budget --pause` holds every new admission in its assignment
-      scope until `--resume`; `agent.patch_digest` (files, packages, new
+- [x] **A9 Review digest.** `agent.patch_digest` (files, packages, new
       dependencies, public interface, checker/lint changes, new suppressions)
       focuses the independent review.
 - [x] **A10 Historical Goal audit (2026-11-26).** This private-stand
@@ -233,8 +231,6 @@ Checked layers record delivered increments, not full crash/load qualification.
   CLI/MCP claim, launch, read and release, and fence admission and queued dispatch.
 - [x] **2b. Manager worktree and worker inheritance.** Reserve the manager's workspace
   with launch, use existing preparation and setup, and have workers inherit it.
-- [x] **2c. Project and global capacity and readback.** Extend transactional
-  reservations and return exact project, manager and fleet usage.
 - [x] **3. Project transfer.** Build on H1/H2/H3 to transfer authority, team and
   workspace bindings atomically, with explicit drain and unknown handling.
   Reject stale Owner and Agent launch intents, and move pending and unread
@@ -247,10 +243,8 @@ Checked layers record delivered increments, not full crash/load qualification.
     rules to the bounded final text of an exact completed retained turn,
     revision-guards the link, and reads back its `content_source`; text and
     rule literals are not stored.
-- [x] **4b. Fair queue.** Arbitrate automation assignments across projects and support
-  explicit queued interactive launch, wait readback and scoped manager budgets.
-  Ordinary direct launches share the same project rotation and capacity
-  reservations, with an explicit Owner override.
+- [x] **4b. Account waits.** Interactive launches wait durably for a free
+  Account slot. Waiting on one Account leaves other Accounts available.
 - [x] **5. Desktop and migration.** The sidebar's projects are the `chat.organization`
   groups, read in one bounded read (manager, standard worktree branch, assignment
   and transfer state, "Needs assignment", roots competing with an assigned manager,
@@ -367,7 +361,7 @@ sections, and [OpenCodex](harnesses/opencodex.md) only for the proxy task.
       exact turn. The retained reaction steps appear in `swarm why`.
 
 - [x] **L3.4 Proxy/capacity.** First attach to an already-running OpenCodex endpoint.
-      Add managed service launch only when actually needed. Add account/proxy caps and
+      Add managed service launch only when actually needed. Add Account limits and
       persistent provider holds with that route. Freeze admitted nonsecret route/store
       selectors across daemon replacement.
 

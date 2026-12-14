@@ -963,9 +963,8 @@ Provider holds are durable local coordination state. Their view and restriction 
 are the shared Core [`ProviderHold` and `ProviderRestriction` DTOs](../../crates/eliot-core/src/routing.rs);
 keep the serialized field catalog in Core. Derive scope from the frozen launch identity
 and profile snapshot: harness and configured account name when present, otherwise the
-exact profile name. A shared adopted proxy is a
-capacity scope only, never a provider-hold scope: a per-turn restriction proves only
-the admitted account/profile restriction, not that the whole proxy service is held.
+exact profile name. A shared proxy does not establish a provider-hold scope.
+A per-turn restriction applies to the admitted account or profile.
 Never infer a vendor account from credentials, endpoint responses or model metadata.
 Existing `proxy:*` hold rows remain query-visible. Upgrade attributes an older account
 hold to its harness when the retained refusal proves it. At daemon startup, an
@@ -1057,7 +1056,7 @@ the hold clears. Claiming the sixth automatic probe records
 A provider-supplied reset still clears the hold when due.
 For due Muse subscription-quota holds, maintenance reads the native allowance
 through the shared [quota path](api.md). Fresh account-wide headroom observed
-after the refusal clears the exact unchanged hold and wakes launch arbitration.
+after the refusal clears the exact unchanged hold and wakes Account launch admission.
 The ordinary resume and handoff paths then see the released scope. A failed,
 stale or exhausted read keeps the hold and defers the next background check.
 This check needs the refusing generation's verified route and replaces

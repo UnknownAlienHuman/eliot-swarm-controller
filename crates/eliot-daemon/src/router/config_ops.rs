@@ -145,7 +145,7 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let change = store.edit_routes(&request, now_ms())?;
         self.publish_locked(&change.events);
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         encode(change.value, "accepted routes")
     }
 
@@ -179,7 +179,7 @@ impl Router {
             .lock()
             .await
             .edit_workflow(&request, now_ms())?;
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         encode(response, "accepted workflow")
     }
 
@@ -359,7 +359,7 @@ impl Router {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {
-            self.signal_launch_arbitration();
+            self.signal_launch_wake();
         }
         // The save committed above: a response that fails local validation
         // is an unknown effect, never a pre-admission rejection.

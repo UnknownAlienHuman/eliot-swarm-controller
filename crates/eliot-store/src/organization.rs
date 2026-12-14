@@ -15,7 +15,7 @@ use eliot_core::api::{
     ChatOrganizationMutationResponse, ChatOrganizationRequest, ChatOrganizationResponse,
     ChatTagRequest, MAX_ORG_MEMBERS_PER_GROUP, MAX_ORG_MEMBERS_TOTAL, ORGANIZATION_CHANGED_KIND,
     OrgGroupView, OrgLinkView, OrgMemberView, OrgRowChange, OrganizationChangedEvent,
-    ProjectManagerIdentity, ScopeLimits, WaitTurnRef,
+    ProjectManagerIdentity, WaitTurnRef,
 };
 use std::collections::BTreeMap;
 
@@ -403,10 +403,9 @@ fn organization_count(
 }
 
 /// What every group of one projection read shares: the archived
-/// predicate, the Owner limits for the project slot use, and the snapshot.
+/// predicate and the snapshot.
 struct GroupRead<'a> {
     archived: &'a str,
-    limits: &'a ScopeLimits,
     watermark: i64,
     now: i64,
     /// The search (`chat.organization` `query`), or `None`.
@@ -588,7 +587,6 @@ impl Store {
         &self,
         principal: &str,
         request: &ChatOrganizationRequest,
-        limits: &ScopeLimits,
         now: i64,
     ) -> Result<ChatOrganizationResponse> {
         request.validate()?;
@@ -622,7 +620,6 @@ impl Store {
         };
         let read = GroupRead {
             archived,
-            limits,
             watermark,
             now,
             query: request.query.as_deref(),
@@ -839,13 +836,13 @@ impl Store {
                             manager,
                             needs_assignment,
                             conflicting_roots,
-                            Some(overview::project_header_totals(conn, project, read.limits)?),
+                            Some(overview::project_header_totals(conn, project)?),
                         )
                     }
                 }
                 None => (None, None, None, false, Vec::new(), None),
             };
-        let (totals, capacity) = team.unzip();
+        let totals = team;
         Ok(OrgGroupView {
             project,
             registration,
@@ -858,7 +855,6 @@ impl Store {
             member_total,
             members_truncated,
             totals,
-            capacity,
         })
     }
 

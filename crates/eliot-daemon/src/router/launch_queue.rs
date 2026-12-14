@@ -1,10 +1,8 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::LaunchWaitReason;
-use eliot_core::api::{
-    LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest, ManagerBudgetRequest,
-};
-use eliot_store::{DirectLaunchArbitration, PendingLaunch};
+use eliot_core::api::{LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest};
+use eliot_store::{PendingLaunch, account_wait};
 
 pub(super) const PLAIN_AGENT_LAUNCH: &str = "plain_agent_launch";
 
@@ -61,53 +59,12 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
 }
 
 impl Router {
-    // With no older work there is no ordering decision to defer. Test this
-    // under the same writer guard as the reservation and cursor advance.
-    pub(super) async fn try_direct_launch(
-        &self,
-        principal: &Principal,
-        submission: CommandSubmission,
-        workspace: Option<WorkspacePreparationInput>,
-        context: SubmissionContext<'_>,
-    ) -> Result<Option<Admission>> {
-        let admission = {
-            let mut store = self.inner.store.lock().await;
-            if store.has_pending_launches()? {
-                return Ok(None);
-            }
-            let args = &submission.request().args;
-            let project = args["registered_project"]
-                .as_str()
-                .or_else(|| args["project"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let admission = self.admit_submission(
-                &mut store,
-                &principal_name(principal),
-                submission,
-                workspace,
-                SubmissionContext {
-                    direct_launch: Some(DirectLaunchArbitration {
-                        project: &project,
-                        blocked_scopes: &HashSet::new(),
-                    }),
-                    ..context
-                },
-            )?;
-            self.publish_locked(&admission.events);
-            admission
-        };
-        if admission.is_new {
-            self.schedule_admission(&admission);
-        }
-        Ok(Some(admission))
-    }
-
     pub(super) async fn defer_direct_launch(
         &self,
         original: &SubmitCommand,
         principal: &Principal,
         context: SubmissionContext<'_>,
+        reason: LaunchWaitReason,
     ) -> Result<Value> {
         reject_launch_derived_keys(&original.args)?;
         self.reject_secret_command_args(original)?;
@@ -119,7 +76,7 @@ impl Router {
             eliot_core::validate_persisted_command_text_len(text.len())?;
         }
         let result = self
-            .persist_launch_intent(principal, original, original.clone(), context, true)
+            .persist_launch_intent(principal, original, original.clone(), context, true, reason)
             .await;
         match result {
             Ok(view) => self.direct_launch_result(view).await,
@@ -221,10 +178,76 @@ impl Router {
             let store = self.inner.store.lock().await;
             return task_intent_reply(&store);
         }
-        let view = self
-            .persist_launch_intent(principal, &original.command(), request, context, false)
-            .await?;
-        encode(view)
+        let attempt = async {
+            let prepared = self
+                .prepare_queued_launch(request.clone(), principal, context.owner_automation)
+                .await?;
+            let mut store = self.inner.store.lock().await;
+            check_binding(&store)?;
+            self.check_queued_launch(&store, &prepared.request)?;
+            let (view, admission) = store.admit_enqueued_launch(
+                &caller,
+                &original,
+                CommandSubmission::from(prepared.request)
+                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
+                prepared.workspace,
+                context,
+                now_ms(),
+            )?;
+            if let Some(admission) = admission {
+                self.publish_locked(&admission.events);
+                drop(store);
+                self.schedule_admission(&admission);
+                self.signal_progress();
+            }
+            Ok::<_, Error>(view)
+        }
+        .await;
+        match attempt {
+            Ok(view) => encode(view),
+            Err(error) if let Some(reason) = account_wait(&error) => encode(
+                self.persist_launch_intent(
+                    principal,
+                    &original.command(),
+                    request,
+                    context,
+                    false,
+                    reason,
+                )
+                .await?,
+            ),
+            Err(error) => {
+                if let Some(view) = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .replay_launch_intent(&caller, &original)?
+                {
+                    return encode(view);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn check_queued_launch(
+        &self,
+        store: &eliot_store::Store,
+        request: &SubmitCommand,
+    ) -> Result<()> {
+        self.check_command_admission_mode("launch")?;
+        let snapshot = &request.args["profile_snapshot"];
+        if let Some(harness) = snapshot["harness"].as_str()
+            && self.harness_auth_applies(harness, snapshot)
+            && store.harness_auth_held(harness)?
+        {
+            return Err(Error::new(
+                ErrorCode::AuthRequired,
+                "vendor sign-in is pending",
+            ));
+        }
+        Ok(())
     }
 
     async fn persist_launch_intent(
@@ -234,6 +257,7 @@ impl Router {
         mut request: SubmitCommand,
         context: SubmissionContext<'_>,
         direct: bool,
+        reason: LaunchWaitReason,
     ) -> Result<eliot_core::api::LaunchIntentView> {
         let caller = principal_name(principal);
         if request.args.get("chat") != Some(&Value::Bool(true)) {
@@ -248,19 +272,23 @@ impl Router {
         // Task classification was made at admission. A Project policy edit
         // while this waits must not reinterpret the request at dispatch.
         request.args[PLAIN_AGENT_LAUNCH] = Value::Bool(true);
-        if direct {
-            // Reserved input also makes a pre-upgrade arbiter fail closed
-            // instead of assigning a second, unrelated command ID.
-            request.args["admission_mode"] = json!("arbitrated_direct");
-        }
         let view = {
             let mut store = self.inner.store.lock().await;
             check_binding(&store)?;
             self.check_command_admission_mode("launch")?;
-            store.enqueue_launch(&caller, original, request, &project, context, now_ms())?
+            store.enqueue_launch(
+                &caller,
+                original,
+                request,
+                &project,
+                context,
+                direct,
+                reason,
+                now_ms(),
+            )?
         };
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         Ok(view)
     }
 
@@ -292,24 +320,7 @@ impl Router {
         )
     }
 
-    pub(super) async fn set_manager_budget(
-        &self,
-        params: RpcParams<'_, eliot_core::api::ManagerBudgetRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::ManagerBudgetView>> {
-        let request: ManagerBudgetRequest = params.decode()?;
-        request.validate()?;
-        let view = {
-            let mut store = self.inner.store.lock().await;
-            let limits = crate::config::load_scope_limits(&self.inner.data_root)?;
-            store.set_manager_budget(&principal_name(principal), &request, &limits, now_ms())?
-        };
-        self.signal_progress();
-        self.signal_launch_arbitration();
-        encode(view)
-    }
-
-    pub(crate) async fn queued_launch_project(&self, request: &SubmitCommand) -> Result<String> {
+    async fn queued_launch_project(&self, request: &SubmitCommand) -> Result<String> {
         if let Some(parent) = request.args.get("parent").and_then(Value::as_str) {
             return self
                 .inner
@@ -349,37 +360,35 @@ impl Router {
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned()))
     }
 
-    pub(crate) async fn launch_arbitration(
-        &self,
-    ) -> Result<(Option<String>, HashMap<String, u8>, Vec<(String, i64, i64)>)> {
-        let limits = crate::config::load_scope_limits(&self.inner.data_root);
-        let store = self.inner.store.lock().await;
-        let priorities = match limits {
-            Ok(limits) => store.arbitration_priorities(&limits)?,
-            // Invalid source is reported by settings reload. Keep the timer
-            // worker alive so later corrected settings can be applied.
-            Err(_) => HashMap::new(),
-        };
-        Ok((
-            store.arbitration_cursor()?,
-            priorities,
-            store.launch_projects()?,
-        ))
+    pub(crate) async fn drain_launch_accounts(&self) -> Result<()> {
+        use futures_util::{StreamExt, stream};
+        let accounts = self
+            .read_snapshot(eliot_store::Store::launch_accounts)
+            .await?;
+        // A blocked Account never gates another Account, even within a project.
+        // Fetch only one request at a time per group outside the writer.
+        stream::iter(accounts)
+            .for_each_concurrent(16, |ids| async move {
+                for id in ids {
+                    match self.retry_launch(&id).await {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(error) => {
+                            crate::logging::record(
+                                &self.secret_policy_snapshot(),
+                                "launch.retry_failed",
+                                &[("intent", &id)],
+                                Some(&error),
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+        Ok(())
     }
 
-    pub(crate) async fn pending_launch(
-        &self,
-        project: &str,
-        through: i64,
-    ) -> Result<Option<(PendingLaunch, SubmitCommand)>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .pending_launch(project, through)
-    }
-
-    async fn prepare_arbitrated_launch(
+    async fn prepare_queued_launch(
         &self,
         mut request: SubmitCommand,
         principal: &Principal,
@@ -405,7 +414,6 @@ impl Router {
             false,
             super::SubmissionScope::Verify,
             routing::LaunchRouting {
-                arbitrated: true,
                 owner_automation,
                 ..Default::default()
             },
@@ -413,7 +421,7 @@ impl Router {
         .await
     }
 
-    pub(crate) async fn prepare_launch_intent(
+    async fn prepare_launch_intent(
         &self,
         intent: &PendingLaunch,
         mut frozen_request: SubmitCommand,
@@ -470,7 +478,7 @@ impl Router {
             frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
         }
         let prepared = self
-            .prepare_arbitrated_launch(frozen_request, &principal, intent.owner_automation)
+            .prepare_queued_launch(frozen_request, &principal, intent.owner_automation)
             .await?;
         let project = if prepared.request.args.get("parent").is_some() {
             self.queued_launch_project(&prepared.request).await?
@@ -490,124 +498,77 @@ impl Router {
         Ok(prepared)
     }
 
-    pub(crate) async fn try_launch_intent_in_pass(
-        &self,
-        intent: &PendingLaunch,
-        prepared: Result<PreparedSubmission>,
-        blocked_scopes: &HashSet<String>,
-    ) -> Result<LaunchArbitrationAttempt> {
+    /// Stop this group only while its own Account is still full.
+    async fn retry_launch(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        let Some((intent, request)) = self
+            .read_snapshot(move |store| store.pending_launch(&id))
+            .await?
+        else {
+            return Ok(false);
+        };
         let mut route = intent.route.clone();
         let automatic = intent.owner_automation || intent.principal.starts_with("agent:");
         let outcome = async {
-            let prepared = prepared?;
+            let prepared = self.prepare_launch_intent(&intent, request).await?;
             route = checked_route(&prepared.request, route.as_deref(), automatic)?;
             let mut store = self.inner.store.lock().await;
-            self.check_command_admission_mode("launch")?;
-            let snapshot = &prepared.request.args["profile_snapshot"];
-            if let Some(harness) = snapshot["harness"].as_str()
-                && self.harness_auth_applies(harness, snapshot)
-                && store.harness_auth_held(harness)?
-            {
-                return Err(Error::new(
-                    ErrorCode::AuthRequired,
-                    "vendor sign-in is pending",
-                ));
-            }
+            self.check_queued_launch(&store, &prepared.request)?;
             let admission = store.admit_launch_intent(
-                intent,
+                &intent,
                 CommandSubmission::from(prepared.request)
-                    .with_launch_owner_rules(prepared.owner_rules),
+                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
                 prepared.workspace,
-                blocked_scopes,
                 now_ms(),
             )?;
             self.publish_locked(&admission.events);
-            Ok(admission)
+            Ok::<_, Error>(admission)
         }
         .await;
-        match outcome {
+        let error = match outcome {
             Ok(admission) => {
                 self.schedule_admission(&admission);
                 self.signal_progress();
-                self.signal_launch_arbitration();
-                Ok(LaunchArbitrationAttempt::Admitted)
-            }
-            Err(error) if error.code == ErrorCode::ArbitrationRetry => {
-                Ok(LaunchArbitrationAttempt::RetryPass)
+                return Ok(false);
             }
             Err(error)
                 if error.code == ErrorCode::DaemonUpdateInProgress
-                    || (error.code == ErrorCode::Unavailable
-                        && self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN) =>
+                    || self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN =>
             {
-                Ok(LaunchArbitrationAttempt::Other)
+                return Ok(true);
             }
-            Err(error) if let Some(wait) = launch_wait_reason(&error, intent.owner_automation) => {
-                let capacity_scope =
-                    (wait.code == "capacity_unavailable").then(|| wait.scope.clone());
-                if intent.view.reason.as_ref() != Some(&wait) || intent.route != route {
-                    self.inner.store.lock().await.note_launch_wait(
-                        intent,
-                        wait.clone(),
-                        route.as_deref(),
-                        false,
-                    )?;
-                }
-                Ok(match capacity_scope {
-                    Some(scope) => LaunchArbitrationAttempt::CapacityWait(scope),
-                    None => LaunchArbitrationAttempt::Other,
-                })
+            Err(error) => error,
+        };
+        let wait = account_wait(&error);
+        let full = wait.as_ref().is_some_and(|next| {
+            intent
+                .view
+                .reason
+                .as_ref()
+                .is_some_and(|old| next.scope == old.scope)
+        });
+        let rejected = wait.is_none()
+            && eliot_core::is_deterministic_pre_admission_rejection(error.code.as_str());
+        let reason = wait.unwrap_or_else(|| LaunchWaitReason {
+            code: error.code.as_str().to_owned(),
+            scope: "launch".into(),
+            changed_by: if rejected { "caller" } else { "owner" }.into(),
+        });
+        if rejected || intent.view.reason.as_ref() != Some(&reason) || intent.route != route {
+            let mut store = self.inner.store.lock().await;
+            if store.is_write_faulted() {
+                return Err(error);
             }
-            Err(error)
-                if eliot_core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
-            {
-                self.inner.store.lock().await.note_launch_wait(
-                    intent,
-                    LaunchWaitReason {
-                        code: error.code.as_str().to_owned(),
-                        scope: "launch".into(),
-                        changed_by: "caller".into(),
-                    },
-                    None,
-                    true,
-                )?;
+            store.note_launch_wait(&intent, reason, route.as_deref(), rejected)?;
+            if rejected {
                 self.signal_progress();
-                Ok(LaunchArbitrationAttempt::Rejected)
-            }
-            Err(error) => {
-                let mut store = self.inner.store.lock().await;
-                if store.is_write_faulted() {
-                    return Err(error);
-                }
-                let reason = LaunchWaitReason {
-                    code: error.code.as_str().to_owned(),
-                    scope: "launch".into(),
-                    changed_by: "owner".into(),
-                };
-                if intent.view.reason.as_ref() != Some(&reason) || intent.route != route {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "launch.intent_wait",
-                        &[("intent", &intent.view.id)],
-                        Some(&error),
-                    );
-                    store.note_launch_wait(intent, reason, route.as_deref(), false)?;
-                }
-                Ok(LaunchArbitrationAttempt::Other)
             }
         }
+        Ok(full)
     }
 }
 
-pub(crate) enum LaunchArbitrationAttempt {
-    Rejected,
-    Admitted,
-    CapacityWait(String),
-    RetryPass,
-    Other,
-}
-
-pub(crate) fn checked_route(
+fn checked_route(
     request: &SubmitCommand,
     previous: Option<&str>,
     automatic: bool,
@@ -637,20 +598,38 @@ pub(crate) fn checked_route(
             object.remove("requested_branch");
         }
     }
-    let digest = eliot_core::canonical_json_sha256(&json!({
-        "profile":request.args["profile"],"snapshot":snapshot,"workspace":workspace,
-    }))
-    .map_err(|_| Error::new(ErrorCode::Internal, "cannot bind queued launch route"))?;
-    let digest = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let digest_for = |snapshot: &Value| {
+        eliot_core::api::qualification_metadata_digest(&json!({
+            "profile":request.args["profile"],"snapshot":snapshot,"workspace":workspace,
+        }))
+    };
+    let digest = digest_for(&snapshot)?;
     let profile = request
         .args
         .get("profile_choice")
         .and_then(|_| request.args["profile"].as_str());
     let route = profile.map_or_else(|| digest.clone(), |profile| format!("{profile}:{digest}"));
-    if previous.is_some_and(|previous| previous != route && previous != digest) {
+    if let Some(previous) = previous
+        && previous != route
+        && previous != digest
+    {
+        // Older waits hashed the profile and proxy labels, without their limits.
+        // Reproduce that digest only for readback. Never accept other drift.
+        if snapshot.get("capacity_scopes").is_none()
+            && let Some(name) = request.args["profile"].as_str()
+        {
+            let mut labels = vec![json!({"scope":format!("profile:{name}")})];
+            if let Some(proxy) = snapshot["proxy"].as_str() {
+                labels.push(json!({"scope":format!("proxy:{proxy}")}));
+            }
+            snapshot["capacity_scopes"] = Value::Array(labels);
+            let legacy = digest_for(&snapshot)?;
+            if previous == legacy
+                || profile.is_some_and(|name| previous == format!("{name}:{legacy}"))
+            {
+                return Ok(Some(previous.to_owned()));
+            }
+        }
         return Err(Error::new(
             ErrorCode::BadState,
             "queued launch route changed; submit a new intent",
@@ -660,46 +639,5 @@ pub(crate) fn checked_route(
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode_internal(value, "cannot encode launch arbitration readback")
-}
-
-fn launch_wait_reason(
-    error: &eliot_core::Error,
-    owner_automation: bool,
-) -> Option<LaunchWaitReason> {
-    let scope = match error.code.as_str() {
-        "capacity_unavailable" => error
-            .message
-            .strip_prefix("configured capacity bound ")
-            .and_then(|text| {
-                text.rsplit_once(" max_live=")
-                    .or_else(|| text.rsplit_once(" max_busy="))
-            })
-            .map_or("reservation", |(scope, _)| scope),
-        "provider_held" => error
-            .message
-            .strip_prefix("provider scope ")
-            .and_then(|text| text.split_once(" is held"))
-            .map_or("profile", |(scope, _)| scope),
-        "quota_reserve" | "quota_unknown" => "profile",
-        "transfer_in_progress" => "transfer",
-        "workspace_unavailable" => "workspace",
-        _ => return None,
-    };
-    Some(LaunchWaitReason {
-        code: error.code.as_str().to_owned(),
-        scope: scope.to_owned(),
-        changed_by: if owner_automation {
-            "owner"
-        } else if scope.starts_with("manager_assignment:")
-            && error
-                .message
-                .ends_with("; current manager can change the delegated limit")
-        {
-            "owner_or_delegated_manager"
-        } else {
-            "owner"
-        }
-        .to_owned(),
-    })
+    RpcReply::encode_internal(value, "cannot encode launch readback")
 }

@@ -904,7 +904,7 @@ impl Router {
         };
         if reserved {
             self.signal_progress();
-            self.signal_launch_arbitration();
+            self.signal_launch_wake();
             if candidate.reason == HandoffReason::CyberPolicy {
                 self.notify_agent_cyber_policy_reroute(candidate, target.as_deref())
                     .await?;

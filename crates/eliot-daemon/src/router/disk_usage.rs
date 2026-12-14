@@ -201,6 +201,25 @@ impl Router {
         &self,
         workspace: Option<&Path>,
     ) -> EliotResult<Option<String>> {
+        Ok(self.disk_reserve_status(workspace).await?.1)
+    }
+
+    /// Sample outside the writer. Admission rechecks the workflow in its transaction.
+    pub(super) async fn launch_disk_available(
+        &self,
+        request: &eliot_core::SubmitCommand,
+    ) -> EliotResult<u64> {
+        let workspace = request.args["workspace"].as_str().map(Path::new);
+        match self.disk_reserve_status(workspace).await? {
+            (_, Some(detail)) => Err(Error::new(ErrorCode::InsufficientDiskSpace, detail)),
+            (available, None) => Ok(available),
+        }
+    }
+
+    async fn disk_reserve_status(
+        &self,
+        workspace: Option<&Path>,
+    ) -> EliotResult<(u64, Option<String>)> {
         let samples = self.disk_reserve_samples(workspace).await?;
         let policy = self.secret_policy_snapshot();
         #[cfg(windows)]
@@ -230,7 +249,9 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let reserve = accepted_disk_reserve(&store)?;
         let mut blocker = None;
+        let mut available = u64::MAX;
         for sample in samples {
+            available = available.min(sample.available);
             warn_low_disk_space(&policy, &sample);
             let wait = (sample.available < reserve).then(|| OwnerWait {
                 reason: format!(
@@ -259,7 +280,7 @@ impl Router {
                 );
             }
         }
-        Ok(blocker)
+        Ok((available, blocker))
     }
 
     pub(super) async fn disk_usage_view(

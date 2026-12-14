@@ -6,8 +6,7 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     FleetTotals, HarnessCount, LifecycleTotals, NativeChildView, OverviewCoverage,
     OverviewManagerView, OverviewWorkerView, ProjectAssignment, ProjectAssignmentState,
-    ProjectDirtyView, ProjectManagerIdentity, ProjectOverviewEntry, ProjectTotals, ScopeLimits,
-    ScopeUsage,
+    ProjectDirtyView, ProjectManagerIdentity, ProjectOverviewEntry, ProjectTotals,
 };
 
 const PROJECTS: &str = "SELECT id AS project FROM project_registrations
@@ -125,17 +124,8 @@ fn count(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<
         .map_err(sql_error!())
 }
 
-fn read_fleet(
-    conn: &Connection,
-    limits: &ScopeLimits,
-    project: Option<&str>,
-) -> Result<(FleetTotals, OverviewCoverage)> {
+fn read_fleet(conn: &Connection, project: Option<&str>) -> Result<(FleetTotals, OverviewCoverage)> {
     let lifecycle = lifecycle(conn, project)?;
-    let scope = project.map_or_else(
-        core::CapacityScope::global_scope,
-        core::CapacityScope::project_scope,
-    );
-    let usage = capacity::capacity_scope_usage(conn, &scope)?;
     // The daemon knows its retained registrations exactly. A controlled
     // generation with outstanding custody can have native work outside the
     // registered observations; it has no complete enumeration proof.
@@ -179,17 +169,6 @@ fn read_fleet(
         native_children: Vec::new(),
         native_child_total: count_native_children(conn, project)?,
         native_children_truncated: false,
-        capacity: ScopeUsage {
-            scope,
-            usage,
-            limit: match project {
-                Some(project) => limits
-                    .projects
-                    .get(project)
-                    .and_then(|policy| policy.project),
-                None => limits.global,
-            },
-        },
         projects: if project.is_some() {
             1
         } else {
@@ -300,7 +279,6 @@ pub(super) fn overview_manager_view(
 fn project_team(
     conn: &Connection,
     project: &str,
-    limits: &ScopeLimits,
     usage_agents: i64,
     access: &DetailAccess,
     worker_after: Option<i64>,
@@ -334,10 +312,7 @@ fn project_team(
         Some(after) => list_team_workspaces(conn, project, access, after)?,
         None => (Vec::new(), false),
     };
-    let project_limits = limits.projects.get(project).cloned().unwrap_or_default();
-    let manager_scope = core::CapacityScope::manager_assignment_scope(project);
-    let manager_limit = launch_queue::effective_manager_limit(conn, project, &project_limits)?;
-    let (totals, project_usage) = project_header_totals(conn, project, limits)?;
+    let totals = project_header_totals(conn, project)?;
     let usage = detail
         .then(|| usage::overview_project_usage(conn, project, usage_agents, access.members()))
         .transpose()?;
@@ -360,14 +335,6 @@ fn project_team(
         // Pending launches are queued work, but have no command until admission.
         queue: totals.queued + launch_queue::queue_usage(conn, Some(project))?,
         totals,
-        capacity: vec![
-            project_usage,
-            ScopeUsage {
-                usage: capacity::capacity_scope_usage(conn, &manager_scope)?,
-                scope: manager_scope,
-                limit: manager_limit,
-            },
-        ],
     })
 }
 
@@ -442,34 +409,18 @@ fn project_dirty(
     Ok(output)
 }
 
-/// One project's exact team totals and its project slot use beside the
-/// Owner limit: the header numbers `project.overview` and the organization
-/// projection both report, without the fleet totals or team detail.
-pub(super) fn project_header_totals(
-    conn: &Connection,
-    project: &str,
-    limits: &ScopeLimits,
-) -> Result<(ProjectTotals, ScopeUsage)> {
+/// One project's exact team totals: the header numbers `project.overview`
+/// and the organization projection both report, without fleet totals or
+/// team detail.
+pub(super) fn project_header_totals(conn: &Connection, project: &str) -> Result<ProjectTotals> {
     let lifecycle = lifecycle(conn, Some(project))?;
-    let scope = core::CapacityScope::project_scope(project);
-    let usage = ScopeUsage {
-        usage: capacity::capacity_scope_usage(conn, &scope)?,
-        scope,
-        limit: limits
-            .projects
-            .get(project)
-            .and_then(|policy| policy.project),
-    };
-    Ok((
-        ProjectTotals {
-            live: lifecycle.live,
-            active_turns: lifecycle.active,
-            queued: lifecycle.queued,
-            retained_unknown: lifecycle.retained_unknown,
-            lifecycle,
-        },
-        usage,
-    ))
+    Ok(ProjectTotals {
+        live: lifecycle.live,
+        active_turns: lifecycle.active,
+        queued: lifecycle.queued,
+        retained_unknown: lifecycle.retained_unknown,
+        lifecycle,
+    })
 }
 
 fn list_team_workers(

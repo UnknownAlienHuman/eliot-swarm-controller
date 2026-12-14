@@ -119,7 +119,7 @@ impl Router {
             ),
         }
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
     }
 
     async fn stop_switch_source(&self, brief: &PreparedSwitchBrief, stop: &str) -> Result<()> {
@@ -305,7 +305,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         RpcReply::encode_internal(change.value, "cannot encode switch")
     }
 
@@ -363,7 +363,7 @@ impl Router {
                 self.publish_locked(&change.events);
             }
             self.signal_progress();
-            self.signal_launch_arbitration();
+            self.signal_launch_wake();
             return;
         };
         let Some(source_stop_command) = source_stop_command else {
@@ -377,7 +377,7 @@ impl Router {
                 self.publish_locked(&change.events);
             }
             self.signal_progress();
-            self.signal_launch_arbitration();
+            self.signal_launch_wake();
             return;
         };
         // Resolve automatic or manager-routed targets before validation and
@@ -747,7 +747,7 @@ impl Router {
             let admission = store.admit_switch_launch(
                 &brief,
                 CommandSubmission::from(prepared.request)
-                    .with_launch_owner_rules(prepared.owner_rules),
+                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
                 prepared.workspace,
                 SwitchLaunchCheckout {
                     root: &target_checkout_root,
@@ -830,7 +830,7 @@ impl Router {
             result
         };
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         if let Ok(change) = &result
             && let (Some(code), Some(reason)) = (&change.value.error, &change.value.error_reason)
         {

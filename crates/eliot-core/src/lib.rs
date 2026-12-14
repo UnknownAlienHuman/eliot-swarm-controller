@@ -160,11 +160,10 @@ pub(crate) fn validate_provider_scope(
         };
     }
 
-    CapacityScope {
-        scope: scope.to_owned(),
-        max_live: None,
+    match scope.split_once(':') {
+        Some(("profile" | "account" | "proxy", name)) if valid_name(name) => Ok(()),
+        _ => Err(invalid_provider_scope()),
     }
-    .validate()
 }
 
 const MAX_NAME_BYTES: usize = 128;
@@ -194,82 +193,6 @@ pub(crate) fn validate_retained_provider_scope(scope: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapacityScope {
-    /// Stable local key, such as `profile:codex-luna` or `proxy:opencodex`.
-    pub scope: String,
-    /// `None` is unlimited; zero disables admission to the scope.
-    #[serde(default)]
-    pub max_live: Option<u64>,
-}
-
-impl CapacityScope {
-    pub fn validate(&self) -> Result<()> {
-        let Some((kind, name)) = self.scope.split_once(':') else {
-            return Err(invalid_capacity_scope());
-        };
-        match kind {
-            "profile" | "account" | "proxy" => {
-                if !valid_name(name) {
-                    return Err(invalid_capacity_scope());
-                }
-            }
-            "global" => {
-                if name != "swarm" {
-                    return Err(invalid_capacity_scope());
-                }
-            }
-            "project" | "manager_assignment" => {
-                if !valid_project_scope_name(name) {
-                    return Err(invalid_capacity_scope());
-                }
-            }
-            _ => return Err(invalid_capacity_scope()),
-        }
-        Ok(())
-    }
-
-    /// Stable scope key for this daemon's controlled load.
-    pub fn global_scope() -> String {
-        "global:swarm".to_owned()
-    }
-
-    /// Stable scope key for one registered project.
-    pub fn is_daemon_owned(scope: &str) -> bool {
-        scope == "global:swarm"
-            || scope.starts_with("project:")
-            || scope.starts_with("manager_assignment:")
-    }
-
-    pub fn project_scope(project: &str) -> String {
-        format!("project:{project}")
-    }
-
-    /// Stable scope key for one project manager assignment.
-    pub fn manager_assignment_scope(project: &str) -> String {
-        format!("manager_assignment:{project}")
-    }
-}
-
-/// Project and manager-assignment scope names ride the registered project id
-/// when one is discovered, else the launch scope label, which defaults to the
-/// canonical workspace path. Names only need to be non-empty, bounded and
-/// free of control characters; the kind/name split is always the first colon.
-/// Project and manager-assignment scope names ride the registered project id
-/// when one is discovered, else the launch scope label, which defaults to the
-/// canonical workspace path. Names only need to be non-empty, bounded and
-/// free of control characters; the kind/name split is always the first colon.
-fn valid_project_scope_name(value: &str) -> bool {
-    if value.is_empty() || value.len() > 1024 {
-        return false;
-    }
-    !value.contains(char::is_control)
-}
-
-fn invalid_capacity_scope() -> Error {
-    Error::new(ErrorCode::Invalid, "invalid capacity scope")
-}
 pub use routing::{
     AcceptedRouteBinding, CODEX_AMBIGUOUS_RESPONSE_429, CYBER_POLICY_REFUSAL,
     MAX_AUTOMATIC_PROVIDER_PROBES, MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS,
@@ -2443,7 +2366,6 @@ error_codes! {
     AlreadyBound => "already_bound",
     AlreadyExists => "already_exists",
     ApiError => "api_error",
-    ArbitrationRetry => "arbitration_retry",
     ArchiveCollision => "archive_collision",
     ArtifactRootForeign => "artifact_root_foreign",
     ArtifactRootHasDescendants => "artifact_root_has_descendants",

@@ -77,7 +77,7 @@ impl Router {
         };
         if !events.is_empty() {
             self.signal_progress();
-            self.signal_launch_arbitration();
+            self.signal_launch_wake();
         }
         Ok(())
     }
@@ -199,7 +199,7 @@ impl Router {
             drop(store);
             if !events.is_empty() {
                 self.signal_progress();
-                self.signal_launch_arbitration();
+                self.signal_launch_wake();
             }
         }
         {
@@ -219,7 +219,7 @@ impl Router {
                 drop(store);
                 if !cleared.is_empty() {
                     self.signal_progress();
-                    self.signal_launch_arbitration();
+                    self.signal_launch_wake();
                 }
             }
         }
@@ -234,7 +234,7 @@ impl Router {
             drop(store);
             if !page.events.is_empty() {
                 self.signal_progress();
-                self.signal_launch_arbitration();
+                self.signal_launch_wake();
             }
             after = page.value;
             if after.is_none() {
@@ -315,7 +315,7 @@ impl Router {
             if !events.is_empty() {
                 self.publish_locked(&events);
                 self.signal_progress();
-                self.signal_launch_arbitration();
+                self.signal_launch_wake();
                 return Ok(());
             }
         }
@@ -410,7 +410,7 @@ impl Router {
             return Ok(Some(false));
         }
         self.signal_progress();
-        self.signal_launch_arbitration();
+        self.signal_launch_wake();
         Ok(Some(true))
     }
 

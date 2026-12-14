@@ -51,14 +51,10 @@ pub struct LaunchCommandArgs {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub admission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "_provider_probe")]
     pub provider_probe: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner_override: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "switch_blank_scope")]
     pub switch_blank_scope: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,10 +213,8 @@ impl LaunchCommandArgs {
             parent: text("parent"),
             text: text("text"),
             no_policy: text("no_policy"),
-            admission_mode: text("admission_mode"),
             provider_probe: text(crate::PROVIDER_PROBE_LAUNCH_ARG),
             chat: flag("chat"),
-            owner_override: flag("owner_override"),
             switch_blank_scope: flag(super::SWITCH_BLANK_SCOPE_ARG),
             goal: optional_field(args, "goal", Value::is_object, "a Goal object")?,
             profile_choice: optional_field(

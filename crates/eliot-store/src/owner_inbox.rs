@@ -3175,12 +3175,10 @@ fn project_launch_intents(
             )
         })?;
         let command_active = view.command_id.is_some();
-        let owner_linked = view.reason.as_ref().is_some_and(|reason| {
-            matches!(
-                reason.changed_by.as_str(),
-                "owner" | "owner_or_delegated_manager"
-            )
-        });
+        let owner_linked = view
+            .reason
+            .as_ref()
+            .is_some_and(|reason| reason.changed_by == "owner");
         let result = liveness::mover(
             &LivenessObject::LaunchIntent {
                 state: view.state.clone(),

@@ -8,7 +8,6 @@
 
 use super::auth::{authorize_agent_read_self, authorize_command_read_self};
 use super::*;
-use crate::common::OrJsonError;
 use eliot_core::AgentControl;
 use eliot_core::ErrorCode;
 use eliot_store::Store;
@@ -115,27 +114,20 @@ fn ignored_child_snapshot_key(key: &str) -> bool {
             | "child_profiles"
             | "native_subagents"
             | "control"
+            | "capacity_scopes" // Obsolete metadata on retained parents.
             | "native_launch_metadata"
     )
 }
 
-/// Compare native authority across frozen same-harness profiles. Model,
-/// effort can vary by approved profile.
-/// After removing the ignorable keys, each
-/// side's own `profile:<name>` scope and the daemon-stamped scopes, every
-/// other key must be equal, including absent-vs-present: that covers
+/// Compare native authority across frozen same-harness profiles.
+/// All policy keys must match, including absent-vs-present. This covers
 /// permissions, approval policy, approval, MCP policy, pass_env, cmd,
 /// route/account/proxy, scratch, setup, native-mode knobs, and the
 /// inherited credential bindings. Anything else is a wider (or simply
 /// different) authority and rejects.
-fn child_snapshot_within_parent(
-    child: &Value,
-    child_profile: &str,
-    parent: &Value,
-    parent_profile: &str,
-) -> Result<()> {
-    let child_stripped = stripped_child_snapshot(child, child_profile)?;
-    let parent_stripped = stripped_child_snapshot(parent, parent_profile)?;
+fn child_snapshot_within_parent(child: &Value, parent: &Value) -> Result<()> {
+    let child_stripped = stripped_child_snapshot(child)?;
+    let parent_stripped = stripped_child_snapshot(parent)?;
     if child_stripped == parent_stripped {
         Ok(())
     } else {
@@ -146,7 +138,7 @@ fn child_snapshot_within_parent(
     }
 }
 
-fn stripped_child_snapshot(snapshot: &Value, profile: &str) -> Result<Value> {
+fn stripped_child_snapshot(snapshot: &Value) -> Result<Value> {
     let Some(object) = snapshot.as_object() else {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -158,39 +150,9 @@ fn stripped_child_snapshot(snapshot: &Value, profile: &str) -> Result<Value> {
         if ignored_child_snapshot_key(key) {
             continue;
         }
-        if key == "capacity_scopes" {
-            stripped.insert(key.clone(), without_own_and_daemon_scopes(value, profile)?);
-            continue;
-        }
         stripped.insert(key.clone(), value.clone());
     }
     Ok(Value::Object(stripped))
-}
-
-/// Compare frozen shared scopes across same-harness profiles. Legacy
-/// daemon-owned entries are resolved afresh by Store admission.
-fn without_own_and_daemon_scopes(scopes: &Value, profile: &str) -> Result<Value> {
-    let Some(scopes) = scopes.as_array() else {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "profile_snapshot.capacity_scopes must be an array",
-        ));
-    };
-    let own = format!("profile:{profile}");
-    Ok(Value::Array(
-        scopes
-            .iter()
-            .filter(|entry| {
-                entry
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .is_none_or(|scope| {
-                        scope != own && !eliot_core::CapacityScope::is_daemon_owned(scope)
-                    })
-            })
-            .cloned()
-            .collect(),
-    ))
 }
 
 /// The child inherits the parent's captured credential bindings verbatim
@@ -219,51 +181,12 @@ pub(super) fn inherit_parent_launch_bindings(child: &mut Value, parent: &Value) 
     }
 }
 
-/// Keep same-harness binding inheritance. An explicitly approved different
-/// harness keeps its own bindings and native policies, but cannot shed the
-/// parent's shared capacity bounds. Called by both named and role launches.
-pub(super) fn inherit_child_launch_bounds(child: &mut Value, parent: &Agent) -> Result<()> {
+/// Same-harness children reuse the parent's credential bindings. An explicitly
+/// approved different harness retains its own native policy and bindings.
+pub(super) fn inherit_child_launch_bindings(child: &mut Value, parent: &Agent) {
     if child.get("harness").and_then(Value::as_str) == Some(parent.harness.as_str()) {
         inherit_parent_launch_bindings(child, &parent.profile_snapshot);
-    } else {
-        child["capacity_scopes"] = cross_harness_capacity_scopes(child, parent)?;
     }
-    Ok(())
-}
-
-fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value> {
-    let decode = |snapshot: &Value| -> Result<Vec<eliot_core::CapacityScope>> {
-        serde_json::from_value(
-            snapshot
-                .get("capacity_scopes")
-                .cloned()
-                .unwrap_or(json!([])),
-        )
-        .map_err(|_| Error::new(ErrorCode::Invalid, "malformed profile capacity scopes"))
-    };
-    let mut scopes = decode(child)?;
-    let parent_profile_scope = format!("profile:{}", parent.profile);
-    for inherited in decode(&parent.profile_snapshot)? {
-        if inherited.scope == parent_profile_scope
-            || eliot_core::CapacityScope::is_daemon_owned(&inherited.scope)
-        {
-            continue;
-        }
-        if let Some(existing) = scopes.iter().find(|scope| scope.scope == inherited.scope) {
-            if existing != &inherited {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "child profile conflicts with its parent's frozen capacity bound",
-                ));
-            }
-        } else {
-            scopes.push(inherited);
-        }
-    }
-    serde_json::to_value(scopes).or_json_error(
-        ErrorCode::Internal,
-        "child capacity scopes could not be encoded",
-    )
 }
 
 /// Agent launch confinement (spec coordination.md "Authority": children
@@ -271,10 +194,8 @@ fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value>
 /// Agent's child on the parent profile reuses the parent's frozen snapshot;
 /// a child on an allow-listed same-harness profile carries that profile's
 /// freshly frozen model and effort, and inherits the
-/// parent's credential bindings. The daemon-owned capacity scopes
-/// are stamped after the check from the inherited project. An allow-listed
-/// cross-harness profile is an explicit Owner grant of its own native policy
-/// and bindings, retaining the parent's shared capacity scopes. Control is
+/// parent's credential bindings. An allow-listed cross-harness profile
+/// has its own native policy and bindings. Control is
 /// equal or narrower. The parent's workspace is the execution directory or
 /// the source of a daemon-managed child worktree. This check precedes Git freeze.
 pub(super) fn check_agent_launch_authority(
@@ -344,21 +265,8 @@ pub(super) fn check_agent_launch_authority(
                 "cross-harness child profile is not allow-listed",
             ));
         }
-        if snapshot.get("capacity_scopes")
-            != Some(&cross_harness_capacity_scopes(snapshot, &parent)?)
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "child is missing inherited capacity scopes",
-            ));
-        }
     } else {
-        child_snapshot_within_parent(
-            snapshot,
-            child_profile,
-            &parent.profile_snapshot,
-            &parent.profile,
-        )?;
+        child_snapshot_within_parent(snapshot, &parent.profile_snapshot)?;
     }
     if parent
         .workspace

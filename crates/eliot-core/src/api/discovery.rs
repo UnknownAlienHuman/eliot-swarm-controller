@@ -724,16 +724,13 @@ macro_rules! swarm_methods {
                 "Apply recommended actions for explicit revision-bound Owner inbox refs.", {"id":$crate::api::discovery::EXAMPLE_ID,"items":[{"kind":"agent","subject":"a1","revision":"example"}]};
             LaunchEnqueue: "launch.enqueue", $crate::api::LaunchQueueRequest => $crate::api::LaunchIntentView,
                 true, [Owner, Agent], false, 30, direct enqueue_launch(request, principal, context),
-                "Enqueue an interactive launch intent for fair admission.", {"id":$crate::api::discovery::EXAMPLE_ID,"args":{"profile":"worker","workspace":"C:/work"}};
+                "Enqueue an interactive launch intent for Account admission.", {"id":$crate::api::discovery::EXAMPLE_ID,"args":{"profile":"worker","workspace":"C:/work"}};
             LaunchIntentGet: "launch.intent.get", $crate::api::LaunchIntentGetRequest => $crate::api::LaunchIntentView,
                 false, [Owner, Agent], false, 30, direct read_launch_intent(request, principal),
                 "Read the current state of a queued interactive launch intent.", {"id":$crate::api::discovery::EXAMPLE_ID};
             LaunchQueue: "launch.queue", $crate::api::LaunchQueueListRequest => $crate::api::LaunchQueueView,
                 false, [Owner, Agent], false, 30, direct read_launch_queue(request, principal),
                 "Read scoped interactive launch intents and their wait reasons.", {};
-            ProjectBudgetSet: "project.budget.set", $crate::api::ManagerBudgetRequest => $crate::api::ManagerBudgetView,
-                true, [Owner, Agent], false, 30, direct set_manager_budget(request, principal),
-                "Change free budget or priority within the current manager's Owner grant.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_revision":1,"max_live":2};
             AgentArchive: "agent.archive", $crate::api::AgentArchiveRequest => $crate::api::AgentTreeResponse,
                 true, [Owner], false, 30, direct rpc_agent_archive(request),
                 "Archive or unarchive an idle or ended Agent tree (ended: custody resolved); never stops it.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","archived":true};
@@ -1001,7 +998,7 @@ macro_rules! swarm_methods {
                 "Read one approved project registration.", {"id":"project-1"};
             ProjectOverview: "project.overview", $crate::api::ProjectOverviewRequest => $crate::api::ProjectOverviewResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct project_overview(request, principal),
-                "Read project teams, authorized workspace Git status, token usage and capacity. Remote managers receive totals for the requested Project.", {"project":"project-1"};
+                "Read project teams, authorized workspace Git status, token usage and queue totals. Remote managers receive totals for the requested Project.", {"project":"project-1"};
             WorkspaceList: "workspace.list", $crate::api::WorkspaceListRequest => $crate::api::WorkspaceListResponse,
                 false, [Owner], false, 30, direct workspace_list(request, principal),
                 checked, "Page the managed worktrees Swarm created, with total and cursor.", {"limit":100};

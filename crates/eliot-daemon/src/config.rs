@@ -602,8 +602,6 @@ struct FileConfig {
     #[serde(default)]
     projects: HashMap<String, toml::Spanned<ProjectEntry>>,
     #[serde(default)]
-    capacity: CapacityConfig,
-    #[serde(default)]
     automation: AutomationConfig,
     #[serde(default)]
     daemon: DaemonConfig,
@@ -1510,33 +1508,6 @@ struct AccountEntry {
     #[serde(default, rename = "quota_unknown")]
     legacy_quota_unknown: Option<serde::de::IgnoredAny>,
 }
-/// Owner-set bounds for the daemon-wide, per-project and per-assignment
-/// admission scopes (`global:swarm`, `project:<id>`, `manager_assignment:<id>`).
-/// A missing limit (`None`) is unlimited, as for profile, account and proxy
-/// caps; `0` disables admission to that scope. Limits ride the frozen launch
-/// snapshot, so lowering one blocks new admissions without stopping running
-/// work.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub(crate) struct CapacityConfig {
-    #[serde(default)]
-    pub(crate) global_max_live: Option<u64>,
-    #[serde(default)]
-    pub(crate) projects: HashMap<String, CapacityProjectEntry>,
-}
-
-/// Per-project Owner bounds: the project cap and the manager-assignment cap.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub(crate) struct CapacityProjectEntry {
-    #[serde(default)]
-    pub(crate) max_live: Option<u64>,
-    #[serde(default)]
-    pub(crate) manager_max_live: Option<u64>,
-    #[serde(default)]
-    pub(crate) manager_min_live: Option<u64>,
-    #[serde(default)]
-    pub(crate) manager_priority_max: Option<u8>,
-}
-
 struct ProxyBaseUrls {
     provider_url: String,
 }
@@ -1589,8 +1560,6 @@ struct ProxyEntry {
     health: String,
     #[serde(default)]
     api_key_env: Option<String>,
-    #[serde(default)]
-    max_live: Option<u64>,
     base_url_for: ProxyBaseUrls,
 }
 #[derive(Deserialize)]
@@ -2173,7 +2142,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
         snapshot,
     )?;
     let snapshot = freeze_native_subagents(site, entry.get_ref(), snapshot)?;
-    let mut snapshot = bind_route_and_capacity(
+    let mut snapshot = bind_route(
         name,
         entry.get_ref(),
         config,
@@ -2372,32 +2341,6 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
             .iter()
             .map(|(role, profiles)| (role.as_str(), profiles)),
     );
-    if config.capacity.projects.len() > MAX_PROFILES {
-        return Err(core::Error::new(
-            ErrorCode::ProfileError,
-            "config.toml: capacity projects exceed 256 entries",
-        ));
-    }
-
-    for (name, budget) in &config.capacity.projects {
-        if budget.manager_min_live.is_some_and(|minimum| {
-            budget
-                .manager_max_live
-                .is_none_or(|maximum| minimum > maximum)
-                || minimum > i64::MAX as u64
-        }) {
-            return Err(core::Error::new(
-                ErrorCode::Invalid,
-                "manager_min_live requires a manager_max_live at least as large",
-            ));
-        }
-        if name.is_empty() || name.len() > 1024 || name.contains(char::is_control) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: capacity project name is invalid",
-            ));
-        }
-    }
     for (role, profiles) in role_candidates {
         if role != HANDOFF_FALLBACK_KEY {
             validate_routing_role(role)?;
@@ -2864,32 +2807,6 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
         });
     }
     Ok(daemon)
-}
-
-/// Current Owner capacity policy for admission and overview readback.
-pub(crate) fn load_scope_limits(data_root: &Path) -> core::Result<core::api::ScopeLimits> {
-    let Some((config, _)) = read_config(data_root)? else {
-        return Ok(core::api::ScopeLimits::default());
-    };
-    Ok(core::api::ScopeLimits {
-        global: config.capacity.global_max_live,
-        projects: config
-            .capacity
-            .projects
-            .into_iter()
-            .map(|(project, limits)| {
-                (
-                    project,
-                    core::api::ProjectScopeLimits {
-                        project: limits.max_live,
-                        manager_assignment: limits.manager_max_live,
-                        manager_min_live: limits.manager_min_live,
-                        manager_priority_max: limits.manager_priority_max,
-                    },
-                )
-            })
-            .collect(),
-    })
 }
 
 pub(crate) fn load_cloud_mcp_config(
@@ -3431,7 +3348,7 @@ fn matching_profile_names(
     names
 }
 
-fn bind_route_and_capacity(
+fn bind_route(
     profile_name: &str,
     entry: &ProfileEntry,
     config: &FileConfig,
@@ -3449,11 +3366,6 @@ fn bind_route_and_capacity(
             ErrorCode::ProfileError,
         )
     };
-    let mut scopes = vec![core::CapacityScope {
-        scope: format!("profile:{profile_name}"),
-        max_live: None,
-    }];
-
     if let Some(account_name) = entry.account.as_deref() {
         validate_profile_name(account_name)
             .map_err(|_| fail("account", "invalid account reference"))?;
@@ -3537,22 +3449,11 @@ fn bind_route_and_capacity(
             .validate()
             .map_err(|_| fail("proxy", "invalid adopted route binding"))?;
 
-        scopes.push(core::CapacityScope {
-            scope: format!("proxy:{proxy_name}"),
-            max_live: proxy.max_live,
-        });
         snapshot["proxy"] = json!(proxy_name);
         snapshot["route_binding"] = serde_json::to_value(route)
             .map_err(|_| fail("proxy", "adopted route binding could not be encoded"))?;
     }
 
-    for scope in &scopes {
-        scope
-            .validate()
-            .map_err(|_| fail("max_live", "invalid capacity scope"))?;
-    }
-    snapshot["capacity_scopes"] = serde_json::to_value(scopes)
-        .map_err(|_| fail("max_live", "capacity scopes could not be encoded"))?;
     Ok(snapshot)
 }
 
