@@ -4,8 +4,6 @@ use crate::{Event, ExecutionScope, FailureOrigin, api};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Daemon-derived launch argument carrying the resolved launch Goal.
-pub const PROJECT_CHECK_GOAL_ARG: &str = "_project_check_goal";
 /// Daemon-derived launch argument marking the use of a project policy default.
 pub const PROJECT_POLICY_APPLIED_ARG: &str = "_project_policy_applied";
 

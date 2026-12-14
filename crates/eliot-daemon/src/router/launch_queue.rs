@@ -121,7 +121,6 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     }
     for reserved in [
         "registered_project",
-        eliot_core::PROJECT_CHECK_GOAL_ARG,
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
         "auto_worktree",
@@ -130,7 +129,6 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         eliot_core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG,
         "project_transfer_launch",
         "profile_choice",
-        "goal_audit_source",
         "instruction_sources",
         sources::RETAINED_SOURCE_SNAPSHOT,
         sources::LAUNCH_OWNER_RULES,

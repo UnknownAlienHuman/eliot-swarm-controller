@@ -4,8 +4,7 @@ use eliot_core::api::{
     AutonomyChecks, AutonomyExecutorProfile, AutonomyExecutorSwarm, AutonomyGoalRounds,
     AutonomyNotes, AutonomyRow, AutonomySteer, AutonomyWaits, AutonomyWorkInGit, SWARM_MAIL_SENDER,
 };
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use rusqlite::{Connection, params};
 
 const MAX_INPUT_ROWS: usize = 10_000;
 const INPUT_PROBE_ROWS: i64 = MAX_INPUT_ROWS as i64 + 1;
@@ -256,7 +255,7 @@ fn read_shell_activity(
 ) -> eliot_core::Result<(AutonomyRow<AutonomyChecks>, AutonomyRow<AutonomyWaits>)> {
     let mut statement = tx
         .prepare(concat!(
-            "SELECT e.agent, json_extract(e.data, '$.tool'), json_extract(e.data, '$.command'),
+            "SELECT json_extract(e.data, '$.tool'), json_extract(e.data, '$.command'),
                     COALESCE(json_extract(e.data, '$.command_truncated'), 0)
              FROM events e INDEXED BY autonomy_activity_shell_window
              WHERE ",
@@ -268,26 +267,14 @@ fn read_shell_activity(
     let rows = statement
         .query_map(params![since, until, INPUT_PROBE_ROWS], |row| {
             Ok((
-                row.get::<_, Option<i64>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, bool>(3)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, bool>(2)?,
             ))
         })
         .map_err(sql_error!())?;
     let mut manual = 0;
     let mut waits = 0;
-    let mut load_check = tx
-        .prepare_cached(
-            "SELECT json_extract(c.args, '$._project_check_goal.check')
-         FROM commands c INDEXED BY autonomy_activity_launch
-         WHERE c.verb = 'launch' AND c.target = ?1
-         ORDER BY c.created_at, c.id LIMIT 1",
-        )
-        .map_err(sql_error!())?;
-    // The frozen launch check is repeated for every shell start it
-    // produces. Decode it once per Agent instead of once per retained event.
-    let mut project_checks = HashMap::new();
     let mut reasons =
         vec!["native command capture depends on the adapter and can be redacted".into()];
     let mut missing_command = false;
@@ -296,21 +283,10 @@ fn read_shell_activity(
             add_cap_reason(&mut reasons, "shell tool starts");
             break;
         }
-        let (agent, tool, command, truncated) = row.map_err(sql_error!())?;
-        let check = match project_checks.entry(agent) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let argv: Option<String> = load_check
-                    .query_row([agent], |row| row.get(0))
-                    .optional()
-                    .map_err(sql_error!())?
-                    .flatten();
-                entry.insert(argv.and_then(|argv| serde_json::from_str::<Vec<String>>(&argv).ok()))
-            }
-        };
+        let (tool, command, truncated) = row.map_err(sql_error!())?;
         missing_command |= truncated || command.is_none();
         let Some(command) = command else { continue };
-        let (check_runs, is_wait) = super::shell::matches(&command, check.as_deref(), &tool);
+        let (check_runs, is_wait) = super::shell::matches(&command, &tool);
         manual += check_runs;
         waits += u64::from(is_wait);
     }
@@ -372,7 +348,6 @@ fn read_shell_activity(
     if goal_overflow || fast_overflow {
         add_cap_reason(&mut reasons, "Swarm check facts");
     }
-    reasons.push("command retention can remove the frozen launch check".into());
     reasons.push("Swarm counts recorded check exits. Older fast checks and checks without a recorded exit are absent".into());
     Ok((
         coverage_row(

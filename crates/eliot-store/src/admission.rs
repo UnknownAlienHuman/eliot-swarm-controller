@@ -16,12 +16,10 @@ fn require_expected_generation(expected: Option<i64>, current: i64) -> Result<()
 }
 
 pub(super) fn command_semantic_payload(request: &SubmitCommand, mut args: Value) -> Result<Value> {
-    // The resolved Goal is daemon-owned. Replays still bind the original
-    // explicit Goal fields and opt-out reason carried by the caller.
+    // The daemon's project policy marker is not part of the caller's request.
     if request.verb == "launch"
         && let Some(args) = args.as_object_mut()
     {
-        args.remove(core::PROJECT_CHECK_GOAL_ARG);
         args.remove(core::PROJECT_POLICY_APPLIED_ARG);
     }
     let mut payload = json!({

@@ -7,12 +7,11 @@ enum Shell {
     PowerShell,
 }
 
-pub(super) fn matches(command: &str, project_check: Option<&[String]>, tool: &str) -> (u64, bool) {
+pub(super) fn matches(command: &str, tool: &str) -> (u64, bool) {
     let mut checks = 0;
     let mut wait = false;
     visit(
         command,
-        project_check,
         shell_style(command, tool),
         0,
         &mut checks,
@@ -21,14 +20,7 @@ pub(super) fn matches(command: &str, project_check: Option<&[String]>, tool: &st
     (checks, wait)
 }
 
-fn visit(
-    command: &str,
-    project_check: Option<&[String]>,
-    shell: Shell,
-    depth: usize,
-    checks: &mut u64,
-    wait: &mut bool,
-) {
+fn visit(command: &str, shell: Shell, depth: usize, checks: &mut u64, wait: &mut bool) {
     if depth > MAX_WRAPPER_DEPTH {
         return;
     }
@@ -39,14 +31,14 @@ fn visit(
             continue;
         };
         if let Some((inner, inner_shell)) = unwrap_shell(program, args) {
-            visit(&inner, project_check, inner_shell, depth + 1, checks, wait);
+            visit(&inner, inner_shell, depth + 1, checks, wait);
             continue;
         }
 
-        if is_check(program, args, project_check) {
+        let program = executable_name(program);
+        if program.eq_ignore_ascii_case("cargo") && is_cargo_check(args) {
             *checks = checks.saturating_add(1);
         }
-        let program = executable_name(program);
         *wait |= program.eq_ignore_ascii_case("sleep")
             || program.eq_ignore_ascii_case("start-sleep")
             || (program.eq_ignore_ascii_case("timeout")
@@ -250,35 +242,7 @@ fn unwrap_shell(program: &str, args: &[String]) -> Option<(String, Shell)> {
     None
 }
 
-fn is_check(program: &str, args: &[String], project_check: Option<&[String]>) -> bool {
-    let program = executable_name(program);
-    let args = cargo_args(program, args);
-    let cargo_check = program.eq_ignore_ascii_case("cargo")
-        && args.first().is_some_and(|arg| {
-            CARGO_CHECKS
-                .iter()
-                .any(|check| arg.eq_ignore_ascii_case(check))
-        });
-    let configured_check = project_check
-        .and_then(|argv| argv.split_first())
-        .is_some_and(|(configured, expected)| {
-            let configured_program = executable_name(configured);
-            let expected = cargo_args(configured_program, expected);
-            configured_program.eq_ignore_ascii_case(program)
-                && args.len() >= expected.len()
-                && args
-                    .iter()
-                    .zip(expected)
-                    .all(|(actual, expected)| actual == expected)
-        });
-    cargo_check || configured_check
-}
-
-fn cargo_args<'a>(program: &str, args: &'a [String]) -> &'a [String] {
-    if !program.eq_ignore_ascii_case("cargo") {
-        return args;
-    }
-
+fn is_cargo_check(args: &[String]) -> bool {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if matches!(
@@ -297,10 +261,12 @@ fn cargo_args<'a>(program: &str, args: &'a [String]) -> &'a [String] {
         } else if arg.starts_with('-') || (arg.starts_with('+') && arg.len() > 1) {
             index += 1;
         } else {
-            break;
+            return CARGO_CHECKS
+                .iter()
+                .any(|check| arg.eq_ignore_ascii_case(check));
         }
     }
-    &args[index..]
+    false
 }
 
 fn executable_name(path: &str) -> &str {
