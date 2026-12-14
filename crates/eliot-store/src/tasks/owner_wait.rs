@@ -70,6 +70,23 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if core::TaskExecutionState::publication_verdict(reason) {
+        // Old verdicts have no diagnostic. Never borrow one from another
+        // generation, revision or a previous refusal of the same Candidate.
+        let detail: Option<String> = db!(conn.query_row(
+            "SELECT json_extract(e.data,'$.error_code') || ': ' || json_extract(e.data,'$.error_message')
+             FROM tasks t JOIN events e ON e.kind='task.publication_blocked' AND e.source='daemon'
+             WHERE t.id=?1 AND json_extract(e.data,'$.task_id')=t.id
+               AND json_extract(e.data,'$.rev')=t.rev AND json_extract(e.data,'$.gen')=t.gen
+               AND json_extract(e.data,'$.reason')=?2
+             ORDER BY e.seq DESC LIMIT 1",
+            params![task, reason], |row| row.get(0),
+        ).optional()).flatten();
+        if let Some(detail) = detail {
+            wait.next_step = format!("{detail}\n\n{}", wait.next_step);
+        }
+        return Ok(wait);
+    }
     if reason == "integration_workflow_changed" {
         wait.owner_action = None;
         return Ok(wait);

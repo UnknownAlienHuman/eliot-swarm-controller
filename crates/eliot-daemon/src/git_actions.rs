@@ -2130,8 +2130,8 @@ async fn run_owned_git(
             Ok::<(), Error>(())
         };
         let (stdout, stderr, (), (exit_code, quiescent, quiescence_class)) = tokio::try_join!(
-            capture_git_output(stdout, eliot_core::limits::MAX_FRAME_BYTES),
-            capture_git_output(stderr, eliot_core::MAX_STDERR_BYTES),
+            capture_git_output(stdout, eliot_core::limits::MAX_FRAME_BYTES, "git.stdout"),
+            capture_git_output(stderr, eliot_core::MAX_STDERR_BYTES, "git.stderr"),
             write,
             wait_owned_child(&mut child),
         )?;
@@ -2158,16 +2158,35 @@ async fn run_owned_git(
                 interrupted: false,
             })
         }
+        Some(Ok(Err(error)))
+            if error.code == ErrorCode::OutputTooLarge
+                && args.first().is_some_and(|arg| arg == "diff") =>
+        {
+            let stopped = stop_owned_child(&mut child).await;
+            if stopped.quiescent {
+                Err(error)
+            } else {
+                Ok(stopped)
+            }
+        }
         Some(Ok(Err(_))) | Some(Err(_)) | None => Ok(stop_owned_child(&mut child).await),
     }
 }
 
-async fn capture_git_output<R: AsyncRead + Unpin>(reader: R, cap: usize) -> Result<Vec<u8>> {
+async fn capture_git_output<R: AsyncRead + Unpin>(
+    reader: R,
+    cap: usize,
+    where_: &'static str,
+) -> Result<Vec<u8>> {
     let capture = capture_bounded(reader, cap, 64 * 1024)
         .await
         .map_err(|_| unavailable("Git output capture failed"))?;
     if capture.exceeded {
-        return Err(unavailable("Git stdout exceeded the process capture bound"));
+        return Err(Error::new(
+            ErrorCode::OutputTooLarge,
+            "Git output exceeded the process capture bound",
+        )
+        .with_where(where_));
     }
     Ok(capture.bytes)
 }

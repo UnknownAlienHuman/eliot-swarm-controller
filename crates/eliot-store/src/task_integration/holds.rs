@@ -101,10 +101,11 @@ impl Store {
         &mut self,
         id: &str,
         reason: &str,
+        error: &Error,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
-        self.task_write(|tx| hold_publication_tx(tx, &read_step(tx, id)?, reason, now))
+        self.task_write(|tx| hold_publication_tx(tx, &read_step(tx, id)?, reason, error, now))
     }
 
     /// Last-resort projection for a worker that could not even decode its Step.
@@ -112,7 +113,8 @@ impl Store {
     pub fn record_publication_failure(
         &mut self,
         id: &str,
-        reason: &str,
+        reason: Option<&str>,
+        error: &Error,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
@@ -133,21 +135,25 @@ impl Store {
                 sync_task_wait_tx(tx, &task, Some("integration_readback"), now)?;
                 return Ok(Vec::new());
             }
-            if let Ok(step) = read_step(tx,id) {
-                if matches!(reason, "integration_target_access" | "integration_origin_unreadable") {
-                    sync_task_wait_tx(tx, &task, Some(reason), now)?;
-                    return Ok(Vec::new());
+            let Some(reason) = reason else { return Ok(Vec::new()) };
+            let decode_error = match read_step(tx,id) {
+                Ok(step) => {
+                    if matches!(reason, "integration_target_access" | "integration_origin_unreadable") {
+                        sync_task_wait_tx(tx, &task, Some(reason), now)?;
+                        return Ok(Vec::new());
+                    }
+                    return hold_publication_tx(tx, &step, reason, error, now);
                 }
-                return hold_publication_tx(tx, &step, reason, now);
-            }
+                Err(error) if error.code == ErrorCode::SourceIntegrity => error,
+                Err(error) => return Err(error),
+            };
             let mut events: Vec<_> = supersede_gate_tx(tx, &task, now)?.into_iter().collect();
-            record_push_outcome_tx(tx, params![id, "failed", "unexpected", Option::<String>::None, now])?;
+            record_push_outcome_tx(tx, params![id, "failed", "integration_preflight", Option::<String>::None, now])?;
             crate::check_runs::close_external_ci_tx(tx, &task, id, now, false)?;
             if integration_control_pending(tx, &task)? {
                 events.extend(settle_deferred_integration_controls_tx(tx, &task, false, now)?);
             } else {
-                settlement::apply_publication_outcome_tx(tx, &load_task_execution_state_on(tx, &task)?, IntegrationTaskOutcome::RetryExhausted, now)?;
-                events.push(integration_event(tx, &task, id, "task.step_unexpected", now)?);
+                events.push(block_task_tx(tx, &task, Some(id), "integration_preflight", &decode_error, now)?);
             }
             Ok(events)
         })
@@ -163,6 +169,7 @@ impl Store {
         attempted: Option<(&TaskPublicationCandidate, i64)>,
         ticket: Option<i64>,
         reason: &str,
+        error: &Error,
         now: i64,
     ) -> Result<Option<Vec<Event>>> {
         self.ensure_task_control_durable()?;
@@ -194,7 +201,7 @@ impl Store {
                         return Ok(Some(Vec::new()));
                     }
                 }
-                (None, Err(_)) => {}
+                (None, Err(current)) if current.code == error.code => {}
                 _ => return Ok(Some(Vec::new())),
             }
             if matches!(
@@ -204,7 +211,9 @@ impl Store {
                 sync_task_wait_tx(tx, task, Some(reason), now)?;
                 return Ok(None);
             }
-            Ok(Some(vec![block_task_tx(tx, task, None, reason, now)?]))
+            Ok(Some(vec![block_task_tx(
+                tx, task, None, reason, error, now,
+            )?]))
         })
     }
 }
@@ -277,7 +286,7 @@ fn recheck_workflow_tx(
             // An unsupported command or an incompatible bound Goal check still
             // needs a corrected definition. Never fall back to the old evidence.
             Err(error) if error.code == ErrorCode::Unsupported => {
-                return block_task_tx(tx, task, None, "integration_preflight", now);
+                return block_task_tx(tx, task, None, "integration_preflight", &error, now);
             }
             Err(error) => return Err(error),
         };
@@ -321,6 +330,7 @@ pub(super) fn block_task_tx(
     task: &str,
     step: Option<&str>,
     reason: &str,
+    error: &Error,
     now: i64,
 ) -> Result<Event> {
     let state = load_task_execution_state_on(tx, task)?;
@@ -330,24 +340,28 @@ pub(super) fn block_task_tx(
             reason: reason.to_owned(),
         },
     )?;
-    apply_task_execution_state_tx(tx, &transition.state, now)?;
     let (workflow_rev, registration_rev, candidate_workflow_rev, publication_rev) =
         crate::tasks::record_publication_inputs_tx(tx, task)?;
-    insert_task_event(
+    // The state transition materializes the Owner wait from this same event.
+    let event = insert_task_event(
         tx,
         now,
         "task.publication_blocked",
         task,
         json!({"task_id":task,"step_id":step,"reason":reason,"rev":state.rev,"gen":state.r#gen,
+               "error_code":error.code,"error_message":error.message,"error_where":error.failure_where,
                "workflow_rev":workflow_rev,"registration_rev":registration_rev,
                "candidate_workflow_rev":candidate_workflow_rev,"publication_rev":publication_rev}),
-    )
+    )?;
+    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    Ok(event)
 }
 
 pub(super) fn hold_publication_tx(
     tx: &Transaction<'_>,
     step: &TaskIntegrationStep,
     reason: &str,
+    error: &Error,
     now: i64,
 ) -> Result<Vec<Event>> {
     if step.phase.effect_pending()
@@ -416,15 +430,15 @@ pub(super) fn hold_publication_tx(
             IntegrationTaskOutcome::RetryExhausted,
             now,
         )?;
-        events.push(integration_event(
+        events.push(insert_task_event(
             tx,
-            task,
-            &step.id,
-            "task.integration_ci_deadline",
             now,
+            "task.integration_ci_deadline",
+            task,
+            json!({"task_id":task,"step_id":step.id,"error_code":error.code,"error_message":error.message}),
         )?);
     } else {
-        events.push(block_task_tx(tx, task, Some(&step.id), reason, now)?);
+        events.push(block_task_tx(tx, task, Some(&step.id), reason, error, now)?);
     }
     Ok(events)
 }

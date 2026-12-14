@@ -33,6 +33,8 @@ impl Store {
         now: i64,
     ) -> Result<(Vec<TaskPublicationWork>, Vec<Event>)> {
         self.ensure_committed_reads()?;
+        // Requalify legacy, unlabelled preflight failures once. Require the
+        // exact failed local Step and its verdict, never a pending sender.
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{}, work AS (
                  SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
@@ -47,7 +49,17 @@ impl Store {
                  WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
                    AND (t.verdict_publication_rev IS NOT COALESCE(p.publication_since,p.revision)
                      OR t.verdict_workflow_rev IS NOT
-                        (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'))
+                        (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
+                     OR (t.held_reason='integration_preflight' AND EXISTS (
+                         SELECT 1 FROM events e JOIN integration_steps s
+                           ON s.id=json_extract(e.data,'$.step_id')
+                         WHERE e.kind='task.publication_blocked' AND e.source='daemon'
+                           AND e.ts=t.updated_at AND json_extract(e.data,'$.task_id')=t.id
+                           AND json_extract(e.data,'$.error_code') IS NULL
+                           AND s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+                           AND s.state='failed' AND s.outcome=t.held_reason
+                           AND s.kind IN ('merge_test','squash') AND s.sender_started=0
+                           AND s.sender_armed=0 AND s.sender_process IS NULL)))
              )
              SELECT common_dir,operation_id,project_id FROM work
              ORDER BY common_dir,operation_id",
