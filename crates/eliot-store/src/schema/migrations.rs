@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = TASK_WAITS_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = CONTROLLER_FACTS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -120,6 +120,7 @@ const TYPED_ARTIFACT_SCRATCH_VERSION: i64 = 222;
 const DROP_CHILD_WAITS_VERSION: i64 = 223;
 const PROBE_COUNT_CAP_REMOVAL_VERSION: i64 = 224;
 const TASK_WAITS_VERSION: i64 = 225;
+const CONTROLLER_FACTS_VERSION: i64 = 226;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -845,6 +846,7 @@ impl Store {
             ));
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
+        migrate!(CONTROLLER_FACTS_VERSION => include_str!("../../migrations/controller_facts.sql"));
         Ok(())
     }
 
@@ -979,6 +981,22 @@ impl Store {
             .map_err(sql_error!())?;
         }
         tx.execute_batch(sql).map_err(sql_error!())?;
+        if version == Some(CONTROLLER_FACTS_VERSION) {
+            let mut evidence = db!(tx.prepare(
+                "SELECT kind,seq,data FROM events WHERE source='daemon' AND kind IN (
+                   'task.done','task.step_merged','task.cancelled','task.integration_cancel_applied',
+                   'task.verdict_recorded','task.gate_rejected') ORDER BY seq"
+            ));
+            let mut rows = db!(evidence.query([]));
+            while let Some(row) = db!(rows.next()) {
+                crate::tasks::record_manager_evidence_tx(
+                    &tx,
+                    &db!(row.get::<_, String>(0)),
+                    db!(row.get(1)),
+                    &decode_json(&db!(row.get::<_, String>(2)))?,
+                )?;
+            }
+        }
         if version == Some(SCOPED_ARTIFACT_VERSION) {
             crate::cleanup::backfill_task_remote_resources_tx(&tx)?;
             crate::task_integration::retire_legacy_remote_steps_tx(&tx)?;

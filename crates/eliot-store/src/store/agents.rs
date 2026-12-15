@@ -220,6 +220,17 @@ pub(crate) fn mark_stopped(
         params![updated_at, id, generation],
     )
 }
+pub(crate) fn record_command_stop_seq(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    seq: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE agents SET command_stop_seq=?3 WHERE id=?1 AND generation=?2",
+        params![agent, generation, seq],
+    )
+}
 pub(crate) fn start_first_generation(
     c: &Connection,
     token: &str,

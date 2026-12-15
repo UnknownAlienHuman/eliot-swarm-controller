@@ -1275,8 +1275,9 @@ pub(crate) fn insert_task_admission_tx<T: serde::Serialize>(
 ) -> Result<()> {
     validate_mutation_admission(tx, id)?;
     db!(tx.execute(
-        "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at,gate_depends)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,
+                 CASE WHEN ?3='task.edit' THEN json_extract(?6,'$.gate.subject.depends') END)",
         params![
             id,
             principal,

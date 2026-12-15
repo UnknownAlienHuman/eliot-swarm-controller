@@ -345,6 +345,12 @@ legacy_writers = []
 callers = ["src/plugin_host/host.rs", "src/router/command_verbs.rs", "src/router/resolution.rs"]
 
 [[table]]
+name = "generation_releases"
+owner = "src/capacity.rs"
+legacy_writers = []
+callers = ["src/restart_capacity.rs", "src/plugin_host/host.rs"]
+
+[[table]]
 name = "git_checkpoint_intents"
 owner = "src/schema.rs"
 legacy_writers = []
@@ -788,6 +794,12 @@ name = "task_analysis_subjects"
 owner = "src/task_attempts/analysis.rs"
 legacy_writers = []
 callers = ["src/router/command/task_execution.rs", "src/router/task_records.rs"]
+
+[[table]]
+name = "task_blockers"
+owner = "src/task_attempts/detector.rs"
+legacy_writers = []
+callers = ["src/router/command/task_execution.rs"]
 
 [[table]]
 name = "task_counter_observations"

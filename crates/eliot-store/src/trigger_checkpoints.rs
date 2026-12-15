@@ -825,7 +825,10 @@ mod task_completion_cause_tests {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE task_admissions(id TEXT PRIMARY KEY,principal TEXT,method TEXT,
-                 digest BLOB,task_id TEXT,receipt TEXT,created_at INTEGER);
+                 digest BLOB,task_id TEXT,receipt TEXT,created_at INTEGER,gate_depends TEXT);
+             CREATE TABLE tasks(id TEXT,parent TEXT,rev INTEGER,gen INTEGER,
+                 terminal_seq INTEGER,terminal_kind TEXT,terminal_rev INTEGER,terminal_gen INTEGER);
+             CREATE TABLE integration_steps(id TEXT,task_id TEXT,rev INTEGER,gen INTEGER);
              CREATE TABLE commands(id TEXT);
              CREATE TABLE writes(id TEXT);
              CREATE TABLE events(seq INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,family TEXT,

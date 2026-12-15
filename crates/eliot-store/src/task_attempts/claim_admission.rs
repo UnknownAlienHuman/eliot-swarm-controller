@@ -710,44 +710,25 @@ impl Store {
                      'task_id', c.id, 'rev', c.rev, 'status', c.status,
                      'planned_rev', json_extract(member.value,'$.rev'),
                      'criteria', json_extract(member.value,'$.criteria'),
-                     'terminal_event', json((
-                         SELECT json_object('seq', e.seq, 'kind', e.kind)
-                         FROM events e
-                         LEFT JOIN integration_steps step
-                             ON e.kind='task.step_merged'
-                             AND step.id=json_extract(e.data,'$.step_id') AND step.task_id=c.id
-                         WHERE e.source='daemon'
-                           AND e.kind IN ('task.done','task.step_merged','task.cancelled',
-                                          'task.integration_cancel_applied')
-                           AND COALESCE(json_extract(e.data,'$.task_id'),
-                                        json_extract(e.data,'$.scope.task'))=c.id
-                           AND ((c.status='cancelled'
-                                 AND e.kind IN ('task.cancelled','task.integration_cancel_applied'))
-                                OR (c.status='done' AND c.rev=json_extract(member.value,'$.rev')
-                                    AND ((e.kind='task.done'
-                                          AND COALESCE(json_extract(e.data,'$.scope.rev'),
-                                                       json_extract(e.data,'$.subject.rev'))=c.rev)
-                                         OR (e.kind='task.step_merged'
-                                             AND step.rev=c.rev AND step.gen=c.gen))))
-                         ORDER BY e.seq DESC LIMIT 1
-                     ))))
+                     'terminal_event', json(CASE
+                         WHEN c.status='cancelled'
+                           AND c.terminal_kind IN ('task.cancelled','task.integration_cancel_applied')
+                         THEN json_object('seq',c.terminal_seq,'kind',c.terminal_kind)
+                         WHEN c.status='done' AND c.rev=json_extract(member.value,'$.rev')
+                           AND c.terminal_rev=c.rev AND c.terminal_kind='task.done'
+                         THEN json_object('seq',c.terminal_seq,'kind',c.terminal_kind)
+                         WHEN c.status='done' AND c.rev=json_extract(member.value,'$.rev')
+                           AND c.terminal_rev=c.rev AND c.terminal_gen=c.gen
+                           AND c.terminal_kind='task.step_merged'
+                         THEN json_object('seq',c.terminal_seq,'kind',c.terminal_kind)
+                         ELSE NULL END)))
                  FROM json_each(t.children) member
                  JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
-               (SELECT json_extract(e.data,'$.verdict.request') FROM events e
-                 WHERE e.kind='task.verdict_recorded'
-                   AND json_extract(e.data,'$.scope.task')=t.id
-                   AND json_extract(e.data,'$.scope.rev')=t.rev
-                   AND json_extract(e.data,'$.verdict.request.kind')='review'
-                   AND json_extract(e.data,'$.verdict.request.verdict')='reject'
-                 ORDER BY e.seq DESC LIMIT 1),
-               (SELECT json_object('gate_id',v.id,'reason',json_extract(e.data,'$.reason'))
-                 FROM events e JOIN task_admissions v ON v.id=json_extract(e.data,'$.gate_id')
-                 WHERE e.kind='task.gate_rejected' AND v.method='task.verdict' AND v.task_id=t.id
-                   AND json_extract(e.data,'$.task_id')=t.id
-                   AND json_extract(e.data,'$.held_reason')='children'
-                   AND json_extract(v.receipt,'$.verdict.request.subject.rev')=t.rev
-                   AND json_extract(v.receipt,'$.verdict.request.subject.gen')=t.gen
-                 ORDER BY e.seq DESC LIMIT 1)
+               CASE WHEN t.rejected_review_rev=t.rev
+                    THEN json(t.rejected_review) END,
+               CASE WHEN t.rejected_acceptance_rev=t.rev
+                      AND t.rejected_acceptance_gen=t.gen
+                    THEN json(t.rejected_acceptance) END
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
              JOIN export_pending d ON d.task_id=t.id AND d.rev=t.rev
              WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'

@@ -3,6 +3,62 @@ use super::*;
 // Expired (common-dir, Task) pairs and the earliest still-live reservation.
 type ReviewReservations = (Vec<(String, String)>, Option<i64>);
 
+// Apply the same revision fences to new evidence and to retained history
+// during upgrade. The manager reads only the latest matching fact.
+pub(crate) fn record_manager_evidence_tx(
+    tx: &Transaction<'_>,
+    kind: &str,
+    seq: i64,
+    data: &Value,
+) -> Result<()> {
+    let subject = &data["subject"];
+    let scope = &data["scope"];
+    let task = data["task_id"].as_str().or_else(|| scope["task"].as_str());
+    match kind {
+        "task.done" | "task.step_merged" | "task.cancelled" | "task.integration_cancel_applied" => {
+            let rev = scope["rev"].as_i64().or_else(|| subject["rev"].as_i64());
+            db!(tx.execute(
+                "UPDATE tasks SET terminal_seq=?2,terminal_kind=?3,terminal_rev=rev,terminal_gen=gen
+                 WHERE id=?1 AND parent IS NOT NULL AND CASE ?3
+                   WHEN 'task.done' THEN rev=?4
+                   WHEN 'task.step_merged' THEN EXISTS (
+                     SELECT 1 FROM integration_steps s WHERE s.id=?5 AND s.task_id=tasks.id
+                       AND s.rev=tasks.rev AND s.gen=tasks.gen)
+                   ELSE 1 END",
+                params![task, seq, kind, rev, data["step_id"].as_str()],
+            ));
+        }
+        "task.verdict_recorded" => {
+            let request = &data["verdict"]["request"];
+            if request["kind"] == "review" && request["verdict"] == "reject" {
+                db!(tx.execute(
+                    "UPDATE tasks SET rejected_review=?3,rejected_review_rev=rev
+                     WHERE id=?1 AND rev=?2 AND mode='aggregate'",
+                    params![
+                        scope["task"].as_str(),
+                        scope["rev"].as_i64(),
+                        encode_json(request)?
+                    ],
+                ));
+            }
+        }
+        "task.gate_rejected" if data["held_reason"] == "children" => {
+            db!(tx.execute(
+                "UPDATE tasks SET rejected_acceptance=json_object('gate_id',?2,'reason',?3),
+                                  rejected_acceptance_rev=rev,rejected_acceptance_gen=gen
+                 WHERE id=?1 AND EXISTS (
+                   SELECT 1 FROM task_admissions v WHERE v.id=?2 AND v.method='task.verdict'
+                     AND v.task_id=tasks.id
+                     AND json_extract(v.receipt,'$.verdict.request.subject.rev')=tasks.rev
+                     AND json_extract(v.receipt,'$.verdict.request.subject.gen')=tasks.gen)",
+                params![task, data["gate_id"].as_str(), data["reason"].as_str()],
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) fn write_task_infra_retry_tx(
     tx: &Transaction<'_>,
     task: &str,
