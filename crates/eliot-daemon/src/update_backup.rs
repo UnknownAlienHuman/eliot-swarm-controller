@@ -2686,12 +2686,51 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
     };
     for id in candidates {
         let bytes = update_backup_bytes(root, &id);
+        // The daemon lock keeps conversion/replacement/restore/candidate
+        // markers stable. The existing operator transition lock serializes
+        // this final check and unlink with update health publication.
+        let _transition = match crate::platform::data_dir::lock_transition(root) {
+            Ok(lock) => lock,
+            Err(error) => {
+                sweep.failed.push((id, error.to_string()));
+                continue;
+            }
+        };
+        match stale_backup_is_referenced(root, &id) {
+            Ok(true) => {
+                sweep
+                    .failed
+                    .push((id, "backup became referenced before deletion".to_owned()));
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                sweep.failed.push((id, error.to_string()));
+                continue;
+            }
+        }
         match discard_update_backup(root, &id) {
             Ok(()) => sweep.discarded.push(StaleBackupDiscard { id, bytes }),
             Err(error) => sweep.failed.push((id, error.to_string())),
         }
     }
     Ok(sweep)
+}
+
+fn stale_backup_is_referenced(root: &Path, id: &str) -> Result<bool> {
+    if DirectConversion::read(root)?.is_some_and(|binding| binding.id == id)
+        || read_store_replacement(root)?.is_some_and(|intent| intent.id == id)
+    {
+        return Ok(true);
+    }
+    let runtime_marker = root.join(RUNTIME_RESTORE);
+    if existing_store_file(&runtime_marker)? && read_runtime_restore_id(&runtime_marker)? == id {
+        return Ok(true);
+    }
+    if read_update_candidate_attempt(root)?.is_some_and(|marker| marker.attempt_id == id) {
+        return Ok(true);
+    }
+    Ok(health_retained_backup_ids(root)?.contains(id))
 }
 
 fn update_backup_bytes(root: &Path, id: &str) -> u64 {
