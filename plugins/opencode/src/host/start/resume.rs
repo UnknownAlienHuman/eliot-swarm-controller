@@ -133,7 +133,6 @@ impl OpenCodePlugin {
                 );
             }
         };
-        let effective = context_effective(effective, false);
         if let Err(error) = session
             .events
             .resume_ready(
@@ -152,20 +151,19 @@ impl OpenCodePlugin {
             );
         }
         session.phase = SessionPhase::Ready;
-        let result = json!({
-            "agent_id": parsed.params.agent_id,
-            "generation": parsed.params.generation,
-            "command_id": parsed.params.command_id,
-            "state": "ready",
-            "native_scope": session.server.native_scope(),
-            "native_ref": retained.id,
-            "requested": {
-                "model": parsed.requested_model,
-                "effort": parsed.requested_effort,
-                "cwd": parsed.workspace.to_string_lossy(),
-            },
-            "effective": effective,
+        let requested = start_requested_plan(StartRequestedPlan {
+            model: parsed.requested_model.clone(),
+            effort: parsed.requested_effort.clone(),
+            cwd: parsed.workspace.to_string_lossy().into_owned(),
+            ..Default::default()
         });
+        let result = start_ready_result(
+            &parsed.params,
+            session.server.native_scope(),
+            &retained.id,
+            requested,
+            effective,
+        );
         self.session = Some(session);
         Ok(result)
     }
@@ -649,23 +647,7 @@ impl OpenCodePlugin {
         } else {
             true
         };
-        let mut effective_value = json!({
-            "model": effective.model.as_ref().map(|model| format!("{}/{}", model.provider_id, model.id)),
-            "model_verified": model_verified,
-            "model_variant": effective_variant.clone(),
-            "effort": effective_variant,
-            "effort_verified": effort_verified,
-            "agent": effective.agent.clone(),
-            "agent_verified": agent_verified,
-            "cwd": effective.location.as_ref().map(|location| location.directory.clone()),
-        });
-        effective_value = model_catalogue.attach(effective_value);
-        effective_value["native_subagents"] = json!(if deny_native_subagents {
-            "deny"
-        } else {
-            "allow"
-        });
-        effective_value["native_subagents_verified"] = json!(subagents_verified);
+        let (context_limit, output_limit, catalogue_omits_model) = model_catalogue.parts();
         // The regenerated provider fragment still bounds the retained model.
         if let Some(provider) = parsed.local_provider.as_ref()
             && let Some(model) = effective.model.as_ref()
@@ -680,10 +662,45 @@ impl OpenCodePlugin {
             ));
         }
         // Keep the effective MCP proof read before the setters.
-        effective_value["mcp_servers"] = mcp_servers;
-        effective_value["mcp_servers_verified"] = json!(mcp_servers_verified);
-        effective_value["mcp_policy"] = json!(parsed.requested_mcp_policy.as_str());
-        Ok(effective_value)
+        Ok(start_effective_readback(StartEffectiveReadback {
+            model: effective
+                .model
+                .as_ref()
+                .map(|model| format!("{}/{}", model.provider_id, model.id)),
+            model_verified: Some(model_verified),
+            effort: effective_variant.clone(),
+            effort_verified,
+            cwd: Some(
+                effective
+                    .location
+                    .as_ref()
+                    .map(|location| location.directory.clone()),
+            ),
+            mcp_servers: Some((mcp_servers, mcp_servers_verified)),
+            mcp_policy: Some(parsed.requested_mcp_policy.as_str().to_owned()),
+            catalogue_omits_model,
+            context_points: vec![InjectPoint::NextInput],
+            extra: vec![
+                ("model_variant".to_owned(), json!(effective_variant)),
+                ("agent".to_owned(), json!(effective.agent.clone())),
+                ("agent_verified".to_owned(), json!(agent_verified)),
+                ("context_limit".to_owned(), json!(context_limit)),
+                ("output_limit".to_owned(), json!(output_limit)),
+                (
+                    "native_subagents".to_owned(),
+                    json!(if deny_native_subagents {
+                        "deny"
+                    } else {
+                        "allow"
+                    }),
+                ),
+                (
+                    "native_subagents_verified".to_owned(),
+                    json!(subagents_verified),
+                ),
+            ],
+            ..Default::default()
+        }))
     }
 
     fn resume_configure_error(error: Error, earlier_write: bool) -> Error {

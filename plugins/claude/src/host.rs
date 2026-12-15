@@ -15,12 +15,14 @@ use eliot_plugin::{
     native_transport::NativeLaunch,
     protocol::stream_sources,
     session::{
-        self, agent_resume_subject, attach_reply_diagnostics, begin_stop, contextual_error, decode,
-        ensure_dedicated_reader, frozen_start_profile, frozen_start_program,
+        self, StartEffectiveReadback, StartRequestedPlan, agent_resume_subject,
+        attach_reply_diagnostics, begin_stop, contextual_error, decode, ensure_dedicated_reader,
+        ensure_fresh_start, ensure_no_start_input, frozen_start_profile, frozen_start_program,
         frozen_start_workspace, initialize_fields_valid, native_no_write, not_initialized,
         optional_profile_text, register_native_process, rejected_control, request_reply_ids,
-        unknown_control, unknown_snapshot, validate_binding, validate_identity,
-        validate_source_plan, with_claimed_context, with_context_points, with_safe_point_steer,
+        start_effective_readback, start_ready_result, start_requested_plan, unknown_control,
+        unknown_snapshot, validate_binding, validate_identity, validate_source_plan,
+        with_claimed_context,
     },
     skill,
     start_classification::{StartPoint, format_start_reason, start_failure},
@@ -459,12 +461,7 @@ impl ClaudePlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Claude"))?;
-        if params.initial.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Claude start does not accept input; send it as a separate command",
-            ));
-        }
+        ensure_no_start_input(params, "Claude")?;
         let resume_subject = agent_resume_subject(params, "Claude")?;
         validate_source_plan(
             "Claude",
@@ -750,13 +747,22 @@ impl ClaudePlugin {
         // status per server, verified on installed 2.1.321); the event task
         // retains that observed set and attaches it to the turn terminal, so
         // the reducer merges it into the effective set with verified true.
-        // An absent or malformed init inventory stays unknown.
-        let effective =
-            start_effective_settings(&readback, effective_mode, plan.requested_mcp_policy);
-        Ok(session::with_model_catalogue_diagnostic(
-            effective,
+        // An absent or malformed init inventory stays unknown. Initialize
+        // has no effective effort field: the environment can override
+        // --effort, and a model or maxEffortLevel setting can cap the result.
+        Ok(start_effective_readback(StartEffectiveReadback {
+            mcp_servers: Some((Value::Null, false)),
+            mcp_policy: Some(plan.requested_mcp_policy.as_str().to_owned()),
             catalogue_omits_model,
-        ))
+            context_points: vec![InjectPoint::NextInput, InjectPoint::TurnSafePoint],
+            steer_delivery: Some(InjectPoint::TurnSafePoint),
+            extra: vec![
+                ("permission_mode".to_owned(), json!(effective_mode)),
+                ("session_state".to_owned(), json!(readback.session_state)),
+                ("pid".to_owned(), json!(readback.pid)),
+            ],
+            ..Default::default()
+        }))
     }
 
     /// Commit `session.ready` and retain the ready session. If readiness is
@@ -824,23 +830,22 @@ impl ClaudePlugin {
             ));
         }
         session.phase = SessionPhase::Ready;
-        let result = json!({
-            "agent_id": params.agent_id.clone(),
-            "generation": params.generation,
-            "command_id": params.command_id.clone(),
-            "state": "ready",
-            "native_scope": session.native_scope.clone(),
-            "native_ref": plan.session_id.clone(),
-            "requested": {
-                "model": plan.requested_model.clone(),
-                "permission_mode": plan.requested_permission_mode.clone(),
-                "effort": plan.requested_effort.clone(),
-                "cwd": plan.workspace.to_string_lossy(),
-                "mcp_policy": plan.requested_mcp_policy.as_str(),
-                "mcp_allow": plan.requested_mcp_allow.clone(),
-            },
-            "effective": effective,
+        let requested = start_requested_plan(StartRequestedPlan {
+            model: plan.requested_model.clone(),
+            effort: plan.requested_effort.clone(),
+            cwd: plan.workspace.to_string_lossy().into_owned(),
+            permission_mode: Some(plan.requested_permission_mode.clone()),
+            mcp_policy: Some(plan.requested_mcp_policy.as_str().to_owned()),
+            mcp_allow: Some(plan.requested_mcp_allow.clone()),
+            ..Default::default()
         });
+        let result = start_ready_result(
+            params,
+            &session.native_scope,
+            &plan.session_id,
+            requested,
+            effective,
+        );
         self.session = Some(session);
         Ok(result)
     }
@@ -919,12 +924,10 @@ impl ClaudePlugin {
     /// The daemon sends agent.start exactly once per freshly spawned plugin
     /// process: a bound or settled plugin never starts again.
     fn start_params(&self, raw: &Value) -> Result<AgentStartParams> {
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Claude plugin already received agent.start",
-            ));
-        }
+        ensure_fresh_start(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Claude",
+        )?;
         let params: AgentStartParams = decode(raw, "Claude agent.start params are invalid")?;
         validate_identity(
             &params.agent_id,
@@ -2263,29 +2266,6 @@ fn check_effort_override(
         ));
     }
     Ok(())
-}
-
-fn start_effective_settings(
-    readback: &InitializeReadback,
-    permission_mode: Option<String>,
-    mcp_policy: McpPolicy,
-) -> Value {
-    // Initialize has no effective effort field. The environment can override
-    // --effort, and a model or maxEffortLevel setting can cap the result.
-    with_safe_point_steer(with_context_points(
-        json!({
-            "model": null,
-            "effort": null,
-            "effort_verified": false,
-            "permission_mode": permission_mode,
-            "session_state": readback.session_state,
-            "pid": readback.pid,
-            "mcp_policy": mcp_policy.as_str(),
-            "mcp_servers": null,
-            "mcp_servers_verified": false,
-        }),
-        &[InjectPoint::NextInput, InjectPoint::TurnSafePoint],
-    ))
 }
 
 /// The shared start/input/stop commands plus the Claude-only interrupt,

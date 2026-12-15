@@ -75,31 +75,13 @@ pub(super) fn validate_start_plan(
     params: &AgentStartParams,
     initialized: &Initialized,
 ) -> Result<ValidatedStartPlan> {
-    if params.initial.is_some() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Codex start does not accept input; send it as a separate command",
-        ));
-    }
-    let resume_subject = params
-        .resume_from
-        .as_ref()
-        .map(|resume| {
-            parse_resume_subject(
-                resume,
-                params.source_state.as_ref(),
-                &params.agent_id,
-                params.generation,
-                "Codex",
-            )
-        })
-        .transpose()
-        .map_err(|mut error| {
-            if error.code == ErrorCode::Unknown {
-                error.code = ErrorCode::NativeReadback;
-            }
-            error
-        })?;
+    ensure_no_start_input(params, "Codex")?;
+    let resume_subject = agent_resume_subject(params, "Codex").map_err(|mut error| {
+        if error.code == ErrorCode::Unknown {
+            error.code = ErrorCode::NativeReadback;
+        }
+        error
+    })?;
     validate_source_plan(
         "Codex",
         &["session", "turn", "message", "tool", "request"],
@@ -109,14 +91,12 @@ pub(super) fn validate_start_plan(
         .profile
         .as_ref()
         .ok_or_else(|| local_start_plan_profile_error("Codex requires a frozen profile object"))?;
-    let profile = frozen_profile
-        .as_object()
-        .ok_or_else(|| local_start_plan_profile_error("Codex requires a frozen profile object"))?;
-    if profile.get("harness").and_then(Value::as_str) != Some("codex") {
-        return Err(local_start_plan_profile_error(
-            "Codex plugin received a profile for another harness",
-        ));
-    }
+    let profile = frozen_start_profile(params, "Codex", "codex").map_err(|error| {
+        error.with_origin(
+            eliot_core::FailureOrigin::Swarm,
+            "local Codex start-plan validation",
+        )
+    })?;
     let route = CodexRoute::from_profile(frozen_profile)?;
     let frozen_store = frozen_store_binding(profile)?;
     let catalogue_digest = profile
@@ -164,17 +144,12 @@ pub(super) fn validate_start_plan(
             "Codex provider probe permissions are invalid",
         ));
     }
-    let workspace = params
-        .workspace
-        .as_deref()
-        .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| local_start_plan_profile_error("Codex requires an existing workspace"))?;
-    if !workspace.is_dir() {
-        return Err(local_start_plan_profile_error(
-            "Codex workspace must be an existing directory",
-        ));
-    }
+    let workspace = frozen_start_workspace(params, "Codex").map_err(|error| {
+        error.with_origin(
+            eliot_core::FailureOrigin::Swarm,
+            "local Codex start-plan validation",
+        )
+    })?;
     let program = profile
         .get("cmd")
         .map(|value| {

@@ -5,8 +5,9 @@
 //! identity/binding validation, unknown snapshots, contextual errors,
 //! native process registration, the no-write code predicate, stream event
 //! commits/gaps, the bounded native-error/final-text attachments, control
-//! outcomes, request event ids, optional profile text, and resume subjects
-//! are identical up to the harness name. This module holds the single copy;
+//! outcomes, request event ids, optional profile text, resume subjects, and
+//! the session.ready readback/requested shapes are identical up to the
+//! harness name. This module holds the single copy;
 //! each plugin passes its own display name (`"Muse"`, `"OpenCode"`,
 //! `"Codex"`, `"Claude"`) and id prefix (`"muse"`, `"opencode"`, `"codex"`,
 //! `"claude"`). No trait: the shared state is passed by reference through
@@ -467,16 +468,163 @@ pub fn with_context_points(mut effective: Value, points: &[InjectPoint]) -> Valu
     effective
 }
 
-/// Declare in a `session.ready` effective object that this session has no
-/// native steer and takes `steer` at a turn safe point.
-pub fn with_safe_point_steer(mut effective: Value) -> Value {
-    if let Some(object) = effective.as_object_mut() {
-        object.insert(
+/// One session.ready effective-profile readback for every stream-owning
+/// adapter (Muse, OpenCode, Codex, Claude). The struct names the shared
+/// vocabulary the Store reducer, the attention lookup and owner reads
+/// consume; `extra` carries the few vendor-only keys (model provider,
+/// approval projection, catalogue limits). A slot that stays `None` omits
+/// its key, so an adapter that never observed a value (Claude's serving
+/// model, Muse's MCP inventory) emits no key instead of a fabricated one.
+#[derive(Default)]
+pub struct StartEffectiveReadback {
+    /// Effective model; `None` renders null.
+    pub model: Option<String>,
+    /// Native selector-admission proof; `None` omits the key.
+    pub model_verified: Option<bool>,
+    /// Effective effort; `None` renders null.
+    pub effort: Option<String>,
+    pub effort_verified: bool,
+    /// Effective cwd; `None` omits the key, `Some(None)` renders null.
+    pub cwd: Option<Option<String>>,
+    /// Observed MCP server names plus their proof; `None` omits both keys.
+    pub mcp_servers: Option<(Value, bool)>,
+    /// Frozen worker MCP policy; `None` omits the key.
+    pub mcp_policy: Option<String>,
+    /// Effective permission posture; `None` omits the key.
+    pub permissions: Option<Value>,
+    /// Advisory catalogue omission, inserted only when true.
+    pub catalogue_omits_model: bool,
+    /// Context points the session consumes (possibly empty).
+    pub context_points: Vec<InjectPoint>,
+    /// Where the session takes `steer`; `None` omits the key.
+    pub steer_delivery: Option<InjectPoint>,
+    /// Vendor-only keys; a core name here never overrides the core slot.
+    pub extra: Vec<(String, Value)>,
+}
+
+/// Build the session.ready effective-profile readback. This is the only
+/// constructor: every adapter passes its native observations through it, so
+/// the shared keys keep one meaning and one presence rule.
+pub fn start_effective_readback(spec: StartEffectiveReadback) -> Value {
+    let mut effective = Map::new();
+    for (key, value) in spec.extra {
+        effective.insert(key, value);
+    }
+    effective.insert("model".to_owned(), json!(spec.model));
+    if let Some(verified) = spec.model_verified {
+        effective.insert("model_verified".to_owned(), Value::Bool(verified));
+    }
+    effective.insert("effort".to_owned(), json!(spec.effort));
+    effective.insert(
+        "effort_verified".to_owned(),
+        Value::Bool(spec.effort_verified),
+    );
+    if let Some(cwd) = spec.cwd {
+        effective.insert("cwd".to_owned(), json!(cwd));
+    }
+    if let Some((servers, verified)) = spec.mcp_servers {
+        effective.insert("mcp_servers".to_owned(), servers);
+        effective.insert("mcp_servers_verified".to_owned(), Value::Bool(verified));
+    }
+    if let Some(policy) = spec.mcp_policy {
+        effective.insert("mcp_policy".to_owned(), Value::String(policy));
+    }
+    if let Some(permissions) = spec.permissions {
+        effective.insert("permissions".to_owned(), permissions);
+    }
+    if spec.catalogue_omits_model {
+        effective.insert("catalogue_omits_model".to_owned(), Value::Bool(true));
+    }
+    effective.insert(
+        "context_points".to_owned(),
+        serde_json::to_value(&spec.context_points).unwrap_or(Value::Null),
+    );
+    if let Some(point) = spec.steer_delivery {
+        effective.insert(
             eliot_core::STEER_DELIVERY_FIELD.to_owned(),
-            serde_json::to_value(InjectPoint::TurnSafePoint).unwrap_or(Value::Null),
+            serde_json::to_value(point).unwrap_or(Value::Null),
         );
     }
-    effective
+    Value::Object(effective)
+}
+
+/// One session.ready requested-plan shape for every stream-owning adapter:
+/// the frozen start plan echoed back beside its effective readback. Optional
+/// slots and `extra` keep each harness permission vocabulary exact; no
+/// adapter invents its own envelope.
+#[derive(Default)]
+pub struct StartRequestedPlan {
+    /// Requested model; `None` renders null (the harness default applies).
+    pub model: Option<String>,
+    /// Requested effort; `None` renders null.
+    pub effort: Option<String>,
+    pub cwd: String,
+    /// Frozen permission posture (`permissions` vocabulary); `None` omits.
+    pub permissions: Option<String>,
+    /// Frozen Codex approval policy; `None` omits the key.
+    pub approval_policy: Option<String>,
+    /// Frozen Muse approval mode; `None` omits, `Some(None)` renders null.
+    pub approval: Option<Option<String>>,
+    /// Frozen Claude permission mode; `None` omits, `Some(None)` renders null.
+    pub permission_mode: Option<Option<String>>,
+    /// Frozen worker MCP policy; `None` omits the key.
+    pub mcp_policy: Option<String>,
+    /// Frozen MCP allow list; `None` omits the key.
+    pub mcp_allow: Option<Vec<String>>,
+    /// Vendor-only keys; a core name here never overrides the core slot.
+    pub extra: Vec<(String, Value)>,
+}
+
+/// Build the session.ready requested-plan object. This is the only
+/// constructor: every adapter passes its frozen plan through it.
+pub fn start_requested_plan(spec: StartRequestedPlan) -> Value {
+    let mut requested = Map::new();
+    for (key, value) in spec.extra {
+        requested.insert(key, value);
+    }
+    requested.insert("model".to_owned(), json!(spec.model));
+    requested.insert("effort".to_owned(), json!(spec.effort));
+    requested.insert("cwd".to_owned(), Value::String(spec.cwd));
+    if let Some(permissions) = spec.permissions {
+        requested.insert("permissions".to_owned(), Value::String(permissions));
+    }
+    if let Some(policy) = spec.approval_policy {
+        requested.insert("approval_policy".to_owned(), Value::String(policy));
+    }
+    if let Some(approval) = spec.approval {
+        requested.insert("approval".to_owned(), json!(approval));
+    }
+    if let Some(mode) = spec.permission_mode {
+        requested.insert("permission_mode".to_owned(), json!(mode));
+    }
+    if let Some(policy) = spec.mcp_policy {
+        requested.insert("mcp_policy".to_owned(), Value::String(policy));
+    }
+    if let Some(allow) = spec.mcp_allow {
+        requested.insert("mcp_allow".to_owned(), json!(allow));
+    }
+    Value::Object(requested)
+}
+
+/// One agent.start ready result: identity, native binding, the frozen plan
+/// and its effective readback. No adapter invents its own envelope.
+pub fn start_ready_result(
+    params: &AgentStartParams,
+    native_scope: &str,
+    native_ref: &str,
+    requested: Value,
+    effective: Value,
+) -> Value {
+    json!({
+        "agent_id": params.agent_id,
+        "generation": params.generation,
+        "command_id": params.command_id,
+        "state": "ready",
+        "native_scope": native_scope,
+        "native_ref": native_ref,
+        "requested": requested,
+        "effective": effective,
+    })
 }
 
 /// `bad_state` for a request that arrived before `initialize`.
@@ -971,6 +1119,31 @@ pub fn required_native_cmd<'a>(snapshot: &'a Value, message: &str) -> Result<&'a
 fn nonblank_native_cmd(cmd: Option<&Value>) -> Option<&str> {
     cmd.and_then(Value::as_str)
         .filter(|cmd| !cmd.trim().is_empty())
+}
+
+/// Refuse a start that arrived after one already bound or settled this
+/// plugin process. The daemon sends agent.start exactly once per freshly
+/// spawned plugin process; a second start is caller error, never a retry.
+pub fn ensure_fresh_start(started: bool, harness: &str) -> Result<()> {
+    if started {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            format!("{harness} plugin already received agent.start"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse inline start input. Every adapter takes its first input as a
+/// separate command, never inside agent.start.
+pub fn ensure_no_start_input(params: &AgentStartParams, harness: &str) -> Result<()> {
+    if params.initial.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            format!("{harness} start does not accept input; send it as a separate command"),
+        ));
+    }
+    Ok(())
 }
 
 pub fn frozen_start_profile<'a>(

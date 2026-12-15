@@ -31,14 +31,10 @@ impl CodexPlugin {
             &params.command_id,
             "Codex",
         )?;
-        // The daemon sends agent.start exactly once per freshly spawned plugin
-        // process: a bound or settled plugin never starts again.
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Codex plugin already received agent.start",
-            ));
-        }
+        ensure_fresh_start(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Codex",
+        )?;
         let initialized = self
             .initialized
             .as_ref()
@@ -743,28 +739,35 @@ impl CodexPlugin {
         let model_verified = readback.model == selected_model;
         // Names only from the native inventory; `None` stays null so an
         // unobserved surface is never reported as an observed one.
-        let mcp_servers = mcp_readback
-            .servers
-            .map(|servers| Value::Array(servers.into_iter().map(Value::String).collect()))
-            .unwrap_or(Value::Null);
-        let effective = json!({
-            "model": readback.model.clone(),
-            "model_provider": readback.model_provider.clone(),
-            "cwd": readback.cwd.clone(),
-            "permissions": readback.sandbox.clone(),
-            "approval_policy": readback.approval_policy.clone(),
-            "effort": readback.reasoning_effort.clone(),
-            "model_verified": model_verified,
-            "effort_verified": effort_verified,
-            "mcp_policy": plan.mcp_policy.as_str(),
-            "mcp_servers": mcp_servers,
-            "mcp_servers_verified": mcp_readback.verified,
+        let effective = start_effective_readback(StartEffectiveReadback {
+            model: Some(readback.model.clone()),
+            model_verified: Some(model_verified),
+            effort: readback.reasoning_effort.clone(),
+            effort_verified,
+            cwd: Some(Some(readback.cwd.clone())),
+            mcp_servers: Some((
+                mcp_readback
+                    .servers
+                    .map(|servers| Value::Array(servers.into_iter().map(Value::String).collect()))
+                    .unwrap_or(Value::Null),
+                mcp_readback.verified,
+            )),
+            mcp_policy: Some(plan.mcp_policy.as_str().to_owned()),
+            permissions: Some(readback.sandbox.clone()),
+            catalogue_omits_model,
+            context_points: vec![InjectPoint::NextInput, InjectPoint::ActiveTurn],
+            extra: vec![
+                (
+                    "model_provider".to_owned(),
+                    Value::String(readback.model_provider.clone()),
+                ),
+                (
+                    "approval_policy".to_owned(),
+                    readback.approval_policy.clone(),
+                ),
+            ],
+            ..Default::default()
         });
-        let effective = with_model_catalogue_diagnostic(effective, catalogue_omits_model);
-        let effective = with_context_points(
-            effective,
-            &[InjectPoint::NextInput, InjectPoint::ActiveTurn],
-        );
         if let Err(error) = session
             .events
             .ready(
@@ -785,27 +788,28 @@ impl CodexPlugin {
             ));
         }
         session.phase = SessionPhase::Ready;
-        let mut result = json!({
-            "agent_id": params.agent_id,
-            "generation": params.generation,
-            "command_id": params.command_id,
-            "state": "ready",
-            "native_scope": session.native_scope.clone(),
-            "native_ref": readback.thread.id,
-            "requested": {
-                "model": plan.requested_model.clone(),
-                "effort": selected_effort,
-                "cwd": plan.workspace.to_string_lossy(),
-                "permissions": plan.permissions.clone(),
-                "approval_policy": plan.approval_policy.clone(),
-                "mcp_policy": plan.mcp_policy.as_str(),
-                "mcp_allow": plan.mcp_allow.clone(),
-            },
-            "effective": effective,
+        let requested = start_requested_plan(StartRequestedPlan {
+            model: plan.requested_model.clone(),
+            effort: selected_effort,
+            cwd: plan.workspace.to_string_lossy().into_owned(),
+            permissions: Some(plan.permissions.clone()),
+            approval_policy: Some(plan.approval_policy.clone()),
+            mcp_policy: Some(plan.mcp_policy.as_str().to_owned()),
+            mcp_allow: Some(plan.mcp_allow.clone()),
+            extra: session
+                .collaboration_mode
+                .map(|mode| ("collaboration_mode".to_owned(), json!(mode)))
+                .into_iter()
+                .collect(),
+            ..Default::default()
         });
-        if let Some(mode) = session.collaboration_mode {
-            result["requested"]["collaboration_mode"] = json!(mode);
-        }
+        let result = start_ready_result(
+            &params,
+            &session.native_scope,
+            &readback.thread.id,
+            requested,
+            effective,
+        );
         session.restart = Some(Box::new(AgentRestart { params, plan }));
         self.session = Some(session);
         Ok(result)

@@ -5,7 +5,10 @@ use crate::native::types::{
 };
 use eliot_core::TaskAttemptStartParams;
 use eliot_plugin::AgentStartParams;
-use eliot_plugin::session::{register_native_process, with_context_points};
+use eliot_plugin::session::{
+    StartEffectiveReadback, StartRequestedPlan, ensure_fresh_start, register_native_process,
+    start_effective_readback, start_ready_result, start_requested_plan,
+};
 use eliot_plugin::start_classification::{StartPoint, is_proven_no_effect, start_failure};
 
 /// Native `initialize` client identifier. The installed host requires a
@@ -284,14 +287,10 @@ impl MusePlugin {
         source: Option<RuntimeSource>,
         task: Option<TaskStartup>,
     ) -> Result<Value> {
-        // The daemon sends agent.start exactly once per freshly spawned
-        // plugin process: a bound or settled plugin never starts again.
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Muse plugin already received agent.start",
-            ));
-        }
+        ensure_fresh_start(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Muse",
+        )?;
         // Task Attempt generations can start at zero. `task_start` already
         // validates the exact Task scope before adapting it to these params.
         if task.is_none() {
@@ -849,25 +848,33 @@ impl MusePlugin {
         } else {
             native_session.workspace_root.as_deref()
         };
-        let effective = json!({
-            "model": effective_model.clone(),
-            "model_provider": native_session.provider_id.clone(),
-            "model_verified": false,
-            "cwd": effective_root,
-            "effort": initialized_native.effort.clone(),
-            "effort_verified": effort_verified,
-            "approval": effective_approval.clone(),
-            "approval_verified": approval_verified,
-            "permissions": Value::Null,
-            "permissions_verified": false,
-            "schema_fingerprint": initialized_native.fingerprint.clone(),
+        let effective = start_effective_readback(StartEffectiveReadback {
+            model: effective_model.clone(),
+            model_verified: Some(false),
+            effort: initialized_native.effort.clone(),
+            effort_verified,
+            cwd: Some(effective_root.map(str::to_owned)),
+            permissions: Some(Value::Null),
+            catalogue_omits_model: initialized_native.catalogue_omits_model,
+            context_points: vec![InjectPoint::NextInput, InjectPoint::ActiveTurn],
+            extra: vec![
+                (
+                    "model_provider".to_owned(),
+                    json!(native_session.provider_id.clone()),
+                ),
+                ("approval".to_owned(), json!(effective_approval.clone())),
+                (
+                    "approval_verified".to_owned(),
+                    Value::Bool(approval_verified),
+                ),
+                ("permissions_verified".to_owned(), Value::Bool(false)),
+                (
+                    "schema_fingerprint".to_owned(),
+                    json!(initialized_native.fingerprint.clone()),
+                ),
+            ],
+            ..Default::default()
         });
-        let effective =
-            with_model_catalogue_diagnostic(effective, initialized_native.catalogue_omits_model);
-        let effective = with_context_points(
-            effective,
-            &[InjectPoint::NextInput, InjectPoint::ActiveTurn],
-        );
         // The effective settings are checked BEFORE readiness: on any
         // mismatch no `session.ready` is published.
         let checks = [
@@ -966,22 +973,21 @@ impl MusePlugin {
                 .await,
             );
         }
-        let mut result = json!({
-            "agent_id": params.agent_id,
-            "generation": params.generation,
-            "command_id": params.command_id,
-            "state": "ready",
-            "native_scope": session.native_scope.clone(),
-            "native_ref": native_session.session_id,
-            "requested": {
-                "model": requested_model,
-                "effort": initialized_native.effort,
-                "approval": requested_approval,
-                "permissions": requested_permissions,
-                "cwd": workspace.to_string_lossy(),
-            },
-            "effective": effective,
+        let requested = start_requested_plan(StartRequestedPlan {
+            model: requested_model,
+            effort: initialized_native.effort,
+            cwd: workspace.to_string_lossy().into_owned(),
+            permissions: Some(requested_permissions),
+            approval: Some(requested_approval),
+            ..Default::default()
         });
+        let mut result = start_ready_result(
+            &params,
+            &session.native_scope,
+            &native_session.session_id,
+            requested,
+            effective,
+        );
         // Whether the resume late-joiner pull landed. `failed` is visible but
         // never fatal: the re-issued stream requests still adopt the pointers.
         if let Some(pulled) = snapshot_pull
