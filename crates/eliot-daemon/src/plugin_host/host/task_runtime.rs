@@ -661,6 +661,36 @@ impl PluginHost {
         decode_task_turn(&value, "Task detector steer readback").map(Some)
     }
 
+    /// Whether this Attempt's named Runtime Job exists. Every local Task
+    /// Runtime, detached or not, runs inside it, so on Windows its absence
+    /// means no Runtime process of this Attempt is alive. Other platforms
+    /// name no such Job and cannot prove absence this way.
+    pub(crate) fn task_runtime_job_exists(
+        &self,
+        intent: &eliot_store::TaskRuntimeIntent,
+    ) -> Result<bool> {
+        if intent.custody_namespace.trim().is_empty() {
+            // A start without a custody namespace is refused before spawn.
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            let name = platform::custody::agent_custody_name(
+                &intent.custody_namespace,
+                &task_scope_key(&intent.scope),
+                intent.scope.r#gen,
+            );
+            platform::windows::named_job_exists(&name)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "This platform cannot prove a Task Runtime absent without its recorded process",
+            ))
+        }
+    }
+
     /// Read the live native session for the original start scope. Lack of a
     /// retained client or native-session evidence is intentionally inconclusive;
     /// callers must not turn it into an absence proof.

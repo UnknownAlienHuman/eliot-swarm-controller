@@ -250,6 +250,10 @@ pub enum TaskLaunchRefusal<'a> {
     Profile(&'a str),
     AdoptionProject,
     RestoredAdoption,
+    /// A start without a recorded process whose sender has ended, and for
+    /// which neither the Attempt's Runtime Job nor the start's Runtime journal
+    /// exists. Nothing can still run or begin native work for it.
+    UnspawnedStart,
     Other,
 }
 

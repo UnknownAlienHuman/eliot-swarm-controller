@@ -18,6 +18,7 @@ use eliot_core::{
     ProviderRestrictionKind, Result, RuntimeDeadlines, TaskNativeSession,
     TaskRevisionChangedParams, TaskRouteWait,
 };
+use eliot_plugin::sync::LockExt as _;
 use eliot_store::{
     GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer,
     TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent,
@@ -541,10 +542,7 @@ impl Router {
             return Ok(());
         }
         if intent.is_unbound_restored_adoption_start() {
-            if crate::update_backup::restored_task_start_has_journal(
-                &self.inner.data_root,
-                &intent.scope,
-            )? {
+            if crate::update_backup::task_start_has_journal(&self.inner.data_root, &intent.scope)? {
                 return Err(Error::new(
                     ErrorCode::ProcessCustodyUnproven,
                     "Restored adoption has Runtime journal evidence without its original custody. Restore the matching Store backup or WAL.",
@@ -564,6 +562,15 @@ impl Router {
                 .await?;
             self.publish_locked(&change.events);
             return Ok(());
+        }
+        if intent.intent_kind == TaskIntentKind::Start
+            && intent.process_identity.is_none()
+            && matches!(
+                intent.dispatch_state,
+                TaskDispatchState::Sending | TaskDispatchState::Unknown
+            )
+        {
+            return self.settle_unspawned_task_start(intent).await;
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
@@ -689,6 +696,50 @@ impl Router {
         Ok(())
     }
 
+    /// A start that never recorded a process is settled only when nothing can
+    /// still run or begin native work for it: no sender remains, the
+    /// Attempt's named Runtime Job does not exist, and the Runtime journal that
+    /// precedes every native send does not exist.
+    async fn settle_unspawned_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        let scope = &intent.scope;
+        if self
+            .inner
+            .task_start_senders
+            .lock_recover()
+            .contains(&scope.op_id)
+        {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task start is still being sent; its Runtime custody is not settled",
+            ));
+        }
+        if self.inner.plugin_host.task_runtime_job_exists(intent)? {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task Runtime Job exists without a recorded process identity",
+            ));
+        }
+        if crate::update_backup::task_start_has_journal(&self.inner.data_root, scope)? {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task start has Runtime journal evidence without a recorded process identity",
+            ));
+        }
+        let change = self
+            .inner
+            .store
+            .settle_task_launch_refused(
+                scope,
+                TaskLaunchRefusal::UnspawnedStart,
+                None,
+                NativeWorkEvidence::ConfirmedAbsent,
+                &operation_id(),
+            )
+            .await?;
+        self.publish_locked(&change.events);
+        Ok(())
+    }
+
     async fn dispatch_task_intent(
         &self,
         scope: &CommandScope,
@@ -763,22 +814,30 @@ impl Router {
                 let error = match self.recover_task_start(&start, false, None).await {
                     Err(error) => error,
                     Ok(()) => {
-                        let store = self.inner.store.readers().snapshot()?;
-                        if store
-                            .task_runtime_intent(&intent.scope)?
-                            .is_some_and(|stop| {
-                                matches!(
-                                    stop.dispatch_state,
-                                    eliot_store::TaskDispatchState::ConfirmedAbsent
+                        let stop = {
+                            let store = self.inner.store.readers().snapshot()?;
+                            store.task_runtime_intent(&intent.scope)?
+                        };
+                        match stop {
+                            Some(stop)
+                                if stop.dispatch_state
+                                    == eliot_store::TaskDispatchState::ConfirmedAbsent =>
+                            {
+                                return Ok(());
+                            }
+                            // The start is settled and this Stop still needs its
+                            // own proof; take the ordinary path for it now.
+                            Some(stop) if stop.recovery_start.is_none() => {
+                                return Box::pin(
+                                    self.dispatch_task_intent(&intent.scope, shutdown),
                                 )
-                            })
-                        {
-                            return Ok(());
+                                .await;
+                            }
+                            _ => Error::new(
+                                ErrorCode::ProcessCustodyUnproven,
+                                "Readback of the original Task start has not proved closed custody",
+                            ),
                         }
-                        Error::new(
-                            ErrorCode::ProcessCustodyUnproven,
-                            "Readback of the original Task start has not proved closed custody",
-                        )
                     }
                 };
                 self.defer_task_intent(
@@ -1011,6 +1070,9 @@ impl Router {
         {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
+        // Registered before the Store marks the start `sending` and released
+        // only when this sender has ended, including on cancellation.
+        let _sender = TaskStartSender::register(&self.inner.task_start_senders, &scope.op_id);
         let sending = {
             if executor {
                 self.prepare_task_routing().await?;
@@ -1326,6 +1388,12 @@ impl Router {
                     .await?;
                 self.publish_locked(&change.events);
                 return Ok(());
+            }
+            Ok(None) if intent.process_identity.is_none() => {
+                match self.settle_unspawned_task_start(intent).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                }
             }
             Ok(None) => Error::new(
                 ErrorCode::NativeReadback,
@@ -2649,4 +2717,27 @@ fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind
         }
         _ => return None,
     })
+}
+
+/// Keeps a start operation in the router's sender set for exactly as long as
+/// its sender runs in this daemon.
+struct TaskStartSender<'a> {
+    senders: &'a std::sync::Mutex<HashSet<String>>,
+    op_id: String,
+}
+
+impl<'a> TaskStartSender<'a> {
+    fn register(senders: &'a std::sync::Mutex<HashSet<String>>, op_id: &str) -> Self {
+        senders.lock_recover().insert(op_id.to_owned());
+        Self {
+            senders,
+            op_id: op_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for TaskStartSender<'_> {
+    fn drop(&mut self) {
+        self.senders.lock_recover().remove(&self.op_id);
+    }
 }

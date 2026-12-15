@@ -140,7 +140,11 @@ pub(super) fn load_task_runtime_intent_on(
                                   ELSE i.reason END = 'revision_boundary_timeout'
                              OR (CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
                                       ELSE i.reason END = 'owner_stop'
-                                 AND si.state IN ('sending','unknown')))
+                                 AND si.state IN ('sending','unknown'))
+                             -- Any Stop owns an unresolved start that never
+                             -- recorded a process: its proof needs that start.
+                             OR (si.state IN ('sending','unknown')
+                                 AND c.process_identity_json IS NULL))
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
                     a.independence,
                     (i.kind='start' AND i.state IN ('planned','sending','refused')
