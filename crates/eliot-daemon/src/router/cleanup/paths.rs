@@ -412,6 +412,13 @@ impl Router {
         now: i64,
         allow_fenced_root: bool,
     ) -> Result<Option<ErrorCode>> {
+        if matches!(
+            artifact.kind,
+            ArtifactKind::Build | ArtifactKind::Temp | ArtifactKind::DataDir | ArtifactKind::Other
+        ) && self.cleanup_directory_absent(artifact)?
+        {
+            return Ok(None);
+        }
         if artifact.state == "unknown" {
             return Ok(Some(ErrorCode::OwnerReviewRequired));
         }
@@ -499,9 +506,6 @@ impl Router {
         &self,
         artifact: &ArtifactView,
     ) -> Result<Option<(PathBuf, Directory)>> {
-        if is_stand_artifact(artifact) {
-            return Ok(None);
-        }
         let path = Path::new(&artifact.path);
         validate_cleanup_path(path)?;
         let mut missing = None;
@@ -571,6 +575,9 @@ impl Router {
             let tip = self.cleanup_branch_tip(artifact, git).await?;
             return Ok((0, tip.is_none()));
         }
+        if self.cleanup_directory_absent(artifact)? {
+            return Ok((0, true));
+        }
         if let Some(expires_at) = artifact.expires_at
             && now_ms() < expires_at
         {
@@ -582,9 +589,6 @@ impl Router {
                 },
                 "artifact has not expired",
             ));
-        }
-        if self.cleanup_directory_absent(artifact)? {
-            return Ok((0, true));
         }
         if artifact.kind == ArtifactKind::DataDir {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
