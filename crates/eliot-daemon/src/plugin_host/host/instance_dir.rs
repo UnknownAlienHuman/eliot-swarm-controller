@@ -165,13 +165,52 @@ impl PluginHost {
     }
 
     pub(super) fn create_discovery_instance_dir(&self, key: &AgentKey) -> Result<PathBuf> {
+        let instance = self.instance_path(key, Ulid::generate());
+        self.create_instance_dir_at(&instance)?;
+        Ok(instance)
+    }
+
+    fn instance_path(&self, key: &AgentKey, id: Ulid) -> PathBuf {
+        self.state
+            .data_root
+            .join("plugins")
+            .join(format!("{}-g{}-{id}", key.id, key.generation))
+    }
+
+    pub(super) async fn reserve_reader_instance_dir(
+        &self,
+        key: &AgentKey,
+        scope: Option<eliot_core::ExecutionScope>,
+    ) -> Result<(PathBuf, eliot_store::ScratchArtifact)> {
+        let id = Ulid::generate();
+        let instance = self.instance_path(key, id);
+        let owner = eliot_store::ScratchOwner::Reader {
+            scope,
+            reader_id: id.to_string(),
+        };
+        let store = &self.state.store;
+        let row = store.reserve_scratch(owner, &instance).await?;
+        let created = self
+            .create_instance_dir_at(&instance)
+            .and_then(|()| script_file::directory_identity(&instance));
+        match created {
+            Ok(identity) => Ok((instance, store.bind_scratch(&row, &identity).await?)),
+            Err(error) => {
+                store
+                    .settle_scratch(
+                        &row,
+                        eliot_store::ScratchOutcome::Orphan(
+                            "Reader creation did not establish directory identity.",
+                        ),
+                    )
+                    .await?;
+                Err(error)
+            }
+        }
+    }
+
+    fn create_instance_dir_at(&self, instance: &Path) -> Result<()> {
         let parent = self.state.data_root.join("plugins");
-        let instance = parent.join(format!(
-            "{}-g{}-{}",
-            key.id,
-            key.generation,
-            Ulid::generate()
-        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -193,10 +232,10 @@ impl PluginHost {
             restrict(&parent).map_err(io)?;
             std::fs::DirBuilder::new()
                 .mode(0o700)
-                .create(&instance)
+                .create(instance)
                 .map_err(io)?;
-            if let Err(error) = restrict(&instance) {
-                remove_empty_instance_dir(&instance);
+            if let Err(error) = restrict(instance) {
+                remove_empty_instance_dir(instance);
                 return Err(io(error));
             }
         }
@@ -206,14 +245,14 @@ impl PluginHost {
             // Only the parent may already exist. Never adopt a raced instance.
             create_private_directory(&parent)?;
             self.plugin_instance_root()?;
-            if !create_private_directory(&instance)? {
+            if !create_private_directory(instance)? {
                 return Err(Error::new(
                     ErrorCode::PlatformIo,
                     "plugin instance directory already exists",
                 ));
             }
         }
-        Ok(instance)
+        Ok(())
     }
 
     /// Managed scratch for one agent generation: `<artifact-root>/scratch`.

@@ -192,11 +192,15 @@ impl PluginHost {
         };
         let harness = harness.to_owned();
         let opened = self
-            .open_reader_with_cleanup(
+            .open_reader_with_scope(
                 &AgentKey {
                     id: "native-archive".to_owned(),
                     generation: 0,
                 },
+                Some(eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: agent.id.clone(),
+                    generation: agent.generation,
+                }),
                 &harness,
                 &profile,
                 &environment,

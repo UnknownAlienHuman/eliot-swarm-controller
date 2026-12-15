@@ -455,17 +455,43 @@ async fn retry_catalogues(
         if !super::catalogue_reader_exited(&row.process) {
             continue;
         }
-        if store.admission().await.plan_model_catalogue_removal(row)? {
+        let settlement = if store.admission().await.plan_model_catalogue_removal(row)? {
             let _ = tokio::task::block_in_place(|| cleanup::remove_model_catalogue_dir(row));
-            match store
+            store
                 .admission()
                 .await
                 .settle_model_catalogue(row, cleanup::confirm_catalogue_absent)?
-            {
-                ModelCatalogueSettlement::Removed => cleanup::remove_empty_catalogue_instance(row),
-                ModelCatalogueSettlement::Retry => continue,
-                ModelCatalogueSettlement::Retained => (),
+        } else {
+            ModelCatalogueSettlement::Retained
+        };
+        if matches!(settlement, ModelCatalogueSettlement::Retry) {
+            continue;
+        }
+        let reader = super::catalogue_reader_owner(row)
+            .map(|owner| store.read(|s| s.active_scratch(&owner)))
+            .transpose()?
+            .flatten();
+        if let Some(reader) = reader {
+            if reader.artifact.state != "orphan" {
+                if matches!(settlement, ModelCatalogueSettlement::Removed) {
+                    let plan = store
+                        .apply(crate::rpc_latency::PlanScratch(&reader))
+                        .await?;
+                    let outcome = super::remove_catalogue_instance(row, Some(&plan));
+                    store.settle_scratch(&plan, outcome).await?;
+                } else {
+                    store
+                        .settle_scratch(
+                            &reader,
+                            eliot_store::ScratchOutcome::Orphan(
+                                "Reader catalogue ownership could not be verified.",
+                            ),
+                        )
+                        .await?;
+                }
             }
+        } else if matches!(settlement, ModelCatalogueSettlement::Removed) {
+            super::remove_catalogue_instance(row, None);
         }
         pending.swap_remove(index);
     }

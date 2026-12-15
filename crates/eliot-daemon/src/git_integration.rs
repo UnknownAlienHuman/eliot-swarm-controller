@@ -898,21 +898,21 @@ pub(crate) async fn execute(
             Some("git_integrate_custody_unavailable"),
         );
     };
-    if store.reserve_integration_custody(&record).await.is_err() {
+    let Ok(reservation) = store.reserve_integration_custody(&record).await else {
         return execution(
             frozen,
             CommandState::Rejected,
             result,
             Some("git_integrate_custody_unavailable"),
         );
-    }
+    };
     let lease = IntegrationLease::for_record(store, &record);
     let run = GitRun {
         policy: &secret_policy,
         cancellation: &cancellation,
         lease: &lease,
     };
-    let mut settled = match Scratch::allocate(data_root, &record) {
+    let mut settled = match Scratch::allocate(data_root, &record, store, &reservation).await {
         Ok(scratch) => execute_in_scratch(&git, frozen, &check.argv, &scratch, run).await,
         Err(_) => execution(
             frozen,

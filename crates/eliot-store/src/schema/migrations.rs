@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = SCOPED_ARTIFACT_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TYPED_ARTIFACT_SCRATCH_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -116,6 +116,7 @@ const UNSENT_PUBLICATION_RETRY_VERSION: i64 = 218;
 const TASK_AUTH_WAIT_VERSION: i64 = 219;
 const DROP_PROJECT_CHECKS_VERSION: i64 = 220;
 const SCOPED_ARTIFACT_VERSION: i64 = 221;
+const TYPED_ARTIFACT_SCRATCH_VERSION: i64 = 222;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -743,6 +744,34 @@ impl Store {
                 after_146::ARTIFACT_LISTING_SQL,
                 after_146::ARTIFACT_CORRUPT_SQL,
             )
+        );
+
+        // Version 221 already made agent nullable and backfilled Git resources.
+        // Extend the ledger in place, preserving its rows, indexes and cursors.
+        migrate!(TYPED_ARTIFACT_SCRATCH_VERSION =>
+            "ALTER TABLE artifacts ADD COLUMN scratch TEXT CHECK (
+                 CASE
+                   WHEN scratch IS NULL THEN CASE WHEN json_valid(body) THEN
+                     json_extract(body,'$.kind') NOT IN ('runtime_scratch','integration_scratch','reader_scratch')
+                     ELSE 1 END
+                   WHEN NOT json_valid(scratch) OR NOT json_valid(body) THEN 0
+                   ELSE json_extract(scratch,'$.kind') IS json_extract(body,'$.kind')
+                     AND json_extract(body,'$.id') IS id
+                     AND json_extract(body,'$.path') IS path
+                     AND json_extract(body,'$.generation') IS generation
+                     AND COALESCE(json_extract(body,'$.state') IN
+                         ('reserved','live','removing','retained','orphan','removed'),0)
+                     AND CASE json_extract(scratch,'$.kind')
+                         WHEN 'runtime_scratch' THEN json_type(scratch,'$.scope') IS 'object'
+                            AND json_type(scratch,'$.start_op_id') IS 'text'
+                         WHEN 'integration_scratch' THEN json_type(scratch,'$.command_id') IS 'text'
+                            AND json_type(scratch,'$.scratch_id') IS 'text'
+                         WHEN 'reader_scratch' THEN json_type(scratch,'$.reader_id') IS 'text'
+                         ELSE 0 END
+                 END
+             );
+             CREATE UNIQUE INDEX artifacts_scratch_active ON artifacts(scratch)
+                 WHERE scratch IS NOT NULL AND cleanup_state <> 'removed';"
         );
         Ok(())
     }

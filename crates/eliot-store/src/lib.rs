@@ -28,6 +28,7 @@ use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
+pub use cleanup::scratch::{ScratchArtifact, ScratchOutcome, ScratchOwner};
 pub use cleanup::{
     CleanupInventoryPage, CleanupJobReceipt, DueGitResourceHead, GitParkReason, GitRemovalOutcome,
     GitResource, ModelCatalogueArtifact, ModelCatalogueSettlement, RegisteredBranches,

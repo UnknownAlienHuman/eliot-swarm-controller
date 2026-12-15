@@ -143,7 +143,14 @@ impl PluginHost {
             detector_op_id: None,
         };
         let result = self
-            .native_turn_evidence("native.turn_evidence", request)
+            .native_turn_evidence(
+                "native.turn_evidence",
+                request,
+                eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: turn.agent.id.clone(),
+                    generation: turn.generation,
+                },
+            )
             .await;
         if matches!(&result, Err(error) if error.code.as_str() == "stand_codex_login_unsupported") {
             refusals.lock_recover().insert(key);
@@ -176,18 +183,24 @@ impl PluginHost {
             profile,
             detector_op_id: detector_op_id.map(str::to_owned),
         };
-        self.native_turn_evidence("task.turn_evidence", request)
-            .await
+        self.native_turn_evidence(
+            "task.turn_evidence",
+            request,
+            target.runtime.execution_scope(),
+        )
+        .await
     }
 
     async fn native_turn_evidence(
         &self,
         method: &'static str,
         request: NativeTurnEvidenceRequest,
+        scope: eliot_core::ExecutionScope,
     ) -> Result<TurnEvidence> {
         let registration = self.register_metadata_reader()?;
         self.spawn_metadata_reader(registration, move |host, stop| async move {
-            host.read_historical_turn(method, request, stop).await
+            host.read_historical_turn(method, request, scope, stop)
+                .await
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "Native history reader stopped"))?
@@ -197,6 +210,7 @@ impl PluginHost {
         &self,
         method: &'static str,
         request: NativeTurnEvidenceRequest,
+        scope: eliot_core::ExecutionScope,
         mut stop: watch::Receiver<Option<Instant>>,
     ) -> MetadataRead<TurnEvidence> {
         if stop.borrow().is_some() {
@@ -211,11 +225,18 @@ impl PluginHost {
             generation: 0,
         };
         let opened = if method == "task.turn_evidence" {
-            self.open_task_turn_reader(&key, harness, &request.profile, &request.target_environment)
-                .await
-        } else {
-            self.open_reader_with_cleanup(
+            self.open_task_turn_reader(
                 &key,
+                scope,
+                harness,
+                &request.profile,
+                &request.target_environment,
+            )
+            .await
+        } else {
+            self.open_reader_with_scope(
+                &key,
+                Some(scope),
                 harness,
                 &request.profile,
                 &request.target_environment,
@@ -959,11 +980,15 @@ impl PluginHost {
         };
         let harness = harness.to_owned();
         let opened = self
-            .open_reader_with_cleanup(
+            .open_reader_with_scope(
                 &AgentKey {
                     id: "native-delete".to_owned(),
                     generation: 0,
                 },
+                Some(eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: agent.id.clone(),
+                    generation: agent.generation,
+                }),
                 &harness,
                 &profile,
                 &environment,
@@ -1666,6 +1691,7 @@ impl Reader {
         if let ReaderCleanup::Closing {
             child,
             model_catalogue_dir,
+            scratch,
         } = &mut self.cleanup
             && child.try_wait_closed()?
         {
@@ -1676,6 +1702,10 @@ impl Reader {
                     return Ok(false);
                 };
                 result?;
+                *model_catalogue_dir = None;
+            }
+            if !scratch.settle(true).now_or_never().unwrap_or(Ok(false))? {
+                return Ok(false);
             }
             self.cleanup = ReaderCleanup::Confirmed;
         }

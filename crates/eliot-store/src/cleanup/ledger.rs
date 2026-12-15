@@ -9,6 +9,392 @@ use super::*;
 use crate::coordination::{Sender, parse_sender, retain_write_tx};
 use rusqlite::named_params;
 
+pub(crate) mod scratch {
+    //! Scratch has a durable reservation before mkdir and a separate identity
+    //! receipt before use. Only the owning subsystem can prove process closure.
+    use super::*;
+    use eliot_core::ExecutionScope;
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "kind", deny_unknown_fields)]
+    pub enum ScratchOwner {
+        #[serde(rename = "runtime_scratch")]
+        Runtime {
+            scope: ExecutionScope,
+            start_op_id: String,
+            start_rev: Option<i64>,
+        },
+        #[serde(rename = "integration_scratch")]
+        Integration {
+            scope: Option<ExecutionScope>,
+            command_id: String,
+            scratch_id: String,
+        },
+        #[serde(rename = "reader_scratch")]
+        Reader {
+            scope: Option<ExecutionScope>,
+            reader_id: String,
+        },
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct ScratchArtifact {
+        pub artifact: ArtifactView,
+        pub owner: ScratchOwner,
+    }
+
+    pub enum ScratchOutcome<'a> {
+        Removed,
+        Retained(&'a str),
+        Orphan(&'a str),
+    }
+
+    fn changed() -> Error {
+        Error::new(ErrorCode::IdentityChanged, "scratch custody changed")
+    }
+
+    impl ScratchOwner {
+        fn binding(&self) -> Result<(ArtifactKind, Option<&ExecutionScope>)> {
+            let (kind, scope) = match self {
+                Self::Runtime {
+                    scope,
+                    start_op_id,
+                    start_rev,
+                } => {
+                    core::validate_command_id(start_op_id)?;
+                    if !matches!(
+                        (scope, start_rev),
+                        (ExecutionScope::AgentGeneration { .. }, None)
+                            | (ExecutionScope::TaskAttempt { .. }, Some(1..))
+                    ) {
+                        return Err(changed());
+                    }
+                    (ArtifactKind::RuntimeScratch, Some(scope))
+                }
+                Self::Integration {
+                    scope,
+                    command_id,
+                    scratch_id,
+                } => {
+                    core::validate_command_id(command_id)?;
+                    core::validate_command_id(scratch_id)?;
+                    (ArtifactKind::IntegrationScratch, scope.as_ref())
+                }
+                Self::Reader { scope, reader_id } => {
+                    core::validate_command_id(reader_id)?;
+                    (ArtifactKind::ReaderScratch, scope.as_ref())
+                }
+            };
+            if let Some(scope) = scope {
+                scope.validate()?;
+            }
+            Ok((kind, scope))
+        }
+    }
+
+    pub(crate) fn reserve_tx(
+        tx: &Transaction<'_>,
+        owner: ScratchOwner,
+        path: &Path,
+        now: i64,
+    ) -> Result<ScratchArtifact> {
+        let (kind, scope) = owner.binding()?;
+        let (agent, generation) = match scope {
+            Some(ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            }) => (Some(parse_agent_id(agent_id)?), *generation),
+            Some(ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen,
+                attempt_id,
+            }) => {
+                if !db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_attempts
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)",
+                    params![task_id, r#gen, attempt_id],
+                    |r| r.get::<_, bool>(0)
+                )) {
+                    return Err(changed());
+                }
+                (None, *r#gen)
+            }
+            None => (None, 0),
+        };
+        let path = path
+            .to_str()
+            .filter(|_| path.is_absolute())
+            .ok_or_else(changed)?;
+        let artifact = ArtifactView {
+            id: ulid::Ulid::generate().to_string(),
+            agent: agent.map(|num| format!("a{num}")).unwrap_or_default(),
+            generation,
+            project: String::new(),
+            tree: Vec::new(),
+            path: path.to_owned(),
+            kind,
+            purpose: "Private scratch".to_owned(),
+            identity: String::new(),
+            created_at: now,
+            expires_at: None,
+            state: "reserved".to_owned(),
+            reconciliation: None,
+            git: None,
+        };
+        db!(tx.execute(
+            "INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace,scratch)
+         VALUES (?1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0)+1 FROM artifacts),
+                 (SELECT namespace FROM custody_binding WHERE singleton=1),?6)",
+            params![
+                artifact.id,
+                agent,
+                generation,
+                path,
+                encode_json(&artifact)?,
+                encode_json(&owner)?
+            ]
+        ));
+        Ok(ScratchArtifact { artifact, owner })
+    }
+
+    // Compare the whole reservation, including its namespace and previous phase.
+    // A late result cannot retire another start or a replacement at the same path.
+    fn transition_tx(
+        tx: &Transaction<'_>,
+        row: &ScratchArtifact,
+        state: &str,
+        identity: &str,
+    ) -> Result<ScratchArtifact> {
+        let mut next = row.clone();
+        next.artifact.state = state.to_owned();
+        next.artifact.identity = identity.to_owned();
+        if db!(tx.execute(
+            "UPDATE artifacts SET body=?1 WHERE id=?2 AND path=?3 AND body=?4 AND scratch=?5
+           AND (?6='orphan' OR custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1))
+           AND cleanup_state <> 'removed'",
+            params![
+                encode_json(&next.artifact)?,
+                row.artifact.id,
+                row.artifact.path,
+                encode_json(&row.artifact)?,
+                encode_json(&row.owner)?,
+                state
+            ],
+        )) != 1
+        {
+            return Err(changed());
+        }
+        Ok(next)
+    }
+
+    // Integration already has a command-scoped wait with a command.get action.
+    // Use the same subject even when the scratch receipt cannot be read.
+    pub(crate) fn integration_wait_tx(
+        tx: &Transaction<'_>,
+        id: &str,
+        cause: Option<&str>,
+        orphan: bool,
+        now: i64,
+    ) -> Result<()> {
+        let wait = cause.map(|error| OwnerWait {
+            reason: format!("Git integration cleanup for command {id} is pending ({error})"),
+            next_step: if orphan {
+                "Preserve the orphaned checkout until its ownership is verified."
+            } else {
+                "Swarm will recheck custody at daemon startup or on the next new integration for this repository."
+            }.to_owned(),
+            next_at_ms: None,
+            owner_action: orphan.then(|| "Inspect the command and directory identity.".to_owned()),
+        });
+        crate::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("git-integration:{id}"),
+            wait.as_ref(),
+            now,
+        )
+    }
+
+    pub(crate) fn settle_tx(
+        tx: &Transaction<'_>,
+        row: &ScratchArtifact,
+        outcome: ScratchOutcome<'_>,
+        now: i64,
+    ) -> Result<()> {
+        let (state, reason) = match outcome {
+            ScratchOutcome::Removed if row.artifact.state == "removing" => ("removed", None),
+            ScratchOutcome::Removed => return Err(changed()),
+            ScratchOutcome::Retained(reason) => ("retained", Some(reason)),
+            ScratchOutcome::Orphan(reason) => ("orphan", Some(reason)),
+        };
+        transition_tx(tx, row, state, &row.artifact.identity)?;
+        if let ScratchOwner::Integration { command_id, .. } = &row.owner {
+            return integration_wait_tx(tx, command_id, reason, state == "orphan", now);
+        }
+        let wait = reason.map(|reason| OwnerWait {
+            reason: format!(
+                "Scratch {} ({}) {state}. {reason}",
+                row.artifact.id, row.artifact.path
+            ),
+            next_step: if state == "orphan" {
+                "Preserve the directory until its ownership is verified."
+            } else {
+                "Cleanup will recheck custody before retrying."
+            }
+            .to_owned(),
+            next_at_ms: None,
+            owner_action: (state == "orphan")
+                .then(|| "Inspect the original operation and directory identity.".to_owned()),
+        });
+        crate::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("scratch:{}", row.artifact.id),
+            wait.as_ref(),
+            now,
+        )
+    }
+
+    impl Store {
+        pub fn reserve_scratch(
+            &mut self,
+            owner: ScratchOwner,
+            path: &Path,
+            now: i64,
+        ) -> Result<ScratchArtifact> {
+            if matches!(owner, ScratchOwner::Integration { .. }) {
+                return Err(changed());
+            }
+            self.task_write(|tx| reserve_tx(tx, owner, path, now))
+        }
+
+        /// Upgrade a verified pre-ledger creation receipt. Commit both facts
+        /// before the daemon retires the original receipt on disk.
+        pub fn import_runtime_scratch(
+            &mut self,
+            owner: ScratchOwner,
+            path: &Path,
+            identity: &str,
+            now: i64,
+        ) -> Result<()> {
+            if !matches!(owner, ScratchOwner::Runtime { .. }) || identity.is_empty() {
+                return Err(changed());
+            }
+            if let Some(row) = self.active_scratch(&owner)? {
+                return if Path::new(&row.artifact.path) == path && row.artifact.identity == identity
+                {
+                    Ok(())
+                } else {
+                    Err(changed())
+                };
+            }
+            if self
+                .known_artifact_path(path.to_str().ok_or_else(changed)?)?
+                .is_some()
+            {
+                return Err(changed());
+            }
+            self.task_write(|tx| {
+                let row = reserve_tx(tx, owner, path, now)?;
+                transition_tx(tx, &row, "live", identity)?;
+                Ok(())
+            })
+        }
+
+        pub fn bind_scratch(
+            &mut self,
+            row: &ScratchArtifact,
+            identity: &str,
+        ) -> Result<ScratchArtifact> {
+            if row.artifact.state != "reserved" || identity.is_empty() {
+                return Err(changed());
+            }
+            self.task_write(|tx| transition_tx(tx, row, "live", identity))
+        }
+
+        pub fn plan_scratch_removal(&mut self, row: &ScratchArtifact) -> Result<ScratchArtifact> {
+            if !matches!(
+                row.artifact.state.as_str(),
+                "live" | "retained" | "removing" | "reserved"
+            ) {
+                return Err(changed());
+            }
+            self.task_write(|tx| transition_tx(tx, row, "removing", &row.artifact.identity))
+        }
+
+        pub fn settle_scratch(
+            &mut self,
+            row: &ScratchArtifact,
+            outcome: ScratchOutcome<'_>,
+            now: i64,
+        ) -> Result<()> {
+            self.task_write(|tx| settle_tx(tx, row, outcome, now))
+        }
+
+        pub fn active_scratch(&self, owner: &ScratchOwner) -> Result<Option<ScratchArtifact>> {
+            self.ensure_committed_reads()?;
+            let found: Option<(String, bool)> = db!(self
+                .connection
+                .query_row(
+                    "SELECT body, custody_namespace IS (SELECT namespace FROM custody_binding WHERE singleton=1)
+                     FROM artifacts WHERE scratch=?1 AND cleanup_state <> 'removed'",
+                    [encode_json(owner)?],
+                    |r| Ok((r.get(0)?, r.get(1)?))
+                )
+                .optional());
+            match found {
+                Some((body, true)) => decode(&body, owner.clone()).map(Some),
+                Some((_, false)) => Err(changed()),
+                None => Ok(None),
+            }
+        }
+
+        pub fn orphan_foreign_scratch(&mut self, now: i64) -> Result<()> {
+            self.task_write(|tx| {
+                let mut stmt = db!(tx.prepare(
+                    "SELECT body,scratch FROM artifacts WHERE scratch IS NOT NULL
+                     AND cleanup_state NOT IN ('orphan','removed')
+                     AND custody_namespace IS NOT (SELECT namespace FROM custody_binding WHERE singleton=1)"
+                ));
+                let rows = db!(stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))));
+                for (body, owner) in db!(rows.collect::<rusqlite::Result<Vec<_>>>()) {
+                    let row = decode(&body, serde_json::from_str(&owner).map_err(|_| changed())?)?;
+                    settle_tx(tx, &row, ScratchOutcome::Orphan("Store data root changed."), now)?;
+                }
+                Ok(())
+            })
+        }
+
+        pub fn scratch_inventory(&self, kind: ArtifactKind) -> Result<Vec<ScratchArtifact>> {
+            self.ensure_committed_reads()?;
+            let mut stmt = db!(self.connection.prepare(
+                "SELECT body,scratch FROM artifacts WHERE scratch IS NOT NULL AND cleanup_state <> 'removed'
+                 AND custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1)
+                 AND json_extract(body,'$.kind')=?1 AND cleanup_state <> 'orphan' ORDER BY seq"
+            ));
+            let mut rows = db!(stmt.query([serde_json::to_value(kind)
+                .map_err(|_| changed())?
+                .as_str()
+                .ok_or_else(changed)?]));
+            let mut result = Vec::new();
+            while let Some(row) = db!(rows.next()) {
+                let owner: String = db!(row.get(1));
+                result.push(decode(
+                    &db!(row.get::<_, String>(0)),
+                    serde_json::from_str(&owner).map_err(|_| changed())?,
+                )?);
+            }
+            Ok(result)
+        }
+    }
+
+    pub(super) fn decode(body: &str, owner: ScratchOwner) -> Result<ScratchArtifact> {
+        let artifact: ArtifactView = serde_json::from_str(body).map_err(|_| changed())?;
+        if owner.binding()?.0 != artifact.kind || !Path::new(&artifact.path).is_absolute() {
+            return Err(changed());
+        }
+        Ok(ScratchArtifact { artifact, owner })
+    }
+}
+
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
 const MAX_CLEANUP_PLANS: i64 = 1_024;
@@ -933,11 +1319,34 @@ impl Store {
     }
 }
 
-pub(crate) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
-    tx.execute(
+pub(crate) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    // A deleted Agent cannot supply later process proofs. Keep its immutable
+    // scope and the outstanding path even when automatic cleanup was disabled.
+    let mut stmt = db!(tx.prepare(
+        "UPDATE artifacts SET agent=NULL WHERE agent IN (SELECT id FROM deleted_agents)
+         AND scratch IS NOT NULL AND cleanup_state <> 'removed' RETURNING body,scratch"
+    ));
+    let mut rows = db!(stmt.query([]));
+    while let Some(row) = db!(rows.next()) {
+        let body: String = db!(row.get(0));
+        let owner: String = db!(row.get(1));
+        let row = scratch::decode(
+            &body,
+            serde_json::from_str(&owner)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid scratch owner"))?,
+        )?;
+        scratch::settle_tx(
+            tx,
+            &row,
+            scratch::ScratchOutcome::Orphan("Owning Agent was deleted."),
+            now,
+        )?;
+    }
+    db!(tx.execute(
         "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
         [],
-    )
+    ));
+    Ok(())
 }
 
 pub(crate) fn start_chat_directory_artifact_tx(

@@ -237,6 +237,7 @@ pub(crate) fn project_item(
     }
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
+            || subject.starts_with("scratch:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")
@@ -649,6 +650,7 @@ fn project_supervisor_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
+                OR thread GLOB 'scratch:*'
                 OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
@@ -732,11 +734,10 @@ fn project_supervisor_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
-            ["daemon-restart" | "daemon-panic" | "store-writer", id]
-                if ulid::Ulid::from_string(id).is_ok() =>
-            {
-                (true, Vec::new())
-            }
+            [
+                "daemon-restart" | "daemon-panic" | "store-writer" | "scratch",
+                id,
+            ] if ulid::Ulid::from_string(id).is_ok() => (true, Vec::new()),
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
             ["update-stop", id] if !id.is_empty() => {
                 let restored = db

@@ -25,6 +25,7 @@ pub(super) use inventory::{
 };
 use inventory::{PENDING_CLEANUP_ITEMS, PENDING_NATIVE_ONLY};
 use ledger::STARTUP_NATIVE_SESSION_PURPOSE;
+pub(crate) use ledger::scratch;
 pub(super) use ledger::{
     CLEANUP_PLAN_AGE, ChatDirectoryResume, CleanupPrune, REMOVED_ARTIFACT,
     WorkspaceArtifactTransfer, artifact_capacity, artifact_tombstone_select,

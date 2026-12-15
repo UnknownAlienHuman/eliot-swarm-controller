@@ -1,14 +1,14 @@
 //! Owned read-only native query transport for discovery and retained evidence.
 use super::{
     AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE, StoreHandle,
-    metadata_secret_snapshot, now_ms, remove_empty_instance_dir, source_secret_snapshot,
+    metadata_secret_snapshot, now_ms, source_secret_snapshot,
 };
 #[cfg(unix)]
 use crate::platform::CustodyObserver;
 use crate::platform::script_file::{Directory, cleanup};
 use crate::platform::{OwnedChild, custody::AgentSpawnError};
 use eliot_core::ErrorCode;
-use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
+use eliot_core::{Error, ExecutionScope, Result, SecretPolicy, StderrSnapshot};
 use eliot_plugin::protocol::MODEL_READER_DIR;
 use eliot_plugin::{PluginManifest, StderrCapture, spawn_stderr, sync::LockExt};
 use eliot_store::{ModelCatalogueArtifact, ModelCatalogueSettlement};
@@ -20,6 +20,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
+use ulid::Ulid;
 
 // Covers shutdown/input close (2s), leader waits (2s + 5s), Windows Job
 // waits (2s + 5s), request drain (2s), and stderr drain (2s). Unix uses a
@@ -34,8 +35,9 @@ pub(super) struct ReaderTransport {
     pub metadata_secrets: Arc<[String]>,
     pub credential: String,
     instance_dir: PathBuf,
-    scope: eliot_core::ExecutionScope,
+    scope: ExecutionScope,
     model_catalogue_dir: Option<Box<ReaderCatalogue>>,
+    scratch: Box<ReaderScratch>,
     store_root: PathBuf,
     #[cfg(unix)]
     observer: Option<CustodyObserver>,
@@ -50,6 +52,7 @@ pub(super) enum ReaderCleanup {
     Closing {
         child: Box<OwnedChild>,
         model_catalogue_dir: Option<Box<ReaderCatalogue>>,
+        scratch: Box<ReaderScratch>,
     },
     // An uncertain spawn provides no handle to recheck.
     Unknown,
@@ -96,8 +99,27 @@ impl PluginHost {
         profile: &Value,
         environment: &Value,
     ) -> ReaderOpen {
-        self.open_reader_with_policy(key, harness, profile, environment, ReaderPurpose::Metadata)
+        self.open_reader_with_scope(key, None, harness, profile, environment)
             .await
+    }
+
+    pub(super) async fn open_reader_with_scope(
+        &self,
+        key: &AgentKey,
+        scope: Option<ExecutionScope>,
+        harness: &str,
+        profile: &Value,
+        environment: &Value,
+    ) -> ReaderOpen {
+        self.open_reader_with_policy(
+            key,
+            scope,
+            harness,
+            profile,
+            environment,
+            ReaderPurpose::Metadata,
+        )
+        .await
     }
 
     pub(super) async fn open_catalogue_reader(
@@ -114,6 +136,7 @@ impl PluginHost {
         };
         self.open_reader_with_policy(
             &key,
+            None,
             harness,
             profile,
             environment,
@@ -125,13 +148,21 @@ impl PluginHost {
     pub(super) async fn open_task_turn_reader(
         &self,
         key: &AgentKey,
+        scope: ExecutionScope,
         harness: &str,
         profile: &Value,
         environment: &Value,
     ) -> ReaderOpen {
         // Terminal readback uses the verified native store without an inference route.
-        self.open_reader_with_policy(key, harness, profile, environment, ReaderPurpose::TaskTurn)
-            .await
+        self.open_reader_with_policy(
+            key,
+            Some(scope),
+            harness,
+            profile,
+            environment,
+            ReaderPurpose::TaskTurn,
+        )
+        .await
     }
 
     pub(super) async fn open_discovery_reader(
@@ -143,6 +174,7 @@ impl PluginHost {
     ) -> ReaderOpen {
         self.open_reader_with_policy(
             key,
+            None,
             harness,
             profile,
             environment,
@@ -154,6 +186,7 @@ impl PluginHost {
     async fn open_reader_with_policy(
         &self,
         key: &AgentKey,
+        scope: Option<ExecutionScope>,
         harness: &str,
         profile: &Value,
         environment: &Value,
@@ -168,18 +201,21 @@ impl PluginHost {
             return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
         }
         let credentialless_discovery = matches!(purpose, ReaderPurpose::ExternalDiscovery);
-        let instance = if credentialless_discovery {
-            self.create_discovery_instance_dir(key)
-                .map(|instance_dir| (instance_dir, None))
-        } else {
-            self.create_instance_dir(key)
-                .map(|(instance_dir, credential)| (instance_dir, Some(credential)))
-        };
-        let (instance_dir, credential) = match instance {
+        let reserved = self.reserve_reader_instance_dir(key, scope).await;
+        let (instance_dir, scratch) = match reserved {
             Ok(instance) => instance,
             Err(error) => {
                 return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
             }
+        };
+        let scratch = Box::new(ReaderScratch {
+            store: self.state.store.clone(),
+            owner: scratch.owner,
+        });
+        let credential = if credentialless_discovery {
+            None
+        } else {
+            Some(format!("{}{}", Ulid::generate(), Ulid::generate()))
         };
         let mut known = vec![self.state.owner_token.clone()];
         if let Some(credential) = &credential {
@@ -187,35 +223,42 @@ impl PluginHost {
         }
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
-        // Model and quota readers use synthetic keys with no Agent artifact root.
-        let scratch = if matches!(purpose, ReaderPurpose::Catalogue { .. }) {
-            None
-        } else {
-            self.ensure_agent_scratch(&key.id, key.generation)
-                .await
-                .ok()
-        };
-        let command = match self.plugin_command(harness, &instance_dir, false, scratch.as_deref()) {
+        // Reader keys are synthetic. Only the instance directory is theirs.
+        let command = match self.plugin_command(harness, &instance_dir, false, None) {
             Ok(command) => command,
             Err(error) => {
-                remove_empty_instance_dir(&instance_dir);
+                let _ = scratch.settle(true).await;
                 return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
             }
         };
         if let ReaderPurpose::Catalogue { deadline } = purpose
             && Instant::now() >= deadline
         {
-            remove_empty_instance_dir(&instance_dir);
+            let _ = scratch.settle(true).await;
             return ReaderOpen::failed(crate::adhoc::discovery_timeout(), ReaderCleanup::Confirmed);
         }
         let mut child = match OwnedChild::spawn_report(command) {
             Ok(child) => child,
             Err(error) => {
-                remove_empty_instance_dir(&instance_dir);
                 let cleanup = match error {
                     AgentSpawnError::Uncertain(_) => ReaderCleanup::Unknown,
                     _ => ReaderCleanup::Confirmed,
                 };
+                if cleanup.confirmed() {
+                    let _ = scratch.settle(true).await;
+                } else if let Ok(Some(row)) =
+                    scratch.store.read(|s| s.active_scratch(&scratch.owner))
+                {
+                    let _ = scratch
+                        .store
+                        .settle_scratch(
+                            &row,
+                            eliot_store::ScratchOutcome::Orphan(
+                                "Reader spawn has no process handle.",
+                            ),
+                        )
+                        .await;
+                }
                 return ReaderOpen::failed(error.into_error(), cleanup);
             }
         };
@@ -253,20 +296,23 @@ impl PluginHost {
             };
             #[cfg(not(any(unix, windows)))]
             let empty = false;
-            remove_empty_instance_dir(&instance_dir);
+            let cleanup = if reaped && empty {
+                let _ = scratch.settle(true).await;
+                ReaderCleanup::Confirmed
+            } else {
+                let _ = scratch.settle(false).await;
+                ReaderCleanup::Closing {
+                    child: Box::new(child),
+                    model_catalogue_dir: None,
+                    scratch,
+                }
+            };
             return ReaderOpen::failed(
                 Error::new(
                     ErrorCode::ProcessPipes,
                     "reader plugin pipes are unavailable",
                 ),
-                if reaped && empty {
-                    ReaderCleanup::Confirmed
-                } else {
-                    ReaderCleanup::Closing {
-                        child: Box::new(child),
-                        model_catalogue_dir: None,
-                    }
-                },
+                cleanup,
             );
         };
         let stderr = spawn_stderr(stderr, Arc::new(SecretPolicy::new(secrets.iter())));
@@ -298,6 +344,7 @@ impl PluginHost {
                 credential: credential.unwrap_or_default(),
                 instance_dir,
                 scope: key.execution_scope(),
+                scratch,
                 model_catalogue_dir: None,
                 store_root: self.state.data_root.join("plugins"),
                 #[cfg(unix)]
@@ -437,9 +484,7 @@ impl ReaderTransport {
         if !self.credential.is_empty() {
             host.remove_plugin_secret(&self.credential);
         }
-        if self.model_catalogue_dir.is_none() {
-            remove_empty_instance_dir(&self.instance_dir);
-        } else if reaped
+        if reaped
             && empty
             && let Some(catalogue) = &mut self.model_catalogue_dir
             && matches!(
@@ -449,14 +494,21 @@ impl ReaderTransport {
         {
             self.model_catalogue_dir = None;
         }
-        let model_catalogue_dir = self.model_catalogue_dir;
+        // The child has its own durable removal plan. Only retire the empty
+        // reader instance after the catalogue has settled.
+        let closed = self.model_catalogue_dir.is_none()
+            && matches!(
+                timeout_at(close_until, self.scratch.settle(reaped && empty && drained)).await,
+                Ok(Ok(true))
+            );
         ReaderClose {
-            cleanup: if reaped && empty && drained && model_catalogue_dir.is_none() {
+            cleanup: if closed {
                 ReaderCleanup::Confirmed
             } else {
                 ReaderCleanup::Closing {
                     child: Box::new(self.child),
-                    model_catalogue_dir,
+                    model_catalogue_dir: self.model_catalogue_dir,
+                    scratch: self.scratch,
                 }
             },
             stderr,
@@ -514,10 +566,7 @@ impl ReaderCatalogue {
             .await
             .settle_model_catalogue(&self.row, cleanup::confirm_catalogue_absent)?;
         match settlement {
-            ModelCatalogueSettlement::Removed => {
-                cleanup::remove_empty_catalogue_instance(&self.row)
-            }
-            ModelCatalogueSettlement::Retained => (),
+            ModelCatalogueSettlement::Removed | ModelCatalogueSettlement::Retained => (),
             ModelCatalogueSettlement::Retry => {
                 return Err(Error::new(
                     ErrorCode::Unavailable,
@@ -526,6 +575,75 @@ impl ReaderCatalogue {
             }
         }
         Ok(())
+    }
+}
+
+pub(super) struct ReaderScratch {
+    store: StoreHandle,
+    owner: eliot_store::ScratchOwner,
+}
+
+impl ReaderScratch {
+    pub(super) async fn settle(&self, closed: bool) -> Result<bool> {
+        use eliot_store::ScratchOutcome;
+        let Some(row) = self.store.read(|s| s.active_scratch(&self.owner))? else {
+            return Ok(true);
+        };
+        if row.artifact.state == "orphan" {
+            return Ok(closed);
+        }
+        if !closed {
+            self.store
+                .settle_scratch(
+                    &row,
+                    ScratchOutcome::Retained("Reader process closure is unconfirmed."),
+                )
+                .await?;
+            return Ok(false);
+        }
+        let path = std::path::Path::new(&row.artifact.path);
+        let absent = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let plan = self
+            .store
+            .apply(crate::rpc_latency::PlanScratch(&row))
+            .await?;
+        if !absent(path) {
+            let Ok(parent) = Directory::open(path) else {
+                self.store
+                    .settle_scratch(
+                        &plan,
+                        ScratchOutcome::Retained("Reader directory cannot be opened."),
+                    )
+                    .await?;
+                return Ok(false);
+            };
+            if parent.identity()? != row.artifact.identity {
+                self.store
+                    .settle_scratch(
+                        &plan,
+                        ScratchOutcome::Orphan("Reader directory was replaced."),
+                    )
+                    .await?;
+                return Ok(true);
+            }
+            drop(parent);
+            // Only the private catalogue permits recursion. Keep other content.
+            if std::fs::remove_dir(path).is_err() && !absent(path) {
+                self.store
+                    .settle_scratch(
+                        &plan,
+                        ScratchOutcome::Orphan("Reader closed with remaining directory content."),
+                    )
+                    .await?;
+                return Ok(true);
+            }
+        }
+        self.store
+            .settle_scratch(&plan, ScratchOutcome::Removed)
+            .await?;
+        Ok(true)
     }
 }
 

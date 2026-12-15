@@ -12,27 +12,79 @@ pub struct IntegrationCustody {
     pub process: Option<core::ProcessIdentity>,
 }
 
+impl IntegrationCustody {
+    pub fn path(&self) -> std::path::PathBuf {
+        Path::new(&self.data_root).join(format!("git-integrate-{}", self.scratch_id))
+    }
+
+    fn owner(&self, conn: &Connection) -> Result<ScratchOwner> {
+        let args: String = db!(conn.query_row(
+            "SELECT c.args FROM git_integration_custody j JOIN commands c ON j.command_id=c.id
+             WHERE j.command_id=?1 AND j.scratch_id=?2 AND j.data_root=?3 AND j.cleaned=0",
+            params![self.command_id, self.scratch_id, self.data_root],
+            |row| row.get(0)
+        ));
+        let frozen = projects::decode_frozen_git_integrate(&decode_json(&args)?)?;
+        Ok(ScratchOwner::Integration {
+            scope: frozen
+                .caller
+                .map(|caller| core::ExecutionScope::AgentGeneration {
+                    agent_id: caller.agent,
+                    generation: caller.generation,
+                }),
+            command_id: self.command_id.clone(),
+            scratch_id: self.scratch_id.clone(),
+        })
+    }
+}
+
 impl Store {
-    /// Reserve an exact scratch name before creating any filesystem state.
-    pub fn reserve_integration_custody(&mut self, record: &IntegrationCustody) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = self.connection.execute(
-            "INSERT INTO git_integration_custody
-                 (command_id,scratch_id,data_root,checkout,common_dir,boot_id)
-             SELECT id,?2,?3,?4,?5,?6 FROM commands
-             WHERE id=?1 AND verb='git.integrate' AND state='dispatched'
-               AND json_extract(args,'$.common_dir')=?5
-               AND json_extract(args,'$.canonical_checkout')=?4",
-            params![
-                record.command_id,
-                record.scratch_id,
-                record.data_root,
-                record.checkout,
-                record.common_dir,
-                record.boot_id
-            ],
-        );
-        self.check_integration_custody_write(result)
+    /// Both facts must survive a crash between reservation and mkdir.
+    pub fn reserve_integration_custody(
+        &mut self,
+        record: &IntegrationCustody,
+        now: i64,
+    ) -> Result<ScratchArtifact> {
+        self.task_write(|tx| {
+            if db!(tx.execute(
+                "INSERT INTO git_integration_custody
+                     (command_id,scratch_id,data_root,checkout,common_dir,boot_id)
+                 SELECT id,?2,?3,?4,?5,?6 FROM commands
+                 WHERE id=?1 AND verb='git.integrate' AND state='dispatched'
+                   AND json_extract(args,'$.common_dir')=?5
+                   AND json_extract(args,'$.canonical_checkout')=?4",
+                params![
+                    record.command_id,
+                    record.scratch_id,
+                    record.data_root,
+                    record.checkout,
+                    record.common_dir,
+                    record.boot_id
+                ],
+            )) != 1
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "integration custody changed",
+                ));
+            }
+            let owner = record.owner(tx)?;
+            cleanup::scratch::reserve_tx(tx, owner, &record.path(), now)
+        })
+    }
+
+    fn integration_scratch(
+        &mut self,
+        record: &IntegrationCustody,
+        now: i64,
+    ) -> Result<ScratchArtifact> {
+        let owner = record.owner(&self.connection)?;
+        if let Some(row) = self.active_scratch(&owner)? {
+            return Ok(row);
+        }
+        // Older releases retained the command but no directory identity.
+        // Reserve the name for reconciliation, never adopt an existing tree.
+        self.task_write(|tx| cleanup::scratch::reserve_tx(tx, owner, &record.path(), now))
     }
 
     /// Decode custody separately so an unreadable identity only blocks its own command.
@@ -51,7 +103,19 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    pub fn integration_custody(&self, command_id: &str) -> Result<Option<IntegrationCustody>> {
+    pub fn integration_cleanup(
+        &mut self,
+        command_id: &str,
+        now: i64,
+    ) -> Result<Option<(IntegrationCustody, ScratchArtifact)>> {
+        let Some(record) = self.integration_custody(command_id)? else {
+            return Ok(None);
+        };
+        let row = self.integration_scratch(&record, now)?;
+        Ok(Some((record, row)))
+    }
+
+    fn integration_custody(&self, command_id: &str) -> Result<Option<IntegrationCustody>> {
         self.ensure_committed_reads()?;
         let mut stmt = db!(self.connection.prepare_cached(
             "SELECT command_id,scratch_id,data_root,checkout,common_dir,boot_id,armed,process_identity
@@ -118,38 +182,39 @@ impl Store {
         )
     }
 
-    /// Only proven cleanup releases custody. Close its wait in the same commit.
-    pub fn settle_integration_cleanup(
-        &mut self,
-        id: &str,
-        cause: Option<&Error>,
-        now: i64,
-    ) -> Result<()> {
-        let wait = cause.map(|error| core::api::OwnerWait {
-            reason: format!("Git integration cleanup for command {id} is pending ({error})"),
-            next_step: "Swarm will recheck custody at daemon startup or on the next new integration for this repository.".to_owned(),
-            next_at_ms: None,
-            owner_action: None,
-        });
+    /// Even a command whose custody cannot be decoded needs an inspectable wait.
+    pub fn retain_integration_cleanup(&mut self, id: &str, cause: &Error, now: i64) -> Result<()> {
         self.task_write(|tx| {
-            if wait.is_none()
-                && db!(tx.execute(
-                    "UPDATE git_integration_custody SET armed=0,process_identity=NULL,cleaned=1
-                     WHERE command_id=?1 AND cleaned=0",
-                    [id],
-                )) != 1
+            cleanup::scratch::integration_wait_tx(tx, id, Some(&cause.to_string()), false, now)
+        })
+    }
+
+    /// Release custody, retire the exact reservation and close its wait together.
+    pub fn complete_integration_cleanup(&mut self, row: &ScratchArtifact, now: i64) -> Result<()> {
+        let ScratchOwner::Integration {
+            command_id,
+            scratch_id,
+            ..
+        } = &row.owner
+        else {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "integration scratch required",
+            ));
+        };
+        self.task_write(|tx| {
+            if db!(tx.execute(
+                "UPDATE git_integration_custody SET cleaned=1,armed=0,process_identity=NULL
+                 WHERE command_id=?1 AND scratch_id=?2 AND cleaned=0",
+                params![command_id, scratch_id],
+            )) != 1
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "integration custody changed",
                 ));
             }
-            coordination::sync_owner_wait_tx(
-                tx,
-                &format!("git-integration:{id}"),
-                wait.as_ref(),
-                now,
-            )
+            cleanup::scratch::settle_tx(tx, row, ScratchOutcome::Removed, now)
         })
     }
 

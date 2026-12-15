@@ -327,9 +327,19 @@ impl PluginHost {
             start_op_id: command.id.clone(),
             start_rev: None,
         };
-        let scratch = self
-            .ensure_agent_scratch(&agent.id, agent.generation)
-            .await?;
+        let scratch = match crate::update_backup::prepare_runtime_temp(
+            &self.state.data_root,
+            &binding,
+            &self.state.store,
+        )
+        .await?
+        {
+            Some(temp) => temp,
+            None => {
+                self.ensure_agent_scratch(&agent.id, agent.generation)
+                    .await?
+            }
+        };
         if let Some(environment) = target_environment.as_object_mut() {
             apply_runtime_environment(environment, Path::new(workspace), Some(&scratch));
         }

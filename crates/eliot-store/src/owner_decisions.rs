@@ -246,6 +246,7 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
         || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
         // A committed incident or custody wait needs no second liveness sample.
         || ((super::coordination::is_daemon_incident_subject(&item.subject)
+            || item.subject.starts_with("scratch:")
             || item.subject.starts_with("handoff:agent:")
             || item.subject.starts_with("git-integration:")
             || item.subject.starts_with("disk-reserve:"))

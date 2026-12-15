@@ -1893,6 +1893,102 @@ fn prove_runtime_command(
         .is_some_and(|intent| intent.intent_kind == kind && witnessed(intent.dispatch_state)))
 }
 
+/// Consume pre-ledger receipts at startup only. A directory name by itself
+/// never establishes ownership. A crash after commit can replay the import.
+#[cfg(windows)]
+pub(crate) fn import_legacy_runtime_scratch(
+    root: &Path,
+    store: &mut Store,
+    policy: &eliot_core::SecretPolicy,
+) -> Result<()> {
+    use crate::common::now_ms;
+    use crate::platform::script_file::{Directory, read};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyReceipt {
+        binding: Binding,
+        directory: String,
+        identity: String,
+    }
+
+    let plugins = root.join("plugins");
+    if !plugins.try_exists().map_err(journal_io)? {
+        return Ok(());
+    }
+    let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
+    let parent = Directory::open(&plugins)?;
+    for entry in fs::read_dir(&plugins).map_err(journal_io)? {
+        let name = entry.map_err(journal_io)?.file_name();
+        let Some(marker) = name.to_str() else {
+            continue;
+        };
+        let Some(journal) = marker
+            .strip_suffix(".temp.json")
+            .filter(|s| runtime_journal_name(s))
+        else {
+            continue;
+        };
+        let import = (|| -> Result<()> {
+            let mut file = parent.pinned_file(marker)?;
+            let bytes = read(&mut file)?;
+            let old: LegacyReceipt = serde_json::from_slice(&bytes)
+                .map_err(|_| restore_gap("invalid legacy Runtime scratch receipt"))?;
+            if old.binding.path(&plugins)? != plugins.join(journal)
+                || !retention::runtime_directory_name(&old.directory)
+            {
+                return Err(restore_gap("legacy Runtime scratch binding changed"));
+            }
+            let path = plugins.join(&old.directory);
+            if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                let directory = Directory::open(&path)?;
+                if directory.creation_identity()? != old.identity {
+                    return Err(restore_gap("legacy Runtime scratch was replaced"));
+                }
+                match &old.binding.scope {
+                    eliot_core::ExecutionScope::AgentGeneration { agent_id, .. } => {
+                        if store.get_agent(agent_id)?.is_none() {
+                            return Err(restore_gap("legacy Runtime scratch Agent is missing"));
+                        }
+                    }
+                    eliot_core::ExecutionScope::TaskAttempt { .. } => {
+                        prove_runtime_start(store, &old.binding, journal)?;
+                    }
+                }
+                store.import_runtime_scratch(
+                    retention::runtime_owner(&old.binding),
+                    &path,
+                    &old.identity,
+                    now_ms(),
+                )?;
+            }
+            drop(file);
+            store.sync_runtime_retention_wait(marker, None, now_ms())?;
+            parent.remove_file(marker, &bytes)
+        })();
+        if let Err(error) = import {
+            crate::logging::record(
+                policy,
+                "daemon.runtime_scratch_import_failed",
+                &[("runtime_journal", journal)],
+                Some(&error),
+            );
+            let wait = eliot_core::api::OwnerWait {
+                reason: format!("Legacy Runtime scratch receipt {marker} could not be migrated."),
+                next_step: "Startup will retry the import without deleting unverified scratch."
+                    .to_owned(),
+                next_at_ms: None,
+                owner_action: Some(
+                    "Check the original Runtime receipt and directory identity.".to_owned(),
+                ),
+            };
+            store.sync_runtime_retention_wait(marker, Some(&wait), now_ms())?;
+        }
+    }
+    Ok(())
+}
+
 fn runtime_journal_name(name: &str) -> bool {
     name.strip_prefix("runtime-")
         .and_then(|tail| tail.strip_suffix(".journal"))

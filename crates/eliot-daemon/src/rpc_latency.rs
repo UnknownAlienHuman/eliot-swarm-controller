@@ -215,6 +215,15 @@ mod writer {
 
         pub(crate) struct RetentionWait<'a>(pub &'a str, pub Option<&'a OwnerWait>);
 
+        pub(crate) struct PlanScratch<'a>(pub &'a eliot_store::ScratchArtifact);
+
+        impl Write for PlanScratch<'_> {
+            type Output = eliot_store::ScratchArtifact;
+            fn commit(self, store: &mut Store, _: i64) -> Result<Self::Output> {
+                store.plan_scratch_removal(self.0)
+            }
+        }
+
         pub(crate) struct RemovedInstance<'a>(pub &'a eliot_core::api::ArtifactView);
 
         impl Write for RemovedInstance<'_> {
@@ -303,8 +312,8 @@ mod writer {
         }
     }
     pub(crate) use prepared::{
-        CloudStop, CreatedArtifact, ProbeWrite, RemovedInstance, RetentionWait, StallSubject,
-        StallWrite,
+        CloudStop, CreatedArtifact, PlanScratch, ProbeWrite, RemovedInstance, RetentionWait,
+        StallSubject, StallWrite,
     };
 
     // A declaration exposes exactly one Store operation. Callers supply only
@@ -1052,7 +1061,9 @@ mod writer {
             record_integration_process(id: &str, process: &ProcessIdentity) -> ();
             close_task_integration_sender(id: &str) -> ();
             clear_integration_process(id: &str) -> ();
-            settle_integration_cleanup(id: &str, cause: Option<&Error>;) -> ();
+            integration_cleanup(id: &str;) -> Option<(IntegrationCustody, ScratchArtifact)>;
+            retain_integration_cleanup(id: &str, cause: &Error;) -> ();
+            complete_integration_cleanup(row: &ScratchArtifact;) -> ();
             record_task_check_process(run: &TaskCheckRun, process: &ProcessIdentity) -> ();
             record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
@@ -1196,7 +1207,10 @@ mod writer {
             require_task_cleanup_effect(id: &str) -> ();
             reserve_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, expected: &[Agent], plan: &CleanupPlan;) -> Option<AgentDeleteAttempt>;
             reserve_child_cleanup_ids(child: &str, generation: i64) -> ChildCleanupJob;
-            reserve_integration_custody(record: &IntegrationCustody) -> ();
+            reserve_integration_custody(record: &IntegrationCustody;) -> ScratchArtifact;
+            reserve_scratch(owner: ScratchOwner, path: &std::path::Path;) -> ScratchArtifact;
+            bind_scratch(row: &ScratchArtifact, identity: &str) -> ScratchArtifact;
+            settle_scratch(row: &ScratchArtifact, outcome: ScratchOutcome<'_>;) -> ();
             reserve_branch_retirement(op: &str, artifact: &ArtifactView, creating: bool, remote: Option<(&str, &str)>;) -> ();
             reserve_cloud_pin(scope: &CommandScope, input: &WorkspacePreparationInput, reference: &str, oid: &str) -> ();
             retain_cleanup_plan(principal: &str, plan: &CleanupPlan;) -> ();
@@ -1722,9 +1736,9 @@ mod writer {
     }
 }
 pub(crate) use writer::{
-    AdmissionCaller, CloudStop, CreatedArtifact, ManagerStart, PreparedInput, ProbeWrite,
-    RemovedInstance, RetentionWait, StallSubject, StallWrite, StoreAdmission, StoreChecks,
-    StoreLock,
+    AdmissionCaller, CloudStop, CreatedArtifact, ManagerStart, PlanScratch, PreparedInput,
+    ProbeWrite, RemovedInstance, RetentionWait, StallSubject, StallWrite, StoreAdmission,
+    StoreChecks, StoreLock,
 };
 pub(crate) mod command_submissions;
 

@@ -759,24 +759,28 @@ impl WorkspaceManager {
                         start_op_id: command_id.to_owned(),
                         start_rev: None,
                     };
-                    let verified =
-                        crate::update_backup::prepare_runtime_temp(&self.inner.data_root, &binding)
-                            .and_then(|temp| {
-                                build_setup_environment(
-                                    &agent.profile_snapshot,
-                                    &current.agent,
-                                    current.target_generation,
-                                    stand_store_root,
-                                    temp.as_deref(),
-                                )
-                            })
-                            .and_then(|environment| {
-                                setup::verify_command(
-                                    entry,
-                                    Path::new(&current.worktree_path),
-                                    &environment,
-                                )
-                            });
+                    let verified = crate::update_backup::prepare_runtime_temp(
+                        &self.inner.data_root,
+                        &binding,
+                        &self.inner.store,
+                    )
+                    .await
+                    .and_then(|temp| {
+                        build_setup_environment(
+                            &agent.profile_snapshot,
+                            &current.agent,
+                            current.target_generation,
+                            stand_store_root,
+                            temp.as_deref(),
+                        )
+                    })
+                    .and_then(|environment| {
+                        setup::verify_command(
+                            entry,
+                            Path::new(&current.worktree_path),
+                            &environment,
+                        )
+                    });
                     let command = match verified {
                         Ok(command) => command,
                         Err(_) => {

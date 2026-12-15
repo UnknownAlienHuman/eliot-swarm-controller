@@ -397,6 +397,9 @@ impl Router {
                 Ok(path != selected_root && path.starts_with(&selected_root))
             }
             ArtifactKind::Branch
+            | ArtifactKind::RuntimeScratch
+            | ArtifactKind::IntegrationScratch
+            | ArtifactKind::ReaderScratch
             | ArtifactKind::NativeSession
             | ArtifactKind::ProjectRegistration => Ok(false),
         }

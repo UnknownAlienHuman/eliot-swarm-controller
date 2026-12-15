@@ -17,6 +17,9 @@ pub enum ArtifactKind {
     Build,
     DataDir,
     Temp,
+    RuntimeScratch,
+    IntegrationScratch,
+    ReaderScratch,
     Worktree,
     Branch,
     NativeSession,
@@ -79,6 +82,9 @@ impl ArtifactRegisterRequest {
             || matches!(
                 self.kind,
                 ArtifactKind::Branch
+                    | ArtifactKind::RuntimeScratch
+                    | ArtifactKind::IntegrationScratch
+                    | ArtifactKind::ReaderScratch
                     | ArtifactKind::NativeSession
                     | ArtifactKind::Worktree
                     | ArtifactKind::ProjectRegistration

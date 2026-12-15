@@ -478,6 +478,44 @@ fn catalogue_reader_exited(process: &eliot_core::ProcessIdentity) -> bool {
     true
 }
 
+fn catalogue_reader_owner(
+    row: &eliot_store::ModelCatalogueArtifact,
+) -> Option<eliot_store::ScratchOwner> {
+    let instance = Path::new(&row.path).parent()?.file_name()?.to_str()?;
+    let (_, id) = instance.rsplit_once('-')?;
+    Some(eliot_store::ScratchOwner::Reader {
+        scope: None,
+        reader_id: id.to_owned(),
+    })
+}
+
+/// A settled catalogue proves family exit. Its parent has an independent
+/// receipt for new readers, while legacy readers only have the catalogue.
+fn remove_catalogue_instance(
+    row: &eliot_store::ModelCatalogueArtifact,
+    plan: Option<&eliot_store::ScratchArtifact>,
+) -> eliot_store::ScratchOutcome<'static> {
+    use crate::platform::script_file::{cleanup, directory_identity};
+    use eliot_store::ScratchOutcome;
+
+    if let Some(plan) = plan {
+        let path = Path::new(&plan.artifact.path);
+        if !fs::canonicalize(path).is_ok_and(|p| Some(p.as_path()) == Path::new(&row.path).parent())
+            || !directory_identity(path).is_ok_and(|id| id == plan.artifact.identity)
+        {
+            return ScratchOutcome::Orphan("Reader directory identity changed.");
+        }
+    }
+    cleanup::remove_empty_catalogue_instance(row);
+    if let Some(plan) = plan
+        && !fs::symlink_metadata(&plan.artifact.path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return ScratchOutcome::Orphan("Reader closed with remaining directory content.");
+    }
+    ScratchOutcome::Removed
+}
+
 /// Only hand maintenance receipts inherited at boot. New readers have
 /// their own close handles and must never race a background sweep.
 fn discover_model_catalogues(
@@ -507,7 +545,19 @@ fn discover_model_catalogues(
         let _ = cleanup::remove_model_catalogue_dir(&row);
         match store.settle_model_catalogue(&row, cleanup::confirm_catalogue_absent)? {
             eliot_store::ModelCatalogueSettlement::Removed => {
-                cleanup::remove_empty_catalogue_instance(&row)
+                let reader = catalogue_reader_owner(&row)
+                    .map(|owner| store.active_scratch(&owner))
+                    .transpose()?
+                    .flatten();
+                if let Some(reader) = reader {
+                    if reader.artifact.state != "orphan" {
+                        let plan = store.plan_scratch_removal(&reader)?;
+                        let outcome = remove_catalogue_instance(&row, Some(&plan));
+                        store.settle_scratch(&plan, outcome, now_ms())?;
+                    }
+                } else {
+                    remove_catalogue_instance(&row, None);
+                }
             }
             eliot_store::ModelCatalogueSettlement::Retry => pending.push(row),
             eliot_store::ModelCatalogueSettlement::Retained => (),
@@ -615,6 +665,12 @@ async fn initialize_runtime(
     let (mut store, pending_catalogues) = tokio::task::spawn_blocking(move || {
         crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
         let pending = discover_model_catalogues(&restore_root, &mut store)?;
+        #[cfg(windows)]
+        crate::update_backup::import_legacy_runtime_scratch(
+            &restore_root,
+            &mut store,
+            &restore_policy,
+        )?;
         Ok::<_, Error>((store, pending))
     })
     .await
@@ -658,6 +714,32 @@ async fn initialize_runtime(
     // independently, and dispatch rechecks the selected registration.
     crate::config::load_project_registration_config(data_dir.path())?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
+    store.orphan_foreign_scratch(now_ms())?;
+    // Native readers have no reattachable process handle after daemon exit.
+    // An interrupted removal can prove absence, never infer a safe retry.
+    for row in store.scratch_inventory(eliot_core::api::ArtifactKind::ReaderScratch)? {
+        // Maintenance still owns the exit check for these boot receipts.
+        if pending_catalogues
+            .iter()
+            .any(|catalogue| catalogue_reader_owner(catalogue).as_ref() == Some(&row.owner))
+        {
+            continue;
+        }
+        let absent = std::fs::symlink_metadata(&row.artifact.path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if absent {
+            let plan = store.plan_scratch_removal(&row)?;
+            store.settle_scratch(&plan, eliot_store::ScratchOutcome::Removed, now_ms())?;
+        } else {
+            store.settle_scratch(
+                &row,
+                eliot_store::ScratchOutcome::Orphan(
+                    "Reader process custody ended without a cleanup receipt.",
+                ),
+                now_ms(),
+            )?;
+        }
+    }
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
     let now = now_ms();

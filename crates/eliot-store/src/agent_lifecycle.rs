@@ -1170,7 +1170,7 @@ fn delete_tree_tx(
     delete_db!(coordination::delete_agent_tree_notices(tx));
     delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
-    delete_db!(cleanup::delete_agent_tree_artifacts_tx(tx));
+    cleanup::delete_agent_tree_artifacts_tx(tx, now)?;
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
     if !retention::restore_needs_refs(tx)? {
         delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));

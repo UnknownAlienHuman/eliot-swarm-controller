@@ -798,8 +798,12 @@ impl PluginHost {
             }
             prepare_target_path(&mut environment, Some(harness))?;
             let binding = eliot_plugin::peer::journal::Binding::from(&request.scope);
-            let runtime_temp =
-                crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
+            let runtime_temp = crate::update_backup::prepare_runtime_temp(
+                &self.state.data_root,
+                &binding,
+                &self.state.store,
+            )
+            .await?;
             super::apply_runtime_environment(
                 &mut environment,
                 &request.workspace,
