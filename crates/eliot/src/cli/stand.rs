@@ -11,14 +11,13 @@ use eliot_core::api::{
 };
 use eliot_daemon::operator::{
     PinnedStandRoot, STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration,
-    StandRegistryScan, UnusableStandRegistration, add_former_registrations, check_directory_chain,
-    check_nested_roots, cleanup_stand_chats, cleanup_stand_external_git, create_stand_root,
-    data_dirs_match, ensure_registry_is_external, inherited_agent_parent_data_dir,
-    list_stand_registrations, locate_stand_registration, lock_stand_removal, lock_transition,
-    parse_stand_ttl_ms, read_stand_registration, registry_name, remove_offline_stand_root,
-    remove_stand_registration, settle_former_registration, stand_base, stand_now_ms,
-    stand_registry, verify_stand_marker, verify_stand_target, verify_unpublished_stand,
-    write_stand_registration,
+    StandRegistryScan, UnusableStandRegistration, check_directory_chain, check_nested_roots,
+    cleanup_stand_chats, cleanup_stand_external_git, create_stand_root, data_dirs_match,
+    ensure_registry_is_external, inherited_agent_parent_data_dir, list_stand_registrations,
+    locate_stand_registration, lock_stand_removal, lock_transition, parse_stand_ttl_ms,
+    read_stand_registration, registry_name, remove_offline_stand_root, remove_stand_registration,
+    stand_base, stand_now_ms, stand_registry, verify_stand_marker, verify_stand_target,
+    verify_unpublished_stand, write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -330,8 +329,6 @@ struct DownOutcome {
     daemon_pid: Option<u32>,
     force_blocker: Option<String>,
     cleanup: StandExternalCleanupReport,
-    /// What happened to a former-location registration, and its path.
-    former_registration: Option<(String, String)>,
 }
 
 fn read_only_copy_store(root: &Path) -> Result<bool, Failure> {
@@ -344,19 +341,6 @@ fn read_only_copy_store(root: &Path) -> Result<bool, Failure> {
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_failure("inspect read-only Store copy", error)),
-    }
-}
-
-fn former_value(former: Option<&(String, String)>) -> Value {
-    former.map_or(
-        Value::Null,
-        |(action, path)| json!({ "action": action, "path": path }),
-    )
-}
-
-fn print_former(former: Option<&(String, String)>) {
-    if let Some((action, path)) = former {
-        outln!("  former-location registration {path}: {action}");
     }
 }
 
@@ -374,7 +358,6 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
         "external_branches": outcome.cleanup.branches,
         "unusable_records": outcome.cleanup.unusable_records,
         "skipped_foreign_workspaces": outcome.cleanup.skipped_foreign_workspaces,
-        "former_registration": former_value(outcome.former_registration.as_ref()),
     });
     if json_output {
         print_value(&payload, true);
@@ -391,7 +374,6 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
         } else {
             outln!("Removed offline stand {}", outcome.data_dir);
         }
-        print_former(outcome.former_registration.as_ref());
         print_external_summary(&outcome.cleanup);
     } else {
         if let Some(blocker) = &outcome.force_blocker {
@@ -408,7 +390,6 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
                 outcome.data_dir
             ),
         }
-        print_former(outcome.former_registration.as_ref());
         print_external_summary(&outcome.cleanup);
         for message in &outcome.cleanup.unusable_records {
             outln!("  {message}");
@@ -455,12 +436,6 @@ async fn down_inner(
             daemon_pid: record.removing_pid.filter(|pid| *pid != 0),
             force_blocker: None,
             cleanup: StandExternalCleanupReport::default(),
-            former_registration: located.former.then(|| {
-                (
-                    "removed".to_owned(),
-                    located.registry.join(&reg_name).display().to_string(),
-                )
-            }),
         })
     };
     match fs::symlink_metadata(&root) {
@@ -524,12 +499,7 @@ async fn down_inner(
             "stand daemon identity changed; files retained",
         ));
     }
-    // The old daemon has exited and the offline lock is held: it can no
-    // longer add a record, so a former-location registration moves now.
-    let settled =
-        settle_former_registration(&root, &located, &record).map_err(Failure::for_read)?;
-    let registry = settled.registry;
-    let former_registration = settled.former;
+    let registry = located.registry.clone();
     let cleanup = if read_only_copy {
         StandExternalCleanupReport::default()
     } else {
@@ -561,7 +531,6 @@ async fn down_inner(
         daemon_pid,
         force_blocker,
         cleanup,
-        former_registration,
     })
 }
 
@@ -762,13 +731,11 @@ fn process_reaped(proc_pid: &Path) -> bool {
 }
 
 fn scan_registry() -> Result<StandRegistryScan, Failure> {
-    let mut scan = match stand_registry(false) {
-        Ok(registry) => list_stand_registrations(&registry).map_err(Failure::for_read)?,
-        Err(error) if error.code == ErrorCode::NotFound => StandRegistryScan::default(),
-        Err(error) => return Err(Failure::for_read(error)),
-    };
-    add_former_registrations(&mut scan);
-    Ok(scan)
+    match stand_registry(false) {
+        Ok(registry) => list_stand_registrations(&registry).map_err(Failure::for_read),
+        Err(error) if error.code == ErrorCode::NotFound => Ok(StandRegistryScan::default()),
+        Err(error) => Err(Failure::for_read(error)),
+    }
 }
 
 fn print_unusable(unusable: &[UnusableStandRegistration]) {
@@ -803,7 +770,6 @@ pub(crate) async fn list(json_output: bool) -> Result<u8, Failure> {
             "expired": expired,
             "artifact_id": entry.registration.artifact_id,
             "removing_pid": entry.registration.removing_pid,
-            "former_registry": entry.former_path,
         }));
     }
     let payload = json!({ "stands": stands, "unusable": unusable });
@@ -814,16 +780,13 @@ pub(crate) async fn list(json_output: bool) -> Result<u8, Failure> {
     } else {
         for item in &stands {
             outln!(
-                "{} | alive={} | expired={} | expires_at={}{}",
+                "{} | alive={} | expired={} | expires_at={}",
                 item["data_dir"].as_str().unwrap_or(""),
                 item["alive"].as_bool().unwrap_or(false),
                 item["expired"].as_bool().unwrap_or(false),
                 item["expires_at"]
                     .as_i64()
                     .map_or_else(|| "none".to_owned(), |v| v.to_string()),
-                item["former_registry"]
-                    .as_str()
-                    .map_or_else(String::new, |path| format!(" | former_registry={path}")),
             );
         }
         print_unusable(&unusable);
@@ -915,20 +878,14 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                 }
                 remove_stand_registration(&located.registry, &reg_name)
                     .map_err(Failure::for_read)?;
-                Ok(located.former.then(|| {
-                    (
-                        "removed".to_owned(),
-                        located.registry.join(&reg_name).display().to_string(),
-                    )
-                }))
+                Ok(())
             })() {
-                Ok(former) => {
+                Ok(()) => {
                     results.push(json!({
                         "data_dir": data_dir,
                         "outcome": "removed",
                         "reason": "root_missing",
                         "daemon_pid": Value::Null,
-                        "former_registration": former_value(former.as_ref()),
                     }));
                 }
                 Err(error) => {
@@ -938,7 +895,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                         "outcome": "error",
                         "reason": error.code.unwrap_or_else(|| "error".to_owned()),
                         "message": error.message,
-                        "former_registry": entry.former_path,
                     }));
                 }
             }
@@ -955,7 +911,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                 "outcome": if skipped { "skipped" } else { "error" },
                 "reason": error.code,
                 "message": error.message,
-                "former_registry": entry.former_path,
             }));
             continue;
         }
@@ -970,7 +925,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                 "outcome": "skipped",
                 "reason": "not_expired",
                 "expires_at": entry.registration.marker.expires_at,
-                "former_registry": entry.former_path,
             }));
             continue;
         }
@@ -989,7 +943,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                     "external_worktrees": outcome.cleanup.worktrees,
                     "external_branches": outcome.cleanup.branches,
                     "skipped_foreign_workspaces": outcome.cleanup.skipped_foreign_workspaces,
-                    "former_registration": former_value(outcome.former_registration.as_ref()),
                 }));
             }
             Ok(outcome) => {
@@ -1002,7 +955,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                     "external_branches": outcome.cleanup.branches,
                     "unusable_records": outcome.cleanup.unusable_records,
                     "skipped_foreign_workspaces": outcome.cleanup.skipped_foreign_workspaces,
-                    "former_registration": former_value(outcome.former_registration.as_ref()),
                 }));
             }
             Err(error) => {
@@ -1012,7 +964,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                     "outcome": "error",
                     "reason": error.code.unwrap_or_else(|| "error".to_owned()),
                     "message": error.message,
-                    "former_registry": entry.former_path,
                 }));
             }
         }
@@ -1039,14 +990,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                 item["data_dir"].as_str().unwrap_or(""),
                 item["outcome"].as_str().unwrap_or(""),
             );
-            if let (Some(path), Some(action)) = (
-                item["former_registration"]["path"].as_str(),
-                item["former_registration"]["action"].as_str(),
-            ) {
-                outln!("  former-location registration {path}: {action}");
-            } else if let Some(path) = item["former_registry"].as_str() {
-                outln!("  registered at the former location {path}");
-            }
             for key in ["external_worktrees", "external_branches"] {
                 for detail in item[key]
                     .as_array()

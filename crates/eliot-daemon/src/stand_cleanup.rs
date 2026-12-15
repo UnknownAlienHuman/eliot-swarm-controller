@@ -463,8 +463,6 @@ fn stand_cleanup_reason(reason: Option<&str>) -> ErrorCode {
 pub struct StandEntry {
     pub registry_file: String,
     pub registration: StandRegistration,
-    /// The record's path while it is still at the former AppData location.
-    pub former_path: Option<String>,
 }
 
 /// A registry file that exists but cannot be used as a stand registration.
@@ -507,21 +505,11 @@ impl StandRegistryScan {
     }
 }
 
-/// One stand's registration and the directory that holds it now.
+/// One stand's registration and the directory that holds it.
 #[derive(Clone, Debug)]
 pub struct LocatedRegistration {
     pub registry: PathBuf,
     pub record: StandRegistration,
-    /// The record is still at the former AppData location.
-    pub former: bool,
-}
-
-/// A stand's registry after any former-location record was handled.
-#[derive(Clone, Debug)]
-pub struct SettledRegistration {
-    pub registry: PathBuf,
-    /// What happened at the former location and its path, when reportable.
-    pub former: Option<(String, String)>,
 }
 
 pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
@@ -764,7 +752,6 @@ pub fn list_stand_registrations(registry: &Path) -> Result<StandRegistryScan> {
                 scan.entries.push(StandEntry {
                     registry_file: name.to_owned(),
                     registration: reg,
-                    former_path: None,
                 });
                 continue;
             }
@@ -780,123 +767,14 @@ pub fn list_stand_registrations(registry: &Path) -> Result<StandRegistryScan> {
     Ok(scan)
 }
 
-/// How output names the former registry when its path cannot be resolved.
-const FORMER_REGISTRY_LABEL: &str = r"%LOCALAPPDATA%\EliotStands\.registry";
-
-/// The AppData registry used before the stand home moved out of MSIX
-/// redirection. `Ok(None)` on platforms that never had it.
-fn former_registry() -> Result<Option<PathBuf>> {
-    #[cfg(windows)]
-    {
-        eliot_client::platform::windows::account_local_app_data()
-            .map(|local| Some(local.join("EliotStands").join(".registry")))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(None)
-    }
-}
-
-/// One wording for a former registry whose location cannot be resolved.
-fn former_unavailable(error: &Error) -> String {
-    format!("cannot be located: {}", error.message)
-}
-
-/// Add the stands an earlier build registered at the former location, each
-/// with that path, and report every former file that cannot be used.
-pub fn add_former_registrations(scan: &mut StandRegistryScan) {
-    let dir = match former_registry() {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return,
-        Err(error) => {
-            scan.record_unusable(
-                FORMER_REGISTRY_LABEL,
-                format!("former stand registry {}", former_unavailable(&error)),
-            );
-            return;
-        }
-    };
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            scan.record_unusable(
-                dir.display(),
-                format!("former stand registry cannot be listed: {error}"),
-            );
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                scan.record_unusable(
-                    dir.display(),
-                    format!("former stand registry entry cannot be read: {error}"),
-                );
-                continue;
-            }
-        };
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            scan.record_unusable(
-                entry.path().display(),
-                "former registry location: file name is not valid UTF-8",
-            );
-            continue;
-        };
-        if !name.ends_with(".json") || name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let detail = match read_record::<StandRegistration>(&path) {
-            Ok(reg) if reg.marker.format == 2 && registry_name(&reg.marker.root) == name => {
-                match scan
-                    .entries
-                    .iter()
-                    .find(|current| current.registry_file == name)
-                {
-                    None => {
-                        scan.entries.push(StandEntry {
-                            registry_file: name.to_owned(),
-                            registration: reg,
-                            former_path: Some(path.display().to_string()),
-                        });
-                        continue;
-                    }
-                    // A move interrupted before the former file was removed.
-                    Some(current) if current.registration.marker.token == reg.marker.token => {
-                        continue;
-                    }
-                    Some(_) => "this directory now has a different current registration".to_owned(),
-                }
-            }
-            Ok(_) => "binding check failed: marker format or root does not match this file name"
-                .to_owned(),
-            Err(RecordFailure::Missing) => continue,
-            Err(RecordFailure::Unusable(detail)) => detail,
-        };
-        scan.record_unusable(
-            path.display(),
-            format!("former registry location: {detail}"),
-        );
-    }
-    scan.sort();
-}
-
-/// Find one stand's registration: the current registry first, then the former
-/// location. Every caller applies the same marker, identity and owner checks.
+/// Find one stand's registration in the current registry. Every caller
+/// applies the same marker, identity and owner checks.
 pub fn locate_stand_registration(root: &Path) -> Result<LocatedRegistration> {
     let name = registry_name(root);
     match stand_registry(false) {
         Ok(registry) => match read_stand_registration(&registry, &name, root) {
             Ok(record) => {
-                return Ok(LocatedRegistration {
-                    registry,
-                    record,
-                    former: false,
-                });
+                return Ok(LocatedRegistration { registry, record });
             }
             Err(error) if error.code == ErrorCode::NotFound => {}
             Err(error) => return Err(error),
@@ -905,152 +783,13 @@ pub fn locate_stand_registration(root: &Path) -> Result<LocatedRegistration> {
         Err(error) => return Err(error),
     }
     let current = fixed_stand_home()?.join(".registry").join(&name);
-    let Some(former) = former_registry()? else {
-        return Err(Error::new(
-            ErrorCode::NotFound,
-            format!(
-                "directory is not registered by swarm stand up: no registration at {}",
-                current.display()
-            ),
-        ));
-    };
-    if fs::symlink_metadata(former.join(&name))
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Err(Error::new(
-            ErrorCode::NotFound,
-            format!(
-                "directory is not registered by swarm stand up: no registration at {} or the former location {}",
-                current.display(),
-                former.join(&name).display()
-            ),
-        ));
-    }
-    check_directory_chain(&former)?;
-    crate::platform::data_dir::validate_former_registry(&former)?;
-    let record = read_stand_registration(&former, &name, root)?;
-    Ok(LocatedRegistration {
-        registry: former,
-        record,
-        former: true,
-    })
-}
-
-/// Move a former-location registration and its worktree records into the
-/// current registry. Call it only after the stand's daemon exit is proven and
-/// under its offline lock, so the old daemon cannot add a record. Safe to
-/// repeat after a crash. A problem at the former location never blocks a
-/// stand already in the current registry; it is returned for the output.
-pub fn settle_former_registration(
-    root: &Path,
-    located: &LocatedRegistration,
-    record: &StandRegistration,
-) -> Result<SettledRegistration> {
-    let name = registry_name(root);
-    let keep = |former: Option<(String, String)>| {
-        Ok(SettledRegistration {
-            registry: located.registry.clone(),
-            former,
-        })
-    };
-    let former = match former_registry() {
-        Ok(Some(former)) => former,
-        Ok(None) => return keep(None),
-        Err(error) if located.former => return Err(error),
-        Err(error) => {
-            return keep(Some((
-                former_unavailable(&error),
-                FORMER_REGISTRY_LABEL.to_owned(),
-            )));
-        }
-    };
-    let former_file = former.join(&name);
-    let found = read_record::<StandRegistration>(&former_file);
-    let same_stand = matches!(
-        &found,
-        Ok(found) if found.marker.token == record.marker.token
-            && registry_name(&found.marker.root) == name
-    );
-    if !same_stand {
-        if located.former {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                format!(
-                    "former stand registration at {} changed before it could be moved",
-                    former_file.display()
-                ),
-            ));
-        }
-        let note = match found {
-            Err(RecordFailure::Missing) => None,
-            Err(RecordFailure::Unusable(detail)) => {
-                Some(format!("unusable, left in place: {detail}"))
-            }
-            Ok(_) => Some("belongs to a different creation, left in place".to_owned()),
-        };
-        return keep(note.map(|action| (action, former_file.display().to_string())));
-    }
-    match move_former_registration(&former, &name, record, located.former) {
-        Ok(registry) => Ok(SettledRegistration {
-            registry,
-            former: Some((
-                "migrated to the current registry".to_owned(),
-                former_file.display().to_string(),
-            )),
-        }),
-        Err(error) if located.former => Err(error),
-        Err(error) => keep(Some((
-            format!("could not be retired, left in place: {}", error.message),
-            former_file.display().to_string(),
-        ))),
-    }
-}
-
-/// Copy the former worktree records and, when the stand is not yet in the
-/// current registry, its registration, then remove the former files. Every
-/// record is checked before the first write.
-fn move_former_registration(
-    former: &Path,
-    name: &str,
-    record: &StandRegistration,
-    write_registration: bool,
-) -> Result<PathBuf> {
-    let former_records = read_former_worktree_records(&worktree_records_dir(former, name))?;
-    let registry = stand_registry(true)?;
-    let dir = worktree_records_dir(&registry, name);
-    let mut to_write = Vec::new();
-    for (file, moved) in &former_records {
-        let path = dir.join(file);
-        match read_record::<StandWorktreeRecord>(&path) {
-            Ok(existing) if existing == *moved => {}
-            Ok(_) => {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    format!(
-                        "stand worktree record at {} differs from the former record",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(RecordFailure::Unusable(detail)) => {
-                return Err(unusable_record("stand worktree record", &path, &detail));
-            }
-            Err(RecordFailure::Missing) => to_write.push((file, moved)),
-        }
-    }
-    if !to_write.is_empty() {
-        ensure_worktree_records_dir(&dir)?;
-        for (file, moved) in to_write {
-            let bytes = serde_json::to_vec(moved)
-                .map_err(|_| Error::new(ErrorCode::Internal, "encode stand worktree record"))?;
-            write_stand_record(&dir, file, &bytes)?;
-        }
-    }
-    if write_registration {
-        write_stand_registration(&registry, name, record)?;
-    }
-    remove_stand_registration(former, name)?;
-    Ok(registry)
+    Err(Error::new(
+        ErrorCode::NotFound,
+        format!(
+            "directory is not registered by swarm stand up: no registration at {}",
+            current.display()
+        ),
+    ))
 }
 
 fn ensure_worktree_records_dir(dir: &Path) -> Result<()> {
@@ -1062,54 +801,6 @@ fn ensure_worktree_records_dir(dir: &Path) -> Result<()> {
     }
     check_directory_chain(dir)?;
     validate_stand_directory(dir)
-}
-
-/// Every former worktree record, or a refusal naming the first unusable one,
-/// before anything is moved.
-fn read_former_worktree_records(dir: &Path) -> Result<Vec<(String, StandWorktreeRecord)>> {
-    let list_failed = |error: std::io::Error| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            format!(
-                "list former stand worktree records at {}: {error}",
-                dir.display()
-            ),
-        )
-    };
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(list_failed(error)),
-    };
-    let mut records = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(list_failed)?;
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        match read_record::<StandWorktreeRecord>(&path) {
-            Ok(record) if record.file_name() == name => records.push((name, record)),
-            Ok(_) => {
-                return Err(unusable_record(
-                    "former stand worktree record",
-                    &path,
-                    "binding check failed: record does not match this file name",
-                ));
-            }
-            Err(RecordFailure::Missing) => {}
-            Err(RecordFailure::Unusable(detail)) => {
-                return Err(unusable_record(
-                    "former stand worktree record",
-                    &path,
-                    &detail,
-                ));
-            }
-        }
-    }
-    Ok(records)
 }
 
 /// A refusal before any effect, so a caller on a write path never reports it
@@ -1593,8 +1284,6 @@ pub(crate) fn record_stand_worktree(
     }
     let root = stand_key_root(data_root)?;
     let name = registry_name(&root);
-    // A stand an earlier build registered keeps its records beside that
-    // registration until `stand down` moves them together.
     let located = locate_stand_registration(&root)?;
     let registration = located.record;
     verify_stand_marker(&root, &registration)?;
