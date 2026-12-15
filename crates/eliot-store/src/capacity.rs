@@ -1154,21 +1154,18 @@ impl Store {
                                  AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)
                      OR EXISTS(SELECT 1 FROM task_attempts a
                                WHERE a.status IN ('starting', 'running', 'stopping')
-                                 -- An Attempt that only waits for an Owner decision
-                                 -- runs nothing: its open intents are all parked,
-                                 -- parking proved no sender and no Runtime Job, and
-                                 -- no Runtime process is recorded.
+                                 -- An Attempt whose start waits for the Owner runs
+                                 -- nothing: parking proved no sender and no Runtime
+                                 -- Job, dispatch holds all its intents, and no
+                                 -- Runtime process is recorded.
                                  AND NOT (
                                    EXISTS(SELECT 1 FROM task_runtime_intents p
-                                          WHERE p.attempt_id = a.attempt_id
-                                            AND p.state IN ('planned', 'sending', 'unknown')
-                                            AND CASE WHEN json_valid(p.reason)
-                                                THEN json_extract(p.reason, '$.wait.owner_wait') END = 1)
-                                   AND NOT EXISTS(SELECT 1 FROM task_runtime_intents q
-                                          WHERE q.attempt_id = a.attempt_id
-                                            AND q.state IN ('planned', 'sending', 'unknown')
-                                            AND COALESCE(CASE WHEN json_valid(q.reason)
-                                                THEN json_extract(q.reason, '$.wait.owner_wait') END, 0) <> 1)
+                                          WHERE p.state IN ('planned','sending','unknown')
+                                            AND p.state <> 'planned'
+                                            AND p.task_id = a.task_id AND p.gen = a.gen
+                                            AND p.attempt_id = a.attempt_id AND p.kind = 'start'
+                                            AND (CASE WHEN json_valid(p.reason)
+                                                 THEN json_extract(p.reason, '$.wait.owner_wait') END) IS 1)
                                    AND NOT EXISTS(SELECT 1 FROM task_attempt_custody c
                                           WHERE c.task_id = a.task_id AND c.gen = a.gen
                                             AND c.attempt_id = a.attempt_id

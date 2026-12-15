@@ -10,16 +10,14 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
           SELECT i.scope_json, i.task_id, i.op_id, i.created_at, i.kind, i.state,
                  NOT (i.kind='start' AND i.state='planned') AS control,
-                 CASE WHEN json_valid(i.reason)
-                       AND json_extract(i.reason,'$.wait.owner_wait') = 1 THEN NULL
-                 ELSE COALESCE(CASE WHEN json_valid(i.reason)
+                 COALESCE(CASE WHEN json_valid(i.reason)
                      THEN json_extract(i.reason,'$.wait.retry_at_ms') END, CASE
                     WHEN i.kind='stop' AND i.state IN ('sending','unknown') THEN i.updated_at+2000
                     WHEN i.kind='revision_changed' AND i.state<>'applied'
                       OR i.kind='start' AND i.state IN ('sending','unknown')
                     THEN i.updated_at+1000
                     ELSE i.updated_at
-                 END) END AS deadline,
+                 END) AS deadline,
                  CASE
                     WHEN i.kind='stop' THEN 0
                     WHEN i.state IN ('sending','unknown') THEN 1
@@ -31,6 +29,14 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
           WHERE (?3 IS NULL OR i.task_id=?3)
            AND i.task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
+          -- A start parked for the Owner holds its whole Attempt: none of its
+          -- intents is dispatched, timed or woken until that start settles.
+          AND NOT EXISTS (SELECT 1 FROM task_runtime_intents parked
+            WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
+              AND parked.task_id=i.task_id AND parked.gen=i.gen AND parked.attempt_id=i.attempt_id
+              AND parked.kind='start'
+              AND (CASE WHEN json_valid(parked.reason)
+                        THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1)
           AND NOT EXISTS (
             SELECT 1 FROM tasks held_gate
             WHERE held_gate.id=i.task_id

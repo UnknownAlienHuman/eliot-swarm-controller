@@ -860,15 +860,10 @@ impl Router {
                                     "Readback of the original Task start has not proved closed custody",
                                 );
                                 if parked {
-                                    // The start waits for the Owner; so does its Stop.
-                                    return self
-                                        .defer_task_intent(
-                                            &intent.scope,
-                                            TaskIntentWork::AwaitOwner,
-                                            "task.stop_unprovable",
-                                            &error,
-                                        )
-                                        .await;
+                                    // The start waits for the Owner and this Stop waits
+                                    // on it: dispatch hides every intent of the Attempt
+                                    // until that start settles, so nothing is written.
+                                    return Ok(());
                                 }
                                 error
                             }
