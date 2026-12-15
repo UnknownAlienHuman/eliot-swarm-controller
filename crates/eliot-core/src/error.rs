@@ -354,7 +354,6 @@ error_codes! {
     ArtifactRootHasDescendants => "artifact_root_has_descendants",
     AssignmentBound => "assignment_bound",
     AssignmentOccupied => "assignment_occupied",
-    AuditStopUnknown => "audit_stop_unknown",
     AuthRejected => "auth_rejected",
     AuthRequired => "auth_required",
     AuthenticationFailed => "authentication_failed",
@@ -371,11 +370,6 @@ error_codes! {
     Cancelled => "cancelled",
     Capacity => "capacity",
     CapacityUnavailable => "capacity_unavailable",
-    CheckOutputLimit => "check_output_limit",
-    CheckSpawnRetryable => "check_spawn_retryable",
-    CheckTimeout => "check_timeout",
-    CheckUnrunnable => "check_unrunnable",
-    CheckpointOutcomeUnrecorded => "checkpoint_outcome_unrecorded",
     ChildCleanupRebound => "child_cleanup_rebound",
     ChildCompletionOnly => "child_completion_only",
     ChildNotQuiescent => "child_not_quiescent",
@@ -431,8 +425,6 @@ error_codes! {
     HardLink => "hard_link",
     HardLinkUnverified => "hard_link_unverified",
     HarnessCheckFailed => "harness_check_failed",
-    HarnessContractMismatch => "harness_contract_mismatch",
-    HarnessError => "harness_error",
     HarnessVendor => "harness_vendor",
     HistoryGap => "history_gap",
     IdConflict => "id_conflict",
@@ -443,7 +435,6 @@ error_codes! {
     Internal => "internal",
     Interrupted => "interrupted",
     Invalid => "invalid",
-    InvalidArgument => "invalid_argument",
     InvalidBranch => "invalid_branch",
     InvalidCursor => "invalid_cursor",
     InvalidDaemonLock => "invalid_daemon_lock",
@@ -498,7 +489,6 @@ error_codes! {
     NativeControlError => "native_control_error",
     NativeCreate => "native_create",
     NativeEncode => "native_encode",
-    NativeEndpointExited => "native_endpoint_exited",
     NativeFailure => "native_failure",
     NativeModelUnavailable => "native_model_unavailable",
     NativeNotDispatched => "native_not_dispatched",
@@ -516,14 +506,12 @@ error_codes! {
     NestedDaemonLock => "nested_daemon_lock",
     NoDefaultBranch => "no_default_branch",
     NoMatch => "no_match",
-    NoNativeArchive => "no_native_archive",
     NoNativeDelete => "no_native_delete",
     NoUpstreamRemote => "no_upstream_remote",
     NotAllowed => "not_allowed",
     NotExpired => "not_expired",
     NotFound => "not_found",
     OauthOrgNotAllowed => "oauth_org_not_allowed",
-    OncePerDuplicate => "once_per_duplicate",
     OperatorBusy => "operator_busy",
     OutputTooLarge => "output_too_large",
     OutsideManagedRoot => "outside_managed_root",
@@ -533,7 +521,6 @@ error_codes! {
     OwnerInput => "owner_input",
     OwnerReviewRequired => "owner_review_required",
     OwnerRulesUnavailable => "owner_rules_unavailable",
-    OwnershipRoot => "ownership_root",
     OwnershipRootUnverified => "ownership_root_unverified",
     PendingWriteGuard => "pending_write_guard",
     PlatformAcl => "platform_acl",
@@ -568,20 +555,14 @@ error_codes! {
     ProviderRouteWithheld => "provider_route_withheld",
     ProviderUnauthorized => "provider_unauthorized",
     QuotaExhausted => "quota_exhausted",
-    QuotaReserve => "quota_reserve",
     QuotaUnavailable => "quota_unavailable",
-    QuotaUnknown => "quota_unknown",
     RateLimit => "rate_limit",
     RateLimited => "rate_limited",
     ReadOnlyStand => "read_only_stand",
     ReadbackUnavailable => "readback_unavailable",
-    Registered => "registered",
     Rejected => "rejected",
-    Released => "released",
     RemoteCheckFailed => "remote_check_failed",
-    RemoteDeleteFailed => "remote_delete_failed",
     RemoteTransportUnsupported => "remote_transport_unsupported",
-    Removed => "removed",
     RepositoryBusy => "repository_busy",
     RestartBusy => "restart_busy",
     RestartWatchdog => "restart_watchdog",
@@ -593,12 +574,8 @@ error_codes! {
     RoutingUnavailable => "routing_unavailable",
     RpcError => "rpc_error",
     RpcResponseWriteFailed => "rpc_response_write_failed",
-    RuleActionBindingInvalid => "rule_action_binding_invalid",
-    RuleKeyUnavailable => "rule_key_unavailable",
     ScopeConflict => "scope_conflict",
     ScopeMismatch => "scope_mismatch",
-    ScopeUnverified => "scope_unverified",
-    SecretInConfig => "secret_in_config",
     SecretInPayload => "secret_in_payload",
     ServerError => "server_error",
     SetupInputChanged => "setup_input_changed",
@@ -608,14 +585,11 @@ error_codes! {
     StaleAssignment => "stale_assignment",
     StaleCursor => "stale_cursor",
     StaleGeneration => "stale_generation",
-    StaleGoal => "stale_goal",
     StaleItem => "stale_item",
     StaleRevision => "stale_revision",
-    StaleRound => "stale_round",
     StaleSubject => "stale_subject",
     StaleTurn => "stale_turn",
     StaleWorkspace => "stale_workspace",
-    StandCodexLoginUnsupported => "stand_codex_login_unsupported",
     StandCustodyUnsettled => "stand_custody_unsettled",
     StandExists => "stand_exists",
     StandExternalRetained => "stand_external_retained",
@@ -655,7 +629,6 @@ error_codes! {
     UnsupportedEffort => "unsupported_effort",
     UnsupportedPlatform => "unsupported_platform",
     UnsupportedProtocolVersion => "unsupported_protocol_version",
-    UnverifiedStore => "unverified_store",
     VersionConflict => "version_conflict",
     WakeCancelPending => "wake_cancel_pending",
     WorkerCancelled => "worker_cancelled",
@@ -676,7 +649,6 @@ error_codes! {
     WorktreeAttached => "worktree_attached",
     WorktreeLocked => "worktree_locked",
     WorktreePresent => "worktree_present",
-    WorktreeRemoveRefused => "worktree_remove_refused",
     WorktreeRootForeign => "worktree_root_foreign",
     WriteFailed => "write_failed",
 }
@@ -689,10 +661,8 @@ impl ErrorCode {
             Self::StaleAssignment
                 | Self::StaleCursor
                 | Self::StaleGeneration
-                | Self::StaleGoal
                 | Self::StaleItem
                 | Self::StaleRevision
-                | Self::StaleRound
                 | Self::StaleSubject
                 | Self::StaleTurn
                 | Self::StaleWorkspace
@@ -1041,43 +1011,6 @@ impl Error {
         self.origin = Some(origin);
         self.origin_evidence = Some(evidence.into().into());
         self
-    }
-
-    /// A failure the native harness caused: crashed or exited process, native
-    /// error frame, refused method, or unexpected/missing frame. `observed`
-    /// is a bounded summary of the observed frame (method, direction, size,
-    /// error class), never frame content.
-    pub fn harness(harness: &str, where_: &str, observed: impl Into<String>) -> Self {
-        Self::new(
-            ErrorCode::HarnessError,
-            format!("{harness} failed before reporting a usable result"),
-        )
-        .with_where(where_)
-        .with_origin(FailureOrigin::Harness, observed.into())
-    }
-
-    /// The narrow contract-mismatch case: observed native behavior
-    /// contradicts the documented contract in `docs/harnesses/<h>.md`.
-    /// `doc` names the section (for example
-    /// `docs/harnesses/muse.md#steer`); `observed` summarizes the offending
-    /// frame in bounded, redacted form, never its content.
-    pub fn harness_contract_mismatch(
-        harness: &str,
-        where_: &str,
-        doc: &str,
-        observed: impl Into<String>,
-    ) -> Self {
-        let doc = doc.chars().take(128).collect::<String>();
-        let observed = observed.into();
-        Self::new(
-            ErrorCode::HarnessContractMismatch,
-            format!("{harness} contradicted its documented contract"),
-        )
-        .with_where(where_)
-        .with_origin(
-            FailureOrigin::HarnessContractMismatch,
-            format!("{doc}: {observed}"),
-        )
     }
 
     /// A failure the model provider behind the harness caused, mapped from a

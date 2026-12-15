@@ -1849,7 +1849,7 @@ pub const MAX_CATALOG_FAILURE_MESSAGE_BYTES: usize = 512;
 pub struct ModelsCatalogFailure {
     /// Harness code: codex|claude|muse|opencode|antigravity.
     pub harness: String,
-    /// The read's error code (`busy`, `unavailable`, `harness_error`, ...).
+    /// The read's error code (`busy`, `unavailable`, `native_failure`, ...).
     pub code: String,
     /// The read's error message, bounded to 512 bytes, without controls.
     pub message: String,
