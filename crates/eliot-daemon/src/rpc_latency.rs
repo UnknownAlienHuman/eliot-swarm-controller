@@ -916,7 +916,7 @@ mod writer {
             recognize_registered_cargo_target(existing: &ArtifactView, discovered: &ArtifactView) -> Result<()>;
             reconcile_cleanup_artifact(observed: &ArtifactView, request: &ArtifactReconcileRequest, absent: bool, now: i64) -> Result<ArtifactView>;
             reconcile_remote_input_terminal(scope: &CommandScope, now: i64) -> Result<Change<bool>>;
-            reconcile_command_evidence(ids: &[String], now: i64) -> Result<Change<Vec<(String, i64)>>>;
+            reconcile_command_evidence(ids: &[String], now: i64) -> Result<Vec<Event>>;
             reconcile_task_replacement(input: &TaskClaimInput, now: i64) -> Result<Vec<Event>>;
             record_automatic_cleanup(data: Value, now: i64) -> Result<Event>;
             record_cleanup_sweep_decisions(total: usize, entries: &[(String, i64, String)], now: i64) -> Result<Option<Event>>;

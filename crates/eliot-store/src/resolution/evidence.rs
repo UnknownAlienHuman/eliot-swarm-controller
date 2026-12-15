@@ -80,11 +80,7 @@ impl CommandEvidence<'_> {
 
 impl Store {
     /// Re-read each key under the writer fence. No external effect is retried.
-    pub fn reconcile_command_evidence(
-        &mut self,
-        ids: &[String],
-        now: i64,
-    ) -> Result<Change<Vec<(String, i64)>>> {
+    pub fn reconcile_command_evidence(&mut self, ids: &[String], now: i64) -> Result<Vec<Event>> {
         self.task_write(|tx| {
             let mut events = Vec::new();
             for id in ids {
@@ -92,16 +88,7 @@ impl Store {
                     reconcile_command_tx(tx, &record, now, &mut events)?;
                 }
             }
-            // A proof may also settle another key (e.g. a fallback interrupt).
-            // Return the survivors of the whole transaction, including deferred Stops.
-            let mut stmt = db!(tx.prepare_cached(
-                "SELECT id, updated_at FROM commands WHERE id IN (SELECT value FROM json_each(?1))
-                   AND state IN ('dispatched','unknown')"
-            ));
-            let rows =
-                db!(stmt.query_map([encode_json(&ids)?], |row| Ok((row.get(0)?, row.get(1)?))));
-            let value = db!(rows.collect::<rusqlite::Result<_>>());
-            Ok(Change { value, events })
+            Ok(events)
         })
     }
 

@@ -11,8 +11,6 @@ use tokio::time::{Instant, sleep_until};
 
 type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
 
-// One delayed read per command transition, anchored to the Store timestamp.
-const RECEIPT_GRACE_MS: i64 = 10_000;
 const WORKTREE_READERS: usize = 4;
 
 #[derive(Default)]
@@ -33,7 +31,6 @@ struct TaskQueue {
     timers: BTreeSet<(i64, String)>,
     armed: HashMap<String, i64>,
     exits: HashMap<String, Vec<Recovery>>,
-    commands: HashMap<String, i64>,
     worktrees: HashSet<String>,
     #[cfg(any(windows, target_os = "linux"))]
     watched: HashMap<PathBuf, notify::RecommendedWatcher>,
@@ -430,7 +427,6 @@ impl Router {
                 .chain(queue.publication_at)
                 .chain(resource_wakes.next)
                 .chain(retry_next)
-                .chain(queue.commands.values().copied())
                 .chain(queue.watch_retry)
                 .min();
             let deadline = async {
@@ -790,13 +786,11 @@ impl Router {
         }
         let rebuild = wakes.rebuild;
         queue.worktrees.extend(wakes.worktrees.drain());
-        let now = now_ms();
         if !rebuild
             && !wakes.inventory
             && !wakes.all_commands
             && wakes.commands.is_empty()
             && wakes.scopes.is_empty()
-            && !queue.commands.values().any(|at| *at <= now)
             && !wakes.has_dependencies()
             && wakes.assignments.is_empty()
             && wakes.children.is_empty()
@@ -804,7 +798,7 @@ impl Router {
             && wakes.check_results.is_empty()
             && wakes.refresh.is_empty()
         {
-            return Ok((queue.drain_due(), in_flight));
+            return Ok((queue.drain_due(now_ms()), in_flight));
         }
         for task in &wakes.refresh {
             queue.disarm(task);
@@ -899,26 +893,11 @@ impl Router {
                 ))
             })
             .await?;
-        let now = now_ms();
-        queue
-            .commands
-            .extend(commands.evidence.into_iter().map(|id| (id, now)));
-        let due: Vec<_> = queue
-            .commands
-            .extract_if(|_, at| *at <= now)
-            .map(|(id, _)| id)
-            .collect();
-        for page in due.chunks(64) {
+        for page in commands.evidence.chunks(64) {
             let mut store = self.inner.store.admission().await;
-            let change = store.reconcile_command_evidence(page, now_ms())?;
-            for (id, updated) in change.value {
-                let due = updated.saturating_add(RECEIPT_GRACE_MS);
-                if due > now {
-                    queue.commands.insert(id, due);
-                }
-            }
-            if !change.events.is_empty() {
-                self.publish_locked(&change.events);
+            let events = store.reconcile_command_evidence(page, now_ms())?;
+            if !events.is_empty() {
+                self.publish_locked(&events);
                 self.signal_progress();
             }
         }
@@ -934,6 +913,7 @@ impl Router {
             queue.timers.clear();
             queue.armed.clear();
         }
+        let now = now_ms();
         for (key, at) in deadlines {
             let Some(key) = key else {
                 queue.arm_publication(at);
@@ -961,7 +941,7 @@ impl Router {
         if let Some(through) = through {
             queue.shared_through = through;
         }
-        Ok((queue.drain_due(), in_flight))
+        Ok((queue.drain_due(now), in_flight))
     }
 
     /// Discover due resource work outside busy slots. A discovery failure
@@ -1063,8 +1043,7 @@ impl Wakes {
 }
 
 impl TaskQueue {
-    fn drain_due(&mut self) -> Option<i64> {
-        let now = now_ms();
+    fn drain_due(&mut self, now: i64) -> Option<i64> {
         while let Some((at, _)) = self.timers.first() {
             if *at > now {
                 return Some(*at);

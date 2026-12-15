@@ -5,8 +5,6 @@ use eliot_store::RestartResumeCandidate;
 use futures_util::future::{BoxFuture, select_all};
 use tokio::task::JoinSet;
 
-const BOOT_COMMAND_INVENTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 fn incomplete_inventory() -> Error {
     Error::new(ErrorCode::Busy, "accepted command inventory is incomplete")
 }
@@ -406,11 +404,7 @@ impl Router {
                 self.publish_locked(&[event]);
             }
         }
-        let ids = tokio::time::timeout(BOOT_COMMAND_INVENTORY_TIMEOUT, keys.recv())
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(incomplete_inventory)?;
+        let ids = keys.recv().await.ok_or_else(incomplete_inventory)?;
         drop(keys);
         for id in ids {
             let (admission, restart_intent) = {
