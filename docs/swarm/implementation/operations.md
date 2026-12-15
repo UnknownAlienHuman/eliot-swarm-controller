@@ -108,11 +108,17 @@ the logical size of the daemon's artifact, worktree, and plugin directories.
 The latest complete cleanup sweep separately reports measured bytes of remaining
 registered candidates, bytes eligible for removal, and held bytes and counts by
 reason. Automatic cleanup measures held directories independently of the sweep.
-Pending or unavailable measurements count as unmeasured. Completed sizes are
-published in cleanup events when the artifact still matches its registration.
-Later sweep summaries can use those results. A stuck filesystem read occupies
-a measurement slot while cleanup continues. These are logical sizes of the
-scanned paths, and unregistered external directories are outside the report.
+Pending or unavailable measurements count as unmeasured. Later sweeps can
+reuse a completed size while the artifact still matches its registration.
+A stuck filesystem read occupies a measurement slot while cleanup continues.
+The report shows logical sizes of scanned paths and excludes unregistered
+external directories.
+
+The artifact sweep writes `cleanup.automatic` only for removals and failed
+removal attempts. To verify, let a plan-only sweep finish its directory
+measurements and check that status shows the sweep without a new event.
+For a mixed page, compare the event with the `cleanup.apply` receipt.
+Exclude planning failures and paths that were already absent.
 
 On Linux, a concurrent replacement of an intermediate component with a
 symlink can make advisory measurement read metadata outside the artifact.

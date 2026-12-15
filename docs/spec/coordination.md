@@ -56,9 +56,9 @@ continuation. Resume state lives in memory. After expiry, eviction, a daemon
 restart or an identity change invalidates the saved scan, the next page reports
 `owned_root_scan_restarted` and scans that root from its first entries. Completed
 roots retain their place in the plan. Discovery retains candidates found before
-a scan error. Terminal cache release puts an incomplete or failed root in the plan's inventory
-issues and records it in `cleanup.automatic`, including when the slice found no
-candidates. Periodic inventory scans that root independently across pages.
+a scan error. Terminal cache release lists an incomplete or failed root in the
+plan's inventory issues even when the slice found no candidates. Periodic
+inventory scans that root independently across pages.
 Manual plans select `registered` rows. Manual Owner plans also show `unknown`
 rows as `keep(unknown)`. Settled rows are attempt history read back from retained
 plans and are filtered before the page cap. Backfill can return a truncated
@@ -404,8 +404,7 @@ remote proof leaves the worktree subject to the ordinary age policy.
 Automatic apply starts after the first complete plan-only
 sweep of each daemon startup. Each completed paged
 sweep updates aggregate status and sends one Owner `notify` with plan and outcome
-totals and enablement. Intermediate pages do not send notices. Per-item
-`cleanup.automatic` reason events remain available.
+totals and enablement. Intermediate pages do not send notices.
 The completed status sweep includes known planned, would-remove, removed and kept
 bytes by class, plus a count of unmeasured entries in each class.
 Eligible paths include managed worktrees, recorded per-generation plugin directories,
@@ -441,13 +440,12 @@ A generation root can be
 removed when its creation identity is still bound, its registered descendants are
 settled, and the guarded scan of its contents succeeds. Branches, project registrations
 and native sessions require an explicit cleanup request. Status reports the policy
-and the latest completed sweep's aggregate outcomes since daemon startup. A
-`cleanup.automatic` records applied outcomes and new or changed observations of
-kept artifacts or planned removals. An identical observation from a later sweep
-does not record another item. The daemon keeps bounded recent observations and
-evicts the oldest at capacity. Every sweep still measures its current totals and
-updates status independently of diagnostic events. Planned bytes sum the safe
-candidates with known sizes. Would-remove bytes describe preview outcomes.
+and the latest completed sweep's aggregate outcomes since daemon startup.
+`cleanup.automatic` records only removals and failed removal attempts. A
+plan-only sweep, a skipped item, or confirmation that a path was already
+absent produces no such event. Every sweep updates status independently of
+these events. Planned bytes sum the safe candidates with known sizes.
+Would-remove bytes describe preview outcomes.
 Kept bytes describe kept outcomes, including refused applies. Removed bytes
 come from settled removals. Outcome buckets are exclusive. Command and apply receipts
 remain the evidence for actual outcomes.

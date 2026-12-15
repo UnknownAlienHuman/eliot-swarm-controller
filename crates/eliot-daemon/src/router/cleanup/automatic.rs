@@ -1,17 +1,14 @@
 use super::*;
 use crate::platform::script_file::measurement::advisory_directory_bytes;
-use crate::rpc_latency::StoreChecks as _;
+use crate::rpc_latency::StoreChecks;
 use sha2::{Digest, Sha256};
 
 const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
 const DIRECTORY_MEASUREMENT_REFRESH: Duration = Duration::from_secs(5 * 60);
 
-const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
-
 #[derive(Default)]
 pub(in crate::router) struct AutomaticCleanupState {
-    reported_observations: HashMap<String, ([u8; 32], Instant)>,
-    directory_measurements: HashMap<String, (ArtifactView, Option<(String, Value)>)>,
+    directory_measurements: HashSet<String>,
     directory_sizes: HashMap<String, (ArtifactView, Option<u64>, Instant)>,
     owner_decision_worktrees: usize,
     first_sweep_complete: bool,
@@ -47,34 +44,6 @@ fn measure_cleanup_directory(artifact: &ArtifactView) -> bool {
                 | ArtifactKind::Other
                 | ArtifactKind::Worktree
         )
-}
-
-impl AutomaticCleanupState {
-    fn refresh_observations(&mut self, observed: Vec<(String, Option<[u8; 32]>)>) {
-        let now = Instant::now();
-        for (id, digest) in observed {
-            if let Some(digest) = digest {
-                self.reported_observations.insert(id, (digest, now));
-            } else {
-                self.reported_observations.remove(&id);
-            }
-        }
-        if self.reported_observations.len() > MAX_REPORTED_CLEANUP_OBSERVATIONS {
-            // Forget old entries in batches so an overflow never discards the
-            // observations just refreshed by the current sweep.
-            let keep = MAX_REPORTED_CLEANUP_OBSERVATIONS * 7 / 8;
-            let evict = self.reported_observations.len() - keep;
-            let mut oldest: Vec<_> = self
-                .reported_observations
-                .iter()
-                .map(|(id, (_, at))| (*at, id.clone()))
-                .collect();
-            oldest.select_nth_unstable(evict);
-            for (_, id) in oldest.into_iter().take(evict) {
-                self.reported_observations.remove(&id);
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -141,10 +110,7 @@ impl Router {
         };
         let mut disk_usage = CleanupDiskUsage::default();
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.admission().await;
-        let mut state = self.inner.automatic_cleanup.lock_recover();
-        let mut observations = Vec::new();
-        let mut measurement_updates = Vec::new();
+        let mut effects = Vec::new();
         for item in &plan.items {
             if matches!(
                 item.artifact.kind,
@@ -176,19 +142,12 @@ impl Router {
             } else {
                 ("unknown", "missing_cleanup_outcome", 0)
             };
-            let wants_measurement = item.bytes.is_none()
-                && outcome != "removed"
-                && measure_cleanup_directory(&item.artifact);
-            let sample = wants_measurement
-                .then(|| state.directory_sizes.get(&item.artifact.id))
-                .flatten()
-                .filter(|(artifact, _, at)| {
-                    same_measured_directory(artifact, &item.artifact)
-                        && at.elapsed() < DIRECTORY_MEASUREMENT_REFRESH
-                });
-            let measured = item
-                .bytes
-                .or_else(|| sample.and_then(|(_, bytes, _)| *bytes));
+            let measured = if outcome != "removed" && measure_cleanup_directory(&item.artifact) {
+                item.bytes
+                    .or_else(|| self.cleanup_directory_bytes(&item.artifact))
+            } else {
+                item.bytes
+            };
             if outcome != "removed" {
                 let bytes = measured.unwrap_or(0);
                 let unmeasured = usize::from(measured.is_none());
@@ -231,85 +190,57 @@ impl Router {
                 "kept" => sweep.kept += 1,
                 _ => sweep.unknown += 1,
             }
+            // Apply receipts also include unselected items and planning failures.
+            let Some(effect) = settled.filter(|effect| {
+                item.verdict == "safe"
+                    && matches!(effect.outcome.as_str(), "removed" | "failed")
+                    && effect.reason.as_deref() != Some("already_absent")
+            }) else {
+                continue;
+            };
             let mut data = json!({
                 "artifact_id": item.artifact.id,
                 "agent": item.artifact.agent,
                 "generation": item.artifact.generation,
                 "kind": item.artifact.kind,
                 "path": policy.redact_bounded(&item.artifact.path, 384),
-                "outcome": outcome,
+                "outcome": effect.outcome,
                 "reason": reason,
                 "bytes": measured,
                 "bytes_reclaimed": reclaimed,
             });
-            if let Some(detail) = &item.detail {
+            if let Some(detail) = effect.detail.as_ref().or(item.detail.as_ref()) {
                 data["detail"] = json!(detail);
             }
-            let needs_measurement = wants_measurement && sample.is_none();
-            if needs_measurement || state.directory_measurements.contains_key(&item.artifact.id) {
-                let pending = needs_measurement.then(|| (plan.plan_id.clone(), data.clone()));
-                measurement_updates.push((item.artifact.clone(), pending));
-            }
-            let digest = (settled.is_none() && matches!(outcome, "kept" | "would_remove"))
-                .then(|| eliot_core::canonical_json_sha256(&data))
-                .transpose()
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "automatic cleanup observation could not be hashed",
-                    )
-                })?;
-            observations.push((item.artifact.id.clone(), data, digest));
+            effects.push(data);
         }
         sweep.disk_usage = Some(disk_usage);
-        if observations.is_empty() {
-            return Ok(sweep);
-        }
-        let mut changed = Vec::new();
-        let mut cache_updates = Vec::new();
-        for (id, data, digest) in observations {
-            if digest.is_none_or(|digest| {
-                state
-                    .reported_observations
-                    .get(&id)
-                    .is_none_or(|(previous, _)| *previous != digest)
-            }) {
-                changed.push(data);
-            }
-            cache_updates.push((id, digest));
-        }
-        if !changed.is_empty() {
+        if !effects.is_empty() {
+            let mut store = self.inner.store.admission().await;
             let event = store.record_automatic_cleanup(
-                json!({"plan_id": plan.plan_id, "items": changed}),
+                json!({"plan_id": plan.plan_id, "items": effects}),
                 now,
             )?;
             self.publish_locked(&[event]);
         }
-        state.refresh_observations(cache_updates);
-        let mut requests = Vec::new();
-        for (artifact, pending) in measurement_updates {
-            if let Some((running, observation)) = state.directory_measurements.get_mut(&artifact.id)
-            {
-                *observation = if same_measured_directory(running, &artifact) {
-                    pending
-                } else {
-                    None
-                };
-            } else if pending.is_some()
-                && state.directory_measurements.len() < MAX_DIRECTORY_MEASUREMENTS
-            {
-                requests.push(artifact.clone());
-                state
-                    .directory_measurements
-                    .insert(artifact.id.clone(), (artifact, pending));
-            }
-        }
-        drop(state);
-        drop(store);
-        for artifact in requests {
-            self.start_directory_measurement(artifact);
-        }
         Ok(sweep)
+    }
+
+    fn cleanup_directory_bytes(&self, artifact: &ArtifactView) -> Option<u64> {
+        let mut state = self.inner.automatic_cleanup.lock_recover();
+        if let Some((previous, bytes, at)) = state.directory_sizes.get(&artifact.id)
+            && same_measured_directory(previous, artifact)
+            && at.elapsed() < DIRECTORY_MEASUREMENT_REFRESH
+        {
+            return *bytes;
+        }
+        if state.directory_measurements.len() < MAX_DIRECTORY_MEASUREMENTS
+            && state.directory_measurements.insert(artifact.id.clone())
+        {
+            drop(state);
+            self.start_directory_measurement(artifact.clone());
+        }
+        None
     }
 
     /// An advisory read may remain blocked in the filesystem. Give it a
@@ -330,17 +261,28 @@ impl Router {
                 }))
                 .ok()
                 .flatten();
-                runtime.spawn(async move {
-                    if let Err(error) = router.publish_directory_measurement(artifact, bytes).await
-                    {
+                let registered = router
+                    .inner
+                    .store
+                    .read(|store| {
+                        StoreChecks::cleanup_artifact_matches_registration(store, &artifact)
+                    })
+                    .unwrap_or_else(|error| {
                         crate::logging::record(
                             &router.secret_policy_snapshot(),
                             "daemon.cleanup_measurement_failed",
                             &[],
                             Some(&error),
                         );
-                    }
-                });
+                        false
+                    });
+                let mut state = router.inner.automatic_cleanup.lock_recover();
+                state.directory_measurements.remove(&artifact.id);
+                if registered {
+                    state
+                        .directory_sizes
+                        .insert(artifact.id.clone(), (artifact, bytes, Instant::now()));
+                }
             })
             .is_err()
         {
@@ -350,51 +292,6 @@ impl Router {
                 .directory_measurements
                 .remove(&id);
         }
-    }
-
-    async fn publish_directory_measurement(
-        &self,
-        artifact: ArtifactView,
-        bytes: Option<u64>,
-    ) -> Result<()> {
-        let mut store = self.inner.store.admission().await;
-        let mut state = self.inner.automatic_cleanup.lock_recover();
-        let Some((_, Some((plan_id, mut observation)))) =
-            state.directory_measurements.remove(&artifact.id)
-        else {
-            return Ok(());
-        };
-        if !store.cleanup_artifact_matches_registration(&artifact)? {
-            return Ok(());
-        }
-        if state.directory_sizes.len() >= MAX_REPORTED_CLEANUP_OBSERVATIONS
-            && let Some(id) = state
-                .directory_sizes
-                .iter()
-                .min_by_key(|(_, (_, _, at))| *at)
-                .map(|(id, _)| id.clone())
-        {
-            state.directory_sizes.remove(&id);
-        }
-        if let Some(bytes) = bytes {
-            observation["bytes"] = json!(bytes);
-            let digest = eliot_core::canonical_json_sha256(&observation).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "automatic cleanup observation could not be hashed",
-                )
-            })?;
-            let event = store.record_automatic_cleanup(
-                json!({"plan_id": plan_id, "items": [observation]}),
-                now_ms(),
-            )?;
-            self.publish_locked(&[event]);
-            state.refresh_observations(vec![(artifact.id.clone(), Some(digest))]);
-        }
-        state
-            .directory_sizes
-            .insert(artifact.id.clone(), (artifact, bytes, Instant::now()));
-        Ok(())
     }
 
     fn owner_decision_worktree_page(
@@ -451,6 +348,9 @@ impl Router {
             ..Default::default()
         };
         if first_page {
+            state
+                .directory_sizes
+                .retain(|_, (_, _, at)| at.elapsed() < DIRECTORY_MEASUREMENT_REFRESH);
             state.active_sweep = Some(new_sweep());
         }
         let progress = state.active_sweep.get_or_insert_with(new_sweep);
