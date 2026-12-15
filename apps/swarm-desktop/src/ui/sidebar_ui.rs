@@ -837,7 +837,6 @@ fn task_item(
 /// A task's mark, its one word for the row's end (attention first) and
 /// whether its title is muted (stopped).
 fn task_look(task: &TaskEntry) -> (Option<controls::RowMark>, Option<&'static str>) {
-    use eliot_core::AgentState;
     let agent = &task.row.agent;
     let held = agent.status_line.as_deref().is_some_and(|line| {
         line.starts_with("Provider hold") || line.starts_with("Waiting for the provider")
@@ -845,21 +844,27 @@ fn task_look(task: &TaskEntry) -> (Option<controls::RowMark>, Option<&'static st
     if let Some((word, _)) = task.reported {
         return (Some(controls::RowMark::Waiting), Some(word));
     }
-    match agent.state {
-        AgentState::Created | AgentState::Starting | AgentState::Busy if held => {
-            (Some(controls::RowMark::Waiting), Some("Provider hold"))
-        }
-        AgentState::Created | AgentState::Starting | AgentState::Busy => {
-            (Some(controls::RowMark::Working), None)
-        }
-        _ if held => (Some(controls::RowMark::Waiting), Some("Provider hold")),
-        AgentState::Waiting => (Some(controls::RowMark::Waiting), Some("Waiting")),
-        AgentState::Idle => (Some(controls::RowMark::Idle), None),
-        AgentState::Failed => (Some(controls::RowMark::Failed), Some("Failed")),
-        AgentState::Lost => (Some(controls::RowMark::Failed), Some("Lost")),
-        AgentState::Unknown => (Some(controls::RowMark::Failed), Some("Unknown")),
-        AgentState::Stopped => (None, None),
+    if held {
+        return (Some(controls::RowMark::Waiting), Some("Provider hold"));
     }
+    let verdict = eliot_core::agent_verdict(agent.state, None);
+    let mark = match verdict.tone {
+        eliot_core::AgentTone::Working => Some(controls::RowMark::Working),
+        eliot_core::AgentTone::Waiting => Some(controls::RowMark::Waiting),
+        eliot_core::AgentTone::Idle => Some(controls::RowMark::Idle),
+        eliot_core::AgentTone::Failed => Some(controls::RowMark::Failed),
+        eliot_core::AgentTone::None => None,
+    };
+    // Working and ready rows show their mark alone; attention and failure
+    // rows name the shared label.
+    let word = match verdict.class {
+        eliot_core::AgentClass::Waiting
+        | eliot_core::AgentClass::Failed
+        | eliot_core::AgentClass::Lost
+        | eliot_core::AgentClass::Unknown => Some(verdict.label),
+        _ => None,
+    };
+    (mark, word)
 }
 
 /// A task row (`.row`): its state mark, its title and, at the end, one

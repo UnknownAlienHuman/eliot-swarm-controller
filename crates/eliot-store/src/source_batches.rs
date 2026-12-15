@@ -1312,13 +1312,12 @@ impl Store {
         agent: i64,
         generation: i64,
     ) -> Result<AgentState> {
-        if state == AgentState::Idle
-            && core::api::HarnessCapabilities::of(harness).stream_failure_closes_input
-            && stream_input_refusal(&self.connection, agent, generation)?.is_some()
-        {
-            return Ok(AgentState::Waiting);
-        }
-        Ok(state)
+        let stream_refused = stream_input_refusal(&self.connection, agent, generation)?.is_some();
+        Ok(core::liveness::input_state(
+            state,
+            core::api::HarnessCapabilities::of(harness).stream_failure_closes_input,
+            stream_refused,
+        ))
     }
     /// Validate an exact stream sample. Active-turn samples remain in the
     /// Monitor cache; only an idle sample can refresh the retained projection.

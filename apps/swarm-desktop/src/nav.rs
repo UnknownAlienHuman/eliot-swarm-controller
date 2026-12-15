@@ -183,21 +183,16 @@ impl UiAgent {
 
     /// Working now or on its way.
     pub fn running(&self) -> bool {
-        matches!(
-            self.state,
-            eliot_core::AgentState::Busy
-                | eliot_core::AgentState::Created
-                | eliot_core::AgentState::Starting
-        )
+        eliot_core::agent_verdict(self.state, None).class == eliot_core::AgentClass::Working
     }
 
     /// Its process may still exist: neither stopped, failed nor lost.
     pub fn live(&self) -> bool {
         !matches!(
-            self.state,
-            eliot_core::AgentState::Stopped
-                | eliot_core::AgentState::Failed
-                | eliot_core::AgentState::Lost
+            eliot_core::agent_verdict(self.state, None).class,
+            eliot_core::AgentClass::Stopped
+                | eliot_core::AgentClass::Failed
+                | eliot_core::AgentClass::Lost
         )
     }
 
@@ -205,18 +200,18 @@ impl UiAgent {
     /// explicit Agent tree removal); a lost one is resumed or archived.
     pub fn deletable(&self) -> bool {
         matches!(
-            self.state,
-            eliot_core::AgentState::Stopped | eliot_core::AgentState::Failed
+            eliot_core::agent_verdict(self.state, None).class,
+            eliot_core::AgentClass::Stopped | eliot_core::AgentClass::Failed
         )
     }
 
     /// Ended: stopped, failed or lost.
     fn ended(&self) -> bool {
         matches!(
-            self.state,
-            eliot_core::AgentState::Stopped
-                | eliot_core::AgentState::Failed
-                | eliot_core::AgentState::Lost
+            eliot_core::agent_verdict(self.state, None).class,
+            eliot_core::AgentClass::Stopped
+                | eliot_core::AgentClass::Failed
+                | eliot_core::AgentClass::Lost
         )
     }
 }

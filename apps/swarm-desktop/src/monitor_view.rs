@@ -13,7 +13,7 @@ use windows_reactor::*;
 
 use crate::monitor::{
     self, DetailRead, GRAPH_BARS, Monitor, MonitorRow, Obs, bytes_label, cpu_time_label, group,
-    state_words, tokens_label,
+    tokens_label,
 };
 use crate::ui::tokens;
 use crate::views::MaybeContent;
@@ -272,7 +272,10 @@ fn identity_lines_with(read: &DetailRead, words: impl Fn(&str) -> String) -> Vec
             .map(str::to_owned)
     };
     let harness = crate::picker::harness_label(&agent.harness).to_owned();
-    let mut lines = vec![format!("{harness} · {}", state_words(agent.state))];
+    let mut lines = vec![format!(
+        "{harness} · {}",
+        eliot_core::agent_verdict(agent.state, None).label
+    )];
     match (field("model"), field("effort")) {
         (Some(model), Some(effort)) => lines.push(format!("{model} · {} effort", words(&effort))),
         (Some(model), None) => lines.push(model),

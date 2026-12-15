@@ -8,6 +8,7 @@ use jiff::civil::{DateTime, date};
 
 use crate::Error;
 use crate::context::{ReviewWorktreeState, TrustedReviewLabels};
+use crate::{AgentState, NativeChildActivityState};
 
 fn fence_width(text: &str) -> usize {
     let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
@@ -341,6 +342,141 @@ pub fn origin_words(origin: &str) -> &'static str {
     }
 }
 
+/// Liveness class for an Agent row. `Working` groups `Created`, `Starting`
+/// and `Busy`; `Failed`, `Lost` and `Unknown` stay separate so deletion
+/// (`Stopped` or `Failed` only) and liveness (not `Stopped`, `Failed` or
+/// `Lost`) derive from the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentClass {
+    Working,
+    Waiting,
+    Ready,
+    Stopped,
+    Failed,
+    Lost,
+    Unknown,
+}
+
+/// UI tone for an Agent row. The desktop maps this to its row mark
+/// (`Working`, `Waiting`, `Idle`, `Failed`, none); the CLI ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentTone {
+    Working,
+    Waiting,
+    Idle,
+    Failed,
+    None,
+}
+
+/// One verdict for an Agent row: its class, owner-facing label and UI tone.
+/// This is the only definition of Agent state words; Store, daemon, desktop
+/// and CLI call [`agent_verdict`] instead of matching on the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentVerdict {
+    pub class: AgentClass,
+    pub label: &'static str,
+    pub tone: AgentTone,
+}
+
+/// Classify an Agent row from its lifecycle state and native-child activity.
+/// A native child reads as its observed activity, as "Ended with parent"
+/// once its lifecycle stopped, and an unknown activity falls through to the
+/// lifecycle state.
+pub fn agent_verdict(
+    state: AgentState,
+    activity: Option<NativeChildActivityState>,
+) -> AgentVerdict {
+    if activity.is_some() && state == AgentState::Stopped {
+        return AgentVerdict {
+            class: AgentClass::Stopped,
+            label: "Ended with parent",
+            tone: AgentTone::None,
+        };
+    }
+    if let Some(activity) = activity {
+        match activity {
+            NativeChildActivityState::Running => {
+                return AgentVerdict {
+                    class: AgentClass::Working,
+                    label: "Working",
+                    tone: AgentTone::Working,
+                };
+            }
+            NativeChildActivityState::Idle => {
+                return AgentVerdict {
+                    class: AgentClass::Ready,
+                    label: "Idle",
+                    tone: AgentTone::Idle,
+                };
+            }
+            NativeChildActivityState::Interrupted => {
+                return AgentVerdict {
+                    class: AgentClass::Ready,
+                    label: "Interrupted",
+                    tone: AgentTone::Idle,
+                };
+            }
+            NativeChildActivityState::Stopped => {
+                return AgentVerdict {
+                    class: AgentClass::Ready,
+                    label: "Stopped",
+                    tone: AgentTone::Idle,
+                };
+            }
+            NativeChildActivityState::Lost => {
+                return AgentVerdict {
+                    class: AgentClass::Ready,
+                    label: "Lost",
+                    tone: AgentTone::Failed,
+                };
+            }
+            NativeChildActivityState::Unknown => {}
+        }
+    }
+    match state {
+        AgentState::Created | AgentState::Starting => AgentVerdict {
+            class: AgentClass::Working,
+            label: "Starting",
+            tone: AgentTone::Working,
+        },
+        AgentState::Busy => AgentVerdict {
+            class: AgentClass::Working,
+            label: "Working",
+            tone: AgentTone::Working,
+        },
+        AgentState::Waiting => AgentVerdict {
+            class: AgentClass::Waiting,
+            label: "Waiting for you",
+            tone: AgentTone::Waiting,
+        },
+        AgentState::Idle => AgentVerdict {
+            class: AgentClass::Ready,
+            label: "Ready",
+            tone: AgentTone::Idle,
+        },
+        AgentState::Stopped => AgentVerdict {
+            class: AgentClass::Stopped,
+            label: "Stopped",
+            tone: AgentTone::None,
+        },
+        AgentState::Failed => AgentVerdict {
+            class: AgentClass::Failed,
+            label: "Failed",
+            tone: AgentTone::Failed,
+        },
+        AgentState::Lost => AgentVerdict {
+            class: AgentClass::Lost,
+            label: "Lost",
+            tone: AgentTone::Failed,
+        },
+        AgentState::Unknown => AgentVerdict {
+            class: AgentClass::Unknown,
+            label: "State couldn't be confirmed",
+            tone: AgentTone::Failed,
+        },
+    }
+}
+
 /// Shared words lead, followed by the daemon's specific explanation intact,
 /// including colons or the text `origin:`.
 pub fn reason_message(code: &str, message: &str) -> String {
@@ -378,11 +514,17 @@ impl crate::api::DiagnoseStep {
                 None => words,
             };
         }
-        if self.kind == "agent" && self.message.is_none() {
-            match self.code.as_deref() {
-                Some("busy") => return "Working".to_owned(),
-                Some("unknown") => return "State couldn't be confirmed".to_owned(),
-                _ => {}
+        if self.kind == "agent"
+            && self.message.is_none()
+            && let Some(code) = self.code.as_deref()
+        {
+            let state =
+                serde_json::from_value::<AgentState>(serde_json::Value::String(code.to_owned()));
+            // A bare busy or unknown agent step reads as its row label.
+            if let Ok(state) = state
+                && matches!(state, AgentState::Busy | AgentState::Unknown)
+            {
+                return agent_verdict(state, None).label.to_owned();
             }
         }
         reason_message(

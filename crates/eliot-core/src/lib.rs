@@ -131,9 +131,10 @@ pub use observe::{
     same_harness_version, split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
 };
 pub use presentation::{
-    count_words, elapsed_milliseconds_words, fence_untrusted_prefix, fence_untrusted_text,
-    origin_words, parse_elapsed_duration, parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms,
-    reason_message, reason_words, swarm_note, swarm_note_with_trusted_review_labels,
+    AgentClass, AgentTone, AgentVerdict, agent_verdict, count_words, elapsed_milliseconds_words,
+    fence_untrusted_prefix, fence_untrusted_text, origin_words, parse_elapsed_duration,
+    parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms, reason_message, reason_words,
+    swarm_note, swarm_note_with_trusted_review_labels,
 };
 pub use process::{ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState};
 pub use reducer::{

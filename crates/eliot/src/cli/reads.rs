@@ -2386,10 +2386,16 @@ fn why_heading(response: &DiagnoseResponse) -> String {
         );
     let healthy = step.kind == "agent"
         && step.message.is_none()
-        && matches!(
-            step.code.as_deref(),
-            Some("created" | "starting" | "idle" | "busy" | "waiting" | "stopped" | "unknown")
-        )
+        && step.code.as_deref().is_some_and(|code| {
+            serde_json::from_value::<AgentState>(Value::String(code.to_owned()))
+                .map(|state| {
+                    !matches!(
+                        eliot_core::agent_verdict(state, None).class,
+                        eliot_core::AgentClass::Failed | eliot_core::AgentClass::Lost
+                    )
+                })
+                .unwrap_or(false)
+        })
         && step
             .origin
             .as_deref()

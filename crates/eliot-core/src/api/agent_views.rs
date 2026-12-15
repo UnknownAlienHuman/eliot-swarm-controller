@@ -654,15 +654,16 @@ impl AgentSummary {
         })
     }
 
-    /// Human-readable fleet STATE cell. A native child that ended with its
-    /// parent reads as its lifecycle state, not as its last activity.
+    /// Human-readable fleet STATE cell from the shared verdict. A native
+    /// child keeps its `(observed)` qualifier, except "Ended with parent"
+    /// which already names the cause.
     pub fn display_state(&self) -> String {
-        match &self.activity {
-            Some(_) if self.state == AgentState::Stopped => {
-                "stopped (ended with parent)".to_owned()
-            }
-            Some(activity) => format!("{} (observed)", activity_state_name(activity.state)),
-            None => agent_state_name(self.state).to_owned(),
+        let activity = self.activity.as_ref().map(|activity| activity.state);
+        let verdict = crate::presentation::agent_verdict(self.state, activity);
+        if activity.is_some() && verdict.label != "Ended with parent" {
+            format!("{} (observed)", verdict.label)
+        } else {
+            verdict.label.to_owned()
         }
     }
 }
