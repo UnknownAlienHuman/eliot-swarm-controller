@@ -5,11 +5,12 @@ use crate::{
     common::now_ms,
     config, logging,
     maintenance::{maintenance_join_error, run_epochs},
-    router::WorkerReporter,
 };
 use eliot_core::{Result, SecretPolicy};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
+
+type PendingCatalogues = Arc<tokio::sync::Mutex<Vec<eliot_store::ModelCatalogueArtifact>>>;
 
 /// Cadence for scanning provider resets and due probes.
 const PROVIDER_HOLD_INTERVAL: Duration = Duration::from_secs(1);
@@ -28,9 +29,8 @@ pub(super) async fn run(
     initial: config::DaemonConfig,
     router: crate::router::Router,
     shutdown: watch::Receiver<bool>,
-    reporter: WorkerReporter,
+    catalogues: PendingCatalogues,
 ) -> Result<()> {
-    reporter.running("maintenance");
     let reactions_enabled = initial.attention.provider_refusal.enabled;
     tokio::try_join!(
         run_retention(
@@ -39,7 +39,8 @@ pub(super) async fn run(
             data_root,
             Arc::clone(&policy),
             initial,
-            shutdown.clone()
+            shutdown.clone(),
+            catalogues
         ),
         run_power_hold(store.clone(), Arc::clone(&policy), shutdown.clone()),
         run_provider_maintenance(
@@ -437,6 +438,40 @@ async fn run_stale_update_backup_sweep(
     Ok(())
 }
 
+async fn retry_catalogues(
+    store: crate::rpc_latency::StoreHandle,
+    catalogues: PendingCatalogues,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    use crate::platform::script_file::cleanup;
+    use eliot_store::ModelCatalogueSettlement;
+
+    let mut pending = catalogues.lock().await;
+    for index in (0..pending.len()).rev() {
+        if *shutdown.borrow() {
+            break;
+        }
+        let row = &pending[index];
+        if !super::catalogue_reader_exited(&row.process) {
+            continue;
+        }
+        if store.admission().await.plan_model_catalogue_removal(row)? {
+            let _ = tokio::task::block_in_place(|| cleanup::remove_model_catalogue_dir(row));
+            match store
+                .admission()
+                .await
+                .settle_model_catalogue(row, cleanup::confirm_catalogue_absent)?
+            {
+                ModelCatalogueSettlement::Removed => cleanup::remove_empty_catalogue_instance(row),
+                ModelCatalogueSettlement::Retry => continue,
+                ModelCatalogueSettlement::Retained => (),
+            }
+        }
+        pending.swap_remove(index);
+    }
+    Ok(())
+}
+
 async fn run_retention(
     store: crate::rpc_latency::StoreHandle,
     router: crate::router::Router,
@@ -444,6 +479,7 @@ async fn run_retention(
     policy: Arc<SecretPolicy>,
     initial: config::DaemonConfig,
     mut shutdown: watch::Receiver<bool>,
+    catalogues: PendingCatalogues,
 ) -> Result<()> {
     let mut config = initial;
     let mut interval_seconds = config.retention.maintenance_interval_seconds();
@@ -510,6 +546,13 @@ async fn run_retention(
         if recovery.is_empty() {
             let router = router.clone();
             let shutdown = shutdown.clone();
+            if !catalogues.lock().await.is_empty() {
+                recovery.spawn(retry_catalogues(
+                    store.clone(),
+                    catalogues.clone(),
+                    shutdown.clone(),
+                ));
+            }
             // Boot runs its own pass after accepted command recovery.
             if !boot {
                 let router = router.clone();

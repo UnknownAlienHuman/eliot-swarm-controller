@@ -425,6 +425,7 @@ async fn run_owned(
 /// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
     conversion_backup: Option<crate::update_backup::DirectConversion>,
+    pending_catalogues: Vec<eliot_store::ModelCatalogueArtifact>,
     store: crate::rpc_latency::StoreHandle,
     router: Router,
     workspaces: crate::workspaces::WorkspaceManager,
@@ -459,34 +460,61 @@ struct DaemonSupervision {
     policy: Arc<SecretPolicy>,
 }
 
-/// Resume only Store-authorized removals. The separate directory scan can
-/// report orphans but cannot create or extend removal authority.
-fn discover_model_catalogues(root: &Path, store: &mut eliot_store::Store) -> Result<()> {
+fn catalogue_reader_exited(process: &eliot_core::ProcessIdentity) -> bool {
+    if !matches!(crate::platform::exact_process_alive(process), Ok(false)) {
+        return false;
+    }
+    // Windows readers run in kill-on-close Jobs. A Linux process group
+    // can outlive both the daemon and the recorded leader on the same boot.
+    #[cfg(target_os = "linux")]
+    return crate::platform::unix::host_boot_id().is_ok_and(|boot| {
+        boot != process.host_boot_id
+            || matches!(
+                crate::platform::unix::recorded_process_group_empty(process.pid),
+                Ok(true)
+            )
+    });
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// Only hand maintenance receipts inherited at boot. New readers have
+/// their own close handles and must never race a background sweep.
+fn discover_model_catalogues(
+    root: &Path,
+    store: &mut eliot_store::Store,
+) -> Result<Vec<eliot_store::ModelCatalogueArtifact>> {
     use crate::platform::script_file::{Directory, cleanup};
 
     let root = fs::canonicalize(root)
         .map_err(|_| Error::new(ErrorCode::Unavailable, "model catalogue root unavailable"))?;
     let plugins = root.join("plugins");
+    let mut pending = Vec::new();
     for row in store.recover_model_catalogues()? {
         let instance = Path::new(&row.path).parent();
-        if instance.and_then(Path::parent) != Some(plugins.as_path())
-            || !matches!(
-                crate::platform::exact_process_alive(&row.process),
-                Ok(false)
-            )
-        {
+        if instance.and_then(Path::parent) != Some(plugins.as_path()) {
             store.report_model_catalogue(&row.path, "model_catalogue_retained");
             continue;
         }
+        if !catalogue_reader_exited(&row.process) {
+            store.report_model_catalogue(&row.path, "model_catalogue_retained");
+            pending.push(row);
+            continue;
+        }
+        if !store.plan_model_catalogue_removal(&row)? {
+            continue;
+        }
         let _ = cleanup::remove_model_catalogue_dir(&row);
-        if let eliot_store::ModelCatalogueSettlement::Removed =
-            store.settle_model_catalogue(&row, cleanup::confirm_catalogue_absent)?
-        {
-            cleanup::remove_empty_catalogue_instance(&row);
+        match store.settle_model_catalogue(&row, cleanup::confirm_catalogue_absent)? {
+            eliot_store::ModelCatalogueSettlement::Removed => {
+                cleanup::remove_empty_catalogue_instance(&row)
+            }
+            eliot_store::ModelCatalogueSettlement::Retry => pending.push(row),
+            eliot_store::ModelCatalogueSettlement::Retained => (),
         }
     }
     if fs::symlink_metadata(&plugins).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(());
+        return Ok(pending);
     }
     let scan = Directory::open(&plugins).ok().and_then(|parent| {
         let entries = parent.entries().ok()?;
@@ -497,7 +525,7 @@ fn discover_model_catalogues(root: &Path, store: &mut eliot_store::Store) -> Res
             &plugins.to_string_lossy(),
             "model_catalogue_scan_unavailable",
         );
-        return Ok(());
+        return Ok(pending);
     };
     for entry in entries.flatten() {
         let Ok(meta) = parent.entry_metadata(&entry) else {
@@ -525,7 +553,7 @@ fn discover_model_catalogues(root: &Path, store: &mut eliot_store::Store) -> Res
         };
         store.report_model_catalogue(&path.to_string_lossy(), reason);
     }
-    Ok(())
+    Ok(pending)
 }
 
 /// Validate configuration, recover durable state without replaying external
@@ -584,10 +612,10 @@ async fn initialize_runtime(
     })??;
     let restore_root = data_dir.path().to_owned();
     let restore_policy = policy.clone();
-    store = tokio::task::spawn_blocking(move || {
+    let (mut store, pending_catalogues) = tokio::task::spawn_blocking(move || {
         crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
-        discover_model_catalogues(&restore_root, &mut store)?;
-        Ok::<_, Error>(store)
+        let pending = discover_model_catalogues(&restore_root, &mut store)?;
+        Ok::<_, Error>((store, pending))
     })
     .await
     .map_err(|_| {
@@ -775,6 +803,7 @@ async fn initialize_runtime(
     }
     Ok(DaemonRuntime {
         conversion_backup,
+        pending_catalogues,
         store,
         router,
         workspaces,
@@ -797,6 +826,7 @@ async fn spawn_workers(
 ) -> Result<DaemonSupervision> {
     let DaemonRuntime {
         conversion_backup,
+        pending_catalogues,
         store,
         router,
         workspaces,
@@ -1134,6 +1164,7 @@ async fn spawn_workers(
     ));
 
     let maintenance_router = router.clone();
+    let pending_catalogues = Arc::new(Mutex::new(pending_catalogues));
     let initial_maintenance_config = Arc::new(Mutex::new(Some(daemon_config)));
     let maintenance_store = Arc::clone(&store);
     let maintenance_root = data_dir.path().to_path_buf();
@@ -1147,13 +1178,17 @@ async fn spawn_workers(
         let reporter = maintenance_reporter.clone();
         let initial = Arc::clone(&maintenance_initial);
         let router = maintenance_router.clone();
+        let catalogues = Arc::clone(&pending_catalogues);
         async move {
             let config = match initial.lock().await.take() {
                 Some(config) => config,
                 None => crate::config::load_daemon_config(&data_root)?,
             };
-            maintenance_worker::run(store, data_root, policy, config, router, shutdown, reporter)
-                .await
+            reporter.running("maintenance");
+            maintenance_worker::run(
+                store, data_root, policy, config, router, shutdown, catalogues,
+            )
+            .await
         }
     };
     workers.spawn(crate::daemon::workers::supervise(

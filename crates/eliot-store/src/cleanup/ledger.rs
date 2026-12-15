@@ -207,8 +207,8 @@ impl Store {
         Ok(())
     }
 
-    /// Only the owner of the closed process family can commit live -> removing.
-    /// An interrupted close must match that same durable authority on every pass.
+    /// The reader owner or its successor must prove exit before planning.
+    /// Recheck the same durable authority even for an interrupted removal.
     pub fn plan_model_catalogue_removal(&mut self, row: &ModelCatalogueArtifact) -> Result<bool> {
         if row.identity.is_empty() {
             return Err(Error::new(ErrorCode::NotAllowed, "unbound model catalogue"));
@@ -269,9 +269,8 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// A lost reader handle cannot prove family exit. Only an exact, local
-    /// removing receipt already contains that proof. Never promote a live or
-    /// unbound entry on restart, even if its process leader is gone.
+    /// Boot candidates only. The daemon must prove exit and call
+    /// plan_model_catalogue_removal before touching either state on disk.
     pub fn recover_model_catalogues(&mut self) -> Result<Vec<ModelCatalogueArtifact>> {
         let rows = self
             .connection
@@ -300,6 +299,9 @@ impl Store {
             };
             if !ModelCatalogueArtifact::owns_scope(&row.scope)
                 || row.path != path
+                || row.process.pid == 0
+                || row.process.start_time == 0
+                || row.process.host_boot_id.is_empty()
                 || row.identity.is_empty()
                 || row.instance_identity.is_empty()
             {
@@ -307,17 +309,7 @@ impl Store {
                 continue;
             }
             match state.as_deref() {
-                Some("removing") => {
-                    // Revalidate the complete receipt, including process birth,
-                    // row key, canonical path and namespace before any effect.
-                    match self.transition_catalogue(&row, "removing", "removing", &row.identity) {
-                        Ok(()) => pending.push(row),
-                        Err(error) if error.code == ErrorCode::IdentityChanged => {
-                            self.report_model_catalogue(&path, "model_catalogue_orphan");
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
+                Some("live" | "removing") => pending.push(row),
                 _ => self.report_model_catalogue(&path, "model_catalogue_retained"),
             }
         }
