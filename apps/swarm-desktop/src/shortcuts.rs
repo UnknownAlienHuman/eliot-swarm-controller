@@ -5,47 +5,32 @@
 //! which tells a search suggestion reached with the arrows from one chosen
 //! with Enter or a click; and whether the last key was Enter without Shift,
 //! which turns the line break it typed into the composer into Send
-//! (Reactor 0.100.0 has no key events on `TextBox`; Shift+Enter keeps the
-//! line break). The same channel carries `crate::flyout`'s closed flyouts
-//! to the window.
+//! (Shift+Enter keeps the line break).
 //!
-//! Reactor 0.100.0 has no key events, and its `KeyAccelerator` keys are R,
-//! Enter and the number pad only; WinUI's own `KeyboardAccelerator` needs
-//! the native element, which Reactor keeps private. Hooks scoped to the
-//! window's own thread (Microsoft Learn: `SetWindowsHookExW` with that
-//! thread's id; `KeyboardProc` for `WH_KEYBOARD`, `GetMsgProc` for
-//! `WH_GETMESSAGE`) see exactly the key and pointer messages this window's
-//! message loop retrieves; nothing outside the process is observed. The
-//! chords, and a popover's keys while one is open, are taken; every other
-//! key passes on through `CallNextHookEx`. windows-rs master (unreleased
-//! Reactor 0.101.0) adds `on_preview_key_down`; a release with it replaces
-//! this.
+//! The keys arrive as Reactor `PreviewKeyDown` events on three `Border`s:
+//! the window root (the chords), an open popover's flyout content (its
+//! highlight keys) and a dialog's content (Escape). Each one maps the key
+//! ([`key_event`]), sends what it returns ([`handler`]) and takes what the
+//! mapping took. Native signals with no Reactor event — a flyout's `Closed`
+//! ([`flyout_closed`]), a focus move ([`focus_moved`]) and a panic stopped
+//! at a native boundary ([`panicked`]) — reach the window through the
+//! callback [`observe`] keeps; all three run on the UI thread.
 #![allow(
     unsafe_code,
-    reason = "Global shortcuts require Windows registration and message APIs."
+    reason = "Reading the pointer position uses the window and cursor APIs."
 )]
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows_reactor::{Callback, InputModifiers, KeyEventInfo, RoutedCallback};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetKeyState, VK_APPS, VK_B, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL,
-    VK_D, VK_DOWN, VK_ESCAPE, VK_F, VK_F10, VK_G, VK_J, VK_K, VK_LEFT, VK_M, VK_N, VK_OEM_COMMA,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, MSG,
-    MSLLHOOKSTRUCT, PM_REMOVE, SetWindowsHookExW, WH_GETMESSAGE, WH_KEYBOARD, WH_MOUSE_LL,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_POINTERDOWN, WM_RBUTTONDOWN,
-    WM_XBUTTONDOWN, WindowFromPoint, XBUTTON1, XBUTTON2,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// A key of an open popover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,9 +66,9 @@ pub enum Shortcut {
     Changes,
     /// Ctrl+Shift+D: open or close the right pane's Details panel.
     Details,
-    /// Alt+←, the keyboard's Back key or the mouse's back button.
+    /// Alt+← or the keyboard's Back key.
     Back,
-    /// Alt+→, the keyboard's Forward key or the mouse's forward button.
+    /// Alt+→ or the keyboard's Forward key.
     Forward,
     /// A key while a popover is open (taken from the focused control).
     Popover(PopoverKey),
@@ -129,11 +114,32 @@ pub enum Input {
     Enter,
     /// Any other key.
     Key,
-    /// A pointer or mouse button press.
-    Pointer,
 }
 
-static CHORDS: OnceLock<Mutex<Sender<Shortcut>>> = OnceLock::new();
+/// Win32 virtual-key codes (`KeyEventInfo::key`).
+const VK_RETURN: u32 = 0x0D;
+const VK_SHIFT: u32 = 0x10;
+const VK_CONTROL: u32 = 0x11;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_TAB: u32 = 0x09;
+const VK_B: u32 = 0x42;
+const VK_D: u32 = 0x44;
+const VK_F: u32 = 0x46;
+const VK_G: u32 = 0x47;
+const VK_J: u32 = 0x4A;
+const VK_K: u32 = 0x4B;
+const VK_M: u32 = 0x4D;
+const VK_N: u32 = 0x4E;
+const VK_OEM_COMMA: u32 = 0xBC;
+const VK_F10: u32 = 0x79;
+const VK_APPS: u32 = 0x5D;
+const VK_BROWSER_BACK: u32 = 0xA6;
+const VK_BROWSER_FORWARD: u32 = 0xA7;
+
 static POPOVER: AtomicU8 = AtomicU8::new(Popover::None as u8);
 /// A sidebar row holds keyboard focus (Shift+F10 and the context-menu key
 /// open its menu; elsewhere they go on to the focused control).
@@ -141,7 +147,7 @@ static ROW_FOCUSED: AtomicU8 = AtomicU8::new(0);
 static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
 static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 /// Counts inputs that end a keyboard walk through suggestions: any key
-/// other than ↑/↓/Enter, and every pointer press.
+/// other than ↑/↓/Enter.
 static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Counts Enter presses (first press, not auto-repeat) outside a popover.
 static ENTER_PRESSES: AtomicU64 = AtomicU64::new(0);
@@ -151,15 +157,98 @@ static PLAIN_ENTER: AtomicU8 = AtomicU8::new(0);
 static PLAIN_ENTER_MS: AtomicU64 = AtomicU64::new(0);
 /// How long a plain Enter may take to reach the composer's text change.
 const PLAIN_ENTER_MS_MAX: u64 = 1_500;
-/// The step of a press of the mouse's back (X1) or forward (X2) button:
-/// the button is in the high word of the low-level hook's `mouseData`.
-fn mouse_step(message: u32, mouse_data: u32) -> Option<Shortcut> {
-    let button = (mouse_data >> 16) as u16;
-    match message {
-        WM_XBUTTONDOWN if button == XBUTTON1 => Some(Shortcut::Back),
-        WM_XBUTTONDOWN if button == XBUTTON2 => Some(Shortcut::Forward),
-        _ => None,
+
+/// Where the native signals go (see [`observe`]).
+type Notify = Rc<dyn Fn(Shortcut)>;
+
+thread_local! {
+    /// Where the native signals go (UI thread only).
+    static NOTIFY: RefCell<Option<Notify>> = const { RefCell::new(None) };
+}
+
+/// Tell the module where the native signals go: a flyout's `Closed`, a
+/// focus move and a caught panic (see [`flyout_closed`], [`focus_moved`],
+/// [`panicked`]). Called once when the window is created.
+pub fn observe(notify: impl Fn(Shortcut) + 'static) {
+    NOTIFY.with(|slot| *slot.borrow_mut() = Some(Rc::new(notify)));
+}
+
+/// The window's key handler for a `Border.on_preview_key_down`: maps the
+/// key ([`key_event`]), sends what it returns through `keys`, and takes
+/// what the mapping took.
+pub fn handler(keys: Callback<Shortcut>) -> RoutedCallback<KeyEventInfo> {
+    RoutedCallback::new(move |info: KeyEventInfo| {
+        let modifiers = info.modifiers;
+        let (found, handled) = key_event(
+            info.key.0,
+            modifiers.contains(InputModifiers::CONTROL),
+            modifiers.contains(InputModifiers::SHIFT),
+            modifiers.contains(InputModifiers::ALT),
+            !info.status.was_down,
+        );
+        if let Some(found) = found {
+            keys.call(found);
+        }
+        handled
+    })
+}
+
+/// One key press on the window, a popover or a dialog: what the window
+/// acts on, and whether the key is taken (it reaches no control).
+/// `first` is a first press, not auto-repeat.
+pub fn key_event(
+    key: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    first: bool,
+) -> (Option<Shortcut>, bool) {
+    if row_menu_key(key, ctrl, shift, alt) {
+        // Taken, press and repeat: F10 would otherwise enter the
+        // window's menu mode on its release.
+        return (first.then_some(Shortcut::RowMenu), true);
     }
+    let taken = popover_key(POPOVER.load(Ordering::SeqCst), key, ctrl, shift, alt)
+        .map(Shortcut::Popover)
+        .or_else(|| chord(key, ctrl, shift, alt));
+    if let Some(found) = taken
+        && !matches!(found, Shortcut::Back | Shortcut::Forward)
+    {
+        // A popover's keys repeat while held; a chord fires once.
+        return (
+            (matches!(found, Shortcut::Popover(_)) || first).then_some(found),
+            true,
+        );
+    }
+    // Back and Forward, first press only; every other untaken key sends
+    // nothing here (Enter sends below).
+    let step = taken.filter(|_| first);
+    if !matches!(key, VK_CONTROL | VK_SHIFT) {
+        let plain = key == VK_RETURN && !shift && !alt;
+        PLAIN_ENTER.store(u8::from(plain), Ordering::SeqCst);
+        if plain {
+            PLAIN_ENTER_MS.store(now_ms(), Ordering::SeqCst);
+        }
+        match key {
+            VK_UP | VK_DOWN => note_input(Input::Arrow),
+            VK_RETURN => {
+                note_input(Input::Enter);
+                if first {
+                    let press = ENTER_PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
+                    return (
+                        Some(Shortcut::Enter(INPUT_EPOCH.load(Ordering::SeqCst), press)),
+                        false,
+                    );
+                }
+            }
+            _ => note_input(Input::Key),
+        }
+    }
+    // Back and Forward go on to the window: with the key taken, Windows
+    // would see Alt pressed and released alone and enter the system-menu
+    // mode, which takes the next keys and clicks (observed live). No
+    // control acts on Alt+arrow.
+    (step, false)
 }
 
 /// Whether the text change being handled came from Enter without Shift
@@ -171,7 +260,8 @@ pub fn take_plain_enter() -> bool {
     PLAIN_ENTER.swap(0, Ordering::SeqCst) == 1 && fresh
 }
 
-/// Tell the hook which popover is open (its keys are taken while it is).
+/// Tell the key mapping which popover is open (its keys are taken while
+/// it is).
 pub fn set_popover(popover: Popover) {
     POPOVER.store(popover as u8, Ordering::SeqCst);
 }
@@ -186,9 +276,9 @@ pub fn panicked() {
     send(Shortcut::Panicked);
 }
 
-/// The Enter presses counted so far. The hook counts a press as the key
-/// goes down, before WinUI hands it to a control, so a press that chose a
-/// menu item is counted before the item's click reaches the window.
+/// The Enter presses counted so far. The key handler counts a press as the
+/// key goes down, before WinUI hands it to a control, so a press that chose
+/// a menu item is counted before the item's click reaches the window.
 pub fn enter_presses() -> u64 {
     ENTER_PRESSES.load(Ordering::SeqCst)
 }
@@ -199,7 +289,6 @@ pub fn last_input() -> (Input, u64, u64) {
         1 => Input::Arrow,
         2 => Input::Enter,
         3 => Input::Key,
-        4 => Input::Pointer,
         _ => Input::None,
     };
     let age = now_ms().saturating_sub(LAST_INPUT_MS.load(Ordering::SeqCst));
@@ -218,54 +307,12 @@ fn note_input(input: Input) {
         Input::Arrow => 1,
         Input::Enter => 2,
         Input::Key => 3,
-        Input::Pointer => 4,
     };
-    if matches!(input, Input::Key | Input::Pointer) {
+    if matches!(input, Input::Key) {
         INPUT_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     LAST_INPUT.store(code, Ordering::SeqCst);
     LAST_INPUT_MS.store(now_ms(), Ordering::SeqCst);
-}
-
-/// Hook the calling thread (the window's UI thread, before its message
-/// loop runs); the receiver yields each chord once per key press. The hooks
-/// live as long as the thread.
-pub fn install() -> Result<Receiver<Shortcut>, String> {
-    let (sender, receiver) = channel();
-    CHORDS
-        .set(Mutex::new(sender))
-        .map_err(|_| "keyboard shortcuts are already installed".to_owned())?;
-    // SAFETY: both procedures have the HOOKPROC signature; a null module
-    // with the current thread's id installs thread-local hooks.
-    let (keys, messages) = unsafe {
-        let thread = GetCurrentThreadId();
-        (
-            SetWindowsHookExW(WH_KEYBOARD, Some(keyboard), std::ptr::null_mut(), thread),
-            SetWindowsHookExW(WH_GETMESSAGE, Some(messages), std::ptr::null_mut(), thread),
-        )
-    };
-    // WinUI 3 takes mouse input outside the thread's message queue (the
-    // message hook sees keys and timers, never a click: observed live), so
-    // the mouse's back and forward buttons come from a low-level hook. It
-    // only reads X-button presses over this process's foreground window
-    // and passes every event on.
-    // SAFETY: `side_buttons` has the HOOKPROC signature; a low-level hook
-    // takes this module and runs on this thread's message loop.
-    let side = unsafe {
-        SetWindowsHookExW(
-            WH_MOUSE_LL,
-            Some(side_buttons),
-            GetModuleHandleW(std::ptr::null()),
-            0,
-        )
-    };
-    if keys.is_null() || messages.is_null() || side.is_null() {
-        return Err(format!(
-            "keyboard shortcuts not installed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(receiver)
 }
 
 /// Current pointer in this UI thread's window DIPs, for a task's ⋯ button.
@@ -287,7 +334,7 @@ pub fn pointer_position() -> (f64, f64) {
 }
 
 /// The chord of a key with the modifiers held now.
-fn chord(key: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
+fn chord(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
     // Back and forward, as in every Windows app and browser.
     match (key, ctrl, shift, alt) {
         (VK_LEFT, false, false, true) | (VK_BROWSER_BACK, false, false, false) => {
@@ -316,7 +363,7 @@ fn chord(key: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
 }
 
 /// The popover key of a key press while `popover` is open.
-fn popover_key(popover: u8, key: u16, ctrl: bool, shift: bool, alt: bool) -> Option<PopoverKey> {
+fn popover_key(popover: u8, key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<PopoverKey> {
     if popover == Popover::None as u8 || alt {
         return None;
     }
@@ -355,7 +402,7 @@ pub fn set_row_focused(inside: bool) {
 
 /// Shift+F10 or the context-menu key while a sidebar row holds focus and
 /// no popover is open.
-fn row_menu_key(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+fn row_menu_key(key: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
     ROW_FOCUSED.load(Ordering::SeqCst) != 0
         && POPOVER.load(Ordering::SeqCst) == Popover::None as u8
         && !ctrl
@@ -364,150 +411,9 @@ fn row_menu_key(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
 }
 
 fn send(found: Shortcut) {
-    if let Some(chords) = CHORDS.get()
-        && let Ok(sender) = chords.lock()
-    {
-        let _ = sender.send(found);
-    }
-}
-
-/// `KeyboardProc`: `wparam` is the virtual key; `lparam` bit 29 is Alt
-/// held, bit 30 the previous key state (auto-repeat) and bit 31 the
-/// transition (0 when pressed). A panic stops here (unwinding out of an
-/// `extern "system"` function aborts) and the key passes on.
-unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let _boundary = crate::startup::native_boundary();
-    match std::panic::catch_unwind(|| keyboard_takes(code, wparam, lparam)) {
-        // Taken: neither the press nor the release reaches a control.
-        Ok(true) => 1,
-        Ok(false) => next_hook(code, wparam, lparam),
-        Err(panic) => {
-            crate::startup::caught_panic("the keyboard hook", &*panic);
-            next_hook(code, wparam, lparam)
+    NOTIFY.with(|slot| {
+        if let Some(notify) = slot.borrow().as_ref() {
+            notify(found);
         }
-    }
-}
-
-/// Pass a hook message on unchanged (the hook handle is ignored).
-fn next_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // SAFETY: passes the message on unchanged.
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
-}
-
-/// The keyboard hook's work: whether it takes the key. It reads and
-/// writes this module's atomics and enqueues shortcuts, nothing else.
-fn keyboard_takes(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
-    if code == HC_ACTION as i32 {
-        let flags = lparam as u32;
-        // SAFETY: GetKeyState reads this thread's keyboard state.
-        let held = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;
-        let alt = flags & (1 << 29) != 0;
-        let pressed = flags & (1 << 31) == 0;
-        let first = pressed && flags & (1 << 30) == 0;
-        let key = wparam as u16;
-        let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
-        if row_menu_key(key, ctrl, shift, alt) {
-            if first {
-                send(Shortcut::RowMenu);
-            }
-            // Taken, press and release: F10 would otherwise enter the
-            // window's menu mode on its release.
-            return true;
-        }
-        let popover = POPOVER.load(Ordering::SeqCst);
-        let taken = popover_key(popover, key, ctrl, shift, alt)
-            .map(Shortcut::Popover)
-            .or_else(|| chord(key, ctrl, shift, alt));
-        if let Some(found) = taken {
-            // A popover's arrows repeat while held; a chord fires once.
-            if (matches!(found, Shortcut::Popover(_)) && pressed) || first {
-                send(found);
-            }
-            // Alt+arrow goes on to the window: with the arrow taken, Windows
-            // would see Alt pressed and released alone and enter the
-            // system-menu mode, which takes the next keys and clicks
-            // (observed live). No control acts on Alt+arrow.
-            if !matches!(found, Shortcut::Back | Shortcut::Forward) {
-                return true;
-            }
-        }
-        if pressed && !matches!(key, VK_CONTROL | VK_SHIFT) {
-            let plain = key == VK_RETURN && !shift && !alt;
-            PLAIN_ENTER.store(u8::from(plain), Ordering::SeqCst);
-            if plain {
-                PLAIN_ENTER_MS.store(now_ms(), Ordering::SeqCst);
-            }
-            match key {
-                VK_UP | VK_DOWN => note_input(Input::Arrow),
-                VK_RETURN => {
-                    note_input(Input::Enter);
-                    if first {
-                        let press = ENTER_PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
-                        send(Shortcut::Enter(INPUT_EPOCH.load(Ordering::SeqCst), press));
-                    }
-                }
-                _ => note_input(Input::Key),
-            }
-        }
-    }
-    false
-}
-
-/// `LowLevelMouseProc`: `wparam` is the mouse message, `lparam` points at
-/// its `MSLLHOOKSTRUCT`. Steps only while this process's window is in
-/// front and under the pointer; never takes the event. A panic stops here.
-unsafe extern "system" fn side_buttons(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let _boundary = crate::startup::native_boundary();
-    if let Err(panic) = std::panic::catch_unwind(|| side_button(code, wparam, lparam)) {
-        crate::startup::caught_panic("the mouse button hook", &*panic);
-    }
-    next_hook(code, wparam, lparam)
-}
-
-/// The mouse hook's work: enqueue Back or Forward, nothing else.
-fn side_button(code: i32, wparam: WPARAM, lparam: LPARAM) {
-    if code == HC_ACTION as i32 && lparam != 0 {
-        // SAFETY: for HC_ACTION the system passes a valid MSLLHOOKSTRUCT.
-        let event = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if let Some(step) = mouse_step(wparam as u32, event.mouseData) {
-            let ours = |window| {
-                let mut process = 0;
-                // SAFETY: reads the owner of a window handle (null is fine).
-                unsafe { GetWindowThreadProcessId(window, &mut process) };
-                // SAFETY: no arguments.
-                process == unsafe { GetCurrentProcessId() }
-            };
-            // SAFETY: plain reads of the foreground window and the window
-            // under the event's point.
-            let (front, under) = unsafe { (GetForegroundWindow(), WindowFromPoint(event.pt)) };
-            if ours(front) && ours(under) {
-                send(step);
-            }
-        }
-    }
-}
-
-/// `GetMsgProc`: `lparam` points at the retrieved `MSG`; `wparam` is
-/// `PM_REMOVE` when it leaves the queue (counted once, not per peek). A
-/// panic stops here.
-unsafe extern "system" fn messages(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let _boundary = crate::startup::native_boundary();
-    if let Err(panic) = std::panic::catch_unwind(|| message_seen(code, wparam, lparam)) {
-        crate::startup::caught_panic("the message hook", &*panic);
-    }
-    next_hook(code, wparam, lparam)
-}
-
-/// The message hook's work: note a pointer press in this module's atomics.
-fn message_seen(code: i32, wparam: WPARAM, lparam: LPARAM) {
-    if code == HC_ACTION as i32 && wparam == PM_REMOVE as WPARAM && lparam != 0 {
-        // SAFETY: for HC_ACTION the system passes a valid MSG pointer.
-        let message = unsafe { (*(lparam as *const MSG)).message };
-        if matches!(
-            message,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_POINTERDOWN
-        ) {
-            note_input(Input::Pointer);
-        }
-    }
+    });
 }

@@ -1,9 +1,10 @@
 //! One dialog surface and footer in a native modal host. All callers use
 //! the same controls; WinUI contains Tab focus and restores it.
-//! Reactor 0.100.0 has no key events; Escape uses the existing UI-thread
-//! hook. Enter stays native and activates the focused control.
+//! Escape closes the dialog through the content's key handler
+//! ([`crate::shortcuts`]). Enter stays native and activates the focused
+//! control.
 use super::*;
-use crate::shortcuts::{Popover, PopoverKey};
+use crate::shortcuts::{Popover, PopoverKey, Shortcut};
 
 #[derive(Default)]
 pub(super) struct Focus {
@@ -41,19 +42,27 @@ pub(super) fn surface(
         .default_button(ContentDialogButton::None)
         .on_closed(context.callback(move |_| Message::DialogClosed(epoch)))
         .content(
-            StackPanel::new()
-                .spacing(tokens::spacing::MD)
-                .max_width(width)
-                // Reactor's ContentDialog has no automation name of its
-                // own: the content carries the title for UI Automation.
-                .automation_name(title.clone())
-                .children((
-                    ScrollViewer::new()
-                        .max_height(tokens::layout::DIALOG_MAX_HEIGHT)
-                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                        .content(body),
-                    footer,
-                )),
+            // The dialog's keys: Escape closes it, before the focused
+            // control sees it; anything else stays native.
+            Border::new()
+                .on_preview_key_down(crate::shortcuts::handler(
+                    context.callback(|found: Shortcut| Message::Shell(ShellMsg::Shortcut(found))),
+                ))
+                .content(
+                    StackPanel::new()
+                        .spacing(tokens::spacing::MD)
+                        .max_width(width)
+                        // Reactor's ContentDialog has no automation name of its
+                        // own: the content carries the title for UI Automation.
+                        .automation_name(title.clone())
+                        .children((
+                            ScrollViewer::new()
+                                .max_height(tokens::layout::DIALOG_MAX_HEIGHT)
+                                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                                .content(body),
+                            footer,
+                        )),
+                ),
         )
 }
 

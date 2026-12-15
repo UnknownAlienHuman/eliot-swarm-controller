@@ -17,6 +17,7 @@ use super::launch_ui::{ADD_PROJECT, CHAT_PROJECT, OTHER_FOLDER, Pop};
 use super::*;
 use crate::picker::{self, Choice, Item, ItemKind, ManageGroup, Row};
 use crate::settings::Access;
+use crate::shortcuts::Shortcut;
 
 /// Models a Manage models group lists before it asks for a search.
 const MANAGE_GROUP_ROWS: usize = 150;
@@ -281,9 +282,19 @@ impl DesktopApp {
             Pop::Effort => self.effort_popover(context),
             Pop::Usage => self.usage_popover(context),
         };
+        // The popover's keys move its highlight while its search field
+        // keeps the keyboard.
+        let keys = context.callback(|found: Shortcut| Message::Shell(ShellMsg::Shortcut(found)));
         chip.automation_id(crate::flyout::POPOVER_ANCHOR)
             .content(label)
-            .flyout_with(Flyout::rich(Border::new().maybe_content(content)).placement(placement))
+            .flyout_with(
+                Flyout::rich(
+                    Border::new()
+                        .on_preview_key_down(crate::shortcuts::handler(keys))
+                        .maybe_content(content),
+                )
+                .placement(placement),
+            )
     }
 
     /// The model picker (brand book §8.3) in its native flyout: Search,

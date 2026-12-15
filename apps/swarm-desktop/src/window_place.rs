@@ -32,8 +32,8 @@
 //! keyboard focus only once the window is the foreground window, because
 //! focusing a control activates a window that is not active
 //! ([`may_take_focus`]). Focus held back meanwhile is applied once the
-//! window is the foreground window ([`held_focus_ready`], polled by the
-//! shortcut watcher while focus is held). No event says so reliably: a
+//! window is the foreground window ([`held_focus_ready`], watched by the
+//! foreground watch while focus is held). No event says so reliably: a
 //! window that WinUI already made its thread's active window becomes the
 //! foreground window with no `HCBT_ACTIVATE`, no XAML focus change and no
 //! `EVENT_SYSTEM_FOREGROUND` reaching this thread (observed live).

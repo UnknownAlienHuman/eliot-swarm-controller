@@ -6,7 +6,6 @@
 //! or the open Agent's details).
 
 use eliot_core::ErrorCode;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 use super::sidebar_ui::{
     AgentsEntry, InboxEntry, PlaceEntry, Renaming, SearchField, SidebarInput, TaskEntry,
@@ -214,7 +213,7 @@ pub(super) enum ShellMsg {
     SearchToggled(bool),
     /// A search suggestion chosen (clicked, or reached with the arrows).
     SearchChosen(String),
-    /// A chord, a popover key or Enter from the keyboard hook.
+    /// A chord, a popover key or Enter from the window's key handler.
     Shortcut(Shortcut),
     /// Try focusing the search box again (tries left): WinUI refused it,
     /// as it does right after the window is activated, or the box did not
@@ -228,8 +227,8 @@ pub(super) enum ShellMsg {
     FocusHeld(FocusTarget, u8),
     /// Wait, then send [`ShellMsg::FocusHeld`] with these tries.
     FocusHeldLater(FocusTarget, u8),
-    /// The shortcut watcher stopped (window closing): nothing to do.
-    ShortcutsEnded,
+    /// The foreground watch stopped (window closing): nothing to do.
+    ForegroundWatchEnded,
     RefreshRequested,
     /// The new-task view (the app title, New task, Ctrl+N).
     NewTask,
@@ -319,8 +318,8 @@ const FOCUS_RETRY_MS: u64 = 100;
 /// A suggestion WinUI reports as chosen this soon after ↑/↓ was reached
 /// with the arrows: it is only highlighted.
 const ARROW_CHOICE_MS: u64 = 500;
-/// How long the shortcut watcher waits before checking for cancellation.
-const SHORTCUT_POLL_MS: u64 = 500;
+/// How long the foreground watch sleeps while no focus is held.
+const FOREGROUND_IDLE_MS: u64 = 1000;
 /// The sidebar's states and Recents follow the daemon at this cadence.
 const LIST_REFRESH_MS: u64 = 10_000;
 /// One attention fetch carries at most this many live and attention rows.
@@ -416,8 +415,6 @@ pub(super) struct ShellState {
     /// The search's server rows: every matching Agent, beyond the loaded
     /// pages.
     pub(super) found: Found,
-    /// Ctrl+N and Ctrl+K from the window's keyboard hook.
-    pub(super) shortcuts: Option<Arc<Mutex<Receiver<Shortcut>>>>,
     /// Sidebar refreshes in a row with a failed read (or with no daemon
     /// answering): each waits longer, a clean one starts over.
     pub(super) pace: live::Pace,
@@ -1197,8 +1194,8 @@ impl DesktopApp {
                 }
             }
             ShellMsg::Shortcut(shortcut) => {
-                // Lines a hook or WinUI handler queued (a caught panic) are
-                // written here, on the UI thread, outside the boundary.
+                // Lines a WinUI handler queued (a caught panic) are written
+                // here, on the UI thread, outside the boundary.
                 crate::startup::drain_deferred();
                 match shortcut {
                     // Before the dialog arm: the hold ends either way (a
@@ -1210,6 +1207,7 @@ impl DesktopApp {
                         {
                             self.focus_held_now(target, FOCUS_TRIES, context);
                         }
+                        self.watch_foreground(context);
                     }
                     // A flyout closed: the open popover or row menu follows
                     // whether or not a dialog is up.
@@ -1277,9 +1275,9 @@ impl DesktopApp {
                         }
                     }
                     Shortcut::Enter(_, press) if self.menu.renaming.is_some() => {
-                        // The Enter that chose Rename or Tags in the native
-                        // menu reaches the hook before the menu's click; it
-                        // must not commit the field it opened.
+                        // Only an Enter pressed after the field opened
+                        // commits it: the Enter that chose Rename or Tags in
+                        // the native menu never reaches the window's keys.
                         if press > self.menu.rename_enter {
                             self.menu_update(MenuMsg::RenameCommitted, context);
                         }
@@ -1295,7 +1293,6 @@ impl DesktopApp {
                         }
                     }
                 }
-                self.watch_shortcuts(context);
             }
             ShellMsg::FocusSearch(tries) => self.focus_search(tries, context),
             ShellMsg::FocusSearchLater(tries) => {
@@ -1305,7 +1302,7 @@ impl DesktopApp {
             ShellMsg::FocusHeldLater(target, tries) => {
                 self.focus_later(ShellMsg::FocusHeld(target, tries), context)
             }
-            ShellMsg::ShortcutsEnded => {}
+            ShellMsg::ForegroundWatchEnded => {}
             ShellMsg::AlertDismissed => {
                 // Dismissing the queue notice releases its draft only once
                 // no intent can exist for it (see `dismiss_queue_offer`).
@@ -1954,33 +1951,29 @@ impl DesktopApp {
         });
     }
 
-    /// Wait for the next Ctrl+N or Ctrl+K on a worker.
-    pub(super) fn watch_shortcuts(&self, context: &ComponentContext<Self>) {
-        let Some(chords) = self.nav.shortcuts.clone() else {
-            return;
-        };
+    /// Watch for the window becoming the foreground window while a quiet
+    /// start holds keyboard focus back. No event says so reliably (see
+    /// [`crate::window_place`]), so a worker looks, at the focus retry
+    /// pace while focus is held and idly otherwise; it renders nothing
+    /// until then. One watch runs at a time: it ends with its report and
+    /// the window starts the next one.
+    pub(super) fn watch_foreground(&self, context: &ComponentContext<Self>) {
         let _task = context.spawn_background(move |cancel| {
-            let Ok(chords) = chords.lock() else {
-                return Message::Shell(ShellMsg::ShortcutsEnded);
-            };
+            let cancelled = || cancel.is_cancelled();
             loop {
-                // While keyboard focus is held, look for the window becoming
-                // the foreground window at the focus retry pace.
                 let wait = if crate::window_place::focus_held() {
                     FOCUS_RETRY_MS
                 } else {
-                    SHORTCUT_POLL_MS
+                    FOREGROUND_IDLE_MS
                 };
-                match chords.recv_timeout(std::time::Duration::from_millis(wait)) {
-                    Ok(chord) => return Message::Shell(ShellMsg::Shortcut(chord)),
-                    Err(RecvTimeoutError::Timeout) if crate::window_place::held_focus_ready() => {
-                        return Message::Shell(ShellMsg::Shortcut(Shortcut::Foreground));
-                    }
-                    Err(RecvTimeoutError::Timeout) if !cancel.is_cancelled() => {}
-                    // Window closing or hook gone: nothing more to deliver.
-                    Err(_) => return Message::Shell(ShellMsg::ShortcutsEnded),
+                if !feed::backoff(wait, &cancelled) {
+                    break;
+                }
+                if crate::window_place::held_focus_ready() {
+                    return Message::Shell(ShellMsg::Shortcut(Shortcut::Foreground));
                 }
             }
+            Message::Shell(ShellMsg::ForegroundWatchEnded)
         });
     }
 
@@ -2680,11 +2673,16 @@ impl DesktopApp {
         } else {
             Some(self.task_dialog(context))
         };
-        let window = Grid::new().children((
-            shell,
-            self.menu_anchor(context),
-            self.attach_anchor(context),
-        ));
+        // The window root: a Border takes the window's keys (the chords)
+        // before the focused control sees them.
+        let keys = context.callback(|found: Shortcut| Message::Shell(ShellMsg::Shortcut(found)));
+        let window = Border::new()
+            .on_preview_key_down(crate::shortcuts::handler(keys))
+            .content(Grid::new().children((
+                shell,
+                self.menu_anchor(context),
+                self.attach_anchor(context),
+            )));
         match overlay {
             Some(dialog) => window.content_dialog(dialog),
             None => window.into(),

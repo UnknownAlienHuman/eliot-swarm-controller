@@ -1,6 +1,6 @@
 use super::*;
 
-/// Keyboard shortcuts: read-only (the window's keyboard hook owns them).
+/// Keyboard shortcuts: read-only (the window's key handler owns them).
 pub(super) fn shortcuts_page() -> View {
     let rows: Vec<KeyedView> = [
         ("New task", "Ctrl+N"),
