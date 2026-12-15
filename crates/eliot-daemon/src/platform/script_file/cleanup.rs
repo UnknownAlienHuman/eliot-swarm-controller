@@ -1,12 +1,145 @@
 //! Recursive removal under a pinned directory.
 
-use super::Directory;
+use super::{Directory, refused};
+use eliot_core::{Error, ErrorCode, Result};
+use eliot_plugin::protocol::MODEL_READER_DIR;
+use eliot_store::ModelCatalogueArtifact;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::time::Duration;
 
 pub(crate) const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
+
+pub(crate) fn catalogue_identity(dir: &Directory) -> Result<String> {
+    #[cfg(windows)]
+    return dir.creation_identity();
+    #[cfg(not(windows))]
+    dir.stand_chat_identity()?
+        .map_or_else(|| dir.identity(), Ok)
+}
+
+fn catalogue_parent(row: &ModelCatalogueArtifact) -> Result<Directory> {
+    let path = Path::new(&row.path);
+    let instance = path.parent().ok_or_else(refused)?;
+    if path.file_name() != Some(MODEL_READER_DIR.as_ref()) {
+        return Err(catalogue_changed());
+    }
+    let parent = Directory::open(instance)?;
+    if catalogue_identity(&parent)? != row.instance_identity {
+        return Err(catalogue_changed());
+    }
+    Ok(parent)
+}
+
+fn catalogue_changed() -> Error {
+    Error::new(
+        ErrorCode::IdentityChanged,
+        "model catalogue ownership changed",
+    )
+}
+
+/// The removing receipt was committed after family exit. Read the source
+/// before attempting an effect, including on recovery from a lost reply.
+pub(crate) fn remove_model_catalogue_dir(row: &ModelCatalogueArtifact) -> Result<()> {
+    let parent = catalogue_parent(row)?;
+    #[cfg(windows)]
+    {
+        use std::time::Instant;
+        let path = Path::new(&row.path);
+        if absent(path) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+        let tree = super::CleanupTree::open(std::sync::Arc::new(parent), path, deadline, false)?;
+        // A plain tree stores its pinned root last. Compare the same file ID
+        // and creation time that were bound at creation, without reopening it.
+        let Some(super::CleanupEntry::Plain(root, _)) = tree.entries.last() else {
+            return Err(refused());
+        };
+        if super::creation_identity(root, &tree.identity)? != row.identity
+            || tree.contains_daemon_lock
+        {
+            return Err(refused());
+        }
+        tree.remove(|| Instant::now() >= deadline)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let name = MODEL_READER_DIR.as_ref();
+        // A crash can leave the exact child under the staging name. A
+        // different staged entry is never restored or removed by name.
+        if let Some(stage) = parent.open_cleanup_stage(&super::cleanup_stage_name(name), false)?
+            && stage
+                .open_chat_child(super::STAGED_CLEANUP_DIRECTORY)?
+                .is_some()
+        {
+            if !stage
+                .cleanup_child_matches(super::STAGED_CLEANUP_DIRECTORY.as_ref(), &row.identity)?
+            {
+                return Err(refused());
+            }
+            parent.restore_staged_cleanup(name, &stage.identity()?, None, || Ok(()))?;
+        }
+        if parent.open_chat_child(MODEL_READER_DIR)?.is_none() {
+            return Ok(());
+        }
+        // Never upgrade an inode-only observation to durable delete authority.
+        let child = parent.local_child(MODEL_READER_DIR)?;
+        if child.stand_chat_identity()?.as_deref() != Some(&row.identity) {
+            return Err(refused());
+        }
+        parent.cleanup_staged_directory(
+            name,
+            &row.identity,
+            |_, _, _| Ok(()),
+            |stage, path| remove_dir_all(stage, path).map(|()| true),
+        )?;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = parent;
+    Ok(())
+}
+
+fn absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(crate) fn confirm_catalogue_absent(row: &ModelCatalogueArtifact) -> Result<()> {
+    let parent = catalogue_parent(row)?;
+    #[cfg(target_os = "linux")]
+    if let Some(stage) =
+        parent.open_cleanup_stage(&super::cleanup_stage_name(MODEL_READER_DIR.as_ref()), false)?
+        && stage
+            .open_chat_child(super::STAGED_CLEANUP_DIRECTORY)?
+            .is_some()
+    {
+        return Err(refused());
+    }
+    if absent(&parent.path.join(MODEL_READER_DIR)) {
+        return Ok(());
+    }
+    let child = Directory::open(Path::new(&row.path))?;
+    if catalogue_identity(&child)? != row.identity {
+        return Err(catalogue_changed());
+    }
+    #[cfg(target_os = "linux")]
+    if child.stand_chat_identity()?.is_none() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "no stable catalogue removal identity",
+        ));
+    }
+    Err(refused())
+}
+
+pub(crate) fn remove_empty_catalogue_instance(row: &ModelCatalogueArtifact) {
+    if let Ok(parent) = catalogue_parent(row) {
+        let path = parent.path.clone();
+        drop(parent);
+        let _ = std::fs::remove_dir(path);
+    }
+}
 
 /// Called only for a closed scope under the retention lock. Pin each ancestor
 /// until its children are gone, without holding a handle for every build output.

@@ -49,6 +49,282 @@ fn insert_artifact(tx: &Transaction<'_>, agent: i64, artifact: &ArtifactView) ->
     Ok(())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ModelCatalogueKind {
+    ModelCatalogue,
+}
+
+/// A reader has no agents.id. Its synthetic generation is shared by model
+/// queries, so authority also binds one process birth and one private instance.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ModelCatalogueArtifact {
+    kind: ModelCatalogueKind,
+    pub id: String,
+    pub scope: core::ExecutionScope,
+    pub process: ProcessIdentity,
+    pub path: String,
+    pub instance_identity: String,
+    pub identity: String,
+    pub created_at: i64,
+}
+
+impl ModelCatalogueArtifact {
+    pub const READER: &str = "model-list";
+
+    pub fn owns_scope(scope: &core::ExecutionScope) -> bool {
+        matches!(scope, core::ExecutionScope::AgentGeneration { agent_id, generation: 0 }
+            if agent_id == Self::READER)
+    }
+
+    pub fn planned(
+        id: String,
+        scope: core::ExecutionScope,
+        process: ProcessIdentity,
+        path: String,
+        instance_identity: String,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            kind: ModelCatalogueKind::ModelCatalogue,
+            id,
+            scope,
+            process,
+            path,
+            instance_identity,
+            identity: String::new(),
+            created_at,
+        }
+    }
+}
+
+pub enum ModelCatalogueSettlement {
+    Removed,
+    Retained,
+    Retry,
+}
+
+impl Store {
+    /// Schema 221 also permits agentless Git resources. Enforce the exact
+    /// reader scope here and commit its reservation before exclusive creation.
+    pub fn create_model_catalogue(
+        &mut self,
+        row: &mut ModelCatalogueArtifact,
+        create: impl FnOnce() -> Result<String>,
+    ) -> Result<()> {
+        if !ModelCatalogueArtifact::owns_scope(&row.scope)
+            || !row.identity.is_empty()
+            || row.instance_identity.is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid catalogue reservation",
+            ));
+        }
+        self.task_write(|tx| {
+            let inserted = db!(tx.execute(
+                "INSERT INTO artifacts(id,generation,path,body,seq,custody_namespace)
+                 SELECT ?1,0,?2,json_set(?3,'$.state','planned'),
+                        (SELECT COALESCE(MAX(seq),0)+1 FROM artifacts),namespace
+                 FROM custody_binding WHERE singleton=1 AND namespace IS NOT NULL",
+                params![row.id, row.path, encode_json(row)?]
+            ));
+            if inserted != 1 {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "missing catalogue custody",
+                ));
+            }
+            Ok(())
+        })?;
+        if let Err(error) = create().and_then(|identity| self.bind_model_catalogue(row, identity)) {
+            // A collision or an unbound child never grants authority to delete.
+            self.transition_catalogue(row, "planned", "retained", "")?;
+            self.report_model_catalogue(&row.path, "model_catalogue_orphan");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    // Compare the entire frozen receipt, including scope, process, parent and
+    // child identity. A path lookup alone can never grant removal authority.
+    fn transition_catalogue(
+        &mut self,
+        row: &ModelCatalogueArtifact,
+        from: &str,
+        to: &str,
+        identity: &str,
+    ) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        if !ModelCatalogueArtifact::owns_scope(&row.scope) {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "invalid catalogue owner",
+            ));
+        }
+        let changed = self
+            .connection
+            .prepare_cached(
+                "UPDATE artifacts SET body=json_set(body,'$.state',?5,'$.identity',?6),
+                    path=CASE WHEN ?5='removed' THEN 'retired:'||id ELSE path END
+             WHERE agent IS NULL AND generation=0 AND id=?1 AND path=?2
+               AND (body=json_set(?3,'$.state',?4)
+                    OR (?5='removing' AND body=json_set(?3,'$.state','removing')))
+               AND custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1)",
+            )
+            .map_err(sql_error!())?
+            .execute(params![
+                row.id,
+                row.path,
+                encode_json(row)?,
+                from,
+                to,
+                identity
+            ])
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "model catalogue ownership changed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn bind_model_catalogue(
+        &mut self,
+        row: &mut ModelCatalogueArtifact,
+        identity: String,
+    ) -> Result<()> {
+        if identity.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "missing model catalogue identity",
+            ));
+        }
+        self.transition_catalogue(row, "planned", "live", &identity)?;
+        row.identity = identity;
+        Ok(())
+    }
+
+    /// Only the owner of the closed process family can commit live -> removing.
+    /// An interrupted close must match that same durable authority on every pass.
+    pub fn plan_model_catalogue_removal(&mut self, row: &ModelCatalogueArtifact) -> Result<bool> {
+        if row.identity.is_empty() {
+            return Err(Error::new(ErrorCode::NotAllowed, "unbound model catalogue"));
+        }
+        match self.transition_catalogue(row, "live", "removing", &row.identity) {
+            Ok(()) => Ok(true),
+            Err(error) if error.code == ErrorCode::IdentityChanged => {
+                self.report_model_catalogue(&row.path, "model_catalogue_orphan");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read back both public and staged names under the Store lock. On a failed
+    /// observation leave the durable removal intent intact for the next sweep.
+    pub fn settle_model_catalogue(
+        &mut self,
+        row: &ModelCatalogueArtifact,
+        confirm_absence: impl FnOnce(&ModelCatalogueArtifact) -> Result<()>,
+    ) -> Result<ModelCatalogueSettlement> {
+        if let Err(error) = confirm_absence(row) {
+            if matches!(
+                error.code,
+                ErrorCode::IdentityChanged | ErrorCode::Unsupported
+            ) {
+                self.transition_catalogue(row, "removing", "retained", &row.identity)?;
+                self.resolve_model_catalogue(&row.path);
+                self.report_model_catalogue(
+                    &row.path,
+                    if error.code == ErrorCode::IdentityChanged {
+                        "model_catalogue_orphan"
+                    } else {
+                        "model_catalogue_retained"
+                    },
+                );
+                return Ok(ModelCatalogueSettlement::Retained);
+            }
+            self.report_model_catalogue(&row.path, "model_catalogue_retained");
+            return Ok(ModelCatalogueSettlement::Retry);
+        }
+        self.transition_catalogue(row, "removing", "removed", &row.identity)?;
+        self.resolve_model_catalogue(&row.path);
+        Ok(ModelCatalogueSettlement::Removed)
+    }
+
+    /// Discovery only. A matching name or identity is never a removal plan.
+    pub fn model_catalogue_bound(&self, path: &str, identity: &str) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE agent IS NULL AND generation=0
+               AND path=?1 AND json_valid(body) AND json_extract(body,'$.identity')=?2
+               AND json_extract(body,'$.kind')='model_catalogue'
+               AND custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1))",
+                params![path, identity],
+                |r| r.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
+    /// A lost reader handle cannot prove family exit. Only an exact, local
+    /// removing receipt already contains that proof. Never promote a live or
+    /// unbound entry on restart, even if its process leader is gone.
+    pub fn recover_model_catalogues(&mut self) -> Result<Vec<ModelCatalogueArtifact>> {
+        let rows = self
+            .connection
+            .prepare(
+                "SELECT path,body,cleanup_state FROM artifacts
+             WHERE agent IS NULL AND generation=0 AND cleanup_state IS NOT 'removed'
+               AND json_valid(body) AND json_extract(body,'$.kind')='model_catalogue'
+               AND custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1)",
+            )
+            .map_err(sql_error!())?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        let mut pending = Vec::new();
+        for (path, body, state) in rows {
+            let Ok(row) = serde_json::from_str::<ModelCatalogueArtifact>(&body) else {
+                self.report_model_catalogue(&path, "model_catalogue_orphan");
+                continue;
+            };
+            if !ModelCatalogueArtifact::owns_scope(&row.scope)
+                || row.path != path
+                || row.identity.is_empty()
+                || row.instance_identity.is_empty()
+            {
+                self.report_model_catalogue(&path, "model_catalogue_orphan");
+                continue;
+            }
+            match state.as_deref() {
+                Some("removing") => {
+                    // Revalidate the complete receipt, including process birth,
+                    // row key, canonical path and namespace before any effect.
+                    match self.transition_catalogue(&row, "removing", "removing", &row.identity) {
+                        Ok(()) => pending.push(row),
+                        Err(error) if error.code == ErrorCode::IdentityChanged => {
+                            self.report_model_catalogue(&path, "model_catalogue_orphan");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => self.report_model_catalogue(&path, "model_catalogue_retained"),
+            }
+        }
+        Ok(pending)
+    }
+}
+
 // The creating operation owns the row, even when a later publication reuses
 // the same ref name. Only the original operation can bind its readback.
 pub(crate) fn record_git_tx(tx: &Connection, id: &str, path: &str, body: Value) -> Result<()> {

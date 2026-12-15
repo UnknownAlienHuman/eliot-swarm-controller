@@ -1,5 +1,7 @@
 //! A bounded read-only plugin instance, independent of every Agent identity.
-use super::native_reader::{READER_CLOSE_BUDGET, ReaderCleanup, ReaderTransport};
+use super::native_reader::{
+    MODEL_LIST_READER, READER_CLOSE_BUDGET, ReaderCleanup, ReaderTransport,
+};
 use super::{
     AgentKey, PluginHost, build_process_environment, metadata_secret_snapshot, redact_native_error,
     require_proxy_capability, signal_progress,
@@ -1115,7 +1117,7 @@ impl PluginHost {
         };
         let harness = harness.to_owned();
         let opened = self
-            .open_catalogue_reader("model-list", &harness, profile, environment, deadline)
+            .open_catalogue_reader(MODEL_LIST_READER, &harness, profile, environment, deadline)
             .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
@@ -1128,7 +1130,7 @@ impl PluginHost {
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
         let read = async {
             if HarnessCapabilities::of(&harness).models_preview_auth_integrations {
-                reader.create_model_catalogue_dir()?;
+                reader.create_model_catalogue_dir(self).await?;
             }
             let manifest = reader.initialize(&harness).await?;
             require_proxy_capability(profile, &manifest)?;
@@ -1660,15 +1662,21 @@ impl Reader {
     // Keep the owned process and launch permit together until the whole family
     // is gone. A failed observation leaves the handle available for another sweep.
     fn recheck(&mut self) -> Result<bool> {
+        use futures_util::FutureExt;
         if let ReaderCleanup::Closing {
             child,
             model_catalogue_dir,
         } = &mut self.cleanup
             && child.try_wait_closed()?
-            && model_catalogue_dir
-                .as_deref()
-                .is_none_or(super::native_reader::remove_model_catalogue_dir)
         {
+            // Never wait for Store while holding the readers map. The next
+            // sweep resumes an interrupted settlement without another delete.
+            if let Some(catalogue) = model_catalogue_dir {
+                let Some(result) = catalogue.retire().now_or_never() else {
+                    return Ok(false);
+                };
+                result?;
+            }
             self.cleanup = ReaderCleanup::Confirmed;
         }
         Ok(self.cleanup.confirmed())

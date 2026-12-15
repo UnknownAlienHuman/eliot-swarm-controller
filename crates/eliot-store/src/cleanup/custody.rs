@@ -310,9 +310,11 @@ impl Store {
     pub fn known_artifact_path(&self, path: &str) -> Result<Option<ArtifactView>> {
         let body: Option<String> = self
             .connection
-            .query_row("SELECT body FROM artifacts WHERE path=?1", [path], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT body FROM artifacts WHERE path=?1 AND agent IS NOT NULL",
+                [path],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(sql_error!())?;
         body.map(|s| {

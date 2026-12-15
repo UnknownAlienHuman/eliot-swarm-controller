@@ -1,14 +1,17 @@
 //! Owned read-only native query transport for discovery and retained evidence.
 use super::{
-    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE,
-    metadata_secret_snapshot, remove_empty_instance_dir, source_secret_snapshot,
+    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE, StoreHandle,
+    metadata_secret_snapshot, now_ms, remove_empty_instance_dir, source_secret_snapshot,
 };
 #[cfg(unix)]
 use crate::platform::CustodyObserver;
+use crate::platform::script_file::{Directory, cleanup};
 use crate::platform::{OwnedChild, custody::AgentSpawnError};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
+use eliot_plugin::protocol::MODEL_READER_DIR;
 use eliot_plugin::{PluginManifest, StderrCapture, spawn_stderr, sync::LockExt};
+use eliot_store::{ModelCatalogueArtifact, ModelCatalogueSettlement};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::time::Duration;
@@ -22,6 +25,7 @@ use tokio::{
 // waits (2s + 5s), request drain (2s), and stderr drain (2s). Unix uses a
 // single 5s process-group check, so its worst case is 18s.
 pub(super) const READER_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+pub(super) const MODEL_LIST_READER: &str = ModelCatalogueArtifact::READER;
 
 pub(super) struct ReaderTransport {
     pub child: OwnedChild,
@@ -30,7 +34,8 @@ pub(super) struct ReaderTransport {
     pub metadata_secrets: Arc<[String]>,
     pub credential: String,
     instance_dir: PathBuf,
-    model_catalogue_dir: Option<PathBuf>,
+    scope: eliot_core::ExecutionScope,
+    model_catalogue_dir: Option<Box<ReaderCatalogue>>,
     store_root: PathBuf,
     #[cfg(unix)]
     observer: Option<CustodyObserver>,
@@ -44,7 +49,7 @@ pub(super) enum ReaderCleanup {
     // Keep the private catalogue until the whole process family has exited.
     Closing {
         child: Box<OwnedChild>,
-        model_catalogue_dir: Option<PathBuf>,
+        model_catalogue_dir: Option<Box<ReaderCatalogue>>,
     },
     // An uncertain spawn provides no handle to recheck.
     Unknown,
@@ -292,6 +297,7 @@ impl PluginHost {
                 metadata_secrets,
                 credential: credential.unwrap_or_default(),
                 instance_dir,
+                scope: key.execution_scope(),
                 model_catalogue_dir: None,
                 store_root: self.state.data_root.join("plugins"),
                 #[cfg(unix)]
@@ -305,31 +311,34 @@ impl PluginHost {
 }
 
 impl ReaderTransport {
-    pub(super) fn create_model_catalogue_dir(&mut self) -> Result<()> {
-        let dir = self
-            .instance_dir
-            .join(eliot_plugin::protocol::MODEL_READER_DIR);
-        #[cfg(windows)]
-        if !crate::platform::windows::create_private_directory(&dir)? {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "model reader directory already exists",
-            ));
+    pub(super) async fn create_model_catalogue_dir(&mut self, host: &PluginHost) -> Result<()> {
+        // Quota reads share the opener but never own catalogue directories.
+        if !ModelCatalogueArtifact::owns_scope(&self.scope) {
+            return Ok(());
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::PlatformIo,
-                        "could not create private model reader directory",
-                    )
-                })?;
-        }
-        self.model_catalogue_dir = Some(dir);
+        let instance = host.canonical_plugin_instance_dir(&self.instance_dir)?;
+        let parent = Directory::open(&instance)?;
+        let dir = instance.join(MODEL_READER_DIR);
+        let mut row = ModelCatalogueArtifact::planned(
+            ulid::Ulid::generate().to_string(),
+            self.scope.clone(),
+            self.child.root_process_identity()?,
+            dir.to_str()
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid catalogue path"))?
+                .to_owned(),
+            cleanup::catalogue_identity(&parent)?,
+            now_ms(),
+        );
+        // No cancellation point between the committed reservation and bind.
+        host.state
+            .store
+            .admission()
+            .await
+            .create_model_catalogue(&mut row, || create_private_catalogue(&parent, &dir))?;
+        self.model_catalogue_dir = Some(Box::new(ReaderCatalogue {
+            store: host.state.store.clone(),
+            row,
+        }));
         Ok(())
     }
 
@@ -430,10 +439,17 @@ impl ReaderTransport {
         }
         if self.model_catalogue_dir.is_none() {
             remove_empty_instance_dir(&self.instance_dir);
+        } else if reaped
+            && empty
+            && let Some(catalogue) = &mut self.model_catalogue_dir
+            && matches!(
+                timeout_at(close_until, catalogue.retire()).await,
+                Ok(Ok(()))
+            )
+        {
+            self.model_catalogue_dir = None;
         }
-        let model_catalogue_dir = self
-            .model_catalogue_dir
-            .filter(|dir| !reaped || !empty || !remove_model_catalogue_dir(dir));
+        let model_catalogue_dir = self.model_catalogue_dir;
         ReaderClose {
             cleanup: if reaped && empty && drained && model_catalogue_dir.is_none() {
                 ReaderCleanup::Confirmed
@@ -448,21 +464,69 @@ impl ReaderTransport {
     }
 }
 
-pub(super) fn remove_model_catalogue_dir(dir: &std::path::Path) -> bool {
-    // This directory was created exclusively by this live reader. Reader
-    // transports and their temporary paths are never loaded from Store.
-    let Some(instance) = dir.parent() else {
-        return false;
-    };
-    if let Ok(parent) = crate::platform::script_file::Directory::open(instance) {
-        let _ = crate::platform::script_file::cleanup::remove_dir_all(&parent, dir);
+fn create_private_catalogue(parent: &Directory, dir: &std::path::Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        if !crate::platform::windows::create_private_directory(dir)? {
+            return Err(Error::new(
+                ErrorCode::PlatformIo,
+                "model reader directory already exists",
+            ));
+        }
+        let child = parent.open_chat_child(MODEL_READER_DIR)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "model reader directory disappeared",
+            )
+        })?;
+        cleanup::catalogue_identity(&child)
     }
-    let removed = std::fs::symlink_metadata(dir)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    if removed {
-        remove_empty_instance_dir(instance);
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        cleanup::catalogue_identity(&parent.create_directory(MODEL_READER_DIR)?)
     }
-    removed
+}
+
+pub(super) struct ReaderCatalogue {
+    store: StoreHandle,
+    row: ModelCatalogueArtifact,
+}
+
+impl ReaderCatalogue {
+    /// Only called after the owned handle proves family closure. A timeout
+    /// can drop this future at either lock. The next pass uses the same row.
+    pub(super) async fn retire(&self) -> Result<()> {
+        if !self
+            .store
+            .admission()
+            .await
+            .plan_model_catalogue_removal(&self.row)?
+        {
+            return Ok(());
+        }
+        // No Store lock during recursive I/O. A lost or failed return still
+        // requires readback, including any interrupted Linux staging move.
+        let _ = cleanup::remove_model_catalogue_dir(&self.row);
+        let settlement = self
+            .store
+            .admission()
+            .await
+            .settle_model_catalogue(&self.row, cleanup::confirm_catalogue_absent)?;
+        match settlement {
+            ModelCatalogueSettlement::Removed => {
+                cleanup::remove_empty_catalogue_instance(&self.row)
+            }
+            ModelCatalogueSettlement::Retained => (),
+            ModelCatalogueSettlement::Retry => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "model catalogue removal pending",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn bounded_deadline(close_until: Instant, budget: std::time::Duration) -> Instant {

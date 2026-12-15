@@ -110,6 +110,7 @@ fn manual_inventory_sql(project: bool, cutoff: bool) -> String {
     format!(
         "SELECT body, seq, agent, generation, cleanup_created FROM artifacts INDEXED BY {index}
          WHERE cleanup_rank = :rank AND seq <= :snapshot
+           AND agent IS NOT NULL
            AND cleanup_state IN ('registered','unknown')
            AND (:owner OR cleanup_state = 'registered' OR json_extract(body,'$.kind')='native_session')
            {project_filter} {range}
@@ -133,22 +134,55 @@ impl Store {
         let complete_through = complete
             .then(|| self.cleanup_inventory_watermark())
             .transpose()?;
-        let discovery = &mut self.initial_cleanup_discovery;
         for issue in issues.into_iter().filter(|issue| {
             !matches!(
                 issue.reason.as_str(),
                 "owned_root_scan_restarted" | "owned_root_scan_incomplete"
             )
         }) {
-            discovery.unresolved += 1;
-            discovery.timed_out +=
-                usize::from(issue.reason == ErrorCode::InventoryTimeout.as_str());
-            if discovery.issues.len() < MAX_CLEANUP_ITEMS - 1 {
-                discovery.issues.push(issue);
-            }
+            self.record_inventory_issue(issue);
         }
-        discovery.complete_through = complete_through;
+        self.initial_cleanup_discovery.complete_through = complete_through;
         Ok(())
+    }
+
+    fn record_inventory_issue(&mut self, issue: CleanupInventoryIssue) {
+        let discovery = &mut self.initial_cleanup_discovery;
+        discovery.unresolved += 1;
+        discovery.timed_out += usize::from(issue.reason == ErrorCode::InventoryTimeout.as_str());
+        if discovery.issues.len() < MAX_CLEANUP_ITEMS - 1 {
+            discovery.issues.push(issue);
+        }
+    }
+
+    /// Reader retirement can fail after the initial inventory has closed.
+    /// Publish an Owner observation only, never a selectable cleanup item.
+    pub fn report_model_catalogue(&mut self, path: &str, reason: &str) {
+        if self
+            .initial_cleanup_discovery
+            .issues
+            .iter()
+            .any(|issue| issue.reason == reason && issue.path.as_deref() == Some(path))
+        {
+            return;
+        }
+        self.record_inventory_issue(CleanupInventoryIssue {
+            agent: "owner".to_owned(),
+            generation: 0,
+            path: Some(path.to_owned()),
+            reason: reason.to_owned(),
+            detail: "Model catalogue cleanup was not confirmed. Inspect the retained path."
+                .to_owned(),
+        });
+    }
+
+    pub(super) fn resolve_model_catalogue(&mut self, path: &str) {
+        let discovery = &mut self.initial_cleanup_discovery;
+        let before = discovery.issues.len();
+        discovery.issues.retain(|issue| {
+            issue.reason != "model_catalogue_retained" || issue.path.as_deref() != Some(path)
+        });
+        discovery.unresolved -= before - discovery.issues.len();
     }
 
     /// Read discovery coverage and pin a new listing under the same Store lock.

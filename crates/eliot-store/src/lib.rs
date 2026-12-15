@@ -30,7 +30,8 @@ pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{
     CleanupInventoryPage, CleanupJobReceipt, DueGitResourceHead, GitParkReason, GitRemovalOutcome,
-    GitResource, RegisteredBranches, WorktreeScratchBinding, cleanup_worktree_command_id,
+    GitResource, ModelCatalogueArtifact, ModelCatalogueSettlement, RegisteredBranches,
+    WorktreeScratchBinding, cleanup_worktree_command_id,
 };
 mod git_integration_custody;
 mod projects;

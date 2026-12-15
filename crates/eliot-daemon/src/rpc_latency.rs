@@ -353,6 +353,8 @@ mod writer {
         macro_rules! check {
         ($s:ident, is_write_faulted) => { $s.store.last_write_faulted() };
         ($s:ident, ensure_committed_reads) => { $s.statement()?.current().ensure_committed_reads() };
+        // Discovery coverage and retained paths live on the writer connection.
+        ($s:ident, cleanup_listing_snapshot, $($arg:ident),*) => { $s.statement()?.current().cleanup_listing_snapshot($($arg),*) };
         ($s:ident, ensure_task_control_durable) => {{
             $s.observe();
             $s.statement()?.current().ensure_task_control_durable()
@@ -945,6 +947,9 @@ mod writer {
             record_harness_check_passed(harness: &str, version: &str, profile: &str, now: i64) -> Result<()>;
             record_integration_rebuild(prepared: PreparedIntegrationRebuild, now: i64) -> Result<Vec<Event>>;
             record_known_artifact(artifact: ArtifactView) -> Result<()>;
+            create_model_catalogue(row: &mut ModelCatalogueArtifact, create: impl FnOnce() -> Result<String>) -> Result<()>;
+            plan_model_catalogue_removal(row: &ModelCatalogueArtifact) -> Result<bool>;
+            settle_model_catalogue(row: &ModelCatalogueArtifact, confirm: fn(&ModelCatalogueArtifact) -> Result<()>) -> Result<ModelCatalogueSettlement>;
             record_launch_owner_rules_delivery(command_id: &str, view: &OwnerRulesDeliveryView) -> Result<bool>;
             record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome, now: i64) -> Result<()>;
             record_native_child_source_gap(producer: &str, producer_generation: i64, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;

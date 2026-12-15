@@ -459,6 +459,75 @@ struct DaemonSupervision {
     policy: Arc<SecretPolicy>,
 }
 
+/// Resume only Store-authorized removals. The separate directory scan can
+/// report orphans but cannot create or extend removal authority.
+fn discover_model_catalogues(root: &Path, store: &mut eliot_store::Store) -> Result<()> {
+    use crate::platform::script_file::{Directory, cleanup};
+
+    let root = fs::canonicalize(root)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "model catalogue root unavailable"))?;
+    let plugins = root.join("plugins");
+    for row in store.recover_model_catalogues()? {
+        let instance = Path::new(&row.path).parent();
+        if instance.and_then(Path::parent) != Some(plugins.as_path())
+            || !matches!(
+                crate::platform::exact_process_alive(&row.process),
+                Ok(false)
+            )
+        {
+            store.report_model_catalogue(&row.path, "model_catalogue_retained");
+            continue;
+        }
+        let _ = cleanup::remove_model_catalogue_dir(&row);
+        if let eliot_store::ModelCatalogueSettlement::Removed =
+            store.settle_model_catalogue(&row, cleanup::confirm_catalogue_absent)?
+        {
+            cleanup::remove_empty_catalogue_instance(&row);
+        }
+    }
+    if fs::symlink_metadata(&plugins).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let scan = Directory::open(&plugins).ok().and_then(|parent| {
+        let entries = parent.entries().ok()?;
+        Some((parent, entries))
+    });
+    let Some((parent, entries)) = scan else {
+        store.report_model_catalogue(
+            &plugins.to_string_lossy(),
+            "model_catalogue_scan_unavailable",
+        );
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = parent.entry_metadata(&entry) else {
+            continue;
+        };
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || crate::platform::is_reparse_point(&meta)
+        {
+            continue;
+        }
+        let path = plugins
+            .join(entry.file_name())
+            .join(eliot_plugin::protocol::MODEL_READER_DIR);
+        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let reason = match Directory::open(&path).and_then(|dir| cleanup::catalogue_identity(&dir))
+        {
+            Ok(identity) if store.model_catalogue_bound(&path.to_string_lossy(), &identity)? => {
+                continue;
+            }
+            Ok(_) => "model_catalogue_orphan",
+            Err(_) => "model_catalogue_scan_unavailable",
+        };
+        store.report_model_catalogue(&path.to_string_lossy(), reason);
+    }
+    Ok(())
+}
+
 /// Validate configuration, recover durable state without replaying external
 /// effects, inventory restart capacity, and load rule seeds. Invalid config
 /// fails startup exactly as before; no long-lived worker starts here.
@@ -517,6 +586,7 @@ async fn initialize_runtime(
     let restore_policy = policy.clone();
     store = tokio::task::spawn_blocking(move || {
         crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
+        discover_model_catalogues(&restore_root, &mut store)?;
         Ok::<_, Error>(store)
     })
     .await

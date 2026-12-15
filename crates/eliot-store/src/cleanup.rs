@@ -32,7 +32,10 @@ pub(super) use ledger::{
     settled_cleanup_plan_select, stale_cleanup_plan_select, start_chat_directory_artifact_tx,
     transfer_workspace_artifacts_tx,
 };
-pub use ledger::{DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource};
+pub use ledger::{
+    DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource, ModelCatalogueArtifact,
+    ModelCatalogueSettlement,
+};
 pub(crate) use ledger::{backfill_task_remote_resources_tx, record_git_tx, reserve_task_ref_tx};
 use native::{
     confirmed_native_effects, native_cascade_custody_changed, require_native_cascade_root,
