@@ -98,12 +98,34 @@ pub(crate) mod scratch {
         path: &Path,
         now: i64,
     ) -> Result<ScratchArtifact> {
+        reserve_scoped_tx(tx, owner, path, now, false)
+    }
+
+    fn reserve_scoped_tx(
+        tx: &Transaction<'_>,
+        owner: ScratchOwner,
+        path: &Path,
+        now: i64,
+        legacy_import: bool,
+    ) -> Result<ScratchArtifact> {
         let (kind, scope) = owner.binding()?;
         let (agent, generation) = match scope {
             Some(ExecutionScope::AgentGeneration {
                 agent_id,
                 generation,
-            }) => (Some(parse_agent_id(agent_id)?), *generation),
+            }) => {
+                let id = parse_agent_id(agent_id)?;
+                // A pre-ledger receipt can outlive its Agent. Keep the exact
+                // scope in scratch without requiring a dangling foreign key.
+                let agent = if legacy_import {
+                    db!(tx
+                        .query_row("SELECT id FROM agents WHERE id=?1", [id], |r| r.get(0))
+                        .optional())
+                } else {
+                    Some(id)
+                };
+                (agent, *generation)
+            }
             Some(ExecutionScope::TaskAttempt {
                 task_id,
                 r#gen,
@@ -293,8 +315,32 @@ pub(crate) mod scratch {
                 return Err(changed());
             }
             self.task_write(|tx| {
-                let row = reserve_tx(tx, owner, path, now)?;
+                let row = reserve_scoped_tx(tx, owner, path, now, true)?;
                 transition_tx(tx, &row, "live", identity)?;
+                Ok(())
+            })
+        }
+
+        /// A crash can leave the original marker after the event commits.
+        pub fn record_foreign_runtime_scratch(&mut self, journal: &str, now: i64) -> Result<()> {
+            const KIND: &str = "runtime_scratch_foreign";
+            self.task_write(|tx| {
+                if !db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE kind=?1 AND source='daemon'
+                     AND json_extract(data,'$.runtime_journal')=?2)",
+                    params![KIND, journal],
+                    |row| row.get::<_, bool>(0)
+                )) {
+                    insert_daemon_event(
+                        tx,
+                        now,
+                        KIND,
+                        "cleanup",
+                        None,
+                        None,
+                        json!({"runtime_journal": journal}),
+                    )?;
+                }
                 Ok(())
             })
         }

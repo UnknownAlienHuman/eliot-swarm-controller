@@ -306,10 +306,14 @@ fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Resul
     } = &binding.scope
     {
         use eliot_core::CommandState;
-        if !store.get_agent(agent_id)?.is_some_and(|agent| {
-            agent.generation > *generation
-                || (agent.generation == *generation && agent.state.is_terminal())
-        }) || !store.workspace_start_temp_quiescent(agent_id, *generation)?
+        let Some(agent) = store.get_agent(agent_id)? else {
+            // Only an imported receipt can outlive its Agent. Its Runtime
+            // scope is closed, but workspace helpers must still be settled.
+            return store.workspace_start_temp_quiescent(agent_id, *generation);
+        };
+        if agent.generation < *generation
+            || (agent.generation == *generation && !agent.state.is_terminal())
+            || !store.workspace_start_temp_quiescent(agent_id, *generation)?
         {
             return Ok(false);
         }

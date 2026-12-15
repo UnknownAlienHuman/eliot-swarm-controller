@@ -1929,13 +1929,36 @@ pub(crate) fn import_legacy_runtime_scratch(
         else {
             continue;
         };
+        let mut wait = eliot_core::api::OwnerWait {
+            reason: String::new(),
+            next_step: "Keep the directory untouched until the receipt is corrected.".to_owned(),
+            next_at_ms: None,
+            owner_action: Some(
+                "Check the original Runtime receipt and directory identity.".to_owned(),
+            ),
+        };
         let import = (|| -> Result<()> {
             let mut file = parent.pinned_file(marker)?;
             let bytes = read(&mut file)?;
+            // An unchanged corrupt receipt already has its Owner decision.
+            // A corrected receipt must be eligible for import at the same path.
+            wait.reason = format!(
+                "Invalid legacy Runtime scratch receipt or binding {marker} (SHA-256 {}).",
+                eliot_core::task_revision_digest(&bytes)
+            );
+            if store.runtime_retention_wait_matches(marker, Some(&wait))? {
+                return Ok(());
+            }
             let old: LegacyReceipt = serde_json::from_slice(&bytes)
                 .map_err(|_| restore_gap("invalid legacy Runtime scratch receipt"))?;
             if old.binding.path(&plugins)? != plugins.join(journal)
                 || !retention::runtime_directory_name(&old.directory)
+                || !old.identity.rsplit_once(':').is_some_and(|(id, created)| {
+                    matches!(
+                        serde_json::from_str(id),
+                        Ok(eliot_plugin::FileIdentity::Windows { .. })
+                    ) && created.parse::<u128>().is_ok()
+                })
             {
                 return Err(restore_gap("legacy Runtime scratch binding changed"));
             }
@@ -1944,24 +1967,21 @@ pub(crate) fn import_legacy_runtime_scratch(
             {
                 let directory = Directory::open(&path)?;
                 if directory.creation_identity()? != old.identity {
-                    return Err(restore_gap("legacy Runtime scratch was replaced"));
-                }
-                match &old.binding.scope {
-                    eliot_core::ExecutionScope::AgentGeneration { agent_id, .. } => {
-                        if store.get_agent(agent_id)?.is_none() {
-                            return Err(restore_gap("legacy Runtime scratch Agent is missing"));
-                        }
-                    }
-                    eliot_core::ExecutionScope::TaskAttempt { .. } => {
+                    store.record_foreign_runtime_scratch(journal, now_ms())?;
+                } else {
+                    if matches!(
+                        old.binding.scope,
+                        eliot_core::ExecutionScope::TaskAttempt { .. }
+                    ) {
                         prove_runtime_start(store, &old.binding, journal)?;
                     }
+                    store.import_runtime_scratch(
+                        retention::runtime_owner(&old.binding),
+                        &path,
+                        &old.identity,
+                        now_ms(),
+                    )?;
                 }
-                store.import_runtime_scratch(
-                    retention::runtime_owner(&old.binding),
-                    &path,
-                    &old.identity,
-                    now_ms(),
-                )?;
             }
             drop(file);
             store.sync_runtime_retention_wait(marker, None, now_ms())?;
@@ -1974,15 +1994,16 @@ pub(crate) fn import_legacy_runtime_scratch(
                 &[("runtime_journal", journal)],
                 Some(&error),
             );
-            let wait = eliot_core::api::OwnerWait {
-                reason: format!("Legacy Runtime scratch receipt {marker} could not be migrated."),
-                next_step: "Startup will retry the import without deleting unverified scratch."
-                    .to_owned(),
-                next_at_ms: None,
-                owner_action: Some(
-                    "Check the original Runtime receipt and directory identity.".to_owned(),
-                ),
-            };
+            if wait.reason.is_empty()
+                || !matches!(
+                    error.code,
+                    ErrorCode::SourceIntegrity | ErrorCode::IdentityChanged | ErrorCode::Invalid
+                )
+            {
+                wait.reason = format!("Legacy Runtime scratch receipt {marker} is pending.");
+                wait.next_step = "Startup will retry the import.".to_owned();
+                wait.owner_action = None;
+            }
             store.sync_runtime_retention_wait(marker, Some(&wait), now_ms())?;
         }
     }
