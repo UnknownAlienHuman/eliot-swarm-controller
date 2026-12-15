@@ -90,7 +90,7 @@ impl<'a> AssignmentWrite<'a> {
                 .map(Some)
                 .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()));
         }
-        if command_binding(conn, self.id)?.is_some() || digest_id_bound(conn, self.id)? {
+        if command_binding(conn, self.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "assignment operation ID is already in use",

@@ -1363,7 +1363,6 @@ fn reserve_switch_tx(
     ] {
         if command_binding(tx, child_id)?.is_some()
             || write_exists(tx, child_id)?
-            || digest_id_bound(tx, child_id)?
             || tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM switch_child_id_reservations WHERE id=?1)",
@@ -3173,7 +3172,7 @@ fn replay_on(
         request.validate_response(&result)?;
         return Ok(Some(result));
     }
-    if write_exists(connection, &request.id)? || digest_id_bound(connection, &request.id)? {
+    if write_exists(connection, &request.id)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "switch id used by another write",

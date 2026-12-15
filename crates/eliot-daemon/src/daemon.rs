@@ -783,7 +783,6 @@ async fn initialize_runtime(
                 commands: 0,
                 writes: 0,
                 mail: 0,
-                digests: 0,
                 processes: 0,
                 pages_reclaimed: report.pages_reclaimed,
                 freelist_pages: report.freelist_pages,
@@ -1114,30 +1113,13 @@ async fn spawn_workers(
     let wake_factory = move |shutdown: watch::Receiver<bool>| {
         let router = wake_router.clone();
         let reporter = wake_reporter.clone();
-        async move { crate::router::run_agent_wakes(router, shutdown, reporter).await }
+        async move { crate::router::run_background_wakes(router, shutdown, reporter).await }
     };
     workers.spawn(crate::daemon::workers::supervise(
-        "agent_wake",
+        "background_wake",
         worker_reporter.clone(),
         worker_stop.subscribe(),
         wake_factory,
-    ));
-    let (restart_ready, digest_restart_ready) = watch::channel(false);
-    let digest_router = router.clone();
-    let digest_reporter = worker_reporter.clone();
-    let digest_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = digest_router.clone();
-        let reporter = digest_reporter.clone();
-        let restart_ready = digest_restart_ready.clone();
-        async move {
-            crate::router::run_completion_digest(router, shutdown, reporter, restart_ready).await
-        }
-    };
-    workers.spawn(crate::daemon::workers::supervise(
-        "completion_digest",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        digest_factory,
     ));
     let mut recovery = JoinSet::new();
     let recovery_router = router.clone();
@@ -1152,7 +1134,7 @@ async fn spawn_workers(
         scratch_router.reconcile_git_integrations(None).await;
     });
     let owner_router = router.clone();
-    let mut owner_coverage = restart_ready.subscribe();
+    let (restart_ready, mut owner_coverage) = watch::channel(false);
     let (owner_inventory, owner_ready) = tokio::sync::oneshot::channel();
     capacity_recheck.spawn(async move {
         if let Ok(order) = owner_ready.await {

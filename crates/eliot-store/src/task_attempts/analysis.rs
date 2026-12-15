@@ -204,7 +204,6 @@ impl Store {
             if command_binding(tx,&request.id)?.is_some() || write_exists(tx,&request.id)? {
                 return Err(Error::new(ErrorCode::IdConflict,"Verdict id belongs to another mutation"));
             }
-            ensure_no_digest_id(tx,&request.id,"Verdict id belongs to a completion digest")?;
             validate_id_age(&request.id,now)?;
             let aggregate: bool = db!(tx.query_row(
                 "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",

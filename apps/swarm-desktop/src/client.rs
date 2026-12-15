@@ -853,7 +853,7 @@ pub async fn read_mail(
 
 /// What a retained command put in front of the model: a Swarm note
 /// (`inject`), Swarm's mail notice (`send` with `notice_kind = "mail"`) or
-/// wake delivery, both split into Swarm notes and owner mail, else the
+/// background-process wake delivery, both split into Swarm notes and owner mail, else the
 /// owner's own text.
 fn input_text(read: &Command) -> InputText {
     let Some(text) = read.args.get("text").and_then(Value::as_str) else {
@@ -869,13 +869,6 @@ fn input_text(read: &Command) -> InputText {
     }
     if read.args.get("notice_kind").and_then(Value::as_str) == Some("mail") {
         return InputText::Inserted(crate::chat::mail_blocks(&text));
-    }
-    // A wake delivery is its exact frame line and a quoted-data fence.
-    if read.principal == "owner"
-        && let Some(fenced) = text.strip_prefix(crate::chat::WAKE_FRAME)
-        && crate::chat::unfence(fenced) != fenced
-    {
-        return InputText::Inserted(vec![crate::chat::framed(&text)]);
     }
     if read.principal == eliot_core::BACKGROUND_WAKE_PRINCIPAL
         && let Some((_, rest)) = text.split_once('\n')

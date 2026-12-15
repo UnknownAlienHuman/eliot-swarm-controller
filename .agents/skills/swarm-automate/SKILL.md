@@ -132,8 +132,8 @@ Replace the example path with the absolute path of the approved standalone dev b
 
 ## Manager patterns
 
-- **Aggregate Task.** Its manager Attempt submits `task.plan`; the controller admits child Tasks and schedules their Attempts. `child.run` is an ordinary Agent method, not a second Task scheduler.
-- **Ordinary Agent children.** Use the bundled `eliot-swarm` skill. For independent writes, request `worktree: ""` through `child.run`, or `swarm launch --parent <agent> --worktree`. Swarm creates the branch and worktree. Completion wakes report results.
-- **Known work.** `swarm wait --all --command <id-1> --command <id-2>` waits for both commands. Use `--any` instead of `--all` for the first result, or `swarm wait --turn <agent/generation/turn-id>` for an exact turn. An ordinary Agent can schedule `swarm wake --file <path>` and end its turn to receive the later completion.
+- **Aggregate Task.** Its manager Attempt submits `task.plan`; the controller admits child Tasks and schedules their Attempts. The parent observes committed child outcomes through Task state.
+- **Ordinary Agent children.** Use `swarm launch --parent <agent> --worktree` for independent work. Swarm creates the branch and worktree. Use `swarm wait` to read exact child command or turn outcomes.
+- **Known work.** `swarm wait --all --command <id-1> --command <id-2>` waits for both commands. Use `--any` instead of `--all` for the first result, or `swarm wait --turn <agent/generation/turn-id>` for an exact turn.
 - **Explicit Agent handoff.** `swarm handoff` targets an existing Agent; `swarm switch` replaces a session in the same worktree; `swarm configure` changes model/effort from the next turn. These commands do not replace automatic Task routing.
 - **Shared contracts.** Coordinate intentional shared-file work through mail and advisory claims. Task scope remains enforced independently; separate worktrees are the default choice for parallel writing examples.

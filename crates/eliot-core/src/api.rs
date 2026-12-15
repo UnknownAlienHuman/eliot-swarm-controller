@@ -7,9 +7,7 @@ mod agent_requests;
 mod agent_views;
 mod autonomy;
 pub use autonomy::*;
-mod child_run;
 mod cleanup;
-pub use child_run::*;
 pub use cleanup::*;
 pub mod auth_login;
 mod config_views;
@@ -17,7 +15,6 @@ pub mod definitions;
 pub use definitions::*;
 mod coordination;
 pub mod desktop_recovery;
-mod digests;
 pub mod discovery;
 pub use discovery::Checked;
 mod git;
@@ -67,7 +64,6 @@ mod swarm_usage;
 mod switch;
 mod usage;
 mod waits;
-mod wakes;
 mod workspaces;
 
 pub(crate) use string_list::deserialize_string_list;
@@ -134,10 +130,6 @@ pub use coordination::{
     WhoTaskCommitEvidence, WhoWorker, advisory_claim_matches, claim_glob_matches,
     claim_glob_matches_normalized, claim_globs_overlap_normalized, normalize_claim_glob,
     parse_var_scope,
-};
-pub use digests::{
-    DIGEST_THREAD_PREFIX, SwarmDigestRequest, SwarmDigestResponse, digest_mode_completed,
-    digest_text, digest_thread, fair_excerpt_cap,
 };
 pub use git::{
     AgentDiffRequest, AgentDiffResponse, FrozenGitFetch, GitDiffFile, GitDiffSource,
@@ -273,14 +265,11 @@ pub use usage::{
     UsageRoleTotals, UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, UsageTurn,
 };
 pub use waits::{
-    MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS, MAX_WAIT_FACTS_FRAME_BYTES,
+    MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS, MAX_WAIT_CHANGED_FILES, MAX_WAIT_COMMITS,
+    MAX_WAIT_FACTS_BYTES, MAX_WAIT_FACTS_FRAME_BYTES, MAX_WAIT_FILE_PATH_BYTES,
     MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES, SwarmWaitRequest, SwarmWaitResponse,
-    WaitEntryResult, WaitTurnRef, truncate_bytes,
-};
-pub use wakes::{
-    AgentWakeCondition, AgentWakeRequest, AgentWakeResponse, DEFAULT_AGENT_WAKE_TIMEOUT_SECS,
-    MAX_AGENT_WAKE_ID_BYTES, MAX_AGENT_WAKE_PATH_BYTES, MAX_AGENT_WAKE_PATH_COMPONENTS,
-    MAX_AGENT_WAKE_RUN_ID_BYTES, MAX_AGENT_WAKE_TIMEOUT_SECS, MAX_AGENT_WAKE_TURN_ID_BYTES,
+    WaitChangedFile, WaitChangedFiles, WaitEntryResult, WaitFact, WaitFacts, WaitGoalCheck,
+    WaitLineCounts, WaitTurnRef, truncate_bytes,
 };
 pub use workspaces::{ManagedWorkspaceView, WorkspaceListRequest, WorkspaceListResponse};
 

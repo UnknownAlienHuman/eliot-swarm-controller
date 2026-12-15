@@ -5,7 +5,6 @@ mod auth;
 mod auth_login;
 mod background_wake;
 mod catalog;
-mod child_run;
 mod cleanup;
 mod command;
 mod command_admission;
@@ -14,7 +13,6 @@ mod config_ops;
 mod context_notes;
 mod coordination;
 mod diagnose;
-mod digests;
 pub(crate) mod discovery;
 mod disk_usage;
 mod events;
@@ -79,14 +77,13 @@ pub(crate) use auth_login::is_interactive_desktop_refusal;
 pub(crate) use command_admission::PreparedSubmission;
 pub(crate) use context_notes::run_context_notes;
 pub(crate) use coordination::run_mail_reoffer;
-pub(crate) use digests::run_completion_digest;
 pub(crate) use harness_check::HarnessCheckCleanupScan;
 pub(crate) use launch_queue::LaunchDrains;
 pub(crate) use settlement::SettlementPayload;
 pub(crate) use state::{Router, RpcLogContext};
 pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wait::LongPoll;
-pub(crate) use wake::run_agent_wakes;
+pub(crate) use wake::run_background_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 pub(crate) use worker_status::WorkerReporter;
 
@@ -111,7 +108,6 @@ use rpc::{
 };
 use settlement::{attention_inject_point, command_needs_worker};
 use state::STATUS_BLOCKER_MAX;
-use wait::{UnknownMarks, WaitScope};
 
 use crate::{
     bus::Bus,
@@ -131,7 +127,7 @@ use eliot_core::{
         CommandSubmitResponse, CrashMarker, GitFetchDefinitionArgs, LaunchCommandArgs,
         ProjectRegistrationView, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG,
         SwarmWaitRequest, SwarmWaitResponse, WaitEntryResult, WorkerTaskStatus,
-        discovery::method as registered_method, fair_excerpt_cap, is_supported_harness,
+        discovery::method as registered_method, is_supported_harness,
     },
     is_attachment_verb, is_start_verb, is_user_event_verb,
 };

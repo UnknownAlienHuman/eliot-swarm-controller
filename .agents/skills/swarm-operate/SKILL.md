@@ -80,7 +80,7 @@ swarm usage <agent>; swarm heavy
 
 ## Supervise a fleet
 
-- **Observe once.** Use `swarm watch` for ongoing work and a state read after reconnect. Read the exact turn before acting on `idle`, `waiting`, `failed` or `lost`; idle can mean completed work or a deliberate wait. Completion wakes already report child results.
+- **Observe once.** Use `swarm watch` for ongoing work and a state read after reconnect. Read the exact turn before acting on `idle`, `waiting`, `failed` or `lost`; idle can mean completed work or a deliberate wait. Use `swarm wait` for exact child command or turn outcomes.
 - **Check reports.** Verify code claims against Git (`git-status`, `diff`, commits). Run a focused check when needed to support a runtime claim, within the current validation policy. A report-only task does not require an unrelated product run.
 - **Quota.** Read the current hold and route state. Swarm owns automatic fallback and provider probes; let that path settle. Change policy or use an explicit handoff only when the existing route cannot continue. Preserve unresolved native effects for readback.
 - **Finished trees.** Stop completed sessions; the Owner may archive them with `swarm archive <agent>`.

@@ -35,7 +35,6 @@
 
 Признак «метод является мутацией с caller-retained id» выводится в core из METHODS: mutation flag плюс наличие `id` в JSON Schema DTO. MCP/CLI используют этот общий query; отдельного вручную поддерживаемого списка методов с id нет.
 
-`swarm wake --file out/build.done --timeout-seconds 7200` registers a wake for the calling Agent's current turn. Use a fresh path relative to the Agent's managed worktree and have the background command write that file when its work finishes. The Agent can end the turn as soon as registration returns. The daemon waits for the registered turn to settle and sends one bounded completion fact with the retained delivery command ID. Retry an uncertain registration with the original `--id` and the same arguments. Use `swarm cmd show` with the delivery ID to read its outcome. Stop retires an unsent wake in the same transaction that admits Stop.
 
 Поле handler в core — типизированная связь/идентификатор, не указатель на функцию из daemon: обратного crate dependency нет. Из объявления выводится интерфейс обработчиков; daemon реализует его, а сборка проверяет наличие и request/response типы каждого метода. Реализации handler остаются в daemon, второй вручную поддерживаемый каталог metadata там не создаётся.
 
@@ -408,7 +407,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm answer --answers-file <PATH> <AGENT>` — answer a pending native question from a bounded JSON file.
 - `swarm configure <AGENT_OR_TASK>` — set a live Agent's model or effort, or a Task Attempt's effort, for its next turn.
 - `swarm wait [ID]...` — wait for a frozen set of child commands/turns with all/any semantics.
-- `swarm digest --to <AGENT> [ID]...` — register a durable completion digest delivering one coalesced parent mailbox result.
 
 **observation**
 - `swarm discover --profile <PROFILE>` — discover one page of native sessions through an explicit profile.

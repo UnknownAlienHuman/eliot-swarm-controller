@@ -14,7 +14,7 @@ fn fence_width(text: &str) -> usize {
     3.max(longest + 1)
 }
 
-pub(crate) fn fenced_untrusted_len(text: &str) -> usize {
+fn fenced_untrusted_len(text: &str) -> usize {
     text.len() + 2 * fence_width(text) + "text\n\n".len()
 }
 

@@ -513,7 +513,6 @@ pub(super) fn admit_stop_member(
         ),
         json!({"command_id": request.id, "verb": "stop"}),
     )?);
-    super::wakes::cancel_unsubmitted_wakes_on_stop(tx, agent_num, agent.generation, now)?;
     Ok(())
 }
 
@@ -567,23 +566,10 @@ fn submit_head_tx(
     if request.verb == "launch" {
         core::api::LaunchCommandArgs::require_current_folder_intake(&request.args)?;
     }
-    super::wakes::require_wake_delivery_command(tx, principal, request)?;
     if !reserved_launch && write_exists(tx, &request.id)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "mutation id is already used by another write",
-        ));
-    }
-    // Completion-digest registrations reserve the shared mutation-id
-    // namespace symmetrically to commands and writes: only the exact
-    // registered digest-delivery conversion (through
-    // `mail_send_digest_delivery`) may reuse the id. Without this gate an
-    // ordinary command admitted under a pending digest id would poison the
-    // later delivery with `command_binding`.
-    if digest_id_bound(tx, &request.id)? {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "command id is already used by a completion digest",
         ));
     }
     if request.verb == "attach" {

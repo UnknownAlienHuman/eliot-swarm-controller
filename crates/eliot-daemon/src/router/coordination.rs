@@ -116,28 +116,22 @@ impl Router {
         )?;
         let change = {
             let mut store = self.inner.store.admission().await;
-            self.mail_send_locked(&mut store, sender, &request, false)?
+            self.mail_send_locked(&mut store, sender, &request)?
         };
         self.mail_send_finish(&request, change).await
     }
 
     /// Admit one mail inside the caller's Store guard and publish its
     /// committed events, so a caller can keep that guard from an
-    /// authorization read through the insert. `allow_digest_id` is true only
-    /// for completion-digest delivery, whose mail id is the digest
-    /// registration id by design; the public endpoint always rejects
-    /// digest-bound ids.
+    /// authorization read through the insert.
     pub(super) fn mail_send_locked(
         &self,
         store: &mut crate::rpc_latency::StoreAdmission<'_>,
         name: &str,
         request: &MailSendRequest,
-        allow_digest_id: bool,
     ) -> Result<MailSendResult> {
         let limits = self.inner.mail.limits();
-        let change = if allow_digest_id {
-            store.mail_send_digest_delivery(name, request, limits, now_ms())?
-        } else if name == eliot_core::api::SWARM_MAIL_SENDER {
+        let change = if name == eliot_core::api::SWARM_MAIL_SENDER {
             store.mail_send_as_swarm(request, limits, now_ms())?
         } else {
             store.mail_send(
@@ -512,8 +506,7 @@ impl Router {
     /// drain, unknown gates, plus final mail-only busy/pending
     /// revalidation via structured kind) — skips the notice; a skipped
     /// notice never fails the admitted write. When the claimed `send` is
-    /// not admitted, the claim is released. A self-requested completion
-    /// already spent its cooldown at claim. Ordinary mail spends cooldown
+    /// not admitted, the claim is released. Ordinary mail spends cooldown
     /// only on native presentation or definite unsuccessful settlement.
     pub(super) async fn offer_notice(&self, recipient: &str) {
         let agent = {
@@ -527,12 +520,9 @@ impl Router {
         if !wake_enabled(&agent.profile_snapshot)
             || agent.generation < 1
             || agent.archived
+            || agent.is_terminal()
             || matches!(agent.state, AgentState::Busy | AgentState::Waiting)
         {
-            return;
-        }
-        if agent.is_terminal() {
-            let _ = self.resume_completion_parent(&agent).await;
             return;
         }
         if !self
@@ -589,39 +579,6 @@ impl Router {
         if submitted.is_err() {
             let _ = self.inner.store.notice_release(recipient, &notice_id).await;
         }
-    }
-
-    /// A completed child's durable mail is the new work for a closed parent.
-    /// Reopen it once through ordinary resume admission, then let normal mail
-    /// re-offer wake the new generation after its native stream is ready.
-    async fn resume_completion_parent(&self, agent: &eliot_core::Agent) -> Result<()> {
-        if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart
-            != crate::config::OnRestart::Continue
-            || !self.inner.store.read(|snapshot| {
-                snapshot.closed_completion_parent_eligible(&agent.id, agent.generation)
-            })?
-        {
-            return Ok(());
-        }
-        let mut request =
-            eliot_core::SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
-        request.target = Some(agent.id.clone());
-        request.expected_generation = Some(agent.generation);
-        let prepared = self.prepare_submission(request, &Principal::Owner).await?;
-        let admission = {
-            let mut store = self.inner.store.admission().await;
-            self.check_command_admission_mode("resume")?;
-            if !store.closed_completion_parent_eligible(&agent.id, agent.generation)? {
-                return Ok(());
-            }
-            let admission =
-                self.admit_prepared_submission(&mut store, "owner", prepared, Default::default())?;
-            self.publish_locked(&admission.events);
-            admission
-        };
-        self.schedule_admission(&admission);
-        self.signal_progress();
-        Ok(())
     }
 
     /// Re-offer a deferred wake through the authoritative Store claim.

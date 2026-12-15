@@ -257,7 +257,6 @@ pub(crate) async fn run_epochs(
                     commands: report.commands_deleted.max(0) as u64,
                     writes: report.writes_deleted.max(0) as u64,
                     mail: report.mail_deleted.max(0) as u64,
-                    digests: report.digests_deleted.max(0) as u64,
                     processes: report.processes_deleted.max(0) as u64,
                     pages_reclaimed: report.pages_reclaimed.max(0) as u64,
                     freelist_pages: report.freelist_pages.max(0) as u64,

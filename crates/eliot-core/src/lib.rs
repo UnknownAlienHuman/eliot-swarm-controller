@@ -44,7 +44,6 @@ mod workspace;
 
 pub(crate) use agent::wire_enum;
 use canonical::empty_object;
-pub(crate) use presentation::fenced_untrusted_len;
 pub(crate) use provider_scope::validate_retained_provider_scope;
 use provider_scope::{invalid_provider_scope, valid_name, validate_provider_scope};
 

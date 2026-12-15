@@ -9,7 +9,7 @@ pub(crate) const HANDOFF_HOLD_KINDS: &[ProviderRestrictionKind] = &[
 
 impl Store {
     /// Atomically claim a notice if mail is pending and all gates allow a wake.
-    /// A qualifying reply or completion skips only the presentation cooldown.
+    /// A qualifying reply skips only the presentation cooldown.
     pub fn notice_claim(
         &mut self,
         recipient: &str,

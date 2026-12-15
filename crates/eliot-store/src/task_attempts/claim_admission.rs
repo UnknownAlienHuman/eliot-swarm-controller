@@ -358,7 +358,6 @@ pub(super) fn admit_task_plan_tx(
             "Task plan id is already bound",
         ));
     }
-    crate::ensure_no_digest_id(tx, &request.id, "Task plan id is already bound to a digest")?;
     validate_id_age(&request.id, now)?;
     validate_task_plan_children(tx, request)?;
     crate::tasks::write_task_plan_pending_tx(tx, request, analysis.is_some())?;

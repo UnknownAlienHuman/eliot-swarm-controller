@@ -1,5 +1,5 @@
 //! Cached monitoring projections. Null counters and coverage remain unknown facts.
-use super::{ChildRunLineCounts, SourceState};
+use super::{SourceState, WaitLineCounts};
 use crate::ErrorCode;
 use crate::{
     AgentEdit, AgentState, GitBaseline, GitCommit, GitPathStatus, ProcessRecord, ProcessSample,
@@ -283,7 +283,7 @@ pub struct GitObservation {
     pub base_complete: Option<bool>,
     /// Complete workspace patch line counts when the Git work probe succeeded.
     #[serde(default, deserialize_with = "nullable_object")]
-    pub line_counts: Option<ChildRunLineCounts>,
+    pub line_counts: Option<WaitLineCounts>,
     #[serde(deserialize_with = "nullable_object")]
     pub baseline: Option<GitBaseline>,
     pub edits_truncated: bool,

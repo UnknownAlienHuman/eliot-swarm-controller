@@ -1,15 +1,21 @@
 use super::*;
+use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::{
-    MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS, MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES,
+    ClaimListRequest, GitView, MAX_WAIT_CHANGED_FILES, MAX_WAIT_COMMITS, MAX_WAIT_FILE_PATH_BYTES,
+    WaitChangedFile, WaitChangedFiles, WaitFact, WaitFacts, WaitGoalCheck, advisory_claim_matches,
 };
+use std::collections::BTreeSet;
+
+const WAIT_CHANGED_FILES_READ: usize = MAX_WAIT_CHANGED_FILES + 1;
+use eliot_core::api::{MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS, MAX_WAIT_FRAME_BYTES};
 
 /// One locked snapshot of a frozen wait set: per-entry results plus the
 /// wake filter (watched Agents and commands, and the caller's mailbox for a
 /// `mailbox` wait) and that mailbox's delivery watermark. All Store reads
 /// happen under a single lock so entries never mix generations across a
 /// concurrent commit.
-pub(super) struct WaitSnapshot {
-    pub(super) results: Vec<WaitEntryResult>,
+struct WaitSnapshot {
+    results: Vec<WaitEntryResult>,
     watch_agents: HashSet<String>,
     watch_commands: HashSet<String>,
     mailbox: Option<String>,
@@ -88,19 +94,7 @@ struct PendingEntry {
     leaf: String,
     bound: Option<usize>,
     command_unknown: bool,
-    excerpt_allowed: bool,
     branch: Result<Option<String>>,
-}
-
-/// Digest options for one wait snapshot; the default is a plain wait.
-#[derive(Clone, Copy, Default)]
-pub(super) struct WaitScope<'a> {
-    /// Registration-time mask: masked entries read `not_visible`.
-    pub(super) hidden: Option<&'a [bool]>,
-    /// Mailbox whose live scope gates each turn identity and excerpt.
-    pub(super) excerpt_recipient: Option<&'a str>,
-    /// Fair water-fill excerpts instead of the first-come frame budget.
-    pub(super) fair_budget: bool,
 }
 
 /// In-memory unknown marks captured before a snapshot's Store guard.
@@ -238,7 +232,6 @@ impl Router {
                 &request,
                 &principal,
                 mailbox.as_deref(),
-                WaitScope::default(),
                 &UnknownMarks { causes, memory },
             )
         })
@@ -259,35 +252,14 @@ impl Router {
         }
     }
 
-    /// Snapshot every frozen entry inside the caller's Store guard with
-    /// optional registration-time masking, delivery-time recipient scope
-    /// checking and fair water-fill excerpt budgeting ([`WaitScope`]).
-    /// Out-of-recipient-scope entries keep their status only, with no turn
-    /// identity or `final_text` excerpt. Synchronous, so a caller can keep
-    /// the same guard through a write that depends on the authorization.
-    pub(super) fn wait_snapshot_locked(
+    fn wait_snapshot_locked(
         store: &impl crate::rpc_latency::StoreChecks,
         request: &SwarmWaitRequest,
         principal: &Principal,
         mailbox: Option<&str>,
-        scope: WaitScope<'_>,
         marks: &UnknownMarks,
     ) -> Result<WaitSnapshot> {
-        let WaitScope {
-            hidden,
-            excerpt_recipient,
-            fair_budget,
-        } = scope;
         let unknown_causes = &marks.causes;
-        let recipient_principal = match excerpt_recipient {
-            Some(recipient_id) => store
-                .get_agent(recipient_id)?
-                .map(|agent| Principal::Agent {
-                    id: agent.id,
-                    generation: agent.generation,
-                }),
-            None => None,
-        };
         let mut pending: Vec<PendingEntry> = Vec::with_capacity(request.total());
         let mut bounds: Vec<BoundTurn> = Vec::new();
         let mut watch_agents: HashSet<String> = HashSet::new();
@@ -298,14 +270,9 @@ impl Router {
             leaf,
             bound: None,
             command_unknown: false,
-            excerpt_allowed: false,
             branch: Ok(None),
         };
-        for (idx, id) in request.commands.iter().enumerate() {
-            if hidden.is_some_and(|mask| mask.get(idx).copied().unwrap_or(false)) {
-                pending.push(leaf_entry("command", id.clone(), "not_visible".to_owned()));
-                continue;
-            }
+        for id in &request.commands {
             let command = match store.get_command(id)? {
                 Some(command) => command,
                 None => {
@@ -333,12 +300,6 @@ impl Router {
             if let Some(target) = command.target.as_deref() {
                 watch_agents.insert(target.to_owned());
             }
-            let mut excerpt_allowed = match excerpt_recipient {
-                None => true,
-                Some(_) => recipient_principal.as_ref().is_some_and(|rp| {
-                    crate::router::hierarchy::authorize_command_read(store, rp, &command).is_ok()
-                }),
-            };
             // Uncertain commands are terminal unknown, never still running.
             // This mirrors the command readback masking without mutating the
             // row.
@@ -369,18 +330,6 @@ impl Router {
                     }
                     return Err(error);
                 }
-                if excerpt_recipient.is_some() {
-                    excerpt_allowed = excerpt_allowed
-                        && recipient_principal.as_ref().is_some_and(|rp| {
-                            crate::router::hierarchy::authorize_agent_read(
-                                store,
-                                rp,
-                                target,
-                                Some(generation),
-                            )
-                            .is_ok()
-                        });
-                }
                 match store.get_turn(target, generation, turn_id)? {
                     Some(turn) => {
                         watch_agents.insert(target.to_owned());
@@ -396,7 +345,6 @@ impl Router {
                             leaf: String::new(),
                             bound: Some(bounds.len() - 1),
                             command_unknown,
-                            excerpt_allowed,
                             branch: Ok(None),
                         });
                     }
@@ -429,26 +377,16 @@ impl Router {
                 "send" => command.generation.or(command.expected_generation),
                 _ => None,
             };
-            if excerpt_allowed
-                && let (Some(target), Some(generation)) = (command.target.as_deref(), generation)
+            if let (Some(target), Some(generation)) = (command.target.as_deref(), generation)
                 && hierarchy::authorize_agent_read(store, principal, target, Some(generation))
                     .is_ok()
-                && (excerpt_recipient.is_none()
-                    || recipient_principal.as_ref().is_some_and(|rp| {
-                        hierarchy::authorize_agent_read(store, rp, target, Some(generation)).is_ok()
-                    }))
             {
                 entry.branch = store.child_worktree_branch(target, generation);
             }
             pending.push(entry);
         }
-        for (t_idx, turn_ref) in request.turns.iter().enumerate() {
+        for turn_ref in &request.turns {
             let id = turn_ref.canonical_id();
-            let idx = request.commands.len() + t_idx;
-            if hidden.is_some_and(|mask| mask.get(idx).copied().unwrap_or(false)) {
-                pending.push(leaf_entry("turn", id, "not_visible".to_owned()));
-                continue;
-            }
             if let Err(error) = crate::router::hierarchy::authorize_agent_read(
                 store,
                 principal,
@@ -461,18 +399,6 @@ impl Router {
                 }
                 return Err(error);
             }
-            let excerpt_allowed = match excerpt_recipient {
-                None => true,
-                Some(_) => recipient_principal.as_ref().is_some_and(|rp| {
-                    crate::router::hierarchy::authorize_agent_read(
-                        store,
-                        rp,
-                        &turn_ref.agent,
-                        Some(turn_ref.generation),
-                    )
-                    .is_ok()
-                }),
-            };
             match store.get_turn(&turn_ref.agent, turn_ref.generation, &turn_ref.turn_id)? {
                 Some(turn) => {
                     watch_agents.insert(turn_ref.agent.clone());
@@ -488,7 +414,6 @@ impl Router {
                         leaf: String::new(),
                         bound: Some(bounds.len() - 1),
                         command_unknown: false,
-                        excerpt_allowed,
                         branch: Ok(None),
                     });
                 }
@@ -521,32 +446,9 @@ impl Router {
             Some(_) => Some(store.mail_mailbox_high_water(&principal_name(principal), None)?),
             None => None,
         };
-        let fair_cap = if fair_budget {
-            let text_lens: Vec<usize> = pending
-                .iter()
-                .filter_map(|entry| {
-                    if !entry.excerpt_allowed {
-                        return None;
-                    }
-                    let bound = &bounds[entry.bound?];
-                    if bound.turn.state != TurnState::Completed {
-                        return None;
-                    }
-                    let text = bound.turn.final_text.as_deref()?;
-                    (!text.is_empty()).then_some(text.len().min(MAX_WAIT_FINAL_TEXT_BYTES))
-                })
-                .collect();
-            if text_lens.is_empty() {
-                usize::MAX
-            } else {
-                fair_excerpt_cap(&text_lens, MAX_WAIT_FRAME_BYTES)
-            }
-        } else {
-            0
-        };
         // Bounded retained `final_text` for completed bound turns within one
         // response frame budget. A withheld tail marks `truncated` without its
-        // body. Entries outside recipient scope emit status-only results.
+        // body.
         let mut remaining = MAX_WAIT_FRAME_BYTES;
         let mut results = Vec::with_capacity(pending.len());
         for entry in pending {
@@ -563,10 +465,6 @@ impl Router {
             } else {
                 Self::turn_entry_status(&bound.turn).to_owned()
             };
-            if !entry.excerpt_allowed {
-                results.push(WaitEntryResult::new(entry.kind, entry.id, status));
-                continue;
-            }
             let mut result = WaitEntryResult::new(entry.kind, entry.id, status)
                 .with_turn(bound.agent.clone(), bound.generation, bound.turn_id.clone())
                 .with_branch(store.child_worktree_branch(&bound.agent, bound.generation));
@@ -574,11 +472,8 @@ impl Router {
             if bound.turn.state == TurnState::Completed
                 && let Some(text) = bound.turn.final_text.as_deref()
             {
-                let budget = if fair_budget { fair_cap } else { remaining };
-                result = result.with_final_text(text, budget);
-                if !fair_budget {
-                    remaining -= result.final_text.as_ref().map_or(0, String::len);
-                }
+                result = result.with_final_text(text, remaining);
+                remaining -= result.final_text.as_ref().map_or(0, String::len);
             }
             results.push(result);
         }
@@ -611,4 +506,206 @@ impl Router {
             }
         }
     }
+
+    /// Attach one bounded fact snapshot per visible settled Agent turn.
+    /// Called only after a wait's final Store snapshot, never inside its poll
+    /// loop; repeated targets for the same turn share the read.
+    async fn attach_wait_facts(&self, results: &mut [WaitEntryResult], principal: &Principal) {
+        let mut by_turn: HashMap<(String, i64, Option<String>), WaitFacts> = HashMap::new();
+        for entry in results {
+            if !matches!(
+                entry.status.as_str(),
+                "succeeded" | "failed" | "interrupted"
+            ) {
+                continue;
+            }
+            let (Some(agent), Some(generation)) = (entry.agent.as_deref(), entry.generation) else {
+                continue;
+            };
+            let key = (agent.to_owned(), generation, entry.turn_id.clone());
+            let facts = if let Some(facts) = by_turn.get(&key) {
+                facts.clone()
+            } else {
+                let facts = self
+                    .wait_facts(agent, generation, entry.turn_id.as_deref(), principal)
+                    .await;
+                by_turn.insert(key, facts.clone());
+                facts
+            };
+            entry.facts = facts;
+        }
+    }
+
+    /// Read generation-bound edit and Goal facts alongside one cached Git
+    /// observation and its live claims. Missing, stale or partial evidence is
+    /// left explicitly unobserved.
+    async fn wait_facts(
+        &self,
+        agent: &str,
+        generation: i64,
+        turn_id: Option<&str>,
+        principal: &Principal,
+    ) -> WaitFacts {
+        let mut facts = WaitFacts::unobserved();
+        let caller = principal_name(principal);
+        let captured = {
+            let Ok(store) = self.inner.store.readers().snapshot() else {
+                return facts;
+            };
+            if hierarchy::authorize_agent_read(&store, principal, agent, Some(generation)).is_err()
+            {
+                return facts;
+            }
+            let Ok(Some(target)) = store.get_agent(agent) else {
+                return facts;
+            };
+            if target.generation != generation {
+                return facts;
+            }
+            if target.parent.is_none() {
+                return facts;
+            }
+            let edits = store
+                .list_agent_edits(agent, generation, None, WAIT_CHANGED_FILES_READ)
+                .ok();
+            let goal = store.goal_get(agent, "eliot").ok().flatten();
+            let claims = store
+                .claim_list(
+                    &caller,
+                    &ClaimListRequest {
+                        project: None,
+                        agent: Some(agent.to_owned()),
+                    },
+                    super::now_ms(),
+                )
+                .ok();
+            let exclusively_bound = !target.state.is_terminal()
+                && target.workspace.as_deref().is_some_and(|workspace| {
+                    store
+                        .workspace_owner_counts()
+                        .ok()
+                        .and_then(|counts| counts.get(workspace).copied())
+                        == Some(1)
+                });
+            let commits = exclusively_bound
+                .then(|| store.observed_git_commits(agent, generation, MAX_WAIT_COMMITS + 1))
+                .and_then(Result::ok);
+            let settled_at = turn_id
+                .and_then(|turn| store.get_turn(agent, generation, turn).ok().flatten())
+                .and_then(|turn| turn.completed_at);
+            (
+                target,
+                edits,
+                goal,
+                claims,
+                exclusively_bound,
+                commits,
+                settled_at,
+            )
+        };
+        let (target, edits, goal, claims, exclusively_bound, commits, settled_at) = captured;
+        if let Some(edits) = edits.as_ref().filter(|edits| !edits.is_empty()) {
+            facts.changed_files = observed_changes(
+                edits
+                    .iter()
+                    .map(|edit| (edit.path.as_str(), edit.updated_at)),
+            );
+        }
+        if let Some(goal) = goal
+            && goal.agent == agent
+            && goal.generation == generation
+            && let (Some(exit_code), Some(checked_at)) =
+                (goal.counters.last_exit_code, goal.counters.last_check_at)
+        {
+            facts.last_goal_check = WaitFact::Observed(WaitGoalCheck {
+                exit_code,
+                checked_at,
+            });
+        }
+
+        let active_claims = claims
+            .as_ref()
+            .filter(|claims| !claims.truncated && !claims.claims.is_empty());
+        if let Some(claims) = active_claims
+            && edits.as_ref().is_some_and(|edits| {
+                edits.iter().any(|edit| {
+                    claims
+                        .claims
+                        .iter()
+                        .all(|claim| !advisory_claim_matches(&claim.glob, &edit.path))
+                })
+            })
+        {
+            // An attributed mismatch proves an outside edit even when the
+            // shared workspace prevents a complete false/true workspace claim.
+            facts.outside_claims = WaitFact::Observed(true);
+        }
+
+        if exclusively_bound
+            && let Some(settled_at) = settled_at
+            && let Ok(GitView::Data(view)) = self.inner.monitoring.git_view(&target).await
+            && view.available
+            && view
+                .observed_at
+                .is_some_and(|observed_at| observed_at >= settled_at)
+        {
+            if let Some(counts) = view.line_counts {
+                facts.line_counts = WaitFact::Observed(counts);
+            }
+            if view.history_complete == Some(true)
+                && let Some(commits) = commits
+                && commits.len() <= MAX_WAIT_COMMITS
+            {
+                facts.commits = WaitFact::Observed(commits);
+            }
+            if view.complete == Some(true)
+                && view.base_complete == Some(true)
+                && view.base_oid.is_some()
+                && let (Some(dirty), Some(committed_paths), Some(observed_at)) = (
+                    view.dirty.as_ref(),
+                    view.committed_paths.as_ref(),
+                    view.observed_at,
+                )
+            {
+                let mut paths: BTreeSet<&str> =
+                    dirty.iter().map(|file| file.path.as_str()).collect();
+                paths.extend(committed_paths.iter().map(String::as_str));
+                facts.changed_files =
+                    observed_changes(paths.iter().map(|path| (*path, observed_at)));
+                if let Some(claims) = active_claims {
+                    let outside = facts.outside_claims == WaitFact::Observed(true)
+                        || paths.iter().any(|path| {
+                            claims
+                                .claims
+                                .iter()
+                                .all(|claim| !advisory_claim_matches(&claim.glob, path))
+                        });
+                    facts.outside_claims = WaitFact::Observed(outside);
+                }
+            }
+        }
+        facts
+    }
+}
+
+fn observed_changes<'a>(
+    mut paths: impl Iterator<Item = (&'a str, i64)>,
+) -> WaitFact<WaitChangedFiles> {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for (path, observed_at) in paths.by_ref().take(MAX_WAIT_CHANGED_FILES) {
+        if path.trim().is_empty()
+            || path.len() > MAX_WAIT_FILE_PATH_BYTES
+            || path.chars().any(char::is_control)
+        {
+            truncated = true;
+            continue;
+        }
+        files.push(WaitChangedFile {
+            path: path.to_owned(),
+            observed_at,
+        });
+    }
+    truncated |= paths.next().is_some();
+    WaitFact::Observed(WaitChangedFiles { files, truncated })
 }

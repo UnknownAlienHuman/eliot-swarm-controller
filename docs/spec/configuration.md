@@ -561,7 +561,7 @@ check in [api](api.md) and [coordination](coordination.md#claims-and-hierarchy).
 A profile selects its harness-native subagent surface in `native_subagents`:
 `deny` asks the harness plugin to disable its native subagent tool for the
 session so delegation goes through Swarm (`launch` with `role` or an allowed
-profile, claims, mail, `wait`/`digest`). When omitted, a newly resolved Codex,
+profile, claims, mail, `wait`). When omitted, a newly resolved Codex,
 Claude, OpenCode, Muse or Antigravity profile preserves native behavior
 (`allow`), independently of `child_profiles`.
 `allow` does not force-enable a feature disabled by the native harness.

@@ -39,7 +39,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         // Retained admission precedes generation, topology and fanout checks.
-        if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
+        if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "mutation id is used by a command",

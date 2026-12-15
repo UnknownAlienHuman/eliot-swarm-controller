@@ -537,9 +537,6 @@ pub(super) fn authorize_rpc_method(
         }
         Role::Attempt => "method is outside the Task Attempt grant",
         _ if operation.is_none() => return Ok(()),
-        _ if operation.is_some_and(|op| op.handler == MethodHandler::ChildRun) => {
-            "child.run requires a current Agent principal"
-        }
         _ if operation.is_some_and(|op| op.handler == MethodHandler::ArtifactRegister) => {
             "only Agents register artifacts"
         }

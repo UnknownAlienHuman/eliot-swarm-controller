@@ -83,26 +83,6 @@ pub(super) struct RouterInner {
     /// (`Unknown { quiescent: false }`). Cleanup and native dispatch stay
     /// fenced for these ids; the fence lifts only on daemon restart.
     pub(super) inference_unquiescent: Mutex<HashSet<String>>,
-    /// Progressing keyset cursor for the completion-digest sweep: the last
-    /// examined `(created_at, id)`, or `None` at the oldest row. The driver
-    /// advances it past every examined page and wraps when it passes the
-    /// sweep high-water below, so pending or mailbox-blocked registrations
-    /// at the front never starve later eligible ones even while new
-    /// registrations keep arriving. In-memory only: a restart resumes at the
-    /// oldest row, and restart deduplication still holds through the digest
-    /// mail id.
-    pub(super) digest_poll_cursor: Mutex<Option<(i64, String)>>,
-    /// Sweep high-water: the newest pending `(created_at, id)` observed when
-    /// the current sweep started (`None` before the first sweep). The sweep
-    /// wraps once the cursor passes this bound, so a continuously growing
-    /// tail cannot trap older registrations behind the cursor forever.
-    pub(super) digest_sweep_end: Mutex<Option<(i64, String)>>,
-    /// Fenced digest rows already reported this process lifetime, by
-    /// `(created_at, id)`. Undecodable registrations stay pending and are
-    /// re-examined every sweep; without this the 2s poll would log the same
-    /// corruption finding forever. Entries only exist for corrupt rows, so
-    /// the set stays tiny; a restart re-reports whatever is still fenced.
-    pub(super) digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
     /// Wake ordinary launch waiters on committed routing changes.
     pub(super) launch_wake: watch::Sender<u64>,
     task_policy: Mutex<TaskPolicyChanges>,
@@ -249,9 +229,6 @@ impl Router {
                 inference_runner: AsyncMutex::new(()),
                 inference_workers: Mutex::new(HashMap::new()),
                 inference_unquiescent: Mutex::new(HashSet::new()),
-                digest_poll_cursor: Mutex::new(None),
-                digest_sweep_end: Mutex::new(None),
-                digest_quarantine_noted: Mutex::new(HashSet::new()),
                 launch_wake,
                 task_policy: Mutex::default(),
                 task_policy_changed: tokio::sync::Notify::new(),

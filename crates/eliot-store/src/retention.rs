@@ -90,7 +90,6 @@ pub struct RetentionReport {
     pub command_scan_more: bool,
     pub writes_deleted: i64,
     pub mail_deleted: i64,
-    pub digests_deleted: i64,
     pub artifact_tombstones_deleted: i64,
     pub cleanup_plans_deleted: i64,
     pub processes_deleted: i64,
@@ -110,7 +109,6 @@ impl RetentionReport {
             + self.commands_deleted
             + self.writes_deleted
             + self.mail_deleted
-            + self.digests_deleted
             + self.artifact_tombstones_deleted
             + self.cleanup_plans_deleted
             + self.processes_deleted
@@ -129,7 +127,6 @@ impl RetentionReport {
         self.command_scan_more = batch.command_scan_more;
         self.writes_deleted += batch.writes_deleted;
         self.mail_deleted += batch.mail_deleted;
-        self.digests_deleted += batch.digests_deleted;
         self.artifact_tombstones_deleted += batch.artifact_tombstones_deleted;
         self.cleanup_plans_deleted += batch.cleanup_plans_deleted;
         self.processes_deleted += batch.processes_deleted;
@@ -163,9 +160,6 @@ enum RetentionOperation<'a> {
         mail_cutoff: Option<i64>,
         acknowledged: String,
         orphan_wakes: String,
-    },
-    Digests {
-        delivery_cutoff: i64,
     },
     Processes {
         cutoff: i64,
@@ -257,9 +251,6 @@ impl Store {
                 acknowledged,
                 orphan_wakes,
             },
-            Digests {
-                delivery_cutoff: cutoffs.deliveries,
-            },
             cutoffs
                 .processes
                 .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
@@ -318,10 +309,6 @@ impl RetentionBatch<'_> {
                         &orphan_wakes,
                         limit,
                     )?;
-                }
-                RetentionOperation::Digests { delivery_cutoff } => {
-                    report.digests_deleted =
-                        store.prune_delivered_digests(delivery_cutoff, limit)?;
                 }
                 RetentionOperation::Processes { cutoff } => {
                     (
@@ -945,27 +932,6 @@ impl Store {
         let deleted = prune_writes_tx(&tx, batch)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted)
-    }
-
-    /// Delete one bounded batch of delivered digests whose delivery is older
-    /// than the commands cutoff, oldest delivery first. Pending rows
-    /// (`delivered_at IS NULL`) never match, however old: an undelivered
-    /// digest is still live coordination. Deletion is silent and never
-    /// replays an effect: the digest mail row is untouched, and a later
-    /// re-registration of a pruned id reads `id_expired` through the
-    /// write-id age rule instead of a new row.
-    fn prune_delivered_digests(&mut self, delivery_cutoff: i64, limit: i64) -> Result<i64> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let deleted = db!(digests::prune_delivered_digests_tx(
-            &tx,
-            delivery_cutoff,
-            limit
-        ));
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(deleted as i64)
     }
 
     /// Delete one bounded batch of exited child rows older than the separate

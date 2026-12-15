@@ -7,7 +7,6 @@ use crate::cleanup::{
 use crate::coordination::{
     ACK_UNPINNED, MAIL_ACKNOWLEDGED, OWNER_WAIT_CLOSED, prune_acknowledged_mail_select,
 };
-use crate::digests::{DIGEST_DELIVERED, prune_digest_select};
 use eliot_core::api::{RetentionPreviewRequest, RetentionPreviewResponse, RetentionPreviewRow};
 use rusqlite::named_params;
 use std::collections::HashSet;
@@ -79,7 +78,6 @@ impl Store {
         rows.push(tombstones);
 
         let write_ledger = "SELECT id,created_at FROM writes";
-        let digest_ledger = "SELECT id,created_at FROM completion_digests";
         {
             let cutoff = cutoffs.writes;
             let mut write_row = summary(
@@ -124,26 +122,6 @@ impl Store {
             protect(&mut write_row, "separate_inference_policy", separate);
             rows.push(write_row);
         }
-        let mut digests = summary(
-            db,
-            "completion_digests",
-            "completion digests",
-            digest_ledger,
-            &prune_digest_select(),
-            params![cutoffs.deliveries, ALL_ROWS],
-        )?;
-        protect(
-            &mut digests,
-            "pending_delivery",
-            count(
-                db,
-                &format!(
-                    "SELECT COUNT(*) FROM completion_digests WHERE NOT ({DIGEST_DELIVERED}) AND created_at<=?1"
-                ),
-                [cutoffs.deliveries],
-            )?,
-        );
-        rows.push(digests);
         mail(db, cutoffs.deliveries, cutoffs.mail, &mut rows)?;
 
         Ok(RetentionPreviewResponse {

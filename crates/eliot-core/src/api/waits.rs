@@ -5,7 +5,6 @@
 //! terminal outcome of its exact captured command or turn.
 
 use super::{
-    ChildRunFacts,
     read_validation::binding_mismatch,
     reads::{generation, validate_generation, validate_identifier},
 };
@@ -22,8 +21,161 @@ pub const MAX_WAIT_FINAL_TEXT_BYTES: usize = 16 * 1024;
 /// Total bound for retained `final_text` across one `swarm.wait` response,
 /// the same as one retained turn text (`MAX_EVENT_BYTES`).
 pub const MAX_WAIT_FRAME_BYTES: usize = 64 * 1024;
-/// Total serialized child facts allowed across one wait response.
+/// Total serialized wait facts allowed across one wait response.
 pub const MAX_WAIT_FACTS_FRAME_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum edit paths carried in the shared bounded wait facts.
+pub const MAX_WAIT_CHANGED_FILES: usize = 8;
+/// Maximum UTF-8 bytes in one project-relative edit path carried by the facts.
+pub const MAX_WAIT_FILE_PATH_BYTES: usize = 128;
+/// Maximum complete commit ids carried by the shared bounded wait facts.
+pub const MAX_WAIT_COMMITS: usize = 32;
+/// Maximum serialized bytes in one shared wait facts DTO.
+pub const MAX_WAIT_FACTS_BYTES: usize = 10 * 1024;
+
+/// Explicitly distinguish retained evidence from values that were not
+/// available at the exact Agent generation and scope.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum WaitFact<T> {
+    Observed(T),
+    Unobserved,
+}
+
+impl<T> WaitFact<T> {
+    pub fn unobserved() -> Self {
+        Self::Unobserved
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitChangedFile {
+    #[schemars(extend("x-maxBytes" = MAX_WAIT_FILE_PATH_BYTES))]
+    pub path: String,
+    pub observed_at: i64,
+}
+
+/// Observed Git paths or generation-attributed edits. `truncated` marks the compact
+/// response cap or a path too long for this DTO; absence of edit evidence is
+/// reported as unobserved.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitChangedFiles {
+    #[schemars(extend("x-maxItems" = MAX_WAIT_CHANGED_FILES))]
+    pub files: Vec<WaitChangedFile>,
+    pub truncated: bool,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitLineCounts {
+    pub files_changed: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitGoalCheck {
+    pub exit_code: i32,
+    pub checked_at: i64,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitFacts {
+    pub changed_files: WaitFact<WaitChangedFiles>,
+    pub line_counts: WaitFact<WaitLineCounts>,
+    #[schemars(extend("x-maxItems" = MAX_WAIT_COMMITS))]
+    pub commits: WaitFact<Vec<String>>,
+    pub last_goal_check: WaitFact<WaitGoalCheck>,
+    pub outside_claims: WaitFact<bool>,
+}
+
+impl WaitFacts {
+    pub fn unobserved() -> Self {
+        Self {
+            changed_files: WaitFact::unobserved(),
+            line_counts: WaitFact::unobserved(),
+            commits: WaitFact::unobserved(),
+            last_goal_check: WaitFact::unobserved(),
+            outside_claims: WaitFact::unobserved(),
+        }
+    }
+
+    pub fn is_unobserved(&self) -> bool {
+        matches!(&self.changed_files, WaitFact::Unobserved)
+            && matches!(&self.line_counts, WaitFact::Unobserved)
+            && matches!(&self.commits, WaitFact::Unobserved)
+            && matches!(&self.last_goal_check, WaitFact::Unobserved)
+            && matches!(&self.outside_claims, WaitFact::Unobserved)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let WaitFact::Observed(files) = &self.changed_files
+            && (files.files.len() > MAX_WAIT_CHANGED_FILES
+                || files.files.iter().any(|file| {
+                    file.path.trim().is_empty()
+                        || file.path.len() > MAX_WAIT_FILE_PATH_BYTES
+                        || file.path.contains('\0')
+                        || file.path.chars().any(char::is_control)
+                        || file.observed_at < 0
+                }))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait changed-file facts are invalid or exceed their bound",
+            ));
+        }
+        if let WaitFact::Observed(counts) = &self.line_counts
+            && (counts.files_changed > i64::MAX as u64
+                || counts.insertions > i64::MAX as u64
+                || counts.deletions > i64::MAX as u64)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait line counts exceed their bound",
+            ));
+        }
+        if let WaitFact::Observed(commits) = &self.commits
+            && (commits.len() > MAX_WAIT_COMMITS
+                || commits.iter().any(|oid| {
+                    !matches!(oid.len(), 40 | 64)
+                        || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait commit facts are invalid or exceed their bound",
+            ));
+        }
+        if let WaitFact::Observed(check) = &self.last_goal_check
+            && check.checked_at < 0
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait Goal check stamp is invalid",
+            ));
+        }
+        if serde_json::to_vec(self)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "wait facts could not be encoded"))?
+            .len()
+            > MAX_WAIT_FACTS_BYTES
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait facts exceed their serialized bound",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for WaitFacts {
+    fn default() -> Self {
+        Self::unobserved()
+    }
+}
 
 /// Exact turn binding for one wait entry.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,8 +395,8 @@ pub struct WaitEntryResult {
     pub truncated: bool,
     /// Bounded current-generation work facts for visible settled Agent results.
     #[serde(default)]
-    #[schemars(extend("x-maxBytes" = super::MAX_CHILD_RUN_FACTS_BYTES))]
-    pub facts: ChildRunFacts,
+    #[schemars(extend("x-maxBytes" = MAX_WAIT_FACTS_BYTES))]
+    pub facts: WaitFacts,
 }
 
 impl WaitEntryResult {
@@ -261,7 +413,7 @@ impl WaitEntryResult {
             turn_id: None,
             final_text: None,
             truncated: false,
-            facts: ChildRunFacts::unobserved(),
+            facts: WaitFacts::unobserved(),
         }
     }
 
@@ -428,7 +580,7 @@ impl SwarmWaitResponse {
         if facts_frame > MAX_WAIT_FACTS_FRAME_BYTES {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "wait response exceeds its child facts frame budget",
+                "wait response exceeds its facts frame budget",
             ));
         }
         Ok(())

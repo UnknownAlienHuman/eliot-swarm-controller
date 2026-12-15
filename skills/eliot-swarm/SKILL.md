@@ -9,8 +9,7 @@ Use `swarm_search(query)` to discover caller-visible operations and their argume
 
 ## Swarm does this for you
 
-- `child.run` returns immediately by default. Swarm wakes you with the result if the child is still running.
-- Child results include available `facts` such as changed files and commits. A retained `last_goal_check` is a historical legacy fact.
+- `swarm.wait` returns the outcome of each requested command or turn. Settled child results include available `facts` such as changed files and commits. A retained `last_goal_check` is a historical legacy fact.
 - Swarm can deliver mail inline and acknowledges it at turn start. Mail returns unread without delivery evidence.
 - Task Attempts use `task.note` and `task.blocked` for progress and blockers. An executor submits `task.done`, a reviewer/analyst submits `task.verdict`, and an aggregate manager submits `task.plan`. The controller runs the accepted checks and review. Fresh Agent Goal automation is retired.
 
@@ -22,9 +21,9 @@ Use `swarm_search(query)` to discover caller-visible operations and their argume
 
 ## Delegate when needed
 
-For an ordinary Agent, `child.run` inherits the profile and starts the child in a separate managed worktree. Supply `text`; the workspace is created automatically. A named `worktree` selects the child branch. To pin `base`, pass `worktree: ""` or a branch name and choose a commit/ref reachable from the parent's branch.
+Ordinary Agents can use `command.submit` with the `launch` verb to start a child. Keep the command ID before sending. Use `command.children` to find the linked input command and `swarm.wait` to wait for that command or an exact turn. Launch success alone does not establish that the child finished.
 
-Set `wait_ms` if you need the result before continuing. When `completion_wake` is `pending`, continue your work or end the turn and receive the result by mail. Retain the launch ID and payload before sending; a lost reply can be recovered by the supported same-ID readback/replay. If the result is truncated, use `agent.result` with the exact `id`, `generation` and `turn_id`. A new ID would start new work.
+If the result is still running, repeat the wait with the same targets. For truncated text, use `agent.result` with the exact `id`, `generation` and `turn_id`.
 
 ## Keep work in Git
 

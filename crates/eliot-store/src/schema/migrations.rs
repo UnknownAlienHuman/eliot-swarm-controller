@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = TYPED_ARTIFACT_SCRATCH_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = DROP_CHILD_WAITS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -37,7 +37,7 @@ const RESTART_DEFERRED_SENDS_VERSION: i64 = 138;
 const RESTART_CONTINUATION_BRIEF_VERSION: i64 = 139;
 const NEXT_INPUT_CONTEXT_EXPIRY_VERSION: i64 = 140;
 const SOURCE_REPLAY_COMPARISON_VERSION: i64 = 141;
-const CHILD_DIGEST_ASSIGNMENT_VERSION: i64 = 142;
+const RETIRED_VERSION_142: i64 = 142;
 const OWNER_PROJECTION_LOOKUP_VERSION: i64 = 143;
 const AGENT_RESULT_READS_VERSION: i64 = 144;
 const FLUENT_READ_REVISIONS_VERSION: i64 = 145;
@@ -117,6 +117,7 @@ const TASK_AUTH_WAIT_VERSION: i64 = 219;
 const DROP_PROJECT_CHECKS_VERSION: i64 = 220;
 const SCOPED_ARTIFACT_VERSION: i64 = 221;
 const TYPED_ARTIFACT_SCRATCH_VERSION: i64 = 222;
+const DROP_CHILD_WAITS_VERSION: i64 = 223;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -485,14 +486,7 @@ impl Store {
         migrate!(SOURCE_REPLAY_COMPARISON_VERSION =>
             "ALTER TABLE source_state ADD COLUMN last_batch_replay TEXT;",
         );
-        migrate!(CHILD_DIGEST_ASSIGNMENT_VERSION =>
-            "ALTER TABLE completion_digests ADD COLUMN requested_parent INTEGER;
-                 ALTER TABLE completion_digests ADD COLUMN transferred_child INTEGER;
-                 ALTER TABLE completion_digests ADD COLUMN transferred_mail_id TEXT;
-                 CREATE INDEX completion_digests_wake_mail
-                   ON completion_digests(COALESCE(transferred_mail_id, delivered_mail_id))
-                   WHERE COALESCE(transferred_mail_id, delivered_mail_id) IS NOT NULL;",
-        );
+        migrate!(RETIRED_VERSION_142 => "");
         migrate!(OWNER_PROJECTION_LOOKUP_VERSION =>
             include_str!("../../migrations/owner_projection_lookup.sql"),
         );
@@ -773,6 +767,10 @@ impl Store {
              CREATE UNIQUE INDEX artifacts_scratch_active ON artifacts(scratch)
                  WHERE scratch IS NOT NULL AND cleanup_state <> 'removed';"
         );
+        migrate!(DROP_CHILD_WAITS_VERSION =>
+            "DROP TABLE IF EXISTS completion_digests;
+             DROP TABLE IF EXISTS agent_wakes;",
+        );
         Ok(())
     }
 
@@ -886,6 +884,26 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
+        if version == Some(DROP_CHILD_WAITS_VERSION)
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='completion_digests')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error!())?
+        {
+            // Keep service mail attributed to Swarm after removing the lookup
+            // that distinguished legacy deliveries from actual Owner mail.
+            tx.execute_batch(
+                "UPDATE messages SET sender='swarm'
+                 WHERE sender='owner' AND delivery_id IN (
+                     SELECT delivered_mail_id FROM completion_digests
+                     WHERE id=substr(delivered_mail_id, 1, instr(delivered_mail_id, '/')-1)
+                 );",
+            )
+            .map_err(sql_error!())?;
+        }
         tx.execute_batch(sql).map_err(sql_error!())?;
         if version == Some(SCOPED_ARTIFACT_VERSION) {
             crate::cleanup::backfill_task_remote_resources_tx(&tx)?;

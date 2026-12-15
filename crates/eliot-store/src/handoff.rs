@@ -284,9 +284,7 @@ impl Store {
                 .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))?,
         )?;
         let Some((p, method, binding)) = command_binding(&self.connection, &request.id)? else {
-            if write_exists(&self.connection, &request.id)?
-                || digest_id_bound(&self.connection, &request.id)?
-            {
+            if write_exists(&self.connection, &request.id)? {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "handoff id used by another write",
@@ -413,7 +411,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
+        if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "cancel id used by another mutation",
@@ -985,7 +983,7 @@ pub(super) fn handoff_tx(
             is_new: false,
         });
     }
-    if write_exists(tx, &request.id)? || digest_id_bound(tx, &request.id)? {
+    if write_exists(tx, &request.id)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "handoff id is used by another write",

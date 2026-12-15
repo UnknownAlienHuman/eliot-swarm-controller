@@ -1,5 +1,4 @@
-//! Coalesced monitor observations for the Agent wake worker. Neither a
-//! filesystem hint nor a changed process sample proves a wake condition.
+//! Coalesced process observations for automatic background wakes.
 use super::*;
 
 #[derive(Default)]
@@ -11,21 +10,7 @@ pub(super) struct WakeHints {
 #[derive(Default)]
 struct Pending {
     armed: HashSet<String>,
-    files: HashSet<String>,
     processes: HashSet<i64>,
-}
-
-impl WakeHints {
-    pub(super) fn workspace_changed(&self, workspace: &str) {
-        if self
-            .pending
-            .lock_recover()
-            .files
-            .insert(workspace.to_owned())
-        {
-            self.changed.notify_one();
-        }
-    }
 }
 
 impl Monitoring {
@@ -38,13 +23,10 @@ impl Monitoring {
         self.inner.wakes.changed.notified().await;
     }
 
-    pub(crate) fn take_wake_hints(
-        &self,
-        recheck: &mut HashSet<String>,
-    ) -> (HashSet<String>, HashSet<i64>) {
+    pub(crate) fn take_wake_hints(&self, recheck: &mut HashSet<String>) -> HashSet<i64> {
         let pending = std::mem::take(&mut *self.inner.wakes.pending.lock_recover());
         recheck.extend(pending.armed);
-        (pending.files, pending.processes)
+        pending.processes
     }
 
     // Child samples can be committed without a process.exited Event. Signal
@@ -190,7 +172,7 @@ impl Monitoring {
             }
             Ok(false) => {
                 let recorded = self.inner.store.read(|snapshot| {
-                    snapshot.agent_wake_process(&agent.id, agent.generation, identity)
+                    snapshot.background_wake_process(&agent.id, agent.generation, identity)
                 })?;
                 let exit_code = recorded
                     .filter(|record| record.state == ProcessState::Exited)
@@ -207,7 +189,7 @@ impl Monitoring {
                     let _ = self.sample_target(&target).await;
                 }
                 let store = self.inner.store.readers().snapshot()?;
-                store.agent_wake_process(&agent.id, agent.generation, identity)
+                store.background_wake_process(&agent.id, agent.generation, identity)
             }
         }
     }

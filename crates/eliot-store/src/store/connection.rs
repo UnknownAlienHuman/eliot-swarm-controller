@@ -477,9 +477,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))
                  WHERE length(id)=26 AND id<>upper(id);
              CREATE INDEX IF NOT EXISTS task_admissions_noncanonical_id
-                 ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);
-             CREATE INDEX IF NOT EXISTS completion_digests_noncanonical_id
-                 ON completion_digests(upper(id)) WHERE length(id)=26 AND id<>upper(id);",
+                 ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);",
             )
             .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;

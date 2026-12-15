@@ -733,11 +733,6 @@ impl Store {
                     "Task operation id is already bound to another mutation",
                 ));
             }
-            super::ensure_no_digest_id(
-                tx,
-                &request.id,
-                "Task operation id is bound to a completion digest",
-            )?;
             validate_id_age(&request.id, now)?;
             let receipt_principal = delegation
                 .as_ref()

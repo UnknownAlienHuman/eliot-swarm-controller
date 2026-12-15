@@ -453,8 +453,7 @@ remain the evidence for actual outcomes.
 The direct manager ends a completed child with a graceful Stop while it has
 no active turn. Store records that applied Stop and both generations in the
 Stop settlement transaction. This includes native exit observed before
-settlement when the Stop was dispatched against the live child. Reading a result or receiving
-a completion digest leaves an idle child available for follow-up. Owner stops,
+settlement when the Stop was dispatched against the live child. Reading a result leaves an idle child available for follow-up. Owner stops,
 forced stops, and unsolicited exits leave child worktrees for explicit cleanup.
 
 Child completion cleanup requires `automation.auto_cleanup = true`. It uses
@@ -768,32 +767,19 @@ default true), a routed recipient may receive one coalesced notice per minute,
 with at most one open notice command. The count-only fallback is
 `N unread: mail.inbox, then mail.ack`. An unread reply whose
 `reply_to_delivery` names mail the recipient itself sent, admitted after the
-last presentation, skips the one-minute cooldown once. A fresh Swarm
-completion digest registered by the same recipient generation can also skip
-it once. The digest must still be unread and untouched by a notice, with an
-admission time after the previous notice. Open-notice, busy, pending-input,
-provider-hold and unknown gates still apply.
-The claim spends cooldown for a self-requested completion. If submission is
-refused, inline completion delivery remains unread and consumes one of its
-two wake attempts. Its one automatic retry uses the ordinary cooldown.
-Completions requested by an earlier generation or handed off to a successor
-also use the ordinary cooldown. Once wake-eligible, they can wait up to a minute.
+last presentation, skips the one-minute cooldown once. Open-notice, busy,
+pending-input, provider-hold and unknown gates still apply.
 The notice is an ordinary owner `send` bound to the recipient's
 current generation. At claim, Store selects eligible unread mail addressed to
 that generation, in admission order. Each inline entry carries its sender,
 thread topic (or an explicit no-topic marker), exact delivery ID, and body.
 Peer mail carries the sender's Agent identity and a [quoted data fence](#quoted-data).
-Swarm-generated mail carries the service sender `swarm`. Completion messages
-quote the child excerpts and leave status lines and counters outside the
-fence. Other service notices quote their body. Owner mail uses plain text.
+Swarm-generated mail carries the service sender `swarm`. Service notices quote their body. Owner mail uses plain text.
 An actionable attention report can be inlined on its one permitted wake.
 Older-generation mail and retained advisory copies remain in the inbox.
 If other wake-eligible unread rows
 remain, the text gives their count and points to `mail.inbox` and
-`mail.ack`. A completion-digest delivery remains eligible only when its
-service message matches the digest registration, the current recipient
-requester (`agent:<recipient>:<generation>`), and that registration's digest
-thread. Other registered digest rows are not treated as ordinary mail.
+`mail.ack`.
 
 Store binds every inline delivery to the exact notice or ordinary send command
 in the same claim transaction. Committing `turn.started` for that send stamps
@@ -845,10 +831,9 @@ A daemon driver checks every two seconds. It re-pages due recipients from
 indexed unread wake-enabled mail after a candidate input changes or a
 cooldown boundary arrives. Between changes it reuses the existing recipient
 pages and reapplies the routing and atomic claim gates. Current `idle`,
-non-observer agents with eligible mail past cooldown or a fresh completion
-they registered are re-offered through the same atomic claim. Normal queued
-mail and older-generation
-unread rows can therefore surface as a fresh current-generation count notice.
+non-observer agents with eligible mail past cooldown are re-offered through
+the same atomic claim. Normal queued mail and older-generation unread rows can
+therefore surface as a fresh current-generation count notice.
 Only current-generation ordinary mail bodies are inlined; older-generation
 bodies remain in the inbox and are represented by the remainder count.
 A recipient with no live plugin owner for a dispatched generation stays
@@ -868,57 +853,6 @@ replay of the Agent's prompt or job.
 
 Scheduled retention removes expired unread legacy advisory-attention mail for
 terminal recipients using the [legacy advisory provenance](core.md#retention).
-
-A completion digest (`swarm.digest`, see [api](api.md#waiting)) reuses the same
-ordinary queued mail and wake policy for a different purpose: exactly one coalesced
-parent result when a captured child set satisfies `all`/`any`. The digest mail id is
-the digest registration id, so a reconnect or restart replays the same mail id and
-the existing mail stable effect identity makes the retry a no-op. The thread is
-`completion-<id-prefix>` (never `attention-*`, never `-advisory`), the body lists
-every frozen entry outcome with its turn identity once, `truncated` and a fairly
-allocated bounded `final_text` excerpt for authorized completed bound turns
-(entries outside registration-time scope stay `not_visible`, also on a retry
-after they move into scope; entries where the recipient lacks scope at
-delivery—including Owner-registered digests and workers reparented away before
-completion—deliver status-only, rendered by request position without the id or
-any turn identity, the scope recheck and the mail insert sharing
-one Store lock; NUL bytes are escaped as `\0` before budgeting) within
-`MAX_MAIL_TEXT_BYTES` (32 KiB) with a batch-wide excerpt reserve (see
-[api](api.md#waiting)), and no attention event is emitted: a successful
-completion stays distinct from an attention incident. Registration ids share the
-public write-id namespace: every public write path (`mail.send`, `mail.ack`,
-`var.set` and groups, commands, generic writes, claims, cleanup, handoff,
-resolution, and all other retained mutations) with an id bound to a completion
-digest rejects `id_conflict`, symmetric to the command/write checks at
-registration. Only the exact registered digest-delivery conversion reuses the
-id: the Store verifies the pending registration and requires the mail to target
-exactly the frozen parent recipient on the frozen `completion-<id-prefix>`
-thread before binding anything, so a mismatched request through the digest
-path (wrong recipient or wrong thread) rejects with `id_conflict` without
-consuming the pending id. That conversion is exempt from the new-write age gate (its age
-is the registration's age), so a digest stays deliverable however long its
-child set takes. Mail and delivered mark commit in one Store transaction, so a
-restart never recomputes a changed body: the registration reads delivered
-immediately, an exact same-body replay returns the retained mail, and a changed
-body under the consumed id conflicts instead of overwriting. A retained receipt
-advances the delivered mark only with evidence it was that digest's conversion:
-the same mail body to the frozen parent recipient on the frozen
-`completion-<id-prefix>` thread; a legacy receipt on another thread leaves the
-digest pending. Delivered digests are pruned under
-the commands retention window (see [core](core.md#retention)), oldest delivery
-first; pending digests are never pruned.
-
-A `child.run` digest follows an interrupted child turn to its exact automatic
-restart continuation. Startup waits for the initial restart pass to record
-that binding before delivering pending digests. Explicit turn waits retain
-their original turn identity.
-
-A child's delivered completion can reopen its idle parent after restart. The
-mail re-offer checks the parent's exact closed generation, proven custody exit,
-and unread result from its own digest registration. It rechecks the generation
-and Stop and archive fences before admitting Resume. Normal mail wake runs
-when the resumed session is ready. This uses the existing digest and mailbox
-records and leaves other mail queued for terminal Agents.
 
 ### Quoted data
 
@@ -961,79 +895,6 @@ ack over them succeeds as already acked.
 
 The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
 `messages` schema and inbox/thread indexes.
-
-## Agent self-wake (#833 item 3)
-
-`agent.wake {id,condition,timeout_secs}` is available only to the authenticated
-Agent. Store binds it to that Agent's current generation and exact running turn,
-retains the acknowledgement before returning, and reserves a separate stable
-`delivery_command_id`. The response lets the Agent end its turn immediately.
-Each Agent generation can have one active wake. The daemon processes independent
-Agents concurrently. For each Agent it checks explicit wakes before automatic
-background wakes and preserves creation time and ID order within each group.
-The default timeout is one hour; the maximum is 24 hours. Terminal wake records
-are retained for 25 hours.
-
-Conditions are one of:
-
-- `file_appears {path}`: relative to the caller's ready, retained managed
-  worktree, at most 4,096 bytes and 64 path components. Only a regular file
-  below that root can satisfy it; traversal, links, reparse points and
-  worktree/generation changes cannot. If it already exists at admission, it is
-  immediately satisfied.
-- `process_exit {identity}`: exact `host_boot_id`, `pid` and `start_time` from
-  the caller's current `agent.processes` or workspace-process scope. The Store
-  verifies the owner is that exact Agent generation; an unknown observation
-  does not count as exit.
-- `child_completion {turn}`: one exact retained turn of a direct child in its
-  current generation. Reconciliation uses the same exact-turn projection as
-  `swarm.wait`; an unknown child turn does not count as finished.
-- `seconds {seconds}`: elapsed from durable admission time.
-
-Run-backed `argv_exit0` wakes are replay-only. Exact retries return the
-original acknowledgement and fresh registrations return `unsupported`.
-Startup refuses a Store with an unfinished Run-backed wake. A compatible
-prior daemon can finish it under its original delivery ID.
-
-A condition may become true while the caller's turn is still running. The
-daemon records one bounded fact, then waits until that exact turn is completed
-and the caller's generation is still current before submitting one ordinary
-`send` with the reserved delivery command id. Definite pre-admission refusals
-retry with bounded backoff for at most five total delivery submissions; the
-terminal `failed` record retains a bounded, redacted reason in its existing
-fact. The command id is checked before retry after a crash. A retained unknown
-command is never replayed; an outcome that cannot prove delivery remains
-`unknown`, and a definite rejected/failed delivery is retained as `failed`.
-Generation replacement or timeout retires the wake without delivering into
-another incarnation. The bounded worker scans keyset pages and reads the exact
-process, run, child-turn, workspace and due-time facts; it does not create a
-second rules engine.
-
-An open or same-turn self-wake suppresses the
-[automatic background-process wake](automation.md#automatic-background-process-wake),
-and arming a self-wake cancels a waiting automatic wake.
-
-Example Agent MCP call, then end the current turn:
-
-```javascript
-swarm({
-  method: "agent.wake",
-  params: {
-    condition: { kind: "file_appears", path: "out/result.json" },
-    timeout_secs: 1800
-  }
-})
-```
-
-The response includes `delivery_command_id`. After the wake message arrives,
-read the retained delivery result with:
-
-```javascript
-swarm({
-  method: "command.get",
-  params: { id: "<delivery_command_id>" }
-})
-```
 
 ## Shared variables
 
@@ -1184,71 +1045,6 @@ the branch is clear of all worktrees. The integration keeps the manager's workin
 and index intact. See [the automation contract](automation.md#local-branch-integration)
 for the Git operation and failure readback.
 
-### One-call child run
-
-`child.run` uses one `ChildRunRequest` / `ChildRunResponse` DTO pair
-([Core API](../../crates/eliot-core/src/api/child_run.rs)). An Agent starts
-with `{text, sources?, profile?, worktree?, base?, wait_ms?}`. The MCP mutation wrapper supplies
-the operation id and returns it with the response; direct callers provide a
-ULID. The id is the ordinary launch command id, so the normal command binding
-retains the principal, payload digest, launch and linked first input. A retry
-with that same id cannot admit another child or first input.
-
-The request uses the caller as `args.parent` and goes through ordinary child
-launch admission. The current Agent generation and `control=tree|project` are
-checked there; `control=self` refuses. An omitted profile reuses the parent's
-frozen profile. An explicit profile must pass the captured child-profile
-allow-list and existing same-harness/cross-harness checks. The child's first
-input is `args.text`, committed as the launch's linked `SEND`; `sources` uses the
-existing bounded source delivery and replay path.
-`worktree` and `base` use the same rules as an ordinary Agent child launch.
-
-`wait_ms` defaults to zero for a new child and 20,000 ms for a continuation.
-Each call allows at most 25,000 ms within the native 30-second MCP/plugin deadline.
-A zero-wait call reads an immediate durable snapshot. The same method continues
-with `{id, wait_ms?}` and reads the same launch's exact linked first input.
-A continuation cannot launch the child or send input again. A pending or
-`unknown` result registers the existing completion digest over that input.
-An explicit `wait_ms:0` also registers delivery if the child already settled.
-The registration id is a deterministic sibling ULID, preserving retry
-identity while keeping the digest reservation separate from the launch
-command id. Existing digest delivery provides one durable completion mail
-wake, including after a daemon restart. A digest retry reuses its registration
-and mail identity.
-A manager with a pending completion wake can do other work or finish its turn
-and receive the result through ordinary addressed mail.
-
-The compact response contains the exact input status, bound Agent/generation
-when visible, the retained managed `branch` when available, a `branch_error` code
-when that read fails, bounded retained
-`final_text`, `truncated` and the shared bounded
-`ChildRunFacts`. The same facts appear on visible settled child results in
-`swarm.wait`. Visible waits for the child's launch, input or turn can also return
-the managed `branch` for the matching generation. Use it in a `git.integrate`
-request. The CLI serializes those `WaitEntryResult` fields. Fact collection runs
-only after the final child-wait snapshot, once per exact Agent turn, so polling
-does not repeat Git reads. `changed_files` comes from a complete owned workspace
-view or generation-bound `agent.edits` rows (up to 8 paths of at most 128 bytes, with `truncated` for
-omitted or overlong paths). A retained `last_goal_check` contains the historical
-exit code and time from that exact generation. Collecting facts runs no check.
-
-Workspace-wide Git line counts, observed commit ids and paths are reported only when the
-target child generation is the sole non-terminal Agent bound to that workspace;
-the cached Git view must be observed at or after that turn's completed time.
-Paths and counts use the complete view and commit IDs use the generation's
-retained Git observations. An earlier or undated view leaves workspace facts
-unobserved. A shared workspace leaves
-those facts unobserved. With active claims, a shared-workspace `outside_claims`
-fact may be observed `true` when a generation-attributed edit path matches none
-of the child's claim globs; lack of such a mismatch does not prove `false`. With
-an exclusive workspace and complete Git/claim evidence, the flag compares all
-dirty and committed paths and may be either value. No active claims, stale or
-missing bindings, unknown/pending results, partial Git/history, or an unavailable
-or truncated claim list leave the affected fact `unobserved`. Old-generation
-claims do not count. Claims remain advisory. `unknown` remains an explicit result
-and never triggers an effect retry. The same operation id continues reading the
-retained first input.
-
 ## Project transfer
 
 The Owner uses `project.transfer` to move a registered project's assignment to an
@@ -1303,16 +1099,13 @@ a native recipient and a retained native source.
   rejects the receipt as `stale_assignment`. A legacy intent without an epoch
   can dispatch only while the project still has epoch zero. Project-owned rules
   stay project-owned.
-  Pending direct `child.run` digests move with the exact child and keep the
-  original registration. Pending child cleanup keeps its original Stop
+  Pending child cleanup keeps its original Stop
   provenance and follows that child. An admitted cleanup apply blocks transfer
-  until it settles. A committed worker digest or cleanup notice still unread
+  until it settles. A committed cleanup notice still unread
   in A's mailbox is copied into B's mailbox, consumes A's unread slot and
   triggers B's normal mail wake. Original delivery receipts and already-read
   mail remain retained. A full destination mailbox blocks commit and leaves
-  the source mail unread. A pending digest first delivered after transfer
-  reports the initial delivery recipient as `delivery_to` while retaining the
-  requested recipient in `to`.
+  the source mail unread.
   Saved continuation context and any expressly selected source SENDs enter the
   ordinary Handoff delivery gate in the same transaction. The Owner may cite a
   retained original task and select ordered plain SENDs from the exact source
@@ -1379,9 +1172,7 @@ at dispatch and cannot exercise relinquished tree authority. Dispatched or unkno
 effects remain bound to their original command and are never undone or replayed.
 Admission also rechecks scope inside the Store transaction to close a Router-read race.
 Existing `swarm.wait` captures keep their explicit IDs and recheck current visibility,
-so relinquished entries become `not_visible`. Digests keep their frozen recipient,
-entry set and registration visibility mask as documented; re-parenting never
-redirects an already-registered completion. Mail remains in each stable Agent's
+so relinquished entries become `not_visible`. Mail remains in each stable Agent's
 mailbox, with its original sender/recipient-generation binding. New attention
 notifications consult the current parent; already-admitted mail is not rerouted.
 

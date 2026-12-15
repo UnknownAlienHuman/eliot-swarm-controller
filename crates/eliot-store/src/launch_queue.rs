@@ -61,7 +61,7 @@ fn retained<T: serde::de::DeserializeOwned>(
         }
         return Ok(Some(decode(&result)?));
     }
-    if command_binding(conn, id)?.is_some() || digest_id_bound(conn, id)? {
+    if command_binding(conn, id)?.is_some() {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "mutation id is bound to another write",

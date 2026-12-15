@@ -619,22 +619,7 @@ impl Store {
             ),
             (
                 37,
-                "CREATE TABLE completion_digests (
-                     id TEXT PRIMARY KEY,
-                     parent INTEGER NOT NULL REFERENCES agents(id),
-                     mode TEXT NOT NULL CHECK(mode IN ('all', 'any')),
-                     commands TEXT NOT NULL,
-                     turns TEXT NOT NULL,
-                     requester TEXT NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     delivered_mail_id TEXT,
-                     delivered_at INTEGER,
-                     payload_digest BLOB NOT NULL,
-                     hidden TEXT NOT NULL
-                 );
-                 CREATE INDEX completion_digests_pending
-                     ON completion_digests(delivered_at, created_at);
-                 INSERT INTO schema_migrations(version) VALUES (37);",
+                "INSERT INTO schema_migrations(version) VALUES (37);",
             ),
             (
                 38,

@@ -452,11 +452,6 @@ impl Store {
                 "definition edit id is already bound to a command",
             ));
         }
-        ensure_no_digest_id(
-            &tx,
-            id,
-            "definition edit id is already bound to a completion digest",
-        )?;
         if let Some((principal, prior_method, prior_digest, revision)) = write_binding(&tx, id)? {
             if principal != "owner" || prior_method != method || prior_digest != digest {
                 return Err(Error::new(
@@ -742,9 +737,7 @@ fn qualification_request(
             result.as_deref().map(parse_definition).transpose()?,
         )));
     }
-    if command_binding(conn, &request.id)?.is_some()
-        || digest_id_bound(conn, &request.id)?
-        || write_binding(conn, &request.id)?.is_some()
+    if command_binding(conn, &request.id)?.is_some() || write_binding(conn, &request.id)?.is_some()
     {
         return Err(conflict());
     }

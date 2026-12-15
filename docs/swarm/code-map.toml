@@ -1075,7 +1075,6 @@ edits = [
   { stage = 3, what = "Register Task business, scoped manager and Owner controls alongside Task reads. Keep Owner-inbox compatibility and establish effect fences in admission.", refs = ["crates/eliot-core/src/api/discovery.rs:403", "crates/eliot-core/src/api/discovery.rs:433", "crates/eliot-core/src/api/discovery.rs:701", "crates/eliot-core/src/api/discovery.rs:794"] },
   { stage = 7, what = "Wire the Fluent 24h/7d autonomy read to committed outcomes, holds and coverage through the existing bounded report.", refs = ["crates/eliot-core/src/api/discovery.rs:590"], symbols = ["crate::api::AutonomyRequest", "crate::api::AutonomyResponse"] },
   { stage = 7, what = "Keep exact ref/OID checkpoint reads and guarded restore available until the Stage 12 turn-history replacement. Keep the current wire types with their API.", refs = ["crates/eliot-core/src/api/discovery.rs:1019-1020", "crates/eliot-core/src/api/discovery.rs:407", "crates/eliot-core/src/api/discovery.rs:410", "crates/eliot-core/src/api/discovery.rs:464"], symbols = ["crate::api::CheckpointGetRequest", "crate::api::CheckpointGetResponse", "crate::api::CheckpointListRequest", "crate::api::CheckpointListResponse", "crate::api::CheckpointRestoreRequest", "crate::api::CheckpointRestoreResponse", "super::CheckpointGetRequest", "super::CheckpointGetResponse", "super::CheckpointListRequest", "super::CheckpointListResponse"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-core/src/api/discovery.rs:711"], symbols = ["crate::api::SwarmDigestRequest", "crate::api::SwarmDigestResponse"] },
   { stage = 7, what = "Read pending Tasks, Holds and Gates from committed state and use explicit Gate decisions and owner Envelope acknowledgments.", refs = ["crates/eliot-core/src/api/discovery.rs:404", "crates/eliot-core/src/api/discovery.rs:461", "crates/eliot-core/src/api/discovery.rs:467", "crates/eliot-core/src/api/discovery.rs:470"], symbols = ["crate::api::OwnerBulkDecideRequest", "crate::api::OwnerBulkDecideResponse", "crate::api::OwnerDecideRequest", "crate::api::OwnerDecideResponse", "crate::api::OwnerInboxRequest", "crate::api::OwnerInboxResponse"] },
   { stage = 7, what = "Keep the explicit Project note on the ordinary Agent recipient path. Task child outcomes use parent Events and Envelopes.", refs = ["crates/eliot-core/src/api/discovery.rs:744"], symbols = ["crate::api::ProjectBroadcastRequest", "crate::api::ProjectBroadcastResponse"] },
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits. Use committed Task state for Task waits.", refs = ["crates/eliot-core/src/api/discovery.rs:708"], symbols = ["crate::api::SwarmWaitRequest", "crate::api::SwarmWaitResponse"] },
@@ -1335,14 +1334,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/digests.rs"
-fate = "rewrite"
-stage = 7
-target = "task-controller.md"
-why = "Move Task child outcomes to committed parent Events and Envelopes. Keep exact ordinary Agent child-run, wait and delivery receipts."
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
 src = "checked"
-edits = [
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-core/src/api/digests.rs:19", "crates/eliot-core/src/api/digests.rs:214", "crates/eliot-core/src/api/digests.rs:225", "crates/eliot-core/src/api/digests.rs:240-241", "crates/eliot-core/src/api/digests.rs:333-334"], symbols = ["WaitEntryResult::is_terminal", "WaitEntryResult::succeeded", "WaitEntryResult::validate", "super::MAX_WAIT_FACTS_FRAME_BYTES", "super::waits::MAX_SWARM_WAIT_TARGETS", "super::waits::WaitEntryResult", "super::waits::WaitEntryResult::is_terminal", "super::waits::WaitTurnRef", "super::waits::all_wait_mode"] },
-]
 
 [[entry]]
 path = "crates/eliot-core/src/api/git.rs"
@@ -2055,7 +2050,6 @@ edits = [
   { stage = 4, what = "Supervise the per-repository integrator and rebuild it from committed Step/Task records before dispatch on boot; reuse the existing startup integration-custody reconciliation, preserving legacy work until drained.", refs = ["crates/eliot-daemon/src/daemon.rs:588", "crates/eliot-daemon/src/router/command/task_execution.rs:53", "crates/eliot-daemon/src/router/command_verbs.rs:95"], symbols = ["reconcile_git_integrations"] },
   { stage = 6, what = "Adopt exact Runtime identity before dispatch. Detach on ordinary restart and keep explicit stop or planned upgrade drain. Ingest confirmed offline service-failure evidence once on recovery.", refs = ["crates/eliot-daemon/src/daemon.rs:412", "crates/eliot-daemon/src/daemon.rs:557", "crates/eliot-daemon/src/daemon.rs:577"] },
   { stage = 7, what = "Read the Stage 6 restart reporter Envelope from the current owner projection when available.", refs = ["crates/eliot-daemon/src/daemon.rs:1519"], symbols = ["Router::report_daemon_attention"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/daemon.rs:921"], symbols = ["crate::router::run_completion_digest"] },
   { stage = 7, what = "Keep ordinary Agent attention supervision when retiring growth. Task Stop and Hold facts come from the Task controller.", refs = ["crates/eliot-daemon/src/daemon.rs:805"], symbols = ["crate::router::run_attention"] },
   { stage = 12, what = "при подключении структурных ACP quota-событий удалить retired_text_quota_holds capability, clear_retired_text_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" },
   { stage = 12, what = "Remove startup replay of legacy turn resets only after shared Store, runtime journal and Git reconciliation owns dispatch recovery.", refs = ["crates/eliot-daemon/src/daemon.rs:615"], symbols = ["Router::recover_checkpoint_restores"] },
@@ -2682,7 +2676,6 @@ edits = [
   { stage = 12, what = "Move folder timer arbitration to the trigger checkpoint and ordinary admission. Preserve the admitted folder brief and frozen check requirements.", refs = ["crates/eliot-daemon/src/router.rs:5253", "crates/eliot-daemon/src/router.rs:5263", "crates/eliot-daemon/src/router.rs:5666"] },
   { stage = 9, what = "Measure command admission from daemon ingress through the Store commit. Preserve exact command readback, writer health and post-COMMIT publication if admission moves.", refs = ["crates/eliot-daemon/src/router.rs:2247", "crates/eliot-daemon/src/router.rs:2250", "crates/eliot-daemon/src/router.rs:2254", "crates/eliot-daemon/src/router.rs:2265", "crates/eliot-daemon/src/router.rs:2315", "crates/eliot-daemon/src/router.rs:2375"], symbols = ["RouterInner", "Router::new", "rpc_agent_archive", "task_fact", "handle_authorized", "request_force", "force_owned_processes", "recover_workspaces", "recover_accepted_commands", "recover_restart_agents", "wait_restart_resume_workers", "prepare_restart_resume", "report_restart_resume_blocked", "mark_admission_preflight", "submit_decoded", "replay_command_submission", "submit_git_integrate", "retained_git_integrate_submit", "prepare_git_integrate_submission", "submit_git_fetch", "submit_attention_event", "retained_git_fetch_submit", "issue_run_credential", "prepare_git_fetch_submission", "load_git_publish_facts", "project_rule_target_snapshot", "verify_project_rule_submission_target_generation", "authorize_submission_scope", "prepare_submission_with_routing", "verify_native_control_target", "check_safe_point_steer_target", "hydrate_retained_launch", "hydrate_retained_attach", "hydrate_detach_generation", "freeze_launch_admission", "freeze_project_command_guards", "freeze_launch_profile", "provider_holds", "provider_clear_hold", "project_get", "project_list", "workspace_list", "rule_get", "timer_get", "initialize_rules", "reconcile_configured_projects", "rule_processing", "settle_rule_backlog", "get_rule_timer", "list_due_rule_timers", "replay_rule_timer_slot", "commit_rule_timer_slot", "rule_high_water", "read_rule_events", "replay_rule_event_action", "advance_rule_cursor", "recover_rule_children", "command_get", "observe_heavy", "harness_doctor", "agent_history", "retained_observe_subject_page", "agent_get", "session_usage", "advisory_agent_readbacks", "agent_processes", "agent_git", "agent_edits", "agent_stats", "usage_summary", "agent_list", "agent_result", "turn_get", "readable_var_scopes", "events_bounds", "wait_snapshot", "read_filtered", "shutdown", "restart_status", "restart_shutdown", "expire_restart_lease", "admit_script_output", "prepare_script_output", "Router::settle", "settle_stop_with_proof", "forget_token_if_revoked", "note_unknown_if_uncertain", "clear_terminal_unknown_cache", "mask_unknown_turns"] },
   { stage = 1, what = "Generate the dispatcher match from Core METHODS and check the registered handler request and response types during compilation.", symbols = ["dispatch_rpc"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router.rs:20", "crates/eliot-daemon/src/router.rs:77"], symbols = ["crate::router::digests", "digests::run_completion_digest"] },
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits. Use committed Task state for Task waits.", refs = ["crates/eliot-daemon/src/router.rs:110-111", "crates/eliot-daemon/src/router.rs:7165", "crates/eliot-daemon/src/router.rs:7167", "crates/eliot-daemon/src/router.rs:7240", "crates/eliot-daemon/src/router.rs:7246-7247", "crates/eliot-daemon/src/router.rs:7579", "crates/eliot-daemon/src/router.rs:7598", "crates/eliot-daemon/src/router.rs:7610", "crates/eliot-daemon/src/router.rs:7613", "crates/eliot-daemon/src/router.rs:7621", "crates/eliot-daemon/src/router.rs:93"], symbols = ["WaitEntryResult::with_final_text", "eliot_core::api::MAX_SWARM_WAIT_MS", "eliot_core::api::MAX_SWARM_WAIT_TARGETS", "eliot_core::api::MAX_WAIT_FINAL_TEXT_BYTES", "eliot_core::api::MAX_WAIT_FRAME_BYTES", "eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitResponse", "eliot_core::api::WaitEntryResult", "eliot_core::api::WaitEntryResult::is_terminal", "eliot_core::api::WaitEntryResult::new"] },
   { stage = 7, what = "Extract Task Stop evidence into the Task detector/controller and publish held reasons through durable owner Envelopes.", refs = ["crates/eliot-daemon/src/router.rs:2", "crates/eliot-daemon/src/router.rs:5831", "crates/eliot-daemon/src/router.rs:73"], symbols = ["attention::run_attention", "crate::router::attention", "crate::router::attention::attention_thresholds"] },
   { stage = 7, what = "Commit owner Envelopes with the held or failure Event and dispatch optional wake channels after Store commit.", refs = ["crates/eliot-daemon/src/router.rs:1814"], symbols = ["crate::router::attention::delivery::report_daemon_attention"] },
@@ -3013,16 +3006,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/child_run.rs"
-fate = "rewrite"
-stage = 7
-target = "task-controller.md"
-why = "Move Task child outcomes to committed parent Events and Envelopes. Keep exact ordinary Agent child-run, wait and delivery receipts."
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
 src = "checked"
-edits = [
-  { stage = 9, what = "Use committed child-run records and submit completion wakes through the writer.", refs = ["crates/eliot-daemon/src/router/child_run.rs:151", "crates/eliot-daemon/src/router/child_run.rs:336-337", "crates/eliot-daemon/src/router/child_run.rs:421"], symbols = ["load_child_run_commands", "child_run_completion_wake", "child_run_facts"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router/child_run.rs:333", "crates/eliot-daemon/src/router/child_run.rs:357"], symbols = ["crate::router::digests::swarm_digest", "eliot_store::child_run_digest_id"] },
-  { stage = 12, what = "Remove result-read-driven Agent retirement and let the operations retention policy govern retained records.", refs = ["crates/eliot-daemon/src/router/child_run.rs:320"], symbols = ["note_child_result_read"] },
-]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/cleanup.rs"
@@ -3223,8 +3210,7 @@ take = "адресная почта и общие переменные пере�
 why = "reuse-map: coordination переписать; почта отменена"
 src = "checked"
 edits = [
-  { stage = 9, what = "Submit mail, variable and completion mutations through the writer and use committed snapshots for reads.", refs = ["crates/eliot-daemon/src/router/coordination.rs:101", "crates/eliot-daemon/src/router/coordination.rs:164", "crates/eliot-daemon/src/router/coordination.rs:216", "crates/eliot-daemon/src/router/coordination.rs:241", "crates/eliot-daemon/src/router/coordination.rs:271", "crates/eliot-daemon/src/router/coordination.rs:375", "crates/eliot-daemon/src/router/coordination.rs:398", "crates/eliot-daemon/src/router/coordination.rs:463", "crates/eliot-daemon/src/router/coordination.rs:529", "crates/eliot-daemon/src/router/coordination.rs:562", "crates/eliot-daemon/src/router/coordination.rs:645"], symbols = ["mail_send_from", "mail_inbox", "mail_read", "mail_ack", "var_set", "var_list", "var_get", "offer_notice", "resume_completion_parent", "idle_event_can_reoffer_mail", "run_mail_reoffer"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router/coordination.rs:537"], symbols = ["Store::closed_completion_parent_eligible"] },
+  { stage = 9, what = "Submit mail and variable mutations through the writer and use committed snapshots for reads.", refs = ["crates/eliot-daemon/src/router/coordination.rs:101", "crates/eliot-daemon/src/router/coordination.rs:164", "crates/eliot-daemon/src/router/coordination.rs:216", "crates/eliot-daemon/src/router/coordination.rs:241", "crates/eliot-daemon/src/router/coordination.rs:271", "crates/eliot-daemon/src/router/coordination.rs:375", "crates/eliot-daemon/src/router/coordination.rs:398", "crates/eliot-daemon/src/router/coordination.rs:463", "crates/eliot-daemon/src/router/coordination.rs:529", "crates/eliot-daemon/src/router/coordination.rs:562", "crates/eliot-daemon/src/router/coordination.rs:645"], symbols = ["mail_send_from", "mail_inbox", "mail_read", "mail_ack", "var_set", "var_list", "var_get", "offer_notice", "resume_completion_parent", "idle_event_can_reoffer_mail", "run_mail_reoffer"] },
 ]
 
 [[entry]]
@@ -3244,15 +3230,10 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/digests.rs"
-fate = "rewrite"
-stage = 7
-target = "task-controller.md"
-why = "Move Task child outcomes to committed parent Events and Envelopes. Keep exact ordinary Agent child-run, wait and delivery receipts."
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
 src = "checked"
-edits = [
-  { stage = 3, what = "Feed aggregate parent progress from committed child outcomes even when a digest delivery is delayed. Keep the existing digest worker for Agent callers through their migration.", refs = ["crates/eliot-daemon/src/router/digests.rs:248", "crates/eliot-daemon/src/router/digests.rs:342", "crates/eliot-daemon/src/router/digests.rs:403", "crates/eliot-daemon/src/router/digests.rs:466"], symbols = ["deliver_digest", "poll_completion_digests_once", "run_completion_digest"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router/digests.rs:109", "crates/eliot-daemon/src/router/digests.rs:122", "crates/eliot-daemon/src/router/digests.rs:161", "crates/eliot-daemon/src/router/digests.rs:17", "crates/eliot-daemon/src/router/digests.rs:187", "crates/eliot-daemon/src/router/digests.rs:194", "crates/eliot-daemon/src/router/digests.rs:196", "crates/eliot-daemon/src/router/digests.rs:198", "crates/eliot-daemon/src/router/digests.rs:21", "crates/eliot-daemon/src/router/digests.rs:249-250", "crates/eliot-daemon/src/router/digests.rs:25", "crates/eliot-daemon/src/router/digests.rs:278", "crates/eliot-daemon/src/router/digests.rs:289", "crates/eliot-daemon/src/router/digests.rs:302", "crates/eliot-daemon/src/router/digests.rs:317", "crates/eliot-daemon/src/router/digests.rs:326", "crates/eliot-daemon/src/router/digests.rs:351", "crates/eliot-daemon/src/router/digests.rs:366", "crates/eliot-daemon/src/router/digests.rs:413", "crates/eliot-daemon/src/router/digests.rs:422", "crates/eliot-daemon/src/router/digests.rs:430", "crates/eliot-daemon/src/router/digests.rs:67", "crates/eliot-daemon/src/router/digests.rs:80", "crates/eliot-daemon/src/router/digests.rs:83"], symbols = ["Store::completion_restart_input", "Store::digest_register", "Store::get_completion_digest", "Store::pending_completion_digests_after", "Store::pending_completion_digests_page", "SwarmDigestRequest::validate", "SwarmDigestRequest::validate_response", "SwarmDigestResponse::validate", "eliot_core::api::SwarmDigestRequest", "eliot_core::api::SwarmDigestResponse", "eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitRequest::new", "eliot_core::api::WaitEntryResult", "eliot_core::api::WaitTurnRef::new", "eliot_core::api::digest_mode_completed", "eliot_core::api::digest_text", "eliot_core::api::digest_thread", "eliot_store::DigestRow", "eliot_store::child_run_digest_id"] },
-]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/discovery.rs"
@@ -3516,7 +3497,7 @@ path = "crates/eliot-daemon/src/monitor/wakes.rs"
 fate = "keep"
 stage = 6
 target = "daemon.md"
-take = "Observe exact pinned background process identities and coalesce workspace and process changes for Agent wake discovery."
+take = "Observe exact pinned background process identities and coalesce process changes for background wakes."
 why = "Monitoring owns ephemeral native observations. Store owns durable registrations and the router rechecks the exact condition."
 src = "checked"
 
@@ -3835,13 +3816,9 @@ path = "crates/eliot-daemon/src/router/wake.rs"
 fate = "keep"
 stage = 8
 target = "operations.md"
-take = "Preserve explicit and completion wakes and their original receipts."
-why = "Ordinary Agent wake admission and exact delivery remain in wake.rs:33 and :304."
+take = "Read due background-process wakes and dispatch per Agent with retries."
+why = "Process observations and the next Store deadline drive automatic wake delivery."
 src = "checked"
-edits = [
-  { stage = 9, what = "Use the writer for wake admission, delivery and settlement, with committed reads for wake conditions.", refs = ["crates/eliot-daemon/src/router/wake.rs:54", "crates/eliot-daemon/src/router/wake.rs:72-73", "crates/eliot-daemon/src/router/wake.rs:84-85", "crates/eliot-daemon/src/router/wake.rs:95", "crates/eliot-daemon/src/router/wake.rs:105", "crates/eliot-daemon/src/router/wake.rs:116", "crates/eliot-daemon/src/router/wake.rs:126", "crates/eliot-daemon/src/router/wake.rs:135", "crates/eliot-daemon/src/router/wake.rs:161", "crates/eliot-daemon/src/router/wake.rs:172", "crates/eliot-daemon/src/router/wake.rs:199", "crates/eliot-daemon/src/router/wake.rs:218-219", "crates/eliot-daemon/src/router/wake.rs:263", "crates/eliot-daemon/src/router/wake.rs:306", "crates/eliot-daemon/src/router/wake.rs:309", "crates/eliot-daemon/src/router/wake.rs:322", "crates/eliot-daemon/src/router/wake.rs:330", "crates/eliot-daemon/src/router/wake.rs:337", "crates/eliot-daemon/src/router/wake.rs:347", "crates/eliot-daemon/src/router/wake.rs:361", "crates/eliot-daemon/src/router/wake.rs:379", "crates/eliot-daemon/src/router/wake.rs:388", "crates/eliot-daemon/src/router/wake.rs:415-416", "crates/eliot-daemon/src/router/wake.rs:435", "crates/eliot-daemon/src/router/wake.rs:477-478"], symbols = ["agent_wake", "agent_wake_page", "process_agent_wake", "agent_wake_condition_fact", "child_completion_fact", "process_agent_wake_delivery", "record_wake_delivery_state", "prune_agent_wakes"] },
-  { stage = 7, what = "Keep exact-turn readback for existing Agent wakes through the shared receipt path until the Stage 8 wake migration.", refs = ["crates/eliot-daemon/src/router/wake.rs:11", "crates/eliot-daemon/src/router/wake.rs:258", "crates/eliot-daemon/src/router/wake.rs:261", "crates/eliot-daemon/src/router/wake.rs:9"], symbols = ["eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitRequest::new", "eliot_core::api::WaitTurnRef"] },
-]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/work_truth.rs"
@@ -4445,7 +4422,7 @@ src = "checked"
 edits = [
   { stage = 12, what = "P7a3: the existing successful delete transaction releases only the matching settled checkout, Agent and generation; preserve unmatched old keys, active/unknown fences and successor lineage.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:569-587", "crates/eliot-store/src/switch.rs:57-86"], symbols = ["release_deleted_checkout_owners_tx", "finish_agent_delete"] },
   { stage = 6, what = "Keep the archive blocker and its native-child state owner. Consider replayed terminal facts only after the existing source transaction commits.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:181"] },
-  { stage = 7, what = "Preserve already-admitted ordinary Agent mail and digest receipts through cutover. Drain Task-owned notifications before retiring the legacy rows in favor of parent Events and Envelopes.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:1100", "crates/eliot-store/src/agent_lifecycle.rs:1102"] },
+  { stage = 7, what = "Preserve already-admitted ordinary Agent mail receipts through cutover. Drain Task-owned notifications before retiring the legacy rows in favor of parent Events and Envelopes.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:1100", "crates/eliot-store/src/agent_lifecycle.rs:1102"] },
 ]
 
 [[entry]]
@@ -4733,20 +4710,14 @@ edits = [
   { stage = 12, what = "Commit daemon panic and restart-exhaustion Envelopes under separate incident subjects using the existing owner mailbox transaction.", refs = ["crates/eliot-store/src/coordination.rs:429", "crates/eliot-store/src/coordination.rs:438", "crates/eliot-store/src/coordination.rs:451"], symbols = ["record_daemon_incident"] },
   { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:59"], symbols = ["sync_owner_wait_tx"] },
   { stage = 3, what = "Extract stable recipient/delivery reservation, cooldown and terminal settlement patterns for owner Envelopes. Existing mail notice rows continue serving retained Agent recipients.", refs = ["crates/eliot-store/src/coordination.rs:978", "crates/eliot-store/src/coordination.rs:994", "crates/eliot-store/src/coordination.rs:1027", "crates/eliot-store/src/coordination.rs:1090", "crates/eliot-store/src/coordination.rs:2301"], symbols = ["notice_claim", "notice_release", "due_mail_notice_recipients", "settle_notice_terminal_tx"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-store/src/coordination.rs:1132"], symbols = ["super::digests::CLOSED_COMPLETION_PARENT"] },
 ]
 
 [[entry]]
 path = "crates/eliot-store/src/digests.rs"
-fate = "rewrite"
-stage = 7
-target = "task-controller.md"
-why = "Move Task child outcomes to committed parent Events and Envelopes. Keep exact ordinary Agent child-run, wait and delivery receipts."
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
 src = "checked"
-edits = [
-  { stage = 3, what = "Resolve the aggregate parent of a terminal child from committed Task membership. Retain exact completion digest registration and delivery for Agent callers.", refs = ["crates/eliot-store/src/digests.rs:218", "crates/eliot-store/src/digests.rs:333"], symbols = ["child_run_digest_id", "task_aggregate_parent_for_child", "digest_register"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-store/src/digests.rs:16", "crates/eliot-store/src/digests.rs:428-429"], symbols = ["SwarmDigestRequest::total", "SwarmDigestRequest::validate", "eliot_core::api::SwarmDigestRequest"] },
-]
 
 [[entry]]
 path = "crates/eliot-store/src/dispatch.rs"
@@ -4833,11 +4804,11 @@ path = "crates/eliot-store/src/git.rs"
 fate = "rewrite"
 stage = 3
 target = "task-controller.md"
-why = "The Agent attention observer and child-run readback consume these facts; keep their projections while the Task detector records independently verified F/K."
+why = "The Agent attention observer and wait readback consume these facts; keep their projections while the Task detector records independently verified F/K."
 src = "checked"
 take = "Reuse committed Git observation and source identity for detector readback."
 edits = [
-  { stage = 3, what = "Feed Task observations from verified Git state and retain existing Agent/child-run callers; treat a watcher hint or partial read as insufficient.", refs = ["crates/eliot-store/src/git.rs:271", "crates/eliot-store/src/git.rs:298", "crates/eliot-store/src/git.rs:611", "crates/eliot-store/src/git.rs:954"], symbols = ["record_git_observation_inner", "observed_git_commits", "code_progress_state"] },
+  { stage = 3, what = "Feed Task observations from verified Git state and retain existing Agent/wait callers; treat a watcher hint or partial read as insufficient.", refs = ["crates/eliot-store/src/git.rs:271", "crates/eliot-store/src/git.rs:298", "crates/eliot-store/src/git.rs:611", "crates/eliot-store/src/git.rs:954"], symbols = ["record_git_observation_inner", "observed_git_commits", "code_progress_state"] },
 ]
 
 [[entry]]
@@ -4983,7 +4954,6 @@ edits = [
   { stage = 3, what = "Retire repeat-alert exports after the detector and retained owner inbox consumers migrate; keep assignment readers until pre-switch Agents drain.", refs = ["crates/eliot-store/src/lib.rs:323", "crates/eliot-store/src/lib.rs:356", "crates/eliot-store/src/lib.rs:361"], symbols = ["repeat_failure_alerts"] },
   { stage = 4, what = "Re-export the relocated work-in-Git proof types and preserve the command-retention dependency on open integration custody while Step-based Task publication is introduced.", refs = ["crates/eliot-store/src/lib.rs:38", "crates/eliot-store/src/lib.rs:40", "crates/eliot-store/src/lib.rs:357", "crates/eliot-store/src/lib.rs:5279", "crates/eliot-store/src/lib.rs:5290"], symbols = ["IntegrationCustody", "WorkCommitProof", "WorkCommitRequest", "MissingWork"] },
   { stage = 7, what = "Extract Task Stop evidence into the Task detector/controller and publish held reasons through durable owner Envelopes.", refs = ["crates/eliot-store/src/lib.rs:318-319"], symbols = ["attention_lookup::AttentionVersionReader", "crate::attention_lookup"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-store/src/lib.rs:328", "crates/eliot-store/src/lib.rs:63"], symbols = ["crate::digests", "digests::DigestRegisterOutcome", "digests::DigestRow", "digests::DigestTurn", "digests::child_run_digest_id"] },
   { stage = 7, what = "Read pending Tasks, Holds and Gates from committed state and use explicit Gate decisions and owner Envelope acknowledgments.", refs = ["crates/eliot-store/src/lib.rs:366"], symbols = ["crate::owner_inbox"] },
   { stage = 7, what = "Keep the explicit Project note on the ordinary Agent recipient path. Task child outcomes use parent Events and Envelopes.", refs = ["crates/eliot-store/src/lib.rs:375"], symbols = ["crate::project_broadcast"] },
   { stage = 7, what = "Remove the native-session growth projection and keep the original usage and process evidence.", refs = ["crates/eliot-store/src/lib.rs:6939", "crates/eliot-store/src/lib.rs:6951"] },
@@ -5199,9 +5169,6 @@ target = "task-controller.md"
 take = "preserve/rewrite local project-manager transfer invariants and their consumers; do not conflate with deferred multi-machine Task transfer"
 why = "Local project-manager transfer preserves the existing Agent lifecycle and switch paths."
 src = "checked"
-edits = [
-  { stage = 7, what = "Preserve project transfer and exact settlement of old completion deliveries when switching Task notifications to parent Events.", refs = ["crates/eliot-store/src/project_transfer.rs:953"], symbols = ["digests::follow_project_transfer"] },
-]
 
 [[entry]]
 path = "crates/eliot-store/src/projection_readers.rs"
@@ -5317,7 +5284,7 @@ path = "crates/eliot-store/src/retention.rs"
 fate = "keep"
 stage = 7
 target = "operations.md"
-take = "keyset-курсоры и обрезка событий как есть; на этапе 7 убрать обрезку digests, mail и orphan attention"
+take = "keyset-курсоры и обрезка событий как есть; на этапе 7 убрать обрезку mail и orphan attention"
 why = "сроки хранения остаются; ветки под удалённые подсистемы уходят"
 src = "reuse-map"
 edits = [
@@ -5330,7 +5297,7 @@ path = "crates/eliot-store/src/retention/"
 fate = "keep"
 stage = 7
 target = "operations.md"
-take = "preview прогноза обрезки; на этапе 7 убрать строки для digests и mail"
+take = "preview прогноза обрезки; на этапе 7 убрать строки для mail"
 why = "прогноз обрезки остаётся; строки удаляемых подсистем уходят"
 src = "checked"
 edits = [
@@ -5451,7 +5418,6 @@ edits = [
   { stage = 4, what = "Add the journal's Stage 4 schema and lookups from the existing Store migration owner. Bind queue ordering to Task.queue_ticket, preserve legacy command custody rows and keep process/retention reconciliation references valid.", refs = ["crates/eliot-store/src/schema.rs:2191", "crates/eliot-store/src/schema.rs:2203", "crates/eliot-store/src/schema.rs:2978", "crates/eliot-store/src/schema.rs:2987", "crates/eliot-store/src/schema.rs:3133", "crates/eliot-store/src/lib.rs:5279", "crates/eliot-store/src/retention.rs:1115"], symbols = ["TASK_DEFINITIONS_VERSION"] },
   { stage = 6, what = "Migrate existing Task runtime intents and source receipts into the shared Runtime identity and replay model before enabling live adoption. Preserve original scope, credential digests, batch receipts and pending recovery.", refs = ["crates/eliot-store/src/schema.rs:3084-3099", "crates/eliot-store/src/schema.rs:3148-3171"] },
   { stage = 7, what = "Retain autonomy source history and coverage for the on-demand view.", refs = ["crates/eliot-store/src/schema.rs:2337", "crates/eliot-store/src/schema.rs:2914", "crates/eliot-store/src/schema.rs:3034", "crates/eliot-store/src/schema.rs:374"], symbols = ["autonomy::INDEXES", "autonomy::OUTCOME_INDEXES", "autonomy::PROVIDER_HOLD_AGE_INDEX", "autonomy::SHELL_COVERING_INDEX"] },
-  { stage = 7, what = "Retire Task-only delivery paths after exact readback. Keep historical upgrade DDL and ordinary Agent delivery.", refs = ["crates/eliot-store/src/schema.rs:1089", "crates/eliot-store/src/schema.rs:111", "crates/eliot-store/src/schema.rs:1309", "crates/eliot-store/src/schema.rs:1323", "crates/eliot-store/src/schema.rs:1688", "crates/eliot-store/src/schema.rs:2039", "crates/eliot-store/src/schema.rs:2949", "crates/eliot-store/src/schema.rs:2960", "crates/eliot-store/src/schema.rs:2968", "crates/eliot-store/src/schema.rs:326-328", "crates/eliot-store/src/schema.rs:330", "crates/eliot-store/src/schema.rs:87"], symbols = ["crate::digests::Store"] },
   { stage = 5, what = "Preserve legacy obligations and evidence while filling out bounded Task CheckRun evidence and CI bindings.", refs = ["crates/eliot-store/src/schema.rs:2988", "crates/eliot-store/src/schema.rs:3445"] },
 ]
 
@@ -5614,15 +5580,10 @@ src = "inventory"
 
 [[entry]]
 path = "crates/eliot-store/src/wakes.rs"
-fate = "keep"
-stage = 8
-target = "hooks.md"
-why = "Ordinary Agent wake participants and retained receipts are paired with router/wake.rs:33 and :304."
-take = "Keep generation fencing and exact wake admission and settlement."
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
 src = "checked"
-edits = [
-  { stage = 12, what = "Keep exact Run wake admission receipts and refuse fresh Run wakes.", symbols = ["agent_wake_arm"] },
-]
 
 [[entry]]
 path = "crates/eliot-store/src/work_truth.rs"
@@ -6792,7 +6753,6 @@ edits = [
   { stage = 12, what = "mod rule_edit (api.rs:56), mod rules (api.rs:57), mod script_edit (api.rs:58), mod scripts (api.rs:59), mod timers (api.rs:67) и pub use timers (api.rs:286) убираются на этапе 12 вместе с файлами" },
   { stage = 7, what = "Wire the Fluent 24h/7d autonomy read to committed outcomes, holds and coverage through the existing bounded report.", refs = ["crates/eliot-core/src/api.rs:8-9"], symbols = ["crate::api::autonomy"] },
   { stage = 7, what = "Keep exact ref/OID checkpoint reads and guarded restore available until the Stage 12 turn-history replacement. Keep the current wire types with their API.", refs = ["crates/eliot-core/src/api.rs:10", "crates/eliot-core/src/api.rs:13"], symbols = ["crate::api::checkpoint"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-core/src/api.rs:143-145", "crates/eliot-core/src/api.rs:22"], symbols = ["crate::api::digests", "digests::DIGEST_THREAD_PREFIX", "digests::SwarmDigestRequest", "digests::SwarmDigestResponse", "digests::digest_mode_completed", "digests::digest_text", "digests::digest_thread", "digests::fair_excerpt_cap"] },
   { stage = 7, what = "Read pending Tasks, Holds and Gates from committed state and use explicit Gate decisions and owner Envelope acknowledgments.", refs = ["crates/eliot-core/src/api.rs:45", "crates/eliot-core/src/api.rs:48"], symbols = ["crate::api::owner_inbox"] },
   { stage = 7, what = "Keep the explicit Project note on the ordinary Agent recipient path. Task child outcomes use parent Events and Envelopes.", refs = ["crates/eliot-core/src/api.rs:588-589"], symbols = ["crate::api::project_broadcast"] },
   { stage = 12, what = "Move live Rule-file callers to versioned configuration read/edit with expected revision and immutable trigger definitions before retiring Rule CRUD.", refs = ["crates/eliot-core/src/api.rs:60", "crates/eliot-core/src/api.rs:271"], symbols = ["rule_edit", "rule_edit::MAX_RULE_FILE_BYTES", "rule_edit::MAX_RULE_PATH_BYTES", "rule_edit::RULE_REVISION_HEX_LEN", "rule_edit::RuleDeleteRequest", "rule_edit::RuleDeleteResponse", "rule_edit::RuleReadRequest", "rule_edit::RuleReadResponse", "rule_edit::RuleSaveRequest", "rule_edit::RuleSaveResponse"] },
@@ -6823,22 +6783,18 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-core/src/api/child_run.rs"
-fate = "keep"
-stage = 0
-target = "core.md"
-take = "DTO API без изменений; подсистемы, которые уходят, перечислены отдельными записями"
-why = "типы API оставляются, кроме тех, что уходят с подсистемами (reuse-map)"
-src = "reuse-map"
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
+src = "checked"
 
 
 [[entry]]
 path = "crates/eliot-core/src/api/wakes.rs"
-fate = "keep"
-stage = 0
-target = "core.md"
-take = "DTO API без изменений; подсистемы, которые уходят, перечислены отдельными записями"
-why = "типы API оставляются, кроме тех, что уходят с подсистемами (reuse-map)"
-src = "reuse-map"
+fate = "delete"
+stage = 12
+why = "Child command and turn readback stays in swarm.wait. Mail and background-process wakes have their own owners."
+src = "checked"
 
 
 [[entry]]
@@ -6872,7 +6828,6 @@ take = "CLI-грамматика, обработчики и рендеры ос�
 why = "реестр генерирует диспетчер, роли и MCP, но не разбор CLI и UX (cli-mcp.md)"
 src = "reuse-map"
 edits = [
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot/src/cli/agents.rs:1250", "crates/eliot/src/cli/agents.rs:1255", "crates/eliot/src/cli/agents.rs:1460-1462", "crates/eliot/src/cli/agents.rs:1466", "crates/eliot/src/cli/agents.rs:19", "crates/eliot/src/cli/agents.rs:23"], symbols = ["SwarmDigestRequest::validate", "SwarmDigestRequest::validate_response", "eliot_core::api::SwarmDigestRequest", "eliot_core::api::SwarmDigestRequest::new", "eliot_core::api::SwarmDigestResponse"] },
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits. Use committed Task state for Task waits.", refs = ["crates/eliot/src/cli/agents.rs:1389", "crates/eliot/src/cli/agents.rs:1551-1552", "crates/eliot/src/cli/agents.rs:1562", "crates/eliot/src/cli/agents.rs:19", "crates/eliot/src/cli/agents.rs:23"], symbols = ["WaitTurnRef::validate", "eliot_core::api::MAX_SWARM_WAIT_TARGETS", "eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitRequest::new", "eliot_core::api::SwarmWaitResponse", "eliot_core::api::WaitTurnRef", "eliot_core::api::WaitTurnRef::new"] },
   { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity. Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits.", refs = ["crates/eliot/src/cli/agents.rs:1045", "crates/eliot/src/cli/agents.rs:1068", "crates/eliot/src/cli/agents.rs:1124", "crates/eliot/src/cli/agents.rs:1390", "crates/eliot/src/cli/agents.rs:16", "crates/eliot/src/cli/agents.rs:679"], symbols = ["super::waits::WaitClient", "super::waits::WaitClient::Caller", "super::waits::unsettled"] },
 ]

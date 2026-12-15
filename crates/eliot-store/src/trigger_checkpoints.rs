@@ -828,7 +828,6 @@ mod task_completion_cause_tests {
                  digest BLOB,task_id TEXT,receipt TEXT,created_at INTEGER);
              CREATE TABLE commands(id TEXT);
              CREATE TABLE writes(id TEXT);
-             CREATE TABLE completion_digests(id TEXT);
              CREATE TABLE events(seq INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,family TEXT,
                  agent TEXT,generation INTEGER,source TEXT,native_id TEXT,cursor TEXT,
                  payload_digest BLOB,data TEXT,subject TEXT,cause TEXT,task_id TEXT);",

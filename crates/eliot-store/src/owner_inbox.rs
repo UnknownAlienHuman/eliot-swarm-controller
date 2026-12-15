@@ -5,7 +5,7 @@ use eliot_core::api::{
     LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
     SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
-use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
+use eliot_core::liveness::{self, LivenessObject, Mover};
 use eliot_core::{ErrorCode, GitPathStatus};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql, params};
 use serde::Deserialize;
@@ -2899,27 +2899,8 @@ fn project_agents(
                   AND NOT {UNDISPATCHED_SWARM_NOTE_SQL}) ELSE 0 END,
                 CASE WHEN a.state IN ('busy','waiting') AND a.active_turn IS NULL THEN EXISTS(
                   SELECT 1 FROM processes p WHERE p.owner='agent:a'||a.id||'#'||a.generation
-                    AND p.role='plugin' AND p.state='running') ELSE 0 END,
-                aw.expires_at,aw.created_at,json_extract(aw.condition,'$.kind'),
-                json_extract(aw.condition,'$.seconds')
+                    AND p.role='plugin' AND p.state='running') ELSE 0 END
          FROM agents a
-         LEFT JOIN agent_wakes aw INDEXED BY agent_wakes_one_open_per_generation
-            ON aw.agent=a.id AND aw.generation=a.generation
-            AND aw.state IN ('waiting','satisfied','delivery_pending')
-            AND aw.state='waiting' AND EXISTS(
-                SELECT 1 FROM turns wt
-                WHERE wt.agent=aw.agent AND wt.generation=aw.generation AND wt.turn_id=aw.turn_id
-                  AND (
-                    (a.state='idle' AND wt.state='completed'
-                      AND (a.active_turn IS NULL OR a.active_turn=aw.turn_id))
-                    OR (a.state='waiting' AND a.active_turn=aw.turn_id AND wt.state='running'
-                      AND (EXISTS(SELECT 1 FROM processes wp WHERE wp.owner IN (
-                             'agent:a'||a.id||'#'||a.generation,'workspace:a'||a.id||'#'||a.generation)
-                             AND wp.state='running')
-                        OR EXISTS(SELECT 1 FROM source_state ws WHERE ws.agent=a.id
-                             AND ws.generation=a.generation AND ws.state='open' AND ws.health IN ('ok','slow')
-                             AND ws.source NOT IN ('daemon','os','git','workspace_process'))))
-                  ))
          WHERE a.observe_only=0 AND a.archived=0
            AND a.state IN ('created','starting','idle','busy','waiting','unknown')
            AND json_type(a.profile_snapshot, '$._harness_check') IS NULL"
@@ -2941,10 +2922,6 @@ fn project_agents(
                 r.get::<_, bool>(10)?,
                 r.get::<_, bool>(11)?,
                 r.get::<_, bool>(12)?,
-                r.get::<_, Option<i64>>(13)?,
-                r.get::<_, Option<i64>>(14)?,
-                r.get::<_, Option<String>>(15)?,
-                r.get::<_, Option<i64>>(16)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -2963,10 +2940,6 @@ fn project_agents(
             unsettled_turn,
             unsettled_command,
             owned_plugin_running,
-            wake_expires_at,
-            wake_created_at,
-            wake_kind,
-            wake_seconds,
         ) = row.map_err(sql_error!())?;
         let state = crate::parse_enum(&raw_state, "Agent state")?;
         let result = liveness::mover(
@@ -2977,13 +2950,6 @@ fn project_agents(
                 launch_queued: launch_queued
                     || (state == eliot_core::AgentState::Starting && process_running),
                 active_turn: observed_turn && (source_open || process_running),
-                wait_evidence: agent_wait_evidence(
-                    wake_expires_at,
-                    wake_created_at,
-                    wake_kind.as_deref(),
-                    wake_seconds,
-                    now,
-                ),
             },
             now,
         );
@@ -3047,30 +3013,6 @@ fn agent_inbox_revision_seq(
     .map_err(sql_error!())?
     .query_row([agent, generation], |row| row.get(0))
     .map_err(sql_error!())
-}
-
-fn agent_wait_evidence(
-    expires_at: Option<i64>,
-    created_at: Option<i64>,
-    kind: Option<&str>,
-    seconds: Option<i64>,
-    now: i64,
-) -> Option<AgentWaitEvidence> {
-    if expires_at? <= now {
-        return None;
-    }
-    match kind? {
-        "seconds" => {
-            let wait_ms = u64::try_from(seconds?)
-                .ok()?
-                .checked_mul(1_000)
-                .and_then(|millis| i64::try_from(millis).ok())?;
-            let due_at = created_at?.checked_add(wait_ms)?;
-            (due_at > now).then_some(AgentWaitEvidence::Timer)
-        }
-        "file_appears" | "process_exit" | "child_completion" => Some(AgentWaitEvidence::SelfWake),
-        _ => None,
-    }
 }
 
 fn project_launch_intents(
@@ -3515,10 +3457,6 @@ fn tally(stats: &mut SwarmLiveness, result: &Mover) {
         Mover::Asked { .. } => {
             stats.asked += 1;
             return;
-        }
-        Mover::Parked { reason } => {
-            stats.parked += 1;
-            *reason
         }
         Mover::Stuck { reason } => {
             stats.stuck += 1;

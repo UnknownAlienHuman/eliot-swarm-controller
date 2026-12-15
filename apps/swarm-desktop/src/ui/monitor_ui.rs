@@ -838,8 +838,8 @@ impl DesktopApp {
         // The wait classes, on the Waiting chip's tooltip and help text.
         let waits = match &self.monitor.liveness {
             Some(Ok(liveness)) => Some(format!(
-                "Moving {} · Asked {} · Parked {} · Stuck {} · Long {}",
-                liveness.moving, liveness.asked, liveness.parked, liveness.stuck, liveness.long
+                "Moving {} · Asked {} · Stuck {} · Long {}",
+                liveness.moving, liveness.asked, liveness.stuck, liveness.long
             )),
             _ => None,
         };
