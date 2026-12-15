@@ -907,6 +907,21 @@ async fn put_task_events(
         ));
     }
 
+    // The same exact-turn pulse covers attached pre-upgrade publishers.
+    // Never count journal recovery after process exit as live activity.
+    if let Some(state) = source.state.upgrade() {
+        for event in &batch.events {
+            if let Some(turn) = event.data["turn_id"]
+                .as_str()
+                .or_else(|| event.data["boundary_turn_id"].as_str())
+                .filter(|turn| eliot_core::api::valid_preview_id(turn))
+            {
+                state
+                    .monitoring
+                    .note_task_turn_progress(runtime, batch.scope.clone(), turn);
+            }
+        }
+    }
     // Freeze F at the live boundary. The transaction rechecks the turn
     // before using the capture, including after a concurrent scope change.
     let turn_capture = if let Some(turn_id) = batch
@@ -929,7 +944,12 @@ async fn put_task_events(
         None
     };
     let prepared = PreparedTaskSourceBatch::new(runtime, batch, exact_secrets)?;
-    let change = match timeout_at(until, source.store.apply((prepared, turn_capture))).await {
+    let change = match timeout_at(
+        until,
+        commit_task_source(&source.store, prepared, turn_capture),
+    )
+    .await
+    {
         Ok(change) => change,
         Err(_) => Err(Error::new(
             ErrorCode::Busy,
@@ -945,6 +965,17 @@ async fn put_task_events(
     })?;
     source.bus.publish(&change.events);
     batch_ack(change.value, digest)
+}
+
+pub(super) async fn commit_task_source(
+    store: &StoreHandle,
+    prepared: PreparedTaskSourceBatch<'_>,
+    capture: Option<TaskTurnCapture>,
+) -> Result<eliot_store::Change<eliot_core::BatchAck>> {
+    if prepared.progress_only() {
+        return store.read(|reader| reader.task_progress_ack(&prepared));
+    }
+    store.apply((prepared, capture)).await
 }
 
 /// Capture only for the exact admitted turn. Missing or late evidence remains incomplete.

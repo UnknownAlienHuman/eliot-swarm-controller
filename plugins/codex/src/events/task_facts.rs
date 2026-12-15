@@ -37,10 +37,7 @@ pub(crate) struct TaskFactState {
     turn_usage: Option<TurnUsageSnapshots>,
     pub(crate) usage_incomplete: bool,
     pub(crate) terminal: bool,
-    tools: BTreeSet<String>,
 }
-
-const MAX_ACTIVE_TASK_TOOLS: usize = 1_000;
 
 impl TaskFactState {
     pub(crate) fn new(started_at: TaskClock) -> Self {
@@ -49,7 +46,6 @@ impl TaskFactState {
             turn_usage: None,
             usage_incomplete: false,
             terminal: false,
-            tools: BTreeSet::new(),
         }
     }
 }
@@ -106,8 +102,7 @@ pub(crate) fn task_native_fact(
         Ok(Some(event))
     };
 
-    // Codex v2 Turn.startedAt/completedAt are Unix seconds. Item lifecycle
-    // notifications use the distinct *AtMs fields and need no conversion.
+    // Codex v2 Turn.startedAt/completedAt are Unix seconds.
     let turn_at_ms = |seconds: Option<i64>| {
         seconds
             .filter(|seconds| *seconds >= 0)
@@ -212,71 +207,6 @@ pub(crate) fn task_native_fact(
             }
             event("turn.completed", expected_turn, data, completed_at_ms)
         }
-        "item/started" => {
-            let notification: NativeItemStarted = serde_json::from_value(params.clone())
-                .map_err(|_| malformed("Codex Task item/started notification was malformed"))?;
-            if !exact(&notification.thread_id, &notification.turn_id) {
-                return Ok(None);
-            }
-            let Some((item_id, item_type, _)) = tool_item(&notification.item) else {
-                return Ok(None);
-            };
-            if !state.tools.contains(&item_id) {
-                if state.tools.len() >= MAX_ACTIVE_TASK_TOOLS {
-                    return Err(Error::new(
-                        ErrorCode::Busy,
-                        "Too many outstanding native Task tools",
-                    ));
-                }
-                state.tools.insert(item_id.clone());
-            }
-            let mut data = json!({
-                "turn_id": expected_turn,
-                "item_id": item_id.clone(),
-                "tool": item_type,
-            });
-            if let Some(started_at) = notification.started_at_ms {
-                data["native_at_ms"] = json!(started_at);
-            }
-            event("tool.started", &item_id, data, notification.started_at_ms)
-        }
-        "item/completed" => {
-            let notification: NativeItemCompletedNotification =
-                serde_json::from_value(params.clone()).map_err(|_| {
-                    malformed("Codex Task item/completed notification was malformed")
-                })?;
-            if !exact(&notification.thread_id, &notification.turn_id) {
-                return Ok(None);
-            }
-            let raw_item = params
-                .get("item")
-                .cloned()
-                .ok_or_else(|| malformed("Codex Task item/completed omitted its item"))?;
-            let Some((item_id, item_type, native_status)) = tool_item(&raw_item) else {
-                return Ok(None);
-            };
-            state.tools.remove(&item_id);
-            let mut data = json!({
-                "turn_id": expected_turn,
-                "item_id": item_id.clone(),
-                "tool": item_type,
-                "native_at_ms": notification.completed_at_ms,
-            });
-            if let Some(status) = native_status {
-                data["status"] = Value::String(status);
-            }
-            if raw_item.get("type").and_then(Value::as_str) == Some("commandExecution")
-                && let Some(exit_code) = raw_item.get("exitCode").and_then(Value::as_i64)
-            {
-                data["exit_code"] = json!(exit_code);
-            }
-            event(
-                "tool.completed",
-                &item_id,
-                data,
-                Some(notification.completed_at_ms),
-            )
-        }
         "thread/tokenUsage/updated" => {
             let notification: NativeThreadTokenUsageUpdatedNotification =
                 serde_json::from_value(params.clone())
@@ -302,22 +232,7 @@ pub(crate) fn task_native_fact(
                     None,
                 );
             }
-            let mut context = ContextWindowTracker::default();
-            let Some(usage) = session_usage_from_token_usage(
-                &notification.token_usage,
-                None,
-                &mut context,
-                expected_turn,
-            ) else {
-                return Ok(None);
-            };
-            let digest = digest()?;
-            event(
-                "session.usage",
-                &format!("usage-{digest}"),
-                json!({"usage": usage, "boundary_turn_id": expected_turn}),
-                None,
-            )
+            Ok(None)
         }
         "error" => {
             let notification: NativeErrorNotification = serde_json::from_value(params.clone())

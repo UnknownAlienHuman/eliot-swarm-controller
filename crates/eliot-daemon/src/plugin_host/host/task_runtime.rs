@@ -1704,7 +1704,9 @@ impl PluginHost {
                     ));
                 };
                 let prepared = eliot_store::PreparedTaskSourceBatch::new(runtime, batch, &secrets)?;
-                let change = self.state.store.apply((prepared, None)).await?;
+                let change =
+                    super::source_intake::commit_task_source(&self.state.store, prepared, None)
+                        .await?;
                 self.state.bus.publish(&change.events);
                 journal.ack(frame, digest, &change.value).await?;
             }
