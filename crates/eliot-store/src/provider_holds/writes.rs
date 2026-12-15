@@ -1,6 +1,74 @@
 //! Provider Hold, route streak and Task cursor writes.
 use super::*;
 
+fn retired_text_quota_candidates(
+    conn: &Connection,
+    harness: &str,
+) -> Result<Vec<(String, i64, Option<String>)>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT scope, held_since, source FROM provider_holds
+             WHERE kind = 'quota' AND retry_after IS NULL
+               AND state = 'held' AND probe_command IS NULL
+               AND probe_outcome_unknown = 0
+             ORDER BY held_since, scope",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(sql_error!())?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let (scope, held_since, source) = row.map_err(sql_error!())?;
+        if is_retired_text_quota_hold_attribution(
+            conn,
+            harness,
+            &scope,
+            held_since,
+            source.as_deref(),
+        )? {
+            candidates.push((scope, held_since, source));
+        }
+    }
+    Ok(candidates)
+}
+
+fn expired_provider_holds(
+    conn: &Connection,
+    now: i64,
+    limit: usize,
+) -> Result<Vec<(String, String, i64)>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT scope, kind, retry_after FROM provider_holds
+             WHERE state = 'held' AND kind IN ('rate_limit','quota','outage')
+               AND task_probe_op IS NULL AND probe_outcome_unknown=0
+               AND (mapped_scope IS NOT NULL OR NOT (
+                  scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0
+               ))
+               AND retry_after IS NOT NULL AND retry_after <= ?1
+             ORDER BY retry_after, scope LIMIT ?2",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map(params![now, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())
+}
+
 pub(super) const INCREMENT_ROUTE_STREAK: &str =
     "INSERT INTO provider_route_streaks(scope,failed_turns) VALUES (?1,1)
              ON CONFLICT(scope) DO UPDATE SET failed_turns=MIN(failed_turns+1,?2)
@@ -734,6 +802,16 @@ impl Store {
         result
     }
 
+    pub fn has_retired_text_quota_holds(&self, harness: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(!retired_text_quota_candidates(&self.connection, harness)?.is_empty())
+    }
+
+    pub fn has_expired_provider_holds(&self, now: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(!expired_provider_holds(&self.connection, now, 1)?.is_empty())
+    }
+
     /// Remove stale quota holds from a retired text-warning path. Only an
     /// uninterrupted, attributable hold with no outstanding or unresolved
     /// probe is eligible.
@@ -748,40 +826,10 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let candidates = {
-                let mut statement = tx
-                    .prepare(
-                        "SELECT scope, held_since, source FROM provider_holds
-                         WHERE kind = 'quota' AND retry_after IS NULL
-                           AND state = 'held' AND probe_command IS NULL
-                           AND probe_outcome_unknown = 0
-                         ORDER BY held_since, scope",
-                    )
-                    .map_err(sql_error!())?;
-                let rows = statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    })
-                    .map_err(sql_error!())?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-            };
+            let candidates = retired_text_quota_candidates(&tx, harness)?;
 
             let mut events = Vec::new();
             for (scope, held_since, source) in candidates {
-                if !is_retired_text_quota_hold_attribution(
-                    &tx,
-                    harness,
-                    &scope,
-                    held_since,
-                    source.as_deref(),
-                )? {
-                    continue;
-                }
                 let changed = tx
                     .execute(
                         "DELETE FROM provider_holds
@@ -831,32 +879,7 @@ impl Store {
             if limit == 0 {
                 return Ok(Vec::new());
             }
-            let due = {
-                let mut statement = self
-                    .connection
-                    .prepare(
-                        "SELECT scope, kind, retry_after FROM provider_holds
-                         WHERE state = 'held' AND kind IN ('rate_limit','quota','outage')
-                           AND task_probe_op IS NULL AND probe_outcome_unknown=0
-                           AND (mapped_scope IS NOT NULL OR NOT (
-                              scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0
-                           ))
-                           AND retry_after IS NOT NULL AND retry_after <= ?1
-                         ORDER BY retry_after, scope LIMIT ?2",
-                    )
-                    .map_err(sql_error!())?;
-                let rows = statement
-                    .query_map(params![now, limit as i64], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(sql_error!())?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-            };
+            let due = expired_provider_holds(&self.connection, now, limit)?;
             if due.is_empty() {
                 return Ok(Vec::new());
             }

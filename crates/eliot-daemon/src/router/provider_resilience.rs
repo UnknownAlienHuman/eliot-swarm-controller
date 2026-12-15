@@ -189,7 +189,24 @@ impl Router {
         let now = now_ms();
         // Keep COMMIT and ordered bus publication together, but yield the
         // writer between independent transactions, including each sweep page.
-        {
+        let (expired, unresolved, retired) = self
+            .read_snapshot(move |store| {
+                let mut retired = Vec::new();
+                for (harness, capabilities) in HarnessCapabilities::declarations() {
+                    if capabilities.retired_text_quota_holds
+                        && store.has_retired_text_quota_holds(harness)?
+                    {
+                        retired.push(harness);
+                    }
+                }
+                Ok((
+                    store.has_expired_provider_holds(now)?,
+                    store.has_unresolved_launch_probes()?,
+                    retired,
+                ))
+            })
+            .await?;
+        if expired {
             let mut store = self.inner.store.admission().await;
             let events = store.release_expired_provider_holds(now, 64)?;
             self.publish_locked(&events);
@@ -199,7 +216,7 @@ impl Router {
                 self.signal_launch_wake();
             }
         }
-        {
+        if unresolved {
             let mut store = self.inner.store.admission().await;
             let paused = store.pause_unresolved_launch_probes(now)?;
             self.publish_locked(&paused);
@@ -208,34 +225,37 @@ impl Router {
                 self.signal_progress();
             }
         }
-        for (harness, capabilities) in HarnessCapabilities::declarations() {
-            if capabilities.retired_text_quota_holds {
-                let mut store = self.inner.store.admission().await;
-                let cleared = store.clear_retired_text_quota_holds(harness, now)?;
-                self.publish_locked(&cleared);
-                drop(store);
-                if !cleared.is_empty() {
-                    self.signal_progress();
-                    self.signal_launch_wake();
-                }
-            }
-        }
-        let mut after = None;
-        loop {
+        for harness in retired {
             let mut store = self.inner.store.admission().await;
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Ok(HashMap::new());
-            }
-            let page = store.maintain_task_provider_holds(now, after)?;
-            self.publish_locked(&page.events);
+            let cleared = store.clear_retired_text_quota_holds(harness, now)?;
+            self.publish_locked(&cleared);
             drop(store);
-            if !page.events.is_empty() {
+            if !cleared.is_empty() {
                 self.signal_progress();
                 self.signal_launch_wake();
             }
-            after = page.value;
-            if after.is_none() {
-                break;
+        }
+        if self
+            .read_snapshot(|store| store.task_provider_maintenance_pending())
+            .await?
+        {
+            let mut after = None;
+            loop {
+                let mut store = self.inner.store.admission().await;
+                if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                    return Ok(HashMap::new());
+                }
+                let page = store.maintain_task_provider_holds(now, after)?;
+                self.publish_locked(&page.events);
+                drop(store);
+                if !page.events.is_empty() {
+                    self.signal_progress();
+                    self.signal_launch_wake();
+                }
+                after = page.value;
+                if after.is_none() {
+                    break;
+                }
             }
         }
         let recovery = self
