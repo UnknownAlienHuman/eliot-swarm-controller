@@ -735,10 +735,13 @@ impl Router {
             ));
         }
         if let Err(error) = self.inner.plugin_host.prove_task_start_unsent(scope).await {
-            return if error.code == ErrorCode::ProcessCustodyUnproven {
-                Ok(UnspawnedStart::Unprovable(error))
-            } else {
-                Err(error)
+            return match error.code {
+                ErrorCode::ProcessCustodyUnproven => Ok(UnspawnedStart::Unprovable(error)),
+                // A corrupt journal cannot become proof by retrying the same read.
+                ErrorCode::SourceIntegrity => Ok(UnspawnedStart::Unprovable(
+                    error.with_code(ErrorCode::ProcessCustodyUnproven),
+                )),
+                _ => Err(error),
             };
         }
         let change = self
