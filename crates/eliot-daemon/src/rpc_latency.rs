@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError, watch};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, Semaphore, TryLockError, watch};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -979,6 +979,7 @@ mod writer {
             record_unreplayable_child_gap(producer: (&str, i64), subject: (&str, i64), source: &str, now: i64) -> Result<Vec<Event>>;
             record_write(id: &str, principal: &str, method: &str, semantic_payload: &Value, result: &Value, now: i64) -> Result<WriteAdmission>;
             recover_harness_logins(now: i64, gone: &[AuthConsoleIdentity]) -> Result<Vec<Event>>;
+            record_daemon_restart_failure(incident: ulid::Ulid, wait: &OwnerWait, occurred_at: i64) -> Result<()>;
             recover_writer(now: i64) -> Result<bool>;
             refuse_remote_task_start(scope: &CommandScope, reason: &str, now: i64) -> Result<Change<()>>;
             register_artifact(principal: &str, request: &ArtifactRegisterRequest, path: &str, identity: &str, now: i64) -> Result<ArtifactView>;
@@ -1055,7 +1056,7 @@ mod writer {
                     pub(crate) fn $name(&self, $($arg: $ty,)* $($($rest: $other,)*)?)
                         -> impl Future<Output = eliot_core::Result<$result>>
                     {
-                        let acquire = self.acquire();
+                        let acquire = self.acquire(stringify!($name));
                         async move {
                             let mut guard = acquire.await;
                             guard.writer().$name($($arg,)* $(crate::common::now_ms(), $($rest,)*)?)
@@ -1293,7 +1294,8 @@ mod writer {
         pub(crate) settings: tokio::sync::RwLock<()>,
         readers: Arc<eliot_store::ProjectionReaders>,
         last_write_faulted: AtomicBool,
-        ordinary_waiter: Semaphore,
+        released: Notify,
+        active: Mutex<Option<(Instant, WriterSite)>>,
         owner_gate_waiters: Semaphore,
         holds: Mutex<BTreeMap<WriterSite, WriterHolds>>,
         log_holds: bool,
@@ -1371,6 +1373,10 @@ mod writer {
         }
 
         fn statement(&self) -> eliot_core::Result<WriterLease<'_>> {
+            self.statement_for("Store consistency check")
+        }
+
+        fn statement_for(&self, operation: &'static str) -> eliot_core::Result<WriterLease<'_>> {
             let store = self.store;
             let raw = match store.writer.try_lock() {
                 Ok(raw) => raw,
@@ -1395,7 +1401,7 @@ mod writer {
                     }
                 }
             };
-            Ok(store.guard(raw, self.site))
+            Ok(store.guard(raw, self.site, operation))
         }
 
         fn change<T>(
@@ -1404,7 +1410,7 @@ mod writer {
         ) -> eliot_core::Result<T> {
             // Release the pinned WAL reader before queueing for the mutation.
             self.snapshot.take();
-            let mut lease = self.statement()?;
+            let mut lease = self.statement_for(std::any::type_name_of_val(&apply))?;
             // The policy is fixed before admission and cleared on release.
             lease
                 .writer()
@@ -1483,7 +1489,9 @@ mod writer {
             );
             let hold = self.acquired.elapsed();
             // Keep aggregation and logging outside the writer.
+            *self.store.active.lock_recover() = None;
             drop(self.guard.take());
+            self.store.released.notify_waiters();
             {
                 let mut sites = self.store.holds.lock_recover();
                 let sample = sites.entry((self.method, self.site)).or_default();
@@ -1512,7 +1520,7 @@ mod writer {
             write: W,
         ) -> impl Future<Output = (eliot_core::Result<W::Output>, Duration, Duration)> {
             let queued = Instant::now();
-            let acquire = self.acquire();
+            let acquire = self.acquire(std::any::type_name::<W>());
             async move {
                 let mut guard = acquire.await;
                 let result = write.commit(guard.writer(), crate::common::now_ms());
@@ -1527,7 +1535,11 @@ mod writer {
             &self,
             write: W,
         ) -> Result<eliot_core::Result<W::Output>, TryLockError> {
-            let mut guard = self.guard(self.writer.try_lock()?, Location::caller());
+            let mut guard = self.guard(
+                self.writer.try_lock()?,
+                Location::caller(),
+                std::any::type_name::<W>(),
+            );
             Ok(write.commit(guard.writer(), crate::common::now_ms()))
         }
 
@@ -1538,7 +1550,8 @@ mod writer {
                 last_write_faulted: AtomicBool::new(store.is_write_faulted()),
                 writer: AsyncMutex::new(store),
                 mode_fence: tokio::sync::RwLock::new(()),
-                ordinary_waiter: Semaphore::new(1),
+                released: Notify::new(),
+                active: Mutex::default(),
                 owner_gate_waiters: Semaphore::new(8),
                 holds: Mutex::default(),
                 log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
@@ -1569,28 +1582,34 @@ mod writer {
             }
         }
 
-        /// Diagnostic sample at the last writer release. Admission and dispatch
-        /// always check the Store itself under the lock.
+        pub(crate) fn stalled_writer(&self) -> Option<(Instant, WriterSite)> {
+            (*self.active.lock_recover())
+                .filter(|(start, _)| start.elapsed() >= Duration::from_secs(60))
+        }
+
         pub(crate) fn last_write_faulted(&self) -> bool {
-            self.last_write_faulted.load(Ordering::Acquire)
+            self.last_write_faulted.load(Ordering::Acquire) || self.stalled_writer().is_some()
         }
 
         fn guard<'a>(
             &'a self,
             guard: MutexGuard<'a, Store>,
             site: &'static Location<'static>,
+            operation: &'static str,
         ) -> WriterLease<'a> {
+            let acquired = Instant::now();
+            let method = STORE_TIMING
+                .try_with(|timing| timing.get().method)
+                .ok()
+                .flatten();
+            *self.active.lock_recover() = Some((acquired, (method.unwrap_or(operation), site)));
             WriterLease {
                 _local: std::marker::PhantomData,
                 guard: Some(guard),
                 store: self,
                 site,
-                acquired: Instant::now(),
-                method: STORE_TIMING
-                    .try_with(|timing| timing.get().method)
-                    .ok()
-                    .flatten()
-                    .unwrap_or("background"),
+                acquired,
+                method: method.unwrap_or("background"),
             }
         }
 
@@ -1618,9 +1637,7 @@ mod writer {
             let site = Location::caller();
             async move {
                 let remote = self.prepare_remote().await;
-                let mut admission = self
-                    .prepare_admission(site, Some(&self.ordinary_waiter), true)
-                    .await;
+                let mut admission = self.prepare_admission(site, None, true).await;
                 admission.remote = remote;
                 admission.managers = managers.map(Arc::new);
                 admission
@@ -1649,7 +1666,7 @@ mod writer {
 
         #[track_caller]
         pub(crate) fn group_admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
-            self.prepare_admission(Location::caller(), Some(&self.ordinary_waiter), false)
+            self.prepare_admission(Location::caller(), None, false)
         }
 
         async fn prepare_admission(
@@ -1664,9 +1681,7 @@ mod writer {
                 Some(lane) => Some(lane.acquire().await.expect("Store lane stays open")),
                 None => None,
             };
-            // Preserve the cancellable, ordered wait for an in-flight statement.
-            // Neither the queue position nor the writer crosses the return.
-            drop(self.writer.lock().await);
+            self.wait_for_release().await;
             self.preparation(site, Some(mode), false)
         }
 
@@ -1690,7 +1705,7 @@ mod writer {
         #[track_caller]
         pub(crate) fn try_admission(&self) -> Result<StoreAdmission<'_>, TryLockError> {
             let mode = self.mode_fence.try_read()?;
-            drop(self.writer.try_lock()?);
+            self.probe()?;
             let _ = STORE_TIMING.try_with(|timing| {
                 let mut sample = timing.get();
                 sample.last_acquire = Duration::ZERO;
@@ -1707,22 +1722,42 @@ mod writer {
             let site = Location::caller();
             async move {
                 let mode = self.mode_fence.write().await;
-                drop(self.writer.lock().await);
+                self.wait_for_release().await;
                 (self.preparation(site, None, false), mode)
             }
         }
 
+        // A future inside a stream may not be polled again until its driver
+        // finishes a synchronous statement. Never hand it the mutex (or the
+        // only ordinary queue slot) on wake. Only synchronous callers queue
+        // on the mutex. Register before observing it so release cannot be lost.
+        async fn available(&self) -> MutexGuard<'_, Store> {
+            loop {
+                let released = self.released.notified();
+                if let Ok(guard) = self.writer.try_lock() {
+                    return guard;
+                }
+                released.await;
+            }
+        }
+
+        fn probe(&self) -> Result<(), TryLockError> {
+            drop(self.writer.try_lock()?);
+            self.released.notify_waiters();
+            Ok(())
+        }
+
+        async fn wait_for_release(&self) {
+            drop(self.available().await);
+            self.released.notify_waiters();
+        }
+
         #[track_caller]
-        fn acquire(&self) -> impl Future<Output = WriterLease<'_>> {
+        fn acquire(&self, operation: &'static str) -> impl Future<Output = WriterLease<'_>> {
             let site = Location::caller();
             async move {
                 let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-                let _place = self
-                    .ordinary_waiter
-                    .acquire()
-                    .await
-                    .expect("Store lane stays open");
-                self.guard(self.writer.lock().await, site)
+                self.guard(self.available().await, site, operation)
             }
         }
 

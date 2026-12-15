@@ -242,7 +242,21 @@ async fn run_with_update(
     let startup = crate::platform::windows::acquire_start_removal_event(&path)?;
     let mut removed = repair_startup_data_root(&path)?;
     let data_dir = DataDir::open(&path)?;
-    let daemon_lock = data_dir.acquire_daemon_lock()?;
+    // A watchdog replacement starts just before its predecessor exits.
+    // The original daemon lock remains the only authority to open the Store.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let daemon_lock = loop {
+        match data_dir.acquire_daemon_lock() {
+            Err(error)
+                if error.code == ErrorCode::DaemonAlreadyRunning
+                    && data_dir.path().join(WRITER_STALL).exists()
+                    && Instant::now() < deadline =>
+            {
+                sleep_until(Instant::now() + Duration::from_millis(50)).await;
+            }
+            result => break result?,
+        }
+    };
     #[cfg(windows)]
     drop(startup);
     removed.extend(crate::skill::materialize(data_dir.path())?);
@@ -413,13 +427,154 @@ async fn run_owned(
         attempt.is_some(),
     )
     .await?;
+    let watchdog = watch_writer(data_dir.path(), &runtime)?;
     runtime
         .router
         .report_acl_repairs(&runtime.policy, removed)
         .await;
     let supervision = spawn_workers(data_dir, daemon_lock, runtime, attempt).await?;
     let (outcome, supervision) = supervise(supervision, data_dir.path()).await;
+    drop(watchdog);
     shutdown_supervision(supervision, outcome).await
+}
+
+const WRITER_STALL: &str = "store-writer-stall.json";
+
+// No Store or Tokio work can be required to detect or durably report a
+// wedged writer. The receiving daemon imports this incident before dispatch.
+#[derive(Serialize, Deserialize)]
+struct WriterStall {
+    id: String,
+    at: i64,
+    operation: String,
+}
+
+fn import_writer_stall(
+    root: &Path,
+    policy: &SecretPolicy,
+    record: impl FnOnce(ulid::Ulid, &eliot_core::api::OwnerWait, i64) -> Result<()>,
+) -> Result<()> {
+    use crate::platform::data_dir::{read_private_bytes, restart_evidence_error};
+    let path = root.join(WRITER_STALL);
+    if !path.try_exists().map_err(|_| restart_evidence_error())? {
+        return Ok(());
+    }
+    let stall: WriterStall = serde_json::from_slice(&read_private_bytes(&path, 4096)?)
+        .map_err(|_| restart_evidence_error())?;
+    let incident = ulid::Ulid::from_string(&stall.id).map_err(|_| restart_evidence_error())?;
+    let wait = eliot_core::api::OwnerWait {
+        reason: policy.redact_text(&format!(
+            "Store writer stalled for at least 60 seconds in {}",
+            stall.operation
+        )),
+        next_step:
+            "Swarm resumed writes. Check outstanding mutations by their original operation IDs."
+                .to_owned(),
+        next_at_ms: None,
+        owner_action: None,
+    };
+    record(incident, &wait, stall.at)?;
+    fs::remove_file(path).map_err(|_| restart_evidence_error())
+}
+
+fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc::SyncSender<()>> {
+    let (stop, stopped) = std::sync::mpsc::sync_channel(0);
+    let root = root.to_owned();
+    let store = Arc::clone(&runtime.store);
+    let router = runtime.router.clone();
+    let policy = Arc::clone(&runtime.policy);
+    std::thread::Builder::new()
+        .name("swarm-writer-watchdog".to_owned())
+        .spawn(move || {
+            let mut reported = None;
+            while matches!(
+                stopped.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let Some((since, (method, site))) = store.stalled_writer() else {
+                    continue;
+                };
+                if reported != Some(since) {
+                    let stall = WriterStall {
+                        id: ulid::Ulid::generate().to_string(),
+                        at: now_ms(),
+                        operation: format!("{method} at {site}"),
+                    };
+                    let result = serde_json::to_vec(&stall)
+                        .map_err(|_| crate::platform::data_dir::restart_evidence_error())
+                        .and_then(|bytes| {
+                            crate::platform::data_dir::replace_private_file(
+                                &root,
+                                WRITER_STALL,
+                                &bytes,
+                            )
+                        });
+                    logging::record(
+                        &policy,
+                        "daemon.store_writer_stalled",
+                        &[("method", method), ("operation", &site.to_string())],
+                        result.as_ref().err(),
+                    );
+                    // Only a durable handoff lets the child wait for this
+                    // daemon's lock and replay the incident after a crash.
+                    if result.is_err() {
+                        continue;
+                    }
+                    reported = Some(since);
+                }
+                // Never race a planned shutdown or replace a recovered writer.
+                if !router.background_admission_open()
+                    || eliot_client::owner_stopped(&root)
+                    || !matches!(
+                        stopped.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Empty)
+                    )
+                    || store
+                        .stalled_writer()
+                        .is_none_or(|(start, _)| start != since)
+                {
+                    continue;
+                }
+                if let Err(error) = restart_after_stall(&root) {
+                    logging::record(
+                        &policy,
+                        "daemon.store_writer_restart_failed",
+                        &[],
+                        Some(&error),
+                    );
+                    continue;
+                }
+                std::process::exit(1);
+            }
+        })
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::RestartWatchdog,
+                format!("start Store writer watchdog: {error}"),
+            )
+        })?;
+    Ok(stop)
+}
+
+fn restart_after_stall(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
+        || std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string())
+    {
+        return Ok(());
+    }
+    let failure = |error| {
+        Error::new(
+            ErrorCode::RestartWatchdog,
+            format!("restart stalled daemon: {error}"),
+        )
+    };
+    let executable = std::env::current_exe().map_err(failure)?;
+    #[cfg(windows)]
+    eliot_client::platform::windows::start_background_daemon_executable(&executable, root)?;
+    #[cfg(not(windows))]
+    eliot_client::start_detached_daemon(&executable, root).map_err(failure)?;
+    Ok(())
 }
 
 /// Validated startup state handed from initialization to the spawn phase.
@@ -696,6 +851,16 @@ async fn initialize_runtime(
         crate::config::load_daemon_config(data_dir.path()).map_err(startup_config_failure)?;
     let previous_crash = {
         let writer = &mut store;
+        if let Err(error) = import_writer_stall(data_dir.path(), &policy, |id, wait, at| {
+            writer.record_daemon_restart_failure(id, wait, at)
+        }) {
+            logging::record(
+                &policy,
+                "daemon.writer_stall_evidence_pending",
+                &[],
+                Some(&error),
+            );
+        }
         if let Err(error) = crate::crash::import_restart_failures(data_dir.path(), writer, &policy)
         {
             crate::logging::record(
