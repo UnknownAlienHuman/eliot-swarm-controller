@@ -134,6 +134,10 @@ impl Store {
         Ok(None)
     }
 
+    pub(crate) fn cancelled_plan_child(&self, task_id: &str) -> Result<Option<(String, String)>> {
+        cancelled_plan_child_on(&self.connection, task_id)
+    }
+
     /// Recheck membership and the committed child outcome before changing the parent.
     pub fn replan_after_child_cancellation(
         &mut self,
@@ -141,21 +145,11 @@ impl Store {
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
-        let sql = format!(
-            "SELECT parent.held_reason,({CANCELLED_PLAN_CHILD} ORDER BY child.id LIMIT 1)
-             FROM tasks parent WHERE parent.id=?1 AND {WAITING_CHILDREN}
-             AND EXISTS ({CANCELLED_PLAN_CHILD})"
-        );
-        let cancelled_child = |conn: &Connection| -> Result<Option<(String, String)>> {
-            conn.query_row(&sql, [task_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()
-                .map_err(sql_error!())
-        };
-        if cancelled_child(&self.connection)?.is_none() {
+        if self.cancelled_plan_child(task_id)?.is_none() {
             return Ok(Vec::new());
         }
         self.task_write(|tx| {
-            let Some((reason, child)) = cancelled_child(tx)? else {
+            let Some((reason, child)) = cancelled_plan_child_on(tx, task_id)? else {
                 return Ok(Vec::new());
             };
             if settled_plan_child_subtree_on(tx, task_id, &child)?.is_none() {
@@ -186,6 +180,17 @@ impl Store {
             )?])
         })
     }
+}
+
+fn cancelled_plan_child_on(conn: &Connection, task: &str) -> Result<Option<(String, String)>> {
+    let sql = format!(
+        "SELECT parent.held_reason,({CANCELLED_PLAN_CHILD} ORDER BY child.id LIMIT 1)
+         FROM tasks parent WHERE parent.id=?1 AND {WAITING_CHILDREN}
+         AND EXISTS ({CANCELLED_PLAN_CHILD})"
+    );
+    conn.query_row(&sql, [task], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(sql_error!())
 }
 
 pub(crate) fn settle_task_plan_admission_tx(

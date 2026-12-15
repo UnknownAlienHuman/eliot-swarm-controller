@@ -600,7 +600,7 @@ impl Router {
                 );
             }
             if matches!(removal, Ok(CleanupRemoval::Removed(_))) {
-                self.signal_launch_wake();
+                self.signal_disk_reclaimed();
             }
             let preserved_archive = match &removal {
                 Ok(CleanupRemoval::AlreadyAbsent { archive }) => archive.clone(),
@@ -1146,7 +1146,7 @@ impl Router {
                 .await;
         }
         if response.bytes_reclaimed > 0 {
-            self.signal_launch_wake();
+            self.signal_disk_reclaimed();
         }
     }
 }

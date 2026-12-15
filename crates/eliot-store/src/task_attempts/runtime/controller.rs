@@ -1,5 +1,21 @@
 //! Committed Task controller wake projections.
 use super::*;
+use std::collections::HashSet;
+
+/// One projection, never authority to write. The selected Store operation
+/// checks the current revision, eligibility and custody again on the writer.
+pub enum TaskControllerAction {
+    Plan,
+    Replan,
+    Infra,
+    FinishManager,
+    Retained(Box<TaskRuntimeIntent>),
+    Replace(TaskClaimCandidate),
+    Claim(TaskClaimCandidate),
+    Manager(TaskClaimCandidate, bool),
+    Aggregate(Box<crate::TaskAggregateReview>),
+    Review,
+}
 
 impl Store {
     pub fn prepare_task_dispatch_wait(
@@ -58,9 +74,81 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    pub fn task_controller_action(
+        &self,
+        task: &str,
+        now: i64,
+        admit: bool,
+    ) -> Result<Option<TaskControllerAction>> {
+        use TaskControllerAction as Action;
+        self.ensure_committed_reads()?;
+        let conn = &self.connection;
+        let state = task_summary(conn, task)?;
+        if pending_task_plan_on(conn, task)?.is_some() {
+            return Ok(Some(Action::Plan));
+        }
+        if state.status == TaskStatus::Held {
+            if state.plan_ready && self.cancelled_plan_child(task)?.is_some() {
+                return Ok(Some(Action::Replan));
+            }
+            let retry = format!(
+                "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND (
+                   (({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev)
+                   OR (t.held_reason='analysis' AND EXISTS(SELECT 1 FROM task_attempts a
+                       WHERE a.attempt_id=t.current_attempt_id AND a.role='analyst' AND a.status IN ('stopped','lost'))))
+                 UNION ALL SELECT 1 FROM ({TASK_LOCAL_INFRA_RETRIES} AND t.id=?1
+                   AND NOT {INFRA_TASK_CUSTODY_OPEN}
+                   AND (json_extract(t.counters,'$.infra_retry.kind')<>'integration' OR ({TASK_INTEGRATION_RETRY_READY}))) WHERE deadline<=?2)"
+            );
+            if db!(conn.prepare_cached(&retry))
+                .query_row(params![task, now], |row| row.get::<_, bool>(0))
+                .map_err(sql_error!())?
+            {
+                return Ok(Some(Action::Infra));
+            }
+            if state.held_reason.as_deref() == Some("children")
+                && self.finished_task_manager(task)?.is_some()
+            {
+                return Ok(Some(Action::FinishManager));
+            }
+        }
+        if !admit {
+            return Ok(None);
+        }
+        match (state.status, state.held_reason.as_deref()) {
+            (TaskStatus::Ready, _) | (_, Some("gate:claim")) => {
+                Ok(self.ready_direct_task(task)?.map(Action::Claim))
+            }
+            (_, Some("children")) if state.mode == TaskMode::Aggregate && !state.plan_ready => {
+                Ok(self
+                    .ready_task_manager(task, None)?
+                    .map(|(task, owner)| Action::Manager(task, owner)))
+            }
+            (_, Some("blocked:route_missing" | "blocked:route_qualification"))
+                if state.mode == TaskMode::Direct =>
+            {
+                Ok(self
+                    .retained_route_candidate(task)?
+                    .map(|intent| Action::Retained(Box::new(intent))))
+            }
+            (_, Some("provider" | "gate:replace_executor" | "analysis")) => {
+                Ok(self.task_replacement_candidate(task)?.map(Action::Replace))
+            }
+            (TaskStatus::Review, _) | (_, Some("children")) => {
+                if state.mode == TaskMode::Aggregate
+                    && let Some(review) = self.task_aggregate_review_candidate(task)?
+                {
+                    return Ok(Some(Action::Aggregate(Box::new(review))));
+                }
+                Ok((state.status == TaskStatus::Review).then_some(Action::Review))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Rebuild the controller's queue from committed facts, including pending
-    /// work with a future deadline. Shared wakes only need the ready set.
-    pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
+    /// work with a future deadline.
+    pub fn task_controller_keys(&self, now: i64) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let ready = format!(
             "SELECT id AS task_id FROM tasks WHERE mode='direct' AND (status='ready' OR held_reason='gate:claim')
@@ -74,10 +162,7 @@ impl Store {
                WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
                  AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3"
         );
-        let sql = if ready_only {
-            format!("{ready} ORDER BY task_id")
-        } else {
-            format!(
+        let sql = format!(
                 "{TASK_RUNTIME_DISPATCH}
                  {ready}
                  UNION SELECT task_id FROM dispatch
@@ -94,15 +179,11 @@ impl Store {
                       WHERE t.held_reason='analysis' AND a.role='analyst'
                         AND a.status IN ('stopped','lost')
                  ORDER BY task_id"
-            )
-        };
+            );
         let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
-        let mut rows = if ready_only {
-            statement.query([])
-        } else {
-            statement.query(params![now, "[]", Option::<&str>::None])
-        }
-        .map_err(sql_error!())?;
+        let mut rows = statement
+            .query(params![now, "{}", Option::<&str>::None])
+            .map_err(sql_error!())?;
         let mut keys = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error!())? {
             keys.push(row.get(0).map_err(sql_error!())?);
@@ -110,16 +191,251 @@ impl Store {
         Ok(keys)
     }
 
-    /// One wake per Task, plus the earliest future wake in the same snapshot.
+    /// A lease change can invalidate a pending plan's author. Automatic
+    /// manager admission still requires the workflow and closed custody.
+    pub fn task_assignment_keys(&self, projects: &HashSet<String>) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut query = db!(self.connection.prepare_cached(&format!(
+            "SELECT t.id FROM tasks t WHERE t.project_id IN (SELECT value FROM json_each(?1))
+             AND (t.plan_pending_id IS NOT NULL OR
+               ({TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}))"
+        )));
+        let keys = db!(query.query_map([encode_runtime_json(projects)?], |row| row.get(0)));
+        keys.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+    }
+
+    /// Direct claims persist every rejected route, including fallback Accounts.
+    /// Match the latest receipt at this revision, never a historical blocker.
+    pub fn task_dependency_keys(
+        &self,
+        accounts: &HashSet<String>,
+        routes: &HashSet<String>,
+        holds: &HashSet<String>,
+        completed: &HashSet<String>,
+        disk_reclaimed: bool,
+    ) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT t.id FROM tasks t JOIN task_admissions r ON r.id=(
+                SELECT id FROM task_admissions WHERE task_id=t.id AND method='task.claim'
+                ORDER BY created_at DESC,id DESC LIMIT 1)
+             WHERE t.mode='direct' AND (t.status='ready' OR t.held_reason='gate:claim')
+               AND json_extract(r.receipt,'$.task.rev')=t.rev
+               AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.claim_blockers') b
+                 -- Disk reserve has a retry time but no blocking IDs.
+                 LEFT JOIN json_each(b.value,'$.blocking_ids') id ON true
+                 WHERE CASE json_extract(b.value,'$.reason')
+                   WHEN 'disk_reserve' THEN ?5
+                   WHEN 'capacity' THEN id.value IN (SELECT value FROM json_each(?1))
+                   WHEN 'route_qualification' THEN id.value IN (SELECT value FROM json_each(?2))
+                   WHEN 'hold' THEN id.value IN (SELECT value FROM json_each(?3))
+                   WHEN 'dependencies' THEN id.value IN (SELECT value FROM json_each(?4))
+                 END)
+             UNION SELECT t.id FROM tasks t JOIN json_each(t.depends) d
+               WHERE t.mode='aggregate' AND t.held_reason='children' AND t.plan_ready
+                 AND d.value IN (SELECT value FROM json_each(?4))"
+        ));
+        let rows = db!(query.query_map(
+            params![
+                encode_runtime_json(accounts)?,
+                encode_runtime_json(routes)?,
+                encode_runtime_json(holds)?,
+                encode_runtime_json(completed)?,
+                disk_reclaimed,
+            ],
+            |row| row.get(0)
+        ));
+        let mut keys = db!(rows.collect::<rusqlite::Result<Vec<String>>>());
+        if !accounts.is_empty() || !routes.is_empty() || !holds.is_empty() || !completed.is_empty()
+        {
+            self.append_retained_waiters(accounts, routes, holds, completed, &mut keys)?;
+        }
+        if accounts.is_empty() && routes.is_empty() && holds.is_empty() {
+            return Ok(keys);
+        }
+
+        // Auxiliary admissions and replacements have no complete blocker receipt.
+        // Resolve the changed routes once, then use the same project restrictions
+        // and fallback selection as admission, without acquiring the writer.
+        let accepted = self.routes_definition()?;
+        let mut changed = HashSet::new();
+        let mut independent = HashSet::new();
+        for route in accepted.definition.into_iter().flat_map(|d| d.route) {
+            if !routes.contains(&route.id)
+                && !accounts.contains(&route.account)
+                && !holds.contains(&AcceptedRouteBinding::account_scope(&route.account))
+                && (holds.is_empty()
+                    || !self
+                        .route_qualification(&route.id)?
+                        .and_then(|q| q.binding.accepted_route(accepted.routes_rev))
+                        .map(|binding| binding.scope())
+                        .transpose()?
+                        .is_some_and(|scope| holds.contains(&scope)))
+            {
+                continue;
+            }
+            // Independent roles may use any permitted qualified route, including
+            // one outside the executor fallback chain. Resolve room only once
+            // per changed route, before considering individual authors.
+            if route.has_task_model()
+                && route.harness != "copilot"
+                && core::api::HarnessCapabilities::of(&route.harness)
+                    .task_route_minimum
+                    .is_some()
+                && let Some(record) = self.route_qualification(&route.id)?
+                && let Some(binding) = record.binding.accepted_route(accepted.routes_rev)
+                && record.binding.target.matches_route(&route)
+                && self.task_route_is_qualified(&binding, &record.binding)?
+                && self.task_route_blocker(&binding)?.is_none()
+            {
+                independent.insert((route.qualification_profile().to_owned(), route.model));
+            }
+            changed.insert(route.id);
+        }
+        if changed.is_empty() {
+            return Ok(keys);
+        }
+        // Manager admission follows its whole route list. Only a parked
+        // executor can resume an existing session on its original route.
+        let mut query = db!(self.connection.prepare_cached(&format!(
+            "SELECT t.id,t.project_id,1 AS manager FROM tasks t
+               WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}
+             UNION ALL SELECT t.id,t.project_id,0 FROM tasks t
+               WHERE t.mode='direct' AND t.held_reason IN ('provider','gate:replace_executor')"
+        )));
+        let mut rows = db!(query.query([]));
+        while let Some(row) = db!(rows.next()) {
+            let task: String = db!(row.get(0));
+            let project: String = db!(row.get(1));
+            let candidates = if db!(row.get::<_, bool>(2)) {
+                self.select_task_manager_routes(&task, &project)?
+            } else {
+                self.select_task_executor_routes(&task, &project)?
+            };
+            if candidates
+                .iter()
+                .any(|(_, route)| changed.contains(&route.id))
+            {
+                keys.push(task);
+            }
+        }
+        if !independent.is_empty() {
+            self.append_independent_waiters(&independent, &mut keys)?;
+        }
+        Ok(keys)
+    }
+
+    // Retained sessions have no claim receipt for the refused Start. Match
+    // their frozen identity, including route Holds on older profile revisions.
+    fn append_retained_waiters(
+        &self,
+        accounts: &HashSet<String>,
+        routes: &HashSet<String>,
+        holds: &HashSet<String>,
+        completed: &HashSet<String>,
+        keys: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT t.id,a.route_binding_json,
+                EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?4)))
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
+             WHERE t.mode='direct' AND t.status='held' AND a.role='executor' AND a.status='parked'
+               AND t.held_reason IN ('blocked:route_missing','blocked:route_qualification')
+               AND (?3 OR json_extract(a.route_binding_json,'$.account_id') IN (SELECT value FROM json_each(?1))
+                    OR json_extract(a.route_binding_json,'$.route_id') IN (SELECT value FROM json_each(?2))
+                    OR EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?4))))"
+        ));
+        let mut rows = db!(query.query(params![
+            encode_runtime_json(accounts)?,
+            encode_runtime_json(routes)?,
+            !holds.is_empty(),
+            encode_runtime_json(completed)?
+        ]));
+        while let Some(row) = db!(rows.next()) {
+            let task: String = db!(row.get(0));
+            let binding: AcceptedRouteBinding = decode_runtime_json(&db!(row.get::<_, String>(1)))?;
+            let changed = db!(row.get::<_, bool>(2))
+                || accounts.contains(&binding.account_id)
+                || holds.contains(&AcceptedRouteBinding::account_scope(&binding.account_id))
+                || (!holds.is_empty() && holds.contains(&binding.scope()?))
+                || (routes.contains(&binding.route_id)
+                    && self
+                        .route_qualification(&binding.route_id)?
+                        .is_some_and(|record| {
+                            record.binding.target.process_profile_rev.as_deref()
+                                == Some(&binding.process_profile_rev)
+                        }));
+            if changed && self.retained_route_candidate(&task)?.is_some() {
+                keys.push(task);
+            }
+        }
+        Ok(())
+    }
+
+    fn append_independent_waiters(
+        &self,
+        independent: &HashSet<(String, String)>,
+        keys: &mut Vec<String>,
+    ) -> Result<()> {
+        // Compare against the author of the frozen result or analysis packet,
+        // never the last failed reviewer. Aggregate report admission uses the
+        // current workflow. Other verdicts use the Task's pinned revision.
+        let mut query = db!(self.connection.prepare_cached(
+            "WITH changed_routes(profile,model) AS (
+               SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1)
+             ), waiters(task_id,author_id,aggregate_report) AS (
+               SELECT t.id,COALESCE(json_extract(t.result,'$.scope.attempt_id'),t.split_by_attempt_id),0
+               FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+               WHERE t.status='review' AND (a.status IN ('parked','stopped')
+                  OR (a.status='lost' AND a.native_work='confirmed_absent'))
+               UNION ALL SELECT t.id,s.executor_attempt_id,0
+               FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+               WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
+                 AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
+               UNION ALL SELECT t.id,t.split_by_attempt_id,1 FROM tasks t
+               WHERE t.mode='aggregate' AND t.kind='report' AND t.plan_ready AND t.plan_pending_id IS NULL
+                 AND t.current_attempt_id IS NULL AND (t.status='review' OR t.held_reason='children')
+             )
+             SELECT t.id,w.aggregate_report FROM waiters w JOIN tasks t ON t.id=w.task_id
+             JOIN task_attempts author ON author.task_id=t.id AND author.attempt_id=w.author_id
+             JOIN project_registrations p ON p.id=t.project_id
+             JOIN accepted_definitions policy ON policy.kind='workflow' AND policy.revision=CASE
+               WHEN w.aggregate_report THEN (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
+               ELSE COALESCE(t.workflow_rev,t.creation_workflow_rev) END
+             WHERE EXISTS (SELECT 1 FROM changed_routes route
+               WHERE (json_array_length(p.profiles)=0 OR route.profile IN (SELECT value FROM json_each(p.profiles)))
+                 AND (json_extract(policy.definition,'$.review.independence') IS NOT 'require'
+                   OR route.model<>json_extract(author.route_binding_json,'$.model')))"
+        ));
+        let mut rows = db!(query.query([encode_runtime_json(independent)?]));
+        while let Some(row) = db!(rows.next()) {
+            let task: String = db!(row.get(0));
+            if !db!(row.get::<_, bool>(1)) || self.task_aggregate_review_candidate(&task)?.is_some()
+            {
+                keys.push(task);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild timers on boot or lag. Normal completions rearm just their own key.
     /// Reading never consumes an intent. Only a fenced Store transition does.
     pub fn task_controller_deadlines(
         &self,
         now: i64,
         in_flight: &std::collections::HashMap<String, bool>,
-        queued_or_deferred: &std::collections::HashSet<String>,
+        task: Option<&str>,
         suppressed: &[(String, &str, String)],
-    ) -> Result<(Vec<String>, Option<i64>)> {
+    ) -> Result<Vec<(String, i64)>> {
         self.ensure_committed_reads()?;
+        // Use equality (rather than an optional OR) so SQLite seeks the Task
+        // before joining its latest receipt and expanding the blocker array.
+        let claim_filter = if task.is_some() { "AND t.id=?3" } else { "" };
+        let key_filter = if task.is_some() {
+            "WHERE task_id=?3"
+        } else {
+            ""
+        };
         let mut statement = self.connection.prepare_cached(
             &format!("{TASK_RUNTIME_DISPATCH},
                 infra_probes AS ({TASK_INFRA_PROBES}),
@@ -130,15 +446,15 @@ impl Store {
                     JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
                       WHERE task_id=t.id AND method='task.claim' ORDER BY created_at DESC,id DESC LIMIT 1)
                     JOIN json_each(r.receipt,'$.claim_blockers') b
-                    WHERE (t.status='ready' OR t.held_reason='gate:claim') AND t.mode='direct'
+                    WHERE (t.status='ready' OR t.held_reason='gate:claim') AND t.mode='direct' {claim_filter}
                       AND json_extract(r.receipt,'$.task.rev')=t.rev
                          AND t.id NOT IN (SELECT key FROM json_each(?2))
                 ),
                 skipped AS (
                     SELECT json_extract(value,'$[0]') AS task_id,json_extract(value,'$[1]') AS kind,
-                           json_extract(value,'$[2]') AS op_id FROM json_each(?5)
+                           json_extract(value,'$[2]') AS op_id FROM json_each(?4)
                 ),
-                deadlines AS (
+                deadlines(task_id,deadline) AS (
                     SELECT task_id,json_extract(blocker,'$.retry_at_ms') FROM claim_waits
                       WHERE json_extract(blocker,'$.retry_at_ms')>created_at
                     UNION ALL SELECT w.task_id,COALESCE(h.retry_after,h.next_probe_at)
@@ -166,26 +482,21 @@ impl Store {
                           (SELECT task_id,op_id FROM skipped WHERE kind='cleanup')
                 )
                 SELECT task_id,MIN(deadline) AS due_at FROM deadlines
-                WHERE task_id NOT IN (SELECT value FROM json_each(?4))
-                GROUP BY task_id ORDER BY due_at,task_id", detector::task_detector_steer_dispatch_sql())
+                {key_filter}
+                GROUP BY task_id", detector::task_detector_steer_dispatch_sql())
         ).map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
                 now,
                 encode_runtime_json(in_flight)?,
-                Option::<&str>::None,
-                encode_runtime_json(queued_or_deferred)?,
+                task,
                 encode_runtime_json(&suppressed)?
             ])
             .map_err(sql_error!())?;
-        let mut due = Vec::new();
+        let mut deadlines = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error!())? {
-            let at: i64 = row.get(1).map_err(sql_error!())?;
-            if at > now {
-                return Ok((due, Some(at)));
-            }
-            due.push(row.get(0).map_err(sql_error!())?);
+            deadlines.push((db!(row.get(0)), db!(row.get(1))));
         }
-        Ok((due, None))
+        Ok(deadlines)
     }
 }

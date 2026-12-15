@@ -155,6 +155,7 @@ impl Router {
         let change = self.inner.store.edit_routes(&request).await?;
         self.publish_locked(&change.events);
         self.signal_launch_wake();
+        self.signal_task_policy();
         encode(change.value, "accepted routes")
     }
 
@@ -187,6 +188,7 @@ impl Router {
         let response = self.inner.store.edit_workflow(&request).await?;
         self.inner.publication_wake.notify_one();
         self.signal_launch_wake();
+        self.signal_task_policy();
         encode(response, "accepted workflow")
     }
 
@@ -397,7 +399,22 @@ impl Router {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {
+            use eliot_core::api::SettingsSection;
             self.signal_launch_wake();
+            if reply.changed_sections.iter().any(|section| {
+                matches!(
+                    section,
+                    SettingsSection::Profiles
+                        | SettingsSection::Routing
+                        | SettingsSection::Projects
+                        | SettingsSection::Accounts
+                        | SettingsSection::Daemon
+                        | SettingsSection::Proxies
+                        | SettingsSection::OwnerRules
+                )
+            }) {
+                self.signal_task_policy();
+            }
         }
         // The save committed above: a response that fails local validation
         // is an unknown effect, never a pre-admission rejection.

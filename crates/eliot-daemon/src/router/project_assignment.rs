@@ -3,8 +3,9 @@ use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ProjectAssignmentClaimRequest, ProjectAssignmentGetRequest, ProjectAssignmentLaunchRequest,
-    ProjectAssignmentReleaseRequest, ProjectAssignmentUsageRequest, ProjectManagerIdentity,
-    ProjectTransferAction, ProjectTransferOutcome, ProjectTransferRequest, ProjectTransferResult,
+    ProjectAssignmentOutcome, ProjectAssignmentReleaseRequest, ProjectAssignmentUsageRequest,
+    ProjectManagerIdentity, ProjectTransferAction, ProjectTransferOutcome, ProjectTransferRequest,
+    ProjectTransferResult,
 };
 
 impl Router {
@@ -176,6 +177,9 @@ impl Router {
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_wake();
+        if change.value.outcome == ProjectAssignmentOutcome::Claimed {
+            self.signal_task_assignment(&request.project);
+        }
         encode_assignment(change.value)
     }
 
@@ -211,6 +215,9 @@ impl Router {
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_wake();
+        if change.value.outcome == ProjectAssignmentOutcome::Released {
+            self.signal_task_assignment(&request.project);
+        }
         encode_assignment(change.value)
     }
 
@@ -343,6 +350,9 @@ impl Router {
         }
         self.signal_progress();
         self.signal_launch_wake();
+        if change.value.outcome == ProjectAssignmentOutcome::LaunchAdmitted {
+            self.signal_task_assignment(&request.project);
+        }
         encode_assignment(change.value)
     }
 }

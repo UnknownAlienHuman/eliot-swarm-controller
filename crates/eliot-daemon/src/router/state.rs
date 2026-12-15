@@ -15,6 +15,14 @@ pub(crate) struct Router {
     pub(super) inner: Arc<RouterInner>,
 }
 
+/// Coalesced hints for the single Task controller. No admission state lives here.
+#[derive(Default)]
+pub(super) struct TaskPolicyChanges {
+    pub(super) rebuild: bool,
+    pub(super) disk_reclaimed: bool,
+    pub(super) assignments: HashSet<String>,
+}
+
 pub(super) struct RouterInner {
     pub(super) rpc_latencies: crate::rpc_latency::RpcLatencies,
     pub(super) update_boot: Mutex<update_health::BootHealth>,
@@ -94,8 +102,10 @@ pub(super) struct RouterInner {
     /// corruption finding forever. Entries only exist for corrupt rows, so
     /// the set stays tiny; a restart re-reports whatever is still fenced.
     pub(super) digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
-    /// Wake Account waiters and Task scheduling on committed routing changes.
+    /// Wake ordinary launch waiters on committed routing changes.
     pub(super) launch_wake: watch::Sender<u64>,
+    task_policy: Mutex<TaskPolicyChanges>,
+    task_policy_changed: tokio::sync::Notify,
 }
 
 pub(super) const STATUS_BLOCKER_MAX: usize = 64;
@@ -241,6 +251,8 @@ impl Router {
                 digest_sweep_end: Mutex::new(None),
                 digest_quarantine_noted: Mutex::new(HashSet::new()),
                 launch_wake,
+                task_policy: Mutex::default(),
+                task_policy_changed: tokio::sync::Notify::new(),
             }),
         };
         Ok((router, workspaces))
@@ -256,6 +268,31 @@ impl Router {
 
     pub(crate) fn launch_wake_receiver(&self) -> watch::Receiver<u64> {
         self.inner.launch_wake.subscribe()
+    }
+
+    pub(super) async fn next_task_policy_change(&self) -> TaskPolicyChanges {
+        self.inner.task_policy_changed.notified().await;
+        std::mem::take(&mut *self.inner.task_policy.lock_recover())
+    }
+
+    pub(crate) fn signal_task_policy(&self) {
+        self.inner.task_policy.lock_recover().rebuild = true;
+        self.inner.task_policy_changed.notify_one();
+    }
+
+    pub(super) fn signal_disk_reclaimed(&self) {
+        self.signal_launch_wake();
+        self.inner.task_policy.lock_recover().disk_reclaimed = true;
+        self.inner.task_policy_changed.notify_one();
+    }
+
+    pub(super) fn signal_task_assignment(&self, project: &str) {
+        self.inner
+            .task_policy
+            .lock_recover()
+            .assignments
+            .insert(project.to_owned());
+        self.inner.task_policy_changed.notify_one();
     }
 
     pub(crate) fn signal_launch_wake(&self) {

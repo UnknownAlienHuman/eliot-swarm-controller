@@ -239,14 +239,8 @@ impl Store {
         Ok(Some((candidate, needs_owner)))
     }
 
-    pub fn settle_finished_task_manager(
-        &mut self,
-        task_id: &str,
-        stop_id: &str,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_committed_reads()?;
-        let start: Option<String> = self.connection.query_row(
+    pub(super) fn finished_task_manager(&self, task_id: &str) -> Result<Option<String>> {
+        self.connection.query_row(
                 "SELECT i.scope_json FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                  JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id AND i.rev=t.rev
                  WHERE t.id=?1 AND t.status='held' AND t.held_reason='children'
@@ -256,8 +250,17 @@ impl Store {
                    AND e.kind='turn.completed' AND e.source='runtime')
                  ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
                 [task_id], |row| row.get(0),
-            ).optional().map_err(sql_error!())?;
-        let Some(start) = start else {
+            ).optional().map_err(sql_error!())
+    }
+
+    pub fn settle_finished_task_manager(
+        &mut self,
+        task_id: &str,
+        stop_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_committed_reads()?;
+        let Some(start) = self.finished_task_manager(task_id)? else {
             return Ok(Vec::new());
         };
         let scope = serde_json::from_str(&start).map_err(|_| {

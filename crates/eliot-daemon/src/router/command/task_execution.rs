@@ -178,44 +178,82 @@ impl Router {
         skipped: Vec<DispatchKey>,
         bus: &Bus,
     ) -> Result<Option<TaskDispatch>> {
-        {
-            let mut store = self.inner.store.admission().await;
-            if let Err(error) = store.ensure_task_control_durable() {
-                if self
-                    .inner
-                    .store
-                    .task_control_journal
-                    .failed
-                    .load(Ordering::Relaxed)
-                    && let Some((scope, true, kind, state)) =
-                        store.task_runtime_dispatch(task_id, now_ms(), |id| {
-                            !skipped.iter().any(|key| key.0 == "runtime" && key.1 == id)
-                        })?
-                    && emergency_task_stop(&store, &scope)?.is_some()
-                {
-                    return Ok(Some(TaskDispatch::Runtime(scope, true, kind, state)));
+        use eliot_store::TaskControllerAction as Action;
+        let task = task_id.to_owned();
+        let suppressed = skipped.clone();
+        let journal_failed = self
+            .inner
+            .store
+            .task_control_journal
+            .failed
+            .load(Ordering::Relaxed);
+        let (control, action) = self
+            .read_snapshot(move |store| {
+                let now = now_ms();
+                let control = store
+                    .task_runtime_dispatch(&task, now, |id| {
+                        !suppressed
+                            .iter()
+                            .any(|key| key.0 == "runtime" && key.1 == id)
+                    })?
+                    .filter(|(_, control, ..)| *control);
+                if store.pending_task_control(None)?.is_some() {
+                    if journal_failed
+                        && let Some((scope, ..)) = &control
+                        && emergency_task_stop(store, scope)?.is_some()
+                    {
+                        return Ok((control, None));
+                    }
+                    return Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "Task control journal acknowledgement is pending",
+                    ));
                 }
-                return Err(error);
+                let action = if control.is_none() {
+                    store.task_controller_action(&task, now, admit)?
+                } else {
+                    None
+                };
+                Ok((control, action))
+            })
+            .await?;
+        if let Some((scope, _, kind, state)) = control {
+            return Ok(Some(TaskDispatch::Runtime(scope, true, kind, state)));
+        } else {
+            match action {
+                Some(
+                    action
+                    @ (Action::Plan | Action::Replan | Action::Infra | Action::FinishManager),
+                ) => {
+                    let mut store = self.inner.store.admission().await;
+                    store.ensure_task_control_durable()?;
+                    let events = match action {
+                        Action::Plan => store.apply_drained_task_plan(task_id, now_ms())?,
+                        Action::Replan => {
+                            store.replan_after_child_cancellation(task_id, now_ms())?
+                        }
+                        Action::Infra => store.advance_task_infra_retry(task_id, now_ms())?,
+                        Action::FinishManager => store.settle_finished_task_manager(
+                            task_id,
+                            &operation_id(),
+                            now_ms(),
+                        )?,
+                        _ => unreachable!(),
+                    };
+                    bus.publish(&events);
+                }
+                Some(Action::Retained(intent)) => self.reconcile_retained_route(&intent).await?,
+                Some(Action::Replace(task)) => {
+                    self.reconcile_task_executor_replacement(task).await?
+                }
+                Some(Action::Claim(task)) => self.claim_ready_task(task).await?,
+                Some(Action::Manager(task, owner)) => self.claim_task_manager(task, owner).await?,
+                Some(Action::Aggregate(review)) => {
+                    self.claim_task_aggregate_reviewer(*review).await?
+                }
+                Some(Action::Review) => self.claim_task_reviewer(task_id).await?,
+                None => {}
             }
-            let events = store.apply_drained_task_plan(task_id, now_ms())?;
-            bus.publish(&events);
-            let events = store.replan_after_child_cancellation(task_id, now_ms())?;
-            bus.publish(&events);
-            // Receipts can wake the controller before the dispatch worker
-            // returns. Settle recorded custody even when its slot is busy.
-            let events = store.advance_task_infra_retry(task_id, now_ms())?;
-            bus.publish(&events);
-            let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
-            bus.publish(&events);
-        }
-        self.expire_task_claim(task_id).await?;
-        if admit {
-            self.reconcile_retained_route(task_id).await?;
-            self.reconcile_task_executor_replacement(task_id).await?;
-            self.claim_ready_task(task_id).await?;
-            self.claim_task_manager(task_id).await?;
-            self.claim_task_aggregate_reviewer(task_id).await?;
-            self.claim_task_reviewer(task_id).await?;
         }
         // Selecting work is a projection. The dispatchers recheck admission
         // and custody on the writer before performing an effect.
@@ -224,14 +262,10 @@ impl Router {
             .await
     }
 
-    async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {
-        let candidate = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_aggregate_review_candidate(task))?;
-        let Some(candidate) = candidate else {
-            return Ok(());
-        };
+    async fn claim_task_aggregate_reviewer(
+        &self,
+        candidate: eliot_store::TaskAggregateReview,
+    ) -> Result<()> {
         self.ensure_disk_reserve_for_new_claim(&candidate.project_id)
             .await?;
         let choices = self
@@ -651,32 +685,6 @@ impl Router {
                     "Task start readback has not yet proved closed Runtime custody",
                 )
             }));
-        }
-        Ok(())
-    }
-
-    async fn expire_task_claim(&self, task_id: &str) -> Result<()> {
-        let operation = operation_id();
-        let (scope, change) = {
-            let mut store = self.inner.store.admission().await;
-            store.ensure_task_control_durable()?;
-            let Some(scope) = store.due_task_claim_expiration(task_id, now_ms())? else {
-                return Ok(());
-            };
-            let change = store.expire_task_claim(&scope, &operation, now_ms());
-            (scope, change)
-        };
-        match change {
-            Ok(change) => self.publish_locked(&change.events),
-            Err(error) => {
-                self.defer_task_intent(
-                    &scope,
-                    TaskIntentWork::ExpireClaim,
-                    "task.claim_expiry_blocked",
-                    &error,
-                )
-                .await?;
-            }
         }
         Ok(())
     }
@@ -2000,19 +2008,13 @@ impl Router {
         Ok(())
     }
 
-    async fn claim_ready_task(&self, task_id: &str) -> Result<()> {
-        let Some(task) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.ready_direct_task(task_id))?
-        else {
-            return Ok(());
-        };
-        let (input, mut store) = self
-            .task_claim_input(&task, Some(AttemptRole::Executor))
+    async fn claim_ready_task(&self, task: TaskClaimCandidate) -> Result<()> {
+        let mut blocked = Vec::new();
+        let input = self
+            .task_claim_input(&task, Some(AttemptRole::Executor), Some(&mut blocked))
             .await?;
-        store.ensure_task_control_durable()?;
-        match store.claim_task(&input, now_ms()) {
+        let mut store = self.inner.store.admission().await;
+        match store.claim_task(input, blocked, now_ms()) {
             Ok(change) => self.publish_locked(&change.events),
             Err(error) if transient_admission_change(&error) => return Ok(()),
             Err(error) => return Err(error),
@@ -2108,20 +2110,17 @@ impl Router {
         ))
     }
 
-    async fn reconcile_retained_route(&self, task_id: &str) -> Result<()> {
-        let (intent, route) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let Some(intent) = store.task_retained_route_wait(task_id)? else {
-                return Ok(());
-            };
-            let route = match store.selected_route(&intent.attempt.route_binding.route_id) {
-                Ok(route) => route,
-                Err(error) if error.code == ErrorCode::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            (intent, route)
+    async fn reconcile_retained_route(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        let id = intent.attempt.route_binding.route_id.clone();
+        let route = match self
+            .read_snapshot(move |store| store.selected_route(&id))
+            .await
+        {
+            Ok(route) => route,
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(()),
+            Err(error) => return Err(error),
         };
-        let qualification = match self.task_start_qualification(&route, &intent).await {
+        let qualification = match self.task_start_qualification(&route, intent).await {
             Ok((qualification, _)) => qualification,
             Err(error) if error.code == ErrorCode::ProfileError => return Ok(()),
             Err(error) => return Err(error),
@@ -2136,22 +2135,16 @@ impl Router {
         Ok(())
     }
 
-    async fn reconcile_task_executor_replacement(&self, task_id: &str) -> Result<()> {
-        let Some(task) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_replacement_candidate(task_id))?
-        else {
-            return Ok(());
-        };
+    async fn reconcile_task_executor_replacement(&self, task: TaskClaimCandidate) -> Result<()> {
         let refusal = self
             .inner
             .store
-            .read(|snapshot| snapshot.task_cyber_policy_refusal(task_id))?;
+            .read(|snapshot| snapshot.task_cyber_policy_refusal(&task.task_id))?;
         let (input, events) = {
-            let (input, mut store) = self
-                .task_claim_input(&task, Some(AttemptRole::Executor))
+            let input = self
+                .task_claim_input(&task, Some(AttemptRole::Executor), None)
                 .await?;
+            let mut store = self.inner.store.admission().await;
             let events = store.reconcile_task_replacement(&input, now_ms())?;
             (input, events)
         };
@@ -2187,10 +2180,10 @@ impl Router {
         task: &str,
         mut routes: Vec<(i64, RouteDefinition)>,
     ) -> Result<Vec<(i64, RouteDefinition)>> {
+        let key = task.to_owned();
         let Some(refusal) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_cyber_policy_refusal(task))?
+            .read_snapshot(move |store| store.task_cyber_policy_refusal(&key))
+            .await?
         else {
             return Ok(routes);
         };
@@ -2202,14 +2195,7 @@ impl Router {
         Ok(routes)
     }
 
-    async fn claim_task_manager(&self, task_id: &str) -> Result<()> {
-        let ready = {
-            let store = self.inner.store.readers().snapshot()?;
-            store.ready_task_manager(task_id, None)?
-        };
-        let Some((task, needs_owner)) = ready else {
-            return Ok(());
-        };
+    async fn claim_task_manager(&self, task: TaskClaimCandidate, needs_owner: bool) -> Result<()> {
         let request = TaskManagerStartRequest {
             id: operation_id(),
             task_id: task.task_id.clone(),
@@ -2265,9 +2251,10 @@ impl Router {
         needs_owner: bool,
     ) -> Result<TaskManagerStartResponse> {
         let caller = principal.map(Principal::admission_caller);
-        let (input, mut store) = self
-            .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager))
+        let input = self
+            .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager), None)
             .await?;
+        let mut store = self.inner.store.admission().await;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(caller.as_ref(), request, &input, now_ms())?;
         self.publish_locked(&change.events);
@@ -2282,7 +2269,8 @@ impl Router {
         &self,
         task: &TaskClaimCandidate,
         role: Option<AttemptRole>,
-    ) -> Result<(TaskClaimInput, crate::rpc_latency::StoreAdmission<'_>)> {
+        mut claim_waits: Option<&mut Vec<(AcceptedRouteBinding, RouteQualificationBinding)>>,
+    ) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -2293,7 +2281,7 @@ impl Router {
             external_blockers: Vec::new(),
         };
         let Some(role) = role else {
-            return Ok((input, self.inner.store.admission().await));
+            return Ok(input);
         };
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
@@ -2302,7 +2290,7 @@ impl Router {
                 retry_at_ms: Some(now_ms().saturating_add(30_000)),
                 detail: Some(detail),
             });
-            return Ok((input, self.inner.store.admission().await));
+            return Ok(input);
         }
         let routes = {
             let store = self.inner.store.readers().snapshot()?;
@@ -2320,11 +2308,15 @@ impl Router {
         };
         match routes {
             Ok(routes) if routes.is_empty() => {
-                let mut store = self.inner.store.admission().await;
-                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
-                self.publish_locked(&events);
-                if !store.activate_task_manager_provider_wait(&task.task_id, now_ms())? {
-                    input.external_blockers.push(ClaimBlocker {
+                if claim_waits.is_none() {
+                    let mut store = self.inner.store.admission().await;
+                    let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                    self.publish_locked(&events);
+                    if store.activate_task_manager_provider_wait(&task.task_id, now_ms())? {
+                        return Ok(input);
+                    }
+                }
+                input.external_blockers.push(ClaimBlocker {
                         reason: ClaimBlockerReason::Definition,
                         blocking_ids: vec![task.project_id.clone()],
                         retry_at_ms: None,
@@ -2334,7 +2326,6 @@ impl Router {
                             "Configure a unique highest-priority Project manager route and its fallbacks, then run `swarm routes qualify <id>`.".into()
                         }),
                     });
-                }
             }
             Ok(routes) => {
                 let mut route_errors = Vec::new();
@@ -2354,7 +2345,7 @@ impl Router {
                                 continue;
                             };
                             {
-                                let store = self.inner.store.admission().await;
+                                let store = self.inner.store.readers().snapshot()?;
                                 if !store.task_route_is_qualified(&binding, &qualification)? {
                                     route_errors.push(self.task_claim_route_error(
                                         route.id,
@@ -2366,7 +2357,11 @@ impl Router {
                                     continue;
                                 }
                                 if let Some(blocker) = store.task_route_blocker(&binding)? {
-                                    route_errors.push(blocker);
+                                    if let Some(waits) = claim_waits.as_deref_mut() {
+                                        waits.push((binding, qualification));
+                                    } else {
+                                        route_errors.push(blocker);
+                                    }
                                     continue;
                                 }
                             }
@@ -2380,12 +2375,17 @@ impl Router {
                                     })
                                     .collect();
                             }
-                            input.route_binding = Some(binding);
-                            input.qualification_binding = Some(qualification);
-                            // The qualification reads above are advisory: the claim
-                            // transaction rechecks the exact fence, so commit on a
-                            // fresh admission that unrelated writes cannot invalidate.
-                            return Ok((input, self.inner.store.admission().await));
+                            // A higher-priority route may have become available
+                            // during fallback discovery. Commit the first live choice.
+                            if let Some(waits) = claim_waits.as_deref_mut()
+                                && !waits.is_empty()
+                            {
+                                waits.push((binding, qualification));
+                            } else {
+                                input.route_binding = Some(binding);
+                                input.qualification_binding = Some(qualification);
+                            }
+                            return Ok(input);
                         }
                         Err(error) => {
                             route_errors.push(self.task_claim_route_error(route.id, &error));
@@ -2393,16 +2393,17 @@ impl Router {
                     }
                 }
                 input.external_blockers = route_errors;
-                let mut store = self.inner.store.admission().await;
-                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
-                self.publish_locked(&events);
-                return Ok((input, store));
+                if claim_waits.is_none() {
+                    let mut store = self.inner.store.admission().await;
+                    let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                    self.publish_locked(&events);
+                }
             }
             Err(error) => input
                 .external_blockers
                 .push(self.task_claim_route_error(task.project_id.clone(), &error)),
         }
-        Ok((input, self.inner.store.admission().await))
+        Ok(input)
     }
 
     async fn ensure_disk_reserve_for_new_claim(&self, project_id: &str) -> Result<()> {
@@ -2415,10 +2416,10 @@ impl Router {
     async fn project_disk_reserve_blocker(&self, project_id: &str) -> Result<Option<String>> {
         // Sample the checkout accepted by the Store. Admission still validates
         // the Task binding and dispatch rechecks the actual launch volume.
+        let project_id = project_id.to_owned();
         let project = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_project_registration("owner", project_id))?;
+            .read_snapshot(move |store| store.get_project_registration("owner", &project_id))
+            .await?;
         self.disk_reserve_blocker(project.as_ref().map(|project| Path::new(&project.checkout)))
             .await
     }
@@ -2595,6 +2596,9 @@ impl Router {
 }
 
 fn task_event_key(event: &Event) -> Option<&str> {
+    if event.kind == "turn.completed" && event.agent.is_none() {
+        return event.data.pointer("/scope/task").and_then(Value::as_str);
+    }
     if !(event.kind.starts_with("task.")
         || event.kind.starts_with("attempt.")
         || event.kind.starts_with("custody."))

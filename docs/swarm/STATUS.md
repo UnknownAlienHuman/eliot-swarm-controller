@@ -10,6 +10,18 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### Disk claim receipts and independent model choices, 2026-12-14 (#2491)
+
+**Measured on Windows at `29bfaadf0`**, 201 samples per path with 0 and 1,000 unrelated waiters. Reclaim selected only the current ready and claim-gated disk waits (p99 0.928/7.134 ms). Both expired timers also fired. Independent selection with two models on one permitted profile selected reviewer, aggregate reviewer and analyst (projection p99 0.634/5.676 ms). An independent model on an excluded profile selected none. Both paths took zero writer locks. Shared-profile pairs were supplied directly to the projection because Task routes exclude legacy profiles. Control selection p99 was 0.574/1.461 ms for Stop and 0.882/1.105 ms for Cancel.
+
+### Disk reclaim and project assignment wakes, 2026-12-14 (#2491)
+
+**Measured on Windows at `0d79c3b7d`** with 0 and 1,000 unrelated waiters in private Stores. The cleanup signal selected the sole replacement disk wait. With reserve available, the Store cleared the wait, approved replacement and planned a Start without restart. A local lease claim selected only that project's eligible manager, whose workflow authorized a Start. Release selected no duplicate. With 1,000 waiters, ordinary Agent results and unrelated releases still selected zero keys, a matching release selected one and control selection took zero writer locks. Stop/Cancel p99 after the local build was 13.370/9.687 ms, versus 36.465/11.755 ms during compilation. These timings end at dispatch selection.
+
+### Task wake selection and control latency, 2026-12-14 (#2491)
+
+**Measured on Windows** at `1db576364` and `69b3863af` with 1,000 unrelated waiters. Ordinary Agent results and unrelated releases queued zero keys, a matching release queued one, and lag recovered 1,006 keys across all four roles. Stop/Cancel selection p99 fell from 14.156/18.209 to 9.879/1.684 ms with zero global deadline reads and zero no-op writer acquisitions per control (previously one and eight). At `ab98140f8` manager admission planned a Start on the allowed fallback and required independence excluded same-model routes for all three independent roles.
+
 ### Merge-train publication under concurrent Owner controls, 2026-12-14
 
 Measured 2026-12-14 (#2358) across four loads. Publication held the writer for at most 78.334 ms per call, and claiming tasks dominated cumulative writer time in load A.

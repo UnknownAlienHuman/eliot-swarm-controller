@@ -8,6 +8,7 @@ use super::tasks::{
 };
 use super::*;
 use eliot_core::hex_digest;
+pub use runtime::TaskControllerAction;
 
 mod admission_gate;
 mod adoption;

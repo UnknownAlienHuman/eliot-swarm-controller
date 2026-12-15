@@ -430,7 +430,6 @@ mod writer {
             closed_completion_parent_eligible(agent: &str, generation: i64) -> Result<bool>;
             command_still_stuck(subject: &str, reason: &str, now: i64) -> Result<bool>;
             current_workflow_policy() -> Result<AcceptedWorkflowPolicy>;
-            due_task_claim_expiration(task_id: &str, now: i64) -> Result<Option<CommandScope>>;
             due_task_infra_probe(task: &str, now: i64) -> Result<Option<TaskInfraProbe>>;
             ensure_committed_reads() -> Result<()>;
             ensure_task_control_durable() -> Result<()>;
@@ -519,9 +518,6 @@ mod writer {
             task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
             task_input_uses_current_source(scope: &CommandScope) -> Result<bool>;
             task_remote_runtime(scope: &CommandScope) -> Result<Option<TaskRemoteRuntime>>;
-            task_route_blocker(binding: &AcceptedRouteBinding) -> Result<Option<ClaimBlocker>>;
-            task_route_is_qualified(binding: &AcceptedRouteBinding, qualification: &RouteQualificationBinding) -> Result<bool>;
-            task_runtime_dispatch(task_id: &str, now: i64, accept: impl Fn(&str) -> bool) -> Result<Option<(CommandScope, bool, TaskIntentKind, TaskDispatchState)>>;
             task_runtime_intent(scope: &CommandScope) -> Result<Option<TaskRuntimeIntent>>;
             task_source_runtime(scope: &CommandScope) -> Result<Option<CommandScope>>;
             task_workspace_binding(scope: &CommandScope) -> Result<Option<TaskLaunchBinding>>;
@@ -689,10 +685,6 @@ mod writer {
         // the accepted route and qualification, Holds and account capacity.
         // An unrelated write, including a no-op writer invocation, must not
         // invalidate that proposal; a stale one still cannot admit.
-        ($s:ident, claim_task, $input:ident, $now:ident) => {{
-            $s.observed.set(None);
-            $s.change(|store| store.claim_task($input, $now))
-        }};
         ($s:ident, reconcile_task_replacement, $input:ident, $now:ident) => {{
             $s.observed.set(None);
             $s.change(|store| store.reconcile_task_replacement($input, $now))
@@ -760,6 +752,41 @@ mod writer {
         }
 
         impl super::StoreAdmission<'_> {
+            // A release can arrive while a fallback is being inspected, before
+            // this Task has a receipt to wake it. Recheck only those bindings
+            // in the same writer statement that installs the claim receipt.
+            pub(crate) fn claim_task(
+                &mut self,
+                mut input: TaskClaimInput,
+                blocked: Vec<(AcceptedRouteBinding, RouteQualificationBinding)>,
+                now: i64,
+            ) -> Result<Change<TaskClaimOutcome>> {
+                self.observed.set(None);
+                self.change(|store| {
+                    store.ensure_task_control_durable()?;
+                    for (binding, qualification) in blocked {
+                        if !store.task_route_is_qualified(&binding, &qualification)? {
+                            input.external_blockers.push(ClaimBlocker {
+                                reason: ClaimBlockerReason::RouteQualification,
+                                blocking_ids: vec![binding.route_id],
+                                retry_at_ms: Some(now.saturating_add(5_000)),
+                                detail: Some("Task route is stale or unqualified".into()),
+                            });
+                        } else if let Some(blocker) = store.task_route_blocker(&binding)? {
+                            input.external_blockers.push(blocker);
+                        } else {
+                            input.external_blockers.retain(|blocker| {
+                                blocker.reason == ClaimBlockerReason::RouteQualification
+                            });
+                            input.route_binding = Some(binding);
+                            input.qualification_binding = Some(qualification);
+                            break;
+                        }
+                    }
+                    store.claim_task(&input, now)
+                })
+            }
+
             pub(crate) fn manager_start(
                 &mut self,
                 caller: &super::AdmissionCaller,
@@ -837,7 +864,6 @@ mod writer {
             claim_harness_login(harness: &str, revision: &str, now: i64) -> Result<AuthDesktopClaimResponse>;
             claim_project_manager(principal: &str, request: &ProjectAssignmentClaimRequest, now: i64) -> Result<Change<ProjectAssignmentResult>>;
             claim_remote_project_manager(principal: &str, request: &ProjectAssignmentClaimRequest, now: i64) -> Result<Change<ProjectAssignmentResult>>;
-            claim_task(input: &TaskClaimInput, now: i64) -> Result<Change<TaskClaimOutcome>>;
             claim_timed_attention_step(agent: &str, generation: i64, reason: Option<&str>, reaction: &AttentionStep, after_question: Option<i64>, now: i64) -> Result<Option<Event>>;
             claim_turn_safe_point_context(agent_id: &str, generation: i64, turn_id: &str, consumer_id: &str, callback: (&str, &Value), now: i64) -> Result<Change<Vec<ContextItem>>>;
             clear_provider_hold(principal: &str, request: &ProviderClearHoldRequest, now: i64) -> Result<Change<ProviderClearHoldResponse>>;
@@ -859,7 +885,6 @@ mod writer {
             ensure_git_source(agent: &str, generation: i64, workspace: &str, now: i64) -> Result<Vec<Event>>;
             ensure_process_source(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             expire_parked_restart(restart_id: &str, now: i64) -> Result<Change<Option<Error>>>;
-            expire_task_claim(scope: &CommandScope, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             fail_switch_preparation(id: &str, error: &Error, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Command>>;
             fence_refused_runtime(agent: &str, generation: i64, namespace: &str) -> Result<bool>;
             finish_local_check_cleanup(run: &TaskCheckRun) -> Result<()>;

@@ -555,7 +555,7 @@ impl Router {
                 .iter()
                 .any(|item| item.bytes.is_some_and(|bytes| bytes > 0))
             {
-                self.signal_launch_wake();
+                self.signal_disk_reclaimed();
             }
             let event = self
                 .inner

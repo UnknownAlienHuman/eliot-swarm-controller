@@ -1,6 +1,7 @@
 //! Exact-scope Task runtime outbox and native custody receipts.
 
 use super::*;
+pub use controller::TaskControllerAction;
 
 mod controller;
 pub(super) use super::transitions::begin_task_start_tx;

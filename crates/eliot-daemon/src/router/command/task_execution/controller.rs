@@ -1,7 +1,10 @@
 //! The controller owns only transient wake and worker state. Each worker
 //! reconciles one Task against committed facts before requesting a dispatch.
 use super::*;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
@@ -9,7 +12,7 @@ type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
 
 #[derive(Default)]
 struct TaskQueue {
-    // Only coalesce shared scans. Per-Task and parent wakes must still run.
+    // A rebuild covers earlier dependency events, never exact Task or parent wakes.
     shared_through: i64,
     ready: HashSet<String>,
     deferred: HashSet<String>,
@@ -20,12 +23,21 @@ struct TaskQueue {
     // Each no-op is fenced at its own post-dispatch Store snapshot.
     suppressed: HashMap<String, HashMap<DispatchKey, i64>>,
     changed_waits: HashSet<String>,
+    // Disposable wake times only. Store still owns every pending operation.
+    timers: BTreeSet<(i64, String)>,
+    armed: HashMap<String, i64>,
     exits: HashMap<String, Vec<Recovery>>,
 }
 
 #[derive(Default)]
 struct Wakes {
-    shared: bool,
+    accounts: HashSet<String>,
+    routes: HashSet<String>,
+    holds: HashSet<String>,
+    completed: HashSet<String>,
+    assignments: HashSet<String>,
+    disk_reclaimed: bool,
+    refresh: HashSet<String>,
     rebuild: bool,
     children: HashSet<String>,
     check_intents: Vec<String>,
@@ -62,6 +74,12 @@ impl TaskQueue {
         self.wake(task);
     }
 
+    fn disarm(&mut self, key: &str) {
+        if let Some(at) = self.armed.remove(key) {
+            self.timers.remove(&(at, key.to_owned()));
+        }
+    }
+
     fn wake(&mut self, key: &str) {
         self.deferred.remove(key);
         self.ready.insert(key.to_owned());
@@ -84,8 +102,40 @@ impl TaskQueue {
                             wakes.children.insert(key.to_owned());
                         }
                     }
-                    wakes.shared |= (event.seq <= 0 || event.seq > self.shared_through)
-                        && shared_task_wake(&event);
+                    if event.seq <= 0 || event.seq > self.shared_through {
+                        match event.kind.as_str() {
+                            "project.transferred" => {
+                                if let Some(project) = event.data["project"].as_str() {
+                                    wakes.assignments.insert(project.to_owned());
+                                }
+                            }
+                            "capacity.released" => {
+                                if let Some(id) = event.data["account_id"].as_str() {
+                                    wakes.accounts.insert(id.to_owned());
+                                }
+                            }
+                            "task.route_qualified" => {
+                                if let Some(id) = event.data["route_id"].as_str() {
+                                    wakes.routes.insert(id.to_owned());
+                                }
+                            }
+                            kind if kind.starts_with("provider.hold_") => {
+                                if let Some(scope) = event.data["scope"].as_str() {
+                                    wakes.holds.insert(scope.to_owned());
+                                }
+                            }
+                            _ if event.kind == "task.done"
+                                || event.kind == "task.step_merged"
+                                || event.kind.starts_with("task.")
+                                    && event.data["status"] == "done" =>
+                            {
+                                if let Some(id) = task_event_key(&event) {
+                                    wakes.completed.insert(id.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Err(RecvError::Lagged(_)) => {
                     wakes.rebuild = true;
@@ -98,7 +148,7 @@ impl TaskQueue {
                     ));
                 }
             }
-            if !wakes.shared && self.ready.is_empty() {
+            if !wakes.has_dependencies() && wakes.assignments.is_empty() && self.ready.is_empty() {
                 next = events.recv().await;
                 remaining = events.len();
                 continue;
@@ -142,7 +192,6 @@ impl Router {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut events = bus.subscribe();
-        let mut configuration = self.launch_wake_receiver();
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
         let mut recoveries = JoinSet::new();
@@ -172,13 +221,8 @@ impl Router {
             resource_retry.retain(|_, at| *at > Instant::now());
             let mut resource_excluded = resource_running.clone();
             resource_excluded.extend(resource_retry.keys().cloned());
-            let (next, resource_wakes, in_flight) = self
-                .read_task_wakes(
-                    &mut queue,
-                    std::mem::take(&mut wakes),
-                    in_flight,
-                    &resource_excluded,
-                )
+            let (next, in_flight) = self
+                .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight)
                 .await?;
             if initial {
                 self.note_worker_task_running(Self::TASK_CONTROLLER);
@@ -187,21 +231,8 @@ impl Router {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            // A slot that failed with a scoped error retries on its own
-            // timer. Other slots keep their own deadlines meanwhile.
-            let retry_next = resource_retry
-                .values()
-                .filter_map(|at| at.checked_duration_since(Instant::now()))
-                .map(|left| {
-                    now_ms().saturating_add(i64::try_from(left.as_millis()).unwrap_or(i64::MAX))
-                })
-                .min();
-            let next = next
-                .into_iter()
-                .chain(resource_wakes.next)
-                .chain(retry_next)
-                .min();
-            for key in queue.ready.drain() {
+            for key in std::mem::take(&mut queue.ready) {
+                queue.disarm(&key);
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
                     continue;
@@ -239,6 +270,20 @@ impl Router {
                 claims.insert(worker.id(), (key, busy));
             }
 
+            // Start keyed reconciliation before independent resource discovery.
+            let resource_wakes = self.read_resource_wakes(&resource_excluded).await?;
+            let retry_next = resource_retry
+                .values()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .map(|left| {
+                    now_ms().saturating_add(i64::try_from(left.as_millis()).unwrap_or(i64::MAX))
+                })
+                .min();
+            let next = next
+                .into_iter()
+                .chain(resource_wakes.next)
+                .chain(retry_next)
+                .min();
             let deadline = async {
                 if let Some(at) = next {
                     let delay =
@@ -301,9 +346,10 @@ impl Router {
                     queue.exits.entry(scope.task.clone()).or_default().push((scope, Some(identity)));
                 }
                 wake = queue.next_task_wake(&mut events, &mut wakes) => wake?,
-                change = configuration.changed() => {
-                    change.map_err(|_| Error::new(ErrorCode::Unavailable, "Task configuration signal is closed"))?;
-                    wakes.rebuild = true;
+                change = self.next_task_policy_change() => {
+                    wakes.rebuild |= change.rebuild;
+                    wakes.disk_reclaimed |= change.disk_reclaimed;
+                    wakes.assignments.extend(change.assignments);
                 }
                 Ok(()) = journal.changed(), if !queue.deferred.is_empty() => {
                     queue.ready.extend(queue.deferred.drain());
@@ -329,6 +375,7 @@ impl Router {
                     while let Some(worker) = completed {
                         let (id, result) = joined(worker);
                         let (key, busy) = claims.remove(&id).expect("registered reconciliation");
+                        wakes.refresh.insert(key.clone());
                         let again = queue.reconciling.remove(&key).expect("active reconciliation");
                         match result {
                             Ok(Some(dispatch)) if busy.is_none() || (dispatch.control() && busy == Some(false)) => {
@@ -363,6 +410,7 @@ impl Router {
                     while let Some(worker) = completed {
                         let (id, result) = joined(worker);
                         let (task, dispatch) = dispatches.remove(&id).expect("registered dispatch");
+                        wakes.refresh.insert(task.clone());
                         if queue.waiting.remove(&task) || queue.reconciling.contains_key(&task) {
                             queue.ready.insert(task.clone());
                         }
@@ -512,10 +560,8 @@ impl Router {
         queue: &mut TaskQueue,
         wakes: Wakes,
         in_flight: HashMap<String, bool>,
-        resource_excluded: &HashSet<String>,
-    ) -> Result<(Option<i64>, ResourceWakes, HashMap<String, bool>)> {
-        let scan = wakes.rebuild || wakes.shared;
-        let durable = if scan {
+    ) -> Result<(Option<i64>, HashMap<String, bool>)> {
+        let durable = if wakes.rebuild {
             let boundary = self
                 .read_snapshot(|store| store.pending_task_control(None))
                 .await?;
@@ -571,11 +617,21 @@ impl Router {
                 .sync_task_dispatch_wait(&task, wait.as_ref())
                 .await?;
         }
-        // Read all wake keys in one snapshot after the journal barrier.
+        let rebuild = wakes.rebuild;
+        if !rebuild
+            && !wakes.has_dependencies()
+            && wakes.assignments.is_empty()
+            && wakes.children.is_empty()
+            && wakes.check_intents.is_empty()
+            && wakes.check_results.is_empty()
+            && wakes.refresh.is_empty()
+        {
+            return Ok((queue.drain_due(), in_flight));
+        }
+        for task in &wakes.refresh {
+            queue.disarm(task);
+        }
         let readers = self.inner.projection_readers.clone();
-        let mut excluded = queue.deferred.clone();
-        excluded.extend(queue.reconciling.keys().cloned());
-        excluded.extend(queue.ready.iter().cloned());
         let suppressed: Vec<_> = queue
             .suppressed
             .iter()
@@ -584,59 +640,97 @@ impl Router {
                     .map(|(kind, id)| (task.clone(), *kind, id.clone()))
             })
             .collect();
-        let (keys, parents, next, in_flight, through) = tokio::task::spawn_blocking(move || {
-            readers.read(|store| {
-                let now = now_ms();
-                let mut keys = Vec::new();
-                let through = if scan {
-                    let high_water = store.high_water()?;
-                    keys = store.task_controller_keys(now, !wakes.rebuild)?;
-                    keys.extend(store.task_aggregate_work_keys()?);
-                    keys.extend(store.task_result_work_keys(now)?);
-                    // A control may have committed after the barrier. Leave
-                    // its wake pending until the journal has caught up.
-                    (durable && store.pending_task_control(None)?.is_none()).then_some(high_water)
-                } else {
-                    None
-                };
-                if wakes.rebuild {
-                    keys.extend(store.due_remote_task_keys(now)?);
-                    keys.extend(store.task_replacement_disk_wait_keys()?);
-                }
-                // A failed follow-up read is not a failed Runtime operation.
-                for task in wakes.check_intents {
-                    if store.next_task_runtime_intent(&task, now)?.is_some() {
-                        keys.push(task);
+        let (keys, parents, deadlines, in_flight, through) =
+            tokio::task::spawn_blocking(move || {
+                readers.read(|store| {
+                    let now = now_ms();
+                    let mut keys = Vec::new();
+                    let through = if rebuild {
+                        let high_water = store.high_water()?;
+                        keys = store.task_controller_keys(now)?;
+                        keys.extend(store.task_aggregate_work_keys()?);
+                        keys.extend(store.task_result_work_keys(now)?);
+                        // A control may have committed after the barrier. Leave
+                        // its wake pending until the journal has caught up.
+                        (durable && store.pending_task_control(None)?.is_none())
+                            .then_some(high_water)
+                    } else {
+                        None
+                    };
+                    if wakes.rebuild {
+                        keys.extend(store.due_remote_task_keys(now)?);
+                    } else if wakes.has_dependencies() {
+                        keys = store.task_dependency_keys(
+                            &wakes.accounts,
+                            &wakes.routes,
+                            &wakes.holds,
+                            &wakes.completed,
+                            wakes.disk_reclaimed,
+                        )?;
                     }
-                }
-                for task in wakes.check_results {
-                    if store.has_task_result_work(&task, now)? {
-                        keys.push(task);
+                    if rebuild || wakes.disk_reclaimed {
+                        keys.extend(store.task_replacement_disk_wait_keys()?);
                     }
-                }
-                let mut parents = Vec::new();
-                for child in wakes.children {
-                    if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
-                        parents.push(parent);
+                    if !rebuild && !wakes.assignments.is_empty() {
+                        keys.extend(store.task_assignment_keys(&wakes.assignments)?);
                     }
-                }
-                let (due, next) =
-                    store.task_controller_deadlines(now, &in_flight, &excluded, &suppressed)?;
-                keys.extend(due);
-                Ok((keys, parents, next, in_flight, through))
+                    // A failed follow-up read is not a failed Runtime operation.
+                    for task in wakes.check_intents {
+                        if store.next_task_runtime_intent(&task, now)?.is_some() {
+                            keys.push(task);
+                        }
+                    }
+                    for task in wakes.check_results {
+                        if store.has_task_result_work(&task, now)? {
+                            keys.push(task);
+                        }
+                    }
+                    let mut parents = Vec::new();
+                    for child in wakes.children {
+                        if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
+                            parents.push(parent);
+                        }
+                    }
+                    let deadlines = if rebuild {
+                        store.task_controller_deadlines(now, &in_flight, None, &suppressed)?
+                    } else {
+                        let mut deadlines = Vec::new();
+                        for task in wakes.refresh {
+                            deadlines.extend(store.task_controller_deadlines(
+                                now,
+                                &in_flight,
+                                Some(&task),
+                                &suppressed,
+                            )?);
+                        }
+                        deadlines
+                    };
+                    Ok((keys, parents, deadlines, in_flight, through))
+                })
             })
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
-        queue.ready.extend(keys);
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
+        if rebuild {
+            queue.timers.clear();
+            queue.armed.clear();
+        }
+        for (key, at) in deadlines {
+            if !queue.deferred.contains(&key) && !queue.reconciling.contains_key(&key) {
+                queue.disarm(&key);
+                queue.armed.insert(key.clone(), at);
+                queue.timers.insert((at, key));
+            }
+        }
+        for key in keys {
+            queue.wake(&key);
+        }
         for parent in parents {
             queue.wake(&parent);
         }
         if let Some(through) = through {
             queue.shared_through = through;
         }
-        let resource_wakes = self.read_resource_wakes(resource_excluded).await?;
-        Ok((next, resource_wakes, in_flight))
+        Ok((queue.drain_due(), in_flight))
     }
 
     /// Discover due resource work outside busy slots. A discovery failure
@@ -735,22 +829,29 @@ impl Router {
     }
 }
 
-fn shared_task_wake(event: &Event) -> bool {
-    event.kind.starts_with("provider.hold_")
-        || event.kind.starts_with("capacity.")
-        || terminal_task_event(event)
-        || matches!(
-            event.kind.as_str(),
-            "task.route_qualified"
-                | "task.launch_failed"
-                | "task.remote_terminal"
-                | "task.stop_confirmed"
-                | "task.custody_reaped"
-                | "claim.changed"
-                | "command.applied"
-                | "command.refused"
-                | "command.failed"
-        )
+impl Wakes {
+    fn has_dependencies(&self) -> bool {
+        self.disk_reclaimed
+            || !(self.accounts.is_empty()
+                && self.routes.is_empty()
+                && self.holds.is_empty()
+                && self.completed.is_empty())
+    }
+}
+
+impl TaskQueue {
+    fn drain_due(&mut self) -> Option<i64> {
+        let now = now_ms();
+        while let Some((at, _)) = self.timers.first() {
+            if *at > now {
+                return Some(*at);
+            }
+            let (_, key) = self.timers.pop_first().expect("first timer");
+            self.armed.remove(&key);
+            self.ready.insert(key);
+        }
+        None
+    }
 }
 
 fn terminal_task_event(event: &Event) -> bool {

@@ -331,9 +331,32 @@ pub(crate) fn enter_task_provider_hold_tx(
 }
 
 impl Store {
-    pub fn task_retained_route_wait(&self, task: &str) -> Result<Option<TaskRuntimeIntent>> {
+    /// Use the frozen profile for a resume, the current route for a refused
+    /// adoption. A Hold moves an observed session to provider wait, but an
+    /// adoption with no native work must stay parked until the Hold clears.
+    pub(super) fn retained_route_candidate(&self, task: &str) -> Result<Option<TaskRuntimeIntent>> {
         self.ensure_committed_reads()?;
-        retained_route_wait_on(&self.connection, task)
+        let conn = &self.connection;
+        let Some(intent) = retained_route_wait_on(conn, task)? else {
+            return Ok(None);
+        };
+        let route = &intent.attempt.route_binding;
+        let record = if intent.retained_resume {
+            self.task_resume_qualification(route)?
+        } else {
+            self.route_qualification(&route.route_id)?
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let adopted = intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
+        if !retained_qualification_on(conn, &intent, &record.binding)?
+            || (adopted && provider_holds::task_route_hold_on(conn, route, None)?.is_some())
+            || !continuation_ready_on(conn, task, &intent.attempt, adopted)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(intent))
     }
 
     pub fn continue_task_retained_route(
@@ -346,28 +369,34 @@ impl Store {
             let Some(intent) = retained_route_wait_on(tx, &refused.task)? else {
                 return Ok(Vec::new());
             };
-            let compatible = if intent.retained_resume {
-                intent.accepts_start_qualification(qualification)
-            } else {
-                intent
-                    .qualification_binding
-                    .as_ref()
-                    .is_some_and(|previous| {
-                        retained_route_matches(previous, qualification)
-                            && qualification.version == previous.version
-                    })
-            };
-            if intent.scope != *refused
-                || !compatible
-                || intent.check_start_qualification(tx, qualification)?
-                    != RouteQualificationStatus::Qualified
-            {
+            if intent.scope != *refused || !retained_qualification_on(tx, &intent, qualification)? {
                 return Ok(Vec::new());
             }
             let state = load_task_execution_state_on(tx, &refused.task)?;
             continue_settled_task_tx(tx, &state, &intent.attempt, None, Some(qualification), now)
         })
     }
+}
+
+fn retained_qualification_on(
+    conn: &Connection,
+    intent: &TaskRuntimeIntent,
+    qualification: &RouteQualificationBinding,
+) -> Result<bool> {
+    let compatible = if intent.retained_resume {
+        intent.accepts_start_qualification(qualification)
+    } else {
+        intent
+            .qualification_binding
+            .as_ref()
+            .is_some_and(|previous| {
+                retained_route_matches(previous, qualification)
+                    && qualification.version == previous.version
+            })
+    };
+    Ok(compatible
+        && intent.check_start_qualification(conn, qualification)?
+            == RouteQualificationStatus::Qualified)
 }
 
 fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRuntimeIntent>> {
@@ -494,6 +523,24 @@ pub(crate) fn continue_task_provider_tx(
     continue_settled_task_tx(tx, &state, attempt, probe_hold, None, now)
 }
 
+fn continuation_ready_on(
+    conn: &Connection,
+    task: &str,
+    attempt: &TaskAttempt,
+    adopted: bool,
+) -> Result<bool> {
+    let blocked: bool = db!(conn.query_row(
+        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempt_custody
+            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL))
+          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND EXISTS (
+            SELECT 1 FROM json_each(t.depends) dep
+            WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))) ",
+        params![task, attempt.id, adopted],
+        |row| row.get(0)
+    ));
+    Ok(!blocked && task_account_capacity_blocker_on(conn, &attempt.route_binding, None)?.is_none())
+}
+
 fn continue_settled_task_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
@@ -519,20 +566,10 @@ fn continue_settled_task_tx(
     if provider_hold.is_some() && (route_qualification.is_none() || adopted.is_some()) {
         return Ok(Vec::new());
     }
-    let blocked: bool = db!(tx.query_row(
-        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempt_custody
-            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL))
-          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND EXISTS (
-            SELECT 1 FROM json_each(t.depends) dep
-            WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))) ",
-        params![task, attempt.id, adopted.is_some()],
-        |row| row.get(0)
-    ));
     // A lost, absent start returns to Ready. Normal claim admission rechecks
     // dependencies and capacity and does not require a prior native session.
     if attempt.status != AttemptStatus::Lost
-        && (blocked
-            || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some())
+        && !continuation_ready_on(tx, task, attempt, adopted.is_some())?
     {
         return Ok(Vec::new());
     }

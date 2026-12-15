@@ -341,6 +341,7 @@ async fn run_provider_maintenance(
                 if recovered {
                     logging::record(&policy, "store.writer_recovered", &[], None);
                     router.signal_launch_wake();
+                    router.signal_task_policy();
                 }
                 if let Err(error) = router.expire_next_input_contexts().await {
                     logging::record(&policy, "daemon.context_expiry_failed", &[], Some(&error));

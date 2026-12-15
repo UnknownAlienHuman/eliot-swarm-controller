@@ -198,12 +198,12 @@ mod tasks;
 pub use task_attempts::{
     PreparedTaskStop, RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
     TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
-    TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
-    TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
-    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRevisionOutcome, TaskRuntimeIntent,
-    TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
-    TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
-    TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
+    TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind, TaskIntentWork,
+    TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRevisionOutcome,
+    TaskRuntimeIntent, TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback,
+    TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody,
+    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff, verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,
