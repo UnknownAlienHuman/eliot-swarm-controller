@@ -356,6 +356,19 @@ pub struct TaskResumeRequest {
     pub expected_rev: i64,
 }
 
+/// Owner request to replace the executor for one Task at the revision reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskMoveRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    /// Select a route explicitly; omission delegates to the accepted policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskSteerRequest {
@@ -622,6 +635,27 @@ impl TaskStopRequest {
 impl TaskResumeRequest {
     pub fn validate(&self) -> Result<()> {
         validate_task_control_request(&self.id, &self.task_id, self.expected_rev)
+    }
+
+    pub fn validate_response(&self, reply: &TaskControlResponse) -> Result<()> {
+        validate_task_control_response(&self.id, &self.task_id, self.expected_rev, reply)
+    }
+}
+
+impl TaskMoveRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;
+        if self
+            .route_id
+            .as_deref()
+            .is_some_and(|route_id| !valid_text(route_id) || route_id.len() > 256)
+        {
+            return Err(Error::invalid_field(
+                "route_id",
+                "nonblank route ID up to 256 bytes",
+            ));
+        }
+        Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskControlResponse) -> Result<()> {

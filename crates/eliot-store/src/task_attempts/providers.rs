@@ -104,7 +104,10 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql_error!())?;
-        if turns.is_empty() && !waiting {
+        if turns.is_empty()
+            && !waiting
+            && provider_holds::held_executors_on(&self.connection)?.is_empty()
+        {
             return Ok(Change::without_events(None));
         }
         self.task_write(|tx| {
@@ -124,10 +127,8 @@ impl Store {
                     provider_holds::apply_task_turn_outcome_tx(tx, *seq, turn, &policy, now)?;
                 events.extend(change.events);
                 match change.value {
-                    Some(provider_holds::TaskProviderTransition::Held { scope, attempts }) => {
-                        for attempt in attempts {
-                            events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
-                        }
+                    Some(provider_holds::TaskProviderTransition::Held { scope, attempt }) => {
+                        events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                     }
                     Some(provider_holds::TaskProviderTransition::CyberRefused {
                         scope,
@@ -185,6 +186,9 @@ impl Store {
                 if live {
                     provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
                 }
+            }
+            for (attempt, hold) in provider_holds::held_executors_on(tx)? {
+                events.extend(enter_task_provider_hold_tx(tx, &attempt, &hold, now)?);
             }
             Ok(Change {
                 value: after,

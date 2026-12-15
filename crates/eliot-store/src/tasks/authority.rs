@@ -747,7 +747,11 @@ pub(super) fn replay_bound_with<T>(
     let value: Value = decode(&receipt)?;
     let value = if matches!(
         method,
-        "task.edit" | "task.stop" | LAUNCH_TASK_CREATE_METHOD | BOUND_LAUNCH_TASK_CREATE_METHOD
+        "task.edit"
+            | "task.stop"
+            | "task.move"
+            | LAUNCH_TASK_CREATE_METHOD
+            | BOUND_LAUNCH_TASK_CREATE_METHOD
     ) {
         value.get("response").cloned().unwrap_or(value)
     } else {

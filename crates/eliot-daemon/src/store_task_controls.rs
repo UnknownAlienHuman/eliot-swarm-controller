@@ -10,9 +10,12 @@ use crate::{
 };
 use eliot_core::{
     Error, ErrorCode, Result, SecretPolicy,
-    api::{OwnerInboxItemRef, TaskControlResponse, TaskResumeRequest, TaskStopRequest},
+    api::{
+        OwnerInboxItemRef, TaskControlResponse, TaskMoveRequest, TaskResumeRequest, TaskStopRequest,
+    },
 };
 use eliot_plugin::sync::LockExt;
+use eliot_store::Change;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -150,6 +153,34 @@ impl StoreLock {
         let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
         let id =
             matches!(&context.caller, AdmissionCaller::Local(_)).then_some(request.id.as_str());
+        self.commit_task_control_with_journal(&context, id, |store| {
+            store.resume_task(&context.caller, &request, &policy, now_ms())
+        })
+        .await
+    }
+
+    pub(crate) async fn commit_task_move(
+        self: &Arc<Self>,
+        request: TaskMoveRequest,
+        context: TaskControlContext,
+    ) -> Result<TaskControlResponse> {
+        let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
+        let id =
+            matches!(&context.caller, AdmissionCaller::Local(_)).then_some(request.id.as_str());
+        self.commit_task_control_with_journal(&context, id, |store| {
+            store.move_task(&context.caller, &request, &policy, now_ms())
+        })
+        .await
+    }
+
+    async fn commit_task_control_with_journal(
+        self: &Arc<Self>,
+        context: &TaskControlContext,
+        id: Option<&str>,
+        mut operation: impl for<'a> FnMut(
+            &mut StoreAdmission<'a>,
+        ) -> Result<Change<TaskControlResponse>>,
+    ) -> Result<TaskControlResponse> {
         let admission = self.task_control_journal.admission.lock().await;
         let (change, boundary) = loop {
             let pending = {
@@ -160,9 +191,7 @@ impl StoreLock {
                     through
                 } else {
                     context.check_decision(&store)?;
-                    let change = measure_admission(|| {
-                        store.resume_task(&context.caller, &request, &policy, now_ms())
-                    })?;
+                    let change = measure_admission(|| operation(&mut store))?;
                     break (change, store.into_task_control_boundary(id));
                 }
             };

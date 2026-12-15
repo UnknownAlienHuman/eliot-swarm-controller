@@ -1145,6 +1145,16 @@ pub(crate) enum TaskCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
     },
+    /// Replace a Task executor at the expected revision.
+    Move {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        /// Select a route explicitly; omission uses policy.
+        #[arg(long)]
+        route: Option<String>,
+    },
     /// Deliver text to the current Task Attempt turn.
     Steer {
         #[arg(value_name = "TASK_ID")]

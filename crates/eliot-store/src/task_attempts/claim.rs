@@ -248,6 +248,7 @@ impl Store {
             (Some(route), Some(qualification)) => {
                 launch
                     .as_ref()
+                    .filter(|_| state.r#gen == 0)
                     .map_or(Ok(true), |launch| launch.matches_route(route))?
                     && admission_gate::qualified_binding_matches(tx, route, qualification)?
             }

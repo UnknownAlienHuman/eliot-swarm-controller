@@ -205,7 +205,7 @@ impl<'a> TaskAdmission<'a> {
             requeue,
         } = apply(tx, &payload)?;
         if let Some((_, context)) = &mut control
-            && matches!(method, "task.stop" | "task.resume")
+            && matches!(method, "task.stop" | "task.resume" | "task.move")
         {
             *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
         }
@@ -682,6 +682,14 @@ impl Store {
                         record.at,
                     )
                     .map(|_| ()),
+                "task.move" => self
+                    .move_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
                 "task.resume" if record.version == 3 => self
                     .replay_secret_scan_resume(
                         &decode_control_payload(&record)?,
@@ -879,6 +887,16 @@ fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord
 pub struct TaskControlReader<'a>(pub(crate) &'a Connection);
 
 impl TaskControlReader<'_> {
+    pub fn has_executor_move(&self) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE method='task.move')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
     /// Tasks created by managers and triggers need not have an Owner frame.
     /// Include definitions awaiting a plan, edit or trigger admission.
     pub fn has_task_class(&self) -> Result<bool> {
@@ -1032,7 +1050,7 @@ pub(crate) fn task_control_context(
                 |row| row.get(0),
             )
             .optional())
-    } else if matches!(method, "task.stop" | "task.resume") {
+    } else if matches!(method, "task.stop" | "task.resume" | "task.move") {
         db!(tx.query_row(
             "SELECT json_array(rev,gen,status,current_attempt_id,scope,budget_root_id,attempts_left,
                                wall_left_ms/60000,usd_left,held_reason,held_reason_before,

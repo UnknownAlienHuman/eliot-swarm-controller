@@ -332,29 +332,33 @@ pub(crate) fn task_native_fact(
             if !exact(thread_id, turn_id) {
                 return Ok(None);
             }
-            let provider_kind = error
-                .provider_restriction()
-                .map(|restriction| restriction.kind);
+            let restriction = error.provider_restriction();
             let notice = NativeNotice {
                 turn_id: expected_turn.to_owned(),
                 kind: native_error_notice_kind(error, notification.will_retry == Some(true)),
-                provider_kind,
+                provider_kind: restriction.as_ref().map(|r| r.kind),
                 // Native prose is deliberately not retained by the Task path.
                 message: None,
                 truncated: false,
             };
+            let mut data = serde_json::to_value(notice).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Codex Task native notice could not be encoded",
+                )
+            })?;
+            // A final request refusal can precede (or outlive) the turn
+            // terminal. Leave terminal accounting and hook evidence to Codex.
+            if !state.terminal
+                && notification.will_retry == Some(false)
+                && let Some(restriction) = restriction
+            {
+                data["will_retry"] = json!(false);
+                data["origin"] = json!("provider");
+                data["provider_restriction"] = json!(restriction);
+            }
             let digest = digest()?;
-            event(
-                "turn.notice",
-                &format!("error-{digest}"),
-                serde_json::to_value(notice).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Codex Task native notice could not be encoded",
-                    )
-                })?,
-                None,
-            )
+            event("turn.notice", &format!("error-{digest}"), data, None)
         }
         _ => Ok(None),
     }

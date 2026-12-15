@@ -311,7 +311,7 @@ pub(super) fn settle_task_provider_probe_tx(
         return Ok(Change {
             value: Some(TaskProviderTransition::Held {
                 scope: hold.to_owned(),
-                attempts: vec![outcome.scope.clone()],
+                attempt: outcome.scope.clone(),
             }),
             events: vec![reschedule_task_probe_tx(
                 tx,
@@ -395,7 +395,7 @@ pub(super) fn settle_task_provider_probe_tx(
     } else {
         TaskProviderTransition::Held {
             scope: hold.to_owned(),
-            attempts: vec![outcome.scope.clone()],
+            attempt: outcome.scope.clone(),
         }
     };
     Ok(Change {

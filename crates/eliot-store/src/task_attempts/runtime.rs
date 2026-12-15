@@ -568,7 +568,7 @@ pub(super) fn require_bound_executor_start_on(
         return Ok(());
     };
     let project = super::projects::project_registration_tx(conn, &intent.project_id)?;
-    if !binding.matches_route(&intent.attempt.route_binding)?
+    if (intent.scope.r#gen == 1 && !binding.matches_route(&intent.attempt.route_binding)?)
         || project
             .as_ref()
             .is_none_or(|project| !binding.matches_project(project))

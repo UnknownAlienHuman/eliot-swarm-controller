@@ -692,6 +692,9 @@ macro_rules! swarm_methods {
             TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
                 true, [Owner, RemoteManager, Agent], true, 30, direct task_resume(request, principal),
                 checked, "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+            TaskMove: "task.move", $crate::api::TaskMoveRequest => $crate::api::TaskControlResponse,
+                true, [Owner], true, 30, direct task_move(request, principal),
+                checked, "Replace a Task executor at its expected revision, optionally selecting a route. Omit route_id to use policy. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"route_id":"route-1"};
             TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
                 true, [Owner, RemoteManager, Agent], true, 40, direct task_steer(request, principal),
                 checked, "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};

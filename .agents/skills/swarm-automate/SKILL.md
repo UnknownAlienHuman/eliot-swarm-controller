@@ -27,6 +27,7 @@ swarm task edit --task-id <id> --expected-rev <rev> --definition task.json
 swarm task steer <task-id> "text" --expected-rev <rev> --gen <g> --attempt-id <attempt>
 swarm task stop --task-id <id> --expected-rev <rev> --reason "pause requested"
 swarm task resume --task-id <id> --expected-rev <rev>
+swarm task move --task-id <id> --expected-rev <rev> [--route <route-id>]  # Owner only
 swarm task cancel --task-id <id> --expected-rev <rev> --reason "no longer needed"
 swarm task gate --task-id <id>
 swarm task gate-decide --task-id <id> --expected-rev <rev> --gate-id <gate-id>
@@ -81,7 +82,7 @@ price = "unknown"
 verified_version = "<harness version that qualified>"
 ```
 
-- **Failover.** A provider refusal or a spent quota moves work along `fallback` and `priority`. Unknown quota is not zero quota.
+- **Failover.** A confirmed provider restriction or an Owner move without a route selects the next eligible profile in the Task class. A named move requests one Project-allowed route. The new executor receives the previous branch tip after the writer stops. Check `task get` for the new generation or a wait.
 - **Model ids.** Take them from `swarm models`. Never guess one.
 - **After a harness update,** run `routes qualify` again.
 

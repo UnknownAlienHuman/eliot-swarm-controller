@@ -9,9 +9,10 @@ use eliot_core::api::{
     TaskEditGetRequest, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
     TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
     TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
-    TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
-    TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
+    TaskManagerStartResponse, TaskMoveRequest, TaskMutationResponse, TaskPlanRequest,
+    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest,
+    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    task_plan_section,
 };
 use eliot_store::{
     LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork,
@@ -824,6 +825,19 @@ impl Router {
             .inner
             .store
             .commit_task_resume(params.decode()?, self.task_control_context(principal))
+            .await?;
+        task_reply(response)
+    }
+
+    pub(super) async fn task_move(
+        &self,
+        params: RpcParams<'_, TaskMoveRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskControlResponse>> {
+        let response = self
+            .inner
+            .store
+            .commit_task_move(params.decode()?, self.task_control_context(principal))
             .await?;
         task_reply(response)
     }

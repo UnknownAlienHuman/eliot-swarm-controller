@@ -142,7 +142,7 @@ impl TaskTurnOutcome {
 pub(crate) enum TaskProviderTransition {
     Held {
         scope: String,
-        attempts: Vec<core::CommandScope>,
+        attempt: core::CommandScope,
     },
     AuxHeld {
         scope: core::CommandScope,
@@ -170,10 +170,19 @@ pub(crate) fn read_task_turn_outcomes(
         .optional()
         .map_err(sql_error!())?
         .unwrap_or_default();
+    // A non-retrying structured refusal settles the provider request only.
+    // Never manufacture a turn terminal or close an unknown Runtime effect.
     let mut statement = connection
         .prepare_cached(
             "SELECT seq,data FROM events WHERE seq>?1 AND kind='turn.completed'
           AND source='runtime' AND task_id IS NOT NULL AND native_id IS NOT NULL
+         UNION ALL
+         SELECT seq,json_set(data,'$.outcome','failure') FROM events
+          WHERE seq>?1 AND kind='turn.notice' AND source='runtime'
+            AND task_id IS NOT NULL AND native_id IS NOT NULL AND current=1
+            AND json_extract(data,'$.kind')='error' AND json_extract(data,'$.origin')='provider'
+            AND json_type(data,'$.will_retry')='false'
+            AND json_type(data,'$.provider_restriction')='object'
          ORDER BY seq LIMIT 128",
         )
         .map_err(sql_error!())?;
@@ -404,16 +413,6 @@ pub(crate) fn apply_task_turn_outcome_tx(
         terminal_seq: Some(seq),
     };
     let event = record_task_hold_tx(tx, &route_scope, &route, evidence, policy, now)?;
-    let mut attempts = vec![scope.clone()];
-    if kind == ProviderRestrictionKind::Breaker && event.is_some() {
-        attempts.extend(failed_task_turns_on_route(
-            tx,
-            &route,
-            &route_scope,
-            seq,
-            &scope.task,
-        )?);
-    }
     let transition = if auxiliary {
         TaskProviderTransition::AuxHeld {
             scope: scope.clone(),
@@ -421,7 +420,7 @@ pub(crate) fn apply_task_turn_outcome_tx(
     } else {
         TaskProviderTransition::Held {
             scope: route_scope,
-            attempts,
+            attempt: scope.clone(),
         }
     };
     Ok(Change {
@@ -512,64 +511,36 @@ fn decode_task_route(raw: &str) -> Result<core::AcceptedRouteBinding> {
     })
 }
 
-// Earlier failures can belong to other live Tasks. Park only Attempts whose
-// current, applied turn has already failed on this exact route.
-fn failed_task_turns_on_route(
-    tx: &Transaction<'_>,
-    route: &core::AcceptedRouteBinding,
-    route_scope: &str,
-    seq: i64,
-    triggering_task: &str,
-) -> Result<Vec<core::CommandScope>> {
-    let mut statement = tx
-        .prepare_cached(
-            "SELECT json_extract(e.data,'$.scope'),a.route_binding_json
-             FROM tasks t
-             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
-                AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev
-             JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
-             JOIN events e ON e.seq=(
-                SELECT terminal.seq FROM events terminal INDEXED BY events_task_runtime_native
-                JOIN task_runtime_intents i ON i.op_id=terminal.runtime_id AND i.kind='start'
-                  AND i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
-                WHERE terminal.task_id=t.id AND terminal.task_gen=t.gen
-                  AND terminal.attempt_id=a.attempt_id AND terminal.task_rev=t.rev
-                  AND terminal.kind='turn.completed' AND terminal.source='runtime'
-                  AND terminal.native_id IS NOT NULL AND terminal.current=1 AND terminal.seq<=?2
-                  AND json_extract(terminal.data,'$.turn_id')=c.turn_id
-                ORDER BY terminal.seq DESC LIMIT 1
-             )
-             WHERE t.id<>?3 AND t.status='running' AND a.status='running'
-               AND c.turn_start_state='applied'
-               AND json_extract(a.route_binding_json,'$.route_id')=?1
-               AND json_extract(e.data,'$.outcome')='failure'
-               AND (json_extract(e.data,'$.origin') IS NULL
-                 OR json_extract(e.data,'$.origin') NOT IN
-                   ('swarm','harness_contract_mismatch','environment','local','provider_policy'))
-               AND COALESCE(json_extract(e.data,'$.native_error.code'), '')
-                   NOT IN ('model_mismatch','cyber_policy')
-             ORDER BY t.id",
-        )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map(params![route.route_id, seq, triggering_task], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(sql_error!())?;
-    let mut attempts = Vec::new();
-    for row in rows {
-        let (scope, binding) = row.map_err(sql_error!())?;
-        let binding = decode_task_route(&binding)?;
-        if binding.scope()? == route_scope {
-            attempts.push(serde_json::from_str(&scope).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Committed Task turn scope is invalid",
-                )
-            })?);
+/// A Hold can also arrive through another Task, an Agent or quota readback.
+/// Only the exact probe may continue on its held route. Use the current
+/// authorized revision even if the Runtime started before an edit.
+pub(crate) fn held_executors_on(conn: &Connection) -> Result<Vec<(core::CommandScope, String)>> {
+    let mut statement = db!(conn.prepare_cached(
+        "SELECT i.op_id,t.id,t.rev,t.gen,a.attempt_id,a.route_binding_json
+         FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+           AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+         JOIN task_runtime_intents i ON i.op_id=(
+             SELECT op_id FROM task_runtime_intents WHERE attempt_id=a.attempt_id
+               AND kind='start' AND state='applied' ORDER BY created_at DESC,op_id DESC LIMIT 1)
+         WHERE t.status='running' AND a.role='executor' AND a.status='running'
+           AND EXISTS(SELECT 1 FROM provider_holds)"
+    ));
+    let mut rows = db!(statement.query([]));
+    let mut affected = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        let scope = core::CommandScope {
+            op_id: db!(row.get(0)),
+            task: db!(row.get(1)),
+            rev: db!(row.get(2)),
+            r#gen: db!(row.get(3)),
+            attempt_id: db!(row.get(4)),
+        };
+        let binding = decode_task_route(&db!(row.get::<_, String>(5)))?;
+        if let Some((hold, _)) = task_route_hold_on(conn, &binding, Some(&scope))? {
+            affected.push((scope, hold));
         }
     }
-    Ok(attempts)
+    Ok(affected)
 }
 
 pub(super) fn has_intervening_task_refusal_tx(

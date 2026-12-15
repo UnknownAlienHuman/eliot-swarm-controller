@@ -40,7 +40,8 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// single-capability readers are deliberately not interchangeable. Reader 8
 /// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
 /// Reader 12 accepts class in stored and journaled Task definitions.
-pub const CONTROL_READER_VERSION: u8 = 12;
+/// Reader 13 replays Owner moves and understands their replacement authority.
+pub const CONTROL_READER_VERSION: u8 = 13;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 /// Store schema version from which every release reads adoption frames,
@@ -2176,7 +2177,8 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
         return false;
     }
     // Scanner receipts change the Store reader, not the journal frame grammar.
-    let reader = if matches!(reader, 10..=12) { 9 } else { reader };
+    let moves = reader == 13;
+    let reader = if matches!(reader, 10..=13) { 9 } else { reader };
     let reads_v1 = match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
@@ -2194,6 +2196,7 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                         .get("check_binding")
                         .is_none_or(serde_json::Value::is_null))
                 && (record.method == "task.adopt"
+                    || (moves && record.method == "task.move")
                     || (reader >= 2
                         && record.method == eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD)
                     || READER_ZERO_METHODS.contains(&record.method.as_str()))
@@ -2355,6 +2358,12 @@ impl RollbackReaderCheck {
 }
 
 fn verify_rollback_store_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    if reader < 13 && store.has_executor_move()? {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            "Stored executor moves require control reader 13",
+        ));
+    }
     if reader < 12 && store.has_task_class()? {
         return Err(Error::new(
             ErrorCode::RollbackHeld,
