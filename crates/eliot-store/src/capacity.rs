@@ -990,6 +990,41 @@ impl Store {
         Ok(retained)
     }
 
+    /// One retained generation by key, or None when it no longer holds a
+    /// restart reservation. Same row predicate and custody readback as the
+    /// paged inventory, for keyed rechecks after an exact exit or Store fact.
+    pub fn restart_retained_generation(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<Option<RetainedGeneration>> {
+        let agent_num = parse_agent_id(agent)?;
+        let namespace: Option<Option<String>> = self
+            .connection
+            .query_row(
+                &format!(
+                    "SELECT a.custody_namespace FROM agents a
+                     WHERE a.id = ?1 AND a.generation = ?2 AND {RESTART_RETAINED_RESERVATION}"
+                ),
+                params![agent_num, generation],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some(custody_namespace) = namespace else {
+            return Ok(None);
+        };
+        let (processes, processes_truncated) =
+            self.recorded_custody_processes(agent, generation)?;
+        Ok(Some(RetainedGeneration {
+            agent: agent.to_owned(),
+            generation,
+            custody_namespace,
+            processes,
+            processes_truncated,
+        }))
+    }
+
     /// Bounded custody readback and whether any needed records were omitted.
     pub fn recorded_custody_processes(
         &self,

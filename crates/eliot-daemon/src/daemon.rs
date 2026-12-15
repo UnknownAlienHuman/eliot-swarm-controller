@@ -1082,21 +1082,27 @@ async fn spawn_workers(
             owner_router.recover_owner_batches().await;
         }
     });
-    // Finish boot evidence before following custody changes so each
-    // pass sees durable outcomes.
+    // Supervision owns both tasks. Follow keeps processing keyed exits
+    // while command recovery and the remaining boot probes run.
+    let (boot_done_tx, boot_done_rx) = tokio::sync::oneshot::channel();
+    let (probes_done, probes_ready) = tokio::sync::oneshot::channel();
+    capacity_recheck.spawn(restart_recovery::follow(
+        capacity.clone(),
+        first_pass,
+        boot_done_rx,
+        probes_done,
+    ));
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        // Only the final coverage decision needs both results. Each Resume
-        // waits for its own custody readback and its registered ancestors.
-        let (report, (accepted, boot)) = tokio::join!(
-            restart_recovery::settle(&capacity, first_pass, true),
-            capacity.router.dispatch_rebuilt_commands(
+        let (accepted, boot) = capacity
+            .router
+            .dispatch_rebuilt_commands(
                 boot_commands,
                 update_attempt.as_deref(),
                 capacity.on_restart,
                 owner_inventory,
-            ),
-        );
+            )
+            .await;
         let accepted_complete = accepted.is_ok();
         let accepted_retry = matches!(&accepted, Ok(Some(_)));
         if let Err(error) = accepted {
@@ -1110,12 +1116,7 @@ async fn spawn_workers(
                 Some(&error),
             );
         }
-        // A settled Provider Hold leaves one Agent waiting for retry after a
-        // complete scan. It must not make the update's rollback coverage look
-        // incomplete or hide decisions for unrelated Agents.
-        capacity
-            .router
-            .finish_update_boot(accepted_complete && boot.is_ok());
+        let complete = accepted_complete && boot.is_ok();
         let retry_resume = accepted_retry || boot.as_ref().map_or(true, Option::is_some);
         if let Err(error) = boot {
             logging::record(
@@ -1128,8 +1129,23 @@ async fn spawn_workers(
                 Some(&error),
             );
         }
+        let _ = boot_done_tx.send(retry_resume);
+        // Commands only wait on their own custody and ancestors. Final
+        // rollback coverage also needs the probes with no Resume candidate.
+        if probes_ready.await.is_err() {
+            logging::record(
+                &capacity.policy,
+                "daemon.restart_capacity_failed",
+                &[],
+                Some(&Error::new(
+                    ErrorCode::Unknown,
+                    "restart follow ended before settling boot custody",
+                )),
+            );
+            return;
+        }
+        capacity.router.finish_update_boot(complete);
         restart_ready.send_replace(true);
-        restart_recovery::follow(capacity, report, retry_resume).await;
     });
     let operations_router = router.clone();
     let operations_root = data_dir.path().to_path_buf();
