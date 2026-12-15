@@ -1,14 +1,19 @@
-//! The controller owns only transient wake and worker state. Each worker
-//! reconciles one Task against committed facts before requesting a dispatch.
+//! The controller owns only transient wake and worker state. Store rechecks
+//! each Task, Agent command and managed workspace against committed facts.
 use super::*;
 use std::{
     collections::{BTreeSet, HashMap},
+    path::PathBuf,
     time::Duration,
 };
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
 type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
+
+// One delayed read per command transition, anchored to the Store timestamp.
+const RECEIPT_GRACE_MS: i64 = 10_000;
+const WORKTREE_READERS: usize = 4;
 
 #[derive(Default)]
 struct TaskQueue {
@@ -27,6 +32,11 @@ struct TaskQueue {
     timers: BTreeSet<(i64, String)>,
     armed: HashMap<String, i64>,
     exits: HashMap<String, Vec<Recovery>>,
+    commands: HashMap<String, i64>,
+    worktrees: HashSet<String>,
+    #[cfg(any(windows, target_os = "linux"))]
+    watched: HashMap<PathBuf, notify::RecommendedWatcher>,
+    watch_retry: Option<i64>,
 }
 
 #[derive(Default)]
@@ -39,16 +49,19 @@ struct Wakes {
     disk_reclaimed: bool,
     refresh: HashSet<String>,
     rebuild: bool,
+    all_commands: bool,
+    inventory: bool,
+    commands: HashSet<String>,
+    worktrees: HashSet<String>,
+    scopes: HashSet<(String, i64)>,
     children: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
 }
 
-/// Resource reconciliation slots. Git cleanup is serialized per repository
-/// common directory; missing-worktree readback runs in its own slot so a
-/// slow worktree never holds unrelated Git cleanup. A slot holds at most
-/// one worker; different slots reconcile independently.
-const RESOURCE_WORKTREES_SLOT: &str = "worktrees";
+/// Serialize Git cleanup per common directory and checkout readback per
+/// Agent. A failed slot never holds up unrelated resources.
+const RESOURCE_WORKTREE_PREFIX: &str = "worktree:";
 const RESOURCE_GIT_PREFIX: &str = "git:";
 const RESOURCE_DISCOVERY_PAGE: i64 = 64;
 const RESOURCE_SCOPED_RETRY: Duration = Duration::from_secs(30);
@@ -56,10 +69,63 @@ const RESOURCE_SCOPED_RETRY: Duration = Duration::from_secs(30);
 struct ResourceWakes {
     next: Option<i64>,
     git: Vec<String>,
-    worktrees: bool,
 }
 
 impl TaskQueue {
+    // Observe directory entries even for stopped Agents. Hints only select
+    // keys. The ordinary command still proves absence and checks generation.
+    fn bind_worktrees(
+        &mut self,
+        bindings: Vec<(String, String)>,
+        paths: &broadcast::Sender<Option<PathBuf>>,
+        rebuild: bool,
+    ) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let mut parents = HashMap::<_, Vec<_>>::new();
+            for (agent, path) in &bindings {
+                if let Some(parent) = Path::new(path).parent() {
+                    parents.entry(parent).or_default().push(agent.clone());
+                }
+            }
+            self.watched
+                .retain(|path, _| parents.contains_key(path.as_path()));
+            self.watch_retry = None;
+            for (parent, agents) in parents {
+                if self.watched.contains_key(parent) {
+                    continue;
+                }
+                let tx = paths.clone();
+                let root = parent.to_owned();
+                let watcher = crate::fs_invalidation::watch_events(
+                    move |event| {
+                        let Some(event) = event.filter(|e| !e.paths.is_empty()) else {
+                            let _ = tx.send(None);
+                            return;
+                        };
+                        for path in event.paths {
+                            let leaf = path.file_name().filter(|_| path != root);
+                            let _ = tx.send(leaf.map(|name| root.join(name)));
+                        }
+                    },
+                    vec![(parent.to_owned(), notify::RecursiveMode::NonRecursive)],
+                );
+                match watcher {
+                    Ok(watcher) => {
+                        self.watched.insert(parent.to_owned(), watcher);
+                    }
+                    Err(_) => self.watch_retry = Some(now_ms().saturating_add(60_000)),
+                }
+                // Failed registrations alone retain a retry deadline.
+                self.worktrees.extend(agents);
+            }
+        }
+        if rebuild {
+            self.worktrees
+                .extend(bindings.into_iter().map(|(agent, _)| agent));
+        }
+    }
+
     fn task_event(&mut self, task: &str, seq: i64) {
         if let Some(rows) = self.suppressed.get_mut(task) {
             let before = rows.len();
@@ -136,6 +202,35 @@ impl TaskQueue {
                             _ => {}
                         }
                     }
+                    let family = event.kind.split('.').next().unwrap_or_default();
+                    let workspace = matches!(family, "workspace" | "git" | "agent" | "capacity");
+                    if let Some(id) = event.data["command_id"].as_str() {
+                        wakes.commands.insert(id.to_owned());
+                    }
+                    if workspace
+                        || matches!(
+                            family,
+                            "command" | "process" | "source" | "turn" | "session" | "custody"
+                        )
+                    {
+                        if let Some(scope) = event.agent.clone().zip(event.generation) {
+                            wakes.scopes.insert(scope);
+                        } else {
+                            wakes.all_commands = true;
+                        }
+                    }
+                    wakes.inventory |= family == "workspace";
+                    // A refused removal restores Ready. Its own receipt isn't
+                    // a change to the checkout and mustn't submit it again.
+                    let restored = family == "workspace"
+                        && event.data["outcome"]["stage"] == "removal"
+                        && event.data["outcome"]["result"]["state"] == "failed";
+                    if workspace
+                        && !restored
+                        && let Some(agent) = event.agent
+                    {
+                        wakes.worktrees.insert(agent);
+                    }
                 }
                 Err(RecvError::Lagged(_)) => {
                     wakes.rebuild = true;
@@ -148,7 +243,15 @@ impl TaskQueue {
                     ));
                 }
             }
-            if !wakes.has_dependencies() && wakes.assignments.is_empty() && self.ready.is_empty() {
+            if !wakes.has_dependencies()
+                && wakes.assignments.is_empty()
+                && !wakes.inventory
+                && !wakes.all_commands
+                && self.ready.is_empty()
+                && wakes.scopes.is_empty()
+                && wakes.commands.is_empty()
+                && wakes.worktrees.is_empty()
+            {
                 next = events.recv().await;
                 remaining = events.len();
                 continue;
@@ -190,11 +293,13 @@ impl Router {
         workspaces: &WorkspaceManager,
         bus: &Bus,
         mut shutdown: watch::Receiver<bool>,
+        admissions: tokio::sync::mpsc::Sender<Vec<String>>,
     ) -> Result<()> {
         let mut events = bus.subscribe();
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut queue = TaskQueue::default();
         let mut recoveries = JoinSet::new();
+        let (paths, mut changed) = broadcast::channel::<Option<PathBuf>>(256);
         self.recover_task_starts(&mut queue, &mut recoveries)
             .await?;
         let mut initial = true;
@@ -221,8 +326,15 @@ impl Router {
             resource_retry.retain(|_, at| *at > Instant::now());
             let mut resource_excluded = resource_running.clone();
             resource_excluded.extend(resource_retry.keys().cloned());
+            wakes.inventory |= queue.watch_retry.is_some_and(|at| at <= now_ms());
             let (next, in_flight) = self
-                .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight)
+                .read_task_wakes(
+                    &mut queue,
+                    std::mem::take(&mut wakes),
+                    in_flight,
+                    (initial && !admissions.is_closed()).then_some(&admissions),
+                    &paths,
+                )
                 .await?;
             if initial {
                 self.note_worker_task_running(Self::TASK_CONTROLLER);
@@ -270,6 +382,26 @@ impl Router {
                 claims.insert(worker.id(), (key, busy));
             }
 
+            // A wake during observation stays queued for a fresh read.
+            let active = resource_running
+                .iter()
+                .filter(|slot| slot.starts_with(RESOURCE_WORKTREE_PREFIX))
+                .count();
+            for agent in queue
+                .worktrees
+                .extract_if(|key| {
+                    !resource_excluded.contains(&format!("{RESOURCE_WORKTREE_PREFIX}{key}"))
+                })
+                .take(WORKTREE_READERS - active)
+            {
+                let slot = format!("{RESOURCE_WORKTREE_PREFIX}{agent}");
+                resource_running.insert(slot.clone());
+                let router = self.clone();
+                resources.spawn(async move {
+                    let outcome = router.reconcile_worktree(&agent).await;
+                    (slot, outcome)
+                });
+            }
             // Start keyed reconciliation before independent resource discovery.
             let resource_wakes = self.read_resource_wakes(&resource_excluded).await?;
             let retry_next = resource_retry
@@ -283,6 +415,8 @@ impl Router {
                 .into_iter()
                 .chain(resource_wakes.next)
                 .chain(retry_next)
+                .chain(queue.commands.values().copied())
+                .chain(queue.watch_retry)
                 .min();
             let deadline = async {
                 if let Some(at) = next {
@@ -294,15 +428,6 @@ impl Router {
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
                 () = deadline, if next.is_some() => {
-                    if resource_wakes.worktrees
-                        && resource_running.insert(RESOURCE_WORKTREES_SLOT.to_owned())
-                    {
-                        let router = self.clone();
-                        resources.spawn(async move {
-                            let outcome = router.reconcile_missing_worktrees().await;
-                            (RESOURCE_WORKTREES_SLOT.to_owned(), outcome)
-                        });
-                    }
                     for common in &resource_wakes.git {
                         let slot = format!("{RESOURCE_GIT_PREFIX}{common}");
                         if !resource_running.insert(slot.clone()) {
@@ -317,6 +442,20 @@ impl Router {
                     }
                 }
                 Ok(()) = progress.changed() => {}
+                // One permit covers all committed drains, including older generations.
+                () = bus.reader_drained.notified() => wakes.all_commands = true,
+                hint = changed.recv() => match hint {
+                    Ok(Some(path)) => {
+                        if let Some(workspace) = self.read_snapshot(move |s| s.get_workspace_by_path(&path.to_string_lossy())).await? {
+                            queue.worktrees.insert(workspace.agent);
+                        }
+                    }
+                    _ => {
+                        #[cfg(any(windows, target_os = "linux"))]
+                        queue.watched.clear();
+                        wakes.inventory = true;
+                    }
+                },
                 Some(result) = resources.join_next(), if !resources.is_empty() => {
                     let (slot, outcome) = result.map_err(|_| Error::new(ErrorCode::WorkerTaskFailed, "Resource reconciliation worker failed"))?;
                     resource_running.remove(&slot);
@@ -328,6 +467,9 @@ impl Router {
                             return Err(error);
                         }
                         resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
+                        if let Some(agent) = slot.strip_prefix(RESOURCE_WORKTREE_PREFIX) {
+                            queue.worktrees.insert(agent.to_owned());
+                        }
                         let mut diagnostic = error;
                         *diagnostic.message =
                             format!("Resource {slot}: {}", diagnostic.message);
@@ -558,8 +700,10 @@ impl Router {
     async fn read_task_wakes(
         &self,
         queue: &mut TaskQueue,
-        wakes: Wakes,
+        mut wakes: Wakes,
         in_flight: HashMap<String, bool>,
+        admissions: Option<&tokio::sync::mpsc::Sender<Vec<String>>>,
+        paths: &broadcast::Sender<Option<PathBuf>>,
     ) -> Result<(Option<i64>, HashMap<String, bool>)> {
         let durable = if wakes.rebuild {
             let boundary = self
@@ -618,7 +762,14 @@ impl Router {
                 .await?;
         }
         let rebuild = wakes.rebuild;
+        queue.worktrees.extend(wakes.worktrees.drain());
+        let now = now_ms();
         if !rebuild
+            && !wakes.inventory
+            && !wakes.all_commands
+            && wakes.commands.is_empty()
+            && wakes.scopes.is_empty()
+            && !queue.commands.values().any(|at| *at <= now)
             && !wakes.has_dependencies()
             && wakes.assignments.is_empty()
             && wakes.children.is_empty()
@@ -631,7 +782,7 @@ impl Router {
         for task in &wakes.refresh {
             queue.disarm(task);
         }
-        let readers = self.inner.projection_readers.clone();
+        let boot = admissions.is_some();
         let suppressed: Vec<_> = queue
             .suppressed
             .iter()
@@ -640,76 +791,118 @@ impl Router {
                     .map(|(kind, id)| (task.clone(), *kind, id.clone()))
             })
             .collect();
-        let (keys, parents, deadlines, in_flight, through) =
-            tokio::task::spawn_blocking(move || {
-                readers.read(|store| {
-                    let now = now_ms();
-                    let mut keys = Vec::new();
-                    let through = if rebuild {
-                        let high_water = store.high_water()?;
-                        keys = store.task_controller_keys(now)?;
-                        keys.extend(store.task_aggregate_work_keys()?);
-                        keys.extend(store.task_result_work_keys(now)?);
-                        // A control may have committed after the barrier. Leave
-                        // its wake pending until the journal has caught up.
-                        (durable && store.pending_task_control(None)?.is_none())
-                            .then_some(high_water)
-                    } else {
-                        None
-                    };
-                    if wakes.rebuild {
-                        keys.extend(store.due_remote_task_keys(now)?);
-                    } else if wakes.has_dependencies() {
-                        keys = store.task_dependency_keys(
-                            &wakes.accounts,
-                            &wakes.routes,
-                            &wakes.holds,
-                            &wakes.completed,
-                            wakes.disk_reclaimed,
-                        )?;
+        let (keys, parents, deadlines, in_flight, through, commands, worktrees) = self
+            .read_snapshot(move |store| {
+                let now = now_ms();
+                let mut keys = Vec::new();
+                let through = if rebuild {
+                    let high_water = store.high_water()?;
+                    keys = store.task_controller_keys(now)?;
+                    keys.extend(store.task_aggregate_work_keys()?);
+                    keys.extend(store.task_result_work_keys(now)?);
+                    // A control may have committed after the barrier. Leave
+                    // its wake pending until the journal has caught up.
+                    (durable && store.pending_task_control(None)?.is_none()).then_some(high_water)
+                } else {
+                    None
+                };
+                if wakes.rebuild {
+                    keys.extend(store.due_remote_task_keys(now)?);
+                } else if wakes.has_dependencies() {
+                    keys = store.task_dependency_keys(
+                        &wakes.accounts,
+                        &wakes.routes,
+                        &wakes.holds,
+                        &wakes.completed,
+                        wakes.disk_reclaimed,
+                    )?;
+                }
+                if rebuild || wakes.disk_reclaimed {
+                    keys.extend(store.task_replacement_disk_wait_keys()?);
+                }
+                if !rebuild && !wakes.assignments.is_empty() {
+                    keys.extend(store.task_assignment_keys(&wakes.assignments)?);
+                }
+                // A failed follow-up read is not a failed Runtime operation.
+                for task in wakes.check_intents {
+                    if store.next_task_runtime_intent(&task, now)?.is_some() {
+                        keys.push(task);
                     }
-                    if rebuild || wakes.disk_reclaimed {
-                        keys.extend(store.task_replacement_disk_wait_keys()?);
+                }
+                for task in wakes.check_results {
+                    if store.has_task_result_work(&task, now)? {
+                        keys.push(task);
                     }
-                    if !rebuild && !wakes.assignments.is_empty() {
-                        keys.extend(store.task_assignment_keys(&wakes.assignments)?);
+                }
+                let mut parents = Vec::new();
+                for child in wakes.children {
+                    if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
+                        parents.push(parent);
                     }
-                    // A failed follow-up read is not a failed Runtime operation.
-                    for task in wakes.check_intents {
-                        if store.next_task_runtime_intent(&task, now)?.is_some() {
-                            keys.push(task);
-                        }
+                }
+                let deadlines = if rebuild {
+                    store.task_controller_deadlines(now, &in_flight, None, &suppressed)?
+                } else {
+                    let mut deadlines = Vec::new();
+                    for task in wakes.refresh {
+                        deadlines.extend(store.task_controller_deadlines(
+                            now,
+                            &in_flight,
+                            Some(&task),
+                            &suppressed,
+                        )?);
                     }
-                    for task in wakes.check_results {
-                        if store.has_task_result_work(&task, now)? {
-                            keys.push(task);
-                        }
-                    }
-                    let mut parents = Vec::new();
-                    for child in wakes.children {
-                        if let Some(parent) = store.task_aggregate_parent_for_child(&child)? {
-                            parents.push(parent);
-                        }
-                    }
-                    let deadlines = if rebuild {
-                        store.task_controller_deadlines(now, &in_flight, None, &suppressed)?
-                    } else {
-                        let mut deadlines = Vec::new();
-                        for task in wakes.refresh {
-                            deadlines.extend(store.task_controller_deadlines(
-                                now,
-                                &in_flight,
-                                Some(&task),
-                                &suppressed,
-                            )?);
-                        }
-                        deadlines
-                    };
-                    Ok((keys, parents, deadlines, in_flight, through))
-                })
+                    deadlines
+                };
+                let all = wakes.rebuild || wakes.all_commands;
+                let commands = if all || !wakes.scopes.is_empty() || !wakes.commands.is_empty() {
+                    store.command_controller_keys(
+                        boot,
+                        (!all).then_some(&wakes.scopes),
+                        &wakes.commands,
+                    )?
+                } else {
+                    Default::default()
+                };
+                let worktrees = (wakes.rebuild || wakes.inventory)
+                    .then(|| store.worktree_controller_keys())
+                    .transpose()?;
+                Ok((
+                    keys, parents, deadlines, in_flight, through, commands, worktrees,
+                ))
             })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task wake reader failed"))??;
+            .await?;
+        let now = now_ms();
+        queue
+            .commands
+            .extend(commands.evidence.into_iter().map(|id| (id, now)));
+        let due: Vec<_> = queue
+            .commands
+            .extract_if(|_, at| *at <= now)
+            .map(|(id, _)| id)
+            .collect();
+        for page in due.chunks(64) {
+            let mut store = self.inner.store.admission().await;
+            let change = store.reconcile_command_evidence(page, now_ms())?;
+            for (id, updated) in change.value {
+                let due = updated.saturating_add(RECEIPT_GRACE_MS);
+                if due > now {
+                    queue.commands.insert(id, due);
+                }
+            }
+            if !change.events.is_empty() {
+                self.publish_locked(&change.events);
+                self.signal_progress();
+            }
+        }
+        if let Some(sender) = admissions {
+            // The supervisor retains the sender across a failed initial read.
+            // Only the first successful rebuild can feed boot dispatch.
+            let _ = sender.try_send(commands.admissions);
+        }
+        if let Some(bindings) = worktrees {
+            queue.bind_worktrees(bindings, paths, rebuild);
+        }
         if rebuild {
             queue.timers.clear();
             queue.armed.clear();
@@ -740,7 +933,6 @@ impl Router {
         let idle = ResourceWakes {
             next: None,
             git: Vec::new(),
-            worktrees: false,
         };
         let git_excluded: Vec<&str> = excluded
             .iter()
@@ -748,19 +940,13 @@ impl Router {
             .collect();
         let exclude = serde_json::to_string(&git_excluded)
             .map_err(|_| Error::new(ErrorCode::Internal, "resource exclusion cannot encode"))?;
-        let worktrees_idle = !excluded.contains(RESOURCE_WORKTREES_SLOT);
         let now = now_ms();
         let discovered = self.inner.store.read(|snapshot| {
             let heads = snapshot.due_git_resource_heads(now, &exclude, RESOURCE_DISCOVERY_PAGE)?;
             let git_next = snapshot.git_resource_deadline_excluding(&exclude)?;
-            let worktree_next = if worktrees_idle {
-                snapshot.worktree_observation_deadline()?
-            } else {
-                None
-            };
-            Ok((heads, git_next, worktree_next))
+            Ok((heads, git_next))
         });
-        let (heads, git_next, worktree_next) = match discovered {
+        let (heads, git_next) = match discovered {
             Ok(found) => found,
             Err(error) => {
                 if self.inner.store.last_write_faulted() {
@@ -784,9 +970,8 @@ impl Router {
             }
         }
         Ok(ResourceWakes {
-            next: git_next.into_iter().chain(worktree_next).min(),
+            next: git_next,
             git,
-            worktrees: worktrees_idle && worktree_next.is_some_and(|at| at <= now),
         })
     }
 

@@ -5,6 +5,12 @@ use eliot_store::RestartResumeCandidate;
 use futures_util::future::{BoxFuture, select_all};
 use tokio::task::JoinSet;
 
+const BOOT_COMMAND_INVENTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn incomplete_inventory() -> Error {
+    Error::new(ErrorCode::Busy, "accepted command inventory is incomplete")
+}
+
 /// Accepted Resumes are discovered in command order, independently of depth.
 /// Automatic descendants must wait for every accepted ancestor up to the
 /// nearest depth-ordered worker, which already covers the rest of the chain.
@@ -359,8 +365,9 @@ impl Router {
         }
     }
 
-    pub(crate) async fn recover_boot_commands(
+    pub(crate) async fn dispatch_rebuilt_commands(
         &self,
+        keys: tokio::sync::mpsc::Receiver<Vec<String>>,
         update_attempt: Option<&str>,
         on_restart: OnRestart,
         owner_inventory: tokio::sync::oneshot::Sender<ResumeOrder>,
@@ -368,16 +375,12 @@ impl Router {
         let mut workers = JoinSet::new();
         let mut order = ResumeOrder::default();
         let scan = self
-            .scan_accepted_commands(update_attempt, &mut workers, &mut order)
+            .dispatch_admissions(keys, update_attempt, &mut workers, &mut order)
             .await;
         if scan.is_err() {
-            // An incomplete inventory cannot establish accepted precedence.
             return (
                 finish_resumes(workers, scan).await,
-                Err(Error::new(
-                    ErrorCode::Busy,
-                    "accepted command inventory is incomplete",
-                )),
+                Err(incomplete_inventory()),
             );
         }
         tokio::join!(
@@ -390,8 +393,9 @@ impl Router {
         )
     }
 
-    async fn scan_accepted_commands(
+    async fn dispatch_admissions(
         &self,
+        mut keys: tokio::sync::mpsc::Receiver<Vec<String>>,
         update_attempt: Option<&str>,
         workers: &mut JoinSet<Result<Option<Error>>>,
         order: &mut ResumeOrder,
@@ -402,67 +406,56 @@ impl Router {
                 self.publish_locked(&[event]);
             }
         }
-        let mut after = None;
-        loop {
-            let keys = {
+        let ids = tokio::time::timeout(BOOT_COMMAND_INVENTORY_TIMEOUT, keys.recv())
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(incomplete_inventory)?;
+        drop(keys);
+        for id in ids {
+            let (admission, restart_intent) = {
                 let store = self.inner.store.admission().await;
-                store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
-            };
-            if keys.is_empty() {
-                return Ok(());
-            }
-            for (id, created_at, rowid) in keys {
-                after = Some((created_at, rowid));
-                let (admission, restart_intent) = {
-                    let store = self.inner.store.admission().await;
-                    let admission = store.recover_accepted_admission(&id)?;
-                    let restart_intent = if admission
-                        .as_ref()
-                        .is_some_and(|admission| admission.command.verb == "resume")
-                    {
-                        store.is_restart_resume_intent(&id)?
-                    } else {
-                        false
-                    };
-                    (admission, restart_intent)
+                let Some(admission) = store.recover_accepted_admission(&id)? else {
+                    continue;
                 };
-                if let Some(admission) = admission
-                    && command_needs_worker(&admission.command)
+                let restart =
+                    admission.command.verb == "resume" && store.is_restart_resume_intent(&id)?;
+                (admission, restart)
+            };
+            if command_needs_worker(&admission.command) {
+                if admission.command.state == CommandState::Dispatched
+                    && is_user_event_verb(&admission.command.verb)
                 {
-                    if admission.command.state == CommandState::Dispatched
-                        && is_user_event_verb(&admission.command.verb)
-                    {
-                        self.execute_user_event_command(&id, &admission.command.verb, None)
-                            .await;
-                    } else if admission.command.verb == "resume" {
-                        let (agent, generation) = admission
-                            .command
-                            .target
-                            .clone()
-                            .zip(admission.command.generation)
-                            .ok_or_else(|| {
-                                Error::new(
-                                    ErrorCode::SourceIntegrity,
-                                    "accepted Resume scope is missing",
-                                )
-                            })?;
-                        let done = order.accept(&agent, generation);
-                        let router = self.clone();
-                        workers.spawn(async move {
-                            if restart_intent {
-                                router.note_update_boot_request(&agent, generation).await;
-                            }
-                            router.wait_boot_custody(&agent, generation).await;
-                            let target = restart_intent.then_some((agent, generation));
-                            router.run_boot_resume(admission, target, Some(done)).await
-                        });
-                    } else {
-                        self.schedule_admission(&admission);
-                    }
+                    self.execute_user_event_command(&id, &admission.command.verb, None)
+                        .await;
+                } else if admission.command.verb == "resume" {
+                    let (agent, generation) = admission
+                        .command
+                        .target
+                        .clone()
+                        .zip(admission.command.generation)
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "accepted Resume scope is missing",
+                            )
+                        })?;
+                    let done = order.accept(&agent, generation);
+                    let router = self.clone();
+                    workers.spawn(async move {
+                        if restart_intent {
+                            router.note_update_boot_request(&agent, generation).await;
+                        }
+                        router.wait_boot_custody(&agent, generation).await;
+                        let target = restart_intent.then_some((agent, generation));
+                        router.run_boot_resume(admission, target, Some(done)).await
+                    });
+                } else {
+                    self.schedule_admission(&admission);
                 }
             }
-            tokio::task::yield_now().await;
         }
+        Ok(())
     }
 
     /// Reopen eligible retained sessions as soon as their own ancestors settle.

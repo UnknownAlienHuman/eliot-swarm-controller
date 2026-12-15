@@ -956,6 +956,7 @@ async fn spawn_workers(
         },
     ));
     let task_controller_router = router.clone();
+    let (admissions, boot_commands) = tokio::sync::mpsc::channel(1);
     let task_events = bus.clone();
     workers.spawn(crate::daemon::workers::supervise(
         Router::TASK_CONTROLLER,
@@ -965,9 +966,10 @@ async fn spawn_workers(
             let router = task_controller_router.clone();
             let workspaces = workspaces.clone();
             let bus = task_events.clone();
+            let admissions = admissions.clone();
             async move {
                 router
-                    .run_task_controller(&workspaces, &bus, shutdown)
+                    .run_task_controller(&workspaces, &bus, shutdown, admissions)
                     .await
             }
         },
@@ -1058,10 +1060,11 @@ async fn spawn_workers(
         // waits for its own custody readback and its registered ancestors.
         let (report, (accepted, boot)) = tokio::join!(
             restart_recovery::settle(&capacity, first_pass, true),
-            capacity.router.recover_boot_commands(
+            capacity.router.dispatch_rebuilt_commands(
+                boot_commands,
                 update_attempt.as_deref(),
                 capacity.on_restart,
-                owner_inventory
+                owner_inventory,
             ),
         );
         let accepted_complete = accepted.is_ok();

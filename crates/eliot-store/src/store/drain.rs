@@ -212,6 +212,12 @@ const RETAINED_UNKNOWN_PREDICATE: &str = "state = 'unknown'
         )
     )";
 
+#[derive(Default)]
+pub struct CommandControllerKeys {
+    pub admissions: Vec<String>,
+    pub evidence: Vec<String>,
+}
+
 impl Store {
     /// Candidates for journal readback. The seal rechecks process exit within its transaction.
     pub fn restart_exited_agents(&self, owned: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
@@ -451,31 +457,40 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Page keys for recoverable admissions and unfinished local user events.
-    /// The rowid cursor remains usable if an earlier page settles or is pruned.
-    pub fn recover_accepted_command_keys(
+    /// The initial rebuild also supplies the ordered, never-sent admissions.
+    /// Rebuild and custody hints include every generation. A scoped wake
+    /// brings forward only that generation's outstanding readbacks.
+    pub fn command_controller_keys(
         &self,
-        after: Option<(i64, i64)>,
-        limit: usize,
-    ) -> Result<Vec<(String, i64, i64)>> {
-        self.ensure_writer_healthy()?;
-        validate_limit(limit)?;
-        let (created_at, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
+        boot: bool,
+        scopes: Option<&HashSet<(String, i64)>>,
+        ids: &HashSet<String>,
+    ) -> Result<CommandControllerKeys> {
+        self.ensure_committed_reads()?;
         let sql = format!(
-            "SELECT id, created_at, rowid FROM commands INDEXED BY commands_unsettled_created
+            "SELECT id, state IN ('accepted','queued') OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})
+             FROM commands INDEXED BY commands_unsettled_created
              WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
-               AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
-               AND (created_at, rowid) > (?1, ?2)
-             ORDER BY created_at, rowid LIMIT ?3"
+               AND ((?1 AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})))
+                 OR (method='command.submit' AND state IN ('unknown','dispatched')
+                   AND verb IN ('resume','stop','attention.emit','inject','send','steer','interrupt')
+                   AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?3)) OR ('a'||target,generation) IN
+                     (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)))))
+             ORDER BY created_at, rowid"
         );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
-        let rows = statement
-            .query_map(params![created_at, rowid, limit as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(sql_error!())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())
+        let mut statement = db!(self.connection.prepare_cached(&sql));
+        let scopes = scopes.map(encode_json).transpose()?;
+        let mut rows = db!(statement.query(params![boot, scopes, encode_json(ids)?]));
+        let mut keys = CommandControllerKeys::default();
+        while let Some(row) = db!(rows.next()) {
+            let id = db!(row.get(0));
+            if db!(row.get(1)) {
+                keys.admissions.push(id);
+            } else {
+                keys.evidence.push(id);
+            }
+        }
+        Ok(keys)
     }
 
     /// Recheck one key under the Store lock before handing it to the scheduler.

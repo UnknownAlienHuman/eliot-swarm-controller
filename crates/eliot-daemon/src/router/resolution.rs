@@ -9,8 +9,8 @@
 //! transaction re-checks the stored terminality and the proof binding.
 use super::{Principal, Router, contains_known_secret_including_keys, require_owner};
 use super::{RpcParams, RpcReply};
+use crate::common::now_ms;
 use crate::rpc_latency::StoreChecks as _;
-use crate::{common::now_ms, redaction::SecretSet};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Error, Result,
@@ -22,31 +22,6 @@ use eliot_core::{
 use eliot_store::{HistoricalTurn, TurnInactiveProof};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-
-/// Authorize, secret-scan, parse, and validate one resolution request: the
-/// single validation gate for both resolution RPCs.
-fn decode_resolve_request<T>(
-    params: &Value,
-    principal: &Principal,
-    secrets: &SecretSet,
-    _method: &str,
-    noun: &str,
-    validate: fn(&T) -> Result<()>,
-) -> Result<T>
-where
-    T: DeserializeOwned + schemars::JsonSchema,
-{
-    require_owner(principal)?;
-    if contains_known_secret_including_keys(params, secrets) {
-        return Err(Error::new(
-            ErrorCode::SecretInPayload,
-            format!("{noun} contains a known credential"),
-        ));
-    }
-    let request: T = eliot_core::api::discovery::decode_params(params.clone())?;
-    validate(&request)?;
-    Ok(request)
-}
 
 /// Interpret one `agent.snapshot` response as proof that the exact requested
 /// turn is inactive: the snapshot must bind this Agent generation, name the
@@ -90,6 +65,25 @@ fn turn_inactive_proof(
 }
 
 impl Router {
+    fn decode_resolution<T: DeserializeOwned + schemars::JsonSchema>(
+        &self,
+        params: RpcParams<'_, T>,
+        principal: &Principal,
+        noun: &str,
+        validate: fn(&T) -> Result<()>,
+    ) -> Result<T> {
+        require_owner(principal)?;
+        if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                format!("{noun} contains a known credential"),
+            ));
+        }
+        let request = params.decode()?;
+        validate(&request)?;
+        Ok(request)
+    }
+
     pub(crate) async fn reconcile_historical_turn_evidence(&self) -> Result<()> {
         use std::sync::atomic::Ordering;
         let mut after = None;
@@ -232,37 +226,17 @@ impl Router {
         }
     }
 
-    pub(crate) async fn reconcile_retained_command_evidence(
-        &self,
-        after: Option<&str>,
-    ) -> Result<Option<String>> {
-        let mut store = self.inner.store.admission().await;
-        if self.inner.mode.load(std::sync::atomic::Ordering::SeqCst) != super::MODE_OPEN {
-            return Ok(None);
-        }
-        let change = store.reconcile_retained_command_evidence(after, now_ms())?;
-        self.publish_locked(&change.events);
-        if !change.events.is_empty() {
-            self.signal_progress();
-        }
-        Ok(change.value)
-    }
-
     pub(super) async fn failed_custody_resolve(
         &self,
         params: RpcParams<'_, eliot_core::api::FailedCustodyResolveRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::FailedCustodyResolveResponse>> {
-        let request = params.decode_with(|raw| {
-            decode_resolve_request(
-                raw,
-                principal,
-                &self.inner.secrets,
-                "agent.custody.resolve",
-                "failed custody resolution",
-                FailedCustodyResolveRequest::validate,
-            )
-        })?;
+        let request = self.decode_resolution(
+            params,
+            principal,
+            "failed custody resolution",
+            FailedCustodyResolveRequest::validate,
+        )?;
         let change = self
             .inner
             .plugin_host
@@ -279,16 +253,12 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::SettleStoppedRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::SettleStoppedResponse>> {
-        let request = params.decode_with(|raw| {
-            decode_resolve_request(
-                raw,
-                principal,
-                &self.inner.secrets,
-                "command.settle_stopped",
-                "stop settlement",
-                SettleStoppedRequest::validate,
-            )
-        })?;
+        let request = self.decode_resolution(
+            params,
+            principal,
+            "stop settlement",
+            SettleStoppedRequest::validate,
+        )?;
         let (change, restart_ids) = {
             let mut store = self.inner.store.admission().await;
             super::check_binding(&store)?;
@@ -321,16 +291,12 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::CommandResolveRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::CommandResolveResponse>> {
-        let request: CommandResolveRequest = params.decode_with(|raw| {
-            decode_resolve_request(
-                raw,
-                principal,
-                &self.inner.secrets,
-                "command.resolve",
-                "command resolution",
-                CommandResolveRequest::validate,
-            )
-        })?;
+        let request = self.decode_resolution(
+            params,
+            principal,
+            "command resolution",
+            CommandResolveRequest::validate,
+        )?;
         let command = {
             let store = self.inner.store.readers().snapshot()?;
             if let Some(value) = store.stored_command_resolution("owner", &request)? {
@@ -457,16 +423,12 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::TurnResolveRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::TurnResolveResponse>> {
-        let request: TurnResolveRequest = params.decode_with(|raw| {
-            decode_resolve_request(
-                raw,
-                principal,
-                &self.inner.secrets,
-                "turn.resolve",
-                "turn resolution",
-                TurnResolveRequest::validate,
-            )
-        })?;
+        let request = self.decode_resolution(
+            params,
+            principal,
+            "turn resolution",
+            TurnResolveRequest::validate,
+        )?;
         // Replay first: a write id already bound to this exact assertion
         // returns its stored response without any plugin readback. A
         // conflicting binding fails here exactly as the resolving

@@ -410,14 +410,6 @@ impl Router {
         #[cfg(any(windows, target_os = "linux"))]
         let cargo_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         let policy = self.secret_policy_snapshot();
-        if let Err(error) = self.reconcile_retained_command_evidence(None).await {
-            crate::logging::record(
-                &policy,
-                "daemon.command_evidence_reconciliation_failed",
-                &[],
-                Some(&error),
-            );
-        }
         if let Err(error) = self.reconcile_historical_turn_evidence().await {
             crate::logging::record(
                 &policy,

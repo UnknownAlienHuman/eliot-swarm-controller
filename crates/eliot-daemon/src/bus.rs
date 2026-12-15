@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 #[derive(Clone)]
 pub struct Bus {
     inner: Arc<Publisher>,
+    pub(crate) reader_drained: Arc<tokio::sync::Notify>,
 }
 
 struct Publisher {
@@ -31,6 +32,7 @@ impl Bus {
         let capacity = capacity.max(1);
         let (sender, _) = broadcast::channel(capacity);
         Self {
+            reader_drained: Default::default(),
             inner: Arc::new(Publisher {
                 events: sender,
                 previews: TurnPreviews::new(),

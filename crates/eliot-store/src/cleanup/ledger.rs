@@ -2381,36 +2381,31 @@ fn count_stranded_consumed_plans_tx(tx: &Transaction<'_>) -> Result<i64> {
     .map_err(sql_error!())
 }
 
-const WORKTREE_DUE: &str =
-    "FROM artifacts a JOIN workspaces w ON w.agent=a.agent AND w.worktree_path=a.path
-    WHERE a.cleanup_rank=1 AND a.cleanup_state IN ('registered','unknown')
-      AND w.phase IN ('ready','unknown')";
-
 impl Store {
-    pub fn worktree_observation_deadline(&self) -> Result<Option<i64>> {
-        let mut stmt = db!(self.connection.prepare_cached(&format!(
-            "SELECT MIN(COALESCE(json_extract(a.body,'$.due_at'),0)) {WORKTREE_DUE}"
-        )));
-        Ok(db!(stmt.query_row([], |r| r.get(0))))
+    /// Watch through Removing so a refused removal restoring Ready does not
+    /// look like a newly registered checkout.
+    pub fn worktree_controller_keys(&self) -> Result<Vec<(String, String)>> {
+        self.ensure_committed_reads()?;
+        let mut stmt = db!(self.connection.prepare_cached(
+            "SELECT 'a'||agent, worktree_path FROM workspaces
+             WHERE agent IS NOT NULL AND phase IN ('ready','unknown','removing')"
+        ));
+        let keys = db!(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))));
+        Ok(db!(keys.collect::<rusqlite::Result<_>>()))
     }
 
-    /// Advance the selected page together. A stale Agent generation never
-    /// substitutes for the live workspace binding checked at dispatch.
-    pub fn take_due_worktrees(&mut self, now: i64) -> Result<Vec<ArtifactView>> {
-        self.task_write(|tx| {
-            let mut stmt = db!(tx.prepare_cached(&format!(
-                "UPDATE artifacts SET body=json_set(body,'$.due_at',?2)
-                 WHERE id IN (SELECT a.id {WORKTREE_DUE}
-                   AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
-                   ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT 64)
-                 RETURNING body"
-            )));
-            let mut rows = db!(stmt.query(params![now, now.saturating_add(15_000)]));
-            let mut artifacts = Vec::new();
-            while let Some(row) = db!(rows.next()) {
-                artifacts.push(decode_typed_json(&db!(row.get::<_, String>(0)))?);
-            }
-            Ok(artifacts)
-        })
+    /// Hints never authorize removal. Require the ledger row for the live
+    /// workspace and let the ordinary command recheck its generation.
+    pub fn worktree_for_observation(&self, agent: &str) -> Result<Option<ArtifactView>> {
+        self.ensure_committed_reads()?;
+        let mut stmt = db!(self.connection.prepare_cached(
+            "SELECT a.body FROM artifacts a JOIN workspaces w ON w.agent=a.agent AND w.worktree_path=a.path
+             WHERE a.agent=?1 AND a.cleanup_rank=1 AND a.cleanup_state IN ('registered','unknown')
+               AND w.phase IN ('ready','unknown')"
+        ));
+        let body = db!(stmt
+            .query_row([parse_agent_id(agent)?], |r| r.get::<_, String>(0))
+            .optional());
+        body.as_deref().map(decode_typed_json).transpose()
     }
 }

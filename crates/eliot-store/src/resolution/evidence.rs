@@ -1,9 +1,8 @@
 use super::*;
+use crate::{capacity, lifecycle};
 use eliot_core::api::harness::{HarnessCapabilities, LegacyPreWriteRefusal};
-use eliot_core::{AgentState, Event, WorkspaceRemovalOutcome};
+use eliot_core::{Event, WorkspaceRemovalOutcome};
 use serde::Serialize;
-
-const EVIDENCE_PAGE: usize = 64;
 
 /// Produced by a guarded read of the retained checkout, with no Git writes.
 pub enum RemovalEvidence {
@@ -80,51 +79,30 @@ impl CommandEvidence<'_> {
 }
 
 impl Store {
-    /// One bounded page during the existing reconciliation or maintenance pass.
-    /// Each proof and state transition uses the same committed Store snapshot.
-    pub fn reconcile_retained_command_evidence(
+    /// Re-read each key under the writer fence. No external effect is retried.
+    pub fn reconcile_command_evidence(
         &mut self,
-        after: Option<&str>,
+        ids: &[String],
         now: i64,
-    ) -> Result<Change<Option<String>>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let ids =
-                {
-                    let mut stmt = tx.prepare(
-                    "SELECT id FROM commands WHERE state='unknown' AND method='command.submit'
-                        AND (verb IN ('resume','stop','attention.emit','inject','send')
-                            OR (verb='steer' AND json_extract(outcome,'$.code')='source_integrity')
-                            OR (verb IN ('interrupt','steer')
-                                AND json_extract(outcome,'$.code')='stale_turn'))
-                        AND id > COALESCE(?1,'') ORDER BY id LIMIT ?2",
-                ).map_err(sql_error!())?;
-                    stmt.query_map(params![after, EVIDENCE_PAGE as i64 + 1], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .map_err(sql_error!())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-                };
+    ) -> Result<Change<Vec<(String, i64)>>> {
+        self.task_write(|tx| {
             let mut events = Vec::new();
-            for id in ids.iter().take(EVIDENCE_PAGE) {
-                if let Some(record) = load_command_record(&tx, id)? {
-                    reconcile_command_tx(&tx, &record, now, &mut events)?;
+            for id in ids {
+                if let Some(record) = load_command_record(tx, id)? {
+                    reconcile_command_tx(tx, &record, now, &mut events)?;
                 }
             }
-            let next = (ids.len() > EVIDENCE_PAGE).then(|| ids[EVIDENCE_PAGE - 1].clone());
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(Change {
-                value: next,
-                events,
-            })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+            // A proof may also settle another key (e.g. a fallback interrupt).
+            // Return the survivors of the whole transaction, including deferred Stops.
+            let mut stmt = db!(tx.prepare_cached(
+                "SELECT id, updated_at FROM commands WHERE id IN (SELECT value FROM json_each(?1))
+                   AND state IN ('dispatched','unknown')"
+            ));
+            let rows =
+                db!(stmt.query_map([encode_json(&ids)?], |row| Ok((row.get(0)?, row.get(1)?))));
+            let value = db!(rows.collect::<rusqlite::Result<_>>());
+            Ok(Change { value, events })
+        })
     }
 
     pub fn is_no_write_unknown_removal(outcome: &Value, id: &str) -> bool {
@@ -144,15 +122,10 @@ impl Store {
         proof: RemovalEvidence,
         now: i64,
     ) -> Result<Change<bool>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+        self.task_write(|tx| {
             let mut events = Vec::new();
             let applied = super::super::workspace::reconcile_no_write_removal_tx(
-                &tx,
+                tx,
                 workspace,
                 id,
                 proof,
@@ -166,15 +139,12 @@ impl Store {
                     CommandEvidence::RemovalNeverDispatched
                 };
                 events.push(settle_evidence_tx(
-                    &tx, &record, state, outcome, &evidence, now,
+                    tx, &record, state, outcome, &evidence, now,
                 )?);
             }
             let value = !events.is_empty();
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(Change { value, events })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 }
 
@@ -185,9 +155,17 @@ fn reconcile_command_tx(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let command = &record.command;
-    if record.state != CommandState::Unknown {
+    if command.method != "command.submit"
+        || !matches!(
+            record.state,
+            CommandState::Unknown | CommandState::Dispatched
+        )
+    {
         return Ok(());
     }
+    let settle = |state, outcome, proof: CommandEvidence<'_>| {
+        settle_evidence_tx(tx, record, state, outcome, &proof, now)
+    };
     let outcome = command.outcome.as_ref().unwrap_or(&Value::Null);
     if command.verb == "attention.emit"
         && record.target.is_none()
@@ -195,13 +173,10 @@ fn reconcile_command_tx(
         && outcome["cause"] == "user_event_commit_failed"
         && outcome["code"] == "stale_generation"
     {
-        events.push(settle_evidence_tx(
-            tx,
-            record,
+        events.push(settle(
             CommandState::Failed,
             outcome.clone(),
-            &CommandEvidence::AttentionGenerationRefused,
-            now,
+            CommandEvidence::AttentionGenerationRefused,
         )?);
         return Ok(());
     }
@@ -221,14 +196,7 @@ fn reconcile_command_tx(
         && (!matches!(evidence, CommandEvidence::ClaudeSteerContextRefusal)
             || has_unclaimed_steer_dispatch(tx, record, target, generation)?)
     {
-        events.push(settle_evidence_tx(
-            tx,
-            record,
-            CommandState::Rejected,
-            outcome.clone(),
-            &evidence,
-            now,
-        )?);
+        events.push(settle(CommandState::Rejected, outcome.clone(), evidence)?);
         if command.verb == "send" {
             super::super::context::settle_send_claims_tx(
                 tx,
@@ -252,81 +220,31 @@ fn reconcile_command_tx(
         && agent.is_terminal()
         && let Some(native_ref) = agent.native_ref.as_deref()
         && archived_resume_refusal(outcome, native_ref)
-        && super::super::capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
-        && !tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_agent
+        && capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
+        && !db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_agent
                 WHERE agent=?1 AND generation=?2 AND kind='session.ready' AND source='stream')",
-                params![target, generation],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error!())?
+            params![target, generation],
+            |row| row.get::<_, bool>(0),
+        ))
     {
-        events.push(settle_evidence_tx(
-            tx,
-            record,
+        events.push(settle(
             CommandState::Failed,
             outcome.clone(),
-            &CommandEvidence::ArchivedCodexResume { native_ref },
-            now,
+            CommandEvidence::ArchivedCodexResume { native_ref },
         )?);
     } else if command.verb == "stop"
         && (agent.generation > generation || agent.is_terminal())
-        && super::super::capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
+        && capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
     {
-        if let Some(seq) =
-            super::super::capacity::exact_restart_custody_receipt_on(tx, target, generation)?
-        {
-            return settle_restart_stop_tx(tx, record, (target, generation), seq, now, events);
-        }
-        if let Some(turn) = super::super::lifecycle::unproven_stop_turn_on(tx, record)? {
-            return super::super::lifecycle::defer_stop_turn_tx(
-                tx,
-                record,
-                (target, generation),
-                &turn,
-                now,
-                events,
-            );
-        }
-        events.push(settle_evidence_tx(tx, record, CommandState::Applied,
-            json!({"state":"applied","process_custody_exit_proven":true,"native_source_drain_proven":true}),
-            &CommandEvidence::OwnedExitAndReaderDrain, now)?);
-        if let Some(interrupt) =
-            super::super::lifecycle::stop_fallback_interrupt_on(tx, &command.id)?
-        {
-            super::super::lifecycle::settle_interrupt_after_fallback_tx(
-                tx,
-                &interrupt,
-                command,
-                (target, generation),
-                now,
-                events,
-            )?;
-        }
-        if agent.generation == generation && agent.state == AgentState::Lost {
-            super::super::lifecycle::settle_lost_stop_after_owned_exit_tx(
-                tx,
-                &command.id,
-                now,
-                events,
-            )?;
-        }
-    } else if matches!(command.verb.as_str(), "send" | "inject" | "resume")
-        && let Some((seq, receipt)) = applied_command_receipt(tx, record, target, generation)?
-    {
-        apply_native_receipt_tx(
-            tx,
-            record,
-            receipt,
-            &CommandEvidence::NativeCommandReceipt { seq },
-            now,
-            events,
-        )?;
+        let scope = (target, generation);
+        let restart = capacity::exact_restart_custody_receipt_on(tx, target, generation)?;
+        return settle_custody_stop_tx(tx, record, scope, restart, false, now, events);
     } else if let Some((evidence, outcome)) =
         native_lifecycle_receipt(tx, record, target, generation)?
     {
-        apply_native_receipt_tx(tx, record, outcome, &evidence, now, events)?;
+        events.push(settle(CommandState::Applied, outcome, evidence)?);
+        crate::restart_queue::settle_applied_resume_tx(tx, record, now, events)?;
     }
     Ok(())
 }
@@ -338,8 +256,6 @@ pub(crate) fn settle_proven_owner_stop_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<bool> {
-    use super::super::{capacity, lifecycle};
-
     if !matches!(
         record.state,
         CommandState::Dispatched | CommandState::Unknown
@@ -356,45 +272,19 @@ pub(crate) fn settle_proven_owner_stop_tx(
     {
         return Ok(false);
     }
-    let mut outcome = json!({
-        "state": "applied",
-        "process_custody_exit_proven": true,
-        "native_source_drain_proven": true,
-    });
-    if let Some(turn) = lifecycle::unproven_stop_turn_on(tx, record)? {
-        outcome["unproven_turn_id"] = json!(turn);
-    }
-    let evidence = capacity::exact_restart_custody_receipt_on(tx, target, generation)?
-        .map_or(CommandEvidence::OwnedExitAndReaderDrain, |seq| {
-            CommandEvidence::RestartCustodyClosed { seq }
-        });
-    events.push(settle_evidence_tx(
-        tx,
-        record,
-        CommandState::Applied,
-        outcome,
-        &evidence,
-        now,
-    )?);
-    lifecycle::stop_agent_tx(
-        tx,
-        target,
-        generation,
-        &record.command.id,
-        now,
-        events,
-        lifecycle::StopSettlement::ProvenExit,
-    )?;
+    let restart = capacity::exact_restart_custody_receipt_on(tx, target, generation)?;
+    settle_custody_stop_tx(tx, record, (target, generation), restart, true, now, events)?;
     Ok(true)
 }
 
-/// Apply the Stop after its exact restart receipt and closed sources were
-/// checked in this transaction. The native turn may still need its own readback.
-pub(super) fn settle_restart_stop_tx(
+/// All callers have verified exact custody and closed sources in this transaction.
+/// Standalone Owner and restart proofs can settle independently of the turn.
+pub(super) fn settle_custody_stop_tx(
     tx: &Transaction<'_>,
     record: &CommandRecord,
     scope: (i64, i64),
-    seq: i64,
+    restart: Option<i64>,
+    standalone: bool,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -403,20 +293,37 @@ pub(super) fn settle_restart_stop_tx(
         "process_custody_exit_proven": true,
         "native_source_drain_proven": true,
     });
-    if let Some(turn) = super::super::lifecycle::unproven_stop_turn_on(tx, record)? {
+    if let Some(turn) = lifecycle::unproven_stop_turn_on(tx, record)? {
+        if !standalone && restart.is_none() {
+            return lifecycle::defer_stop_turn_tx(tx, record, scope, &turn, now, events);
+        }
         outcome["unproven_turn_id"] = json!(turn);
     }
+    let evidence = restart.map_or(CommandEvidence::OwnedExitAndReaderDrain, |seq| {
+        CommandEvidence::RestartCustodyClosed { seq }
+    });
     events.push(settle_evidence_tx(
         tx,
         record,
         CommandState::Applied,
         outcome,
-        &CommandEvidence::RestartCustodyClosed { seq },
+        &evidence,
         now,
     )?);
     let id = &record.command.id;
-    if let Some(interrupt) = super::super::lifecycle::stop_fallback_interrupt_on(tx, id)? {
-        super::super::lifecycle::settle_interrupt_after_fallback_tx(
+    if standalone {
+        return lifecycle::stop_agent_tx(
+            tx,
+            scope.0,
+            scope.1,
+            id,
+            now,
+            events,
+            lifecycle::StopSettlement::ProvenExit,
+        );
+    }
+    if let Some(interrupt) = lifecycle::stop_fallback_interrupt_on(tx, id)? {
+        lifecycle::settle_interrupt_after_fallback_tx(
             tx,
             &interrupt,
             &record.command,
@@ -425,7 +332,11 @@ pub(super) fn settle_restart_stop_tx(
             events,
         )?;
     }
-    super::super::lifecycle::settle_lost_stop_after_restart_tx(tx, id, now, events)
+    if restart.is_some() {
+        lifecycle::settle_lost_stop_after_restart_tx(tx, id, now, events)
+    } else {
+        lifecycle::settle_lost_stop_after_owned_exit_tx(tx, id, now, events)
+    }
 }
 
 fn retained_pre_write_refusal(
@@ -553,10 +464,19 @@ fn native_lifecycle_receipt(
     generation: i64,
 ) -> Result<Option<(CommandEvidence<'static>, Value)>> {
     let id = record.command.id.as_str();
+    if matches!(record.command.verb.as_str(), "send" | "inject" | "resume")
+        && let Some((seq, outcome)) = applied_command_receipt(tx, record, target, generation)?
+    {
+        return Ok(Some((
+            CommandEvidence::NativeCommandReceipt { seq },
+            outcome,
+        )));
+    }
     match record.command.verb.as_str() {
         "resume" => {
             // The native intake enforces one start per generation and verifies
-            // its retained subject. Journal order also requires this dispatch.
+            // its retained subject. A lost reply may precede the ready event.
+            // Require dispatch before readiness and no intervening terminal refusal.
             let ready = tx.query_row(
                 "SELECT e.seq FROM events e INDEXED BY events_agent WHERE e.agent=?1 AND e.generation=?2
                     AND e.kind='session.ready' AND e.source='stream' AND e.native_id IS NOT NULL
@@ -569,7 +489,6 @@ fn native_lifecycle_receipt(
                           AND bound.native_ref=json_extract(e.data,'$.native_ref')
                           AND bound.native_scope=json_extract(e.data,'$.native_scope'))
                     ))
-                    AND e.ts<=?4
                     AND NOT EXISTS (SELECT 1 FROM commands prior
                       WHERE prior.target=?1 AND prior.generation=?2
                         AND prior.verb IN ('launch','resume') AND prior.id<>?3)
@@ -578,11 +497,11 @@ fn native_lifecycle_receipt(
                       AND d.ts<=e.ts AND json_extract(d.data,'$.command_id')=?3
                       AND NOT EXISTS (SELECT 1 FROM events finished INDEXED BY events_agent
                         WHERE finished.agent=?1 AND finished.generation=?2 AND finished.source='daemon'
-                          AND finished.kind IN ('command.unknown','command.failed','command.rejected')
+                          AND finished.kind IN ('command.failed','command.rejected','command.cancelled')
                           AND finished.seq>d.seq AND finished.seq<e.seq
                           AND json_extract(finished.data,'$.command_id')=?3))
                  ORDER BY e.seq LIMIT 1",
-                params![target,generation,id,record.command.updated_at], |r| r.get::<_, i64>(0),
+                params![target,generation,id], |r| r.get::<_, i64>(0),
             ).optional().map_err(sql_error!())?;
             Ok(ready.map(|seq| {
                 (
@@ -646,25 +565,6 @@ fn applied_command_receipt(
         }
     }
     Ok(None)
-}
-
-fn apply_native_receipt_tx(
-    tx: &Transaction<'_>,
-    record: &CommandRecord,
-    outcome: Value,
-    evidence: &CommandEvidence<'_>,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    events.push(settle_evidence_tx(
-        tx,
-        record,
-        CommandState::Applied,
-        outcome,
-        evidence,
-        now,
-    )?);
-    crate::restart_queue::settle_applied_resume_tx(tx, record, now, events)
 }
 
 fn settle_evidence_tx(

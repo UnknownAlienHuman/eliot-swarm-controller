@@ -1329,7 +1329,7 @@ fn project_unknown_commands(
                     ("failed", "a verified failure")
                 };
                 let mut instructions = format!(
-                    "{check} For {evidence}, run `swarm cmd resolve {id} --status {status} --reason \"<verified evidence>\"`."
+                    "{check} Swarm rechecks this command when its evidence changes. For {evidence}, run `swarm cmd resolve {id} --status {status} --reason \"<verified evidence>\"`."
                 );
                 if allow_completed {
                     instructions.push_str(&format!(

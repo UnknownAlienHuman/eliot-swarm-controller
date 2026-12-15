@@ -241,11 +241,12 @@ impl Store {
                 )
             })?;
             if let Some(seq) = stop.restart_custody_seq {
-                evidence::settle_restart_stop_tx(
+                evidence::settle_custody_stop_tx(
                     &tx,
                     &record,
                     (agent_num, stop.generation),
-                    seq,
+                    Some(seq),
+                    false,
                     now,
                     &mut events,
                 )?;
@@ -1073,16 +1074,16 @@ fn historical_settlement_page(
     connection: &Connection,
     request: &SettleStoppedRequest,
 ) -> Result<SettleStoppedResponse> {
-    let mut statement = connection
-        .prepare(
-            "SELECT c.id, c.target, c.generation,
-                    a.generation = c.generation AND a.state = 'lost',
-                    interrupt.id, interrupt.turn_id,
-                    CASE WHEN interrupt.id IS NULL THEN NULL
-                         WHEN json_extract(c.args,'$.interrupt_runtime_unavailable')=1
-                         THEN 'interrupt_runtime_unavailable_agent_stopped'
-                         ELSE 'interrupt_unconfirmed_agent_stopped' END
-             FROM commands c JOIN agents a ON a.id = c.target
+    // One ordered page for both kinds of retained proof. Filter out replies
+    // without an exact receipt before applying the shared cursor and limit.
+    let mut statement = db!(connection.prepare(
+        "SELECT c.id, c.target, c.generation, c.verb, c.request_id, c.turn_id, proof.seq,
+                a.generation=c.generation AND a.state='lost' AS is_lost,
+                interrupt.id AS fallback, interrupt.turn_id AS fallback_turn,
+                CASE WHEN json_extract(c.args,'$.interrupt_runtime_unavailable')=1
+                     THEN 'interrupt_runtime_unavailable_agent_stopped'
+                     ELSE 'interrupt_unconfirmed_agent_stopped' END AS reason
+         FROM commands c JOIN agents a ON a.id=c.target
          LEFT JOIN commands AS interrupt
             ON interrupt.id=c.parent_command AND c.link_kind='interrupt_stop' AND c.ordinal=0
            AND c.principal='owner'
@@ -1091,171 +1092,91 @@ fn historical_settlement_page(
            AND interrupt.target=c.target AND interrupt.generation=c.generation
            AND interrupt.turn_id IS c.expected_turn_id
            AND interrupt.state='unknown'
-         WHERE c.state = 'unknown' AND c.verb = 'stop' AND a.observe_only = 0
-           AND c.id > COALESCE(?1, '')
-           AND (a.generation > c.generation OR
-                (a.generation = c.generation AND a.state IN ('stopped', 'failed', 'lost')))
-         ORDER BY c.id LIMIT ?2",
-        )
-        .map_err(sql_error!())?;
-    let stop_rows = statement
-        .query_map(
-            params![request.after, HISTORICAL_SETTLEMENT_PAGE as i64 + 1],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            },
-        )
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
-    let mut candidates = Vec::new();
-    for (command_id, agent, generation, is_lost, interrupt_id, interrupt_turn, interrupt_reason) in
-        stop_rows
-    {
-        let interrupt_fallback = match (interrupt_id, interrupt_reason) {
-            (Some(command_id), Some(reason)) => Some(InterruptFallbackSettlement {
-                command_id,
-                turn_id: interrupt_turn,
-                reason,
-            }),
-            (None, None) if interrupt_turn.is_none() => None,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "linked interrupt fallback preview is incomplete",
-                ));
-            }
-        };
-        candidates.push((
-            command_id,
-            HistoricalSettlementCandidate::Stop {
-                agent,
-                generation,
-                is_lost,
-                interrupt_fallback,
-            },
-        ));
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT c.id, c.target, c.generation, c.verb, c.request_id, c.turn_id,
-                    (SELECT MIN(receipt.seq) FROM events receipt
-                     WHERE receipt.agent=c.target AND receipt.generation=c.generation
-                       AND receipt.source='stream' AND receipt.kind='request.resolved'
-                       AND json_extract(receipt.data,'$.command_id')=c.id
-                       AND json_extract(receipt.data,'$.request_id')=c.request_id
-                       AND json_extract(receipt.data,'$.turn_id')=c.turn_id)
-             FROM commands c JOIN agents a ON a.id=c.target
-             WHERE c.state='unknown' AND c.verb IN ('approve','deny','answer')
-               AND c.generation IS NOT NULL AND c.request_id IS NOT NULL AND c.turn_id IS NOT NULL
-               AND a.observe_only=0 AND c.id > COALESCE(?1, '')
-               AND (a.generation > c.generation OR
-                    (a.generation = c.generation AND a.state IN ('stopped','failed','lost')))
-               AND EXISTS (
-                    SELECT 1 FROM events receipt
-                    WHERE receipt.agent=c.target AND receipt.generation=c.generation
-                      AND receipt.source='stream' AND receipt.kind='request.resolved'
-                      AND json_extract(receipt.data,'$.command_id')=c.id
-                      AND json_extract(receipt.data,'$.request_id')=c.request_id
-                      AND json_extract(receipt.data,'$.turn_id')=c.turn_id
-               )
-             ORDER BY c.id LIMIT ?2",
-        )
-        .map_err(sql_error!())?;
-    let reply_rows = statement
-        .query_map(
-            params![request.after, HISTORICAL_SETTLEMENT_PAGE as i64 + 1],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            },
-        )
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
-    candidates.extend(reply_rows.into_iter().map(
-        |(command_id, agent, generation, verb, request_id, turn_id, receipt_seq)| {
-            (
-                command_id.clone(),
-                HistoricalSettlementCandidate::RequestReply(RequestReplySettlement {
-                    agent: super::format_agent_id(agent),
-                    generation,
-                    command_id,
-                    verb,
-                    request_id,
-                    turn_id,
-                    receipt_seq,
-                }),
-            )
-        },
+         LEFT JOIN events proof ON proof.seq=CASE WHEN c.verb<>'stop' THEN (
+             SELECT MIN(e.seq) FROM events e
+              WHERE e.agent=c.target AND e.generation=c.generation
+                AND e.source='stream' AND e.kind='request.resolved'
+                AND json_extract(e.data,'$.command_id')=c.id
+                AND json_extract(e.data,'$.request_id')=c.request_id
+                AND json_extract(e.data,'$.turn_id')=c.turn_id) END
+         WHERE c.state='unknown' AND c.verb IN ('stop','approve','deny','answer')
+           AND a.observe_only=0 AND c.id>COALESCE(?1,'')
+           AND (a.generation>c.generation OR
+                (a.generation=c.generation AND a.state IN ('stopped','failed','lost')))
+           AND (c.verb='stop' OR proof.seq IS NOT NULL)
+         ORDER BY c.id LIMIT ?2"
     ));
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    let next = (candidates.len() > HISTORICAL_SETTLEMENT_PAGE)
-        .then(|| candidates[HISTORICAL_SETTLEMENT_PAGE - 1].0.clone());
+    let mut rows = db!(statement.query(params![
+        request.after,
+        HISTORICAL_SETTLEMENT_PAGE as i64 + 1
+    ]));
     let mut stops = Vec::new();
     let mut request_replies = Vec::new();
     let mut awaiting_proof = Vec::new();
     let mut interrupts = std::collections::HashSet::new();
     let mut lost = std::collections::HashSet::new();
-    for (command_id, candidate) in candidates.into_iter().take(HISTORICAL_SETTLEMENT_PAGE) {
-        match candidate {
-            HistoricalSettlementCandidate::Stop {
-                agent,
-                generation,
-                is_lost,
-                interrupt_fallback,
-            } => {
-                let stop = load_command_record(connection, &command_id)?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "reviewed stop command disappeared",
-                    )
-                })?;
-                let exit_proven = super::capacity::has_owned_exit_and_reader_drain_tx(
-                    connection, agent, generation,
-                )?;
-                let restart_custody_seq = if exit_proven {
-                    super::capacity::exact_restart_custody_receipt_on(
-                        connection, agent, generation,
-                    )?
-                } else {
-                    None
-                };
-                if exit_proven
-                    && (restart_custody_seq.is_some()
-                        || super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_none())
-                {
-                    stops.push(StoppedCommandSettlement {
-                        agent: super::format_agent_id(agent),
-                        generation,
-                        command_id,
-                        mark_stopped: is_lost && lost.insert(agent),
-                        interrupted_turn: None,
-                        restart_custody_seq,
-                        interrupt_fallback: interrupt_fallback
-                            .filter(|fallback| interrupts.insert(fallback.command_id.clone())),
-                    });
-                } else {
-                    awaiting_proof.push(command_id);
-                }
-            }
-            HistoricalSettlementCandidate::RequestReply(reply) => request_replies.push(reply),
+    let mut next = None;
+    for index in 1..=HISTORICAL_SETTLEMENT_PAGE {
+        let Some(row) = db!(rows.next()) else { break };
+        let command_id: String = db!(row.get("id"));
+        let agent = db!(row.get("target"));
+        let generation = db!(row.get("generation"));
+        if index == HISTORICAL_SETTLEMENT_PAGE {
+            next = Some(command_id.clone());
         }
+        if let Some(receipt_seq) = db!(row.get("seq")) {
+            request_replies.push(RequestReplySettlement {
+                agent: super::format_agent_id(agent),
+                generation,
+                command_id,
+                verb: db!(row.get("verb")),
+                request_id: db!(row.get("request_id")),
+                turn_id: db!(row.get("turn_id")),
+                receipt_seq,
+            });
+        } else {
+            let stop = load_command_record(connection, &command_id)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "reviewed stop command disappeared",
+                )
+            })?;
+            let exit =
+                super::capacity::has_owned_exit_and_reader_drain_tx(connection, agent, generation)?;
+            let restart_custody_seq = if exit {
+                super::capacity::exact_restart_custody_receipt_on(connection, agent, generation)?
+            } else {
+                None
+            };
+            if !exit
+                || (restart_custody_seq.is_none()
+                    && super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_some())
+            {
+                awaiting_proof.push(command_id);
+            } else {
+                let fallback: Option<String> = db!(row.get("fallback"));
+                let interrupt_fallback = match fallback.filter(|id| interrupts.insert(id.clone())) {
+                    Some(command_id) => Some(InterruptFallbackSettlement {
+                        command_id,
+                        turn_id: db!(row.get("fallback_turn")),
+                        reason: db!(row.get("reason")),
+                    }),
+                    None => None,
+                };
+                stops.push(StoppedCommandSettlement {
+                    agent: super::format_agent_id(agent),
+                    generation,
+                    command_id,
+                    mark_stopped: db!(row.get::<_, bool>("is_lost")) && lost.insert(agent),
+                    interrupted_turn: None,
+                    restart_custody_seq,
+                    interrupt_fallback,
+                });
+            }
+        }
+    }
+    if next.is_some() && db!(rows.next()).is_none() {
+        next = None;
     }
     let review = sha256_hex(
         encode_json(&json!({
@@ -1275,16 +1196,6 @@ fn historical_settlement_page(
         awaiting_proof,
         next,
     })
-}
-
-enum HistoricalSettlementCandidate {
-    Stop {
-        agent: i64,
-        generation: i64,
-        is_lost: bool,
-        interrupt_fallback: Option<InterruptFallbackSettlement>,
-    },
-    RequestReply(RequestReplySettlement),
 }
 
 fn command_resolution_digest(request: &CommandResolveRequest) -> Result<Vec<u8>> {

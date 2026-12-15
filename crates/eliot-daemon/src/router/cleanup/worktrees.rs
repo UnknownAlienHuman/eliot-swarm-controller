@@ -360,43 +360,22 @@ impl Router {
             .map(Some)
     }
 
-    /// Reconcile disappearance independently of the retention cleanup policy.
-    /// The ordinary removal command binds generation and rechecks absence.
-    /// One artifact's failure stays with that artifact: its due instant was
-    /// already fenced by the take, and the remaining page still reconciles.
-    /// Only a faulted Store writer escapes to the controller's fail-closed path.
-    pub(crate) async fn reconcile_missing_worktrees(&self) -> Result<()> {
-        let artifacts = self.inner.store.take_due_worktrees().await?;
-        for artifact in artifacts {
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Ok(());
-            }
-            if let Err(error) = self.reconcile_one_missing_worktree(&artifact).await {
-                if self.inner.store.admission().await.is_write_faulted() {
-                    return Err(error);
-                }
-                let policy = self.secret_policy_snapshot();
-                let error = error.sanitized(&policy);
-                crate::logging::record(
-                    &policy,
-                    "resource.worktree_unreconciled",
-                    &[("artifact", &artifact.id)],
-                    Some(&error),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn reconcile_one_missing_worktree(&self, artifact: &ArtifactView) -> Result<()> {
-        let Some(workspace) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_workspace(&artifact.agent))?
-        else {
+    /// Read both bindings together, independently of retention cleanup.
+    pub(crate) async fn reconcile_worktree(&self, agent: &str) -> Result<()> {
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok(());
+        }
+        let (artifact, workspace) = {
+            let store = self.inner.store.readers().snapshot()?;
+            let Some(artifact) = store.worktree_for_observation(agent)? else {
+                return Ok(());
+            };
+            let Some(workspace) = store.get_workspace(agent)? else {
+                return Ok(());
+            };
+            (artifact, workspace)
         };
-        if check_worktree_binding(artifact, &workspace).is_err() {
+        if check_worktree_binding(&artifact, &workspace).is_err() {
             return Ok(());
         }
         if workspace.phase == WorkspacePhase::Unknown {
@@ -427,10 +406,8 @@ impl Router {
         }
         if artifact.state != "registered"
             || workspace.phase != WorkspacePhase::Ready
-            || !matches!(
-                crate::workspace_git::observe_worktree_absence(Path::new(&workspace.worktree_path)),
-                Ok(Some(_))
-            )
+            || crate::workspace_git::observe_worktree_absence(Path::new(&workspace.worktree_path))?
+                .is_none()
         {
             return Ok(());
         }

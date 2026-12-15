@@ -369,7 +369,6 @@ mod writer {
         // SQL on a pooled autocommit reader and fence both sides of the read.
         ($s:ident, require_task_workspace_creation, $($arg:ident),*) => { $s.checked_read(|reader| reader.require_task_workspace_creation($($arg),*)) };
         ($s:ident, check_task_turn_dispatch, $($arg:ident),*) => { $s.checked_read(|reader| reader.check_task_turn_dispatch($($arg),*)) };
-        ($s:ident, recover_accepted_command_keys, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_command_keys($($arg),*)) };
         ($s:ident, recover_accepted_admission, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_admission($($arg),*)) };
         ($s:ident, next_task_export, $($arg:ident),*) => { $s.checked_read(|reader| reader.next_task_export($($arg),*)) };
         ($s:ident, inference_credential_preflight, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_credential_preflight($($arg),*)) };
@@ -492,7 +491,6 @@ mod writer {
             read_native_child_source_state(producer: &str, producer_generation: i64, child: &str, generation: i64, source: &str) -> Result<Value>;
             read_source_state(agent: &str, generation: i64, source: &str) -> Result<serde_json::Value>;
             recover_accepted_admission(id: &str) -> Result<Option<Admission>>;
-            recover_accepted_command_keys(after: Option<(i64, i64)>, limit: usize) -> Result<Vec<(String, i64, i64)>>;
             refused_initial_model_workspace(agent: &Agent, turn_id: &str, allowed_stop: Option<&str>) -> Result<Option<WorkspacePreparation>>;
             refused_launch_cleanup_workspace(agent: &Agent, command_id: &str) -> Result<Option<WorkspacePreparation>>;
             replay_handoff(principal: &str, request: &HandoffRequest) -> Result<Option<HandoffResponse>>;
@@ -938,7 +936,7 @@ mod writer {
             recognize_registered_cargo_target(existing: &ArtifactView, discovered: &ArtifactView) -> Result<()>;
             reconcile_cleanup_artifact(observed: &ArtifactView, request: &ArtifactReconcileRequest, absent: bool, now: i64) -> Result<ArtifactView>;
             reconcile_remote_input_terminal(scope: &CommandScope, now: i64) -> Result<Change<bool>>;
-            reconcile_retained_command_evidence(after: Option<&str>, now: i64) -> Result<Change<Option<String>>>;
+            reconcile_command_evidence(ids: &[String], now: i64) -> Result<Change<Vec<(String, i64)>>>;
             reconcile_task_replacement(input: &TaskClaimInput, now: i64) -> Result<Vec<Event>>;
             record_automatic_cleanup(data: Value, now: i64) -> Result<Event>;
             record_cleanup_sweep_decisions(total: usize, entries: &[(String, i64, String)], now: i64) -> Result<Option<Event>>;
@@ -1266,7 +1264,6 @@ mod writer {
             sync_task_dispatch_wait(task: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool;) -> ();
             sync_update_stop_wait(stop: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
-            take_due_worktrees(;) -> Vec<ArtifactView>;
             wait_for_publication_preflight(task: &str, attempted: Option<(&TaskPublicationCandidate, i64)>, ticket: Option<i64>, reason: &str, error: &Error;) -> Option<Vec<Event>>;
         }
     }

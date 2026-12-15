@@ -235,6 +235,10 @@ pub(super) async fn settle_drained_source_exit(
                 // exit. Store releases capacity only once both are committed.
                 let events =
                     store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
+                // A transferred reservation has no capacity.released event.
+                if events.is_empty() {
+                    host.bus.reader_drained.notify_one();
+                }
                 host.bus.publish(&events);
             }
             host.source_readers.lock_recover().remove(key);

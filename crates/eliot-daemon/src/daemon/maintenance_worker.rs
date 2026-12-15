@@ -51,8 +51,7 @@ pub(super) async fn run(
         ),
         run_harness_check_maintenance(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_historical_turn_reconciliation(router.clone(), Arc::clone(&policy), shutdown.clone()),
-        run_cleanup_inventory_discovery(router.clone(), Arc::clone(&policy), shutdown.clone()),
-        run_command_evidence_reconciliation(router, policy, shutdown),
+        run_cleanup_inventory_discovery(router, policy, shutdown),
     )?;
     Ok(())
 }
@@ -257,33 +256,6 @@ async fn run_power_hold(
         let _ = (store, policy, POWER_HOLD_INTERVAL);
         while shutdown.changed().await.is_ok() && !*shutdown.borrow() {}
         Ok(())
-    }
-}
-
-async fn run_command_evidence_reconciliation(
-    router: crate::router::Router,
-    policy: Arc<SecretPolicy>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut ticker = tokio::time::interval(Duration::from_secs(15));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut evidence_after: Option<String> = None;
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                match router.reconcile_retained_command_evidence(evidence_after.as_deref()).await {
-                    Ok(next) => evidence_after = next,
-                    Err(error) => logging::record(
-                        &policy, "daemon.command_evidence_reconciliation_failed", &[], Some(&error),
-                    ),
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-            }
-        }
     }
 }
 
