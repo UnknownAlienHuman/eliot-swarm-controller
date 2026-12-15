@@ -75,6 +75,7 @@ Outbox и export_pending — служебные записи атомарног�
 | eliot-client | eliot-core | RPC, подключение, безопасное чтение data-dir, запуск демона |
 | eliot-daemon | eliot-core, eliot-store, eliot-plugin, eliot-client | Server API, контроллеры, супервизия; общие клиентские проверки не дублируются |
 | swarm-desktop | eliot-core, eliot-client | Fluent UI; не открывает Store и не линкует daemon |
+| swarm-local | eliot-core, eliot-client | Owner extension для Basalt, отдельный процесс и настройки через клиент |
 | eliot (бинарник swarm) | Корень сборки: связывает необходимые крейты | CLI, foreground daemon и запускаемые роли |
 
 Зависимость daemon → client не обратная: client знает только core. Серверная identity peer, ACL создания, lock и listener остаются в daemon; клиентская безопасность чтения общая. Плагины поставляются процессами, а не дают desktop прямой доступ к Store.

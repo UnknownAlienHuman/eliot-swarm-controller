@@ -8,19 +8,23 @@ service launch remains unsupported; the Owner or an external service manager own
 
 ## Owner extension
 
-[`extensions/local-model`](../../extensions/local-model/README.md) is an Owner extension
-(`swarm extension run local -- <command>`) that starts, stops and diagnoses a Basalt server,
-checks its HTTP API with a tool-call exchange and generates an OpenCode `local_provider`
-profile. `harness opencode --apply` saves that profile through the existing settings API.
-The `check` command supplies a fixed tool result itself; it does not run OpenCode or mark
-a route qualified. Harness qualification still follows the rule below.
+[`extensions/local-model`](../../extensions/local-model/README.md) is the Rust `swarm-local`
+Owner extension. Build it with `cargo build --locked --release -p swarm-local`; select its
+JSON configuration with `--config FILE`. The config requires an explicit absolute
+`swarm_data_dir` for `harness opencode --apply`, which uses the client independently of the
+outer CLI. Durable extension state is kept next to the Basalt config.
 
-The extension runs outside the daemon and rejects Agent/Task contexts. Its current stop
-selector matches the executable across server configurations, and its stop confirmation
-is only an unreachable health endpoint. See the [lifecycle limits](../../extensions/local-model/README.md#lifecycle-limits)
-before using it for more than one server. The separate OpenCode observations recorded in
-[PR #2124](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2124) are author-reported
-native runs; they are not results produced by the extension's `check`.
+The extension supports `status`, `up`, `down`, `restart`, `doctor`, `harness opencode`,
+`harness claude`, `harness qwen-code`, and `check`. Doctor reports endpoint health/status,
+ownership, and logs without process-table or GPU scans. Status exits are ready/unloaded=0, loading=5,
+down=3, other=1. `harness opencode --apply` saves the profile through the Swarm client;
+Claude and Qwen commands emit JSON. The extension uses no shell commands.
+
+The direct endpoint `check` is separate from route qualification: it does not run a harness
+or mark a route qualified. Qualification requires a real tool-call exchange through the
+selected harness and effective model/endpoint readback. OpenCode observations in
+[PR #2124](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2124) are
+author-reported native runs, not results produced by `check`.
 
 ## Ownership
 

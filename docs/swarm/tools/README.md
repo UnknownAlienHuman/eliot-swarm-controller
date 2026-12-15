@@ -71,12 +71,12 @@ On first registration, the checker derives the baseline from Git source. Existin
 
 ### codemap — судьба старого кода
 
-Читает [code-map.toml](../code-map.toml) и дерево `.rs` в crates/, plugins/, apps/, build/. Что проверяется:
+Читает [code-map.toml](../code-map.toml) и дерево `.rs` в crates/, plugins/, apps/, build/, extensions/. Что проверяется:
 
 - Формат записи: ключи path, fate, stage, why, take, target, src, edits и необязательный whole_file; fate из keep | donor | rewrite | delete; stage 0..12; src из списка; why и take не пустые; у keep и donor есть take.
 - target (кроме delete) — файл внутри docs/swarm/implementation/. Абсолютный путь и `..` отвергаются. `delete` — только файл; каталоги пишутся с `/` на конце и могут иметь судьбу keep, donor или rewrite.
 - Путь записи относительный и не повторяется. Если путь отсутствует в дереве, для fate delete/donor это удалённый исходник, запись остаётся в манифесте (у donor сохраняются target/take); для keep/rewrite — ошибка.
-- Каждый `.rs` в crates/, plugins/, apps/, build/ покрыт самой длинной подходящей записью (файл или каталог). Файл вне покрытия — ошибка.
+- Каждый `.rs` в этих каталогах покрыт самой длинной подходящей записью (файл или каталог). Файл вне покрытия — ошибка.
 - Рёбра учитывают `use`, `pub use`, `mod`, `#[path]`, пути к символам, glob-импорты, вызовы bare-символов из glob и часть вызовов методов. Закрытие ребра к fate delete или donor этапа N должно быть подтверждено удалением исходного файла до N, `whole_file = true` у полной замены rewrite/donor до N, либо `edits` со stage не позже N и совпадающим refs или symbols.
 - `edits = [{ stage = N, what = "...", refs = ["crates/name/src/file.rs:12-14"], symbols = ["module::name"] }]`. Нужны непустые stage (0..12) и what; refs и symbols необязательны для описания, но без них edit не закрывает ребро. `what` — пояснение для человека, не машинное доказательство. `refs` указывает строку/диапазон, `symbols` — Rust-имя или путь имён; одиночный символ совпадает с последним сегментом ссылки.
 - `whole_file = true` разрешён для fate rewrite или donor, у которых есть target. Поле означает, что меняется целый исходный файл, поэтому все его старые исходящие ссылки исчезают. Fate rewrite/donor без этой отметки не закрывает несвязанные рёбра автоматически; fate delete закрывает их, когда исходный файл удалён.

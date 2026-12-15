@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 pub(crate) const DOCS: &str = "docs/swarm";
 pub(crate) const MAP: &str = "docs/swarm/code-map.toml";
-pub(crate) const SOURCE_ROOTS: &[&str] = &["crates", "plugins", "apps", "build"];
+pub(crate) const SOURCE_ROOTS: &[&str] = &["crates", "plugins", "apps", "build", "extensions"];
 
 macro_rules! re {
     ($value:expr) => {{

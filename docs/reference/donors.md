@@ -66,7 +66,7 @@ Use the relevant small mechanism, not the donor's whole source tree:
 - Delta Claude recording: 2 352 non-test lines. This public plugin is not the
   source of the Delta application or Claude Managed Agents' hosted model loop.
 
-The Basalt extension is 613 Python lines in Eliot. Its own commit adds 698 lines
+At that snapshot the Basalt extension had 613 Python lines. Its original commit added 698 lines
 across six files and no Rust. Together with local-provider efforts, the two latest
 PRs add a net 117 Rust lines, not 100k. Basalt upstream C++/CUDA is not vendored in
 Eliot. The main snapshot has only 197 Rust test-only rows and 302 example rows;

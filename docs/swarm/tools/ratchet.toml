@@ -9,6 +9,7 @@ allowed_violations = []
 
 # Самый большой цикл модулей верхнего уровня на крейт (`swarm-dev scc`). Не больше этого.
 [max_cycle]
+"extensions/local-model/src" = 0
 "crates/eliot/src" = 0
 "crates/eliot-client/src" = 0
 "crates/eliot-core/src" = 0
@@ -33,6 +34,7 @@ max_legacy_writer_pairs = 0
 spec = "docs/swarm/implementation/automata.md"
 
 [cycle_members]
+"extensions/local-model/src" = []
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
 "crates/eliot/src" = []
 "crates/eliot-client/src" = []

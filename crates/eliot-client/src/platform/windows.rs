@@ -3,6 +3,7 @@
     reason = "Windows client paths use native ACL, named pipe and process identity APIs."
 )]
 
+pub mod background_job;
 mod data_acl;
 mod prepared_console;
 mod update_process;
@@ -348,13 +349,16 @@ pub fn run_foreground_executable(
 }
 
 fn duplicate_standard_handle(which: u32) -> Result<Option<OwnedHandle>> {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
-
     // SAFETY: the API lends the borrowed process standard handle.
     let handle = unsafe { GetStdHandle(which) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Ok(None);
     }
+    duplicate_inheritable(handle).map(Some)
+}
+
+fn duplicate_inheritable(handle: HANDLE) -> Result<OwnedHandle> {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     let mut duplicate = null_mut();
     // SAFETY: this duplicates a live standard handle within the current process.
     let ok = unsafe {
@@ -376,7 +380,7 @@ fn duplicate_standard_handle(which: u32) -> Result<Option<OwnedHandle>> {
         ));
     }
     // SAFETY: DuplicateHandle returned a uniquely owned handle on success.
-    Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate) })
 }
 
 enum ProcessHandleList {

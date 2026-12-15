@@ -274,7 +274,7 @@ pub(crate) fn dependency_violations(meta: &Metadata) -> BTreeSet<String> {
             "eliot" | "eliot-core" | "swarm-dev" => &[],
             "eliot-store" | "eliot-plugin" | "eliot-client" => &["eliot-core"],
             "eliot-daemon" => &["eliot-core", "eliot-store", "eliot-plugin", "eliot-client"],
-            "swarm-desktop" => &["eliot-core", "eliot-client"],
+            "swarm-desktop" | "swarm-local" => &["eliot-core", "eliot-client"],
             _ => &["eliot-core", "eliot-plugin"],
         };
         for dependency in &package.dependencies {
