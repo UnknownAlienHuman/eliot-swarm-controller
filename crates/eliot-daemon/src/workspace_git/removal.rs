@@ -927,7 +927,7 @@ impl WorkspaceGit {
     }
 }
 
-/// Observe a missing leaf from a readable parent. Windows keeps that parent
+/// Observe a missing subtree from a readable ancestor. Windows keeps that ancestor
 /// and its ancestors pinned while the caller retains the returned guard.
 async fn confirm_worktree_absence_after_grace(
     path: &Path,
@@ -957,9 +957,18 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
     if !absent(path)? {
         return Ok(None);
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| problem(ErrorCode::Invalid, "worktree has no parent directory"))?;
+    // An absent subtree can be proved from its first missing entry in a
+    // readable, pinned ancestor. Other I/O errors still leave custody unknown.
+    let mut missing = path;
+    let parent = loop {
+        let parent = missing
+            .parent()
+            .ok_or_else(|| problem(ErrorCode::Invalid, "worktree has no parent directory"))?;
+        if !absent(parent)? {
+            break parent;
+        }
+        missing = parent;
+    };
     let unreadable = |_| {
         problem(
             ErrorCode::Unavailable,
@@ -974,11 +983,11 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
         )
     };
     for entry in fs::read_dir(parent).map_err(list_error)? {
-        if git_path_matches(&entry.map_err(list_error)?.path(), path) {
+        if git_path_matches(&entry.map_err(list_error)?.path(), missing) {
             return Ok(None);
         }
     }
-    Ok(absent(path)?.then_some(guard))
+    Ok((absent(missing)? && absent(path)?).then_some(guard))
 }
 
 #[cfg(windows)]
@@ -994,7 +1003,7 @@ pub(crate) fn confirm_worktree_absence(path: &Path, previous: &Directory) -> Res
             "worktree reappeared during absence verification",
         ));
     };
-    if current.identity()? != previous.identity()? {
+    if current.path != previous.path || current.identity()? != previous.identity()? {
         return Err(problem(
             ErrorCode::IdentityChanged,
             "worktree parent changed during absence verification",

@@ -181,6 +181,8 @@ scan used at Stop can preserve them. The planned Step records the additional
 `removal_wip` before creating `refs/swarm/wip/<commit>`. A retry carries that
 proof forward. The original archive and Stop receipt stay unchanged.
 
+A missing managed worktree can be proved from its first missing path component under a readable ancestor. Recheck the same ancestor and exact Git registration before removal; an unreadable path is not proof, and unrelated worktrees are untouched.
+
 Clean checkouts use normal Git removal. For covered edits, cleanup moves the
 checkout aside and verifies the staged copy again before forced removal.
 Each index entry must match the parent or WIP, and the files must match the
