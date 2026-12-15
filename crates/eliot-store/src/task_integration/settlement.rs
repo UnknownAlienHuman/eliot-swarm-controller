@@ -81,7 +81,7 @@ pub(super) fn settle_integration_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     use IntegrationOutcome::*;
-    let step = read_step(tx, id)?;
+    let mut step = read_step(tx, id)?;
     match (outcome, step.phase) {
         (Conflict, IntegrationPhase::MergeTestSending)
             if step.rebuild.is_none()
@@ -120,6 +120,25 @@ pub(super) fn settle_integration_tx(
             return Err(stale(
                 "Publication outcome does not match its journal state",
             ));
+        }
+    }
+    // A controller pass can find the interruption already committed. Only
+    // the original frozen run with settled custody can be replaced.
+    if outcome == Unexpected
+        && step
+            .rebuild
+            .as_ref()
+            .is_some_and(|r| observed_oid == Some(&r.base))
+        && !integration_control_pending(tx, &step.candidate.author.task)?
+    {
+        if !matches!(step.check_work(tx)?, TaskCheckStep::Missing(_)) {
+            return Ok(Vec::new());
+        }
+        if let Some(events) = discard_changed_train_tx(tx, &step, now)? {
+            return Ok(events);
+        }
+        if let Some(event) = retry_rebuild_check(tx, &mut step, now)? {
+            return Ok(vec![event]);
         }
     }
     let task = &step.candidate.author.task;

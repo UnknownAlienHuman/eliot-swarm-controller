@@ -15,8 +15,9 @@ use eliot_core::api::{
     task_plan_section,
 };
 use eliot_store::{
-    LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork,
-    TaskDoneObservation, TaskDoneSubmission, TaskRemoteImportBinding, TaskTurnAdmission,
+    LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckOutcome,
+    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskRemoteImportBinding,
+    TaskTurnAdmission,
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -1354,10 +1355,7 @@ impl Router {
             let observation = match self.observe_task_done(&submission).await {
                 Ok(observation) => observation,
                 Err(error) if error.code.is_transient() => {
-                    let detail = format!("{}: {}", error.code, self.safe_task_check_error(&error));
-                    self.inner
-                        .store
-                        .defer_task_done(task_id, submission.seq, &detail)
+                    self.defer_task_submission(task_id, submission.seq, &error)
                         .await?;
                     return Ok(false);
                 }
@@ -1379,6 +1377,16 @@ impl Router {
             self.drive_local_secret_scan_retry(retry, shutdown).await?;
         }
         Ok(true)
+    }
+
+    pub(super) async fn defer_task_submission(
+        &self,
+        task: &str,
+        seq: i64,
+        error: &Error,
+    ) -> Result<()> {
+        let detail = format!("{}: {}", error.code, self.safe_task_check_error(error));
+        self.inner.store.defer_task_done(task, seq, &detail).await
     }
 
     async fn drive_local_secret_scan_retry(
@@ -1823,14 +1831,31 @@ impl Router {
         mut work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        // Resolve retained custody before opening the workspace or waiting
+        // for the scanner. Only passing evidence requires a clean scan.
+        let recovered = match &work.step {
+            TaskCheckStep::Run(run) if run.running => {
+                let outcome = self.recover_frozen_check(run).await?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::CustodyUnproven,
+                        "Task CheckRun custody is unresolved",
+                    )
+                })?;
+                Some((run, outcome))
+            }
+            _ => None,
+        };
         if matches!(
             work.step,
             TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_)
-        ) {
+        ) || recovered
+            .as_ref()
+            .is_some_and(|(_, outcome)| !matches!(outcome, TaskCheckOutcome::Passed { .. }))
+        {
             let events = self
                 .inner
                 .store
-                .settle_task_check(task_id, None, None)
+                .settle_task_check(task_id, recovered, None)
                 .await?;
             self.publish_locked(&events);
             return Ok(());
@@ -1886,9 +1911,10 @@ impl Router {
                 ));
             }
         };
-        let completed = match &mut work.step {
-            TaskCheckStep::Empty | TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_) => None,
-            TaskCheckStep::Run(run) => {
+        let recovered = recovered.map(|(_, outcome)| outcome);
+        let completed = match (&mut work.step, recovered) {
+            (TaskCheckStep::Run(run), Some(outcome)) => Some((&*run, outcome)),
+            (TaskCheckStep::Run(run), None) => {
                 let Some(outcome) = self
                     .execute_frozen_check(
                         CheckPhase::Initial(task_id),
@@ -1915,6 +1941,7 @@ impl Router {
                 };
                 Some((&*run, outcome))
             }
+            _ => None,
         };
 
         let events = self

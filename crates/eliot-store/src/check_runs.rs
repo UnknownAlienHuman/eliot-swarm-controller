@@ -7,8 +7,8 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    InfraRetryKind, PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
-    bind_task_secret_scan_tx, record_report_gate_tx, record_task_queue_ticket_tx,
+    InfraRetryKind, PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE,
+    TASK_DONE_DUE, bind_task_secret_scan_tx, record_report_gate_tx, record_task_queue_ticket_tx,
     replace_task_check_result_tx, settle_task_submission_tx, task_infra_retry_on, task_summary,
 };
 use super::*;
@@ -86,12 +86,6 @@ const STALE_CHECK: &str = "
                   WHERE ids.value=r.id
               )
         )))))";
-
-const SUPERSEDED_CHECK_WRITER: &str = "FROM check_runs r WHERE r.status='superseded'
-    AND r.id NOT GLOB 'secret-scan-retry-*'
-    AND r.id NOT GLOB 'secret-scan-first-*'
-    AND r.local_receipt IS NOT NULL AND (json_type(r.local_receipt,'$.completed')='null'
-        OR json_extract(r.local_receipt,'$.cleanup_pending')=1)";
 
 const LOCAL_SCAN_WRITER: &str = "FROM check_runs r WHERE r.check_id='secret_scan'
     AND (r.id GLOB 'secret-scan-retry-*' OR r.id GLOB 'secret-scan-first-*')
@@ -1222,7 +1216,7 @@ impl Store {
                 "Swarm will retry releasing resources for CheckRun {}. {detail}",
                 run.id
             ),
-            next_at_ms: None,
+            next_at_ms: Some(now.saturating_add(Self::TASK_RECHECK_MS)),
             owner_action: None,
         };
         self.task_write(|tx| {
@@ -1318,7 +1312,7 @@ impl Store {
                 if status == "error"
                     && reason.as_deref() == Some(CHECK_INTERRUPTED)
                     && state.status == TaskStatus::Checking
-                    && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result, run)?
+                    && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result)?
                 {
                     let event = insert_task_event(tx, now, "task.check_rearmed", &scope.task, json!({
                         "scope":scope, "interrupted_check_run_id":run.id, "check_run_id":retry_id,
@@ -1600,7 +1594,7 @@ fn sync_check_custody_wait_tx(
         next_step: format!(
             "Swarm will recheck the process writer before starting or settling CheckRun {id}."
         ),
-        next_at_ms: None,
+        next_at_ms: Some(now.saturating_add(Store::TASK_RECHECK_MS)),
         owner_action: None,
     });
     crate::tasks::sync_task_notice_tx(tx, &format!("task-check:{id}"), wait.as_ref(), now)
@@ -1940,6 +1934,7 @@ pub(crate) fn publication_check_receipts_on(
             ErrorCode::StaleSubject,
             "Publication requires every exact frozen CheckRun to pass",
         )
+        .with_where("publication.admission.checks")
     };
     let required = required_result_checks(conn, &scope.task, workflow_rev)?;
     if required.len() != ids.len() {
@@ -1951,6 +1946,66 @@ pub(crate) fn publication_check_receipts_on(
             .push(passed_result_check_on(conn, scope, ids, &check, &command)?.ok_or_else(refuse)?);
     }
     Ok(receipts)
+}
+
+// A prior workflow change or interruption can already have a restart ID.
+// Give this submission and workflow one stable publication retry of their own.
+fn publication_retry_id(scope: &CommandScope, revision: i64) -> Result<String> {
+    let digest = canonical::digest(&json!(["publication.checks", scope, revision]))?;
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Ok(format!(
+        "{}-restart-{}",
+        scope.op_id,
+        Ulid::from_bytes(bytes)
+    ))
+}
+
+pub(super) fn stale_frozen_check_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    revision: i64,
+    ids: &[String],
+) -> Result<Option<(String, ProjectPolicyCheck)>> {
+    // Admission may have refused a different member of this train. Recheck
+    // the exact frozen IDs here, never the latest pass for a check name.
+    let retry = publication_retry_id(scope, revision)?;
+    let mut stale = None;
+    for (check, command) in required_result_checks(conn, &scope.task, revision)? {
+        if passed_result_check_on(conn, scope, ids, &check, &command)?.is_some() {
+            continue;
+        }
+        if db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1)",
+            [format!("{retry}-{check}")],
+            |row| row.get::<_, bool>(0),
+        )) {
+            return Ok(None);
+        }
+        stale.get_or_insert((check, command));
+    }
+    if stale.is_none() {
+        return Ok(None);
+    }
+    let released = db!(conn.query_row(
+        "SELECT NOT EXISTS(
+           SELECT 1 FROM json_each(?1) frozen JOIN check_runs c ON c.id=frozen.value
+           WHERE (c.status='passed' AND COALESCE(json_extract(c.local_receipt,'$.cleanup_pending'),0)=0
+              OR (c.status='error' AND c.id=?6 || '-' || c.check_id
+                  AND c.task_id=?2 AND c.rev=?3 AND c.gen=?4 AND c.attempt_id=?5
+                  AND c.reason=json_extract(c.local_receipt,'$.completed.Error')
+                  AND json_extract(c.local_receipt,'$.cleanup_pending')=0)) IS NOT TRUE)",
+        params![
+            encode_json(&ids)?,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            scope.op_id
+        ],
+        |row| row.get::<_, bool>(0),
+    ));
+    Ok(stale.filter(|_| released))
 }
 
 fn passed_result_check_on(
@@ -1968,11 +2023,11 @@ fn passed_result_check_on(
     else {
         return Ok(None);
     };
-    let key: Option<String> = db!(conn
+    let receipt: Option<(String, String)> = db!(conn
         .query_row(
-            "SELECT subject_key FROM check_runs WHERE id=?1 AND task_id=?2
+            "SELECT subject_key,command FROM check_runs WHERE id=?1 AND task_id=?2
                AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6
-               AND command=?7 AND status='passed' AND exit_code=0
+               AND status='passed' AND exit_code=0
                AND length(output_digest)=64 AND output_digest NOT GLOB '*[^0-9a-f]*'",
             params![
                 id,
@@ -1980,15 +2035,19 @@ fn passed_result_check_on(
                 scope.rev,
                 scope.r#gen,
                 scope.attempt_id,
-                check,
-                encode_json(command)?
+                check
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional());
-    Ok(key
-        .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(|key| (id.clone(), key)))
+    let Some((key, stored)) = receipt else {
+        return Ok(None);
+    };
+    // Retired timeout fields change the encoding, not the executed command.
+    Ok((key.len() == 64
+        && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && decode::<ProjectPolicyCheck>(&stored)?.argv == command.argv)
+        .then(|| (id.clone(), key)))
 }
 
 fn repeated_spawn_refusal(tx: &Transaction<'_>, task: &str, run: &TaskCheckRun) -> Result<bool> {
@@ -2057,6 +2116,7 @@ pub(super) fn recheck_change_tx(
         ));
     };
     let required = required_result_checks(tx, task, revision)?;
+    let same_workflow = *workflow_rev == revision;
     *workflow_rev = revision;
     let subject = change_check_subject(scope, base, tree, commit, revision);
     let scan_proven = if let Some(key) = secret_scan
@@ -2069,17 +2129,22 @@ pub(super) fn recheck_change_tx(
         false
     };
     let retry = CommandScope {
-        op_id: format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate()),
+        op_id: if same_workflow {
+            publication_retry_id(scope, revision)?
+        } else {
+            format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate())
+        },
         ..scope.clone()
     };
     let previous = previous.filter(|old| {
-        scan_proven && old.limits.check_output_max_mib == workflow.limits.check_output_max_mib
+        (same_workflow || scan_proven)
+            && old.limits.check_output_max_mib == workflow.limits.check_output_max_mib
     });
     let mut ids = Vec::with_capacity(required.len());
     let mut complete = scan_proven;
     for (check, command) in required {
-        // The receipt covers effective argv and deadline (including Goal
-        // bindings). The runner also reads these inputs from the workflow.
+        // The receipt covers effective argv including Goal bindings.
+        // The runner also reads these inputs from the workflow.
         if let Some(before) = previous.and_then(|old| old.checks.get(&check))
             && let Some(after) = workflow.checks.get(&check)
             && before.exclusive == after.exclusive
@@ -2151,15 +2216,15 @@ pub(super) fn retry_task_checks_tx(
             .find(|id| result_check_id_matches(id, scope, &check));
         let retained = match old {
             Some(id) => db!(tx.query_row(
-                "SELECT status,output_digest,local_receipt,detector_fingerprint FROM check_runs
-                 WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6 AND command=?7",
-                params![id,task,scope.rev,scope.r#gen,scope.attempt_id,check,encode_json(&command)?],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
+                "SELECT local_receipt,detector_fingerprint FROM check_runs
+                 WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6",
+                params![id,task,scope.rev,scope.r#gen,scope.attempt_id,check],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
             ).optional()),
             None => None,
         };
         let mut detector = String::new();
-        if let Some((status, digest, receipt, fingerprint)) = retained {
+        if let Some((receipt, fingerprint)) = retained {
             if let Some(receipt) = receipt
                 .as_deref()
                 .map(decode::<TaskCheckReceipt>)
@@ -2171,11 +2236,14 @@ pub(super) fn retry_task_checks_tx(
                     "The previous CheckRun still has unsettled custody",
                 ));
             }
-            if let Some(id) = old
-                && status == "passed"
-                && digest.as_deref().is_some_and(valid_output_digest)
-            {
-                fresh.push(id.clone());
+            if let Some((id, _)) = passed_result_check_on(
+                tx,
+                scope,
+                ids.as_deref().unwrap_or_default(),
+                &check,
+                &command,
+            )? {
+                fresh.push(id);
                 continue;
             }
             detector = fingerprint;
@@ -2207,60 +2275,34 @@ fn rearm_interrupted_initial_check_tx(
     tx: &Transaction<'_>,
     task: &str,
     result: &TaskResult,
-    run: &TaskCheckRun,
 ) -> Result<Option<String>> {
     let mut replacement = result.clone();
-    let (scope, ids) = match &mut replacement {
+    let (scope, ids, revision) = match &mut replacement {
         TaskResult::Change {
             scope,
             check_run_ids: Some(ids),
+            workflow_rev,
             ..
         }
         | TaskResult::NoChange {
             scope,
             check_run_ids: Some(ids),
+            workflow_rev,
             ..
-        } => (scope, ids),
+        } => (scope, ids, *workflow_rev),
         _ => return Ok(None),
     };
-    // Only the original run can be re-armed automatically. A replacement has
-    // its own ID even when the environment binding changes the subject key.
-    if run.id != format!("{}-{}", scope.op_id, run.check_id) {
-        return Ok(None);
-    }
-    let Some(index) = ids.iter().position(|id| id == &run.id) else {
-        return Ok(None);
-    };
-    let Some(receipt) = run.local_receipt.as_deref() else {
-        return Ok(None);
-    };
-    let retryable_completion = matches!(
-        receipt.completed,
-        Some(TaskCheckOutcome::Error(ref reason))
-            if reason == CHECK_INTERRUPTED
-    );
-    if receipt.cleanup_pending || !retryable_completion {
-        return Ok(None);
-    }
-    validate_ulid(&receipt.job_id)?;
-    let detector: String = db!(tx.query_row(
-        "SELECT detector_fingerprint FROM check_runs WHERE id=?1",
-        [&run.id],
-        |row| row.get(0),
-    ));
-    let retry_scope = CommandScope {
-        op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
-        ..scope.clone()
-    };
-    let retry_id = insert_check_run(
+    let Some((index, retry_id)) = retry_frozen_check_tx(
         tx,
-        &retry_scope,
+        scope,
         &check_result_subject(result),
-        &run.check_id,
-        &run.command,
-        &detector,
-    )?;
-    db!(tx.execute("UPDATE check_runs SET attempt_n=2 WHERE id=?1", [&retry_id],));
+        ids,
+        revision,
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
     ids[index] = retry_id.clone();
     replace_task_check_result_tx(tx, task, &replacement)?;
     Ok(Some(retry_id))
@@ -2305,55 +2347,78 @@ fn check_result_subject(result: &TaskResult) -> serde_json::Value {
     }
 }
 
-pub(super) fn retry_interrupted_integration_check_tx(
+pub(super) fn retry_frozen_check_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     subject: &Value,
-    id: &str,
-) -> Result<Option<String>> {
+    ids: &[String],
+    revision: i64,
+    integration: bool,
+) -> Result<Option<(usize, String)>> {
+    // A replacement has a restart ID even if its environment changed and
+    // attempt_n started over. Never re-arm that replacement.
     let original = db!(tx
         .query_row(
-            "SELECT check_id,command,local_receipt FROM check_runs
-         WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
-           AND detector_fingerprint='integration' AND status='error' AND reason=?6",
+            "SELECT frozen.key,check_id,local_receipt,COALESCE(detector_fingerprint,'')
+         FROM json_each(?1) frozen JOIN check_runs c ON c.id=frozen.value
+         WHERE task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
+           AND status='error' AND CASE WHEN ?7 THEN detector_fingerprint='integration' ELSE reason=?8 END
+           AND c.id=?6 || '-' || check_id AND reason=json_extract(local_receipt,'$.completed.Error')",
             params![
-                id,
+                encode_json(&ids)?,
                 scope.task,
                 scope.rev,
                 scope.r#gen,
                 scope.attempt_id,
+                scope.op_id,
+                integration,
                 CHECK_INTERRUPTED
             ],
             |row| Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, u32>(0)? as usize,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?
             )),
         )
         .optional());
-    let Some((check, command, Some(raw))) = original else {
+    let Some((index, check, raw, detector)) = original else {
+        // A pre-upgrade pass may refer to a retired command. Rebuild the
+        // same tree with the required command, preserving the other receipts.
+        if integration
+            && let Some((check, command)) = stale_frozen_check_on(tx, scope, revision, ids)?
+            && let Some(index) = ids
+                .iter()
+                .position(|id| result_check_id_matches(id, scope, &check))
+        {
+            let retry = CommandScope {
+                op_id: publication_retry_id(scope, revision)?,
+                ..scope.clone()
+            };
+            let id = insert_check_run(tx, &retry, subject, &check, &command, "integration")?;
+            return Ok(Some((index, id)));
+        }
         return Ok(None);
     };
     let receipt: TaskCheckReceipt = decode(&raw)?;
-    if receipt.cleanup_pending
-        || !matches!(receipt.completed, Some(TaskCheckOutcome::Error(ref reason)) if reason == CHECK_INTERRUPTED)
-    {
+    if receipt.cleanup_pending {
         return Ok(None);
     }
     validate_ulid(&receipt.job_id)?;
+    // Use the same effective command as admission, even if the interrupted
+    // receipt predates retirement of the old timeout fields.
+    let required = match required_result_checks(tx, &scope.task, revision) {
+        Err(error) if error.code == ErrorCode::Unsupported => return Ok(None),
+        result => result?,
+    };
+    let Some((_, command)) = required.into_iter().find(|(name, _)| *name == check) else {
+        return Ok(None);
+    };
     let retry = CommandScope {
         op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
         ..scope.clone()
     };
-    insert_check_run(
-        tx,
-        &retry,
-        subject,
-        &check,
-        &decode(&command)?,
-        "integration",
-    )
-    .map(Some)
+    insert_check_run(tx, &retry, subject, &check, &command, &detector).map(|id| Some((index, id)))
 }
 
 pub(super) fn integration_check_work_on(
@@ -2362,7 +2427,16 @@ pub(super) fn integration_check_work_on(
     ids: &[String],
     workflow_rev: i64,
 ) -> Result<TaskCheckStep> {
-    read_required_run(conn, scope, ids, workflow_rev, true)
+    let work = read_required_run(conn, scope, ids, workflow_rev, true)?;
+    if matches!(work, TaskCheckStep::Empty)
+        && let Err(error) = publication_check_receipts_on(conn, scope, workflow_rev, ids)
+    {
+        if error.code == ErrorCode::StaleSubject {
+            return Ok(TaskCheckStep::Missing(*error.message));
+        }
+        return Err(error);
+    }
+    Ok(work)
 }
 
 pub(super) fn begin_frozen_check_tx(

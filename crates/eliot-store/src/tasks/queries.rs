@@ -20,6 +20,13 @@ pub(crate) const PENDING_TASK_DONE: &str = "
 
 pub(crate) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
 
+// Result selection and its custody deadline must agree on the prior writer.
+pub(crate) const SUPERSEDED_CHECK_WRITER: &str = "FROM check_runs r WHERE r.status='superseded'
+    AND r.id NOT GLOB 'secret-scan-retry-*'
+    AND r.id NOT GLOB 'secret-scan-first-*'
+    AND r.local_receipt IS NOT NULL AND (json_type(r.local_receipt,'$.completed')='null'
+        OR json_extract(r.local_receipt,'$.cleanup_pending')=1)";
+
 // Older stores can retain multiple submissions above done_seq. A deferred
 // newest submission fences its predecessors, never a newer submission.
 pub(crate) const TASK_DONE_DUE: &str = "CASE WHEN json_extract(t.counters,'$.done_wait.seq')>=e.seq

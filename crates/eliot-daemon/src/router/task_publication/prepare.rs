@@ -449,10 +449,39 @@ impl Router {
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
-            // Reconcile retained custody before attempting any new work.
-            let (run, outcome) = if let TaskCheckStep::Run(run) = &work
-                && run.running
-            {
+            // Resolve retained outcomes before publication admission or a new scan.
+            let run = match &mut work {
+                TaskCheckStep::Run(run) => Some(run),
+                TaskCheckStep::Empty => None,
+                TaskCheckStep::Rejected(detail) | TaskCheckStep::Missing(detail) => {
+                    let detail = self.secret_policy_snapshot().redact_bounded(detail, 4096);
+                    let outcome = if matches!(work, TaskCheckStep::Rejected(_)) {
+                        IntegrationOutcome::Red
+                    } else {
+                        IntegrationOutcome::Unexpected
+                    };
+                    let events = self
+                        .inner
+                        .store
+                        .settle_task_integration(
+                            &step.id,
+                            outcome,
+                            Some(&rebuild.base),
+                            Some(&detail),
+                        )
+                        .await?;
+                    self.publish_locked(&events);
+                    if events
+                        .iter()
+                        .any(|e| e.kind == "task.rebuild_check_recovered")
+                    {
+                        return Ok(PublicationProgress::CheckReady);
+                    }
+                    self.cleanup_publication_view(&step.id);
+                    break;
+                }
+            };
+            let (run, outcome) = if let Some(run) = run.as_deref().filter(|r| r.running) {
                 let Some(outcome) = self.recover_frozen_check(run).await? else {
                     break;
                 };
@@ -479,8 +508,8 @@ impl Router {
                             .map(|()| PublicationProgress::Idle)
                     };
                 };
-                match &mut work {
-                    TaskCheckStep::Run(run) => {
+                match run {
+                    Some(run) => {
                         let Some(outcome) = self
                             .execute_frozen_check(
                                 CheckPhase::Rebuild(&step.id),
@@ -500,7 +529,7 @@ impl Router {
                         };
                         (&*run, outcome)
                     }
-                    TaskCheckStep::Empty => {
+                    None => {
                         let (events, successor) = self
                             .lock_after_task_controls(false)
                             .await?
@@ -526,27 +555,6 @@ impl Router {
                             _ => PublicationProgress::Idle,
                         });
                     }
-                    TaskCheckStep::Rejected(detail) | TaskCheckStep::Missing(detail) => {
-                        let detail = self.secret_policy_snapshot().redact_bounded(detail, 4096);
-                        let outcome = if matches!(work, TaskCheckStep::Rejected(_)) {
-                            IntegrationOutcome::Red
-                        } else {
-                            IntegrationOutcome::Unexpected
-                        };
-                        let events = self
-                            .inner
-                            .store
-                            .settle_task_integration(
-                                &step.id,
-                                outcome,
-                                Some(&rebuild.base),
-                                Some(&detail),
-                            )
-                            .await?;
-                        self.publish_locked(&events);
-                        self.cleanup_publication_view(&step.id);
-                        break;
-                    }
                 }
             };
             let (events, passed) = self
@@ -555,7 +563,16 @@ impl Router {
                 .settle_integration_check(&step.id, run, outcome)
                 .await?;
             self.publish_locked(&events);
-            if !passed || publication_stopping(&shutdown) {
+            if publication_stopping(&shutdown) {
+                break;
+            }
+            if events
+                .iter()
+                .any(|e| e.kind == "task.rebuild_check_recovered")
+            {
+                return Ok(PublicationProgress::CheckReady);
+            }
+            if !events.is_empty() {
                 break;
             }
             let id = step.id.clone();
@@ -587,8 +604,9 @@ impl Router {
             }
             work = next_work;
             match &work {
-                TaskCheckStep::Empty => {}
-                TaskCheckStep::Run(next) if !next.running => {
+                TaskCheckStep::Empty if passed => {}
+                TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_) => {}
+                TaskCheckStep::Run(next) if passed && !next.running => {
                     return Ok(PublicationProgress::CheckReady);
                 }
                 _ => break,
