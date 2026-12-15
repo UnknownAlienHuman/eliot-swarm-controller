@@ -6,6 +6,17 @@ const RESTART_LEASE: Duration = Duration::from_secs(120);
 const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
+// A cancelled RPC can drop the future while it queues for the seal fence.
+struct PendingBackup<'a>(Option<(&'a std::path::Path, &'a str)>);
+
+impl Drop for PendingBackup<'_> {
+    fn drop(&mut self) {
+        if let Some((root, id)) = self.0 {
+            let _ = crate::update_backup::discard_update_backup(root, id);
+        }
+    }
+}
+
 impl RestartLease {
     fn holds(&self, id: &str, now: tokio::time::Instant) -> bool {
         self.id == id && self.active(now)
@@ -470,49 +481,39 @@ impl Router {
             None
         };
         let result = json!({"state": "applied", "mode": action});
-        let (mut store, mut mode_change) = self.inner.store.mode_change().await;
-        let mut lease = self.inner.restart_lease.lock_recover();
-        let lossless = validate(&store, &lease)?;
+        let mut pending = PendingBackup(None);
         if request.backup {
-            // Keep the RPC write barrier and startup gate, not the SQLite
-            // writer, across copy, verification, hashing and publication.
-            let revision = store.projection_revision()?;
-            drop(lease);
-            drop(store);
-            drop(mode_change);
+            {
+                let (store, _mode) = self.inner.store.mode_change().await;
+                validate(&store, &self.inner.restart_lease.lock_recover())?;
+            }
+            // The projection pins one WAL snapshot through the last backup
+            // step and page-count check. Keep the RPC and startup barriers,
+            // but let background writers advance while we copy and hash it.
             self.inner.store.read(|snapshot| {
+                crate::update_backup::check_store_readback(snapshot)?;
                 crate::update_backup::create(&self.inner.data_root, &request.id, snapshot)
             })?;
-            // No suspension after publishing the backup. A changed Store or
-            // lease invalidates the copy before the restart can be sealed.
-            let recheck = || {
-                let (writer, mode) = self
-                    .inner
-                    .store
-                    .try_mode_change()
-                    .map_err(|_| Error::new(ErrorCode::RestartBusy, RESTART_WRITES_BUSY))?;
-                let lease = self.inner.restart_lease.lock_recover();
-                if writer.projection_revision()? != revision
-                    || validate(&writer, &lease)? != lossless
-                {
-                    return Err(Error::new(
-                        ErrorCode::RestartBusy,
-                        "Store changed while preparing the restart backup",
-                    ));
-                }
-                Ok((writer, lease, mode))
-            };
-            (store, lease, mode_change) = match recheck() {
-                Ok(ready) => ready,
-                Err(error) => {
-                    crate::update_backup::discard_update_backup(
-                        &self.inner.data_root,
-                        &request.id,
-                    )?;
-                    return Err(error);
-                }
-            };
+            pending.0 = Some((&self.inner.data_root, &request.id));
         }
+        // Queue behind any in-flight writer, then check current readiness
+        // under the fence. An unrelated commit cannot invalidate a snapshot.
+        let (mut store, mode_change) = self.inner.store.mode_change().await;
+        let mut lease = self.inner.restart_lease.lock_recover();
+        let lossless = validate(&store, &lease);
+        // No further suspension. The seal outcome now owns backup cleanup.
+        pending.0 = None;
+        drop(pending);
+        let lossless = match lossless {
+            Err(error) if request.backup => {
+                drop(lease);
+                drop(store);
+                drop(mode_change);
+                crate::update_backup::discard_update_backup(&self.inner.data_root, &request.id)?;
+                return Err(error);
+            }
+            result => result?,
+        };
         let owner = principal_name(principal);
         let mut payload =
             json!({"mode": action, "restart_id": request.restart_id, "backup": request.backup});

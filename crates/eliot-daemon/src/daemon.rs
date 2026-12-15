@@ -539,6 +539,9 @@ async fn initialize_runtime(
                 Ok(())
             },
         )?;
+        if rollback {
+            crate::update_backup::check_store_readback(&store)?;
+        }
         Ok::<_, Error>((store, backup))
     })
     .await

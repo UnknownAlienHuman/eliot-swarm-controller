@@ -3360,11 +3360,7 @@ success.
 
 **Daemon update (#836).** The local Owner supplies a release directory or
 Swarm executable. Both releases must support Store backup updates. A schema
-downgrade is refused before the admission fence. The CLI takes a consistent
-online copy of the running Store and invokes the candidate executable to migrate
-it and read the event high-water mark and Agent projection. The temporary copy
-is removed before the admission fence. A failed check leaves the old daemon in
-service. The running daemon uses the planned-restart
+downgrade is refused before the admission fence. The running daemon uses the planned-restart
 `daemon.shutdown` modes. `prepare_restart` records a bounded admission
 fence and parks admitted, never-dispatched direct SENDs for controlled
 sessions. During a lossless fence, authorized direct SENDs to a live
@@ -3441,9 +3437,14 @@ failed or uncertain Resume keeps
 the parked rows pending. Dispatched and unknown input is excluded from parking
 and remains subject to normal recovery.
 Before
-committing the restart, the writer checks free space, creates an online
-SQLite backup next to `eliot.db`, and verifies SQLite integrity and the
-source page count. The restart receipt commits only after the old Store
+committing the restart, the daemon reads the event high-water mark and Agent
+projection, checks free space and takes one online backup next to `eliot.db`.
+The pinned WAL snapshot supplies the source page count while background writes
+continue. After integrity verification, the daemon rechecks the lease and
+restart blockers. The candidate preflights the sealed rollback point read-only
+before opening the live Store. Migration and projection readback must succeed
+before publication or the updater enters pre-admission recovery.
+The restart receipt commits only after the old Store
 connection has been sealed. Confirmed cancellation discards its backup.
 The updater selects interrupted-turn continuation from the confirmed running
 release's Store schema. A supporting release builds the continuation from
