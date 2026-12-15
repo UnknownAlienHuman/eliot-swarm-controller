@@ -791,8 +791,7 @@ fn class_routes_on(
             .map(|route| (accepted.routes_rev, route))
             .collect());
     }
-    let routing = crate::settings::routing_on(conn)?;
-    let profiles = routing.candidates_after(class.role(), after);
+    let profiles = crate::settings::task_profiles_on(conn, class.role(), after)?;
     Ok(profiles
         .iter()
         .filter_map(|profile| {

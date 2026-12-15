@@ -6,6 +6,7 @@ pub struct ProjectionReaders {
     path: PathBuf,
     limits: core::api::HierarchyLimits,
     idle: Mutex<Vec<Store>>,
+    routing: std::sync::Arc<settings::TaskRouting>,
 }
 
 /// One pinned, read-only SQLite connection. This is never the Store writer.
@@ -87,7 +88,41 @@ impl ProjectionReaders {
             path,
             limits: Default::default(),
             idle: Mutex::new(Vec::new()),
+            routing: Default::default(),
         }
+    }
+
+    pub fn bind_task_routing(
+        &self,
+        writer: &Store,
+        routing: Result<core::RoutingConfig>,
+    ) -> Result<()> {
+        self.publish_task_routing(settings::settings_revision(&writer.connection)?, routing);
+        self.routing.bind(&writer.connection)
+    }
+
+    pub fn publish_task_routing(&self, revision: i64, routing: Result<core::RoutingConfig>) {
+        self.routing
+            .publish(self.routing.reserve(), revision, routing);
+    }
+
+    pub fn refresh_task_routing(&self) -> Result<()> {
+        let ticket = self.routing.reserve();
+        let revision =
+            self.with_reader(|reader| settings::settings_revision(&reader.connection))?;
+        if revision >= 0 {
+            let routing = settings::read_task_routing(&self.path);
+            self.routing.publish(ticket, revision, routing);
+        }
+        Ok(())
+    }
+
+    pub fn read_with_task_routing<T>(
+        &self,
+        project: impl FnOnce(&Store) -> Result<T>,
+    ) -> Result<T> {
+        self.refresh_task_routing()?;
+        self.read(project)
     }
 
     pub fn with_hierarchy_limits(mut self, limits: core::api::HierarchyLimits) -> Self {
@@ -141,6 +176,7 @@ impl ProjectionReaders {
             Some(store) => store,
             None => {
                 let mut store = Store::open_read_only(&self.path)?;
+                self.routing.bind(&store.connection)?;
                 store.set_hierarchy_limits(self.limits)?;
                 store
                     .connection

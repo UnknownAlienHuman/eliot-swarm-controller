@@ -646,7 +646,10 @@ impl Store {
                         && !owned_root
                         && !pending_children
                         && !(artifact.state == "unknown"
-                            && (owner_review || artifact.kind == ArtifactKind::NativeSession)))
+                            && (owner_review
+                                || artifact.kind == ArtifactKind::NativeSession
+                                || (include_ownership_roots
+                                    && Self::generation_directory(&artifact)))))
                 {
                     continue;
                 }

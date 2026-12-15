@@ -155,6 +155,22 @@ impl Router {
         Ok(())
     }
 
+    pub(super) async fn reconcile_missing_directory(
+        &self,
+        artifact: &ArtifactView,
+    ) -> Result<Option<ArtifactView>> {
+        let _owned = self.require_cleanup_ownership(artifact).await?;
+        let Some((missing, parent)) = self.observe_cleanup_directory_absence(artifact)? else {
+            return Ok(None);
+        };
+        crate::workspace_git::confirm_worktree_absence(&missing, &parent)?;
+        let mut store = self.inner.store.admission().await;
+        self.check_cleanup_worker_shutdown()?;
+        store
+            .settle_missing_generation_directory(artifact, now_ms())
+            .map(Some)
+    }
+
     pub(in crate::router) async fn artifact_reconcile(
         &self,
         params: RpcParams<'_, ArtifactReconcileRequest>,

@@ -39,7 +39,7 @@ impl Router {
         let readers = Arc::clone(&self.inner.projection_readers);
         let confirmed = self.confirmed_stuck();
         let mut projection = tokio::task::spawn_blocking(move || {
-            readers.read(|store| {
+            readers.read_with_task_routing(|store| {
                 store.owner_projection_from_snapshot(super::now_ms(), &confirmed, page)
             })
         })
@@ -66,7 +66,7 @@ impl Router {
         let readers = Arc::clone(&self.inner.projection_readers);
         let confirmed = self.confirmed_stuck();
         tokio::task::spawn_blocking(move || {
-            readers.read(|store| {
+            readers.read_with_task_routing(|store| {
                 Ok((
                     store.owner_inbox_counts_from_snapshot(super::now_ms(), &confirmed)?,
                     store.count_queued_commands()?,
@@ -204,7 +204,8 @@ impl Router {
         };
         if read_only {
             let check = binding.clone();
-            self.read_snapshot(move |store| check.check(store)).await?;
+            self.read_routed_task(move |store| check.check(store))
+                .await?;
         }
         let result = OWNER_DECISION
             .scope(

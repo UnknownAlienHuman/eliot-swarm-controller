@@ -490,14 +490,15 @@ impl Router {
                         Ok(()) => self.cleanup_remove(name, item, request, true).await,
                         Err(error) => Err(error),
                     };
-                    (index, item, result)
+                    let settlement = self.cleanup_settlement(item, mode, result).await;
+                    (index, item, settlement)
                 });
             }
         }
         // One writer merges completions into the original receipt by index.
         // Drain dispatched effects even if another item fails settlement.
         loop {
-            let (index, item, removal) = if let Some(result) = pending.next().await {
+            let (index, item, settlement) = if let Some(result) = pending.next().await {
                 result
             } else if let Some((index, item)) = ordered.next() {
                 if item.artifact.kind == ArtifactKind::ProjectRegistration
@@ -579,68 +580,21 @@ impl Router {
                 } else {
                     self.cleanup_remove(name, item, request, false).await
                 };
-                (index, item, removal)
+                let settlement = self.cleanup_settlement(item, mode, removal).await;
+                (index, item, settlement)
             } else {
                 break;
             };
-            if removal
-                .as_ref()
-                .is_err_and(|error| error.code == ErrorCode::Interrupted)
-            {
-                if automatic && let Err(error) = removal {
+            let (outcome, preserved_archive, mut store) = match settlement {
+                Ok(ready) => ready,
+                Err(error) if automatic => {
                     page_error.get_or_insert(error);
                     continue;
                 }
-                return removal.map(|_| ());
-            }
-            if automatic && let Err(error) = &removal {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.auto_cleanup_item_failed",
-                    &[
-                        ("artifact_id", &item.artifact.id),
-                        ("agent", &item.artifact.agent),
-                    ],
-                    Some(error),
-                );
-            }
-            if matches!(removal, Ok(CleanupRemoval::Removed(_))) {
-                self.signal_disk_reclaimed();
-            }
-            let preserved_archive = match &removal {
-                Ok(CleanupRemoval::AlreadyAbsent { archive }) => archive.clone(),
-                _ => None,
-            };
-            let outcome = match removal {
-                Ok(removal) => removal.outcome(item),
-                Err(error) => CleanupItemOutcome {
-                    native_cascade: item.native_cascade.clone(),
-                    native_effects: Vec::new(),
-                    artifact_id: item.artifact.id.clone(),
-                    detail: (matches!(
-                        item.artifact.kind,
-                        ArtifactKind::Branch | ArtifactKind::NativeSession | ArtifactKind::Worktree
-                    ) || matches!(mode, CleanupApplyMode::ChildCompletion(_)))
-                    .then(|| {
-                        let secrets: Vec<_> =
-                            self.inner.secrets.lock_recover().iter().cloned().collect();
-                        eliot_core::SecretPolicy::new(secrets).redact_bounded(&error.message, 512)
-                    }),
-                    outcome: if error.code == ErrorCode::Unknown {
-                        "unknown"
-                    } else if cleanup_operation_failed(error.code.as_str()) {
-                        "failed"
-                    } else {
-                        "skipped"
-                    }
-                    .to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    bytes_reclaimed: 0,
-                },
+                Err(error) => return Err(error),
             };
             response.bytes_reclaimed += outcome.bytes_reclaimed;
             let previous = std::mem::replace(&mut response.items[index], outcome.clone());
-            let mut store = self.inner.store.admission().await;
             let settled = store.settle_cleanup_item(
                 name,
                 request,
@@ -664,6 +618,80 @@ impl Router {
             }
         }
         page_error.map_or(Ok(()), Err)
+    }
+
+    // A sibling removal may already be first in the Store admission queue.
+    // Acquire inside the polled future so the driver never stops polling that
+    // sibling while waiting for the writer. Once ready, settlement is synchronous.
+    async fn cleanup_settlement(
+        &self,
+        item: &CleanupCandidate,
+        mode: CleanupApplyMode<'_>,
+        removal: Result<CleanupRemoval>,
+    ) -> Result<(
+        CleanupItemOutcome,
+        Option<String>,
+        crate::rpc_latency::StoreAdmission<'_>,
+    )> {
+        let automatic = matches!(
+            mode,
+            CleanupApplyMode::Automatic | CleanupApplyMode::ChildCompletion(_)
+        );
+        if let Err(error) = &removal
+            && error.code == ErrorCode::Interrupted
+        {
+            return Err(error.clone());
+        }
+        if automatic && let Err(error) = &removal {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.auto_cleanup_item_failed",
+                &[
+                    ("artifact_id", &item.artifact.id),
+                    ("agent", &item.artifact.agent),
+                ],
+                Some(error),
+            );
+        }
+        if matches!(removal, Ok(CleanupRemoval::Removed(_))) {
+            self.signal_disk_reclaimed();
+        }
+        let preserved_archive = match &removal {
+            Ok(CleanupRemoval::AlreadyAbsent { archive }) => archive.clone(),
+            _ => None,
+        };
+        let outcome = match removal {
+            Ok(removal) => removal.outcome(item),
+            Err(error) => CleanupItemOutcome {
+                native_cascade: item.native_cascade.clone(),
+                native_effects: Vec::new(),
+                artifact_id: item.artifact.id.clone(),
+                detail: (matches!(
+                    item.artifact.kind,
+                    ArtifactKind::Branch | ArtifactKind::NativeSession | ArtifactKind::Worktree
+                ) || matches!(mode, CleanupApplyMode::ChildCompletion(_)))
+                .then(|| {
+                    let secrets: Vec<_> =
+                        self.inner.secrets.lock_recover().iter().cloned().collect();
+                    eliot_core::SecretPolicy::new(secrets).redact_bounded(&error.message, 512)
+                }),
+                outcome: if error.code == ErrorCode::Unknown {
+                    "unknown"
+                } else if cleanup_operation_failed(error.code.as_str()) {
+                    "failed"
+                } else {
+                    "skipped"
+                }
+                .to_owned(),
+                reason: Some(error.code.as_str().to_owned()),
+                bytes_reclaimed: 0,
+            },
+        };
+        Ok((
+            outcome,
+            preserved_archive,
+            self.inner.store.admission().await,
+        ))
     }
 
     async fn cleanup_remove(
@@ -792,7 +820,9 @@ impl Router {
                     ));
                 }
             }
-            crate::workspace_git::wait_for_absence_grace(absence_deadline).await?;
+            if !eliot_store::Store::generation_directory(artifact) {
+                crate::workspace_git::wait_for_absence_grace(absence_deadline).await?;
+            }
             let store = self.inner.store.readers().snapshot()?;
             if !store.cleanup_authorized(principal, artifact)?
                 || !store.cleanup_agent_quiescent(artifact)?

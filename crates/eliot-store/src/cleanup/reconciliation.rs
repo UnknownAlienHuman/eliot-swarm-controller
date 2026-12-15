@@ -135,6 +135,30 @@ impl Store {
         )
     }
 
+    /// A crash can leave a completed removal reserved. Only settle absence,
+    /// never retry the deletion or release a still-present directory.
+    pub fn settle_missing_generation_directory(
+        &mut self,
+        observed: &ArtifactView,
+        now: i64,
+    ) -> Result<ArtifactView> {
+        self.ensure_writer_healthy()?;
+        if !Self::generation_directory(observed) || self.cleanup_root_has_descendants(observed)? {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Generation directory is not independently reclaimable",
+            ));
+        }
+        self.settle_artifact_readback(
+            observed,
+            &ulid::Ulid::generate().to_string(),
+            None,
+            true,
+            None,
+            now,
+        )
+    }
+
     /// Internal readback has no Owner operation or release authority.
     pub fn settle_native_session_readback(
         &mut self,

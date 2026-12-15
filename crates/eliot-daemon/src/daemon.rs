@@ -689,7 +689,8 @@ async fn initialize_runtime(
     logging::record(&policy, "daemon.store_opened", &[], None);
     // Settle crash-left pending settings history rows once at startup: reads
     // never reconcile, so this plus the save path cover every pending row.
-    crate::config::settings::reconcile_at_startup(data_dir.path(), &mut store)?;
+    let readers = eliot_store::ProjectionReaders::new(data_dir.path().join("eliot.db"));
+    crate::config::settings::reconcile_at_startup(data_dir.path(), &mut store, &readers)?;
     let bus = Bus::new(1_024);
     let daemon_config =
         crate::config::load_daemon_config(data_dir.path()).map_err(startup_config_failure)?;
@@ -715,8 +716,7 @@ async fn initialize_runtime(
             }
         }
     };
-    let readers = eliot_store::ProjectionReaders::new(data_dir.path().join("eliot.db"))
-        .with_hierarchy_limits(daemon_config.limits);
+    let readers = readers.with_hierarchy_limits(daemon_config.limits);
     let store = Arc::new(crate::rpc_latency::StoreLock::new(store, readers));
     // Invalid `[mail]` fails startup like invalid retention; the Router keeps
     // the loaded limits for the run instead of re-reading the file per send.

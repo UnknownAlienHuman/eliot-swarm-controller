@@ -914,6 +914,7 @@ impl Router {
         let planned = intent.dispatch_state == TaskDispatchState::Planned;
         let executor = intent.attempt.role == AttemptRole::Executor;
         if executor && planned {
+            self.prepare_task_routing().await?;
             let gate_current =
                 store.read(|snapshot| snapshot.executor_start_gate_current(&intent))?;
             if !gate_current {
@@ -1011,6 +1012,9 @@ impl Router {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
         let sending = {
+            if executor {
+                self.prepare_task_routing().await?;
+            }
             let mut store = store.admission().await;
             store.ensure_task_control_durable()?;
             store.begin_task_start(
@@ -1940,6 +1944,7 @@ impl Router {
         } else {
             refusal
         };
+        self.prepare_task_routing().await?;
         let mut store = self.inner.store.admission().await;
         let change = store.settle_task_launch_refused(
             scope,
@@ -1971,6 +1976,7 @@ impl Router {
         let input = self
             .task_claim_input(&task, Some(AttemptRole::Executor), Some(&mut blocked))
             .await?;
+        self.prepare_task_routing().await?;
         let mut store = self.inner.store.admission().await;
         match store.claim_task(input, blocked, now_ms()) {
             Ok(change) => self.publish_locked(&change.events),
@@ -1985,6 +1991,7 @@ impl Router {
         request: &TaskAdoptRequest,
     ) -> Result<(ProjectRegistrationView, TaskClaimInput)> {
         let project_id = &request.definition.project_id;
+        self.prepare_task_routing().await?;
         let (project, routes_rev, route) = {
             let store = self.inner.store.readers().snapshot()?;
             let project = store
@@ -2102,6 +2109,7 @@ impl Router {
             let input = self
                 .task_claim_input(&task, Some(AttemptRole::Executor), None)
                 .await?;
+            self.prepare_task_routing().await?;
             let mut store = self.inner.store.admission().await;
             let events = store.reconcile_task_replacement(&input, now_ms())?;
             (input, events)
@@ -2249,6 +2257,9 @@ impl Router {
                 detail: Some(detail),
             });
             return Ok(input);
+        }
+        if role == AttemptRole::Executor {
+            self.prepare_task_routing().await?;
         }
         let routes = {
             let store = self.inner.store.readers().snapshot()?;
