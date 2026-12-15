@@ -16,7 +16,8 @@ use tokio::sync::broadcast;
 #[derive(Clone)]
 pub struct Bus {
     inner: Arc<Publisher>,
-    pub(crate) reader_drained: Arc<tokio::sync::Notify>,
+    // Private post-commit hints for drains without a capacity event.
+    pub(crate) reader_drained: broadcast::Sender<(String, i64)>,
 }
 
 struct Publisher {
@@ -32,7 +33,7 @@ impl Bus {
         let capacity = capacity.max(1);
         let (sender, _) = broadcast::channel(capacity);
         Self {
-            reader_drained: Default::default(),
+            reader_drained: broadcast::channel(capacity).0,
             inner: Arc::new(Publisher {
                 events: sender,
                 previews: TurnPreviews::new(),

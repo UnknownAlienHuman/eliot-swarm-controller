@@ -237,7 +237,10 @@ pub(super) async fn settle_drained_source_exit(
                     store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
                 // A transferred reservation has no capacity.released event.
                 if events.is_empty() {
-                    host.bus.reader_drained.notify_one();
+                    let _ = host
+                        .bus
+                        .reader_drained
+                        .send((key.id.clone(), key.generation));
                 }
                 host.bus.publish(&events);
             }

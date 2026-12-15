@@ -469,8 +469,10 @@ impl Store {
             .map_err(sql_error!())?;
         store
             .connection
-            .execute_batch(
-                "CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
+            .execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS commands_boot_admissions ON commands(created_at)
+                 WHERE state IN ('accepted','queued') OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER});
+             CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
                  WHERE method='var.set.pending';
              CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
                  WHERE length(id)=26 AND id<>upper(id);
@@ -478,7 +480,7 @@ impl Store {
                  WHERE length(id)=26 AND id<>upper(id);
              CREATE INDEX IF NOT EXISTS task_admissions_noncanonical_id
                  ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);",
-            )
+            ))
             .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;
         workspace::reconcile_checkpoint_restores(&mut store)?;

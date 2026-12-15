@@ -212,12 +212,6 @@ const RETAINED_UNKNOWN_PREDICATE: &str = "state = 'unknown'
         )
     )";
 
-#[derive(Default)]
-pub struct CommandControllerKeys {
-    pub admissions: Vec<String>,
-    pub evidence: Vec<String>,
-}
-
 impl Store {
     /// Candidates for journal readback. The seal rechecks process exit within its transaction.
     pub fn restart_exited_agents(&self, owned: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
@@ -457,40 +451,63 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// The initial rebuild also supplies the ordered, never-sent admissions.
-    /// Rebuild and custody hints include every generation. A scoped wake
-    /// brings forward only that generation's outstanding readbacks.
-    pub fn command_controller_keys(
-        &self,
-        boot: bool,
-        scopes: Option<&HashSet<(String, i64)>>,
-        ids: &HashSet<String>,
-    ) -> Result<CommandControllerKeys> {
+    /// Enumerate only boot admissions, in the same order as the per-key
+    /// recovery pass. The writer rechecks eligibility before dispatch.
+    pub fn boot_admission_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let sql = format!(
-            "SELECT id, state IN ('accepted','queued') OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})
-             FROM commands INDEXED BY commands_unsettled_created
-             WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
-               AND ((?1 AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})))
-                 OR (method='command.submit' AND state IN ('unknown','dispatched')
-                   AND verb IN ('resume','stop','attention.emit','inject','send','steer','interrupt')
-                   AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?3)) OR ('a'||target,generation) IN
-                     (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)))))
+            "SELECT id FROM commands INDEXED BY commands_boot_admissions
+             WHERE (state IN ('accepted','queued') OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
+               AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
              ORDER BY created_at, rowid"
         );
-        let mut statement = db!(self.connection.prepare_cached(&sql));
-        let scopes = scopes.map(encode_json).transpose()?;
-        let mut rows = db!(statement.query(params![boot, scopes, encode_json(ids)?]));
-        let mut keys = CommandControllerKeys::default();
-        while let Some(row) = db!(rows.next()) {
-            let id = db!(row.get(0));
-            if db!(row.get(1)) {
-                keys.admissions.push(id);
-            } else {
-                keys.evidence.push(id);
-            }
+        let mut statement = db!(self.connection.prepare(&sql));
+        let rows = db!(statement.query_map([], |row| row.get(0)));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+    }
+
+    /// Only boot and missed observations need the full evidence stream.
+    pub fn command_controller_keys(
+        &self,
+        scopes: Option<&HashSet<(String, i64)>>,
+        ids: &HashSet<String>,
+    ) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        const EVIDENCE: &str = "method='command.submit' AND state IN ('unknown','dispatched')
+            AND verb IN ('resume','stop','attention.emit','inject','send','steer','interrupt')";
+        if let Some(scopes) = scopes {
+            // Drive both seeks from the wake keys. The four-state predicate
+            // matches the partial index even though evidence needs only two.
+            // A noncanonical hint cannot match a stored Agent. Keep the
+            // remaining generations and independently supplied command IDs.
+            let scopes: Vec<_> = scopes
+                .iter()
+                .filter_map(|(agent, generation)| Some((parse_agent_id(agent).ok()?, *generation)))
+                .collect();
+            let sql = format!(
+                "SELECT commands.id FROM json_each(?1) AS scope
+                 CROSS JOIN commands INDEXED BY commands_turn_unknown
+                 WHERE target=json_extract(scope.value,'$[0]')
+                   AND generation=json_extract(scope.value,'$[1]')
+                   AND state IN ('accepted','queued','dispatched','unknown') AND {EVIDENCE}
+                 UNION
+                 SELECT commands.id FROM json_each(?2) AS requested
+                 CROSS JOIN commands WHERE commands.id=requested.value AND {EVIDENCE}"
+            );
+            let mut statement = db!(self.connection.prepare_cached(&sql));
+            let rows = db!(statement
+                .query_map(params![encode_json(&scopes)?, encode_json(ids)?], |row| row
+                    .get(0)));
+            return rows.collect::<rusqlite::Result<_>>().map_err(sql_error!());
         }
-        Ok(keys)
+        let sql = format!(
+            "SELECT id FROM commands INDEXED BY commands_unsettled_created
+             WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
+               AND {EVIDENCE}"
+        );
+        let mut statement = db!(self.connection.prepare_cached(&sql));
+        let rows = db!(statement.query_map([], |row| row.get(0)));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
     /// Recheck one key under the Store lock before handing it to the scheduler.
