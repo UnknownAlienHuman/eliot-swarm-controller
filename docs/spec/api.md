@@ -973,7 +973,10 @@ authority and Store revision check. Changed or missing items and items without
 a recommendation are returned as skipped. Other items continue after a
 failure; the compact response groups applied, skipped and failed refs, and
 marks failures whose action outcome may be unknown. Retrying the exact batch
-does not replay uncertain external effects.
+does not replay uncertain external effects. A stored batch bound by an
+older daemon whose refs include an inbox kind this daemon no longer knows
+fails with a recoverable `corrupt` error and stays bound for a binary that
+knows the kind; it is never retired with an empty outcome.
 
 `swarm inbox` prints Owner decisions in text. With `--json` it emits the
 response DTO. An Agent's `swarm inbox` reads its own mailbox. Use

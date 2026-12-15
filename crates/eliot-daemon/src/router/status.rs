@@ -143,7 +143,6 @@ impl Router {
             liveness,
             command_without_dispatcher,
             goals_without_progress,
-            repeated_failure_inbox_items,
             ..
         } = projection;
         let DaemonSidebarResponse {
@@ -227,7 +226,6 @@ impl Router {
             health: Some(DaemonHealthSummary {
                 goals_without_progress,
                 active_repeat_windows: 0,
-                repeated_failure_inbox_items: Some(repeated_failure_inbox_items),
             }),
             command_without_dispatcher: Some(command_without_dispatcher),
             build_identity: Some(crate::build_identity::current().clone()),

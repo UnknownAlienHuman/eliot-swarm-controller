@@ -34,6 +34,31 @@ struct BatchBinding {
 }
 
 fn batch_decisions(value: Value) -> Result<Vec<OwnerDecideRequest>> {
+    // A stored decision whose kind this binary no longer knows was bound
+    // by an older daemon and may not have been dispatched yet. Dropping
+    // it would report an empty batch outcome and retire the batch, so
+    // fail recoverably instead: the batch stays bound (boot recovery
+    // logs `daemon.owner_batch_recovery_failed` and moves on to later
+    // batches) until a binary that knows the kind replays it.
+    if let Some(decisions) = value.get("decisions").and_then(Value::as_array) {
+        let retired = decisions.iter().any(|decision| {
+            decision
+                .get("item")
+                .and_then(|item| item.get("kind"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| {
+                    !OwnerInboxKind::ALL
+                        .iter()
+                        .any(|known| known.as_str() == kind)
+                })
+        });
+        if retired {
+            return Err(Error::new(
+                ErrorCode::Corrupt,
+                "stored owner decision batch contains a retired inbox kind",
+            ));
+        }
+    }
     serde_json::from_value::<BatchBinding>(value)
         .map(|binding| binding.decisions)
         .map_err(|_| Error::new(ErrorCode::Corrupt, "invalid stored owner decision batch"))
@@ -77,7 +102,6 @@ pub struct OwnerProjection {
     pub liveness: SwarmLiveness,
     pub command_without_dispatcher: CommandWithoutDispatcherStatus,
     pub goals_without_progress: usize,
-    pub repeated_failure_inbox_items: usize,
 }
 
 pub struct OwnerInboxPage {
@@ -101,7 +125,6 @@ struct OwnerProjectionSink<'s, 'c> {
     command_without_dispatcher_count: usize,
     oldest_command_without_dispatcher: Option<(i64, String)>,
     goals_without_progress: usize,
-    repeated_failure_inbox_items: usize,
 }
 
 impl OwnerProjectionSink<'_, '_> {
@@ -202,13 +225,8 @@ impl OwnerInboxItemSink for OwnerProjectionSink<'_, '_> {
             return;
         }
         count_inbox_item(&mut self.owner_inbox, &mut self.counted_groups, &item);
-        if item.kind == OwnerInboxKind::BlockedGoal
-            || (item.kind == OwnerInboxKind::Stuck && item.subject.starts_with("goal:"))
-        {
+        if item.kind == OwnerInboxKind::Stuck && item.subject.starts_with("goal:") {
             self.goals_without_progress += 1;
-        }
-        if item.reason == super::owner_inbox::REPEATED_FAILURE_REASON {
-            self.repeated_failure_inbox_items += 1;
         }
         self.collect_page_item(item);
     }
@@ -235,9 +253,6 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
     item.kind != OwnerInboxKind::Stuck
         // A persisted interrupted fence already establishes the wait.
         || item.reason == super::owner_inbox::SWITCH_FENCE_NEEDS_OWNER
-        // Repeated failures are already grouped by cause in their projection;
-        // waiting for a second liveness sample would delay the alert.
-        || item.reason == super::owner_inbox::REPEATED_FAILURE_REASON
         // The startup probe-recovery attempt already establishes the wait for
         // a fenced unknown artifact; a second sample would delay the alert.
         || item.reason == super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER
@@ -269,36 +284,25 @@ fn inbox_snoozes(connection: &Connection) -> Result<Vec<OwnerInboxItemRef>> {
             ))
         })
         .map_err(sql_error!())?;
-    rows.map(|row| {
-        let (kind, subject, revision) = row.map_err(sql_error!())?;
-        let kind = OwnerInboxKind::ALL
-            .into_iter()
-            .find(|value| value.as_str() == kind)
-            .ok_or_else(|| Error::new(ErrorCode::Corrupt, "invalid inbox snooze kind"))?;
-        Ok(OwnerInboxItemRef {
-            kind,
-            subject,
-            revision,
+    let rows = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    // Snoozes for retired inbox kinds stay in the table (a rollback still
+    // reads them) but can never match a projected item, so skip them here
+    // instead of failing every projection over a retired kind.
+    Ok(rows
+        .into_iter()
+        .filter_map(|(kind, subject, revision)| {
+            OwnerInboxKind::ALL
+                .into_iter()
+                .find(|value| value.as_str() == kind)
+                .map(|kind| OwnerInboxItemRef {
+                    kind,
+                    subject,
+                    revision,
+                })
         })
-    })
-    .collect()
-}
-
-fn repeat_occurrence_retained(connection: &Connection, row: &OwnerInboxItemRef) -> Result<bool> {
-    if row.kind == OwnerInboxKind::Stuck
-        && let Some(cause) = row.subject.strip_prefix("repeat:")
-    {
-        // The repeat worker can renew a quiet deadline from an observation
-        // queued before it elapsed. Keep the snooze until the row is removed.
-        return connection
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM repeat_failure_alerts WHERE cause = ?1)",
-                [cause],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!());
-    }
-    Ok(false)
+        .collect())
 }
 
 fn read_inbox_snapshot<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -338,7 +342,7 @@ impl Store {
     }
 
     /// Liveness, backlog age and command-without-dispatcher counts include snoozed items.
-    /// Goal and repeated-failure counts reflect the visible inbox items.
+    /// The Goal count reflects the visible inbox items.
     pub fn read_owner_projection(
         path: &Path,
         now: i64,
@@ -389,7 +393,6 @@ impl Store {
             command_without_dispatcher_count: 0,
             oldest_command_without_dispatcher: None,
             goals_without_progress: 0,
-            repeated_failure_inbox_items: 0,
         };
         let mut liveness = super::owner_inbox::project_into(connection, now, &mut sink)?;
         for item in std::mem::take(&mut sink.page_groups).into_values() {
@@ -425,7 +428,6 @@ impl Store {
             liveness,
             command_without_dispatcher,
             goals_without_progress: sink.goals_without_progress,
-            repeated_failure_inbox_items: sink.repeated_failure_inbox_items,
         })
     }
 
@@ -474,9 +476,7 @@ impl Store {
                 .collect::<HashSet<_>>();
             let mut retired_snoozes = Vec::new();
             for row in inbox_snoozes(connection)? {
-                if !subjects.contains(&(row.kind, row.subject.as_str()))
-                    && !repeat_occurrence_retained(connection, &row)?
-                {
+                if !subjects.contains(&(row.kind, row.subject.as_str())) {
                     retired_snoozes.push(row);
                     if retired_snoozes.len() == 64 {
                         break;
@@ -487,7 +487,6 @@ impl Store {
                 .iter()
                 .filter(|item| {
                     item.kind == OwnerInboxKind::Stuck
-                        && item.reason != super::owner_inbox::REPEATED_FAILURE_REASON
                         // A fenced probe artifact is already reportable from the
                         // startup recovery attempt; a second liveness sample only
                         // duplicates the daemon log line.
@@ -524,9 +523,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             for row in rows {
-                if !repeat_occurrence_retained(&tx, row)?
-                    && super::owner_inbox::project_item(&tx, row.kind, &row.subject, now)?.is_none()
-                {
+                if super::owner_inbox::project_item(&tx, row.kind, &row.subject, now)?.is_none() {
                     tx.execute(
                         "DELETE FROM owner_inbox_snoozes WHERE kind=?1 AND subject=?2 AND revision=?3",
                         params![row.kind.as_str(), row.subject, row.revision],
