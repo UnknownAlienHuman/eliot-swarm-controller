@@ -31,7 +31,6 @@ pub(crate) const REPEATED_FAILURE_REASON: &str = "repeated_failure";
 /// reports it without a second liveness sample.
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
-const ARTIFACT_LEDGER_SUBJECT: &str = "artifact-ledger";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
 const ARCHIVED_UNKNOWN_COMMANDS_SUBJECT: &str = "archived-unknown-commands";
 const ARCHIVED_UNKNOWN_TURNS_SUBJECT: &str = "archived-unknown-turns";
@@ -71,41 +70,6 @@ fn queued_sends_blocked_by(
         return Ok(Vec::new());
     }
     Ok(sends)
-}
-
-fn artifact_capacity_item(connection: &Connection) -> eliot_core::Result<Option<OwnerInboxItem>> {
-    let capacity = super::cleanup::artifact_capacity(connection)?;
-    if !capacity.approaching_limit() {
-        return Ok(None);
-    }
-    let at_limit = capacity.active >= capacity.limit;
-    let reason = if at_limit {
-        "artifact_registration_limit"
-    } else {
-        "artifact_capacity_near_limit"
-    };
-    Ok(Some(OwnerInboxItem {
-        kind: OwnerInboxKind::ArtifactCapacity,
-        subject: ARTIFACT_LEDGER_SUBJECT.to_owned(),
-        revision: reason.to_owned(),
-        age_ms: 0,
-        reason: reason.to_owned(),
-        detail: Some(format!(
-            "{} of {} active artifact registration slots are in use. Managed launches can still record custody.",
-            capacity.active, capacity.limit,
-        )),
-        recommended: None,
-        choices: Vec::new(),
-        instructions: Some(
-            "Review safe candidates with swarm cleanup plan --scope all.".to_owned(),
-        ),
-        envelope: None,
-        wait: None,
-        group: None,
-        blocks_work: false,
-        outcome_unknown: false,
-        audit_history: None,
-    }))
 }
 
 fn cleanup_worktrees_item(
@@ -203,9 +167,6 @@ pub(super) fn project_into(
     project_legacy_restores(connection, now, items, None)?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
     project_repeated_failures(connection, now, items, None)?;
-    if let Some(item) = artifact_capacity_item(connection)? {
-        items.push(item);
-    }
     if let Some(item) = cleanup_worktrees_item(connection, now)? {
         items.push(item);
     }
@@ -286,13 +247,6 @@ pub(crate) fn project_item(
     let (projector, key): (Projector, &str) = match kind {
         OwnerInboxKind::TaskWait => return Ok(None),
         OwnerInboxKind::TriggerWait => (project_trigger_waits, subject),
-        OwnerInboxKind::ArtifactCapacity => {
-            return if subject == ARTIFACT_LEDGER_SUBJECT {
-                artifact_capacity_item(db)
-            } else {
-                Ok(None)
-            };
-        }
         OwnerInboxKind::CleanupWorktrees => {
             return if subject == CLEANUP_WORKTREES_SUBJECT {
                 cleanup_worktrees_item(db, now)

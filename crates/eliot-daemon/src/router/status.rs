@@ -114,7 +114,6 @@ impl Router {
                     store.count_unsettled_commands()?,
                     store.provider_probe_attention(STATUS_BLOCKER_MAX)?,
                     store.list_harness_checks()?,
-                    store.artifact_capacity()?,
                 ))
             })
         });
@@ -130,7 +129,6 @@ impl Router {
             unsettled_total,
             provider_probe_attention,
             harness_checks,
-            artifact_capacity,
         ) = snapshot
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "daemon status reader failed"))??;
@@ -221,7 +219,6 @@ impl Router {
         RpcReply::encode(DaemonStatusResponse {
             boot_recovery: Some(self.boot_health()),
             rpc_latency,
-            artifact_capacity: Some(artifact_capacity),
             owner_inbox,
             harness_checks,
             liveness,

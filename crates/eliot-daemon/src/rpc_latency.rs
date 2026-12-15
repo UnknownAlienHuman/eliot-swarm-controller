@@ -982,7 +982,7 @@ mod writer {
             resolve_command_with_readback(principal: &str, request: &CommandResolveRequest, readback: Option<&ConfigureReadback>, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_command_with_workspace_launch_cleanup(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, cleanup: &WorkspaceLaunchCleanup, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_turn(principal: &str, request: &TurnResolveRequest, proof: Option<&TurnInactiveProof>, now: i64) -> Result<Change<TurnResolveResponse>>;
-            retain_cleanup_plan(principal: &str, plan: &CleanupPlan, now: i64) -> Result<()>;
+            retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> Result<()>;
             retire_observer_sources(now: i64) -> Result<Vec<Event>>;
             select_work_task(agent: &str, generation: i64, command: &str, now: i64) -> Result<Option<String>>;
             set_check_cleanup_wait(run: &TaskCheckRun, detail: &str, now: i64) -> Result<()>;
@@ -1224,8 +1224,8 @@ mod writer {
             settle_scratch(row: &ScratchArtifact, outcome: ScratchOutcome<'_>;) -> ();
             reserve_branch_retirement(op: &str, artifact: &ArtifactView, creating: bool, remote: Option<(&str, &str)>;) -> ();
             reserve_cloud_pin(scope: &CommandScope, input: &WorkspacePreparationInput, reference: &str, oid: &str) -> ();
-            retain_cleanup_plan(principal: &str, plan: &CleanupPlan;) -> ();
-            retain_cleanup_plan_page(principal: &str, plan: &CleanupPlan, listing: Option<&str>;) -> ();
+            retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> ();
+            retain_cleanup_plan_page(principal: &str, plan: &CleanupPlan, listing: Option<&str>) -> ();
             retain_launch_source_snapshot(id: &str, candidate: &serde_json::Value) -> serde_json::Value;
             retain_task_stop_exit(scope: &CommandScope, proof: &TaskStopProof) -> ();
             retire_owner_batch(id: &str) -> ();
