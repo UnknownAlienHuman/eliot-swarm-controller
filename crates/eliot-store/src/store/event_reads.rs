@@ -83,16 +83,10 @@ impl Store {
         turn_id: &str,
     ) -> Result<Option<String>> {
         let agent_num = parse_agent_id(agent)?;
-        self.connection
-            .query_row(
-                "SELECT start_command_id FROM turns
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-                   AND start_command_id IS NOT NULL",
-                params![agent_num, generation, turn_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
+        Ok(
+            load_turn_record(&self.connection, agent_num, generation, turn_id)?
+                .and_then(|turn| turn.start_command_id),
+        )
     }
 
     /// Stable sequence for the current unhealthy source episode. The caller
@@ -287,7 +281,7 @@ impl Store {
     pub fn list_turns(&self, agent: &str, generation: i64, limit: usize) -> Result<Vec<Turn>> {
         validate_limit(limit)?;
         let agent_num = parse_agent_id(agent)?;
-        let Some(agent_row) = load_agent_by_num(&self.connection, agent_num)? else {
+        let Some(agent_row) = load_agent_record(&self.connection, agent_num)? else {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 format!("Agent {agent} was not found"),
@@ -297,9 +291,7 @@ impl Store {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT agent, generation, turn_id, state, status, outcome, native_status,
-                        final_text, started_at, completed_at, usage, config_revision, preceded_by,
-                        resolution_source, effective_model, native_error_message, native_trigger
+                "SELECT turns.*
                  FROM turns WHERE agent = ?1 AND generation = ?2
                  ORDER BY COALESCE(started_at, completed_at, 0) DESC, turn_id DESC
                  LIMIT ?3",

@@ -29,20 +29,15 @@ fn valid_checkout_evidence(
         };
         // The workspace manager matches the live checkout and its reflog to
         // the receipt. Confirm the process that could have emitted the receipt.
-        return tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM commands
-              WHERE id=?1 AND target=?2 AND generation=?3 AND state='applied'
-                AND verb IN ('launch','resume') AND created_at<=?4)",
-                params![
-                    proof.start_command_id,
-                    agent,
-                    generation,
-                    proof.at_ms.saturating_add(999)
-                ],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!());
+        return Ok(
+            load_command_record(tx, &proof.start_command_id)?.is_some_and(|record| {
+                record.target == Some(agent)
+                    && record.command.generation == Some(generation)
+                    && record.state == CommandState::Applied
+                    && matches!(record.command.verb.as_str(), "launch" | "resume")
+                    && record.command.created_at <= proof.at_ms.saturating_add(999)
+            }),
+        );
     }
     let (
         Some(terminal_seq),
@@ -181,14 +176,12 @@ fn prior_detached_start_applied(
     else {
         return Ok(false);
     };
-    tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM commands
-         WHERE id=?1 AND target=?2 AND generation=?3 AND state='applied'
-           AND verb IN ('launch','resume'))",
-        params![start, agent, workspace.target_generation.saturating_sub(1)],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
+    Ok(load_command_record(tx, start)?.is_some_and(|record| {
+        record.target == Some(agent)
+            && record.command.generation == Some(workspace.target_generation.saturating_sub(1))
+            && record.state == CommandState::Applied
+            && matches!(record.command.verb.as_str(), "launch" | "resume")
+    }))
 }
 
 fn preserve_verified_creation(previous: Option<&Value>, outcome: &mut Value) {

@@ -1517,13 +1517,8 @@ impl Store {
     ) -> Result<serde_json::Value> {
         require_nonempty(source, "source")?;
         let agent_num = parse_agent_id(agent)?;
-        let current_generation: i64 = self
-            .connection
-            .prepare_cached("SELECT generation FROM agents WHERE id = ?1")
-            .map_err(sql_error!())?
-            .query_row([agent_num], |row| row.get(0))
-            .optional()
-            .map_err(sql_error!())?
+        let current_generation = load_agent_record(&self.connection, agent_num)?
+            .map(|record| record.generation)
             .ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
             })?;
@@ -2659,14 +2654,9 @@ impl Store {
                 && native_event.kind == "turn.started"
                 && let Some(turn) = next.active_turn.as_deref()
             {
-                let selected_model = tx
-                    .query_row(
-                        "SELECT effective_model FROM turns
-                         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-                        params![agent_num, batch.generation, turn],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_error!())?;
+                let selected_model = load_turn_record(tx, agent_num, batch.generation, turn)?
+                    .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
+                    .effective_model;
                 next.set_admitted_model(selected_model);
             }
             command_events.extend(effects);

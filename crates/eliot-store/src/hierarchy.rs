@@ -185,15 +185,7 @@ fn is_in_subtree_of(connection: &Connection, member_num: i64, ancestor_num: i64)
         if current == ancestor_num {
             return Ok(true);
         }
-        let parent: Option<i64> = connection
-            .query_row(
-                "SELECT parent FROM agents WHERE id = ?1",
-                [current],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .flatten();
+        let parent = load_agent_record(connection, current)?.and_then(|agent| agent.parent);
         match parent {
             Some(num) => current = num,
             None => return Ok(false),

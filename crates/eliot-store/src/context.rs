@@ -107,10 +107,8 @@ struct ContextClaim {
 struct ClaimedContextRecord {
     command_id: String,
     verb: String,
-    target: i64,
     generation: i64,
     turn_id: Option<String>,
-    state: CommandState,
     claim: ContextClaim,
     moved: bool,
 }
@@ -390,12 +388,7 @@ impl Store {
         let duplicate: bool = if !paths.is_empty() {
             false
         } else if let Some(id) = id {
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1)",
-                [id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?
+            load_command_row(&tx, id)?.is_some()
         } else {
             tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM commands INDEXED BY commands_target
@@ -1233,14 +1226,8 @@ pub(super) fn apply_next_input_claims_tx(
     native_event: &NativeEvent,
     now: i64,
 ) -> Result<Vec<super::native_events::PendingCommandEvent>> {
-    let claims = claimed_context_commands(
-        tx,
-        agent_num,
-        generation,
-        consumer_id,
-        InjectPoint::NextInput,
-        Some(turn_id),
-    )?;
+    let (claims, send_applied) =
+        next_input_claims(tx, agent_num, generation, consumer_id, Some(turn_id))?;
     let receipts = native_event
         .data
         .get("context_outcomes")
@@ -1275,9 +1262,13 @@ pub(super) fn apply_next_input_claims_tx(
                 "turn.started context outcome is malformed",
             )
         })?;
-        let claim = require_context_claim(record)?;
-        validate_context_receipt(record, generation, turn_id, &claim, &outcome)?;
-        validate_context_consumer_tx(tx, record, generation, turn_id, &claim)?;
+        validate_context_receipt(record, generation, turn_id, &outcome)?;
+        if !send_applied {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "context receipt is not bound to its exact applied send turn",
+            ));
+        }
         events.push(apply_context_receipt_tx(
             tx, record, turn_id, &outcome, now,
         )?);
@@ -1295,14 +1286,7 @@ pub(super) fn settle_turn_safe_point_claims_tx(
     let turn_id = required_string(&native_event.data, "turn_id")?;
     let consumer_id = required_string(&native_event.data, "consumer_id")?;
     let hook = hook_kind_for_event(&native_event.kind)?;
-    let claims = claimed_context_commands(
-        tx,
-        agent_num,
-        generation,
-        &consumer_id,
-        InjectPoint::TurnSafePoint,
-        Some(&turn_id),
-    )?;
+    let claims = claimed_context_commands(tx, agent_num, generation, &consumer_id, Some(&turn_id))?;
     let encoded_outcome = native_event.data.get("context_outcome");
     if claims.is_empty() {
         if encoded_outcome.is_some() {
@@ -1346,14 +1330,13 @@ pub(super) fn settle_turn_safe_point_claims_tx(
     }
     let mut events = Vec::with_capacity(claims.len());
     for record in &claims {
-        let claim = require_context_claim(record)?;
         if record.turn_id.as_deref() != Some(turn_id.as_str()) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "hook context claim does not match the reported turn",
             ));
         }
-        validate_context_receipt(record, generation, &turn_id, &claim, &outcome)?;
+        validate_context_receipt(record, generation, &turn_id, &outcome)?;
         if !receipt_turn_reconciles(tx, agent_num, generation, &turn_id)? {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -1450,15 +1433,7 @@ fn captured_turn_exists(
     generation: i64,
     turn_id: &str,
 ) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM turns
-             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-         )",
-        params![agent_num, generation, turn_id],
-        |row| row.get::<_, bool>(0),
-    )
-    .map_err(sql_error!())
+    Ok(crate::load_turn_record(tx, agent_num, generation, turn_id)?.is_some())
 }
 
 /// A confirmed receipt reconciles when its exact turn is still the active
@@ -1472,13 +1447,13 @@ fn receipt_turn_reconciles(
     generation: i64,
     turn_id: &str,
 ) -> Result<bool> {
-    let agent = load_agent_by_num(tx, agent_num)?
+    let agent = load_agent_record(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "context target Agent was not found"))?;
     if agent.generation != generation {
         return Ok(false);
     }
     if agent.active_turn.as_deref() == Some(turn_id)
-        && matches!(agent.state, AgentState::Busy | AgentState::Waiting)
+        && matches!(agent.state.as_str(), "busy" | "waiting")
     {
         return Ok(true);
     }
@@ -1503,16 +1478,15 @@ pub(super) fn settle_send_claims_tx(
         CommandState::Failed | CommandState::Unknown => CommandState::Unknown,
         _ => return Ok(()),
     };
-    for record in claimed_context_commands(
+    let (claims, _) = next_input_claims(
         tx,
         target,
         generation,
         &send.command.id,
-        InjectPoint::NextInput,
         send.command.turn_id.as_deref(),
-    )? {
-        let claim = require_context_claim(&record)?;
-        let outcome = json!({"claim": claim, "reason": "consumer_input_unconfirmed"});
+    )?;
+    for record in claims {
+        let outcome = json!({"claim": record.claim, "reason": "consumer_input_unconfirmed"});
         update_command_state(
             tx,
             &record.command_id,
@@ -1558,7 +1532,7 @@ pub(super) fn settle_ended_turn_context_tx(
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "turn context disappeared"))?;
         let args = decode_inject_args(&record.command.args)?;
         let expired = args.expires_at_ms.is_some_and(|expires| expires <= now);
-        if can_move && !expired && allows_next_input_fallback(tx, &record, &args)? {
+        if can_move && !expired && allows_next_input_fallback(&record, &args)? {
             let outcome =
                 move_context_to_next_input(tx, &command_id, now, record.command.outcome.as_ref())?;
             events.push(super::native_events::PendingCommandEvent {
@@ -1681,7 +1655,6 @@ pub(super) fn next_input_available(agent: &Agent) -> bool {
 }
 
 pub(super) fn allows_next_input_fallback(
-    tx: &Transaction<'_>,
     record: &CommandRecord,
     args: &core::RetainedInjectArgs,
 ) -> Result<bool> {
@@ -1697,9 +1670,6 @@ pub(super) fn allows_next_input_fallback(
     // Legacy admissions kept the resolved point, but their request digest
     // still binds the caller's original point. An unproven match stays bound.
     let command = &record.command;
-    let Some((_, _, digest)) = command_binding(tx, &command.id)? else {
-        return Ok(false);
-    };
     let mut request = SubmitCommand::new(command.id.as_str(), "inject");
     request.target = command.target.clone();
     request.expected_generation = command.expected_generation;
@@ -1709,7 +1679,7 @@ pub(super) fn allows_next_input_fallback(
         match admission::command_semantic_payload(&request, args.clone())
             .and_then(|payload| canonical::digest(&payload))
         {
-            Ok(candidate) => candidate == digest,
+            Ok(candidate) => candidate == record.payload_digest,
             Err(error) => {
                 if !warned && let Some(warn) = CONTEXT_DIGEST_WARNING.get() {
                     warn(
@@ -1750,13 +1720,8 @@ pub(super) fn turn_accepts_context_tx(
     generation: i64,
     turn_id: &str,
 ) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM turns
-                       WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='running')",
-        params![agent_num, generation, turn_id],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
+    Ok(crate::load_turn_record(tx, agent_num, generation, turn_id)?
+        .is_some_and(|turn| turn.state == "running"))
 }
 
 pub(super) fn unknown_claim_outcome(outcome: Option<&Value>, reason: &str) -> Value {
@@ -1942,92 +1907,72 @@ fn pending_turn_command_ids(
     rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
+// Validate the consumer once for the entire FIFO batch. A failed send can
+// settle pending claims, but only an applied send can confirm delivery.
+fn next_input_claims(
+    tx: &Transaction<'_>,
+    agent_num: i64,
+    generation: i64,
+    consumer_id: &str,
+    turn_id: Option<&str>,
+) -> Result<(Vec<ClaimedContextRecord>, bool)> {
+    let Some(send) = load_command_row(tx, consumer_id)?.filter(|row| {
+        row.target == Some(agent_num)
+            && row.generation == Some(generation)
+            && row.verb == "send"
+            && row.turn_id.as_deref() == turn_id
+    }) else {
+        return Ok((Vec::new(), false));
+    };
+    let claims = claimed_context_commands(tx, agent_num, generation, consumer_id, None)?;
+    Ok((claims, send.state == "applied"))
+}
+
 fn claimed_context_commands(
     tx: &Transaction<'_>,
     agent_num: i64,
     generation: i64,
     consumer_id: &str,
-    point: InjectPoint,
-    turn_id: Option<&str>,
+    safe_point_turn: Option<&str>,
 ) -> Result<Vec<ClaimedContextRecord>> {
-    let (sql, required_turn_id) = match point {
-        InjectPoint::Soonest => {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "unresolved context point",
-            ));
-        }
-        InjectPoint::NextInput => (
-            "SELECT c.id, c.verb, c.turn_id, c.state, c.outcome
-             FROM commands AS c INDEXED BY commands_target
-             WHERE c.target = ?1 AND c.generation = ?2 AND c.verb = 'inject'
-               AND c.state IN ('dispatched', 'unknown') AND c.turn_id IS NULL
-               AND json_extract(c.outcome, '$.claim.consumer_id') = ?3
-               AND json_extract(c.outcome, '$.claim.application_point') = 'next_input'
-               AND EXISTS(
-                   SELECT 1 FROM commands AS send
-                   WHERE send.id = ?3 AND send.target = ?1 AND send.generation = ?2
-                     AND send.verb = 'send' AND send.turn_id IS ?4
-               )
-             ORDER BY c.created_at, c.rowid",
-            false,
-        ),
-        InjectPoint::TurnSafePoint => (
-            "SELECT c.id, c.verb, c.turn_id, c.state, c.outcome
-             FROM commands AS c INDEXED BY commands_target
-             WHERE c.target = ?1 AND c.generation = ?2 AND c.verb IN ('inject', 'steer')
-               AND c.state IN ('dispatched', 'unknown') AND c.turn_id = ?4
-               AND json_extract(c.outcome, '$.claim.consumer_id') = ?3
-               AND json_extract(c.outcome, '$.claim.application_point') = 'turn_safe_point'
-             ORDER BY c.created_at, c.rowid",
-            true,
-        ),
-        InjectPoint::ActiveTurn => (
-            "SELECT c.id, c.verb, c.turn_id, c.state, c.outcome
-             FROM commands AS c INDEXED BY commands_target
-             WHERE c.target = ?1 AND c.generation = ?2 AND c.verb = 'inject'
-               AND c.state IN ('dispatched', 'unknown') AND c.turn_id = ?4
-               AND json_extract(c.outcome, '$.claim.consumer_id') = ?3
-               AND json_extract(c.outcome, '$.claim.application_point') = 'active_turn'
-             ORDER BY c.created_at, c.rowid",
-            true,
-        ),
+    let point = if safe_point_turn.is_some() {
+        InjectPoint::TurnSafePoint
+    } else {
+        InjectPoint::NextInput
     };
-    if required_turn_id && turn_id.is_none() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "turn-safe-point claim lookup has no exact turn",
-        ));
-    }
-    let mut statement = tx.prepare(sql).map_err(sql_error!())?;
+    let mut statement = tx
+        .prepare_cached(
+            "SELECT id, verb, turn_id, outcome FROM commands INDEXED BY commands_target
+             WHERE target = ?1 AND generation = ?2 AND turn_id IS ?4
+               AND (verb = 'inject' OR (?4 IS NOT NULL AND verb = 'steer'))
+               AND state IN ('dispatched', 'unknown')
+               AND json_extract(outcome, '$.claim.consumer_id') = ?3
+               AND json_extract(outcome, '$.claim.application_point') = ?5
+             ORDER BY created_at, rowid",
+        )
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
-            params![agent_num, generation, consumer_id, turn_id],
+            params![
+                agent_num,
+                generation,
+                consumer_id,
+                safe_point_turn,
+                inject_point_name(point)
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         )
         .map_err(sql_error!())?;
     let mut claims = Vec::new();
     for row in rows {
-        let (command_id, verb, stored_turn_id, state, encoded_outcome) =
-            row.map_err(sql_error!())?;
-        let state = match state.as_str() {
-            "dispatched" => CommandState::Dispatched,
-            "unknown" => CommandState::Unknown,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "context claim query returned an invalid state",
-                ));
-            }
-        };
+        let (command_id, verb, stored_turn_id, encoded_outcome) = row.map_err(sql_error!())?;
         let encoded_outcome = encoded_outcome.ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -2050,10 +1995,8 @@ fn claimed_context_commands(
         claims.push(ClaimedContextRecord {
             command_id,
             verb,
-            target: agent_num,
             generation,
             turn_id: stored_turn_id,
-            state,
             claim,
             moved: outcome["moved"] == true,
         });
@@ -2123,24 +2066,10 @@ fn context_claim(outcome: Option<&Value>) -> Result<Option<ContextClaim>> {
         })
 }
 
-fn require_context_claim(record: &ClaimedContextRecord) -> Result<ContextClaim> {
-    if !matches!(
-        record.state,
-        CommandState::Dispatched | CommandState::Unknown
-    ) {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "context command is not an unsettled consumer claim",
-        ));
-    }
-    Ok(record.claim.clone())
-}
-
 fn validate_context_receipt(
     record: &ClaimedContextRecord,
     generation: i64,
     turn_id: &str,
-    claim: &ContextClaim,
     outcome: &ContextOutcome,
 ) -> Result<()> {
     if record.generation != generation
@@ -2148,8 +2077,8 @@ fn validate_context_receipt(
             .turn_id
             .as_deref()
             .is_some_and(|stored| stored != turn_id)
-        || claim.consumer_id != outcome.consumer_id
-        || claim.application_point != outcome.application_point
+        || record.claim.consumer_id != outcome.consumer_id
+        || record.claim.application_point != outcome.application_point
         || outcome.mechanism.trim().is_empty()
         || outcome.consumer_id.trim().is_empty()
     {
@@ -2196,73 +2125,6 @@ pub(super) fn validate_active_turn_applied_outcome(
             ErrorCode::SourceIntegrity,
             "active_turn result does not match its exact command, turn, and consumer binding",
         ));
-    }
-    Ok(())
-}
-
-fn validate_context_consumer_tx(
-    tx: &Transaction<'_>,
-    record: &ClaimedContextRecord,
-    generation: i64,
-    turn_id: &str,
-    claim: &ContextClaim,
-) -> Result<()> {
-    let target = record.target;
-    match claim.application_point {
-        InjectPoint::Soonest => {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "unresolved context receipt",
-            ));
-        }
-        InjectPoint::NextInput => {
-            let send_matches = tx
-                .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM commands
-                         WHERE id = ?1 AND target = ?2 AND generation = ?3
-                           AND verb = 'send' AND state = 'applied' AND turn_id = ?4
-                     )",
-                    params![claim.consumer_id, target, generation, turn_id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql_error!())?;
-            if !send_matches {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "context receipt is not bound to its exact applied send turn",
-                ));
-            }
-        }
-        InjectPoint::TurnSafePoint => {
-            // Hook receipts (`before_tool`/`before_model`) may confirm after
-            // the native terminal won the race: an exact active turn or an
-            // already-captured historical turn in this generation reconciles.
-            // Selection never uses this allowance.
-            if !receipt_turn_reconciles(tx, target, generation, turn_id)? {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "context receipt does not match the exact captured turn",
-                ));
-            }
-        }
-        InjectPoint::ActiveTurn => {
-            // Immediate native dispatch keeps its strict armor: only the
-            // exact active turn of a live Agent may validate, with no late
-            // or historical allowance.
-            let agent = load_agent_by_num(tx, target)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "context target Agent was not found")
-            })?;
-            if agent.generation != generation
-                || agent.active_turn.as_deref() != Some(turn_id)
-                || !matches!(agent.state, AgentState::Busy | AgentState::Waiting)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "context receipt does not match the exact captured turn",
-                ));
-            }
-        }
     }
     Ok(())
 }

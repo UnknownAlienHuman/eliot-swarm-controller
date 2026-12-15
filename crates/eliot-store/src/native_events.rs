@@ -79,20 +79,21 @@ pub(crate) fn agent_native_sessions(
     agent_id: &str,
 ) -> Result<Vec<(String, String)>> {
     let agent_num = eliot_core::parse_agent_id(agent_id)?;
+    let current = load_agent_record(connection, agent_num)?
+        .and_then(|row| row.native_scope.zip(row.native_ref));
     let mut statement = connection
         .prepare_cached(
-            "SELECT native_scope, native_ref FROM agents WHERE id = ?1
-               AND native_scope IS NOT NULL AND native_ref IS NOT NULL
+            "SELECT ?2, ?3 WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL
              UNION
-             SELECT DISTINCT json_extract(data, '$.native_scope'),
-                             json_extract(data, '$.native_ref')
+             SELECT json_extract(data, '$.native_scope'), json_extract(data, '$.native_ref')
                FROM events WHERE agent = ?1 AND kind = 'session.ready'
                AND json_extract(data, '$.native_scope') IS NOT NULL
                AND json_extract(data, '$.native_ref') IS NOT NULL",
         )
         .map_err(sql_error!())?;
+    let (scope, reference) = current.unzip();
     let rows = statement
-        .query_map(params![agent_num], |row| {
+        .query_map(params![agent_num, scope, reference], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(sql_error!())?;
@@ -724,21 +725,15 @@ pub(super) fn persist_effects(
 
 fn persist_late_turn_usage(scope: EffectScope<'_, '_>) -> Result<()> {
     let (turn_id, report) = late_turn_usage(scope.native_event)?;
-    let previous: Option<Option<String>> = db!(scope
-        .tx
-        .query_row(
-            "SELECT usage FROM turns
-          WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='completed'",
-            params![scope.agent_num, scope.generation, turn_id],
-            |row| row.get(0)
-        )
-        .optional());
-    let previous = previous.ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Agent usage report has no terminal turn in this generation",
-        )
-    })?;
+    let previous = load_turn_record(scope.tx, scope.agent_num, scope.generation, turn_id)?
+        .filter(|turn| turn.state == "completed")
+        .map(|turn| turn.usage)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Agent usage report has no terminal turn in this generation",
+            )
+        })?;
     let mut usage = previous
         .as_deref()
         .map(serde_json::from_str::<TurnUsage>)
@@ -1002,13 +997,10 @@ pub(super) fn native_wake_cancellation(
         }
         Err(error) => return Err(error),
         Ok(()) => {
-            let suppressed: bool = tx
-                .query_row(
-                    "SELECT native_wake_interrupted_generation IS ?1 FROM agents WHERE id = ?2",
-                    params![agent.generation, agent_num],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
+            let suppressed = load_agent_record(tx, agent_num)?
+                .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
+                .native_wake_interrupted_generation
+                == Some(agent.generation);
             if !suppressed {
                 return Ok(None);
             }
@@ -1747,19 +1739,15 @@ fn persist_turn_terminal(
 /// A commandless native terminal: the running unbound turn, or that turn
 /// after the monitor's recovery settled it `unknown`.
 fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -> Result<bool> {
-    scope
-        .tx
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM turns
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-                   AND state IN ('running', 'unknown')
-                   AND native_trigger IS NOT NULL AND start_command_id IS NULL
-             )",
-            params![scope.agent_num, scope.generation, turn_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
+    Ok(
+        load_turn_record(scope.tx, scope.agent_num, scope.generation, turn_id)?.is_some_and(
+            |turn| {
+                matches!(turn.state.as_str(), "running" | "unknown")
+                    && turn.native_trigger.is_some()
+                    && turn.start_command_id.is_none()
+            },
+        ),
+    )
 }
 
 // Use the same retained native readiness evidence for current capture and legacy

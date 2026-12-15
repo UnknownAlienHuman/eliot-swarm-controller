@@ -2119,7 +2119,7 @@ impl Store {
                     ));
                 };
                 let num = parse_agent_id(agent)?;
-                if load_agent_by_num(&self.connection, num)?.is_none() {
+                if crate::load_agent_record(&self.connection, num)?.is_none() {
                     return Err(Error::new(
                         ErrorCode::NotFound,
                         format!("Agent {agent} was not found"),
@@ -3237,22 +3237,22 @@ impl Store {
 /// and resolution paths outside `Store::settle_inner`.
 pub(super) fn settle_notice_terminal_tx(
     tx: &Transaction<'_>,
-    command_id: &str,
+    row: &crate::CommandRecordRaw,
     state: CommandState,
     now: i64,
 ) -> Result<()> {
-    if !matches!(
-        state,
-        CommandState::Rejected | CommandState::Failed | CommandState::Cancelled
-    ) {
+    if row.verb != "send"
+        || !matches!(
+            state,
+            CommandState::Rejected | CommandState::Failed | CommandState::Cancelled
+        )
+    {
         return Ok(());
     }
     tx.execute(
         "UPDATE mail_notices SET last_notice_at = ?1, open_notice_command = NULL
-         WHERE recipient = (
-             SELECT target FROM commands WHERE id = ?2 AND verb = 'send'
-         ) AND open_notice_command = ?2",
-        params![now, command_id],
+         WHERE recipient = ?3 AND open_notice_command = ?2",
+        params![now, row.id, row.target],
     )
     .map_err(sql_error!())?;
     Ok(())

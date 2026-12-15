@@ -713,11 +713,14 @@ fn validate_retired_opencode_agent(store: &Store, agent: &Agent) -> Result<()> {
 
 fn retired_agent_quiescent(connection: &Connection, agent: &Agent) -> Result<bool> {
     let agent_num = parse_agent_id(&agent.id)?;
+    if crate::load_agent_record(connection, agent_num)?
+        .is_some_and(|row| row.capacity_generation.is_some())
+    {
+        return Ok(false);
+    }
     connection
         .query_row(
             "SELECT NOT EXISTS(
-                 SELECT 1 FROM agents WHERE id=?1 AND capacity_generation IS NOT NULL
-             ) AND NOT EXISTS(
                  SELECT 1 FROM processes WHERE state!='exited'
                    AND (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
              ) AND NOT EXISTS(

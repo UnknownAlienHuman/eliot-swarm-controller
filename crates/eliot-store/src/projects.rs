@@ -592,15 +592,12 @@ pub(super) fn capture_project_command_binding_tx(
     if command.link_kind == Some("stop_interrupt") {
         // The Store creates this child in the same transaction that verifies
         // the dispatched stop and its exact generation/turn binding.
-        let binding: Option<String> = tx
-            .query_row(
-                "SELECT project_binding FROM commands WHERE id = ?1",
-                [command.parent_command],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .flatten();
+        let binding = command
+            .parent_command
+            .map(|id| load_command_row(tx, id))
+            .transpose()?
+            .flatten()
+            .and_then(|row| row.project_binding);
         return binding.map(Some).ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -657,16 +654,8 @@ pub(super) fn validate_project_command_dispatch_tx(
     let Some(project_id) = project_id_from_principal(&command.command.principal)? else {
         return Ok(());
     };
-    let encoded: Option<String> = tx
-        .query_row(
-            "SELECT project_binding FROM commands WHERE id = ?1",
-            [&command.command.id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
-    let binding = encoded
+    let binding = command
+        .project_binding
         .as_deref()
         .and_then(|encoded| serde_json::from_str::<ProjectCommandBinding>(encoded).ok())
         .ok_or_else(|| {
@@ -1042,7 +1031,7 @@ fn project_start_input_binding_tx(
         }
         validate_project_launch_args(registration, &parent.command.args)?;
     } else {
-        if !super::resume_parent_payload_matches(tx, &parent.command, command.args)? {
+        if !super::resume_parent_payload_matches(&parent, command.args)? {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "project resume input differs from its retained resume request",
@@ -1078,16 +1067,8 @@ fn project_start_input_binding_tx(
     let action = if is_launch { "launch" } else { "resume" };
     let mut binding =
         project_binding_for_agent_tx(tx, registration, &target_id, old_generation, action)?;
-    let encoded: Option<String> = tx
-        .query_row(
-            "SELECT project_binding FROM commands WHERE id = ?1",
-            [parent_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
-    let saved = encoded
+    let saved = parent
+        .project_binding
         .as_deref()
         .and_then(|value| serde_json::from_str::<ProjectCommandBinding>(value).ok())
         .ok_or_else(|| {

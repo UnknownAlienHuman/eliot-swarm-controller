@@ -1418,8 +1418,11 @@ fn subtree_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubtreeMember> {
 
 fn subtree_members(db: &Connection, root: &str) -> Result<Vec<SubtreeMember>> {
     // A row has one parent, so no cycle is reachable from a root.
+    if crate::load_command_row(db, root)?.is_none_or(|row| row.parent_command.is_some()) {
+        return Ok(Vec::new());
+    }
     db.prepare_cached(&command_tree_query(
-        "SELECT id,0 FROM commands WHERE id=?1 AND parent_command IS NULL
+        "SELECT ?1,0
          UNION ALL
          SELECT c.id,t.depth+1 FROM tree t JOIN commands c ON c.parent_command=t.id",
     ))

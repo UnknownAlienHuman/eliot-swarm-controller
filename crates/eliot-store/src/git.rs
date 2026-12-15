@@ -894,15 +894,8 @@ fn turn_activity_counts(
     let Some(turn_id) = active_turn else {
         return Ok(None);
     };
-    let counts: Option<(i64, i64)> = connection
-        .query_row(
-            "SELECT tool_calls, messages FROM turns
-             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-            params![agent_num, generation, turn_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
+    let counts = load_turn_record(connection, agent_num, generation, turn_id)?
+        .map(|turn| (turn.tool_calls, turn.messages));
     Ok(counts.map(normalized_turn_counts))
 }
 

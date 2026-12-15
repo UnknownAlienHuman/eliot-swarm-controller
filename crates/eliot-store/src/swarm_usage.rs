@@ -133,17 +133,22 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
-                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+            let active_turn = if let (Some(num), Some(generation)) = (agent_num, generation) {
+                let current = load_agent_record(&tx, num)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
                 })?;
-                if current.generation != generation || current.is_terminal() {
+                if current.generation != generation
+                    || parse_enum::<AgentState>(&current.state, "Agent state")?.is_terminal()
+                {
                     return Err(Error::new(
                         ErrorCode::StaleGeneration,
                         "Swarm MCP call does not match a live Agent generation",
                     ));
                 }
-            }
+                current.active_turn
+            } else {
+                None
+            };
 
             let start_id = call_native_id(call_id, "started");
             if let Some((kind, existing)) =
@@ -163,21 +168,11 @@ impl Store {
             }
 
             let turn_id = if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
-                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
-                })?;
-                let Some(turn_id) = current.active_turn else {
+                let Some(turn_id) = active_turn else {
                     return Ok((false, None, Vec::new()));
                 };
-                let state: Option<String> = tx
-                    .query_row(
-                        "SELECT state FROM turns
-                         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-                        params![agent_num, generation, turn_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_error!())?;
+                let state =
+                    load_turn_record(&tx, agent_num, generation, &turn_id)?.map(|turn| turn.state);
                 if state.as_deref() != Some("running") {
                     return Ok((false, None, Vec::new()));
                 }
@@ -276,16 +271,7 @@ impl Store {
             if let (Some(agent_num), Some(generation), Some(turn_id)) =
                 (agent_num, generation, started.turn_id.as_deref())
             {
-                let retained: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM turns
-                             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-                         )",
-                        params![agent_num, generation, turn_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_error!())?;
+                let retained = load_turn_record(&tx, agent_num, generation, turn_id)?.is_some();
                 if !retained {
                     return Ok(Vec::new());
                 }

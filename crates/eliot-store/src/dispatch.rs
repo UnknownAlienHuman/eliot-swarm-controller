@@ -199,16 +199,8 @@ fn dispatch_launch_tx(
             "launch target changed before its generation token was committed",
         ));
     }
-    let switch_launch: bool = tx
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM commands
-                 WHERE id = ?1 AND link_kind = 'switch' AND ordinal = 0
-             )",
-            [id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
+    let switch_launch =
+        command.link_kind.as_deref() == Some("switch") && command.ordinal == Some(0);
     super::result_page::record_generation_reason_tx(
         tx,
         agent_num,

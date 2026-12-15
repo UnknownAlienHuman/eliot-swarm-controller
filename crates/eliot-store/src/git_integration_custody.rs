@@ -46,13 +46,22 @@ impl Store {
         now: i64,
     ) -> Result<ScratchArtifact> {
         self.task_write(|tx| {
-            if db!(tx.execute(
+            let admitted = load_command_record(tx, &record.command_id)?.is_some_and(|row| {
+                row.command.verb == "git.integrate"
+                    && row.state == CommandState::Dispatched
+                    && row.command.args["common_dir"].as_str() == Some(&record.common_dir)
+                    && row.command.args["canonical_checkout"].as_str() == Some(&record.checkout)
+            });
+            if !admitted {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "integration custody changed",
+                ));
+            }
+            db!(tx.execute(
                 "INSERT INTO git_integration_custody
                      (command_id,scratch_id,data_root,checkout,common_dir,boot_id)
-                 SELECT id,?2,?3,?4,?5,?6 FROM commands
-                 WHERE id=?1 AND verb='git.integrate' AND state='dispatched'
-                   AND json_extract(args,'$.common_dir')=?5
-                   AND json_extract(args,'$.canonical_checkout')=?4",
+                 VALUES (?1,?2,?3,?4,?5,?6)",
                 params![
                     record.command_id,
                     record.scratch_id,
@@ -61,13 +70,7 @@ impl Store {
                     record.common_dir,
                     record.boot_id
                 ],
-            )) != 1
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "integration custody changed",
-                ));
-            }
+            ));
             let owner = record.owner(tx)?;
             cleanup::scratch::reserve_tx(tx, owner, &record.path(), now)
         })

@@ -1254,14 +1254,8 @@ pub(super) fn resolve_route(
         ));
     }
     let retained_account = if agent.generation > 0 {
-        conn.query_row(
-            "SELECT routing_account FROM agents WHERE id = ?1",
-            [parse_agent_id(&agent.id)?],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten()
+        load_agent_record(conn, parse_agent_id(&agent.id)?)?
+            .and_then(|record| record.routing_account)
     } else {
         None
     };

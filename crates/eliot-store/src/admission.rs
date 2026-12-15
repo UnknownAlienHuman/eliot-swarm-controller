@@ -119,22 +119,19 @@ pub(super) fn replay_command_binding(
     request: &SubmitCommand,
     payload_digest: &[u8],
 ) -> Result<Option<Admission>> {
-    let Some((old_principal, old_method, old_digest)) = command_binding(connection, &request.id)?
-    else {
+    let Some(row) = load_command_row(connection, &request.id)? else {
         return Ok(None);
     };
-    if old_principal != principal || old_method != COMMAND_METHOD || old_digest != payload_digest {
+    if row.principal != principal
+        || row.method != COMMAND_METHOD
+        || row.payload_digest != payload_digest
+    {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "command id is already bound to another principal, method, or payload",
         ));
     }
-    let command = load_command(connection, &request.id)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::Internal,
-            "command binding exists without its command row",
-        )
-    })?;
+    let command = command_from_raw(row)?.command;
     let linked_command = load_linked_command(connection, &request.id)?;
     Ok(Some(Admission {
         command,

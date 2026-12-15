@@ -194,10 +194,16 @@ fn require_current_exit_snapshot(
     Ok(())
 }
 
-fn require_failed_generation(connection: &Connection, agent: &str, generation: i64) -> Result<i64> {
+fn require_failed_generation(
+    connection: &Connection,
+    agent: &str,
+    generation: i64,
+) -> Result<Option<String>> {
     let num = parse_agent_id(agent)?;
-    let current = load_agent_by_num(connection, num)?
+    let mut current = load_agent_record(connection, num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "failed custody Agent was not found"))?;
+    let custody_namespace = current.custody_namespace.take();
+    let current = decode_agent(current)?;
     observer::require_controlled(&current)?;
     if generation != current.generation {
         return Err(Error::new(
@@ -216,7 +222,7 @@ fn require_failed_generation(connection: &Connection, agent: &str, generation: i
             "custody resolution requires a Failed generation with closed native sources",
         ));
     }
-    Ok(num)
+    Ok(custody_namespace)
 }
 
 fn failed_generation_exit_snapshot(
@@ -225,14 +231,7 @@ fn failed_generation_exit_snapshot(
     generation: i64,
     #[cfg(target_os = "linux")] boot_id: &str,
 ) -> Result<FailedGenerationExitSnapshot> {
-    let num = require_failed_generation(connection, agent, generation)?;
-    let custody_namespace = connection
-        .query_row(
-            "SELECT custody_namespace FROM agents WHERE id=?1",
-            [num],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
+    let custody_namespace = require_failed_generation(connection, agent, generation)?;
     let owner = format!("agent:{agent}#{generation}");
     let mut statement = connection
         .prepare(

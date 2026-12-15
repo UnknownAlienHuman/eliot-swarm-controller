@@ -92,14 +92,8 @@ pub(super) fn activity(
     connection: &Connection,
     child: i64,
     generation: i64,
+    stopped: bool,
 ) -> Result<NativeChildActivity> {
-    let stopped = connection
-        .query_row(
-            "SELECT state = 'stopped' FROM agents WHERE id = ?1 AND generation = ?2",
-            params![child, generation],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(sql_error!())?;
     let has_open_turn = connection
         .query_row(OPEN_TURN_SQL, params![child, generation], |_| Ok(()))
         .optional()
@@ -444,10 +438,11 @@ impl Store {
 
     /// A constant-time stamp for all committed activity changes in this cohort.
     pub fn native_children_revision(&self, manager: &str, generation: i64) -> Result<Option<i64>> {
-        self.connection.query_row(
-            "SELECT native_child_revision FROM agents WHERE id = ?1 AND generation = ?2 AND observe_only = 0",
-            params![parse_agent_id(manager)?, generation], |row| row.get(0),
-        ).optional().map_err(sql_error!())
+        Ok(
+            load_agent_record(&self.connection, parse_agent_id(manager)?)?
+                .filter(|record| record.generation == generation && !record.observe_only)
+                .map(|record| record.native_child_revision),
+        )
     }
 
     /// Freeze the finite registration range before a multi-page capture.
@@ -511,7 +506,7 @@ impl Store {
             if origin != "native" || !observe_only || ended {
                 continue;
             }
-            let activity = activity(&self.connection, child, child_generation)?;
+            let activity = activity(&self.connection, child, child_generation, false)?;
             // A no-facts Unknown child never opens a manager incident.
             if !matches!(
                 activity.state,
@@ -672,18 +667,13 @@ impl Store {
         }
         // A delayed registration can cross turn boundaries. Only the
         // producer's exact spawn-turn binding may attribute this child.
-        let parent_turn_id: Option<String> = tx
-            .query_row(
-                "SELECT turn_id FROM turns WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-                params![
-                    parent_num,
-                    request.parent_generation,
-                    request.parent_turn_id
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
+        let parent_turn_id = request
+            .parent_turn_id
+            .as_deref()
+            .map(|id| load_turn_record(&tx, parent_num, request.parent_generation, id))
+            .transpose()?
+            .flatten()
+            .map(|turn| turn.turn_id);
         let root_num = parse_agent_id(&parent.root)?;
         let depth = parent
             .depth

@@ -224,7 +224,7 @@ impl Store {
                 && record.state == CommandState::Dispatched
                 && args.point == InjectPoint::ActiveTurn
                 && args.expires_at_ms.is_none_or(|expires| expires > now)
-                && context::allows_next_input_fallback(tx, &record, &args)?
+                && context::allows_next_input_fallback(&record, &args)?
                 && let Some(target) = record.target
                 && let Some(agent) = load_agent_by_num(tx, target)?
                 && Some(agent.generation) == record.command.generation
@@ -774,7 +774,7 @@ impl Store {
             let unproven_turn = unproven_stop_turn_on(&tx, &record)?;
             let stop_without_turn_outcome = proof.is_complete()
                 && failed_basis.is_none()
-                && is_standalone_owner_stop_on(&tx, &record)?
+                && is_standalone_owner_stop(&record)
                 && (unproven_turn.is_some()
                     || outcome.get("stop_basis").and_then(Value::as_str)
                         == Some("runtime_already_exited"));
@@ -1649,13 +1649,9 @@ pub(super) fn stop_fallback_interrupt_on(
     conn: &Connection,
     stop_id: &str,
 ) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT parent_command FROM commands WHERE id=?1 AND link_kind='interrupt_stop'",
-        [stop_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(sql_error!())
+    Ok(load_command_row(conn, stop_id)?
+        .filter(|record| record.link_kind.as_deref() == Some("interrupt_stop"))
+        .and_then(|record| record.parent_command))
 }
 
 pub(super) fn settle_interrupt_after_fallback_tx(
@@ -1974,7 +1970,7 @@ fn mark_lost_turn_unknown_tx(
             None,
             now,
         )?;
-        let exists = load_turn(tx, agent_num, generation, turn_id)?.is_some();
+        let exists = load_turn_record(tx, agent_num, generation, turn_id)?.is_some();
         if exists {
             db!(mark_active_turn_unknown(
                 tx, now, agent_num, generation, turn_id
@@ -2113,22 +2109,11 @@ pub(crate) fn settle_lost_stop_after_restart_tx(
     settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, StopSettlement::Restart)
 }
 
-pub(super) fn is_standalone_owner_stop_on(
-    conn: &Connection,
-    record: &CommandRecord,
-) -> Result<bool> {
-    if record.command.verb != "stop"
-        || record.command.principal != "owner"
-        || record.command.args.get("update_stop_preparation").is_some()
-    {
-        return Ok(false);
-    }
-    conn.query_row(
-        "SELECT parent_command IS NULL FROM commands WHERE id=?1",
-        [&record.command.id],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
+pub(super) fn is_standalone_owner_stop(record: &CommandRecord) -> bool {
+    record.command.verb == "stop"
+        && record.command.principal == "owner"
+        && record.command.args.get("update_stop_preparation").is_none()
+        && record.parent_command.is_none()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2448,14 +2433,15 @@ pub(super) fn unproven_stop_turn_on(
     let (Some(agent), Some(generation)) = (record.target, record.command.generation) else {
         return Ok(None);
     };
-    let active: Option<Option<String>> = db!(conn
-        .query_row(
-            "SELECT active_turn FROM agents WHERE id=?1 AND generation=?2",
-            params![agent, generation],
-            |row| row.get(0),
-        )
-        .optional());
-    let active = active.flatten();
+    let agent_record = load_agent_record(conn, agent)?;
+    let active = agent_record
+        .as_ref()
+        .filter(|record| record.generation == generation)
+        .and_then(|record| record.active_turn.clone());
+    let harness = agent_record
+        .as_ref()
+        .map(|record| record.harness.as_str())
+        .unwrap_or_default();
     let captured = if record.expected_turn_id.is_none() && active.is_none() {
         db!(conn
             .query_row(
@@ -2469,13 +2455,16 @@ pub(super) fn unproven_stop_turn_on(
         record.expected_turn_id.clone()
     };
     for turn_id in active.into_iter().chain(captured) {
-        let proven = load_turn(conn, agent, generation, &turn_id)?.is_some_and(|turn| {
-            turn.state == core::TurnState::Completed
-                && turn
-                    .outcome
-                    .and_then(core::TurnOutcome::terminal_status)
-                    .is_some()
-        });
+        let proven = load_turn_record(conn, agent, generation, &turn_id)?
+            .map(|turn| turn_from_record(turn, harness))
+            .transpose()?
+            .is_some_and(|turn| {
+                turn.state == core::TurnState::Completed
+                    && turn
+                        .outcome
+                        .and_then(core::TurnOutcome::terminal_status)
+                        .is_some()
+            });
         if !proven {
             return Ok(Some(turn_id));
         }

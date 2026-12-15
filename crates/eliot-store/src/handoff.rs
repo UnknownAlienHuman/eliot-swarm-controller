@@ -141,23 +141,18 @@ impl Store {
             task_command: facts.task_command.clone().unwrap_or_default(),
             commands: Vec::new(),
         };
-        let task = (request.task_command.is_empty() && !facts.original_task_missing)
-            .then(|| {
-                tx.query_row(
-                    "SELECT start_command_id FROM turns
-                     WHERE agent=?1 AND generation=?2 AND turn_id=?3",
-                    params![parse_agent_id(&source.id)?, source.generation, turn,],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .map(|id| id.flatten())
-                .map_err(sql_error!())
-            })
-            .transpose()?
-            .flatten()
-            .map(|id| load_command(&tx, &id))
-            .transpose()?
-            .flatten();
+        let task = if request.task_command.is_empty() && !facts.original_task_missing {
+            let agent_num = parse_agent_id(&source.id)?;
+            turn.map(|turn_id| load_turn_record(&tx, agent_num, source.generation, turn_id))
+                .transpose()?
+                .flatten()
+                .and_then(|turn| turn.start_command_id)
+                .map(|id| load_command(&tx, &id))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
         let directive =
             core::format_restart_interrupted_turn_note_body(&source.id, source.generation, turn);
         Ok(brief::build(
@@ -435,8 +430,19 @@ impl Store {
         validate_id_age(&request.id, now)?;
         let record = load_command_record(&tx, &request.command_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "input missing"))?;
-        let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='handoff' AND p.method='swarm.handoff')",[&request.command_id],|row|row.get(0)).map_err(sql_error!())?;
-        let selector_eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='selector' AND p.selector IS NOT NULL)",[&request.command_id],|row|row.get(0)).map_err(sql_error!())?;
+        let parent = record
+            .parent_command
+            .as_deref()
+            .map(|id| load_command_row(&tx, id))
+            .transpose()?
+            .flatten();
+        let eligible = record.link_kind.as_deref() == Some("handoff")
+            && parent
+                .as_ref()
+                .is_some_and(|row| row.method == "swarm.handoff");
+        let selector = parent.filter(|row| {
+            record.link_kind.as_deref() == Some("selector") && row.selector.is_some()
+        });
         let reason = if principal == "owner" {
             if !eligible {
                 return Err(Error::new(
@@ -488,29 +494,17 @@ impl Store {
             })?;
             observer::require_controlled(&target_agent)?;
             hierarchy::caller_may_command(&tx, &caller, &target_agent)?;
-            let ordinary: bool = tx
-                .query_row(
-                    "SELECT parent_command IS NULL AND link_kind IS NULL FROM commands WHERE id=?1",
-                    [&request.command_id],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if selector_eligible {
-                let parent_principal: String = tx
-                    .query_row(
-                        "SELECT p.principal FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1",
-                        [&request.command_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_error!())?;
-                if parent_principal != principal {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "only the send issuer may cancel its queued input",
-                    ));
-                }
+            let ordinary = record.parent_command.is_none() && record.link_kind.is_none();
+            if selector
+                .as_ref()
+                .is_some_and(|row| row.principal != principal)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "only the send issuer may cancel its queued input",
+                ));
             }
-            if !eligible && !ordinary && !selector_eligible {
+            if !eligible && !ordinary && selector.is_none() {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "command.cancel supports only own handoff SEND children, own ordinary SENDs and own selector SEND children; launch/resume inputs cannot be withdrawn",
@@ -1285,7 +1279,9 @@ pub(super) fn handoff_tx(
         super::work_truth::inherit_work_task_tx(tx, &from, &to, &transfers, now)?;
     }
     super::result_page::record_handoff_origin_tx(tx, parse_agent_id(&to.id)?, to.generation)?;
-    refresh_parent_tx(tx, &brief_command, now)?;
+    if let Some(brief) = load_command_row(tx, &brief_command)? {
+        refresh_parent_tx(tx, &brief, now)?;
+    }
     let parent = load_command(tx, &request.id)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "handoff parent disappeared"))?;
     // A missing outcome must error like the replay siblings below, never
@@ -1381,7 +1377,7 @@ pub(crate) fn current_successor(connection: &Connection, agent: i64) -> Result<O
 pub(crate) fn require_not_handed_off(connection: &Connection, agent: i64) -> Result<()> {
     match current_successor(connection, agent)? {
         Some(successor) => {
-            let detail = if load_agent_by_num(connection, parse_agent_id(&successor)?)?.is_some() {
+            let detail = if load_agent_record(connection, parse_agent_id(&successor)?)?.is_some() {
                 format!(
                     "Agent {} handed its work to {successor}; send to {successor} instead",
                     format_agent_id(agent)
@@ -1512,8 +1508,21 @@ fn require_settled_input(tx: &Transaction<'_>, agent: &Agent, num: i64) -> Resul
 
 /// Only ordinal-zero SEND is the brief; links are the existing command representation.
 pub(super) fn is_brief_tx(tx: &Connection, id: &str) -> Result<bool> {
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command
-        WHERE c.id=?1 AND c.link_kind='handoff' AND c.ordinal=0 AND c.verb='send' AND p.method='swarm.handoff' AND p.verb='handoff')",[id],|row|row.get(0)).map_err(sql_error!())
+    let Some(row) = load_command_row(tx, id)? else {
+        return Ok(false);
+    };
+    is_brief(tx, &row)
+}
+
+fn is_brief(tx: &Connection, row: &CommandRecordRaw) -> Result<bool> {
+    let Some(parent) = row.parent_command.as_deref() else {
+        return Ok(false);
+    };
+    Ok(row.link_kind.as_deref() == Some("handoff")
+        && row.ordinal == Some(0)
+        && row.verb == "send"
+        && load_command_row(tx, parent)?
+            .is_some_and(|row| row.method == "swarm.handoff" && row.verb == "handoff"))
 }
 
 /// Automatic native loss cannot discard withheld work. Explicit Owner cancellation
@@ -1530,18 +1539,19 @@ pub(super) fn held_successor_tx(tx: &Transaction<'_>, id: &str) -> Result<bool> 
 }
 
 /// Keep only delivery readback mutable in the parent result. No new receipt table.
-pub(super) fn refresh_parent_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
-    if !is_brief_tx(tx, id)? {
+pub(super) fn refresh_parent_tx(
+    tx: &Transaction<'_>,
+    brief: &CommandRecordRaw,
+    now: i64,
+) -> Result<()> {
+    if !is_brief(tx, brief)? {
         return Ok(());
     }
-    let (parent, brief_state): (String, String) = tx
-        .query_row(
-            "SELECT parent_command,state FROM commands WHERE id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(sql_error!())?;
-    let state: CommandState = parse_enum(&brief_state, "command state")?;
+    let parent = brief
+        .parent_command
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff brief parent missing"))?;
+    let state = parse_enum(&brief.state, "command state")?;
     let gate = match state {
         CommandState::Applied => "released",
         CommandState::Unknown => "queued_brief_unknown",
@@ -1550,7 +1560,7 @@ pub(super) fn refresh_parent_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Res
         }
         _ => "queued_until_brief_applied",
     };
-    refresh_handoff_parent(tx, &brief_state, gate, now, &parent).map_err(sql_error!())?;
+    refresh_handoff_parent(tx, &brief.state, gate, now, parent).map_err(sql_error!())?;
     Ok(())
 }
 
@@ -1561,43 +1571,35 @@ pub(super) fn gate_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<bool> {
-    let link: Option<(String, i64)> = tx
-        .query_row(
-            "SELECT parent_command,ordinal FROM commands WHERE id=?1 AND link_kind='handoff'",
-            [&command.command.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some((parent, ordinal)) = link else {
+    let (Some(parent), Some(ordinal)) = (
+        command
+            .parent_command
+            .as_ref()
+            .filter(|_| command.link_kind.as_deref() == Some("handoff")),
+        command.ordinal,
+    ) else {
         return Ok(false);
     };
-    let brief_id: String = tx
+    let brief = tx
         .query_row(
-            "SELECT id FROM commands WHERE parent_command=?1 AND link_kind='handoff' AND ordinal=0",
-            [&parent],
-            |row| row.get(0),
+            concat!(
+                command_record_select!(),
+                " WHERE parent_command=?1 AND link_kind='handoff' AND ordinal=0"
+            ),
+            [parent],
+            command_record_from_row,
         )
         .map_err(sql_error!())?;
-    if !is_brief_tx(tx, &brief_id)? {
+    if !is_brief(tx, &brief)? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "invalid handoff child set",
         ));
     }
-    if ordinal == 0 {
+    if ordinal == 0 || brief.state == "applied" {
         return Ok(false);
     }
-    let ready: bool = tx
-        .query_row(
-            "SELECT state='applied' FROM commands WHERE id=?1",
-            [&brief_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if ready {
-        return Ok(false);
-    }
+    let brief_id = brief.id;
     if command.state == CommandState::Accepted {
         update_command_state(
             tx,

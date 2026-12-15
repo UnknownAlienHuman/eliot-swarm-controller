@@ -337,23 +337,24 @@ pub(super) fn require_checkout_launch_tx(
 }
 
 fn switch_launch_parent(tx: &Connection, id: &str) -> Result<Option<String>> {
-    let switch_parent: Option<(Option<String>, Option<String>)> = tx
-        .query_row(
-            "SELECT c.parent_command, p.state FROM commands c
-             LEFT JOIN commands p ON p.id = c.parent_command
-             WHERE c.id = ?1 AND c.link_kind = 'switch' AND c.ordinal = 0",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    match switch_parent {
-        Some((Some(parent), Some(state))) if state == "dispatched" => Ok(Some(parent)),
-        Some(_) => Err(Error::new(
+    let Some(launch) = load_command_row(tx, id)? else {
+        return Ok(None);
+    };
+    if launch.link_kind.as_deref() != Some("switch") || launch.ordinal != Some(0) {
+        return Ok(None);
+    }
+    let Some(parent) = launch.parent_command else {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "switch launch requires its dispatched parent",
+        ));
+    };
+    match load_command_row(tx, &parent)? {
+        Some(record) if record.state == "dispatched" => Ok(Some(parent)),
+        _ => Err(Error::new(
             ErrorCode::BadState,
             "switch launch requires its dispatched parent",
         )),
-        None => Ok(None),
     }
 }
 const SOURCE_STOP_COMMAND: &str = "switch_source_stop_command";
@@ -855,7 +856,7 @@ fn switch_blocker(
         .optional()
         .map_err(sql_error!())?;
     if let Some(successor) = successor {
-        let detail = if load_agent_by_num(tx, successor)?.is_some() {
+        let detail = if load_agent_record(tx, successor)?.is_some() {
             format!(
                 "Agent {} already handed this checkout to {}; switch that Agent instead",
                 source.id,
@@ -3205,12 +3206,14 @@ fn component(
     id: &str,
     ordinal: i64,
 ) -> Result<Option<Command>> {
-    let linked: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE id=?1 AND parent_command=?2 AND link_kind='switch' AND ordinal=?3)",params![id,parent,ordinal],|row|row.get(0)).map_err(sql_error!())?;
-    if linked {
-        load_command(connection, id)
-    } else {
-        Ok(None)
-    }
+    load_command_row(connection, id)?
+        .filter(|record| {
+            record.parent_command.as_deref() == Some(parent)
+                && record.link_kind.as_deref() == Some("switch")
+                && record.ordinal == Some(ordinal)
+        })
+        .map(|row| Ok(command_from_raw(row)?.command))
+        .transpose()
 }
 
 pub(super) fn switch_child_id_reserved(
@@ -3284,14 +3287,9 @@ pub(super) fn require_unused_switch_successor(
     stop_id: &str,
     agent: &Agent,
 ) -> Result<()> {
-    let switch_id: Option<String> = tx
-        .query_row(
-            "SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2",
-            [stop_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
+    let switch_id = load_command_row(tx, stop_id)?
+        .filter(|record| record.link_kind.as_deref() == Some("switch") && record.ordinal == Some(2))
+        .and_then(|record| record.parent_command);
     let Some(switch_id) = switch_id else {
         return Ok(());
     };
@@ -3326,74 +3324,49 @@ pub(super) fn require_unused_switch_successor(
 
 pub(super) fn refresh_disposal_parent_tx(
     tx: &Transaction<'_>,
-    command_id: &str,
+    child: &CommandRecordRaw,
     state: CommandState,
     now: i64,
 ) -> Result<()> {
-    refresh_disposal_parent_command(tx, command_id, state, now).map_err(sql_error!())?;
-    if state == CommandState::Applied {
-        let switch_id: Option<String> = tx
-            .query_row(
-                "SELECT parent_command FROM commands
-                 WHERE id=?1 AND link_kind='switch' AND ordinal=2",
-                [command_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some(switch_id) = switch_id {
-            let parent = switch_parent(tx, &switch_id)?;
-            let retained = decode_switch(parent.args)?;
-            if let Some(source) = load_agent_by_num(tx, parse_agent_id(&retained.request.from)?)? {
-                release_switch_checkout_fences(
-                    tx,
-                    &switch_id,
-                    retained.source_checkout_key.as_deref(),
-                    retained.target_checkout_key.as_deref(),
-                    &source,
-                    now,
-                )?;
-            }
-        }
+    let Some(switch_id) = child.parent_command.as_deref() else {
+        return Ok(());
+    };
+    if child.ordinal == Some(2) && child.verb == "stop" {
+        refresh_disposal_parent_command(tx, child, now).map_err(sql_error!())?;
     }
-    if matches!(
-        state,
-        CommandState::Applied
-            | CommandState::Failed
-            | CommandState::Rejected
-            | CommandState::Cancelled
-    ) {
-        let switch_id: Option<String> = tx
-            .query_row(
-                "SELECT parent_command FROM commands
-                 WHERE id=?1 AND link_kind='switch' AND ordinal=3",
-                [command_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some(switch_id) = switch_id {
-            let parent = switch_parent(tx, &switch_id)?;
-            if parent.state == CommandState::Rejected {
-                let retained = decode_switch(parent.args)?;
-                if let Some(source) =
-                    load_agent_by_num(tx, parse_agent_id(&retained.request.from)?)?
-                {
-                    let exit_proven = state != CommandState::Applied
-                        || handoff::session_exit_blocker(tx, &source)?.is_none();
-                    if exit_proven {
-                        release_switch_checkout_fences(
-                            tx,
-                            &switch_id,
-                            retained.source_checkout_key.as_deref(),
-                            retained.target_checkout_key.as_deref(),
-                            &source,
-                            now,
-                        )?;
-                    }
-                }
-            }
+    let source_stop = match child.ordinal {
+        Some(2) if state == CommandState::Applied => false,
+        Some(3)
+            if matches!(
+                state,
+                CommandState::Applied
+                    | CommandState::Failed
+                    | CommandState::Rejected
+                    | CommandState::Cancelled
+            ) =>
+        {
+            true
         }
+        _ => return Ok(()),
+    };
+    let parent = switch_parent(tx, switch_id)?;
+    if source_stop && parent.state != CommandState::Rejected {
+        return Ok(());
+    }
+    let retained = decode_switch(parent.args)?;
+    if let Some(source) = load_agent_by_num(tx, parse_agent_id(&retained.request.from)?)?
+        && (!source_stop
+            || state != CommandState::Applied
+            || handoff::session_exit_blocker(tx, &source)?.is_none())
+    {
+        release_switch_checkout_fences(
+            tx,
+            switch_id,
+            retained.source_checkout_key.as_deref(),
+            retained.target_checkout_key.as_deref(),
+            &source,
+            now,
+        )?;
     }
     Ok(())
 }
@@ -3420,14 +3393,8 @@ fn result_on(connection: &Connection, id: &str) -> Result<SwitchResponse> {
     }
     if let Some(disposal_id) = &result.disposal_command {
         let Some(disposal) = component(connection, id, disposal_id, 2)? else {
-            let pruned: bool = connection
-                .query_row(
-                    "SELECT children_pruned AND NOT EXISTS (SELECT 1 FROM commands WHERE id=?2)
-                 FROM commands WHERE id=?1",
-                    params![id, disposal_id],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
+            let pruned = load_command_row(connection, id)?.is_some_and(|row| row.children_pruned)
+                && load_command_row(connection, disposal_id)?.is_none();
             return Err(if pruned {
                 Error::new(
                     ErrorCode::HistoryGap,

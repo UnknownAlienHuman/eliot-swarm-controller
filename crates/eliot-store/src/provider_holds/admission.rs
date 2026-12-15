@@ -331,32 +331,17 @@ pub(crate) fn admit_send_tx(
     }
 
     let agent_num = parse_agent_id(&agent.id)?;
-    if !automatic && automatic_probe_paused(&hold) {
-        let owner: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND principal = 'owner')",
-                [command_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !owner {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "this provider hold requires Owner action",
-            ));
-        }
+    let row = crate::load_command_row(tx, command_id)?;
+    if !automatic
+        && automatic_probe_paused(&hold)
+        && !row.as_ref().is_some_and(|row| row.principal == "owner")
+    {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "this provider hold requires Owner action",
+        ));
     }
-    let command_is_probe: bool = tx
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM commands
-                 WHERE id = ?1 AND target = ?2 AND generation = ?3 AND verb = 'send'
-                   AND probe = 1 AND state IN ('accepted','queued')
-             )",
-            params![command_id, agent_num, generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
+    let command_is_probe = row.is_some_and(|row| row.is_probe_send(agent_num, generation));
     if !command_is_probe {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -454,21 +439,14 @@ pub(crate) fn require_dispatch_tx(
         if command.probe && hold.probe_command.as_deref() == Some(command.id.as_str()) {
             return Ok(());
         }
-        if command.verb == "launch" {
-            let owns_probe: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM commands WHERE id = ?1 AND parent_command = ?2
-                           AND link_kind = 'send' AND verb = 'send' AND probe = 1
-                           AND target = ?3 AND generation = 1 AND state IN ('accepted','queued')
-                     )",
-                    params![hold.probe_command, command.id, parse_agent_id(&agent.id)?],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if owns_probe {
-                return Ok(());
-            }
+        if command.verb == "launch"
+            && let Some(id) = &hold.probe_command
+            && let Some(row) = crate::load_command_row(tx, id)?
+            && row.parent_command.as_ref() == Some(&command.id)
+            && row.link_kind.as_deref() == Some("send")
+            && row.is_probe_send(parse_agent_id(&agent.id)?, 1)
+        {
+            return Ok(());
         }
     }
     Err(provider_held())

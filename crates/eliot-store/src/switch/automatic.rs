@@ -211,24 +211,26 @@ pub(crate) fn provider_response_restored_event_tx(
         return Ok(None);
     };
     let agent_num = parse_agent_id(&agent.id)?;
+    let Some(turn) = load_turn_record(tx, agent_num, agent.generation, turn_id)?.filter(|row| {
+        row.state == "completed"
+            && row.outcome.as_deref() == Some("success")
+            && row.resolution_source.is_none()
+    }) else {
+        return Ok(None);
+    };
     let committed_success: bool = tx
         .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM turns t
-                 WHERE t.agent=?1 AND t.generation=?2 AND t.turn_id=?3
-                   AND t.state='completed' AND t.outcome='success'
-                   AND t.resolution_source IS NULL
-                   AND t.insertion_seq=(SELECT MAX(latest.insertion_seq) FROM turns latest
-                                        WHERE latest.agent=t.agent AND latest.generation=t.generation)
-                   AND EXISTS(
-                       SELECT 1 FROM events terminal
-                       WHERE terminal.seq=?4 AND terminal.agent=t.agent AND terminal.generation=t.generation
-                         AND terminal.kind='turn.completed'
-                         AND json_extract(terminal.data, '$.turn_id')=t.turn_id
-                         AND json_extract(terminal.data, '$.outcome')='success'
-                   )
-             )",
-            params![agent_num, agent.generation, turn_id, terminal_seq],
+            "SELECT ?5=(SELECT MAX(insertion_seq) FROM turns WHERE agent=?1 AND generation=?2)
+            AND EXISTS(SELECT 1 FROM events WHERE seq=?4 AND agent=?1 AND generation=?2
+                AND kind='turn.completed' AND json_extract(data, '$.turn_id')=?3
+                AND json_extract(data, '$.outcome')='success')",
+            params![
+                agent_num,
+                agent.generation,
+                turn_id,
+                terminal_seq,
+                turn.insertion_seq
+            ],
             |row| row.get(0),
         )
         .map_err(sql_error!())?;
@@ -895,20 +897,10 @@ fn owed_work(
     }
     let unfinished_task = unfinished
         .as_deref()
-        .map(|turn| {
-            connection
-                .query_row(
-                    "SELECT start_command_id FROM turns
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-                   AND start_command_id IS NOT NULL",
-                    params![num, agent.generation, turn],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sql_error!())
-        })
+        .map(|turn| load_turn_record(connection, num, agent.generation, turn))
         .transpose()?
-        .flatten();
+        .flatten()
+        .and_then(|turn| turn.start_command_id);
     let task = if let Some(id) = unfinished_task {
         let retained = load_command(connection, &id)?;
         let binding =

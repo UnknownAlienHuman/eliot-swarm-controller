@@ -6,9 +6,7 @@ use super::*;
 pub(crate) const NONTERMINAL_AGENTS_WHERE: &str =
     "observe_only = 0 AND state IN ('created', 'starting', 'idle', 'busy', 'waiting')";
 
-pub(crate) const AGENT_RECORD_COLUMNS: &str = agent_record_columns!();
-const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
-    concat!("SELECT ", agent_record_columns!(), " FROM agents");
+pub(crate) const AGENT_RECORD_COLUMNS: &str = "agents.*";
 
 #[derive(Default)]
 pub(crate) struct SnapshotAgentCache {
@@ -57,16 +55,9 @@ impl Store {
     /// Load the current-generation token for native environment installation.
     pub fn get_agent_token(&self, agent: &str, generation: i64) -> Result<Option<String>> {
         let agent_num = parse_agent_id(agent)?;
-        let token: Option<Option<String>> = self
-            .connection
-            .query_row(
-                "SELECT token FROM agents WHERE id = ?1 AND generation = ?2 AND observe_only = 0",
-                params![agent_num, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        Ok(token.flatten())
+        Ok(load_agent_record(&self.connection, agent_num)?
+            .filter(|row| row.generation == generation && !row.observe_only)
+            .and_then(|row| row.token))
     }
 
     /// All agents after the cursor, oldest first, with an explicit
@@ -78,12 +69,7 @@ impl Store {
         let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
         let mut statement = self
             .connection
-            .prepare(concat!(
-                "SELECT ",
-                agent_record_columns!(),
-                "
-                 FROM agents WHERE id > ?1 ORDER BY id LIMIT ?2"
-            ))
+            .prepare("SELECT agents.* FROM agents WHERE id > ?1 ORDER BY id LIMIT ?2")
             .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after_num, limit as i64], agent_record_from_row)
@@ -108,11 +94,8 @@ impl Store {
         let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
         let mut statement = self
             .connection
-            .prepare(concat!(
-                "SELECT ",
-                agent_record_columns!(),
-                "
-                 FROM agents
+            .prepare(
+                "SELECT agents.* FROM agents
                  WHERE id IN (
                      SELECT id FROM (
                          SELECT id FROM agents INDEXED BY agents_attention_active
@@ -129,8 +112,8 @@ impl Store {
                          GROUP BY r.producer ORDER BY r.producer LIMIT ?2
                      )
                  )
-                 ORDER BY id LIMIT ?2"
-            ))
+                 ORDER BY id LIMIT ?2",
+            )
             .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after_num, limit as i64], agent_record_from_row)
@@ -294,7 +277,7 @@ impl Store {
     pub fn list_nonterminal_agents(&self, limit: usize) -> Result<Vec<Agent>> {
         validate_limit(limit)?;
         let sql = format!(
-            "{LIST_NONTERMINAL_AGENTS_COLUMNS} WHERE {NONTERMINAL_AGENTS_WHERE} ORDER BY id LIMIT ?1"
+            "SELECT agents.* FROM agents WHERE {NONTERMINAL_AGENTS_WHERE} ORDER BY id LIMIT ?1"
         );
         let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
@@ -335,83 +318,79 @@ impl Store {
     }
 }
 
-pub(crate) struct AgentRecord {
-    pub(crate) project_scope: Option<String>,
-    pub(crate) id: i64,
-    pub(crate) generation: i64,
-    pub(crate) name: Option<String>,
-    pub(crate) project: String,
-    pub(crate) harness: String,
-    pub(crate) profile: String,
-    pub(crate) profile_snapshot: String,
+stored_row!(AgentRecord, agent_record_from_row, {
+    project_scope: Option<String>,
+    id: i64,
+    generation: i64,
+    name: Option<String>,
+    project: String,
+    harness: String,
+    profile: String,
+    profile_snapshot: String,
     native_scope: Option<String>,
     native_ref: Option<String>,
-    pub(crate) workspace: Option<String>,
-    pub(crate) effective: Option<String>,
+    workspace: Option<String>,
+    effective: Option<String>,
     pending: String,
-    pub(crate) state: String,
-    pub(crate) active_turn: Option<String>,
+    state: String,
+    active_turn: Option<String>,
     created_at: i64,
-    pub(crate) updated_at: i64,
-    pub(crate) origin: String,
-    pub(crate) observe_only: bool,
-    own_identity: bool,
-    pub(crate) parent: Option<i64>,
-    pub(crate) root: Option<i64>,
+    updated_at: i64,
+    origin: String,
+    observe_only: bool,
+    token: Option<String>,
+    parent: Option<i64>,
+    root: Option<i64>,
     depth: i64,
     control: String,
     profile_inherited: bool,
     profile_choice: Option<String>,
-    pub(crate) archived: bool,
-    pub(crate) chat: bool,
+    archived: bool,
+    chat: bool,
     policy_opt_out_reason: Option<String>,
-}
+    capacity_generation: Option<i64>,
+    custody_namespace: Option<String>,
+    native_child_revision: i64,
+    instruction_delivery: Option<String>,
+} legacy_defaults {
+    owner_rules_delivery: Option<String>,
+    routing_account: Option<String>,
+    first_owner_command: Option<String>,
+    native_wake_interrupted_generation: Option<i64>,
+});
 
-pub(crate) fn agent_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
-    Ok(AgentRecord {
-        id: row.get(0)?,
-        generation: row.get(1)?,
-        name: row.get(2)?,
-        project: row.get(3)?,
-        harness: row.get(4)?,
-        profile: row.get(5)?,
-        profile_snapshot: row.get(6)?,
-        native_scope: row.get(7)?,
-        native_ref: row.get(8)?,
-        workspace: row.get(9)?,
-        effective: row.get(10)?,
-        pending: row.get(11)?,
-        state: row.get(12)?,
-        active_turn: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
-        origin: row.get(16)?,
-        observe_only: row.get(17)?,
-        own_identity: row.get(18)?,
-        parent: row.get(19)?,
-        root: row.get(20)?,
-        depth: row.get(21)?,
-        control: row.get(22)?,
-        profile_inherited: row.get(23)?,
-        profile_choice: row.get(24)?,
-        archived: row.get(25)?,
-        chat: row.get(26)?,
-        project_scope: row.get(27)?,
-        policy_opt_out_reason: row.get(28)?,
-    })
-}
-
+/// Enrich only the API view. Decisions on the stored row need no other queries.
 pub(crate) fn agent_from_record(connection: &Connection, record: AgentRecord) -> Result<Agent> {
-    let pending = decode_pending_requests(&record.pending)?;
-    let preparation = match workspace::load_workspace(connection, record.id)? {
+    let id = record.id;
+    let mut agent = decode_agent(record)?;
+    let preparation = match workspace::load_workspace(connection, id)? {
         Some(workspace) => Some(workspace),
-        None => record
+        None => agent
             .workspace
             .as_deref()
             .map(|path| workspace::load_workspace_by_path(connection, path))
             .transpose()?
             .flatten(),
     };
+    if let Some(workspace) = preparation {
+        agent.workspace_phase = Some(workspace.phase);
+        agent.branch = Some(workspace.requested_branch);
+        agent.base_ref = workspace.base_ref;
+        agent.base_oid = Some(workspace.base_oid);
+    }
+    if agent.origin == core::AgentOrigin::Native && agent.observe_only {
+        agent.activity = Some(native_children::activity(
+            connection,
+            id,
+            agent.generation,
+            agent.state == AgentState::Stopped,
+        )?);
+    }
+    Ok(agent)
+}
+
+pub(crate) fn decode_agent(record: AgentRecord) -> Result<Agent> {
+    let pending = decode_pending_requests(&record.pending)?;
     Ok(Agent {
         archived: record.archived,
         chat: record.chat,
@@ -419,7 +398,7 @@ pub(crate) fn agent_from_record(connection: &Connection, record: AgentRecord) ->
         generation: record.generation,
         origin: parse_enum(&record.origin, "Agent origin")?,
         observe_only: record.observe_only,
-        own_identity: record.own_identity,
+        own_identity: record.token.is_some() && !record.observe_only,
         parent: record.parent.map(format_agent_id),
         // Production launch/attach always write root; a NULL root only arises
         // from raw test rows without hierarchy metadata and reads self-rooted.
@@ -452,30 +431,16 @@ pub(crate) fn agent_from_record(connection: &Connection, record: AgentRecord) ->
         native_scope: record.native_scope,
         native_ref: record.native_ref,
         workspace: record.workspace,
-        workspace_phase: preparation.as_ref().map(|workspace| workspace.phase),
-        branch: preparation
-            .as_ref()
-            .map(|workspace| workspace.requested_branch.clone()),
-        base_ref: preparation
-            .as_ref()
-            .and_then(|workspace| workspace.base_ref.clone()),
-        base_oid: preparation
-            .as_ref()
-            .map(|workspace| workspace.base_oid.clone()),
+        workspace_phase: None,
+        branch: None,
+        base_ref: None,
+        base_oid: None,
         effective: record
             .effective
             .map(|value| decode_json(&value))
             .transpose()?,
         state: parse_enum(&record.state, "Agent state")?,
-        activity: if record.origin == "native" && record.observe_only {
-            Some(native_children::activity(
-                connection,
-                record.id,
-                record.generation,
-            )?)
-        } else {
-            None
-        },
+        activity: None,
         active_turn: record.active_turn,
         pending,
         created_at: record.created_at,
@@ -483,19 +448,29 @@ pub(crate) fn agent_from_record(connection: &Connection, record: AgentRecord) ->
     })
 }
 
-pub(crate) fn load_agent_by_num(connection: &Connection, id: i64) -> Result<Option<Agent>> {
-    let record = connection
-        .prepare_cached(concat!(
-            "SELECT ",
-            agent_record_columns!(),
-            "
-             FROM agents WHERE id = ?1"
-        ))
+pub(crate) fn load_agent_record(connection: &Connection, id: i64) -> Result<Option<AgentRecord>> {
+    load_agent_record_if(connection, id, None)
+}
+
+/// Reuse the inventory's SQL predicate for keyed eligibility checks.
+pub(crate) fn load_agent_record_if(
+    connection: &Connection,
+    id: i64,
+    predicate: Option<&'static str>,
+) -> Result<Option<AgentRecord>> {
+    const SELECT: &str = "SELECT a.* FROM agents a WHERE a.id = ?1";
+    let filtered = predicate.map(|predicate| format!("{SELECT} AND ({predicate})"));
+    connection
+        .prepare_cached(filtered.as_deref().unwrap_or(SELECT))
         .map_err(sql_error!())?
         .query_row([id], agent_record_from_row)
         .optional()
-        .map_err(sql_error!())?;
-    record
+        .map_err(sql_error!())
+}
+
+/// Build the API view only when workspace and native activity are needed.
+pub(crate) fn load_agent_by_num(connection: &Connection, id: i64) -> Result<Option<Agent>> {
+    load_agent_record(connection, id)?
         .map(|record| agent_from_record(connection, record))
         .transpose()
 }

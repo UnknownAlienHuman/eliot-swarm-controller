@@ -386,13 +386,7 @@ impl Store {
     /// Ownership was verified on commit; later handoff cannot erase those facts.
     pub fn last_model_progress(&self, agent: &str, generation: i64) -> Result<Option<i64>> {
         let agent_num = parse_agent_id(agent)?;
-        let exists: bool = self
-            .connection
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)")
-            .map_err(sql_error!())?
-            .query_row([agent_num], |row| row.get(0))
-            .map_err(sql_error!())?;
-        if !exists {
+        if load_agent_record(&self.connection, agent_num)?.is_none() {
             return Ok(None);
         }
         let native = native_children::native_progress(&self.connection, agent_num, generation)?;

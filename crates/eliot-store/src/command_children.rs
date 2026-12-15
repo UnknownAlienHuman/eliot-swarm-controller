@@ -12,10 +12,6 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-const LIST_COMMAND_CHILDREN_FIRST_SQL: &str = concat!(
-    command_record_select!(),
-    " WHERE parent_command = ?1 ORDER BY ordinal LIMIT ?2"
-);
 const LIST_COMMAND_CHILDREN_CURSOR_SQL: &str = concat!(
     command_record_select!(),
     " WHERE parent_command = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3"
@@ -51,58 +47,37 @@ impl Store {
                 "child cursor must be a non-empty id",
             ));
         }
-        let children_pruned = if self.has_first_owner_message {
-            "SELECT children_pruned FROM commands WHERE id = ?1"
-        } else {
-            "SELECT 0 FROM commands WHERE id = ?1"
-        };
-        let children_pruned: bool = self
-            .connection
-            .query_row(children_pruned, [&parent.id], |row| row.get(0))
-            .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| {
+        let parent_record =
+            load_command_record(&self.connection, &parent.id)?.ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotFound,
                     format!("command {} was not found", parent.id),
                 )
             })?;
-        if children_pruned {
+        if parent_record.children_pruned {
             return Err(Error::new(
                 ErrorCode::HistoryGap,
                 "the command expansion expired",
             ));
         }
+        // Child ordinals are non-negative. The same index seek starts either page.
+        let floor = after
+            .map(|id| child_ordinal(&self.connection, &parent.id, id))
+            .transpose()?
+            .unwrap_or(-1);
+        let mut statement = self
+            .connection
+            .prepare_cached(LIST_COMMAND_CHILDREN_CURSOR_SQL)
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map(
+                params![parent.id, floor, limit as i64],
+                command_record_from_row,
+            )
+            .map_err(sql_error!())?;
         let mut children = Vec::new();
-        match after {
-            None => {
-                let mut statement = self
-                    .connection
-                    .prepare(LIST_COMMAND_CHILDREN_FIRST_SQL)
-                    .map_err(sql_error!())?;
-                let rows = statement
-                    .query_map(params![parent.id, limit as i64], command_record_from_row)
-                    .map_err(sql_error!())?;
-                for row in rows {
-                    children.push(command_from_raw(row.map_err(sql_error!())?)?.command);
-                }
-            }
-            Some(cursor) => {
-                let floor = child_ordinal(&self.connection, &parent.id, cursor)?;
-                let mut statement = self
-                    .connection
-                    .prepare(LIST_COMMAND_CHILDREN_CURSOR_SQL)
-                    .map_err(sql_error!())?;
-                let rows = statement
-                    .query_map(
-                        params![parent.id, floor, limit as i64],
-                        command_record_from_row,
-                    )
-                    .map_err(sql_error!())?;
-                for row in rows {
-                    children.push(command_from_raw(row.map_err(sql_error!())?)?.command);
-                }
-            }
+        for row in rows {
+            children.push(command_from_raw(row.map_err(sql_error!())?)?.command);
         }
         enforce_page_bytes(&mut children)?;
         let next = children.last().map(|child| child.id.clone());
@@ -117,14 +92,9 @@ impl Store {
 /// Ordinal of one member of the requested set. A cursor naming no child of
 /// this parent is `invalid`; it reveals nothing about other sets.
 fn child_ordinal(connection: &Connection, parent_id: &str, cursor: &str) -> Result<i64> {
-    connection
-        .query_row(
-            "SELECT ordinal FROM commands WHERE id = ?1 AND parent_command = ?2",
-            params![cursor, parent_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
+    load_command_row(connection, cursor)?
+        .filter(|child| child.parent_command.as_deref() == Some(parent_id))
+        .and_then(|child| child.ordinal)
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::Invalid,

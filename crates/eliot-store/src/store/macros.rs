@@ -27,12 +27,31 @@ macro_rules! sql_error {
     };
 }
 
-// Keep this projection in the order consumed by command_record_from_row.
+// Store rows are read by column name so point and page queries share the
+// same decoder, including on read-only snapshots from older releases.
+macro_rules! stored_row {
+    ($record:ident, $read:ident, { $($(#[$meta:meta])* $field:ident: $ty:ty,)* }
+        legacy_defaults { $($later:ident: $later_ty:ty,)* }) => {
+        pub(crate) struct $record {
+            $($(#[$meta])* pub(crate) $field: $ty,)*
+            $(pub(crate) $later: $later_ty,)*
+        }
+
+        pub(crate) fn $read(row: &rusqlite::Row<'_>) -> rusqlite::Result<$record> {
+            Ok($record {
+                $($field: row.get(stringify!($field))?,)*
+                $($later: match row.get(stringify!($later)) {
+                    Err(rusqlite::Error::InvalidColumnName(_)) => Default::default(),
+                    value => value?,
+                },)*
+            })
+        }
+    };
+}
+
 macro_rules! command_record_select {
     () => {
-        "SELECT id, principal, method, target, expected_generation, generation,
-                expected_turn_id, turn_id, request_id, verb, args, state, outcome,
-                created_at, updated_at, probe, selector, config_revision FROM commands"
+        "SELECT rowid, commands.* FROM commands"
     };
 }
 
@@ -40,18 +59,6 @@ macro_rules! command_record_select {
 macro_rules! undispatched_swarm_note_sql {
     () => {
         "(verb='inject' AND principal GLOB 'swarm_note:*' AND state IN ('accepted','queued'))"
-    };
-}
-
-// Keep all row readers in exactly the order used by agent_record_from_row.
-macro_rules! agent_record_columns {
-    () => {
-        "agents.id, agents.generation, agents.name, agents.project, agents.harness, agents.profile,
-         agents.profile_snapshot, agents.native_scope, agents.native_ref, agents.workspace, agents.effective,
-         agents.pending, agents.state, agents.active_turn, agents.created_at, agents.updated_at,
-         agents.origin, agents.observe_only, (agents.token IS NOT NULL AND agents.observe_only = 0),
-         agents.parent, agents.root, agents.depth, agents.control, agents.profile_inherited,
-         agents.profile_choice, agents.archived, agents.chat, agents.project_scope, agents.policy_opt_out_reason"
     };
 }
 

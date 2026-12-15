@@ -441,15 +441,10 @@ impl RemoteFence {
                 for agent in agents {
                     let agent_id = core::parse_agent_id(agent)
                         .map_err(|_| remote_scope_denial("invalid Agent in mail scope"))?;
-                    let project: Option<String> = db!(tx
-                        .query_row(
-                            "SELECT project FROM agents WHERE id=?1",
-                            [agent_id],
-                            |row| row.get(0),
-                        )
-                        .optional());
-                    projects
-                        .push(project.ok_or_else(|| remote_scope_denial("Agent does not exist"))?);
+                    let project = load_agent_record(tx, agent_id)?
+                        .map(|agent| agent.project)
+                        .ok_or_else(|| remote_scope_denial("Agent does not exist"))?;
+                    projects.push(project);
                 }
                 (projects, false)
             }

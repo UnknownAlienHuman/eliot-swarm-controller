@@ -118,9 +118,7 @@ pub(crate) mod scratch {
                 // A pre-ledger receipt can outlive its Agent. Keep the exact
                 // scope in scratch without requiring a dangling foreign key.
                 let agent = if legacy_import {
-                    db!(tx
-                        .query_row("SELECT id FROM agents WHERE id=?1", [id], |r| r.get(0))
-                        .optional())
+                    load_agent_record(tx, id)?.map(|row| row.id)
                 } else {
                     Some(id)
                 };
@@ -2330,13 +2328,7 @@ impl Store {
             // ids are never reused, so deletion supersedes even a snapshot retained
             // after the Agent was removed.
             let agent = parse_agent_id(&item.artifact.agent)?;
-            let retained: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
-                    [agent],
-                    |r| r.get(0),
-                )
-                .map_err(sql_error!())?;
+            let retained = load_agent_record(tx, agent)?.is_some();
             if !retained {
                 response.items[index].outcome = "skipped".to_owned();
                 response.items[index].reason = Some("superseded".to_owned());

@@ -814,15 +814,9 @@ impl Store {
         agent: &str,
         generation: i64,
     ) -> Result<Option<String>> {
-        self.connection
-            .query_row(
-                "SELECT custody_namespace FROM agents WHERE id = ?1 AND generation = ?2",
-                params![parse_agent_id(agent)?, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-            .map(Option::flatten)
+        Ok(load_agent_record(&self.connection, parse_agent_id(agent)?)?
+            .filter(|record| record.generation == generation)
+            .and_then(|record| record.custody_namespace))
     }
 
     pub(super) fn bind_custody_namespace(&mut self, path: &Path) -> Result<()> {
@@ -999,18 +993,13 @@ impl Store {
         generation: i64,
     ) -> Result<Option<RetainedGeneration>> {
         let agent_num = parse_agent_id(agent)?;
-        let namespace: Option<Option<String>> = self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT a.custody_namespace FROM agents a
-                     WHERE a.id = ?1 AND a.generation = ?2 AND {RESTART_RETAINED_RESERVATION}"
-                ),
-                params![agent_num, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
+        let namespace = load_agent_record_if(
+            &self.connection,
+            agent_num,
+            Some(RESTART_RETAINED_RESERVATION),
+        )?
+        .filter(|row| row.generation == generation)
+        .map(|row| row.custody_namespace);
         let Some(custody_namespace) = namespace else {
             return Ok(None);
         };
@@ -1768,24 +1757,21 @@ pub(super) fn released_agent_slot_tx(
     generation: i64,
     now: i64,
 ) -> Result<Option<Event>> {
-    let account: Option<String> = tx
-        .query_row(
-            "SELECT routing_account FROM agents WHERE id=?1 AND routing_account IS NOT NULL
-           AND capacity_generation IS NOT ?2 AND NOT EXISTS (
-               SELECT 1 FROM processes WHERE owner=?3 AND state IN ('running','unknown'))",
-            params![
-                agent,
-                generation,
-                format!("agent:{}#{generation}", format_agent_id(agent))
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    account
-        .as_deref()
-        .map(|id| account_release_tx(tx, id, now))
-        .transpose()
+    let Some(account) = load_agent_record(tx, agent)?
+        .filter(|row| row.capacity_generation != Some(generation))
+        .and_then(|row| row.routing_account)
+    else {
+        return Ok(None);
+    };
+    let live: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM processes WHERE owner=?1 AND state IN ('running','unknown'))",
+        [format!("agent:{}#{generation}", format_agent_id(agent))],
+        |row| row.get(0),
+    ));
+    if live {
+        return Ok(None);
+    }
+    account_release_tx(tx, &account, now).map(Some)
 }
 
 // An Account wake alone is not a custody proof. Do not bind it to the
@@ -1823,13 +1809,9 @@ pub(super) fn generation_release_event_tx(
     generation: i64,
     mut data: Value,
 ) -> Result<Event> {
-    let account: Option<String> = tx
-        .query_row(
-            "SELECT routing_account FROM agents WHERE id=?1",
-            [agent],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
+    let account = load_agent_record(tx, agent)?
+        .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
+        .routing_account;
     data["account_id"] = json!(account);
     insert_daemon_event(
         tx,
@@ -2213,12 +2195,9 @@ pub(super) fn exact_restart_custody_receipt_on(
 }
 
 fn reservation_generation_tx(tx: &Connection, agent: i64) -> Result<Option<i64>> {
-    tx.query_row(
-        "SELECT capacity_generation FROM agents WHERE id = ?1",
-        [agent],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
+    Ok(load_agent_record(tx, agent)?
+        .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
+        .capacity_generation)
 }
 
 fn set_reservation_generation_tx(

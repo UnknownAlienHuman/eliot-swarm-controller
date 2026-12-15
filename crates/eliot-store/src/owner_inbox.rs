@@ -653,16 +653,12 @@ fn project_supervisor_waits(
                 let generation = generation.parse::<i64>().map_err(|_| {
                     crate::Error::new(ErrorCode::Corrupt, "Runtime adoption generation is invalid")
                 })?;
-                let retained_capacity = db
-                    .query_row(
-                        &format!(
-                            "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.id=?1 AND a.generation=?2 AND {})",
-                            super::capacity::RESTART_RETAINED_RESERVATION,
-                        ),
-                        rusqlite::params![agent_num, generation],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(sql_error!())?;
+                let retained_capacity = crate::load_agent_record_if(
+                    db,
+                    agent_num,
+                    Some(super::capacity::RESTART_RETAINED_RESERVATION),
+                )?
+                .is_some_and(|row| row.generation == generation);
                 if retained_capacity {
                     // The retained-capacity projection is immediately reportable
                     // and carries the adoption evidence as detail. Keep one

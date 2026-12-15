@@ -88,12 +88,9 @@ pub(crate) fn repo_git_write_conflicts_tx(
         // An event-driven writer starts behind already-admitted Git commands.
         i64::MAX
     } else {
-        tx.query_row(
-            "SELECT rowid FROM commands WHERE id = ?1",
-            [command_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?
+        load_command_record(tx, command_id)?
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "command disappeared"))?
+            .rowid
     };
     let git_action_pending = tx
         .query_row(
@@ -174,11 +171,8 @@ pub(crate) fn repo_git_write_conflicts_tx(
     .map_err(sql_error!())
 }
 
-pub(crate) fn resume_parent_payload_matches(
-    connection: &Connection,
-    parent: &Command,
-    args: &Value,
-) -> Result<bool> {
+pub(crate) fn resume_parent_payload_matches(record: &CommandRecord, args: &Value) -> Result<bool> {
+    let parent = &record.command;
     if parent.verb != "resume"
         || parent.request_id.is_some()
         || parent.probe
@@ -193,13 +187,7 @@ pub(crate) fn resume_parent_payload_matches(
         "expected_generation": parent.expected_generation,
         "expected_turn_id": Value::Null,
     }))?;
-    let Some((principal, method, stored_digest)) = command_binding(connection, &parent.id)? else {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume parent has no retained command binding",
-        ));
-    };
-    Ok(principal == parent.principal && method == parent.method && stored_digest == digest)
+    Ok(record.payload_digest == digest)
 }
 
 pub(crate) fn send_gate_open(
@@ -207,21 +195,7 @@ pub(crate) fn send_gate_open(
     agent_num: i64,
     generation: i64,
 ) -> Result<bool> {
-    let Some(agent) = load_agent_by_num(connection, agent_num)? else {
-        return Err(Error::new(
-            ErrorCode::NotFound,
-            "send target Agent was not found",
-        ));
-    };
-    if agent.generation != generation
-        || agent.state != AgentState::Idle
-        || agent.active_turn.is_some()
-        || (core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input
-            && source_batches::stream_input_refusal(connection, agent_num, generation)?.is_some())
-    {
-        return Ok(false);
-    }
-    send_outcome_gate_open(connection, agent_num, generation)
+    send_gate(connection, agent_num, generation, false)
 }
 
 /// Only an adapter that can prove a native input binding may accept a new
@@ -231,29 +205,41 @@ pub(crate) fn send_input_gate_open(
     agent_num: i64,
     generation: i64,
 ) -> Result<bool> {
-    if send_gate_open(connection, agent_num, generation)? {
-        return Ok(true);
-    }
-    let Some(agent) = load_agent_by_num(connection, agent_num)? else {
-        return Err(Error::new(
-            ErrorCode::NotFound,
-            "send target Agent was not found",
-        ));
-    };
-    if !core::api::HarnessCapabilities::of(&agent.harness).accepts_send_during_native_turn {
+    send_gate(connection, agent_num, generation, true)
+}
+
+fn send_gate(
+    connection: &Connection,
+    agent_num: i64,
+    generation: i64,
+    allow_native: bool,
+) -> Result<bool> {
+    let agent = load_agent_record(connection, agent_num)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "send target Agent was not found"))?;
+    if agent.generation != generation {
         return Ok(false);
     }
-    let Some(turn_id) = agent
-        .active_turn
-        .as_deref()
-        .filter(|_| agent.generation == generation && agent.state == AgentState::Busy)
-    else {
-        return Ok(false);
-    };
-    if !is_unbound_native_turn(connection, agent_num, generation, turn_id)? {
-        return Ok(false);
+    let capabilities = core::api::HarnessCapabilities::of(&agent.harness);
+    match (
+        parse_enum(&agent.state, "Agent state")?,
+        agent.active_turn.as_deref(),
+    ) {
+        (AgentState::Idle, None)
+            if !capabilities.stream_failure_closes_input
+                || source_batches::stream_input_refusal(connection, agent_num, generation)?
+                    .is_none() =>
+        {
+            send_outcome_gate_open(connection, agent_num, generation)
+        }
+        (AgentState::Busy, Some(turn_id))
+            if allow_native
+                && capabilities.accepts_send_during_native_turn
+                && is_unbound_native_turn(connection, agent_num, generation, turn_id)? =>
+        {
+            send_outcome_gate_open_except(connection, agent_num, generation, Some(turn_id))
+        }
+        _ => Ok(false),
     }
-    send_outcome_gate_open_except(connection, agent_num, generation, Some(turn_id))
 }
 
 /// A running turn the harness started by itself that has no bound send.
@@ -263,18 +249,14 @@ fn is_unbound_native_turn(
     generation: i64,
     turn_id: &str,
 ) -> Result<bool> {
-    connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM turns
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'running'
-                   AND native_trigger IS NOT NULL AND start_command_id IS NULL
-                   AND native_wake_cancel_reason IS NULL
-             )",
-            params![agent_num, generation, turn_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
+    Ok(
+        crate::load_turn_record(connection, agent_num, generation, turn_id)?.is_some_and(|turn| {
+            turn.state == "running"
+                && turn.native_trigger.is_some()
+                && turn.start_command_id.is_none()
+                && turn.native_wake_cancel_reason.is_none()
+        }),
+    )
 }
 
 /// The durable part of the SEND gate also applies after a generation stops.
@@ -354,24 +336,17 @@ pub(crate) fn queued_send_gate_blockers(
     connection: &Connection,
     command_id: &str,
 ) -> Result<Vec<SendOutcomeGateBlocker>> {
-    let command: Option<(i64, i64)> = connection
-        .query_row(
-            "SELECT target, generation FROM commands
-             WHERE id = ?1 AND verb = 'send' AND state IN ('accepted','queued')
-               AND target IS NOT NULL AND generation IS NOT NULL",
-            [command_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
+    let command = load_command_row(connection, command_id)?
+        .filter(|row| row.verb == "send" && matches!(row.state.as_str(), "accepted" | "queued"))
+        .and_then(|row| row.target.zip(row.generation));
     let Some((agent_num, generation)) = command else {
         return Ok(Vec::new());
     };
-    let agent = load_agent_by_num(connection, agent_num)?;
+    let agent = load_agent_record(connection, agent_num)?;
     let open_native_turn = match agent {
         Some(agent)
             if agent.generation == generation
-                && agent.state == AgentState::Busy
+                && agent.state == "busy"
                 && core::api::HarnessCapabilities::of(&agent.harness)
                     .accepts_send_during_native_turn =>
         {
@@ -416,15 +391,9 @@ pub(crate) fn earliest_pending_send(
 /// settings-lane order for sends and configures. An earlier-admitted command
 /// passes a later one, and a later command waits for an earlier one.
 pub(crate) fn command_admission_key(connection: &Connection, id: &str) -> Result<(i64, i64)> {
-    connection
-        .query_row(
-            "SELECT created_at, rowid FROM commands WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))
+    let record = load_command_record(connection, id)?
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))?;
+    Ok((record.command.created_at, record.rowid))
 }
 
 /// Earliest not-yet-terminal `configure` for one Agent generation, with its

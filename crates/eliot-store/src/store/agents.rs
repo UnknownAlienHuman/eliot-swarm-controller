@@ -405,11 +405,10 @@ pub(crate) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
 pub(crate) fn pin_first_owner_message_tx(tx: &Transaction<'_>, command: &str) -> Result<()> {
     db!(tx.execute(
         &format!(
-            "UPDATE agents SET first_owner_command = ?1
-             WHERE id = (SELECT target FROM commands WHERE id = ?1)
+            "UPDATE agents SET first_owner_command = ?1 FROM commands c
+             WHERE c.id = ?1 AND agents.id = c.target
                AND first_owner_command IS NULL AND (parent IS NULL OR chat = 1)
-               AND EXISTS (SELECT 1 FROM commands c WHERE c.id = ?1
-                           AND {FIRST_OWNER_MESSAGE_PREDICATE})"
+               AND {FIRST_OWNER_MESSAGE_PREDICATE}"
         ),
         [command],
     ));
@@ -427,11 +426,10 @@ pub(crate) fn freeze_generation_owner_rules_tx(
     generation: i64,
     snapshot: Option<&OwnerRulesSnapshot>,
 ) -> Result<()> {
-    let retained: Option<String> = db!(tx.query_row(
-        "SELECT owner_rules_delivery FROM agents WHERE id = ?1 AND generation = ?2",
-        params![agent_num, generation],
-        |row| row.get(0),
-    ));
+    let retained = load_agent_record(tx, agent_num)?
+        .filter(|record| record.generation == generation)
+        .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
+        .owner_rules_delivery;
     let retained = retained
         .as_deref()
         .map(decode_owner_rules_delivery)
@@ -536,17 +534,8 @@ impl Store {
     ) -> Result<Option<InstructionDeliveryView>> {
         self.ensure_committed_reads()?;
         let agent_num = parse_agent_id(id)?;
-        let value: Option<Option<String>> = self
-            .connection
-            .query_row(
-                "SELECT instruction_delivery FROM agents WHERE id = ?1",
-                [agent_num],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        value
-            .flatten()
+        load_agent_record(&self.connection, agent_num)?
+            .and_then(|record| record.instruction_delivery)
             .map(|value| {
                 serde_json::from_str(&value).map_err(|error| {
                     Error::new(
@@ -564,22 +553,20 @@ impl Store {
         id: &str,
     ) -> Result<Option<OwnerRulesDeliveryView>> {
         self.ensure_committed_reads()?;
-        let view: Option<String> = db!(self
-            .connection
-            .query_row(
-                "SELECT owner_rules_delivery -> '$.view' FROM agents WHERE id = ?1",
-                [parse_agent_id(id)?],
-                |row| row.get(0),
-            )
-            .optional())
-        .flatten();
-        view.as_deref()
-            .map(|encoded| {
-                let view: OwnerRulesDeliveryView = decode_typed_json(encoded)?;
-                view.validate()?;
-                Ok(view)
-            })
-            .transpose()
+        #[derive(serde::Deserialize)]
+        struct Receipt {
+            view: Option<OwnerRulesDeliveryView>,
+        }
+        let view = load_agent_record(&self.connection, parse_agent_id(id)?)?
+            .and_then(|record| record.owner_rules_delivery)
+            .as_deref()
+            .map(decode_typed_json::<Receipt>)
+            .transpose()?
+            .and_then(|receipt| receipt.view);
+        if let Some(view) = &view {
+            view.validate()?;
+        }
+        Ok(view)
     }
 
     /// Daemon-only input budgeting. Never use this private snapshot for a DTO.
@@ -616,10 +603,10 @@ impl Store {
         let result = self
             .connection
             .execute(
-                "UPDATE agents SET owner_rules_delivery = ?1
-             WHERE generation = 0 AND owner_rules_delivery IS NULL
-               AND id = (SELECT target FROM commands WHERE id = ?2 AND verb = 'launch'
-                         AND (?3 OR state IN ('accepted','queued')))",
+                "UPDATE agents SET owner_rules_delivery = ?1 FROM commands c
+             WHERE agents.generation = 0 AND owner_rules_delivery IS NULL
+               AND agents.id = c.target AND c.id = ?2 AND c.verb = 'launch'
+               AND (?3 OR c.state IN ('accepted','queued'))",
                 params![
                     encode_json(&stored)?,
                     command_id,
@@ -663,24 +650,16 @@ impl Store {
                 Error::new(ErrorCode::SourceIntegrity, "launch command has no Agent")
             })?;
             let agent_num = parse_agent_id(target)?;
-            let agent: Option<(i64, Option<String>, bool, Option<String>)> = tx
-                .query_row(
-                    "SELECT generation, workspace, chat, instruction_delivery FROM agents WHERE id = ?1",
-                    [agent_num],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            let Some((generation, workspace, chat, existing)) = agent else {
+            let Some(agent) = load_agent_record(&tx, agent_num)? else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     "launch Agent was not found",
                 ));
             };
-            if generation != 0 || chat || existing.is_some() {
+            if agent.generation != 0 || agent.chat || agent.instruction_delivery.is_some() {
                 return Ok(false);
             }
-            if facts.source_workspace.as_deref() != workspace.as_deref() {
+            if facts.source_workspace.as_deref() != agent.workspace.as_deref() {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
                     "instruction workspace changed before launch facts were committed",
@@ -1158,17 +1137,10 @@ pub(crate) fn read_owner_rules_delivery_on(
     agent_num: i64,
     generation: Option<i64>,
 ) -> Result<Option<StoredOwnerRulesDelivery>> {
-    let encoded: Option<Option<String>> = connection
-        .query_row(
-            "SELECT owner_rules_delivery FROM agents
-             WHERE id = ?1 AND (?2 IS NULL OR generation = ?2)",
-            params![agent_num, generation],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
+    let encoded = load_agent_record(connection, agent_num)?
+        .filter(|record| generation.is_none_or(|generation| record.generation == generation))
+        .and_then(|record| record.owner_rules_delivery);
     encoded
-        .flatten()
         .as_deref()
         .map(decode_owner_rules_delivery)
         .transpose()
@@ -1262,7 +1234,7 @@ pub(crate) fn bind_send_owner_rules_tx(
 
 pub(super) fn settle_owner_rules_failure_tx(
     tx: &Transaction<'_>,
-    command_id: &str,
+    row: &CommandRecordRaw,
     state: CommandState,
     outcome: Option<&Value>,
 ) -> Result<()> {
@@ -1279,31 +1251,22 @@ pub(super) fn settle_owner_rules_failure_tx(
         }
         _ => return Ok(()),
     };
-    let binding: Option<(Option<i64>, String, Option<i64>)> = tx
-        .query_row(
-            "SELECT target, verb, generation FROM commands
-             WHERE id = ?1 AND verb IN ('launch', 'send')",
-            [command_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some((Some(agent_num), verb, generation)) = binding else {
+    let Some(agent_num) = row.target else {
         return Ok(());
     };
-    if verb == "send" {
-        return update_owner_rules_input_status(tx, agent_num, command_id, status);
+    if row.verb == "send" {
+        return update_owner_rules_input_status(tx, agent_num, &row.id, status);
     }
     // A definite launch failure can close an unbound receipt for this
     // generation. An uncertain start can still acquire its first input.
-    if status == OwnerRulesDeliveryStatus::NotDelivered {
+    if row.verb == "launch" && status == OwnerRulesDeliveryStatus::NotDelivered {
         tx.execute(
             "UPDATE agents SET owner_rules_delivery =
                 json_set(owner_rules_delivery, '$.view.status', json(?1))
              WHERE id = ?2 AND generation = ?3
                AND json_extract(owner_rules_delivery, '$.view.status') = 'pending'
                AND json_extract(owner_rules_delivery, '$.input_command_id') IS NULL",
-            params![encode_json(&status)?, agent_num, generation],
+            params![encode_json(&status)?, agent_num, row.generation],
         )
         .map_err(sql_error!())?;
     }
@@ -1401,9 +1364,10 @@ pub(crate) fn fail_unstarted_launch_tx(
             "initial launch no longer has its exact pre-dispatch binding",
         ));
     }
-    let agent = load_agent_by_num(tx, agent_num)?
+    let agent = load_agent_record(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "initial launch Agent was not found"))?;
-    if agent.generation != 0 || agent.state != AgentState::Created {
+    let state: AgentState = parse_enum(&agent.state, "Agent state")?;
+    if agent.generation != 0 || state != AgentState::Created {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
             "initial launch Agent changed before its pre-dispatch failure was committed",

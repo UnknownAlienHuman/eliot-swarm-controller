@@ -158,16 +158,14 @@ impl Store {
         let after_num = after.map(core::parse_agent_id).transpose()?.unwrap_or(0);
         let mut statement = self
             .connection
-            .prepare(concat!(
-                "SELECT ",
-                agent_record_columns!(),
-                " FROM agents
+            .prepare(
+                "SELECT agents.* FROM agents
                  WHERE id > ?1 AND chat = 1 AND observe_only = 0
                    AND project = '' AND parent IS NULL
                    AND json_extract(profile_snapshot, '$._harness_check.harness') = harness
                    AND json_type(profile_snapshot, '$._harness_check.version') = 'text'
-                 ORDER BY id LIMIT ?2"
-            ))
+                 ORDER BY id LIMIT ?2",
+            )
             .map_err(sql_error!())?;
         let rows = statement
             .query_map(
@@ -722,16 +720,10 @@ impl Store {
     pub fn turn_tool_calls(&self, agent: &str, generation: i64, turn_id: &str) -> Result<i64> {
         let agent_num = core::parse_agent_id(agent)?;
         self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT tool_calls FROM turns
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-                params![agent_num, generation, turn_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-            .map(|calls| calls.unwrap_or(0))
+        Ok(
+            crate::load_turn_record(&self.connection, agent_num, generation, turn_id)?
+                .map_or(0, |turn| turn.tool_calls),
+        )
     }
 }
 

@@ -66,11 +66,22 @@ impl Store {
             } => {
                 let agent = super::parse_agent_id(agent_id)?;
                 for id in commands {
-                    include(
-                        "SELECT json_array(id,verb,state,outcome,hex(payload_digest),turn_id)
-                         FROM commands WHERE id=?1 AND target=?2 AND generation=?3",
-                        params![id, agent, generation],
-                    )?;
+                    if let Some(row) = super::load_command_row(&self.connection, id)?
+                        && row.target == Some(agent)
+                        && row.generation == Some(*generation)
+                    {
+                        include(
+                            "SELECT json_array(?1,?2,?3,?4,hex(?5),?6)",
+                            params![
+                                id,
+                                row.verb,
+                                row.state,
+                                row.outcome,
+                                row.payload_digest,
+                                row.turn_id
+                            ],
+                        )?;
+                    }
                 }
                 for ((owner, gen_id, source), native_ids) in sources {
                     let child = super::parse_agent_id(owner)?;

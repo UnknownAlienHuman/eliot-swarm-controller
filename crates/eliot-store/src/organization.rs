@@ -124,27 +124,17 @@ fn content_tags(
     request: &ChatGroupRequest,
 ) -> Result<Vec<String>> {
     let source = &request.source;
-    let text: Option<String> = tx
-        .query_row(
-            "SELECT CASE WHEN state = 'completed'
-                              AND length(CAST(final_text AS BLOB)) <= ?4 THEN final_text END
-             FROM turns WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-            params![
-                agent,
-                source.generation,
-                source.turn_id,
-                MAX_EVENT_BYTES as i64
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .ok_or_else(|| {
+    let turn =
+        load_turn_record(tx, agent, source.generation, &source.turn_id)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
                 "organization source turn was not retained",
             )
         })?;
+    let text = (turn.state == "completed")
+        .then_some(turn.final_text)
+        .flatten()
+        .filter(|text| text.len() <= MAX_EVENT_BYTES);
     let text = text.filter(|text| !text.trim().is_empty()).ok_or_else(|| {
         Error::new(
             ErrorCode::ContentUnavailable,

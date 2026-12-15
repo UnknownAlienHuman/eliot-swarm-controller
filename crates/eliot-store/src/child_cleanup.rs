@@ -119,11 +119,11 @@ pub(super) fn require_automatic_removal_tx(
             "automatic removal requires a direct manager's settled completion Stop",
         ));
     };
-    let current_parent = load_agent_by_num(tx, parent)?;
+    let current_parent = load_agent_record(tx, parent)?;
     if state != "pending"
         || child.state != AgentState::Stopped
         || current_parent.as_ref().is_none_or(|manager| {
-            child.parent.as_deref() != Some(manager.id.as_str())
+            child.parent.as_deref() != Some(format_agent_id(manager.id).as_str())
                 || manager.generation != parent_generation
         })
     {
@@ -266,20 +266,20 @@ pub(super) fn follow_project_transfer(
                 "is bound to another manager",
             ));
         }
-        let stop_is_original_applied_manager_stop: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands c
-                     WHERE c.id = ?1 AND c.target = ?2 AND c.generation = ?3 AND c.verb = 'stop'
-                       AND principal LIKE 'agent:%' AND state = 'applied'
-                       AND EXISTS (SELECT 1 FROM events e WHERE e.agent = c.target
-                         AND e.generation = c.generation AND e.kind = 'command.dispatched'
-                         AND json_extract(e.data, '$.command_id') = c.id
-                         AND json_extract(e.data, '$.live_at_dispatch') = 1))",
-                params![stop_id, child, moved.generation],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !stop_is_original_applied_manager_stop {
+        let stop = load_command_row_if(
+            tx,
+            &stop_id,
+            Some(
+                "verb = 'stop' AND principal LIKE 'agent:%' AND state = 'applied'
+                 AND EXISTS (SELECT 1 FROM events e WHERE e.agent = commands.target
+                   AND e.generation = commands.generation AND e.kind = 'command.dispatched'
+                   AND json_extract(e.data, '$.command_id') = commands.id
+                   AND json_extract(e.data, '$.live_at_dispatch') = 1)",
+            ),
+        )?;
+        if stop.is_none_or(|stop| {
+            stop.target != Some(child) || stop.generation != Some(moved.generation)
+        }) {
             return Err(cleanup_transfer_blocked(
                 &job,
                 "has no applied manager Stop",

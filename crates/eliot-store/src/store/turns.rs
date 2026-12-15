@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) struct TurnRecord {
+stored_row!(TurnRecord, turn_record_from_row, {
     agent: i64,
     generation: i64,
     turn_id: String,
@@ -25,7 +25,13 @@ pub(crate) struct TurnRecord {
     effective_model: Option<String>,
     native_error_message: Option<String>,
     native_trigger: Option<String>,
-}
+    insertion_seq: i64,
+    start_command_id: Option<String>,
+    tool_calls: i64,
+    messages: i64,
+} legacy_defaults {
+    native_wake_cancel_reason: Option<String>,
+});
 
 pub(crate) struct TurnInsert<'a> {
     pub(crate) agent: i64,
@@ -44,28 +50,6 @@ pub(crate) struct TurnInsert<'a> {
     pub(crate) preceded_by: Option<&'a str>,
     pub(crate) effective_model: Option<&'a str>,
     pub(crate) native_trigger: Option<&'a str>,
-}
-
-pub(crate) fn turn_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
-    Ok(TurnRecord {
-        agent: row.get(0)?,
-        generation: row.get(1)?,
-        turn_id: row.get(2)?,
-        state: row.get(3)?,
-        status: row.get(4)?,
-        outcome: row.get(5)?,
-        native_status: row.get(6)?,
-        final_text: row.get(7)?,
-        started_at: row.get(8)?,
-        completed_at: row.get(9)?,
-        usage: row.get(10)?,
-        config_revision: row.get(11)?,
-        preceded_by: row.get(12)?,
-        resolution_source: row.get(13)?,
-        effective_model: row.get(14)?,
-        native_error_message: row.get(15)?,
-        native_trigger: row.get(16)?,
-    })
 }
 
 pub(crate) fn turn_from_record(record: TurnRecord, harness: &str) -> Result<Turn> {
@@ -194,44 +178,57 @@ pub(crate) fn session_fallback_usage(snapshot: &SessionUsage) -> Option<TurnUsag
     })
 }
 
+pub(crate) fn load_turn_record(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> Result<Option<TurnRecord>> {
+    connection
+        .prepare_cached(
+            "SELECT turns.* FROM turns WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
+        )
+        .map_err(sql_error!())?
+        .query_row(params![agent, generation, turn_id], turn_record_from_row)
+        .optional()
+        .map_err(sql_error!())
+}
+
 pub(crate) fn load_turn(
     connection: &Connection,
     agent: i64,
     generation: i64,
     turn_id: &str,
 ) -> Result<Option<Turn>> {
-    let record = connection
-        .query_row(
-            "SELECT agent, generation, turn_id, state, status, outcome, native_status,
-                    final_text, started_at, completed_at, usage, config_revision, preceded_by,
-                    resolution_source, effective_model, native_error_message, native_trigger
-             FROM turns WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-            params![agent, generation, turn_id],
-            turn_record_from_row,
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    record
+    load_turn_record(connection, agent, generation, turn_id)?
         .map(|record| {
-            let harness = load_harness_by_num(connection, agent)?;
+            // Missing agent rows classify legacy outcomes generically.
+            let harness = if record.usage.is_some()
+                || (record.state == "completed" && record.outcome.is_none())
+            {
+                load_agent_record(connection, agent)?
+                    .map(|row| row.harness)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             turn_from_record(record, &harness)
         })
         .transpose()
 }
 
-/// Stored harness for one agent row, used to classify legacy turn rows that
-/// carry no canonical outcome. Missing agent rows classify generically.
-fn load_harness_by_num(connection: &Connection, agent: i64) -> Result<String> {
-    connection
-        .query_row("SELECT harness FROM agents WHERE id = ?1", [agent], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(sql_error!())
-        .map(|harness| harness.unwrap_or_default())
-}
-
 pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: TurnInsert<'_>) -> Result<()> {
+    let assignment_usage = turn
+        .start_command_id
+        .map(|id| load_command_row(tx, id))
+        .transpose()?
+        .flatten()
+        .filter(|row| {
+            row.verb == "send"
+                && row.target == Some(turn.agent)
+                && row.generation == Some(turn.generation)
+        })
+        .and_then(|row| row.assignment_usage);
     // Keep cursors stable across native readback, retention and VACUUM.
     let insertion_seq: i64 = db!(tx.query_row(
         "UPDATE turn_insertion_sequence SET last_seq = last_seq + 1
@@ -243,9 +240,7 @@ pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: TurnInsert<'_>) -> Result<
         "INSERT INTO turns(agent, generation, turn_id, start_command_id, state, status, outcome, native_status,
                            final_text, started_at, completed_at, usage, config_revision,
                            preceded_by, effective_model, insertion_seq, native_trigger, assignment_usage)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 (SELECT assignment_usage FROM commands
-                  WHERE id = ?4 AND verb = 'send' AND target = ?1 AND generation = ?2))",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             turn.agent,
             turn.generation,
@@ -264,6 +259,7 @@ pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: TurnInsert<'_>) -> Result<
             turn.effective_model,
             insertion_seq,
             turn.native_trigger,
+            assignment_usage,
         ],
     ));
     Ok(())

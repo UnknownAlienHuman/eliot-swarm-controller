@@ -170,7 +170,8 @@ fn reconcile_command_tx(
     let (Some(target), Some(generation)) = (record.target, command.generation) else {
         return Ok(());
     };
-    let Some(agent) = load_agent_by_num(tx, target)?.filter(|agent| !agent.observe_only) else {
+    let Some(agent) = crate::load_agent_record(tx, target)?.filter(|agent| !agent.observe_only)
+    else {
         return Ok(());
     };
     if generation > agent.generation {
@@ -202,9 +203,11 @@ fn reconcile_command_tx(
         // Reconciliation does not release an input that still needs dispatch.
         return Ok(());
     }
+    let terminal =
+        crate::parse_enum::<eliot_core::AgentState>(&agent.state, "Agent state")?.is_terminal();
     if command.verb == "resume"
         && agent.generation == generation
-        && agent.is_terminal()
+        && terminal
         && let Some(native_ref) = agent.native_ref.as_deref()
         && archived_resume_refusal(outcome, native_ref)
         && capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
@@ -221,14 +224,14 @@ fn reconcile_command_tx(
             CommandEvidence::ArchivedCodexResume { native_ref },
         )?);
     } else if command.verb == "stop"
-        && (agent.generation > generation || agent.is_terminal())
+        && (agent.generation > generation || terminal)
         && capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
     {
         let scope = (target, generation);
         let restart = capacity::exact_restart_custody_receipt_on(tx, target, generation)?;
         return settle_custody_stop_tx(tx, record, scope, restart, false, now, events);
     } else if let Some((evidence, outcome)) =
-        native_lifecycle_receipt(tx, record, target, generation)?
+        native_lifecycle_receipt(tx, record, &agent, generation)?
     {
         events.push(settle(CommandState::Applied, outcome, evidence)?);
         crate::restart_queue::settle_applied_resume_tx(tx, record, now, events)?;
@@ -246,7 +249,7 @@ pub(crate) fn settle_proven_owner_stop_tx(
     if !matches!(
         record.state,
         CommandState::Dispatched | CommandState::Unknown
-    ) || !lifecycle::is_standalone_owner_stop_on(tx, record)?
+    ) || !lifecycle::is_standalone_owner_stop(record)
     {
         return Ok(false);
     }
@@ -254,7 +257,7 @@ pub(crate) fn settle_proven_owner_stop_tx(
         return Ok(false);
     };
     if !capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
-        || !load_agent_by_num(tx, target)?
+        || !crate::load_agent_record(tx, target)?
             .is_some_and(|agent| !agent.observe_only && generation <= agent.generation)
     {
         return Ok(false);
@@ -447,9 +450,10 @@ fn archived_resume_refusal(outcome: &Value, native_ref: &str) -> bool {
 fn native_lifecycle_receipt(
     tx: &Transaction<'_>,
     record: &CommandRecord,
-    target: i64,
+    agent: &crate::AgentRecord,
     generation: i64,
 ) -> Result<Option<(CommandEvidence<'static>, Value)>> {
+    let target = agent.id;
     let id = record.command.id.as_str();
     if matches!(record.command.verb.as_str(), "send" | "inject" | "resume")
         && let Some((seq, outcome)) = applied_command_receipt(tx, record, target, generation)?
@@ -471,10 +475,8 @@ fn native_lifecycle_receipt(
                     AND json_type(e.data,'$.native_scope')='text' AND json_extract(e.data,'$.native_scope')<>''
                     AND (json_extract(e.data,'$.command_id')=?3 OR (
                       json_extract(e.data,'$.command_id') IS NULL
-                      AND EXISTS (SELECT 1 FROM agents bound
-                        WHERE bound.id=?1 AND bound.generation=?2
-                          AND bound.native_ref=json_extract(e.data,'$.native_ref')
-                          AND bound.native_scope=json_extract(e.data,'$.native_scope'))
+                      AND ?4=?2 AND ?5=json_extract(e.data,'$.native_ref')
+                      AND ?6=json_extract(e.data,'$.native_scope')
                     ))
                     AND NOT EXISTS (SELECT 1 FROM commands prior
                       WHERE prior.target=?1 AND prior.generation=?2
@@ -488,7 +490,8 @@ fn native_lifecycle_receipt(
                           AND finished.seq>d.seq AND finished.seq<e.seq
                           AND json_extract(finished.data,'$.command_id')=?3))
                  ORDER BY e.seq LIMIT 1",
-                params![target,generation,id], |r| r.get::<_, i64>(0),
+                params![target, generation, id, agent.generation, agent.native_ref, agent.native_scope],
+                |r| r.get::<_, i64>(0),
             ).optional().map_err(sql_error!())?;
             Ok(ready.map(|seq| {
                 (

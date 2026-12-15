@@ -300,16 +300,21 @@ pub(crate) fn link_switch_disposal(
 
 pub(crate) fn refresh_disposal_parent_command(
     c: &Connection,
-    command_id: &str,
-    state: CommandState,
+    child: &CommandRecordRaw,
     updated_at: i64,
 ) -> rusqlite::Result<usize> {
     c.execute(
         "UPDATE commands SET outcome=json_set(outcome,'$.disposal_state',?2,'$.disposal_reason',
-             (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
-         WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
-           AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
-        params![command_id, state.as_str(), updated_at],
+             json_extract(?4,'$.message')), updated_at=?3
+         WHERE id=?5 AND method='swarm.switch' AND state='failed'
+           AND json_extract(outcome,'$.disposal_command')=?1",
+        params![
+            child.id,
+            child.state,
+            updated_at,
+            child.outcome,
+            child.parent_command
+        ],
     )
 }
 
@@ -319,6 +324,13 @@ pub(super) const COMMAND_RECORD_SELECT: &str = command_record_select!();
 
 pub(crate) struct CommandRecord {
     pub(crate) command: Command,
+    pub(crate) rowid: i64,
+    pub(crate) payload_digest: Vec<u8>,
+    pub(crate) parent_command: Option<String>,
+    pub(crate) link_kind: Option<String>,
+    pub(crate) ordinal: Option<i64>,
+    pub(crate) children_pruned: bool,
+    pub(crate) project_binding: Option<String>,
     pub(crate) state: CommandState,
     pub(crate) target: Option<i64>,
     pub(crate) expected_turn_id: Option<String>,
@@ -418,32 +430,8 @@ impl<'a> CommandInsert<'a> {
     }
 }
 
-pub(crate) fn command_record_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<CommandRecordRaw> {
-    Ok(CommandRecordRaw {
-        id: row.get(0)?,
-        principal: row.get(1)?,
-        method: row.get(2)?,
-        target: row.get(3)?,
-        expected_generation: row.get(4)?,
-        generation: row.get(5)?,
-        expected_turn_id: row.get(6)?,
-        turn_id: row.get(7)?,
-        request_id: row.get(8)?,
-        verb: row.get(9)?,
-        args: row.get(10)?,
-        state: row.get(11)?,
-        outcome: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
-        probe: row.get(15)?,
-        selector: row.get(16)?,
-        config_revision: row.get(17)?,
-    })
-}
-
-pub(crate) struct CommandRecordRaw {
+stored_row!(CommandRecordRaw, command_record_from_row, {
+    rowid: i64,
     id: String,
     principal: String,
     method: String,
@@ -462,12 +450,38 @@ pub(crate) struct CommandRecordRaw {
     probe: bool,
     selector: Option<String>,
     config_revision: i64,
+    payload_digest: Vec<u8>,
+    parent_command: Option<String>,
+    link_kind: Option<String>,
+    ordinal: Option<i64>,
+    cause: Option<String>,
+    project_binding: Option<String>,
+} legacy_defaults {
+    assignment_usage: Option<String>,
+    children_pruned: bool,
+});
+
+impl CommandRecordRaw {
+    pub(crate) fn is_probe_send(&self, agent: i64, generation: i64) -> bool {
+        self.probe
+            && self.verb == "send"
+            && self.target == Some(agent)
+            && self.generation == Some(generation)
+            && matches!(self.state.as_str(), "accepted" | "queued")
+    }
 }
 
 pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
     let target = raw.target;
     let state = parse_enum(&raw.state, "command state")?;
     Ok(CommandRecord {
+        rowid: raw.rowid,
+        payload_digest: raw.payload_digest,
+        parent_command: raw.parent_command,
+        link_kind: raw.link_kind,
+        ordinal: raw.ordinal,
+        children_pruned: raw.children_pruned,
+        project_binding: raw.project_binding,
         command: Command {
             id: raw.id,
             principal: raw.principal,
@@ -495,19 +509,35 @@ pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
     })
 }
 
+pub(crate) fn load_command_row(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<CommandRecordRaw>> {
+    load_command_row_if(connection, id, None)
+}
+
+pub(crate) fn load_command_row_if(
+    connection: &Connection,
+    id: &str,
+    predicate: Option<&str>,
+) -> Result<Option<CommandRecordRaw>> {
+    const SELECT: &str = concat!(command_record_select!(), " WHERE id = ?1");
+    let filtered = predicate.map(|predicate| format!("{SELECT} AND ({predicate})"));
+    connection
+        .prepare_cached(filtered.as_deref().unwrap_or(SELECT))
+        .map_err(sql_error!())?
+        .query_row([id], command_record_from_row)
+        .optional()
+        .map_err(sql_error!())
+}
+
 pub(crate) fn load_command_record(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<CommandRecord>> {
-    let raw = connection
-        .query_row(
-            concat!(command_record_select!(), " WHERE id = ?1"),
-            [id],
-            command_record_from_row,
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    raw.map(command_from_raw).transpose()
+    load_command_row(connection, id)?
+        .map(command_from_raw)
+        .transpose()
 }
 
 pub(crate) fn load_command(connection: &Connection, id: &str) -> Result<Option<Command>> {
@@ -518,30 +548,18 @@ pub(crate) fn command_binding(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<(String, String, Vec<u8>)>> {
-    connection
-        .query_row(
-            "SELECT principal, method, payload_digest FROM commands WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(sql_error!())
+    Ok(
+        load_command_row(connection, id)?
+            .map(|row| (row.principal, row.method, row.payload_digest)),
+    )
 }
 
 pub(crate) fn command_cause_tx(
     connection: &Connection,
     command_id: &str,
 ) -> Result<Option<core::EventCause>> {
-    let encoded: Option<String> = connection
-        .query_row(
-            "SELECT cause FROM commands WHERE id = ?1",
-            [command_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
-    Ok(decode_event_cause(encoded.as_deref(), Some(command_id)))
+    Ok(load_command_row(connection, command_id)?
+        .and_then(|row| decode_event_cause(row.cause.as_deref(), Some(command_id))))
 }
 
 pub(crate) fn has_open_request_reply(
@@ -565,19 +583,18 @@ pub(crate) fn load_linked_command_record(
     connection: &Connection,
     parent: &str,
 ) -> Result<Option<CommandRecord>> {
-    let child_id: Option<String> = connection
+    let child = connection
         .query_row(
-            "SELECT id FROM commands
-             WHERE parent_command = ?1 AND link_kind = 'send' AND ordinal = 0",
+            concat!(
+                command_record_select!(),
+                " WHERE parent_command = ?1 AND link_kind = 'send' AND ordinal = 0"
+            ),
             [parent],
-            |row| row.get(0),
+            command_record_from_row,
         )
         .optional()
         .map_err(sql_error!())?;
-    match child_id {
-        Some(id) => load_command_record(connection, &id),
-        None => Ok(None),
-    }
+    child.map(command_from_raw).transpose()
 }
 
 // Notice claim and command admission are separate transactions. Bind only
@@ -847,14 +864,10 @@ pub(crate) fn update_command_state(
     generation: Option<i64>,
     now: i64,
 ) -> Result<()> {
-    let (previous, verb): (String, String) = tx
-        .query_row("SELECT state,verb FROM commands WHERE id=?1", [id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()
-        .map_err(sql_error!())?
+    let record = load_command_row(tx, id)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "command state row was not found"))?;
-    let previous: CommandState = parse_enum(&previous, "command state")?;
+    let previous: CommandState = parse_enum(&record.state, "command state")?;
+    let verb = record.verb;
     // Exact input association is committed by native_events with its turn.
     // Same-state metadata refreshes do not authorize another dispatch.
     if state != previous && (core::is_start_verb(&verb) || matches!(verb.as_str(), "stop" | "send"))
@@ -898,21 +911,30 @@ pub(crate) fn write_command_state(
     now: i64,
 ) -> Result<()> {
     let encoded_outcome = encode_command_outcome(outcome)?;
-    db!(tx.execute(
-        "UPDATE commands
+    let Some(row) = db!(tx
+        .query_row(
+            "UPDATE commands
          SET state = ?1, outcome = ?2, generation = COALESCE(?3, generation), updated_at = ?4
-         WHERE id = ?5",
-        params![state.as_str(), encoded_outcome, generation, now, id],
-    ));
-    settle_owner_rules_failure_tx(tx, id, state, outcome)?;
-    coordination::settle_notice_terminal_tx(tx, id, state, now)?;
-    handoff::refresh_parent_tx(tx, id, now)?;
-    switch::refresh_disposal_parent_tx(tx, id, state, now)
+         WHERE id = ?5 RETURNING rowid, *",
+            params![state.as_str(), encoded_outcome, generation, now, id],
+            command_record_from_row,
+        )
+        .optional())
+    else {
+        return Ok(());
+    };
+    settle_owner_rules_failure_tx(tx, &row, state, outcome)?;
+    coordination::settle_notice_terminal_tx(tx, &row, state, now)?;
+    match row.link_kind.as_deref() {
+        Some("handoff") => handoff::refresh_parent_tx(tx, &row, now),
+        Some("switch") => switch::refresh_disposal_parent_tx(tx, &row, state, now),
+        _ => Ok(()),
+    }
 }
 
 impl Store {
     pub fn get_command(&self, id: &str) -> Result<Option<Command>> {
-        Ok(load_command_record(&self.connection, id)?.map(|record| record.command))
+        load_command(&self.connection, id)
     }
 
     /// Read the retained SEND expansion of a start command.
@@ -926,16 +948,8 @@ impl Store {
         if !self.has_first_owner_message {
             return Ok(None);
         }
-        let id: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT first_owner_command FROM agents WHERE id = ?1",
-                [parse_agent_id(agent)?],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .flatten();
+        let id = load_agent_record(&self.connection, parse_agent_id(agent)?)?
+            .and_then(|row| row.first_owner_command);
         match id {
             Some(id) => load_command(&self.connection, &id),
             None => Ok(None),

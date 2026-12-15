@@ -385,32 +385,23 @@ fn quota_turn_origin(connection: &Connection, command_id: &str) -> Result<QuotaO
         i64,
     ) = connection
         .query_row(
-            "WITH RECURSIVE command_chain(id, parent_command, verb, principal, cause, automated_switch, depth) AS (
-                 SELECT id, parent_command, verb, principal, cause,
-                        verb='switch' AND (json_extract(args,'$.owner_automation')=1
-                            OR json_extract(args,'$.session_growth_authority') IS NOT NULL), 0
-                   FROM commands WHERE id = ?1
+            "WITH RECURSIVE chain(id, depth) AS (
+                 VALUES (?1, 0)
                  UNION ALL
-                 SELECT parent.id, parent.parent_command, parent.verb,
-                        parent.principal, parent.cause,
-                        parent.verb='switch' AND (json_extract(parent.args,'$.owner_automation')=1
-                            OR json_extract(parent.args,'$.session_growth_authority') IS NOT NULL),
-                        command_chain.depth + 1
-                   FROM commands parent
-                   JOIN command_chain ON parent.id = command_chain.parent_command
-                  WHERE command_chain.depth < 64
+                 SELECT c.parent_command, chain.depth + 1
+                   FROM chain JOIN commands c ON c.id = chain.id
+                  WHERE chain.depth < 64 AND c.parent_command IS NOT NULL
              )
              SELECT MAX(CASE WHEN depth = 0 THEN principal END),
                     COALESCE(MAX(CASE WHEN verb IN ('rule','timer.run','rule.catch_up')
                                       OR json_extract(cause, '$.rule') IS NOT NULL
-                                      OR automated_switch=1
+                                      OR (verb='switch' AND (json_extract(args,'$.owner_automation')=1
+                                          OR json_extract(args,'$.session_growth_authority') IS NOT NULL))
                                       THEN 1 ELSE 0 END), 0),
-                    COALESCE(MAX(CASE WHEN principal LIKE 'agent:%'
-                                      THEN 1 ELSE 0 END), 0),
-                    COALESCE(MAX(CASE WHEN parent_command IS NULL
-                                      THEN 1 ELSE 0 END), 0),
+                    COALESCE(MAX(principal LIKE 'agent:%'), 0),
+                    COALESCE(MAX(parent_command IS NULL), 0),
                     COUNT(*)
-               FROM command_chain",
+               FROM chain JOIN commands c ON c.id = chain.id",
             [command_id],
             |row| {
                 Ok((
@@ -648,7 +639,7 @@ impl Store {
             )
         })?;
         let root_num = parse_agent_id(root)?;
-        if load_agent_by_num(&self.connection, root_num)?.is_none() {
+        if load_agent_record(&self.connection, root_num)?.is_none() {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 format!("Agent {root} was not found"),
@@ -787,7 +778,7 @@ impl Store {
             }
         } else if let Some(root) = request.root.as_deref() {
             let root_num = parse_agent_id(root)?;
-            if load_agent_by_num(&self.connection, root_num)?.is_none() {
+            if load_agent_record(&self.connection, root_num)?.is_none() {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     format!("Agent {root} was not found"),

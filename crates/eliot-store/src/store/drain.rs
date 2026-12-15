@@ -497,23 +497,13 @@ impl Store {
     /// Full retained commands are loaded individually, not as a wire-sized page.
     pub fn recover_accepted_admission(&self, id: &str) -> Result<Option<Admission>> {
         self.ensure_writer_healthy()?;
-        let eligible = self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM commands
-                     WHERE id = ?1
-                       AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})))"
-                ),
-                [id],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error!())?;
-        if !eligible {
+        let eligible = format!(
+            "({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})"
+        );
+        let Some(row) = load_command_row_if(&self.connection, id, Some(&eligible))? else {
             return Ok(None);
-        }
-        let command = load_command(&self.connection, id)?
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "recovery command disappeared"))?;
+        };
+        let command = command_from_raw(row)?.command;
         let linked_command = load_linked_command(&self.connection, id)?
             .filter(|linked| matches!(linked.state, CommandState::Accepted | CommandState::Queued));
         Ok(Some(Admission {

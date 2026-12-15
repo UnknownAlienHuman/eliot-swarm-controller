@@ -180,7 +180,8 @@ impl Store {
         let Some(workspace) = self.get_workspace(&preparation.agent)? else {
             return Ok(Some("workspace_binding_unverified".to_owned()));
         };
-        let Some(agent) = self.get_agent(&preparation.agent)? else {
+        let agent_num = parse_agent_id(&preparation.agent)?;
+        let Some(agent) = crate::load_agent_record(&self.connection, agent_num)? else {
             return Ok(Some("workspace_binding_unverified".to_owned()));
         };
         if workspace != *preparation
@@ -189,10 +190,7 @@ impl Store {
                 workspace.phase,
                 core::WorkspacePhase::Ready | core::WorkspacePhase::Failed
             )
-            || !matches!(
-                agent.state,
-                AgentState::Stopped | AgentState::Failed | AgentState::Lost
-            )
+            || !matches!(agent.state.as_str(), "stopped" | "failed" | "lost")
             || agent.observe_only
         {
             return Ok(Some("workspace_binding_unverified".to_owned()));
@@ -200,7 +198,6 @@ impl Store {
         if agent.active_turn.is_some() {
             return Ok(Some("active_turn".to_owned()));
         }
-        let agent_num = parse_agent_id(&agent.id)?;
         let held: Option<String> = self.connection.query_row(
             "SELECT CASE
                  WHEN EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner WHERE
@@ -213,9 +210,8 @@ impl Store {
                  WHEN EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running') THEN 'active_turn'
                  WHEN EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
                      THEN 'unsettled_goal'
-                 WHEN capacity_generation IS NOT NULL THEN 'capacity_held' END
-             FROM agents WHERE id=?1",
-            params![agent_num],
+                 WHEN ?2 IS NOT NULL THEN 'capacity_held' END",
+            params![agent_num, agent.capacity_generation],
             |row| row.get(0),
         ).map_err(sql_error!())?;
         if held.is_some() {
@@ -226,7 +222,7 @@ impl Store {
         }
         Ok(workspace::workspace_has_writers(
             &self.connection,
-            Some(&agent.id),
+            Some(&preparation.agent),
             &workspace.worktree_path,
             workspace::workspace_paths_overlap,
         )?
@@ -658,9 +654,12 @@ impl Store {
                 || !self.artifact_registered_here(artifact)?)
             .then(|| "native_scope_unverified".to_owned()));
         }
-        let Some(agent) = self.get_agent(&artifact.agent)? else {
+        let agent_num = parse_agent_id(&artifact.agent)?;
+        let Some(record) = crate::load_agent_record(&self.connection, agent_num)? else {
             return Ok(Some("agent_missing".to_owned()));
         };
+        let capacity_generation = record.capacity_generation;
+        let agent = crate::decode_agent(record)?;
         if Self::retired_generation_artifact(&agent, artifact) {
             if !self.has_retired_runtime_custody(&agent.id, artifact.generation)? {
                 return Ok(Some("custody_unproven".to_owned()));
@@ -711,18 +710,17 @@ impl Store {
         if !ended_tree && !archived_idle_cargo {
             return Ok(Some("agent_not_terminal".to_owned()));
         }
-        let agent_num = parse_agent_id(&agent.id)?;
         if owned_child {
             let hold: Option<String> = self.connection.query_row(
                 "SELECT CASE
-                   WHEN capacity_generation IS NOT NULL THEN 'capacity_held'
+                   WHEN ?2 IS NOT NULL THEN 'capacity_held'
                    WHEN EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner
                       WHERE state IN ('running','unknown') AND
                       (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*'))
                       THEN 'unproven_process'
                    WHEN EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
-                      THEN 'unsettled_goal' END FROM agents WHERE id=?1",
-                [agent_num], |row| row.get(0),
+                      THEN 'unsettled_goal' END",
+                params![agent_num, capacity_generation], |row| row.get(0),
             ).map_err(sql_error!())?;
             if hold.is_some() {
                 return Ok(hold);

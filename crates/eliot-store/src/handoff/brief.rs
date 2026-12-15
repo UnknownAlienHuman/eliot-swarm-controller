@@ -99,7 +99,7 @@ pub(crate) fn build(
         selected
     };
     let retained = exact_id
-        .map(|id| load_command(tx, id))
+        .map(|id| load_command_record(tx, id))
         .transpose()?
         .flatten();
     let state = if prior_brief && !uses_record {
@@ -161,10 +161,15 @@ pub(crate) fn build(
     } else {
         ""
     };
+    // Only an original in the source generation bounds its instruction history.
+    let source = parse_agent_id(&request.from)?;
+    let original = retained.as_ref().filter(|row| {
+        row.target == Some(source) && row.command.generation == Some(request.from_generation)
+    });
     let priority = priority_instructions(
         tx,
         request,
-        exact_id,
+        original,
         transferred,
         input_principal,
         policy,
@@ -174,7 +179,7 @@ pub(crate) fn build(
         .iter()
         .map(|item| item.instruction.command_id.as_str())
         .collect();
-    let later = later_instructions(tx, request, exact_id, inputs, policy, input, &priority_ids)?;
+    let later = later_instructions(tx, request, original, inputs, policy, input, &priority_ids)?;
     let mut history_note = if let Some(reference) =
         facts.and_then(|facts| facts.task_ref.as_deref())
     {
@@ -394,7 +399,7 @@ fn render_priority(items: &[PriorityInstruction], budget: usize) -> (String, boo
 fn priority_instructions(
     tx: &Connection,
     request: &HandoffRequest,
-    original: Option<&str>,
+    original: Option<&CommandRecord>,
     transferred: &[Command],
     principal: Option<&str>,
     policy: &core::SecretPolicy,
@@ -404,18 +409,17 @@ fn priority_instructions(
     let agent_num = parse_agent_id(&request.from)?;
     let mut statement = tx.prepare_cached(
         "SELECT c.id FROM commands c LEFT JOIN commands p ON p.id=c.parent_command
+         LEFT JOIN agents a ON a.id=c.target
          WHERE c.target=?1 AND c.generation=?2 AND c.id IS NOT ?3
            AND (?4 IS NULL OR c.principal=?4)
            AND c.verb IN ('send','steer','inject') AND json_type(c.args,'$.text')='text'
            AND c.link_kind IS NOT 'handoff'
            AND json_type(p.args,'$.continue_from_stop') IS NOT 'text'
-           AND (?5=2 OR NOT EXISTS (
-               SELECT 1 FROM commands o WHERE o.id=?3 AND o.target=c.target
-                 AND o.generation=c.generation AND (c.created_at,c.rowid)<(o.created_at,o.rowid)))
+           AND (?5=2 OR ?3 IS NULL OR (c.created_at,c.rowid) >= (?6,?7))
            AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
                            WHERE r.command_id=c.parent_command AND r.continuation_brief)
            AND ((?5<>2 AND (c.principal='owner' OR
-                           c.principal GLOB ('agent:a' || (SELECT parent FROM agents WHERE id=c.target) || ':*'))
+                           c.principal GLOB ('agent:a' || a.parent || ':*'))
                  AND c.link_kind IS NOT 'rule_action' AND json_extract(c.cause,'$.rule') IS NULL
                  AND json_extract(p.cause,'$.rule') IS NULL
                  AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.method='goal.round'
@@ -440,9 +444,11 @@ fn priority_instructions(
                 params![
                     agent_num,
                     request.from_generation,
-                    original,
+                    original.map(|row| row.command.id.as_str()),
                     principal,
-                    kind
+                    kind,
+                    original.map(|row| row.command.created_at),
+                    original.map(|row| row.rowid),
                 ],
                 |row| row.get(0),
             )
@@ -499,7 +505,7 @@ fn priority_instructions(
 fn later_instructions(
     tx: &Connection,
     request: &HandoffRequest,
-    original: Option<&str>,
+    original: Option<&CommandRecord>,
     inputs: Option<&TaskInputs>,
     policy: &core::SecretPolicy,
     input: BriefInput<'_>,
@@ -551,12 +557,13 @@ fn later_instructions(
 
     let mut query = tx.prepare(
         "SELECT c.id, c.principal, c.verb, c.state, json_extract(c.args, '$.text'), COUNT(*) OVER ()
-         FROM commands c WHERE c.target=?1 AND c.generation=?2
-           AND c.id IS NOT ?3 AND c.verb IN ('send','steer','inject')
+         FROM commands c LEFT JOIN agents a ON a.id=c.target WHERE c.target=?1 AND c.generation=?2
+           AND (?3 IS NULL OR (c.created_at,c.rowid) > (?3,?6))
+           AND c.verb IN ('send','steer','inject')
            AND (?4 = 0 OR c.principal <> 'owner')
            AND (?5 IS NULL OR c.principal = ?5)
            AND (c.principal='owner'
-             OR c.principal GLOB ('agent:a' || (SELECT parent FROM agents WHERE id=c.target) || ':*'))
+             OR c.principal GLOB ('agent:a' || a.parent || ':*'))
            AND c.state NOT IN ('rejected','cancelled')
            AND NOT (c.link_kind IS 'handoff' AND c.ordinal = 0)
            AND NOT EXISTS (SELECT 1 FROM commands p WHERE p.id=c.parent_command
@@ -564,8 +571,6 @@ fn later_instructions(
            AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
                            WHERE r.command_id=c.parent_command AND r.continuation_brief)
            AND json_type(c.args, '$.text') = 'text'
-           AND NOT EXISTS (SELECT 1 FROM commands t WHERE t.id=?3 AND t.target=c.target
-             AND t.generation=c.generation AND (c.created_at,c.rowid) <= (t.created_at,t.rowid))
            AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.method='goal.round'
              AND json_extract(w.result, '$.continuation_id')=c.id)
          ORDER BY c.created_at DESC, c.rowid DESC LIMIT 256",
@@ -574,9 +579,10 @@ fn later_instructions(
         .query(params![
             parse_agent_id(&request.from)?,
             request.from_generation,
-            original,
+            original.map(|row| row.command.created_at),
             inputs.is_some(),
             input_principal,
+            original.map(|row| row.rowid),
         ])
         .map_err(sql_error!())?;
     let mut current = Vec::new();
@@ -750,15 +756,7 @@ fn store_facts(
     now: i64,
 ) -> Result<String> {
     let agent_num = parse_agent_id(&request.from)?;
-    let workspace: Option<String> = tx
-        .query_row(
-            "SELECT workspace FROM agents WHERE id = ?1",
-            [agent_num],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
+    let workspace = load_agent_record(tx, agent_num)?.and_then(|agent| agent.workspace);
     let workspace_line = match &workspace {
         Some(path) => format!(
             "- Workspace: {path}\n- Git work: {}",

@@ -63,9 +63,7 @@ impl Store {
             (Some(_), Some(_)) => "AND t.generation = ?2 AND t.insertion_seq < ?3",
         };
         let sql = format!(
-            "SELECT t.agent, t.generation, t.turn_id, t.state, t.status, t.outcome, t.native_status,
-                    t.final_text, t.started_at, t.completed_at, t.usage, t.config_revision, t.preceded_by,
-                    t.resolution_source, t.effective_model, t.native_error_message, t.native_trigger, t.insertion_seq, g.reason
+            "SELECT t.*, g.reason
              FROM turns t
              LEFT JOIN agent_generation_reasons g ON g.agent = t.agent AND g.generation = t.generation
              WHERE t.agent = ?1 {filter}
@@ -83,8 +81,7 @@ impl Store {
                 |row| {
                     Ok((
                         turn_record_from_row(row)?,
-                        row.get::<_, i64>(17)?,
-                        row.get::<_, Option<String>>(18)?,
+                        row.get::<_, Option<String>>("reason")?,
                     ))
                 },
             )
@@ -93,7 +90,8 @@ impl Store {
         let mut configs = HashMap::new();
         while response.turns.len() < limit {
             let Some(row) = rows.next() else { break };
-            let (record, insertion_seq, reason) = row.map_err(sql_error!())?;
+            let (record, reason) = row.map_err(sql_error!())?;
+            let insertion_seq = record.insertion_seq;
             let mut turn = turn_from_record(record, &agent.harness)?;
             if turn.config_revision != 0 {
                 let key = (turn.generation, turn.config_revision);
