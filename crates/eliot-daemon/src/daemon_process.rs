@@ -125,7 +125,9 @@ pub(crate) async fn watch_progress(
             continue;
         };
         let quiet_ms = detector.observed_quiet_duration(now).as_millis() as u64;
-        if let Some(tx) = tx {
+        // Keep the sender alive until supervision ends. A closed receiver
+        // would wake the check's select loop continuously after the notice.
+        if let Some(tx) = &tx {
             let _ = tx.try_send(CheckStallEvidence {
                 quiet_ms,
                 cpu_time_ns,

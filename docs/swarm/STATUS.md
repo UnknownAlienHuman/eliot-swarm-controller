@@ -22,6 +22,10 @@
 
 **Measured on Windows** at `1db576364` and `69b3863af` with 1,000 unrelated waiters. Ordinary Agent results and unrelated releases queued zero keys, a matching release queued one, and lag recovered 1,006 keys across all four roles. Stop/Cancel selection p99 fell from 14.156/18.209 to 9.879/1.684 ms with zero global deadline reads and zero no-op writer acquisitions per control (previously one and eight). At `ab98140f8` manager admission planned a Start on the allowed fallback and required independence excluded same-model routes for all three independent roles.
 
+### Mandatory check progress after root exit, 2026-12-14 (#2513)
+
+**Measured on patched `7481fad59`** in disposable Windows Jobs and unprivileged Linux groups (WSL2), respectively, with an 8 s quiet window and 5 s sampling. Linux initially missed stalls when the exited leader's I/O was unreadable. After retiring its counters, a quiet child with redirected streams triggered one notice at 15.437/15.418 s and ran until natural completion at 26.062/26.046 s. Cancel at 22 s after one notice yielded `Unknown { reason: InterruptedSuccess, quiescent: true }` on both. CPU-active children produced no notices. A stall spanning root exit produced one notice in 36 s per platform. The probe measured runner messages without Store persistence or the production 30-minute wait.
+
 ### Merge-train publication under concurrent Owner controls, 2026-12-14
 
 Measured 2026-12-14 (#2358) across four loads. Publication held the writer for at most 78.334 ms per call, and claiming tasks dominated cumulative writer time in load A.

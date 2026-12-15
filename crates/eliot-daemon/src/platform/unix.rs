@@ -954,8 +954,7 @@ impl ProcessObserver {
                 .into_iter()
                 .map(|(pid, stat)| self.sample(pid, stat, "child", owner, now)),
         );
-        // The refreshed root is part of the family too. Its identity and group
-        // must survive the same I/O read as those of its children.
+        // Verify the root and its children across each I/O read.
         let mut current = std::collections::HashMap::new();
         let mut activity_complete = snapshot.complete;
         for sample in &snapshot.samples {
@@ -966,7 +965,11 @@ impl ProcessObserver {
                         .map(|io| (cpu, io))
                 })
             else {
-                activity_complete = false;
+                // Linux can deny /proc/<pid>/io for an unreaped zombie.
+                // Retire its last counters below, just like a reaped member.
+                if sample.record.state != ProcessState::Exited {
+                    activity_complete = false;
+                }
                 continue;
             };
             current.insert(identity.clone(), (cpu_time_ns, read_bytes, written_bytes));

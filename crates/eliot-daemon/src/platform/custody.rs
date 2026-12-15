@@ -829,7 +829,7 @@ impl OwnedChild {
     ) -> std::result::Result<Self, AgentSpawnError> {
         let mut command = command;
         let child = spawn_windows_job_child(&mut command, &job)?;
-        Ok(Self::from_job_child(child, job))
+        Ok(Self::from_job_child(child, job, None))
     }
 
     #[cfg(windows)]
@@ -867,18 +867,25 @@ impl OwnedChild {
             let _ = job.terminate();
             return Err(AgentSpawnError::Uncertain(error));
         }
+        // Job observation requires a live root. A check can leave a child
+        // behind and exit before the supervisor gets its first poll.
+        let observer = child.id().and_then(|pid| job.observer(pid).ok());
         resume_child(&job, &child)?;
-        Ok(Self::from_job_child(child, job))
+        Ok(Self::from_job_child(child, job, observer))
     }
 
     #[cfg(windows)]
-    fn from_job_child(child: Child, job: super::windows::Job) -> Self {
+    fn from_job_child(
+        child: Child,
+        job: super::windows::Job,
+        observer: Option<super::windows::ProcessObserver>,
+    ) -> Self {
         Self {
             windows: WindowsChild::Owned {
                 job,
                 child: Box::new(child),
             },
-            observation: std::sync::Mutex::new(None),
+            observation: Mutex::new(observer.map(super::CustodyObserver::new)),
             local_custody: None,
         }
     }
