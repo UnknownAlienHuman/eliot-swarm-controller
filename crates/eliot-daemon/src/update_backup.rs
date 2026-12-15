@@ -951,7 +951,20 @@ fn config_snapshot_hash(root: &Path, id: &str, backup_hash: &str) -> Result<Stri
 
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
-    point.verify_config_backup(root)
+    point.verify_config_backup(root)?;
+    // The updater and the staged daemon both preflight the sealed image.
+    // Opening it writable, even without migrations, would change its hash.
+    // A newer projection can require columns added by the live migration.
+    if point.store.recorded_schema_version()? == Store::SCHEMA_VERSION {
+        check_store_readback(&point.store)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_store_readback(store: &Store) -> Result<()> {
+    store.high_water()?;
+    store.list_agents(None, 1)?;
+    Ok(())
 }
 
 pub fn verify_update_unpublished(
@@ -975,10 +988,7 @@ pub fn check_update_store_copy(path: &Path) -> Result<()> {
     update_backup_path(root, id)?;
     validate_private_file(path)?;
     drop(Store::open(path)?);
-    let migrated = Store::open_read_only(path)?;
-    migrated.high_water()?;
-    migrated.list_agents(None, 1)?;
-    Ok(())
+    check_store_readback(&Store::open_read_only(path)?)
 }
 
 pub(crate) fn require_legacy_journal_backups_drained(root: &Path) -> Result<()> {

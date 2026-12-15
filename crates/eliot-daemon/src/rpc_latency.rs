@@ -1695,16 +1695,6 @@ mod writer {
         }
 
         #[track_caller]
-        pub(crate) fn try_mode_change(
-            &self,
-        ) -> Result<(StoreAdmission<'_>, tokio::sync::RwLockWriteGuard<'_, ()>), TryLockError>
-        {
-            let mode = self.mode_fence.try_write()?;
-            drop(self.writer.try_lock()?);
-            Ok((self.preparation(Location::caller(), None, true), mode))
-        }
-
-        #[track_caller]
         fn acquire(&self) -> impl Future<Output = WriterLease<'_>> {
             let site = Location::caller();
             async move {

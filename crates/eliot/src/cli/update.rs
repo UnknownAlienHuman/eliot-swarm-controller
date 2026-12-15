@@ -319,10 +319,6 @@ async fn run_update(
         .as_ref()
         .map(|(path, hash)| pin_update_release(path, hash))
         .transpose()?;
-    if plan.schema_conversion() {
-        preflight_store(&startup_path, &previous_binary, None).await?;
-    }
-    preflight_store(&startup_path, &launch_binary, None).await?;
     if binary_sha256(&previous_binary).map_err(Failure::for_read)? != previous_hash {
         return Err(Failure::new(2, "previous binary changed during preflight"));
     }
@@ -496,37 +492,28 @@ async fn run_update(
         );
         return Ok(error.exit_code);
     }
-    if !supervised {
-        let verification = async {
-            let _offline = lock_offline(&startup_path).map_err(Failure::for_read)?;
-            if previous.plan.schema_conversion() {
-                preflight_store(&startup_path, previous.binary, Some(backup.id)).await?;
-            } else {
-                verify_update_backup(&startup_path, backup.id).map_err(Failure::for_read)?;
-            }
-            Ok::<_, Failure>(())
-        }
-        .await;
-        if let Err(error) = verification {
-            return Ok(rollback(
-                &startup_path,
-                &previous,
-                &backup,
-                RollbackStore::Current,
-                format!(
-                    "Update deferred because the rollback backup could not be verified. {}",
-                    error.message
-                ),
-                UpdateAgents {
-                    before,
-                    stopped,
-                    mode,
-                    health: None,
-                },
-                json_output,
-            )
-            .await);
-        }
+    if !supervised
+        && let Err(error) = lock_offline(&startup_path)
+            .and_then(|_offline| verify_update_backup(&startup_path, backup.id))
+    {
+        return Ok(rollback(
+            &startup_path,
+            &previous,
+            &backup,
+            RollbackStore::Current,
+            format!(
+                "Update deferred because the rollback backup could not be verified. {}",
+                error.message
+            ),
+            UpdateAgents {
+                before,
+                stopped,
+                mode,
+                health: None,
+            },
+            json_output,
+        )
+        .await);
     }
     let next_release = async {
         #[cfg(target_os = "linux")]
@@ -1836,7 +1823,7 @@ async fn rollback(
         let published_check = if let RollbackStore::Published(current) = store {
             // Keep the published candidate running if the previous release
             // cannot use the current Store. The backup predates admitted writes.
-            preflight_store(path, previous.binary, None).await?;
+            probe_rollback_release(path, previous.binary, None).await?;
             if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
                 return Err(Failure::new(
                     4,
@@ -1862,12 +1849,12 @@ async fn rollback(
         if matches!(store, RollbackStore::Unpublished) {
             verify_update_unpublished(path, previous.daemon, &offline)
                 .map_err(Failure::for_read)?;
-            let backup_check = preflight_store(path, previous.binary, Some(backup.id)).await;
+            let backup_check = probe_rollback_release(path, previous.binary, Some(backup.id)).await;
             let restore_needed = if let Err(error) = backup_check {
                 // The candidate can reject the backup before touching the original Store.
                 // Prove the previous release can still open a copy before restarting it.
                 if !previous.plan.schema_conversion()
-                    || preflight_store(path, previous.binary, None).await.is_err()
+                    || probe_rollback_release(path, previous.binary, None).await.is_err()
                 {
                     return Err(rollback_preflight_failure(
                         ErrorCode::InvalidStore,
@@ -2215,7 +2202,9 @@ fn rollback_journal_failure(error: eliot_core::Error) -> Failure {
     Failure::from_core(error.with_where(location), false)
 }
 
-async fn preflight_store(
+// Only recovery needs to run an older executable's writable migration probe.
+// Its input must be disposable, even when the source is a sealed backup.
+async fn probe_rollback_release(
     root: &Path,
     binary: &Path,
     rollback_backup: Option<&str>,
