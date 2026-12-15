@@ -20,8 +20,9 @@
 - Swarm сам выбирает исполнителя по классу Task (`class` в определении), по ролям `routing` в настройках, без привязки маршрута к поколению.
 - Сложные задачи (`heavy`) — Codex GPT 6.3 Astra (`astra`).
 - Не очень сложные (`default`) — Muse Spark 1.3 Contributor (`muse`), затем Astra.
-- Мелочь (`simple`) — Muse Ember 1.1: сначала через Muse Code (`muse-ember`), затем через OpenRouter (`ember-openrouter`), затем Muse Spark.
-- Субагенты Astra — Ember 1.1.
+- Мелочь (`simple`) — Muse Ember 1.1: сначала по подписке Command Code (`ember`, Codex через OpenCodex), затем через Muse Code (`muse-ember`), затем через OpenRouter (`ember-openrouter`), затем Muse Spark.
+- Субагенты Astra — Ember 1.1 по подписке Command Code.
+- Подписка Command Code даёт и Spark Contributor, и бесплатный Ember; оба проверены 15.12.2026. Маршрута Spark Contributor через Command Code в Swarm пока нет. Сейчас Spark Contributor идёт через Muse Code (`muse`). Маршрут через Command Code добавить вместе с пунктом 3 «Один источник маршрутизации».
 - Luna — только последний запасной маршрут, после всех остальных.
 - При отказе провайдера Task переходит на следующий маршрут (`on_provider_failure = next`).
 - Ревьюер — модель другой семьи (раздел «Роли» в архитектуре).
