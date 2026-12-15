@@ -168,6 +168,9 @@ impl DesktopApp {
                         ArtifactKind::Build
                             | ArtifactKind::DataDir
                             | ArtifactKind::Temp
+                            | ArtifactKind::RuntimeScratch
+                            | ArtifactKind::IntegrationScratch
+                            | ArtifactKind::ReaderScratch
                             | ArtifactKind::Worktree
                             | ArtifactKind::ProjectRegistration
                     );
