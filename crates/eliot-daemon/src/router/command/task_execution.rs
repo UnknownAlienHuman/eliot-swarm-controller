@@ -698,8 +698,8 @@ impl Router {
 
     /// A start that never recorded a process is settled only when nothing can
     /// still run or begin native work for it: no sender remains, the
-    /// Attempt's named Runtime Job does not exist, and the Runtime journal that
-    /// precedes every native send does not exist.
+    /// Attempt's named Runtime Job does not exist, and the start's Runtime
+    /// journal proves that no native work began.
     async fn settle_unspawned_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
         let scope = &intent.scope;
         if self
@@ -719,12 +719,10 @@ impl Router {
                 "Task Runtime Job exists without a recorded process identity",
             ));
         }
-        if crate::update_backup::task_start_has_journal(&self.inner.data_root, scope)? {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task start has Runtime journal evidence without a recorded process identity",
-            ));
-        }
+        self.inner
+            .plugin_host
+            .prove_task_start_unsent(scope)
+            .await?;
         let change = self
             .inner
             .store

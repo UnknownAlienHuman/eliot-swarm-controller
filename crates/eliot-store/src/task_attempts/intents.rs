@@ -693,14 +693,12 @@ impl Store {
                 let recover_start = work == TaskIntentWork::RecoverStart
                     || reason.wait.as_ref().is_some_and(|wait| wait.recover_start);
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
-                let retry_at_ms = now.saturating_add(if kind == "stop" {
-                    Self::TASK_RECHECK_MS
-                } else {
-                    (2_000_i64 << failures.min(4)).min(30_000)
-                });
+                // The same unproven cause waits longer each time; a new fact
+                // (process exit, restart, owner action) wakes the intent.
+                let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
-                    failures: if kind == "stop" { 0 } else { failures.saturating_add(1) },
+                    failures: failures.saturating_add(1),
                     retry_at_ms,
                     recover_start,
                     workspace_base: false,

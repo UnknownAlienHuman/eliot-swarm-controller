@@ -509,6 +509,14 @@ impl Journal {
         .await
     }
 
+    /// Whether the journal holds nothing but its scope binding. The daemon
+    /// creates that binding before it spawns the Runtime, and journals every
+    /// native input and source batch before it happens, so a binding-only
+    /// journal proves that this Runtime did no native work.
+    pub async fn holds_only_binding(&self) -> Result<bool> {
+        self.access(|state| Ok(state.seq == 1)).await
+    }
+
     /// Only used to corroborate a capacity report from the authenticated producer.
     pub async fn near_capacity(&self) -> Result<bool> {
         self.access(|state| {
