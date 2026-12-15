@@ -52,7 +52,7 @@ pub(super) async fn run(
         run_retention(
             store.clone(),
             router.clone(),
-            data_root,
+            data_root.clone(),
             Arc::clone(&policy),
             initial,
             shutdown.clone(),
@@ -61,6 +61,7 @@ pub(super) async fn run(
         run_power_hold(store.clone(), Arc::clone(&policy), shutdown.clone()),
         run_provider_maintenance(
             store,
+            data_root,
             router.clone(),
             Arc::clone(&policy),
             shutdown.clone(),
@@ -323,6 +324,7 @@ async fn run_power_hold(
 
 async fn run_provider_maintenance(
     store: crate::rpc_latency::StoreHandle,
+    data_root: PathBuf,
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
@@ -370,6 +372,16 @@ async fn run_provider_maintenance(
                 };
                 if writer_faulted {
                     continue;
+                }
+                // A slow writer can finish during marker publication. Report
+                // it here without making the watchdog depend on a Store write.
+                if data_root.join(super::WRITER_STALL).exists() {
+                    let mut admission = store.admission().await;
+                    if let Err(error) = super::import_writer_stall(&data_root, &policy, |id, wait, at| {
+                        admission.record_daemon_restart_failure(id, wait, at)
+                    }) {
+                        logging::record(&policy, "daemon.writer_stall_evidence_pending", &[], Some(&error));
+                    }
                 }
                 router.resume_var_writes(recovered);
                 if recovered {
