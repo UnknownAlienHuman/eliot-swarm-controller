@@ -20,33 +20,12 @@ enum Decision<'a> {
     Request(&'a UiPending, Option<&'a OwnerInboxItem>),
     /// An unconfirmed command or turn of the Agent (`owner.inbox`).
     Unknown(&'a OwnerInboxItem),
-    /// The Agent's Goal is blocked (`owner.inbox` `blocked_goal`).
-    Goal(&'a OwnerInboxItem),
 }
 
 /// The `owner.inbox` kinds the decision panel shows besides the open
 /// Agent's own requests: their daemon counts decide whether it reads them.
-const PANEL_KINDS: [OwnerInboxKind; 3] = [
-    OwnerInboxKind::UnknownTurn,
-    OwnerInboxKind::UnknownCommand,
-    OwnerInboxKind::BlockedGoal,
-];
-
-/// A Goal's budget in words: rounds and turns used of their limits, and
-/// its cost when tracked ("2 of 5 rounds · 7 of 20 turns").
-fn goal_budget(goal: &eliot_core::api::GoalView) -> Option<String> {
-    let mut words = Vec::new();
-    if let Some(max) = goal.definition.max_rounds {
-        words.push(format!("{} of {max} rounds", goal.counters.rounds));
-    }
-    if let Some(max) = goal.definition.max_turns {
-        words.push(format!("{} of {max} turns", goal.counters.turns_used));
-    }
-    if goal.cost_status != "untracked" && !goal.cost_status.is_empty() {
-        words.push(goal.cost_status.clone());
-    }
-    (!words.is_empty()).then(|| words.join(" \u{b7} "))
-}
+const PANEL_KINDS: [OwnerInboxKind; 2] =
+    [OwnerInboxKind::UnknownTurn, OwnerInboxKind::UnknownCommand];
 
 /// The hold strip's corrective choices: the menu label, the daemon's
 /// evidence.
@@ -136,21 +115,12 @@ impl DesktopApp {
                 })
                 .map(Decision::Unknown),
         );
-        items.extend(
-            inbox
-                .iter()
-                .filter(|item| {
-                    item.kind == OwnerInboxKind::BlockedGoal
-                        && subject_agent(&item.subject) == Some(agent.as_str())
-                })
-                .map(Decision::Goal),
-        );
         items
     }
 
     /// The daemon's counts of the inbox kinds the panel shows, as last
     /// read with the sidebar (`daemon.sidebar` `owner_inbox`).
-    pub(in crate::ui) fn panel_counts(&self) -> [usize; 3] {
+    pub(in crate::ui) fn panel_counts(&self) -> [usize; 2] {
         PANEL_KINDS.map(|kind| self.inbox.counts.get(&kind).copied().unwrap_or(0))
     }
 
@@ -243,9 +213,7 @@ impl DesktopApp {
         if !self.decision_target_is_current(target)
             || !self.decisions().iter().any(|decision| {
                 let row = match decision {
-                    Decision::Request(_, Some(row))
-                    | Decision::Unknown(row)
-                    | Decision::Goal(row) => row,
+                    Decision::Request(_, Some(row)) | Decision::Unknown(row) => row,
                     Decision::Request(_, None) => return false,
                 };
                 row.kind == item.kind
@@ -778,102 +746,6 @@ impl DesktopApp {
                     ),
                     String::new(),
                     Some(body.into()),
-                    actions,
-                )
-            }
-            // Goal blocked: why, the budget left, the daemon's actions.
-            Decision::Goal(item) => {
-                let reference = OwnerInboxItemRef {
-                    kind: item.kind,
-                    subject: item.subject.clone(),
-                    revision: item.revision.clone(),
-                };
-                let agent = self.selected_agent_id().unwrap_or_default();
-                let goal = self.shown_goal(&agent).flatten();
-                let recommended = item
-                    .recommended
-                    .as_ref()
-                    .map(|choice| choice.choice.clone());
-                let mut choices: Vec<&str> = recommended.iter().map(String::as_str).collect();
-                choices.extend(
-                    item.choices
-                        .iter()
-                        .map(|choice| choice.choice.as_str())
-                        .filter(|choice| Some(*choice) != recommended.as_deref()),
-                );
-                let buttons: Vec<KeyedView> = choices
-                    .into_iter()
-                    .map(|choice| {
-                        let words = format!("{} goal", choice_words(choice));
-                        let primary = Some(choice) == recommended.as_deref();
-                        let button = if primary {
-                            controls::filled()
-                        } else {
-                            controls::outlined_small()
-                        };
-                        KeyedView::new(
-                            choice.to_owned(),
-                            button
-                                .is_enabled(enabled)
-                                .automation_name(words.clone())
-                                .on_click(context.message(Message::Chat(ChatMsg::OwnerDecide(
-                                    reference.clone(),
-                                    if primary {
-                                        "recommended".to_owned()
-                                    } else {
-                                        choice.to_owned()
-                                    },
-                                    words.clone(),
-                                ))))
-                                .content(controls::label(&words)),
-                        )
-                    })
-                    .collect();
-                let mut actions: Vec<KeyedView> = stop
-                    .map(|stop| KeyedView::new("stop", stop))
-                    .into_iter()
-                    .collect();
-                actions.extend([
-                    KeyedView::new("sp", Border::new().grid_column(1)),
-                    KeyedView::new(
-                        "snooze",
-                        Border::new()
-                            .grid_column(2)
-                            .maybe_content(snooze(Some(item), context)),
-                    ),
-                    KeyedView::new(
-                        "choices",
-                        StackPanel::new()
-                            .grid_column(3)
-                            .grid_column_span(2)
-                            .orientation(Orientation::Horizontal)
-                            .spacing(tokens::spacing::SM)
-                            .keyed_children(buttons),
-                    ),
-                ]);
-                let reason = goal
-                    .and_then(|goal| goal.blocked_reason.clone())
-                    .unwrap_or_else(|| eliot_core::reason_words(&item.reason));
-                let budget: Option<View> = goal.and_then(goal_budget).map(|budget| {
-                    controls::secondary(format!("Budget used: {budget}"))
-                        .text_wrapping(TextWrapping::Wrap)
-                        .is_text_selection_enabled(true)
-                        .into()
-                });
-                // The audit cycles that ran before it blocked (A10).
-                let audits = self.goal_audits(item);
-                let body: Option<View> = (budget.is_some() || audits.is_some()).then(|| {
-                    StackPanel::new()
-                        .spacing(tokens::spacing::SM)
-                        .keyed_children(crate::views::slots([budget, audits]))
-                        .into()
-                });
-                (
-                    controls::glyph::GOAL,
-                    format!("Goal blocked \u{b7} {harness}{count}"),
-                    reason,
-                    String::new(),
-                    body,
                     actions,
                 )
             }

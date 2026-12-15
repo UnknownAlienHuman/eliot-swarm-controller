@@ -249,24 +249,7 @@ impl DesktopApp {
             None => place,
         };
         let goal_read = self.shown_goal(agent);
-        // A blocked Goal's audit cycles (A10): the last cycle of its
-        // `owner.inbox` item's history, of the project policy's
-        // `budget.max_audits`.
-        let audit = self
-            .chat
-            .decisions
-            .as_ref()
-            .filter(|(read, _, _)| read.agent == agent && self.decision_target_is_current(read))
-            .and_then(|(_, items, _)| {
-                items.iter().find(|item| {
-                    item.kind == eliot_core::api::OwnerInboxKind::BlockedGoal
-                        && item.subject.split(':').next() == Some(agent)
-                })
-            })
-            .and_then(|item| item.audit_history.as_deref())
-            .and_then(|history| history.iter().map(|entry| entry.cycle).max())
-            .zip(detail.map(|detail| self.settings.max_audits_of(&detail.project)));
-        let goal = goal_read.flatten().and_then(|goal| goal_words(goal, audit));
+        let goal = goal_read.flatten().and_then(goal_words);
         // With no goal set, the first message is the objective (brand book
         // §9.1; `default_goal_objective`, A11), shown on the Goal button.
         let objective = goal_read
@@ -394,19 +377,14 @@ impl DesktopApp {
 }
 
 /// The Goal button's words for a set goal ("Goal · round 2 of 3", "Goal
-/// blocked", "Goal · audit 1 of 2" for a blocked goal with audit cycles:
-/// the last cycle and the policy's limit); none for a cleared goal (the
-/// button then says "Goal").
-fn goal_words(goal: &eliot_core::api::GoalView, audit: Option<(u8, i64)>) -> Option<String> {
+/// blocked"); none for a cleared goal (the button then says "Goal").
+fn goal_words(goal: &eliot_core::api::GoalView) -> Option<String> {
     use eliot_core::api::GoalStatus;
     let rounds = goal.counters.rounds;
     Some(match goal.status {
         GoalStatus::Cleared => return None,
         GoalStatus::Completed => "Goal met".to_owned(),
-        GoalStatus::Blocked => match audit {
-            Some((cycle, max)) => format!("Goal \u{b7} audit {cycle} of {max}"),
-            None => "Goal blocked".to_owned(),
-        },
+        GoalStatus::Blocked => "Goal blocked".to_owned(),
         GoalStatus::Paused => "Goal paused".to_owned(),
         GoalStatus::Active => match goal.definition.max_rounds {
             _ if rounds <= 0 => "Goal \u{b7} active".to_owned(),

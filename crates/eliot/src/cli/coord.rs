@@ -831,17 +831,6 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
                     outln!("  Owner action: {action}");
                 }
             }
-            if let Some(history) = &item.audit_history {
-                for entry in history {
-                    outln!("  Audit cycle {} · auditor {}", entry.cycle, entry.auditor);
-                    if let Some(successor) = &entry.successor {
-                        outln!("    Successor: {successor}");
-                    }
-                    for line in entry.text.lines() {
-                        outln!("    {line}");
-                    }
-                }
-            }
             if let Some(instructions) = &item.instructions {
                 outln!("  Run:");
                 for line in instructions.lines() {

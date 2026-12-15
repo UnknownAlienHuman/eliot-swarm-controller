@@ -25,7 +25,6 @@ impl OwnerInboxItemSink for Vec<OwnerInboxItem> {
 }
 
 pub(crate) const SWITCH_FENCE_NEEDS_OWNER: &str = "switch_checkout_release_needs_owner";
-pub(crate) const REPEATED_FAILURE_REASON: &str = "repeated_failure";
 /// An unknown artifact fences an ended provider probe's deletion. The
 /// startup recovery attempt already establishes the wait, so the inbox
 /// reports it without a second liveness sample.
@@ -166,7 +165,6 @@ pub(super) fn project_into(
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
     project_legacy_restores(connection, now, items, None)?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
-    project_repeated_failures(connection, now, items, None)?;
     if let Some(item) = cleanup_worktrees_item(connection, now)? {
         items.push(item);
     }
@@ -187,13 +185,6 @@ pub(crate) fn project_item(
     {
         let mut items = Vec::new();
         project_legacy_restores(db, now, &mut items, Some(id))?;
-        return Ok(items.pop());
-    }
-    if kind == OwnerInboxKind::Stuck
-        && let Some(cause) = subject.strip_prefix("repeat:")
-    {
-        let mut items = Vec::new();
-        project_repeated_failures(db, now, &mut items, Some(cause))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::Stuck
@@ -261,7 +252,6 @@ pub(crate) fn project_item(
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
         OwnerInboxKind::HarnessAuth => (project_harness_auth, subject),
         OwnerInboxKind::Agent => (project_resume_failures, subject),
-        OwnerInboxKind::BlockedGoal => return Ok(None),
         OwnerInboxKind::Handoff if subject.starts_with("refusal:") => {
             let Some((_, seq)) = subject.rsplit_once(':') else {
                 return Ok(None);
@@ -750,47 +740,6 @@ fn apply_owner_wait(
         item.wait = Some(wait);
     }
     item.blocks_work = true;
-    Ok(())
-}
-
-fn project_repeated_failures(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    cause: Option<&str>,
-) -> eliot_core::Result<()> {
-    let sql = "SELECT r.cause, r.occurrence, r.opened_at, r.message
-         FROM repeat_failure_alerts r LEFT JOIN agents a ON a.id = r.goal_agent
-         WHERE r.expires_at > ?1 AND (r.goal_agent IS NULL OR
-           (a.generation = r.goal_generation AND a.state NOT IN ('stopped','failed','lost')))";
-    let (mut stmt, bindings): (_, &[&dyn ToSql]) = if let Some(cause) = &cause {
-        (
-            db.prepare_cached(&format!("{sql} AND r.cause = ?2"))
-                .map_err(sql_error!())?,
-            &[&now, cause],
-        )
-    } else {
-        (db.prepare_cached(sql).map_err(sql_error!())?, &[&now])
-    };
-    let rows = stmt
-        .query_map(bindings, |row| {
-            let mut alert = item(
-                OwnerInboxKind::Stuck,
-                format!("repeat:{}", row.get::<_, String>(0)?),
-                row.get(1)?,
-                now,
-                row.get(2)?,
-                REPEATED_FAILURE_REASON,
-                None,
-                Vec::new(),
-            );
-            alert.detail = Some(row.get(3)?);
-            Ok(alert)
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        items.push(row.map_err(sql_error!())?);
-    }
     Ok(())
 }
 
@@ -2560,7 +2509,6 @@ pub(super) fn project_harness_auth(
             group: None,
             blocks_work: false,
             outcome_unknown: phase == "unknown",
-            audit_history: None,
         });
     }
     Ok(())
@@ -3515,6 +3463,5 @@ fn item(
         group: None,
         blocks_work: false,
         outcome_unknown: false,
-        audit_history: None,
     }
 }

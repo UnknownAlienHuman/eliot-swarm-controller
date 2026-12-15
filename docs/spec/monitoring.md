@@ -1457,43 +1457,10 @@ An Agent diagnosis can include a historical Goal's last status, pause or block
 reason, generation binding and bounded check observation. If a legacy round
 has no proven outcome, history reports it as unknown. No check is scheduled.
 
-`daemon.status.health` reports active repeat windows and repeated-failure
-inbox items. The inbox count excludes snoozed rows. The in-memory window
-count includes unexpired windows that observed at least one failure or
-refusal, including windows below the alert threshold.
-
-The standard log records `daemon.command_storm` once when an authenticated
-principal/method pair accumulates at least 32 refused submissions in its ten-second
-window. RPC submissions enter these totals after authentication and successful
-decoding. Accepted attempts contribute to the reported attempt and accepted counts.
-Remote connection ids are retained only in a bounded in-memory set for
-deduplication and never written to the log. The record includes numeric
-`connection_count`, exact through 64; a value of 65 with `connections_overflow` set
-means at least 65 distinct connections. One redacted representative rule id may use
-the existing `source` field. Direct internal producers keep their method labels,
-including internal mail and attribution notices, daemon archive, and attention.
-The Router bounds its active repeat windows and pending
-observations to 1024 keys each. It flushes qualifying storm windows on closure or
-maintenance shutdown. Authenticated RPC methods other than
-`command.submit` use the same threshold, grouped by principal, canonical method,
-failure code and operation, validation field when available, and normalized redacted
-cause. Those windows count failures and log `daemon.rpc_storm` with the cause.
-
-The first qualifying repeat opens one current Owner inbox item per cause and commits
-one daemon attention notification in the same transaction. Matching failures refresh
-the occurrence and later qualifying windows update its diagnostic. A snooze holds for
-the entire occurrence. The Store holds at most 1024 causes and keeps existing causes
-when the limit is reached. Dropped causes at any of these limits share one additional
-overflow item, notification, and `daemon.repeat_failure_overflow` log record per
-occurrence. The overflow item clears after one minute without another overflow.
-A cause resolves after a minute without a matching failure
-or 20 seconds without a matching storm refusal. A recurrence must meet the repeat
-threshold to open a new item and notification.
-
-When the Router commits a third rejection of the same command verb for the same
-Agent within one minute, it records `daemon.repeated_command_rejected` and uses
-the same Owner inbox path. Further matching rejections in that window add no
-diagnostics. Each command keeps its own durable outcome and event.
+`daemon.status.health` reports Goals without progress.
+`active_repeat_windows` stays on the wire for older clients and is always
+zero: repeat windows and the repeated-failure inbox items they fed no
+longer exist.
 
 Fleet usage cells (`agent.list`, `swarm ls`, `swarm top`, the desktop's Agents page)
 sum uncached input, cached input and output on the [shared usage basis](core.md).

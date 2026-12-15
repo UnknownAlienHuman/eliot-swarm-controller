@@ -713,11 +713,8 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     );
     if let Some(health) = &response.health {
         outln!(
-            "Health: {} Goals without progress · {} repeated-failure inbox items",
-            health.goals_without_progress,
-            health
-                .repeated_failure_inbox_items
-                .map_or_else(|| "unavailable".to_owned(), |count| count.to_string())
+            "Health: {} Goals without progress",
+            health.goals_without_progress
         );
     }
     match response.command_without_dispatcher.as_ref() {
