@@ -590,9 +590,7 @@ impl Router {
     ) -> Result<()> {
         // Observation already fenced this submission in Store. The worker's
         // refresh arms its deadline even if no further journal write occurs.
-        if matches!(dispatch, TaskDispatch::Result(..))
-            && matches!(&result, Err(error) if error.failure_where.as_deref() == Some("task.done.observe"))
-        {
+        if matches!(dispatch, TaskDispatch::Result(..)) && matches!(result, Ok(false)) {
             return Ok(());
         }
         if let Err(error) = &result
@@ -613,8 +611,20 @@ impl Router {
         // buffered wake (including the worker's own events) from rearming it.
         let key = task.clone();
         let prior = dispatch.clone();
+        let transient = matches!(&result, Err(error) if error.code.is_transient());
         let readback = self
             .read_snapshot(move |store| {
+                // A control journal barrier can race the worker before it
+                // observes or settles done. Keep the submission eligible for
+                // journal progress and its deadline, even without a Task event.
+                if transient
+                    && let TaskDispatch::Result(id, _) = &prior
+                    && store
+                        .next_task_done_submission(&key, now_ms())?
+                        .is_some_and(|submission| submission.scope.op_id == *id)
+                {
+                    return Ok(None);
+                }
                 let current = TaskDispatch::select(store, &key, true, &[], Some(prior.key()))?;
                 (current.as_ref() == Some(&prior))
                     .then(|| store.high_water())
@@ -1009,7 +1019,7 @@ impl Router {
                 .poll_cloud_runtime(&scope, shutdown)
                 .await
                 .map(|_| true),
-            TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await.map(|_| true),
+            TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await,
             TaskDispatch::Analysis(_) => {
                 self.claim_task_analyst(task, shutdown).await.map(|_| true)
             }

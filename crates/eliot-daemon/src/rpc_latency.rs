@@ -372,6 +372,8 @@ mod writer {
         // SQL on a pooled autocommit reader and fence both sides of the read.
         ($s:ident, require_task_workspace_creation, $($arg:ident),*) => { $s.checked_read(|reader| reader.require_task_workspace_creation($($arg),*)) };
         ($s:ident, check_task_turn_dispatch, $($arg:ident),*) => { $s.checked_read(|reader| reader.check_task_turn_dispatch($($arg),*)) };
+        ($s:ident, retained_local_scan_writer, $($arg:ident),*) => { $s.checked_read(|reader| reader.retained_local_scan_writer($($arg),*)) };
+        ($s:ident, local_secret_scan_retry, $($arg:ident),*) => { $s.checked_read(|reader| reader.local_secret_scan_retry($($arg),*)) };
         ($s:ident, recover_accepted_admission, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_admission($($arg),*)) };
         ($s:ident, next_task_export, $($arg:ident),*) => { $s.checked_read(|reader| reader.next_task_export($($arg),*)) };
         ($s:ident, inference_credential_preflight, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_credential_preflight($($arg),*)) };
