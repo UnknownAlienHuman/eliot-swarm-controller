@@ -570,7 +570,18 @@ impl Router {
                 TaskDispatchState::Sending | TaskDispatchState::Unknown
             )
         {
-            return self.settle_unspawned_task_start(intent).await;
+            return match self.settle_unspawned_task_start(intent).await? {
+                UnspawnedStart::Settled => Ok(()),
+                UnspawnedStart::Unprovable(error) => {
+                    self.defer_task_intent(
+                        &intent.scope,
+                        TaskIntentWork::AwaitOwner,
+                        "task.start_unprovable",
+                        &error,
+                    )
+                    .await
+                }
+            };
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
@@ -699,8 +710,12 @@ impl Router {
     /// A start that never recorded a process is settled only when nothing can
     /// still run or begin native work for it: no sender remains, the
     /// Attempt's named Runtime Job does not exist, and the start's Runtime
-    /// journal proves that no native work began.
-    async fn settle_unspawned_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+    /// journal proves that no native work began. A live sender or Job is a
+    /// transient error; missing evidence cannot change by itself.
+    async fn settle_unspawned_task_start(
+        &self,
+        intent: &TaskRuntimeIntent,
+    ) -> Result<UnspawnedStart> {
         let scope = &intent.scope;
         if self
             .inner
@@ -719,10 +734,13 @@ impl Router {
                 "Task Runtime Job exists without a recorded process identity",
             ));
         }
-        self.inner
-            .plugin_host
-            .prove_task_start_unsent(scope)
-            .await?;
+        if let Err(error) = self.inner.plugin_host.prove_task_start_unsent(scope).await {
+            return if error.code == ErrorCode::ProcessCustodyUnproven {
+                Ok(UnspawnedStart::Unprovable(error))
+            } else {
+                Err(error)
+            };
+        }
         let change = self
             .inner
             .store
@@ -735,7 +753,7 @@ impl Router {
             )
             .await?;
         self.publish_locked(&change.events);
-        Ok(())
+        Ok(UnspawnedStart::Settled)
     }
 
     async fn dispatch_task_intent(
@@ -831,10 +849,29 @@ impl Router {
                                 )
                                 .await;
                             }
-                            _ => Error::new(
-                                ErrorCode::ProcessCustodyUnproven,
-                                "Readback of the original Task start has not proved closed custody",
-                            ),
+                            _ => {
+                                let parked = {
+                                    let store = self.inner.store.readers().snapshot()?;
+                                    store.task_runtime_intent(&start)?
+                                }
+                                .is_some_and(|start| start.owner_wait);
+                                let error = Error::new(
+                                    ErrorCode::ProcessCustodyUnproven,
+                                    "Readback of the original Task start has not proved closed custody",
+                                );
+                                if parked {
+                                    // The start waits for the Owner; so does its Stop.
+                                    return self
+                                        .defer_task_intent(
+                                            &intent.scope,
+                                            TaskIntentWork::AwaitOwner,
+                                            "task.stop_unprovable",
+                                            &error,
+                                        )
+                                        .await;
+                                }
+                                error
+                            }
                         }
                     }
                 };
@@ -1389,7 +1426,17 @@ impl Router {
             }
             Ok(None) if intent.process_identity.is_none() => {
                 match self.settle_unspawned_task_start(intent).await {
-                    Ok(()) => return Ok(()),
+                    Ok(UnspawnedStart::Settled) => return Ok(()),
+                    Ok(UnspawnedStart::Unprovable(error)) => {
+                        return self
+                            .defer_task_intent(
+                                scope,
+                                TaskIntentWork::AwaitOwner,
+                                "task.start_unprovable",
+                                &error,
+                            )
+                            .await;
+                    }
                     Err(error) => error,
                 }
             }
@@ -2738,4 +2785,11 @@ impl Drop for TaskStartSender<'_> {
     fn drop(&mut self) {
         self.senders.lock_recover().remove(&self.op_id);
     }
+}
+
+/// The outcome of settling a start that never recorded a process.
+enum UnspawnedStart {
+    Settled,
+    /// No evidence left can prove that the start did no native work.
+    Unprovable(Error),
 }

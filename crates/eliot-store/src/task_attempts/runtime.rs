@@ -10,14 +10,16 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
           SELECT i.scope_json, i.task_id, i.op_id, i.created_at, i.kind, i.state,
                  NOT (i.kind='start' AND i.state='planned') AS control,
-                 COALESCE(CASE WHEN json_valid(i.reason)
+                 CASE WHEN json_valid(i.reason)
+                       AND json_extract(i.reason,'$.wait.owner_wait') = 1 THEN NULL
+                 ELSE COALESCE(CASE WHEN json_valid(i.reason)
                      THEN json_extract(i.reason,'$.wait.retry_at_ms') END, CASE
                     WHEN i.kind='stop' AND i.state IN ('sending','unknown') THEN i.updated_at+2000
                     WHEN i.kind='revision_changed' AND i.state<>'applied'
                       OR i.kind='start' AND i.state IN ('sending','unknown')
                     THEN i.updated_at+1000
                     ELSE i.updated_at
-                 END) AS deadline,
+                 END) END AS deadline,
                  CASE
                     WHEN i.kind='stop' THEN 0
                     WHEN i.state IN ('sending','unknown') THEN 1
@@ -390,6 +392,7 @@ pub(super) fn load_task_runtime_intent_on(
         } else {
             None
         },
+        owner_wait: reason.wait.as_ref().is_some_and(|wait| wait.owner_wait),
         recovery_deferred: reason.wait.is_some_and(|wait| wait.recover_start),
         recovery_start: recovery_start_scope_json
             .as_deref()
