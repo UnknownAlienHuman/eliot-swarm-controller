@@ -501,7 +501,7 @@ Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and 
 
 ### Условия Gate
 
-Виды Gate — закрытый список: claim, accept_review, merge, replace_executor, dependency, analysis_verdict, cleanup, deploy. Добавление вида — правка спецификации и `swarm-dev automata`. Auto и owner проверяют условия своего вида, меняется только источник решения.
+Виды Gate — закрытый список: claim, accept_review, merge, replace_executor, dependency, analysis_verdict, cleanup. Добавление вида — правка спецификации и `swarm-dev automata`. Auto и owner проверяют условия своего вида, меняется только источник решения.
 
 | Вид Gate | Условия непосредственно перед его целевым действием |
 | --- | --- |
@@ -514,9 +514,8 @@ Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and 
 
 An owner-mode dependency edit retains the full proposal at its original mutation id and leaves the committed graph in force until approval. Approval repeats edit admission against the current graph. When publication owns the transition, the approved edit uses the existing deferred edit path and repeats the graph check at settlement. A Task plan or terminal outcome can settle the unapproved proposal without applying it.
 | cleanup | Точный Workspace/archive-ref, подтверждённое отсутствие писателя, retention/cleanup policy и владение путём; Task остаётся done/cancelled |
-| deploy | Зарезервирован до отдельного плагина и квалифицированного контракта; в первой волне переходов нет |
 
-cleanup и deploy не ведут Task через held. Cleanup Gate меняет только разрешение шага Workspace archived → removed; отказ сохраняет archive, unknown сохраняет исходный статус Task и требует сверки Workspace/IntegrationStep. Одобрение cleanup не посылает Task.gate_approved в финальную Task.
+cleanup не ведёт Task через held. Cleanup Gate меняет только разрешение шага Workspace archived → removed; отказ сохраняет archive, unknown сохраняет исходный статус Task и требует сверки Workspace/IntegrationStep. Одобрение cleanup не посылает Task.gate_approved в финальную Task.
 
 Смена workflow. Task при claim записывает `workflow_rev` и `policy_rev`. Начиная с этапа 3 команда edit сначала COMMIT-ит новую config revision и `export_pending` в Store, затем экспортирует в work-truth.git; прямое редактирование export не меняет config. Открытая Task берёт текущие revisions на следующем переходе; открытый/одобренный до sending Gate устаревает при изменении любого snapshot и пересчитывается по новой политике. Полный интерактивный owner inbox/UI остаётся этапом 7.
 

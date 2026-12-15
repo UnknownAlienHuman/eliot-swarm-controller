@@ -1210,7 +1210,6 @@ impl CheckDefinition {
                 | "accept_review"
                 | "merge"
                 | "cleanup"
-                | "deploy"
                 | "analysis_verdict"
                 | "dependency"
         ) || self.artifact != "subject.commit"
@@ -1353,8 +1352,15 @@ pub struct GateDefinition {
     pub merge: String,
     #[serde(default = "auto")]
     pub cleanup: String,
-    #[serde(default = "owner")]
-    pub deploy: String,
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "deploy",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_deploy: (),
     #[serde(default = "auto")]
     pub analysis_verdict: String,
     #[serde(default = "auto")]
@@ -1372,9 +1378,6 @@ pub struct GateDefinition {
 fn auto() -> String {
     "auto".into()
 }
-fn owner() -> String {
-    "owner".into()
-}
 impl Default for GateDefinition {
     fn default() -> Self {
         Self {
@@ -1383,7 +1386,7 @@ impl Default for GateDefinition {
             accept_review: auto(),
             merge: auto(),
             cleanup: auto(),
-            deploy: owner(),
+            legacy_deploy: (),
             analysis_verdict: auto(),
             dependency: auto(),
             legacy_budget_extend: (),
@@ -1398,7 +1401,6 @@ impl GateDefinition {
             &self.accept_review,
             &self.merge,
             &self.cleanup,
-            &self.deploy,
             &self.analysis_verdict,
             &self.dependency,
         ] {

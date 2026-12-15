@@ -161,7 +161,6 @@ replace_executor = "auto"      # замена исполнителя
 accept_review = "auto"         # принять вердикт ревью
 merge = "auto"                 # push main
 cleanup = "auto"               # удаление веток и worktree
-deploy = "owner"
 analysis_verdict = "auto"      # вердикт разбора
 dependency = "auto"            # отказ зависимости: auto — задача ждёт dep_resolved без запроса владельца; owner — Gate владельцу
 

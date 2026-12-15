@@ -279,7 +279,7 @@ Open alongside earlier stages.
 
 **Зависимости.** The Task controller, publication journal and Workspace cleanup from Stages 3–5 are the starting point. Stage 6 dependencies are per item. The Fluent design system governs desktop behavior.
 
-**На реальной машине.** Qualify Windows Fluent focus, keyboard input, decision, cancellation and reconnect with real operations. Capture Gate, Workspace, Runtime and origin receipts across restart and lost replies. Deploy stays reserved for its plugin.
+**На реальной машине.** Qualify Windows Fluent focus, keyboard input, decision, cancellation and reconnect with real operations. Capture Gate, Workspace, Runtime and origin receipts across restart and lost replies.
 
 ## Этап 8. Хуки
 
