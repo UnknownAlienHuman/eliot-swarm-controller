@@ -391,23 +391,19 @@ impl Store {
                 ));
             }
             let mut events = Vec::new();
-            let retained: Option<Option<String>> =
-                db!(tx.query_row(
-                "SELECT data -> '$.still_queued' FROM events WHERE agent=?1 AND generation=?2
-                   AND kind='command.interrupt_acknowledged' AND source='daemon'
-                   AND json_extract(data,'$.command_id')=?3
-                   AND json_extract(data,'$.turn_id')=?4 ORDER BY seq LIMIT 1",
-                params![agent, generation, id, turn_id],
-                |row| row.get(0),
-            ).optional());
-            let still_queued = if let Some(retained) = retained {
-                retained.as_deref().map(decode_json).transpose()?
+            let retained: Option<String> = db!(tx.query_row(
+                "SELECT interrupt_ack FROM commands WHERE id=?1",
+                [id],
+                |row| row.get(0)
+            ));
+            let still_queued = if let Some(ack) = retained {
+                decode_json(&ack)?.get("still_queued").cloned()
             } else {
                 let mut data = json!({"command_id":id, "turn_id":turn_id});
                 if let Some(still_queued) = still_queued {
                     data["still_queued"] = still_queued.clone();
                 }
-                events.push(insert_daemon_command_event(
+                let ack = insert_daemon_command_event(
                     &tx,
                     now,
                     "command.interrupt_acknowledged",
@@ -415,8 +411,11 @@ impl Store {
                     Some(generation),
                     id,
                     data,
-                )?);
-                still_queued.cloned()
+                )?;
+                retain_interrupt_ack_tx(&tx, id, &ack.data)?;
+                let queued = ack.data.get("still_queued").cloned();
+                events.push(ack);
+                queued
             };
             if let Some(outcome) = interrupt_ack_terminal_on(&tx, agent, generation, turn_id)? {
                 let event =
@@ -453,19 +452,13 @@ fn interrupt_ack_terminal_on(
     }
 
     // Owner attribution can relabel a native terminal or record an Owner
-    // assertion. Only the native evidence settles a concurrent interrupt.
-    if turn.native_status.as_deref() == Some("interrupted") {
-        return Ok(Some(TurnOutcome::Interrupted));
-    }
-    let native: bool = db!(tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM events WHERE agent=?1 AND generation=?2
-           AND json_extract(data,'$.turn_id')=?3 AND json_extract(data,'$.outcome')='interrupted'
-           AND ((kind='turn.completed' AND source='stream' AND native_id IS NOT NULL)
-                OR (kind='turn.resolved' AND source='daemon'
-                    AND json_extract(data,'$.resolution_source')='native')))",
-        params![agent, generation, turn_id],
-        |row| row.get(0),
-    ));
+    // assertion. Only the former has independent native evidence.
+    let native = turn.native_status.as_deref() == Some("interrupted")
+        || db!(tx.query_row(
+            "SELECT native_interrupted FROM turns WHERE agent=?1 AND generation=?2 AND turn_id=?3",
+            params![agent, generation, turn_id],
+            |row| row.get::<_, bool>(0),
+        ));
     Ok(native.then_some(TurnOutcome::Interrupted))
 }
 
@@ -504,14 +497,10 @@ pub(super) fn settle_acknowledged_interrupts_tx(
     now: i64,
 ) -> Result<Vec<PendingCommandEvent>> {
     let mut statement = db!(tx.prepare_cached(
-        "SELECT c.id, ack.data -> '$.still_queued' FROM commands c
-         JOIN events ack ON ack.seq = (SELECT e.seq FROM events e
-           WHERE e.agent=c.target AND e.generation=c.generation
-             AND e.kind='command.interrupt_acknowledged' AND e.source='daemon'
-             AND json_extract(e.data,'$.command_id')=c.id
-             AND json_extract(e.data,'$.turn_id')=c.turn_id ORDER BY e.seq LIMIT 1)
+        "SELECT c.id, c.interrupt_ack -> '$.still_queued' FROM commands c
          WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
-           AND c.state IN ('dispatched','unknown')
+           AND c.state IN ('dispatched','unknown') AND c.interrupt_ack IS NOT NULL
+           AND json_extract(c.interrupt_ack,'$.turn_id')=c.turn_id
          ORDER BY c.rowid"
     ));
     let rows = db!(

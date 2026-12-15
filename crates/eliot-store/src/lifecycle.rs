@@ -2323,7 +2323,7 @@ pub(super) fn stop_agent_tx(
     db!(source_state::close_stopped_sources(
         tx, now, agent_num, generation
     ));
-    events.push(insert_daemon_event_for_command(
+    let stopped = insert_daemon_event_for_command(
         tx,
         command_id,
         DaemonEventInput::new(
@@ -2334,7 +2334,14 @@ pub(super) fn stop_agent_tx(
             Some(generation),
             json!({"agent_id": agent.id, "command_id": command_id}),
         ),
-    )?);
+    )?;
+    db!(record_command_stop_seq(
+        tx,
+        agent_num,
+        generation,
+        stopped.seq
+    ));
+    events.push(stopped);
     super::native_children::end_native_children_with_parent_tx(
         tx,
         Some((agent_num, generation)),

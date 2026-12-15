@@ -33,14 +33,9 @@ pub(crate) fn blocker_text_on(
 ) -> Result<Option<String>> {
     Ok(db!(conn
         .query_row(
-            "SELECT json_extract(e.data,'$.detail') FROM tasks t JOIN events e
-           ON json_extract(e.data,'$.scope.task')=t.id
-         WHERE t.id=?1 AND e.kind='task.stop' AND e.source='daemon'
-           AND json_extract(e.data,'$.scope.gen')=t.gen
-           AND (t.status='running' OR json_extract(e.data,'$.scope.rev')=t.rev)
-           AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id
-           AND json_extract(e.data,'$.reason')=?2
-         ORDER BY e.seq DESC LIMIT 1",
+            "SELECT b.detail FROM tasks t JOIN task_blockers b ON b.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND b.reason=?2 AND b.task_id=t.id AND b.gen=t.gen
+               AND (t.status='running' OR b.rev=t.rev)",
             params![task, reason],
             |row| row.get(0),
         )

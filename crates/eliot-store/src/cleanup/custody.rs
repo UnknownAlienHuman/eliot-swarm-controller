@@ -616,7 +616,7 @@ impl Store {
             "SELECT MAX(ts) FROM (
                 SELECT updated_at AS ts FROM source_state WHERE agent=?1 AND generation=?2 AND state='closed'
                 UNION ALL SELECT proven_at FROM owned_exits WHERE agent=?1 AND generation=?2
-                UNION ALL SELECT ts FROM events WHERE agent=?1 AND generation=?2 AND kind='capacity.released'
+                UNION ALL SELECT released_at FROM generation_releases WHERE agent=?1 AND generation=?2
              )",
             params![parse_agent_id(&agent.id)?, artifact.generation], |row| row.get(0),
         ).map_err(sql_error!())?;

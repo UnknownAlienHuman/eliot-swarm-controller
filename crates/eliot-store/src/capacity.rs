@@ -208,26 +208,11 @@ fn restart_resume_base_eligibility() -> String {
     AND a.harness IN (SELECT value FROM json_each(?3))
     AND TRIM(COALESCE(a.native_scope, '')) <> ''
     AND TRIM(COALESCE(a.native_ref, '')) <> ''
-    AND (EXISTS (
-        SELECT 1 FROM events custody_event INDEXED BY events_generation_custody
-        WHERE custody_event.agent = a.id
-          AND custody_event.generation = a.generation
-          AND custody_event.kind = 'capacity.released'
-          AND json_extract(custody_event.data, '$.reason') IN (
-              'restart_custody_closed', 'owned_control_exit', 'owned_exit_os_closed'
-          )
-          AND json_extract(custody_event.data, '$.orphan_possible') = 0
-    ) OR (
-        {windows_owned_exit}
-        AND EXISTS (SELECT 1 FROM owned_exits owned
-                    WHERE owned.agent = a.id AND owned.generation = a.generation)
-        AND NOT EXISTS (
-            SELECT 1 FROM events released INDEXED BY events_generation_custody
-            WHERE released.agent = a.id AND released.generation = a.generation
-              AND released.kind = 'capacity.released'
-        )
-    )
-    )
+    AND COALESCE((SELECT exact FROM generation_releases
+                  WHERE agent=a.id AND generation=a.generation),
+                 {windows_owned_exit} AND EXISTS (
+                     SELECT 1 FROM owned_exits owned
+                     WHERE owned.agent=a.id AND owned.generation=a.generation))
     AND NOT EXISTS (
         SELECT 1 FROM commands c
         WHERE c.target = a.id AND c.generation = a.generation
@@ -238,12 +223,7 @@ fn restart_resume_base_eligibility() -> String {
                OR (c.verb = 'stop' AND c.state = 'cancelled'
                    AND json_extract(c.outcome, '$.reason') = 'generation_lost'))
     )
-    AND NOT EXISTS (
-        SELECT 1 FROM events stopped
-        WHERE stopped.agent = a.id AND stopped.generation = a.generation
-          AND stopped.kind = 'agent.stopped' AND stopped.seq > restart.seq
-          AND json_type(stopped.data, '$.command_id') = 'text'
-    )
+    AND a.command_stop_seq <= restart.seq
     AND NOT EXISTS (
         SELECT 1 FROM turns t
         WHERE t.agent = a.id AND t.generation = a.generation
@@ -1813,7 +1793,7 @@ pub(super) fn generation_release_event_tx(
         .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
         .routing_account;
     data["account_id"] = json!(account);
-    insert_daemon_event(
+    let event = insert_daemon_event(
         tx,
         now,
         "capacity.released",
@@ -1821,7 +1801,25 @@ pub(super) fn generation_release_event_tx(
         Some(agent),
         Some(generation),
         data,
-    )
+    )?;
+    // A later degraded observation cannot revoke a proven exit. Only restart
+    // reconciliation can substitute for the native publisher's drain receipt.
+    let reason = event.data["reason"].as_str();
+    let exact = event.data["orphan_possible"] == false
+        && matches!(
+            reason,
+            Some("restart_custody_closed" | "owned_control_exit" | "owned_exit_os_closed")
+        );
+    let restart = (exact && reason == Some("restart_custody_closed")).then_some(event.seq);
+    db!(tx.execute(
+        "INSERT INTO generation_releases(agent,generation,released_at,exact,restart_seq)
+         VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(agent,generation) DO UPDATE SET
+           released_at=max(released_at,excluded.released_at),exact=exact OR excluded.exact,
+           restart_seq=coalesce(excluded.restart_seq,restart_seq)",
+        params![agent, generation, now, exact, restart],
+    ));
+    Ok(event)
 }
 
 /// Transfer an old generation's slot to an already-admitted resume, or release
@@ -2182,11 +2180,8 @@ pub(super) fn exact_restart_custody_receipt_on(
 ) -> Result<Option<i64>> {
     connection
         .query_row(
-            "SELECT seq FROM events INDEXED BY events_generation_custody
-             WHERE agent=?1 AND generation=?2 AND kind='capacity.released' AND source='daemon'
-               AND json_extract(data,'$.reason')='restart_custody_closed'
-               AND json_extract(data,'$.orphan_possible')=0
-             ORDER BY seq DESC LIMIT 1",
+            "SELECT restart_seq FROM generation_releases
+             WHERE agent=?1 AND generation=?2 AND restart_seq IS NOT NULL",
             params![agent, generation],
             |row| row.get(0),
         )

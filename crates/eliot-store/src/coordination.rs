@@ -433,21 +433,14 @@ pub(super) fn sync_owner_wait_tx(
     Ok(())
 }
 
-const EXACT_RUNTIME_RELEASE: &str = "kind='capacity.released' AND source='daemon'
-    AND json_extract(data,'$.reason') IN (
-        'restart_custody_closed','owned_control_exit','owned_exit_os_closed')
-    AND json_extract(data,'$.orphan_possible')=0";
-
 pub(super) fn runtime_adoption_custody_released(
     tx: &Transaction<'_>,
     agent: i64,
     generation: i64,
 ) -> Result<bool> {
     tx.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM events
-            WHERE agent=?1 AND generation=?2 AND {EXACT_RUNTIME_RELEASE})"
-        ),
+        "SELECT EXISTS(SELECT 1 FROM generation_releases
+                       WHERE agent=?1 AND generation=?2 AND exact)",
         params![agent, generation],
         |row| row.get(0),
     )
@@ -457,14 +450,12 @@ pub(super) fn runtime_adoption_custody_released(
 /// Close notices left open despite an exact release of their Runtime custody.
 pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
     db!(tx.execute(
-        &format!(
-            "UPDATE messages SET owner_wait_closed_at=?1
+        "UPDATE messages SET owner_wait_closed_at=?1
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND thread IN (
-             SELECT 'runtime-adoption:agent:a' || agent || ':' || generation FROM events
-             WHERE {EXACT_RUNTIME_RELEASE}
-           )"
-        ),
+             SELECT 'runtime-adoption:agent:a' || agent || ':' || generation
+             FROM generation_releases WHERE exact
+           )",
         [now],
     ));
     Ok(())

@@ -887,6 +887,14 @@ pub(crate) fn update_command_state(
     provider_holds::command_terminal_tx(tx, id, previous, state, now)
 }
 
+pub(crate) fn retain_interrupt_ack_tx(tx: &Transaction<'_>, id: &str, ack: &Value) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE commands SET interrupt_ack=?2 WHERE id=?1 AND interrupt_ack IS NULL",
+        params![id, encode_json(ack)?],
+    ));
+    Ok(())
+}
+
 fn encode_command_outcome(outcome: Option<&Value>) -> Result<Option<String>> {
     let policy = core::SecretPolicy::default();
     outcome

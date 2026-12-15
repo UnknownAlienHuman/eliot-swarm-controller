@@ -542,8 +542,16 @@ fn task_projects_on(
     if method == TASK_GATE_DECIDE
         && let (Some(task), Some(gate)) = (task, payload["gate_id"].as_str())
     {
-        for dependency in dependency_gate_depends_tx(tx, task, gate)? {
-            projects.push(lookup(&dependency)?);
+        // The admission keeps the proposed dependencies even after settlement
+        // replaces the pending receipt. Recheck their projects on exact replay.
+        let mut dependencies = db!(tx.prepare_cached(
+            "SELECT d.value FROM task_admissions a, json_each(a.gate_depends) d
+             WHERE a.id=?1 AND a.task_id=?2 AND a.method='task.edit'"
+        ));
+        for dependency in
+            db!(dependencies.query_map(params![gate, task], |r| r.get::<_, String>(0)))
+        {
+            projects.push(lookup(&db!(dependency))?);
         }
     }
     Ok((projects, definition["review"] == Value::Bool(false)))
@@ -555,26 +563,6 @@ fn task_project_on(conn: &Connection, task: &str) -> Result<Option<String>> {
             row.get(0)
         })
         .optional()))
-}
-
-/// Dependencies proposed by Dependency Gate `gate` of `task`. The retained
-/// `task.dependency_proposed` Event keeps them after the decision.
-fn dependency_gate_depends_tx(tx: &Transaction<'_>, task: &str, gate: &str) -> Result<Vec<String>> {
-    let raw: Option<String> = db!(tx
-        .query_row(
-            "SELECT json_extract(data,'$.subject.depends') FROM events
-             WHERE kind='task.dependency_proposed' AND json_extract(data,'$.id')=?1
-               AND json_extract(data,'$.task_id')=?2
-             ORDER BY seq DESC LIMIT 1",
-            params![gate, task],
-            |row| row.get(0),
-        )
-        .optional())
-    .flatten();
-    raw.as_deref()
-        .map(decode)
-        .transpose()
-        .map(Option::unwrap_or_default)
 }
 
 fn remote_scope_denial(reason: &'static str) -> Error {

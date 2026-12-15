@@ -22,6 +22,10 @@
 
 One writable Store connection serializes business transactions. A single transaction owner holds it until the transaction settles.
 
+Store records controller evidence in the transaction that appends its history. Task waits read the latest blocker per Attempt and reason. A running executor can carry a repeated blocker across an edit, while a held Task shows only its current revision. Dependency authorization uses the original edit admission even after settlement. Manager planning reads child terminal receipts and scoped review and gate rejections from Task rows.
+
+Runtime custody uses a release per Agent generation. A degraded release excludes the legacy Windows fallback. Only an exact restart release can substitute for proof that the native stream drained. A later Stop command fences restart. An interrupt keeps its first ACK on the command and independent native interruption evidence on the turn, so Owner attribution cannot fabricate a native terminal. The upgrade backfills retained evidence once from history (`crates/eliot-store/migrations/controller_facts.sql:1`). Check migration and readback with `swarm --operator-check-store` on a private update copy.
+
 Read-only open checks the highest recorded migration before serving queries. It accepts older initialized schemas within the supported range and reports upgrade or restore guidance for incompatible schemas.
 
 Логически Task и Attempt принадлежат task controller, ProjectAssignment — project API, Runtime и Hold — harness supervisor, CheckRun — check runner, IntegrationStep — интегратору, Workspace — workspace. Контроллер передаёт типизированное изменение владельцу таблицы. Межсущностный переход выполняется одной транзакцией через методы владельцев; прямого SQL из демона и вызова соседнего контроллера нет. Task-specific проверки применяются к TaskAttempt; обычный chat сохраняет существующие Agent command semantics.

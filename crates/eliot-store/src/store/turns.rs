@@ -299,6 +299,19 @@ pub(crate) fn mark_running_native_child_turn_unknown(
     )
 }
 
+pub(crate) fn record_native_interruption(
+    tx: &Transaction<'_>,
+    agent: Option<i64>,
+    generation: Option<i64>,
+    turn: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE turns SET native_interrupted=1 WHERE agent=?1 AND generation=?2 AND turn_id=?3",
+        params![agent, generation, turn],
+    ));
+    Ok(())
+}
+
 pub(crate) fn complete_owner_interrupted_turn(
     c: &Connection,
     agent: i64,

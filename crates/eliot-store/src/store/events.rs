@@ -280,6 +280,7 @@ pub(crate) fn insert_task_event(
     let mut input = DaemonEventInput::new(ts, kind, family, None, None, data);
     input.cause = trigger_checkpoints::task_event_cause(tx, task)?;
     let event = insert_daemon_event_input(tx, input)?;
+    crate::tasks::record_manager_evidence_tx(tx, kind, event.seq, &event.data)?;
     // Both refusal DTOs lack a Task field. Keep their wire shape and bind
     // their producer in the same column used for scoped runtime events.
     if kind == "task.claim_blocked" {
@@ -573,6 +574,22 @@ pub(crate) fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> 
         "execute INSERT INTO events"
     );
     let seq = tx.last_insert_rowid();
+    if matches!(event.kind, "turn.completed" | "turn.resolved")
+        && event.data["outcome"] == "interrupted"
+        && ((event.kind == "turn.completed"
+            && event.source == "stream"
+            && event.native_id.is_some())
+            || (event.kind == "turn.resolved"
+                && event.source == "daemon"
+                && event.data["resolution_source"] == "native"))
+    {
+        record_native_interruption(
+            tx,
+            event.agent,
+            event.generation,
+            event.data["turn_id"].as_str(),
+        )?;
+    }
     if event.kind == "session.usage"
         && let (Some(agent), Some(generation)) = (event.agent, event.generation)
     {

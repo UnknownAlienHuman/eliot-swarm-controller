@@ -1242,6 +1242,24 @@ pub(super) fn settle_observed_report_tx(
         stop_data["action"] = json!("analysis");
     }
     let stop = insert_task_event(tx, now, "task.stop", &scope.task, stop_data)?;
+    if let Some(reason) = stop.data["reason"]
+        .as_str()
+        .filter(|r| TaskBlocker::is_hold(r))
+    {
+        db!(tx.execute(
+            "INSERT INTO task_blockers(task_id,gen,attempt_id,reason,rev,detail)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(attempt_id,reason) DO UPDATE SET rev=excluded.rev,detail=excluded.detail",
+            params![
+                scope.task,
+                scope.r#gen,
+                scope.attempt_id,
+                reason,
+                scope.rev,
+                stop.data["detail"].as_str()
+            ],
+        ));
+    }
     let mut events = vec![stop];
     events.extend(persist_task_result_transition_tx(tx, &transition, now)?);
     if analysis {
