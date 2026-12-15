@@ -56,7 +56,6 @@ impl TaskBlocker {
 pub enum TaskResultTransition {
     Change,
     NoChange,
-    MissingChange,
     MissingReport,
     Report,
     ReportOwnerGate,
@@ -93,7 +92,7 @@ impl TaskResultTransition {
                 state.held_reason = Some(blocker.reason().to_owned());
                 RESULT_BLOCKED
             }
-            Self::MissingChange | Self::MissingReport => {
+            Self::MissingReport => {
                 state.false_done = state.false_done.saturating_add(1);
                 if state.false_done < 2 {
                     RESULT_MISSING
@@ -107,7 +106,7 @@ impl TaskResultTransition {
             state.false_done = 0;
         }
         let reason = match self {
-            Self::MissingChange | Self::MissingReport => "false_done",
+            Self::MissingReport => "false_done",
             _ => "task_result",
         };
         let attempt = current_attempt_mut(state, scope)?;

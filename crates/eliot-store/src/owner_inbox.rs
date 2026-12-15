@@ -565,6 +565,13 @@ fn project_task_scoped_waits(
          )
          WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
            AND (?1 IS NULL OR m.thread=?1)
+           -- The current Stop already projects the live cause and deadline
+           -- on its Task. Keep the custody notice for detached Attempts.
+           AND NOT (m.thread GLOB 'task-custody:*' AND EXISTS (
+               SELECT 1 FROM tasks current JOIN task_runtime_intents i
+                 ON i.task_id=current.id AND i.gen=current.gen AND i.attempt_id=current.current_attempt_id
+               WHERE current.id=c.task_id AND i.attempt_id=c.attempt_id AND i.kind='stop'
+                 AND i.state IN ('sending','unknown')))
            AND COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id) IS NOT NULL
            AND (?2 IS NULL OR COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id)=?2)
          LIMIT CASE WHEN ?2 IS NULL THEN -1 ELSE 32 END",
@@ -3281,6 +3288,33 @@ fn project_task_owner_wait(
         (wait, delivery, row.changed_at_ms)
     };
 
+    // The retained notice is deduplicated by reason. Read the deadline
+    // from the live Step, even when another observation has the same cause.
+    if (row.status == TaskStatus::Integrating || wait.reason == "integration_unknown")
+        && let Some((due, outcome)) = db
+            .query_row(
+                &format!(
+                    "SELECT deadline,outcome FROM ({}) WHERE task_id=?1 ORDER BY deadline LIMIT 1",
+                    crate::Store::publication_deadlines()
+                ),
+                [&row.task_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?
+    {
+        wait.next_at_ms = Some(due);
+        if outcome.as_deref() == Some("lease_lost") {
+            wait.next_step = "The branch lease was rejected again. Swarm will read the branch tip before attempting a new push.".into();
+        }
+    }
+    if kind.as_deref() == Some("stop")
+        && row.state_wait.is_some()
+        && row.cloud_orphan_delivery_id.is_none()
+    {
+        wait.next_at_ms = row.retry_at_ms;
+        wait.next_step = format!("{} {}", row.next_step, wait.next_step);
+    }
     let mut choices = Vec::new();
     let mut inspect_args = json!({"task_id": row.task_id});
     if matches!(

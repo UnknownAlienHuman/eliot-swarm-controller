@@ -12,6 +12,7 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
                  NOT (i.kind='start' AND i.state='planned') AS control,
                  COALESCE(CASE WHEN json_valid(i.reason)
                      THEN json_extract(i.reason,'$.wait.retry_at_ms') END, CASE
+                    WHEN i.kind='stop' AND i.state IN ('sending','unknown') THEN i.updated_at+2000
                     WHEN i.kind='revision_changed' AND i.state<>'applied'
                       OR i.kind='start' AND i.state IN ('sending','unknown')
                     THEN i.updated_at+1000

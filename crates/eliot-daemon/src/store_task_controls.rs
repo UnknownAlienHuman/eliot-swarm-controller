@@ -115,8 +115,31 @@ impl StoreLock {
             record_owner_ack();
         }
         context.bus.publish(&change.events);
-        durability?;
-        Ok(change.value)
+        // SQLite has committed the pause. Enrich only the reply, including
+        // on replay. Neither journal lag nor a missing proof undoes admission.
+        let mut response = change.value;
+        if response.pending {
+            response.next_step = Some("Swarm will finish reconciliation before applying the pause. Check task.get section detail for the outcome.".into());
+        } else if response.held_reason.as_deref() == Some("blocked:owner_stop") {
+            match self.read(|store| store.task_current_stop(&response.task_id)) {
+                Ok(Some(stop)) => {
+                    response.stop_status = Some(stop.status);
+                    if stop.proof_at_ms.is_none() {
+                        response.next_step = Some(
+                            "Check task.get section detail for Stop proof before resuming.".into(),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    response.next_step = Some("Stop status is unavailable. Check task.get section detail for custody proof before resuming.".into());
+                }
+            }
+        }
+        if durability.is_err() {
+            response.next_step = Some("Swarm will retry the pending control journal write. Check task.get section detail for Stop proof before resuming.".into());
+        }
+        Ok(response)
     }
 
     pub(crate) async fn commit_task_resume(

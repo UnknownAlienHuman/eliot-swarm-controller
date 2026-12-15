@@ -20,6 +20,11 @@ pub(crate) const PENDING_TASK_DONE: &str = "
 
 pub(crate) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
 
+// Older stores can retain multiple submissions above done_seq. A deferred
+// newest submission fences its predecessors, never a newer submission.
+pub(crate) const TASK_DONE_DUE: &str = "CASE WHEN json_extract(t.counters,'$.done_wait.seq')>=e.seq
+    THEN json_extract(t.counters,'$.done_wait.due') ELSE e.ts END";
+
 impl Store {
     pub fn task_result(&self, task: &str) -> Result<Option<TaskResult>> {
         self.ensure_committed_reads()?;

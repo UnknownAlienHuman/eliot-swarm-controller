@@ -698,10 +698,14 @@ impl Store {
                 let recover_start = work == TaskIntentWork::RecoverStart
                     || reason.wait.as_ref().is_some_and(|wait| wait.recover_start);
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
-                let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
+                let retry_at_ms = now.saturating_add(if kind == "stop" {
+                    Self::TASK_RECHECK_MS
+                } else {
+                    (2_000_i64 << failures.min(4)).min(30_000)
+                });
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
-                    failures: failures.saturating_add(1),
+                    failures: if kind == "stop" { 0 } else { failures.saturating_add(1) },
                     retry_at_ms,
                     recover_start,
                     workspace_base: false,
@@ -724,7 +728,7 @@ impl Store {
                     "UPDATE task_runtime_intents SET reason=?2,updated_at=?3 WHERE op_id=?1",
                     params![scope.op_id, encode_runtime_json(&reason)?, now],
                 ));
-                if work == TaskIntentWork::RecoverStart || (work == TaskIntentWork::Readback && kind == "stop") {
+                if work == TaskIntentWork::RecoverStart || kind == "stop" {
                     if super::super::coordination::owner_wait_delivery_on(tx, &task_custody_wait_thread(scope))?.is_some() {
                         return Ok(events);
                     }

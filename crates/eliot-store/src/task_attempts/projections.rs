@@ -106,7 +106,7 @@ pub(crate) fn owner_inbox_task_waits(
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           SELECT ri.op_id FROM task_runtime_intents ri
           WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=attempt.attempt_id AND (
-            (ri.state='unknown' AND NOT (
+            (ri.kind='stop' AND ri.state='sending') OR (ri.state='unknown' AND NOT (
               ri.kind='stop' AND attempt.status='stopped'
               AND EXISTS (
                 SELECT 1 FROM task_remote_runtimes rr
@@ -126,7 +126,7 @@ pub(crate) fn owner_inbox_task_waits(
                          THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
                      ))
           )
-          ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
+          ORDER BY ri.kind='stop' DESC,ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
           AND (i.op_id IS NOT NULL OR cloud_orphan.delivery_id IS NOT NULL OR t.status='held'
                OR pending.seq IS NOT NULL OR (t.status='running' AND h.task_probe_op IS NOT NULL)
@@ -209,6 +209,7 @@ pub(crate) fn owner_inbox_task_waits(
                 let wait = TaskIntentReason::read(intent_reason)?.wait;
                 let unresolved_custody = dispatch_state.as_deref() == Some("unknown");
                 let waiting_on_runtime = intent_id.is_some();
+                let stopping = intent_kind.as_deref() == Some("stop");
                 Ok(TaskOwnerWaitRow {
                     task_id,
                     project_id,
@@ -219,6 +220,7 @@ pub(crate) fn owner_inbox_task_waits(
                         .as_ref()
                         .map_or_else(Vec::new, |value| value.blocking_ids.clone()),
                     retry_at_ms: wait.as_ref().map(|wait| wait.retry_at_ms)
+                        .or_else(|| stopping.then(|| changed_at_ms.saturating_add(Store::TASK_RECHECK_MS)))
                         .or_else(|| blocker.as_ref().and_then(|value| value.retry_at_ms)),
                     detail: wait.map(|wait| wait.detail)
                         .or_else(|| blocker.as_ref().and_then(|value| value.detail.clone())),
@@ -229,7 +231,9 @@ pub(crate) fn owner_inbox_task_waits(
                     changed_at_ms: transition
                         .as_ref()
                         .map_or(changed_at_ms, |value| value.changed_at_ms),
-                    next_step: if unresolved_custody {
+                    next_step: if stopping {
+                        "Swarm will recheck the original Runtime for proof that it stopped.".to_owned()
+                    } else if unresolved_custody {
                         "Swarm will recheck the original Runtime and exact turn, including retained native history when available. The Workspace and account slot stay reserved until custody closes."
                             .to_owned()
                     } else if waiting_on_runtime {

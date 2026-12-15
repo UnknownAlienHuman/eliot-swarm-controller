@@ -897,6 +897,25 @@ pub(crate) fn supersede_pending_done_tx(
     .map(Some)
 }
 
+impl Store {
+    /// An observation can race a new submission, a pause or a replacement.
+    /// Only the original, still dispatchable submission owns this wait.
+    pub fn defer_task_done(&mut self, task: &str, seq: i64, detail: &str, now: i64) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                &format!(
+                    "UPDATE tasks SET counters=json_set(counters,'$.done_wait',
+                    json_object('seq',?2,'detail',?3,'due',?4))
+                    WHERE id=?1 AND EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
+                        AND t.id=?1 AND e.seq=?2)"
+                ),
+                params![task, seq, detail, now.saturating_add(Self::TASK_RECHECK_MS)],
+            ));
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn settle_task_submission_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
@@ -904,8 +923,8 @@ pub(crate) fn settle_task_submission_tx(
     result: Option<&eliot_core::api::TaskResult>,
 ) -> Result<()> {
     let changed = db!(tx.execute(
-        "UPDATE tasks SET done_seq=?4,result=?5,counters=CASE WHEN ?5 IS NOT NULL THEN
-             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0,'$.cant',0) ELSE counters END
+        "UPDATE tasks SET done_seq=?4,result=?5,counters=json_remove(CASE WHEN ?5 IS NOT NULL THEN
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0,'$.cant',0) ELSE counters END,'$.done_wait')
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,

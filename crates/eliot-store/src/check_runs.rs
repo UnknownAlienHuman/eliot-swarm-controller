@@ -7,9 +7,9 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    InfraRetryKind, PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, bind_task_secret_scan_tx,
-    record_report_gate_tx, record_task_queue_ticket_tx, replace_task_check_result_tx,
-    settle_task_submission_tx, task_infra_retry_on, task_summary,
+    InfraRetryKind, PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
+    bind_task_secret_scan_tx, record_report_gate_tx, record_task_queue_ticket_tx,
+    replace_task_check_result_tx, settle_task_submission_tx, task_infra_retry_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -419,8 +419,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?1");
         let sql = format!(
-            "SELECT t.id {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
-             UNION SELECT t.id {READY_CHECK}
+            "SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
              UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
              UNION SELECT r.task_id {LOCAL_SCAN_WRITER}
@@ -441,7 +440,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?2");
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1
+            "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
@@ -469,7 +468,7 @@ impl Store {
                UNION ALL SELECT rr.op_id,'remote_import:'||rr.state_class,2,rr.next_poll_at_ms {remote} AND t.id=?1
                UNION ALL SELECT r.id,'superseded_check_writer:'||r.check_id,3,r.started_at {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
                UNION ALL SELECT json_extract(e.data,'$.scope.op_id'),'done_submission:'||e.seq,4,-e.seq
-                 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1
+                 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2
                UNION ALL SELECT json_extract(t.result,'$.scope.op_id'),'ready_check',5,0 {READY_CHECK} AND t.id=?1
              ) ORDER BY priority,sort,op_id LIMIT 1"
         );
@@ -857,9 +856,13 @@ impl Store {
         .transpose()
     }
 
-    pub fn next_task_done_submission(&self, task: &str) -> Result<Option<TaskDoneSubmission>> {
+    pub fn next_task_done_submission(
+        &self,
+        task: &str,
+        now: i64,
+    ) -> Result<Option<TaskDoneSubmission>> {
         self.ensure_committed_reads()?;
-        read_submission(&self.connection, task)
+        read_submission(&self.connection, task, now)
     }
 
     /// Read the Workspace for an already frozen result using its check base.
@@ -897,7 +900,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let scope = &submission.scope;
-            let Some(current) = read_submission(tx, &scope.task)? else {
+            let Some(current) = read_submission(tx, &scope.task, now)? else {
                 return Ok(Vec::new());
             };
             if current.scope != *scope || current.seq != submission.seq || current.request != submission.request {
@@ -972,7 +975,14 @@ impl Store {
                     (transition, event_kind, detail)
                 }
                 TaskDoneObservation::MissingChange(detail) if task.kind == TaskKind::Change => {
-                    (TaskResultTransition::MissingChange, "task.false_done", Some(detail))
+                    // A legacy submission or a checkout moved after admission.
+                    // Consume only this submission. The executor keeps its turn.
+                    settle_task_submission_tx(tx, scope, submission.seq, None)?;
+                    let mut events = vec![insert_task_event(tx, now, "task.result_rejected", &scope.task,
+                        json!({"scope":scope,"submission_seq":submission.seq,"detail":detail,
+                            "code":ErrorCode::Invalid.as_str()}))?];
+                    events.extend(crate::task_attempts::settle_unreported_turn_tx(tx, scope, now)?);
+                    return Ok(events);
                 }
                 TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
                     (TaskResultTransition::MissingReport, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
@@ -1787,12 +1797,15 @@ pub(crate) fn task_scope_workspace_on(
     Ok(preparation)
 }
 
-fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmission>> {
+fn read_submission(conn: &Connection, task: &str, now: i64) -> Result<Option<TaskDoneSubmission>> {
     let sql = format!(
-        "SELECT e.seq,e.data {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 ORDER BY e.seq DESC LIMIT 1"
+        "SELECT e.seq,e.data {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2 ORDER BY e.seq DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = db!(conn
-        .query_row(&sql, [task], |row| Ok((row.get(0)?, row.get(1)?)),)
+        .query_row(&sql, params![task, now], |row| Ok((
+            row.get(0)?,
+            row.get(1)?
+        )),)
         .optional());
     row.map(|(seq, raw)| {
         #[derive(serde::Deserialize)]

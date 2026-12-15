@@ -278,12 +278,12 @@ impl Store {
             && transition.state.status == TaskStatus::Running
         {
             let continuation = park.then(|| {
-                    let detail = if scope.op_id.starts_with(detector::MISSING_SUBMISSION_STOP) {
-                        "Your last turn ended without a Task result. Continue the Task and submit task.done when the result is ready, or report the blocker."
-                    } else if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                    let detail = if !scope.op_id.starts_with(detector::MISSING_SUBMISSION_STOP)
+                        && task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report
+                    {
                         super::super::check_runs::MISSING_REPORT_DETAIL
                     } else {
-                        "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
+                        "Your last turn ended without a Task result. Continue the Task and submit task.done when the result is ready, or report the blocker."
                     };
                     task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
                 }).transpose()?;

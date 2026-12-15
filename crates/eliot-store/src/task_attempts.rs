@@ -47,8 +47,8 @@ pub use claim::{TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome};
 use claim_admission::*;
 pub use corrections::TaskCorrectionReadback;
 pub(super) use corrections::settle_task_input_corrections;
-pub(super) use detector::record_task_turn_observation_tx;
 pub use detector::{TaskDetectorSteer, TaskStopCallback, TaskStopDecision, TaskTurnCapture};
+pub(super) use detector::{record_task_turn_observation_tx, settle_unreported_turn_tx};
 pub use dispatch::TaskRevisionOutcome;
 pub(crate) use edits::{
     decide_dependency_gate_tx, decide_verdict_gate_tx, task_held_resume_on, verdict_task_gate_on,

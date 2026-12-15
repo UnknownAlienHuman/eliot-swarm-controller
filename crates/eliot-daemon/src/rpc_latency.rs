@@ -468,7 +468,7 @@ mod writer {
             matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
             native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
             next_task_control(after: i64) -> Result<Option<(i64, String, String)>>;
-            next_task_done_submission(task: &str) -> Result<Option<TaskDoneSubmission>>;
+            next_task_done_submission(task: &str, now: i64) -> Result<Option<TaskDoneSubmission>>;
             next_task_export(after: &str, retry_blocked: bool) -> Result<TaskExportReadiness>;
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
@@ -994,7 +994,7 @@ mod writer {
             submit_harness_upgrade_stop(agent: &Agent, qualification: &eliot_core::api::RouteQualificationBinding, now: i64) -> Result<Option<Admission>>;
             submit_manager_worktree_cleanup(principal: &str, apply_id: &str, artifact_id: &str, request: &SubmitCommand, now: i64) -> Result<Admission>;
             submit_restart_resume(request: SubmitCommand, continuation_brief: bool, now: i64) -> Result<Admission>;
-            submit_task_fact(scope: &CommandScope, credential_digest: &str, kind: TaskFactKind, request: &TaskFactRequest, now: i64) -> Result<Change<TaskFactReceipt>>;
+            submit_task_fact(scope: &CommandScope, credential_digest: &str, kind: TaskFactKind, request: &TaskFactRequest, committed_diff: Result<()>, now: i64) -> Result<Change<TaskFactReceipt>>;
             submit_task_verdict(scope: &CommandScope, credential_digest: &str, request: &TaskVerdictRequest, now: i64) -> Result<Change<TaskMutationResponse>>;
             submit_with_context(principal: &str, request: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<Admission>;
             supersede_stale_task_checks(task: &str, now: i64) -> Result<()>;
@@ -1115,6 +1115,7 @@ mod writer {
             defer_provider_probe(expected: &ProviderHold; reason: &str) -> Vec<eliot_core::Event>;
             defer_remote_task_import(binding: &TaskRemoteImportBinding, error: Option<ErrorCode>;) -> Vec<Event>;
             defer_task_cleanup(id: &str, reason: &str;) -> Vec<Event>;
+            defer_task_done(task: &str, seq: i64, detail: &str;) -> ();
             defer_task_runtime_intent(scope: &CommandScope, work: TaskIntentWork, detail: &str;) -> Vec<Event>;
             dispatch_interrupt_stop(interrupt_id: &str, runtime_unavailable: bool;) -> Option<Change<(Agent, Command)>>;
             edit_routes(request: &RoutesEditRequest;) -> Change<RoutesGetResponse>;

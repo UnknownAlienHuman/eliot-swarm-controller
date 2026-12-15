@@ -1065,8 +1065,8 @@ lifecycle_rules! {
         REMOTE_IMPORT_UNAVAILABLE: [Running, Held] "cloud_import" ["import_unavailable"] => Some(TaskStatus::Held), "infra:cloud_import";
         REMOTE_IMPORT_SECRET_FOUND: [Running, Held] "cloud_import" ["import_secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
-        RESULT_MISSING: [Running] "result_change" ["false_done_below_limit"] => None;
-        RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
+        RESULT_MISSING: [Running] "result_report" ["false_done_below_limit"] => None;
+        RESULT_MISSING_ANALYSIS: [Running] "result_report" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
         RESULT_REPORT_GATE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Held), "gate:accept_review";
         RESULT_REJECTED: [Running] "result_rejected" ["permanent_observation_error"] => Some(TaskStatus::Held), "infra";

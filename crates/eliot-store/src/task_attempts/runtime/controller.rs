@@ -1,5 +1,6 @@
 //! Committed Task controller wake projections.
 use super::*;
+use crate::tasks::{PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE};
 use std::collections::HashSet;
 
 /// One projection, never authority to write. The selected Store operation
@@ -18,6 +19,8 @@ pub enum TaskControllerAction {
 }
 
 impl Store {
+    pub const TASK_RECHECK_MS: i64 = 2_000;
+
     pub fn prepare_task_dispatch_wait(
         task: &str,
         rows: &[(&str, &str)],
@@ -426,7 +429,7 @@ impl Store {
         in_flight: &std::collections::HashMap<String, bool>,
         task: Option<&str>,
         suppressed: &[(String, &str, String)],
-    ) -> Result<Vec<(String, i64)>> {
+    ) -> Result<Vec<(Option<String>, i64)>> {
         self.ensure_committed_reads()?;
         // Use equality (rather than an optional OR) so SQLite seeks the Task
         // before joining its latest receipt and expanding the blocker array.
@@ -463,7 +466,10 @@ impl Store {
                       JOIN provider_holds h ON h.scope=ids.value
                       WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
                         AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
-                     UNION ALL SELECT task_id,deadline FROM dispatch WHERE
+                    UNION ALL SELECT t.id,{TASK_DONE_DUE} {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} {claim_filter}
+                       AND t.id NOT IN (SELECT key FROM json_each(?2))
+                       AND (t.id,json_extract(e.data,'$.scope.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
+                    UNION ALL SELECT task_id,deadline FROM dispatch WHERE
                        (control OR task_id NOT IN (SELECT key FROM json_each(?2)))
                        AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='runtime')
                     UNION ALL SELECT task_id,deadline FROM infra_probes WHERE closed AND deadline IS NOT NULL
@@ -483,7 +489,9 @@ impl Store {
                 )
                 SELECT task_id,MIN(deadline) AS due_at FROM deadlines
                 {key_filter}
-                GROUP BY task_id", detector::task_detector_steer_dispatch_sql())
+                GROUP BY task_id
+                UNION ALL SELECT NULL,MIN(deadline) FROM ({}) {key_filter} HAVING COUNT(*)>0",
+                detector::task_detector_steer_dispatch_sql(), Self::publication_deadlines())
         ).map_err(sql_error!())?;
         let mut rows = statement
             .query(params![

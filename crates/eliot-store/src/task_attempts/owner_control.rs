@@ -605,6 +605,8 @@ fn outcome(
         status: state.status,
         held_reason: state.held_reason,
         pending,
+        stop_status: None,
+        next_step: None,
     };
     Ok(TaskAdmissionOutcome {
         receipt: admission_response(&response)?,

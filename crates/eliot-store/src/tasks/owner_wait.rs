@@ -70,6 +70,20 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if reason == "done_pending" {
+        if let Some((due, detail)) = db!(conn.query_row(
+            &format!("SELECT {TASK_DONE_DUE},CASE WHEN json_extract(t.counters,'$.done_wait.seq')=e.seq
+                       THEN json_extract(t.counters,'$.done_wait.detail') END
+                       {PENDING_TASK_DONE} AND t.id=?1 ORDER BY e.seq DESC LIMIT 1"),
+            [task], |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?))
+        ).optional()) {
+            wait.next_at_ms = Some(due);
+            if let Some(detail) = detail {
+                wait.next_step = format!("{detail}\n\n{}", wait.next_step);
+            }
+        }
+        return Ok(wait);
+    }
     if reason == "blocked:owner_stop"
         && db!(conn.query_row(
             &format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)"),

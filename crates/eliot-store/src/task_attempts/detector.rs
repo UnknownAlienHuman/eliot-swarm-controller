@@ -863,11 +863,12 @@ pub(crate) fn record_task_turn_observation_tx(
             let last_stop_snapshot = previous_stop_snapshot(tx, scope, event.seq)?;
             counters.observe_stop_progress(last_stop_snapshot.as_ref(), snapshot);
         }
-        // A successful turn has its own report decision. Never race its
-        // submission or request with a second, no-progress steer.
+        // A terminal successful or failed turn has its own report decision.
+        // Never race its submission or request with a no-progress steer.
         if previous == snapshot
             && snapshot.is_some()
             && (event.data["outcome"] == "success"
+                || event.data["outcome"] == "failure"
                 || turn_blocker_on(tx, scope, &runtime.op_id, turn_id, event.seq)?.is_some())
         {
             None
@@ -898,7 +899,9 @@ pub(crate) fn record_task_turn_observation_tx(
     if eligible && snapshot.is_some() {
         super::super::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
     }
-    if event.data["current"] == true && event.data["outcome"] == "success" {
+    if event.data["current"] == true
+        && matches!(event.data["outcome"].as_str(), Some("success" | "failure"))
+    {
         return settle_observed_report_tx(tx, scope, turn_id, now);
     }
     let Some(action) = action else {
@@ -942,14 +945,9 @@ fn observation_digest(
     }))
 }
 
-/// Capture the acknowledged turn even when its native start event is delayed.
 /// During a steer the custody row can still name the preceding turn.
-pub(super) fn bind_blocker_turn(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    data: &mut Value,
-) -> Result<()> {
-    let turn: Option<String> = db!(tx
+fn acknowledged_turn(tx: &Transaction<'_>, scope: &CommandScope) -> Result<Option<String>> {
+    Ok(db!(tx
         .query_row(
             "SELECT turn_id FROM task_attempt_custody c WHERE attempt_id=?1
            AND turn_start_state='applied' AND turn_id IS NOT NULL
@@ -958,8 +956,31 @@ pub(super) fn bind_blocker_turn(
             [&scope.attempt_id],
             |row| row.get(0),
         )
-        .optional());
-    if let Some(turn) = turn
+        .optional()))
+}
+
+/// A terminal may have arrived while an older submission fenced its decision.
+pub(crate) fn settle_unreported_turn_tx(
+    tx: &Transaction<'_>,
+    submission: &CommandScope,
+    now: i64,
+) -> Result<Vec<Event>> {
+    if let Some(runtime) = task_source_runtime_on(tx, submission)?
+        && let Some(scope) = current_input_scope_on(tx, &runtime)?
+        && let Some(turn) = acknowledged_turn(tx, &scope)?
+    {
+        return settle_observed_report_tx(tx, &scope, &turn, now);
+    }
+    Ok(Vec::new())
+}
+
+/// Capture the acknowledged turn even when its native start event is delayed.
+pub(super) fn bind_blocker_turn(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    data: &mut Value,
+) -> Result<()> {
+    if let Some(turn) = acknowledged_turn(tx, scope)?
         && let Some(runtime) = task_source_runtime_on(tx, scope)?
     {
         data["runtime_id"] = json!(runtime.op_id);
@@ -1114,7 +1135,7 @@ pub(super) fn settle_observed_report_tx(
          WHERE o.attempt_id=?1 AND o.native_turn_id=?3
            AND (o.runtime_id=?2 OR (?5 AND c.native_ref IS NOT NULL AND c.native_scope IS NOT NULL))
            AND o.rev=?4 AND e.kind='turn.completed' AND e.source='runtime' AND e.family='turn'
-           AND e.current=1 AND json_extract(e.data,'$.outcome')='success'
+           AND e.current=1 AND json_extract(e.data,'$.outcome') IN ('success','failure')
            AND c.turn_id=?3 AND c.turn_start_state='applied' AND c.stop_proof_json IS NULL
            AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=?1
              AND s.state IN ('planned','sending','unknown'))

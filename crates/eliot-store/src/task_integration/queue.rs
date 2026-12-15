@@ -28,6 +28,19 @@ macro_rules! publication_queue_heads {
 }
 
 impl Store {
+    // These wake the repository dispatcher, never a Task Runtime. A suspended
+    // gate can only re-enter the slot through activate_approved_merge_gate.
+    pub(crate) fn publication_deadlines() -> String {
+        format!(
+            "SELECT task_id,outcome,updated_at+CASE WHEN outcome='remote_unreadable' AND state<>'unknown'
+                 THEN {ORIGIN_RECOVERY_BACKOFF_MS} ELSE {} END AS deadline
+             FROM integration_steps WHERE kind<>'cleanup'
+               AND (state IN ('sending','unknown')
+                 OR (state='planned' AND outcome IN ('gate_wait','lease_lost')))",
+            Self::TASK_RECHECK_MS
+        )
+    }
+
     // Requalify legacy, unlabelled preflight failures once. Both discovery and
     // readmission require the exact failed local Step, never a pending sender.
     const CHANGED_VERDICTS: &str = "SELECT t.id,t.held_reason,p.repo_common_dir FROM tasks t
@@ -92,28 +105,36 @@ impl Store {
             "{}, work AS (
                  SELECT common_dir,id AS operation_id,NULL AS project_id,task_id,
                    CASE WHEN outcome='remote_unreadable' AND state<>'unknown' THEN updated_at+?1
+                        WHEN state='planned' AND outcome='lease_lost' THEN updated_at+?2
                         WHEN kind='push_main' AND state='planned' THEN (
                           SELECT MIN(MAX(json_extract(c.ci_receipt,'$.next_probe_at')),
                                      MIN(json_extract(c.ci_receipt,'$.deadline_at')))
                           FROM check_runs c WHERE c.task_id=s.task_id AND c.rev=s.rev AND c.gen=s.gen
                             AND c.status='queued' AND c.ci_receipt IS NOT NULL
                             AND json_extract(c.ci_receipt,'$.subject.step_id')=s.id)
-                   END AS due
+                   END AS due, state IN ('sending','unknown') AS readback,
+                   kind='push_main' AND state='planned' AND outcome IS 'gate_wait' AS parked
                  FROM integration_steps s
                  WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
-                   AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
                  UNION ALL
-                 SELECT common_dir,task_id,project_id,task_id,NULL FROM queued_publications
+                 SELECT common_dir,task_id,project_id,task_id,NULL,0,0 FROM queued_publications
              )
-             SELECT common_dir,operation_id,w.project_id,due,t.updated_at FROM work w
+             SELECT common_dir,operation_id,w.project_id,due,t.updated_at,readback,parked FROM work w
              LEFT JOIN tasks t ON t.id=w.task_id
              ORDER BY common_dir,operation_id",
             publication_queue_heads!("")
         )));
-        let mut rows = db!(statement.query([ORIGIN_RECOVERY_BACKOFF_MS]));
+        let mut rows = db!(statement.query([ORIGIN_RECOVERY_BACKOFF_MS, Self::TASK_RECHECK_MS]));
         let mut ready = Vec::new();
         let mut next = None;
         while let Some(row) = db!(rows.next()) {
+            // Refresh policy and approval on the next pass without admitting
+            // the suspended Step into an occupied repository slot.
+            if db!(row.get(6)) {
+                let at = now.saturating_add(Self::TASK_RECHECK_MS);
+                next = Some(next.map_or(at, |prior: i64| prior.min(at)));
+                continue;
+            }
             let id: String = db!(row.get(1));
             let due: Option<i64> = db!(row.get(3));
             let changed: Option<i64> = db!(row.get(4));
@@ -123,7 +144,11 @@ impl Store {
             let at = match last {
                 Some(at) if changed.is_some_and(|updated| updated > at) => None,
                 Some(at) if due.is_none_or(|due| due <= at) => {
-                    Some(at.saturating_add(ORIGIN_RECOVERY_BACKOFF_MS))
+                    Some(at.saturating_add(if db!(row.get(5)) {
+                        Self::TASK_RECHECK_MS
+                    } else {
+                        ORIGIN_RECOVERY_BACKOFF_MS
+                    }))
                 }
                 _ => due,
             };

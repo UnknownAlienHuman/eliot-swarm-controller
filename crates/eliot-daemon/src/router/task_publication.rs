@@ -13,14 +13,10 @@ use eliot_store::{
     TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork, TaskPushAdmission,
     TaskPushTarget,
 };
-use std::{
-    collections::{BTreeMap, HashMap},
-    time::Duration,
-};
+use std::collections::{BTreeMap, HashMap};
 use tokio::{
     sync::{broadcast, watch},
     task::JoinSet,
-    time::Instant,
 };
 use ulid::Ulid;
 
@@ -192,8 +188,17 @@ impl Router {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut workers = PublicationWorkers::new();
-        let mut deadline = None;
+        let deadline = &self.inner.publication_deadline;
         let mut retry = None;
+        // The Task controller owns the timer. Keep an earlier CI or review
+        // wake when a repository repair fails during discovery.
+        let schedule_retry = |retry: &mut Option<i64>| {
+            let now = now_ms();
+            let at = *retry.get_or_insert_with(|| now.saturating_add(30_000));
+            deadline.send_modify(|due| {
+                *due = Some(due.filter(|old| *old > now).map_or(at, |old| old.min(at)));
+            });
+        };
         let mut running: HashMap<String, PublicationSlot> = HashMap::new();
         let mut events = self.inner.bus.subscribe();
         let mut events_open = true;
@@ -203,19 +208,7 @@ impl Router {
         wake.notify_one();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         while !*shutdown.borrow() {
-            // Only the dispatcher owns publication time. Keep the absolute
-            // deadline across event bursts. No timer is armed while idle.
-            let next = deadline.into_iter().chain(retry).min();
             tokio::select! {
-                () = async {
-                    if let Some(at) = next {
-                        tokio::time::sleep_until(at).await;
-                    }
-                }, if next.is_some() => {
-                    deadline = None;
-                    retry = None;
-                    wake.notify_one();
-                }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
@@ -226,7 +219,7 @@ impl Router {
                         Error::new(ErrorCode::WorkerPanicked, "Task publication worker exited")
                     })?;
                     if failed {
-                        retry.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
+                        schedule_retry(&mut retry);
                     }
                     let Some(slot) = running.get_mut(&repository) else {
                         continue;
@@ -262,7 +255,7 @@ impl Router {
                         }
                         Err(error) => {
                             self.publication_error(&repository, error);
-                            retry.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
+                            schedule_retry(&mut retry);
                         }
                         // An eventless remote or CI wait may have a new deadline.
                         Ok(None) if readback => wake.notify_one(),
@@ -294,6 +287,7 @@ impl Router {
                 },
                 // Notify retains a single follow-up while the snapshot is in flight.
                 () = wake.notified(), if discovery.is_empty() => {
+                    retry = retry.filter(|at| *at > now_ms());
                     let router = self.clone();
                     let observed = std::mem::take(&mut completed);
                     discovery.spawn(async move { router.discover_publication(observed).await });
@@ -306,14 +300,11 @@ impl Router {
                         Ok(found) => found,
                         Err(error) => {
                             self.publication_error("discovery", error);
-                            retry.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
+                            schedule_retry(&mut retry);
                             continue;
                         }
                     };
-                    deadline = due.map(|at| {
-                        let delay = at.saturating_sub(now_ms()).max(0).unsigned_abs();
-                        Instant::now() + Duration::from_millis(delay)
-                    });
+                    deadline.send_replace(due.into_iter().chain(retry).min());
                     for item in work {
                         if publication_stopping(&shutdown) {
                             break;
@@ -863,7 +854,7 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationExit> {
         let mut scan = PublicationScan::default();
-        // Only forward, same-publication phase edges stay in this worker.
+        // Only forward phases and a first confirmed lease loss stay in this worker.
         // A new check or rebuilt head returns to the scheduler.
         while !publication_stopping(&shutdown) {
             let progress = match self
@@ -933,7 +924,9 @@ impl Router {
                         IntegrationPhase::BranchPlanned
                             | IntegrationPhase::BranchSending
                             | IntegrationPhase::BranchUnknown,
-                        IntegrationPhase::PrPlanned | IntegrationPhase::PushPlanned
+                        IntegrationPhase::BranchPlanned
+                            | IntegrationPhase::PrPlanned
+                            | IntegrationPhase::PushPlanned
                     ) | (
                         IntegrationPhase::PrPlanned
                             | IntegrationPhase::PrSending

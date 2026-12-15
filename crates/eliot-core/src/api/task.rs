@@ -564,6 +564,11 @@ pub struct TaskControlResponse {
     pub held_reason: Option<String>,
     /// True while an admitted control awaits integration or secret scan settlement.
     pub pending: bool,
+    /// Live Stop readback, independent of the retained admission receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_status: Option<TaskStopStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 fn validate_task_control_request(id: &str, task_id: &str, expected_rev: i64) -> Result<()> {

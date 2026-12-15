@@ -811,17 +811,20 @@ fn settle_forge(
             ));
         }
     };
-    let retry = if matches!(name, "not_sent" | "lease_lost") {
+    let first_rejection = if matches!(name, "not_sent" | "lease_lost") {
         !db!(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE id<>?1 AND task_id=?2 AND kind=?3
-             AND input=?4 AND new_oid=?5 AND state='failed' AND outcome=?6)",
+             AND input=?4 AND new_oid=?5 AND state='failed' AND outcome=?6
+             AND (?6<>'lease_lost' OR (transport=?7 AND json_extract(admissions,'$.forge.old_oid')
+                 IS (SELECT json_extract(admissions,'$.forge.old_oid') FROM integration_steps WHERE id=?1))))",
             params![
                 step.id,
                 task,
                 kind,
                 encode_json(&step.candidate)?,
                 outgoing_on(step)?,
-                name
+                name,
+                encode_json(&step.transport)?
             ],
             |r| r.get::<_, bool>(0),
         ))
@@ -867,8 +870,8 @@ fn settle_forge(
     let mut successor = None;
     if integration_control_pending(tx, task)? {
         events.extend(finish_cancelled_preparation(tx, step, now)?);
-    } else if name == "published" || retry {
-        let next = if retry {
+    } else if name == "published" || first_rejection || name == "lease_lost" {
+        let next = if name != "published" {
             kind
         } else {
             match publication_policy(tx, step) {
@@ -927,14 +930,19 @@ fn settle_forge(
             step.new_oid.as_deref(),
             now,
         )?;
-        // Only a confirmed effect with closed sender custody makes the next
-        // stage immediately eligible. A retry stays on the existing backoff.
-        if !retry
+        // Re-read a moved lease immediately once. The same rejection leaves
+        // a fresh planned Step for the controller, with no infrastructure hold.
+        if (name == "published" || (name == "lease_lost" && first_rejection))
             && !step.sender_armed
             && step.sender_process.is_none()
             && (kind != "pr" || step.pr_sender_leased || adopting)
         {
-            successor = Some(next_id);
+            successor = Some(next_id.clone());
+        }
+        if name == "lease_lost" && !first_rejection {
+            // A new operation id bypasses the dispatcher's completed-id cache.
+            // Persist the delay so a wake or restart cannot race the retry.
+            refresh_forge_tx(tx, params![next_id, name, now])?;
         }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
     } else {

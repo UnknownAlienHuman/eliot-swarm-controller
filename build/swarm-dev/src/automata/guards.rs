@@ -555,7 +555,7 @@ fn numeric_required(
     const TWO: &[(&str, i128)] = &[("<", 2), (">=", 2)];
     const THREE: &[(&str, i128)] = &[("<", 3), (">=", 3)];
     match pair {
-        ("running", "result_change") | ("checking", "checks_red") => &[("false_done", TWO)],
+        ("running", "result_report") | ("checking", "checks_red") => &[("false_done", TWO)],
         ("checking", "check_infra") => &[("CheckRun.error_retries", TWO)],
         ("review", "review_reject") => &[("review_rejects", THREE)],
         ("running", "no_progress") => &[
@@ -648,8 +648,10 @@ pub(super) fn check_pair(
         }
     }
     pending_partition(pair, &normalized, &specs, problems);
+    let report = name == "Task" && pair == ("running", "result_report");
     let review: Vec<_> = normalized
         .iter()
+        .filter(|guard| !report || !guard.starts_with("Missing report content"))
         .map(|guard| {
             re!(r"(?i)\breview\s*=\s*(true|false)\b")
                 .captures(guard)
@@ -672,19 +674,14 @@ pub(super) fn check_pair(
     }
     let has = |term| normalized.iter().any(|guard| guard.contains(term));
     match pair {
-        ("running", "result_change")
-            if normalized
-                .iter()
-                .filter(|guard| guard.contains("есть новый коммит"))
-                .count()
-                != 1
-                || normalized
-                    .iter()
-                    .filter(|guard| guard.contains("нового коммита нет"))
-                    .count()
-                    != 2 =>
+        ("running", "result_change") if normalized.len() != 1 || !has("есть новый коммит") => {
+            problems.push("result_change требует единственную ветвь с новым коммитом".into())
+        }
+        ("running", "result_report")
+            if normalized.len() != 4 || review.len() != 2 || review.iter().any(Option::is_none) =>
         {
-            problems.push("дыра или overlap ветви нового коммита: running + result_change".into())
+            problems
+                .push("result_report требует две ветви пустого отчёта и две ветви review".into())
         }
         ("running", "blocked") => {
             if !has("blocked reason не cant") && !has("blocked reason != cant") {

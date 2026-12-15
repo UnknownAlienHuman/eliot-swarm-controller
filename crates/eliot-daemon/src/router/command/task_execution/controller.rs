@@ -19,6 +19,7 @@ const WORKTREE_READERS: usize = 4;
 struct TaskQueue {
     // A rebuild covers earlier dependency events, never exact Task or parent wakes.
     shared_through: i64,
+    publication_at: Option<i64>,
     ready: HashSet<String>,
     deferred: HashSet<String>,
     // A wake during reconciliation needs one more pass after it finishes.
@@ -149,6 +150,10 @@ impl TaskQueue {
     fn wake(&mut self, key: &str) {
         self.deferred.remove(key);
         self.ready.insert(key.to_owned());
+    }
+
+    fn arm_publication(&mut self, at: i64) {
+        self.publication_at = Some(self.publication_at.map_or(at, |old| old.min(at)));
     }
 
     async fn next_task_wake(
@@ -297,7 +302,11 @@ impl Router {
     ) -> Result<()> {
         let mut events = bus.subscribe();
         let mut journal = self.inner.store.task_control_journal.progress.subscribe();
-        let mut queue = TaskQueue::default();
+        let mut publication = self.inner.publication_deadline.subscribe();
+        let mut queue = TaskQueue {
+            publication_at: *publication.borrow_and_update(),
+            ..TaskQueue::default()
+        };
         let mut recoveries = JoinSet::new();
         let (paths, mut changed) = broadcast::channel::<Option<PathBuf>>(256);
         self.recover_task_starts(&mut queue, &mut recoveries)
@@ -411,8 +420,14 @@ impl Router {
                     now_ms().saturating_add(i64::try_from(left.as_millis()).unwrap_or(i64::MAX))
                 })
                 .min();
+            // A repository wake cannot disarm a Task's own stop or result.
+            if queue.publication_at.is_some_and(|at| at <= now_ms()) {
+                self.inner.publication_wake.notify_one();
+                queue.publication_at = None;
+            }
             let next = next
                 .into_iter()
+                .chain(queue.publication_at)
                 .chain(resource_wakes.next)
                 .chain(retry_next)
                 .chain(queue.commands.values().copied())
@@ -442,6 +457,11 @@ impl Router {
                     }
                 }
                 Ok(()) = progress.changed() => {}
+                Ok(()) = publication.changed() => {
+                    if let Some(at) = *publication.borrow_and_update() {
+                        queue.arm_publication(at);
+                    }
+                }
                 // One permit covers all committed drains, including older generations.
                 () = bus.reader_drained.notified() => wakes.all_commands = true,
                 hint = changed.recv() => match hint {
@@ -572,6 +592,13 @@ impl Router {
         dispatch: TaskDispatch,
         result: Result<bool>,
     ) -> Result<()> {
+        // Observation already fenced this submission in Store. The worker's
+        // refresh arms its deadline even if no further journal write occurs.
+        if matches!(dispatch, TaskDispatch::Result(..))
+            && matches!(&result, Err(error) if error.failure_where.as_deref() == Some("task.done.observe"))
+        {
+            return Ok(());
+        }
         if let Err(error) = &result
             && let TaskDispatch::Runtime(scope, ..) = &dispatch
             && let Err(error) = self
@@ -908,7 +935,18 @@ impl Router {
             queue.armed.clear();
         }
         for (key, at) in deadlines {
-            if !queue.deferred.contains(&key) && !queue.reconciling.contains_key(&key) {
+            let Some(key) = key else {
+                queue.arm_publication(at);
+                continue;
+            };
+            if !queue.reconciling.contains_key(&key) {
+                // A failed read or a journal barrier must not swallow a
+                // retained deadline. Avoid spinning on an already-due row.
+                let at = if queue.deferred.contains(&key) && at <= now {
+                    now.saturating_add(eliot_store::Store::TASK_RECHECK_MS)
+                } else {
+                    at
+                };
                 queue.disarm(&key);
                 queue.armed.insert(key.clone(), at);
                 queue.timers.insert((at, key));
@@ -1033,6 +1071,7 @@ impl TaskQueue {
             }
             let (_, key) = self.timers.pop_first().expect("first timer");
             self.armed.remove(&key);
+            self.deferred.remove(&key);
             self.ready.insert(key);
         }
         None

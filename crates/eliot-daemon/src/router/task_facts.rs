@@ -40,13 +40,71 @@ impl Router {
                 "Task submission contains a credential",
             ));
         }
+        // Inspect Git outside the writer. A receipt committed during IO
+        // still takes precedence over this observation.
+        let committed_diff = if kind == TaskFactKind::Done && !request.no_change {
+            self.check_committed_diff(scope, credential_digest, &request)
+                .await
+        } else {
+            Ok(())
+        };
         let mut store = self.inner.store.admission().await;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.submit_task_fact(scope, credential_digest, kind, &request, now_ms())
+            store.submit_task_fact(
+                scope,
+                credential_digest,
+                kind,
+                &request,
+                committed_diff,
+                now_ms(),
+            )
         })?;
         self.publish_locked(&change.events);
         drop(store);
         RpcReply::encode_internal(change.value, "Task submission receipt could not be encoded")
+    }
+
+    async fn check_committed_diff(
+        &self,
+        scope: &eliot_core::CommandScope,
+        credential_digest: &str,
+        request: &eliot_core::TaskFactRequest,
+    ) -> Result<()> {
+        use eliot_core::{AttemptRole, api::TaskKind};
+
+        let (input, rework) = {
+            let store = self.inner.store.readers().snapshot()?;
+            // A replay can outlive its worktree.
+            if store
+                .task_fact_replay_scope(credential_digest, "task.done", request)?
+                .is_some()
+                || store.task_definition(&scope.task)?.0.kind != TaskKind::Change
+            {
+                return Ok(());
+            }
+            store.task_submission_workspace(scope)?
+        };
+        let workspace = self
+            .inner
+            .workspaces
+            .inspect_task_workspace_result(
+                scope,
+                AttemptRole::Executor,
+                &input,
+                false,
+                rework.as_ref(),
+            )
+            .await?;
+        if !workspace.rework_complete || workspace.paths.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                format!(
+                    "No committed diff against the required base {}. Commit the changes in this worktree and submit task.done again.",
+                    input.base_oid
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// One native Stop execution of the current executor. The hook command

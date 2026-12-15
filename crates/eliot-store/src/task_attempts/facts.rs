@@ -137,6 +137,7 @@ impl Store {
         credential_digest: &str,
         kind: TaskFactKind,
         request: &TaskFactRequest,
+        committed_diff: Result<()>,
         now: i64,
     ) -> Result<Change<TaskFactReceipt>> {
         scope.validate()?;
@@ -230,6 +231,7 @@ impl Store {
             validate_id_age(&request.id, now)?;
             let mut events = Vec::new();
             if kind == TaskFactKind::Done {
+                committed_diff?;
                 events.extend(crate::tasks::supersede_pending_done_tx(
                     tx, &scope.task, &request.id, now,
                 )?);
