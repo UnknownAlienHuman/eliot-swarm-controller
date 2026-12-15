@@ -15,6 +15,7 @@ members = [
     "plugins/qwen-code",
     "apps/swarm-desktop",
     "build/swarm-dev",
+    "extensions/local-model",
 ]
 resolver = "3"
 

@@ -60,20 +60,15 @@ impl PreparedConsole {
         // The receipt lets the daemon observe the exact process after the desktop exits.
         // The preparation Job contains only the primary process. Its children,
         // including a browser opened for login, inherit outside that Job.
-        set_console_guard(&self.guard, false)
+        set_guard(&self.guard, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
             .map_err(|error| Error::new(ErrorCode::Unknown, *error.message))?;
         Ok(LoginConsole(self.process))
     }
 }
 
-fn set_console_guard(job: &OwnedHandle, kill_on_close: bool) -> Result<()> {
+pub(super) fn set_guard(job: &OwnedHandle, flags: u32) -> Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
-        | if kill_on_close {
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        } else {
-            0
-        };
+    limits.BasicLimitInformation.LimitFlags = flags;
     // SAFETY: the Job handle and the correctly sized information buffer are live.
     if unsafe {
         SetInformationJobObject(
@@ -85,7 +80,7 @@ fn set_console_guard(job: &OwnedHandle, kill_on_close: bool) -> Result<()> {
     } == 0
     {
         return Err(io_error(
-            "configure console preparation Job",
+            "configure preparation Job",
             std::io::Error::last_os_error(),
         ));
     }
@@ -145,7 +140,10 @@ pub fn prepare_console(
     }
     // SAFETY: CreateJobObjectW returned a uniquely owned handle.
     let guard = unsafe { OwnedHandle::from_raw_handle(job) };
-    set_console_guard(&guard, true)?;
+    set_guard(
+        &guard,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    )?;
     let mut attributes =
         ProcessAttributes::new(std::slice::from_ref(&job), ProcessHandleList::ConsoleJob)?;
     let startup = STARTUPINFOEXW {

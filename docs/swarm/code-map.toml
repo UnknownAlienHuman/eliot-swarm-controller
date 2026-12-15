@@ -12,6 +12,15 @@
 # Когда все пункты этапа в backlog.md отмечены, файлов delete и donor этого этапа в дереве быть не должно.
 
 [[entry]]
+path = "extensions/local-model/src/"
+fate = "keep"
+stage = 12
+target = "cli-mcp.md"
+take = "Run Basalt under extension-owned launch identity and configure the explicit daemon through eliot-client."
+why = "The foreground Owner extension owns this instance, independently of Agent lifecycle."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/task_integration/"
 fate = "keep"
 stage = 12
@@ -1001,6 +1010,15 @@ edits = [
   { stage = 1, what = "Cache harness UI capabilities by canonical data directory, daemon boot ID, PID, process birth and UI protocol version. Read existing availability without a daemon round trip for native auth. Share bounded local child stdin, output capture and deadline handling.", symbols = ["harness_ui", "cached_harness_ui", "bounded_output"] },
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits. Use committed Task state for Task waits.", refs = ["crates/eliot-client/src/rpc.rs:314", "crates/eliot-client/src/rpc.rs:319", "crates/eliot-client/src/rpc.rs:7-9", "crates/eliot-client/src/rpc.rs:716", "crates/eliot-client/src/rpc.rs:726-728", "crates/eliot-client/src/rpc.rs:730", "crates/eliot-client/src/rpc.rs:748", "crates/eliot-client/src/rpc.rs:751"], symbols = ["SwarmWaitRequest::validate", "SwarmWaitRequest::validate_response", "eliot_core::api::MAX_SWARM_WAIT_MS", "eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitRequest::new", "eliot_core::api::SwarmWaitResponse", "eliot_core::api::WaitTurnRef"] },
 ]
+
+[[entry]]
+path = "crates/eliot-client/src/platform/windows/background_job.rs"
+fate = "keep"
+stage = 12
+target = "cli-mcp.md"
+take = "Prepare a named Job before publishing a background launch, then revalidate its exact root for termination."
+why = "Windows platform handle ownership belongs in the client."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-client/src/platform/windows/prepared_console.rs"

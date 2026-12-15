@@ -1,0 +1,24 @@
+[package]
+name = "swarm-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+eliot-client.workspace = true
+eliot-core.workspace = true
+# Loopback HTTP only. Avoid linking the workspace TLS provider into the helper.
+reqwest = { version = "=0.13.5", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+ulid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
