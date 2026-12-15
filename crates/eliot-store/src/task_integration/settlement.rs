@@ -170,7 +170,13 @@ pub(super) fn settle_integration_tx(
             return Ok(Vec::new());
         }
         if outcome == OriginUnreadable {
-            await_push_origin_tx(tx, [id])?;
+            advance(
+                tx,
+                StepFrom::MainPending,
+                "unknown",
+                "outcome='remote_unreadable'",
+                params![id],
+            )?;
             sync_task_wait_tx(tx, task, Some("integration_origin_unreadable"), now)?;
             return Ok(Vec::new());
         }
@@ -247,7 +253,18 @@ pub(super) fn settle_integration_tx(
             ("failed", "not_sent", event, result)
         }
     };
-    record_push_outcome_tx(tx, params![id, phase, name, observed_oid, now])?;
+    let from = if step.phase.effect_pending() {
+        StepFrom::MainPending
+    } else {
+        StepFrom::Unsent
+    };
+    advance(
+        tx,
+        from,
+        phase,
+        "outcome=?2,observed_oid=?3,updated_at=?4",
+        params![id, name, observed_oid, now],
+    )?;
     if matches!(
         step.phase,
         IntegrationPhase::PushSending | IntegrationPhase::PushUnknown

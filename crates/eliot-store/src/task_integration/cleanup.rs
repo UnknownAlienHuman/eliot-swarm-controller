@@ -367,8 +367,11 @@ impl Store {
                     )?;
                 }
             }
-            begin_cleanup_tx(
+            advance(
                 tx,
+                StepFrom::CleanupPlanned,
+                "sending",
+                "new_oid=?2,admissions=?3,sender_boot=?4,outcome=NULL,updated_at=?5",
                 params![id, tip, encode_json(&step.admission)?, boot, now],
             )?;
             Ok(Change {
@@ -417,7 +420,8 @@ impl Store {
                 !terminal && step.admission.restart_clean_release.is_some() && !release_authorized;
             if !applied {
                 if authority_invalid {
-                    cancel_invalid_cleanup_tx(tx, params![id, now])?;
+                    advance(tx, StepFrom::CleanupPending, "cancelled",
+                        "outcome='restart_clean_authority_invalid',updated_at=?2", params![id, now])?;
                     crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
                     return Ok(vec![integration_event(
                         tx,
@@ -427,14 +431,18 @@ impl Store {
                         now,
                     )?]);
                 }
-                fail_unsent_cleanup_tx(tx, params![id, now])?;
+                advance(tx, StepFrom::CleanupPending, "failed",
+                    "outcome='not_sent',sender_armed=0,sender_process=NULL,updated_at=?2", params![id, now])?;
                 return wait_cleanup_tx(tx, &step, "effect_absent", now, true);
             }
             if authority_invalid && step.effect != TaskCleanupEffect::RemoveBranch {
                 if step.effect == TaskCleanupEffect::Archive {
                     settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
                 }
-                close_invalid_cleanup_tx(tx, params![id, tip, now])?;
+                advance(tx, StepFrom::CleanupPending, "cancelled",
+                    "outcome='restart_clean_authority_invalid',sender_boot=NULL,sender_armed=0,
+                     sender_started=0,sender_process=NULL,observed_oid=?2,updated_at=?3",
+                    params![id, tip, now])?;
                 crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
                 return Ok(vec![integration_event(
                     tx,
@@ -469,9 +477,10 @@ impl Store {
             };
             step.admission.effect = effect;
             step.admission.workflow_rev = None;
-            advance_cleanup_tx(
-                tx,
-                params![id, state, encode_json(&step.admission)?, tip, now],
+            advance(tx, StepFrom::CleanupPending, state,
+                "admissions=?2,sender_boot=NULL,sender_armed=0,sender_started=0,sender_process=NULL,
+                 outcome=?3,observed_oid=?4,updated_at=?5",
+                params![id, encode_json(&step.admission)?, (state == "done").then_some("ok"), tip, now],
             )?;
             crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
             Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
@@ -583,9 +592,12 @@ pub(super) fn decide_cleanup_gate_tx(
     };
     gate.decision_id = Some(request.id.clone());
     step.admission.gate = Some(gate);
-    record_cleanup_gate_tx(
+    advance(
         tx,
-        params![id, state, outcome, encode_json(&step.admission)?, now],
+        StepFrom::CleanupPlanned,
+        state,
+        "outcome=?2,admissions=?3,updated_at=?4",
+        params![id, outcome, encode_json(&step.admission)?, now],
     )?;
     crate::tasks::sync_task_notice_tx(tx, &wait_key(&step.workspace.scope), None, now)?;
     Ok(true)
@@ -821,7 +833,13 @@ fn cancel_unstarted_cleanup_tx(
     scope: &CommandScope,
     now: i64,
 ) -> Result<()> {
-    invalidate_cleanup_tx(tx, params![id, now])?;
+    advance(
+        tx,
+        StepFrom::CleanupUnstarted,
+        "cancelled",
+        "outcome='restart_clean_authority_invalid',updated_at=?2",
+        params![id, now],
+    )?;
     crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
     Ok(())
 }
@@ -914,7 +932,18 @@ fn record_cleanup_wait_tx(
         |row| row.get(0),
     ));
     if !absent {
-        mark_cleanup_wait_tx(tx, params![id, reason, now])?;
+        let (from, next) = if reconciling {
+            (StepFrom::CleanupPending, "unknown")
+        } else {
+            (StepFrom::CleanupPlanned, "planned")
+        };
+        advance(
+            tx,
+            from,
+            next,
+            "outcome=?2,updated_at=?3",
+            params![id, reason, now],
+        )?;
     }
     let (next_step, owner_action) = match reason {
         "gate" => (

@@ -53,7 +53,7 @@ impl Store {
                 Err(error) => return Err(error),
             };
             let mut events: Vec<_> = supersede_gate_tx(tx, &task, now)?.into_iter().collect();
-            record_push_outcome_tx(tx, params![id, "failed", "integration_preflight", Option::<String>::None, now])?;
+            advance(tx, StepFrom::Unsent, "failed", "outcome='integration_preflight',observed_oid=NULL,updated_at=?2", params![id, now])?;
             crate::check_runs::close_external_ci_tx(tx, &task, id, now, false)?;
             if integration_control_pending(tx, &task)? {
                 events.extend(settle_deferred_integration_controls_tx(tx, &task, false, now)?);
@@ -358,9 +358,12 @@ pub(super) fn hold_publication_tx(
         )?;
         apply_task_execution_state_tx(tx, &transition.state, now)?;
     }
-    record_push_outcome_tx(
+    advance(
         tx,
-        params![step.id, "failed", reason, Option::<String>::None, now],
+        StepFrom::Unsent,
+        "failed",
+        "outcome=?2,observed_oid=NULL,updated_at=?3",
+        params![step.id, reason, now],
     )?;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
     if reason == "integration_ci_deadline" {

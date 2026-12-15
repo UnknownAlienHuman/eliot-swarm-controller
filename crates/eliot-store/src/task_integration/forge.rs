@@ -187,7 +187,8 @@ impl Store {
             }));
             let queue_ticket = db!(tx.query_row("SELECT queue_ticket FROM tasks WHERE id=?1", [task], |row| row.get(0)));
             let admission = ForgeAdmission { forge: intent.clone(), queue_ticket, pr_receipt: None, evidence: std::mem::take(policy) };
-            send_forge_tx(tx,params![id, encode_json(&admission)?, sender_boot, now])?;
+            advance(tx, StepFrom::ForgePlanned, "sending", "admissions=?2,sender_boot=?3,updated_at=?4",
+                params![id, encode_json(&admission)?, sender_boot, now])?;
             record_forge_resource_tx(tx, &step, intent, "planned", None)?;
             sync_task_wait_tx(tx, task, Some("integration_forge_readback"), now)
         })
@@ -727,7 +728,13 @@ fn settle_forge(
             return Ok((Vec::new(), None));
         }
         if matches!(step.phase, BranchSending | PrSending) {
-            hold_forge_tx(tx, params![step.id, reason, now])?;
+            advance(
+                tx,
+                StepFrom::ForgePending,
+                "unknown",
+                "outcome=?2,updated_at=?3",
+                params![step.id, reason, now],
+            )?;
             apply_task_execution_state_tx(
                 tx,
                 &reduce_task_execution(
@@ -831,11 +838,18 @@ fn settle_forge(
     } else {
         false
     };
-    settle_forge_step_tx(
+    let from = if step.phase.effect_pending() {
+        StepFrom::ForgePending
+    } else {
+        StepFrom::Unsent
+    };
+    advance(
         tx,
+        from,
+        journal_state,
+        "outcome=?2,observed_oid=?3,admissions=?4,updated_at=?5",
         params![
             step.id,
-            journal_state,
             name,
             observed,
             admission.as_ref().map(encode_json).transpose()?,
