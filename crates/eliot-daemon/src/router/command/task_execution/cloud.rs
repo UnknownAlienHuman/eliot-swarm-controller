@@ -196,6 +196,7 @@ impl Router {
             scope.task, scope.rev, scope.r#gen, scope.attempt_id
         );
         let sending = {
+            self.prepare_task_routing().await?;
             let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             if !store

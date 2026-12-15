@@ -127,7 +127,9 @@ impl Router {
             if item.verdict == "safe" {
                 sweep.planned += 1;
             }
-            let (outcome, reason, reclaimed) = if item.verdict != "safe" {
+            let (outcome, reason, reclaimed) = if item.artifact.state == "removed" {
+                ("removed", "already_absent", 0)
+            } else if item.verdict != "safe" {
                 ("kept", item.reason.as_str(), 0)
             } else if plan_only {
                 ("would_remove", item.reason.as_str(), 0)
@@ -683,13 +685,32 @@ impl Router {
                 .first_sweep_complete;
         let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let params = json!({"scope": "all", "continuation": after.clone()});
-        let plan = self
+        let mut plan = self
             .auto_cleanup_plan(&params, retention_ms, !plan_only)
             .await?;
         let applied = if plan_only {
             None
         } else {
-            self.apply_automatic_cleanup_plan(&plan).await?
+            let applied = self.apply_automatic_cleanup_plan(&plan).await?;
+            // Only after the page's live reservations have drained. A previous
+            // interrupted apply may have removed a directory before settlement.
+            futures_util::future::join_all(
+                plan.items
+                    .iter_mut()
+                    .filter(|item| {
+                        item.artifact.state == "unknown"
+                            && eliot_store::Store::generation_directory(&item.artifact)
+                    })
+                    .map(|item| async move {
+                        match self.reconcile_missing_directory(&item.artifact).await {
+                            Ok(Some(removed)) => item.artifact = removed,
+                            Ok(None) => {}
+                            Err(error) => item.reason = error.code.as_str().to_owned(),
+                        }
+                    }),
+            )
+            .await;
+            applied
         };
         let page = self
             .record_automatic_cleanup(&plan, applied.as_ref(), enabled, plan_only)

@@ -740,7 +740,6 @@ mod writer {
             admit_task_interrupt(principal: &str, request: &TaskInterruptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
             admit_task_steer(principal: &str, request: &TaskSteerRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
             cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
-            create_task(principal: &str, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             decide_task_gate(principal: &str, request: &TaskGateDecisionRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             mail_send(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
@@ -755,6 +754,24 @@ mod writer {
         }
 
         impl super::StoreAdmission<'_> {
+            pub(crate) fn create_task(
+                &mut self,
+                caller: &super::AdmissionCaller,
+                request: &TaskCreateRequest,
+                scope_admission: Result<()>,
+                secrets: &eliot_core::SecretPolicy,
+                now: i64,
+            ) -> Result<Change<TaskMutationResponse>> {
+                // Recheck the control boundary in the creation statement.
+                // Project managers do not use the owner control journal.
+                self.authorized(caller, |store, principal| {
+                    if !matches!(caller, super::AdmissionCaller::ProjectManager(_)) {
+                        store.ensure_task_control_durable()?;
+                    }
+                    store.create_task(principal, request, scope_admission, secrets, now)
+                })
+            }
+
             // A release can arrive while a fallback is being inspected, before
             // this Task has a receipt to wake it. Recheck only those bindings
             // in the same writer statement that installs the claim receipt.
@@ -998,6 +1015,7 @@ mod writer {
             settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
             settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>, now: i64) -> Result<Vec<Event>>;
             settle_native_session_readback(observed: &ArtifactView, present: bool, now: i64) -> Result<()>;
+            settle_missing_generation_directory(observed: &ArtifactView, now: i64) -> Result<ArtifactView>;
             settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
             settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
             settle_remote_task_terminal(scope: &CommandScope, task_id: &str, session_id: &str, terminal_id: &str, state_class: RemoteProviderStateClass, branch: Option<&str>, oid: Option<&str>, now: i64) -> Result<Change<()>>;

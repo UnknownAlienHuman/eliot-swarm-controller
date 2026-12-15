@@ -492,6 +492,13 @@ impl Router {
         ) {
             return Ok(Some(ErrorCode::ManualOnly));
         }
+        // An absent generation directory cannot be canonicalized. Preflight
+        // and apply still check ownership, custody and pinned-parent absence.
+        if eliot_store::Store::generation_directory(artifact)
+            && self.cleanup_directory_absent(artifact)?
+        {
+            return Ok(None);
+        }
         match self
             .automatic_cleanup_path_is_managed(&agent, artifact, allow_fenced_root)
             .await

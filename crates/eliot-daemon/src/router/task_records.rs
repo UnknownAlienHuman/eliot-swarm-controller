@@ -126,6 +126,24 @@ impl Router {
         task_reply(response.clone())
     }
 
+    pub(super) async fn read_routed_task<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let readers = self.inner.projection_readers.clone();
+        tokio::task::spawn_blocking(move || readers.read_with_task_routing(read))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task projection reader failed"))?
+    }
+
+    // Finish file I/O before entering either admission lane.
+    pub(super) async fn prepare_task_routing(&self) -> Result<()> {
+        let readers = self.inner.projection_readers.clone();
+        tokio::task::spawn_blocking(move || readers.refresh_task_routing())
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task settings reader failed"))?
+    }
+
     pub(super) async fn task_gate_get(
         &self,
         params: RpcParams<'_, TaskGateGetRequest>,
@@ -135,7 +153,7 @@ impl Router {
         request.validate()?;
         let (router, principal, params) =
             (self.clone(), principal.clone(), params.as_value().clone());
-        self.read_snapshot(move |store| {
+        self.read_routed_task(move |store| {
             router.reauthorize_task_read_on(
                 store,
                 &principal,
@@ -168,6 +186,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let caller = principal.task_caller();
+        self.prepare_task_routing().await?;
         let (change, boundary) = {
             let (mut store, admission) = self.lock_after_task_controls(true).await?;
             super::check_binding(&store)?;
@@ -269,6 +288,7 @@ impl Router {
                 };
             }
         };
+        self.prepare_task_routing().await?;
         let (change, boundary) = {
             let (mut store, admission) = self.lock_after_task_controls(false).await?;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -317,6 +337,7 @@ impl Router {
         }
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
+        self.prepare_task_routing().await?;
         let (change, boundary) = {
             let (mut store, admission) = self.lock_after_task_controls(false).await?;
             super::check_binding(&store)?;
@@ -1241,7 +1262,11 @@ impl Router {
             response.detail = detail;
             Ok(response)
         };
-        task_reply(self.read_snapshot(project).await?)
+        task_reply(if is_detail {
+            self.read_routed_task(project).await?
+        } else {
+            self.read_snapshot(project).await?
+        })
     }
 
     pub(super) async fn task_manager_start(

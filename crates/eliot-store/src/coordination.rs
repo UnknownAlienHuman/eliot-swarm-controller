@@ -1189,6 +1189,23 @@ impl Store {
         Ok(attached)
     }
 
+    /// Include vanished chains in the same round-robin sweep as on-disk journals.
+    pub fn next_runtime_retention_wait(&self, after: Option<&str>) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        const PREFIX: &str = "runtime-journal:retention:";
+        self.connection
+            .query_row(
+                "SELECT thread FROM messages WHERE recipient=0 AND owner_wait_closed_at IS NULL
+                 AND thread GLOB 'runtime-journal:retention:runtime-*.journal'
+                 ORDER BY thread<=?1, thread LIMIT 1",
+                [format!("{PREFIX}{}", after.unwrap_or_default())],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map(|thread| thread.map(|name| name[PREFIX.len()..].to_owned()))
+            .map_err(sql_error!())
+    }
+
     /// The single Runtime sweep can skip an unchanged notice on its snapshot.
     /// A change still compares the current reason in the write transaction.
     pub fn runtime_retention_wait_matches(

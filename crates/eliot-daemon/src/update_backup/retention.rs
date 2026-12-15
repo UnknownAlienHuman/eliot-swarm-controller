@@ -198,24 +198,33 @@ pub(crate) fn sweep_runtime_retention(
     journal_retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
 ) -> Result<()> {
+    let store = &RetentionStore {
+        readers: ProjectionReaders::new(root.join("eliot.db")),
+        writer: store,
+    };
+    let after = retention.after.as_deref();
+    let pending = store
+        .readers
+        .read(|s| s.next_runtime_retention_wait(after))?
+        .filter(|name| runtime_journal_name(name));
+    #[cfg(windows)]
+    let scratch = store.readers.read(|snapshot| {
+        snapshot.scratch_inventory(eliot_core::api::ArtifactKind::RuntimeScratch)
+    })?;
     let plugins = root.join("plugins");
-    if !plugins
-        .try_exists()
-        .map_err(|error| io_error("inspect Runtime journal directory", error))?
+    let needs_directory = pending.is_some();
+    #[cfg(windows)]
+    let needs_directory = needs_directory || !scratch.is_empty();
+    if !needs_directory
+        && !plugins
+            .try_exists()
+            .map_err(|error| io_error("inspect Runtime journal directory", error))?
     {
         return Ok(());
     }
     let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
     // Discovery only selects candidates. Recheck custody under a fresh transition
     // lock for each unit, leaving the operator free between removals.
-    let store = &RetentionStore {
-        readers: ProjectionReaders::new(root.join("eliot.db")),
-        writer: store,
-    };
-    #[cfg(windows)]
-    let scratch = store.readers.read(|snapshot| {
-        snapshot.scratch_inventory(eliot_core::api::ArtifactKind::RuntimeScratch)
-    })?;
     #[cfg(windows)]
     for mut row in scratch {
         if let Err(error) = reclaim_runtime_scratch(root, &plugins, store, &mut row) {
@@ -248,7 +257,7 @@ pub(crate) fn sweep_runtime_retention(
         }
     }
     // Scratch follows process retirement. Only journal retention is age-based.
-    let entries = retention_entries(&plugins, retention.after.as_deref())?;
+    let entries = retention_entries(&plugins, after, pending)?;
     if let Some((name, last_part)) = entries.journal {
         if let Err(error) = settle_journal_retention(
             root,
@@ -417,13 +426,18 @@ fn settle_journal_retention(
     store.sync_wait(name, Some(&wait))
 }
 
-#[derive(Default)]
 struct RetentionEntries {
     journal: Option<(String, Option<u64>)>,
 }
 
-fn retention_entries(plugins: &Path, after: Option<&str>) -> Result<RetentionEntries> {
-    let mut selected = RetentionEntries::default();
+fn retention_entries(
+    plugins: &Path,
+    after: Option<&str>,
+    pending: Option<String>,
+) -> Result<RetentionEntries> {
+    let mut selected = RetentionEntries {
+        journal: pending.map(|name| (name, Some(0))),
+    };
     // Prefer names beyond the cursor, wrapping to the first chain in the same scan.
     let wrapped = |base: &str| after.is_some_and(|after| base <= after);
     let entries =
@@ -585,6 +599,20 @@ fn retire_chain(
     let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let existing = read_receipt(plugins, name)?;
     let resuming = existing.is_some();
+    // A disappeared base is harmless only when there is no chain left.
+    // Never dismiss a partial chain, quarantine or retirement in progress.
+    if !resuming && !existing_store_file(&path)? {
+        for part in 0..MAX_PARTS {
+            if existing_store_file(&part_path(plugins, name, part))?
+                || existing_store_file(&staged_path(plugins, name, part))?
+            {
+                return Err(restore_gap(
+                    "Runtime journal base is missing from a retained chain",
+                ));
+            }
+        }
+        return store.sync_wait(name, None);
+    }
     // Discovery grants no custody. Compare both files of every restore point
     // again under the operator lock before each ACK or retirement.
     let coverage = restore_points(root)?;
@@ -612,42 +640,42 @@ fn retire_chain(
         let hashes = (0..=last_part)
             .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
             .collect::<Result<_>>()?;
-        let readers = &store.readers;
-        // Reject uncovered chains before reading full backup images. Keep the
-        // live Store snapshot short so verification cannot hold back its WAL.
-        {
+        let reader = Store::open_read_only(&root.join("eliot.db"))?;
+        // Collect the exact receipt keys before opening a snapshot. Both
+        // journal scans use autocommit reads, never a transaction across I/O.
+        let (binding, keys) = {
             let backups = coverage
                 .keys()
                 .map(|id| RuntimeRestorePoint::open_unverified(root, id.clone()))
                 .collect::<Result<Vec<_>>>()?;
-            readers
-                .read(|store| prove_retirement(plugins, name, store, &backups, last_part, None))?;
-        }
+            prove_retirement(plugins, name, &reader, &backups, last_part, None)?
+                .expect("the discovery scan never repairs ACKs")
+        };
         let backups = coverage
             .keys()
             .cloned()
             .map(|id| RuntimeRestorePoint::open(root, id))
             .collect::<Result<Vec<_>>>()?;
-        // Backup verification may take seconds. Sample a new live snapshot
-        // only after it finishes and repeat the custody and receipt checks.
-        let begin_repair = |binding: &Binding, keys: &ReceiptKeys, revision| {
+        // Fence the verification pass and recheck the same receipts before
+        // each ACK and the final retirement marker.
+        let revision = keys.revision(&reader, &binding)?;
+        drop(keys);
+        let begin_repair = |binding: &Binding, keys: &ReceiptKeys| {
             let operator = lock_retention(root)?;
-            // The journal holds its base lock across the append. Each ACK
-            // needs a new snapshot independent of the surrounding proof.
-            readers.read(|snapshot| keys.recheck(snapshot, binding, revision))?;
+            store
+                .readers
+                .read(|snapshot| keys.recheck(snapshot, binding, revision))?;
             recheck_files(None)?;
             Ok(operator)
         };
-        let Some((binding, keys, revision)) = readers.read(|store| {
-            prove_retirement(
-                plugins,
-                name,
-                store,
-                &backups,
-                last_part,
-                Some(&begin_repair),
-            )
-        })?
+        let Some((binding, keys)) = prove_retirement(
+            plugins,
+            name,
+            &reader,
+            &backups,
+            last_part,
+            Some(&begin_repair),
+        )?
         else {
             return store.sync_wait(name, None);
         };
@@ -702,7 +730,7 @@ fn retire_chain(
     unlink_parts(plugins, name, &marker, &receipt, store)
 }
 
-type BeginRepair<'a> = dyn Fn(&Binding, &ReceiptKeys, [u8; 32]) -> Result<OperatorLock> + 'a;
+type BeginRepair<'a> = dyn Fn(&Binding, &ReceiptKeys) -> Result<OperatorLock> + 'a;
 
 fn prove_retirement(
     plugins: &Path,
@@ -711,12 +739,11 @@ fn prove_retirement(
     backups: &[RuntimeRestorePoint],
     last_part: u64,
     begin_repair: Option<&BeginRepair<'_>>,
-) -> Result<Option<(Binding, ReceiptKeys, [u8; 32])>> {
+) -> Result<Option<(Binding, ReceiptKeys)>> {
     let path = plugins.join(name);
     let mut start = None;
     let witness = std::cell::OnceCell::new();
     let keys = std::cell::RefCell::new(ReceiptKeys::default());
-    let mut revision = None;
     let mut repaired_ack = false;
     Journal::reconcile_restore_guarded(
         &path,
@@ -754,12 +781,10 @@ fn prove_retirement(
                     for backup in backups {
                         require(&backup.store).map_err(|error| backup_blocker(backup, error))?;
                     }
-                    if begin_repair.is_some() {
-                        let mut keys = keys.borrow_mut();
-                        keys.commands.insert(command.op_id.clone());
-                        if start.is_some() {
-                            keys.task_commands.push(command.clone());
-                        }
+                    let mut keys = keys.borrow_mut();
+                    keys.commands.insert(command.op_id.clone());
+                    if start.is_some() && begin_repair.is_some() {
+                        keys.task_commands.push(command.clone());
                     }
                 }
                 RestoreRecord::Source { batch, receipt } => {
@@ -800,9 +825,7 @@ fn prove_retirement(
                             return Err(backup_blocker(backup, missing()));
                         }
                     }
-                    if begin_repair.is_some() {
-                        keys.borrow_mut().record_batch(batch);
-                    }
+                    keys.borrow_mut().record_batch(batch);
                     // A rejection settles delivery only. Covered copies still
                     // need the normal Store proof, and only pending frames
                     // can be repaired with an ACK.
@@ -818,24 +841,16 @@ fn prove_retirement(
             // Journal calls this only after visiting every command and batch.
             let binding = witness.get().expect("verified start");
             let keys = keys.borrow();
-            if revision.is_none() {
-                revision = Some(keys.revision(store, binding)?);
-            }
-            begin_repair.expect("only a verified proof queues ACKs")(
-                binding,
-                &keys,
-                revision.expect("snapshot revision"),
-            )
+            begin_repair.expect("only a verified proof queues ACKs")(binding, &keys)
         },
     )?;
     // ACK repair changes the sealed bytes and requires another sweep.
-    if repaired_ack || begin_repair.is_none() {
+    if repaired_ack {
         return Ok(None);
     }
     let binding = witness.into_inner().expect("Runtime start was verified");
     let keys = keys.into_inner();
-    let revision = keys.revision(store, &binding)?;
-    Ok(Some((binding, keys, revision)))
+    Ok(Some((binding, keys)))
 }
 
 fn require_runtime_exit(store: &Store, binding: &Binding) -> Result<Option<CommandScope>> {
@@ -1073,14 +1088,22 @@ fn unlink_parts(
         }
         let staged = staged_path(plugins, name, part);
         if existing_store_file(&staged)? {
-            fs::remove_file(staged)
-                .map_err(|error| io_error("remove covered Runtime journal segment", error))?;
+            match fs::remove_file(staged) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io_error("remove covered Runtime journal segment", error));
+                }
+            }
         }
     }
     sync_directory(plugins)?;
     // A writer timeout must leave a discoverable marker to retry settlement.
     store.sync_wait(name, None)?;
-    fs::remove_file(marker)
-        .map_err(|error| io_error("finish Runtime journal retirement", error))?;
+    match fs::remove_file(marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("finish Runtime journal retirement", error)),
+    }
     sync_directory(plugins)
 }

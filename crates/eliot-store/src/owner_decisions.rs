@@ -309,6 +309,7 @@ fn read_inbox_snapshot<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<
     connection
         .busy_timeout(Duration::from_secs(1))
         .map_err(sql_error!())?;
+    crate::settings::prepare_routing_reader(&connection, path)?;
     let tx = connection.unchecked_transaction().map_err(sql_error!())?;
     read(&tx)
 }

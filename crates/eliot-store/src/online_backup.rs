@@ -47,7 +47,7 @@ impl Store {
         sources: &BTreeMap<(String, i64, String), BTreeSet<String>>,
     ) -> Result<[u8; 32]> {
         use sha2::{Digest, Sha256};
-        self.ensure_committed_reads()?;
+        let _snapshot = self.begin_projection()?;
         let mut hash = Sha256::new();
         let mut include = |sql: &str, keys: &[&dyn rusqlite::ToSql]| -> Result<()> {
             let mut query = self.connection.prepare_cached(sql).map_err(sql_error!())?;

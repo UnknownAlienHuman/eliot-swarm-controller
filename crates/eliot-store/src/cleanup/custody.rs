@@ -591,16 +591,19 @@ impl Store {
 
     /// Scratch lives inside the generation root. Reader files live inside the
     /// plugin instance. Neither directory follows a resumed chat or workspace.
+    pub fn generation_directory(artifact: &ArtifactView) -> bool {
+        match artifact.kind {
+            ArtifactKind::Build | ArtifactKind::Temp => true,
+            ArtifactKind::Other => matches!(
+                artifact.purpose.as_str(),
+                "Swarm plugin instance directory" | "Swarm artifact root"
+            ),
+            _ => false,
+        }
+    }
+
     fn retired_generation_artifact(agent: &Agent, artifact: &ArtifactView) -> bool {
-        artifact.generation < agent.generation
-            && match artifact.kind {
-                ArtifactKind::Build | ArtifactKind::Temp => true,
-                ArtifactKind::Other => matches!(
-                    artifact.purpose.as_str(),
-                    "Swarm plugin instance directory" | "Swarm artifact root"
-                ),
-                _ => false,
-            }
+        artifact.generation < agent.generation && Self::generation_directory(artifact)
     }
 
     /// Age a retired generation from its own last closure, never from activity

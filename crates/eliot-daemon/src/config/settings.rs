@@ -332,10 +332,22 @@ fn read_projection<'a>(
 /// One-time daemon-startup settlement of crash-left pending settings history
 /// rows against the current file revision. Reads never reconcile, so this
 /// plus the save path settle every pending row exactly once.
-pub(crate) fn reconcile_at_startup(data_root: &Path, store: &mut Store) -> core::Result<()> {
+pub(crate) fn reconcile_at_startup(
+    data_root: &Path,
+    store: &mut Store,
+    readers: &eliot_store::ProjectionReaders,
+) -> core::Result<()> {
     let current = read_config_source(data_root)?;
     let current_revision = current.as_deref().map(profiles_edit::revision_of);
-    store.reconcile_settings_history(current_revision.as_deref())
+    store.reconcile_settings_history(current_revision.as_deref())?;
+    readers.bind_task_routing(store, task_routing(current.as_deref()))
+}
+
+fn task_routing(source: Option<&str>) -> core::Result<RoutingConfig> {
+    source
+        .map(RoutingConfig::from_settings)
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 /// The file half of `settings.read`: one bounded read of `config.toml`, strict
@@ -1193,6 +1205,17 @@ async fn commit_candidate_locked(
             Ok(revision) if revision == previous_revision => SettingsHistoryStatus::NotApplied,
             _ => SettingsHistoryStatus::Unknown,
         };
+        store.readers().publish_task_routing(
+            history_revision,
+            match status {
+                SettingsHistoryStatus::Applied => task_routing(Some(candidate)),
+                SettingsHistoryStatus::NotApplied => task_routing(original),
+                _ => Err(core::Error::new(
+                    ErrorCode::Unknown,
+                    "Uncertain settings publication",
+                )),
+            },
+        );
         if store
             .settle_settings_history(history_revision, status)
             .await
@@ -1206,6 +1229,10 @@ async fn commit_candidate_locked(
         }
         return Err(error);
     }
+    // Pending history excludes admission until the matching SQL settlement.
+    store
+        .readers()
+        .publish_task_routing(history_revision, task_routing(Some(candidate)));
     if store
         .settle_settings_history(history_revision, SettingsHistoryStatus::Applied)
         .await
