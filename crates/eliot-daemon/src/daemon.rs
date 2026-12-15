@@ -460,24 +460,6 @@ struct DaemonSupervision {
     policy: Arc<SecretPolicy>,
 }
 
-fn catalogue_reader_exited(process: &eliot_core::ProcessIdentity) -> bool {
-    if !matches!(crate::platform::exact_process_alive(process), Ok(false)) {
-        return false;
-    }
-    // Windows readers run in kill-on-close Jobs. A Linux process group
-    // can outlive both the daemon and the recorded leader on the same boot.
-    #[cfg(target_os = "linux")]
-    return crate::platform::unix::host_boot_id().is_ok_and(|boot| {
-        boot != process.host_boot_id
-            || matches!(
-                crate::platform::unix::recorded_process_group_empty(process.pid),
-                Ok(true)
-            )
-    });
-    #[cfg(not(target_os = "linux"))]
-    true
-}
-
 fn catalogue_reader_owner(
     row: &eliot_store::ModelCatalogueArtifact,
 ) -> Option<eliot_store::ScratchOwner> {
@@ -514,96 +496,6 @@ fn remove_catalogue_instance(
         return ScratchOutcome::Orphan("Reader closed with remaining directory content.");
     }
     ScratchOutcome::Removed
-}
-
-/// Only hand maintenance receipts inherited at boot. New readers have
-/// their own close handles and must never race a background sweep.
-fn discover_model_catalogues(
-    root: &Path,
-    store: &mut eliot_store::Store,
-) -> Result<Vec<eliot_store::ModelCatalogueArtifact>> {
-    use crate::platform::script_file::{Directory, cleanup};
-
-    let root = fs::canonicalize(root)
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "model catalogue root unavailable"))?;
-    let plugins = root.join("plugins");
-    let mut pending = Vec::new();
-    for row in store.recover_model_catalogues()? {
-        let instance = Path::new(&row.path).parent();
-        if instance.and_then(Path::parent) != Some(plugins.as_path()) {
-            store.report_model_catalogue(&row.path, "model_catalogue_retained");
-            continue;
-        }
-        if !catalogue_reader_exited(&row.process) {
-            store.report_model_catalogue(&row.path, "model_catalogue_retained");
-            pending.push(row);
-            continue;
-        }
-        if !store.plan_model_catalogue_removal(&row)? {
-            continue;
-        }
-        let _ = cleanup::remove_model_catalogue_dir(&row);
-        match store.settle_model_catalogue(&row, cleanup::confirm_catalogue_absent)? {
-            eliot_store::ModelCatalogueSettlement::Removed => {
-                let reader = catalogue_reader_owner(&row)
-                    .map(|owner| store.active_scratch(&owner))
-                    .transpose()?
-                    .flatten();
-                if let Some(reader) = reader {
-                    if reader.artifact.state != "orphan" {
-                        let plan = store.plan_scratch_removal(&reader)?;
-                        let outcome = remove_catalogue_instance(&row, Some(&plan));
-                        store.settle_scratch(&plan, outcome, now_ms())?;
-                    }
-                } else {
-                    remove_catalogue_instance(&row, None);
-                }
-            }
-            eliot_store::ModelCatalogueSettlement::Retry => pending.push(row),
-            eliot_store::ModelCatalogueSettlement::Retained => (),
-        }
-    }
-    if fs::symlink_metadata(&plugins).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(pending);
-    }
-    let scan = Directory::open(&plugins).ok().and_then(|parent| {
-        let entries = parent.entries().ok()?;
-        Some((parent, entries))
-    });
-    let Some((parent, entries)) = scan else {
-        store.report_model_catalogue(
-            &plugins.to_string_lossy(),
-            "model_catalogue_scan_unavailable",
-        );
-        return Ok(pending);
-    };
-    for entry in entries.flatten() {
-        let Ok(meta) = parent.entry_metadata(&entry) else {
-            continue;
-        };
-        if !meta.is_dir()
-            || meta.file_type().is_symlink()
-            || crate::platform::is_reparse_point(&meta)
-        {
-            continue;
-        }
-        let path = plugins
-            .join(entry.file_name())
-            .join(eliot_plugin::protocol::MODEL_READER_DIR);
-        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            continue;
-        }
-        let reason = match Directory::open(&path).and_then(|dir| cleanup::catalogue_identity(&dir))
-        {
-            Ok(identity) if store.model_catalogue_bound(&path.to_string_lossy(), &identity)? => {
-                continue;
-            }
-            Ok(_) => "model_catalogue_orphan",
-            Err(_) => "model_catalogue_scan_unavailable",
-        };
-        store.report_model_catalogue(&path.to_string_lossy(), reason);
-    }
-    Ok(pending)
 }
 
 /// Validate configuration, recover durable state without replaying external
@@ -664,13 +556,9 @@ async fn initialize_runtime(
     let restore_policy = policy.clone();
     let (mut store, pending_catalogues) = tokio::task::spawn_blocking(move || {
         crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
-        let pending = discover_model_catalogues(&restore_root, &mut store)?;
-        #[cfg(windows)]
-        crate::update_backup::import_legacy_runtime_scratch(
-            &restore_root,
-            &mut store,
-            &restore_policy,
-        )?;
+        // Freeze the ledger before admission. Readers launched by this daemon
+        // retain their own close handles and never enter the maintenance set.
+        let pending = store.recover_model_catalogues()?;
         Ok::<_, Error>((store, pending))
     })
     .await
