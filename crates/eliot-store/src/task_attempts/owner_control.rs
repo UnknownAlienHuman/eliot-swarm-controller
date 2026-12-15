@@ -7,7 +7,7 @@ use super::super::tasks::{
     task_infra_custody_open_on, task_result_on, update_task_pending_tx, write_previous_hold_tx,
 };
 use super::*;
-use eliot_core::api::{TaskControlResponse, TaskResumeRequest, TaskStopRequest};
+use eliot_core::api::{TaskControlResponse, TaskMoveRequest, TaskResumeRequest, TaskStopRequest};
 use eliot_core::{CommandScope, TaskExecutionEvent, TaskExecutionState, reduce_task_execution};
 
 const OWNER_PAUSE: &str = "blocked:owner_stop";
@@ -53,6 +53,19 @@ impl Store {
         let admission =
             self.owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
         self.apply_owner_task_control(admission, |tx| stop_tx(tx, request, now))
+    }
+
+    pub fn move_task(
+        &mut self,
+        principal: &str,
+        request: &TaskMoveRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskControlResponse>> {
+        request.validate()?;
+        let admission =
+            self.owner_admission(principal, &request.id, "task.move", request, secrets, now)?;
+        self.apply_owner_task_control(admission, |tx| move_tx(tx, request, now))
     }
 
     pub fn resume_task(
@@ -119,7 +132,7 @@ impl Store {
         if principal != "owner" {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
-                "Only the Owner can pause or resume a Task",
+                "Only the Owner can pause, resume or move a Task",
             ));
         }
         self.task_admission(principal, id, method, request, secrets, now)
@@ -208,6 +221,116 @@ pub(super) fn cancel_tx(
         },
     )?;
     persist_task_execution_transition_tx(tx, &transition, None, now)
+}
+
+fn move_tx(
+    tx: &Transaction<'_>,
+    request: &TaskMoveRequest,
+    now: i64,
+) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
+    let task = &request.task_id;
+    let state = current_control_state(tx, task, request.expected_rev)?;
+    let invalid = || {
+        Error::new(
+            ErrorCode::TransitionNotAllowed,
+            "Move requires a running or held executor without a pending publication or policy decision",
+        )
+    };
+    let attempt = state
+        .current_attempt
+        .as_ref()
+        .filter(|a| a.role == AttemptRole::Executor)
+        .ok_or_else(invalid)?;
+    let hold = if state.held_reason.as_deref() == Some(OWNER_PAUSE) {
+        previous_hold(tx, task)?.1
+    } else {
+        state.held_reason.clone()
+    };
+    if !matches!(state.status, TaskStatus::Running | TaskStatus::Held)
+        || state.pending_cancel
+        || task_has_open_integration_tx(tx, task)?
+        || task_result_on(tx, task)?.is_some()
+        || hold.as_deref().is_some_and(|reason| {
+            !core::TaskBlocker::is_hold(reason)
+                && !matches!(
+                    reason,
+                    "provider"
+                        | "infra"
+                        | "blocked:route_missing"
+                        | "blocked:route_qualification"
+                        | admission_gate::REPLACE_WAIT
+                        | admission_gate::CLAIM_WAIT
+                )
+        })
+        || db!(tx.query_row(
+            "SELECT provider_wait_scope IS 'cyber_policy' FROM tasks WHERE id=?1",
+            [task],
+            |r| r.get::<_, bool>(0)
+        ))
+    {
+        return Err(invalid());
+    }
+    if let Some(id) = &request.route_id
+        && !tasks::task_control_replay_active(tx)?
+    {
+        let project = task_summary(tx, task)?.project_id;
+        if id == &attempt.route_binding.route_id
+            || admission_gate::project_route_on(tx, &project, id)?.is_none()
+        {
+            return Err(Error::invalid_field(
+                "route_id",
+                "a different Project-allowed executor route",
+            ));
+        }
+    }
+    let mut transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::OwnerStop {
+            expected_rev: state.rev,
+            stop_op_id: format!("owner-move-{}", request.id),
+        },
+    )?;
+    // Commit the stop and replacement wait together. Only the controller
+    // can admit the successor after proof of exit and Workspace capture.
+    transition.state.held_reason = Some(admission_gate::REPLACE_WAIT.to_owned());
+    let mut events = Vec::new();
+    if let Some(gate) = admission_gate::read_executor_gate_on(tx, task)? {
+        events.push(tasks::task_gate_event(
+            tx,
+            &gate.view,
+            "task.gate_superseded",
+            now,
+        )?);
+        admission_gate::write_claim_gate_tx(tx, task, None)?;
+        tasks::set_task_gate_wait_tx(tx, task, "replace_executor", None, None)?;
+    }
+    admission_gate::consume_replacement_gate_tx(tx, task)?;
+    supersede_owner_pauses_tx(tx, task, &request.id)?;
+    write_previous_hold_tx(tx, task, None, None)?;
+    tasks::set_provider_wait_tx(tx, task, None)?;
+    events.extend(tasks::supersede_pending_done_tx(
+        tx,
+        task,
+        &request.id,
+        now,
+    )?);
+    events.extend(persist_task_execution_transition_tx(
+        tx,
+        &transition,
+        None,
+        now,
+    )?);
+    supersede_paused_task_commands_tx(tx, attempt, now)?;
+    let mut admitted = outcome(
+        transition.state,
+        &request.id,
+        "task.move_requested",
+        true,
+        events,
+    )?;
+    admitted.receipt = json!({"response": admitted.response, "prior_attempt_id": attempt.id,
+        "gen": state.r#gen, "route_id": request.route_id});
+    Ok(admitted)
 }
 
 fn stop_tx(
@@ -451,6 +574,9 @@ fn resume_tx(
         .as_deref()
         .is_some_and(|reason| reason.starts_with("gate:"))
         && !gate_present
+        // A replacement may still be waiting for custody or a route.
+        // Its proposal precedes creation of the route-specific Gate.
+        && (edited || hold.as_deref() != Some(admission_gate::REPLACE_WAIT))
     {
         if edited {
             // An edit invalidates its earlier Gate and subject while retaining the pause.

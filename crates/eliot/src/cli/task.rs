@@ -9,8 +9,8 @@ use eliot_core::api::{
     TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
     TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
     TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest,
-    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
-    TaskTurnControlReceipt, TaskTurnControlState,
+    TaskMoveRequest, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
+    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -481,6 +481,19 @@ async fn run_command(
                 id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
+            };
+            mutate_and_print!(&data_dir, json_output, request)
+        }
+        TaskCommand::Move {
+            task_id,
+            expected_rev,
+            route,
+        } => {
+            let request = TaskMoveRequest {
+                id: mutation_id(supplied_id)?,
+                task_id,
+                expected_rev,
+                route_id: route,
             };
             mutate_and_print!(&data_dir, json_output, request)
         }

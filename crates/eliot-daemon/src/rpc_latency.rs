@@ -729,6 +729,7 @@ mod writer {
             edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             mail_send(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             resume_task(principal: &str, request: &TaskResumeRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
+            move_task(principal: &str, request: &TaskMoveRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
             stop_task(principal: &str, request: &TaskStopRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
         }
 

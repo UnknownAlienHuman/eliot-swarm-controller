@@ -16,9 +16,9 @@ use eliot_core::api::{
 mod replacement;
 
 use replacement::{
-    approved_replacement_on, decide_replacement_gate_tx, pending_replacement_on,
-    persist_replacement_authority_tx, replacement_context_on, replacement_current_on,
-    replacement_has_decision_wait, replacement_route_can_approve_on,
+    approved_replacement_on, decide_replacement_gate_tx, persist_replacement_authority_tx,
+    replacement_context_on, replacement_current_on, replacement_has_decision_wait,
+    replacement_route_can_approve_on,
 };
 pub(super) use replacement::{
     consume_replacement_gate_tx, refresh_replacement_for_claim_tx, supersede_provider_gate_tx,
@@ -213,6 +213,10 @@ struct ReplacementProposal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 enum ReplacementReason {
+    OwnerMove {
+        id: String,
+        route_id: Option<String>,
+    },
     Provider {
         hold_scope: String,
     },
@@ -612,50 +616,11 @@ pub(super) fn selected_routes_for_task_on(
     task: &str,
     project: &str,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
-    // A launch pin is the complete candidate set, even after profile failure.
-    if let Some(route) =
-        super::super::tasks::task_launch_binding_on(conn, task)?.and_then(|binding| binding.route)
-    {
-        return Ok(pinned_executor_route_on(conn, project, &route)?
-            .into_iter()
-            .collect());
-    }
     let proposal = replacement_context_on(conn, task)?;
-    let gate = read_executor_gate_on(conn, task)?;
     let mut routes = executor_routes_on(conn, task, project, proposal.as_ref())?;
-    // A retained Gate keeps its approved identity across settings reorders.
-    // Its current qualification, Hold and capacity still govern admission.
-    let retained = match gate.as_ref().and_then(|gate| gate.replacement.as_ref()) {
-        Some(replacement) => Some(replacement.clone()),
-        None if proposal.is_some() => pending_replacement_on(conn, task)?,
-        None => None,
-    };
-    if let Some(replacement) = retained
-        && matches!(
-            replacement.view.state,
-            TaskGateState::Open | TaskGateState::Approved
-        )
-        && Some(&replacement.proposal) == proposal.as_ref()
-        && replacement_current_on(
-            conn,
-            &task_summary(conn, task)?,
-            tasks::accepted_task_workflow(conn)?.0,
-            &replacement,
-        )?
-        && let TaskGateSubject::ReplaceExecutor { route_binding, .. } = replacement.view.subject
-        && let Some(current) = pinned_executor_route_on(conn, project, &route_binding)?
-    {
-        routes.retain(|(_, route)| route.id != route_binding.route_id);
-        routes.insert(0, current);
-    } else if let Some(gate) = gate
-        && matches!(
-            gate.view.state,
-            TaskGateState::Open | TaskGateState::Approved
-        )
-        && let TaskGateSubject::Claim { route_binding } = gate.view.subject
-    {
-        routes.sort_by_key(|(_, route)| route.id != route_binding.route_id);
-    } else if proposal.is_none()
+    // Gates authorize a proposed choice. Never reinsert an obsolete choice
+    // ahead of the current policy or a later Owner move.
+    if proposal.is_none()
         && let Some((failed, _)) = super::infra::launch_failure_on(conn, task)?
     {
         routes.sort_by_key(|(_, route)| route.id == failed);
@@ -849,10 +814,27 @@ fn executor_routes_on(
     project: &str,
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
+    // An explicit launch selects the first executor only. Subsequent claims
+    // have their own authority. In-place resume uses the Attempt's binding.
+    if proposal.is_none()
+        && task_summary(conn, task)?.r#gen == 0
+        && let Some(binding) = tasks::task_launch_binding_on(conn, task)?.and_then(|l| l.route)
+    {
+        return Ok(project_route_on(conn, project, &binding.route_id)?
+            .into_iter()
+            .collect());
+    }
     let after: Option<String> = match proposal {
         Some(ReplacementProposal {
+            reason:
+                ReplacementReason::OwnerMove {
+                    route_id: Some(id), ..
+                },
+            ..
+        }) => return Ok(project_route_on(conn, project, id)?.into_iter().collect()),
+        Some(ReplacementProposal {
             prior_attempt_id,
-            reason: ReplacementReason::Provider { .. },
+            reason: ReplacementReason::Provider { .. } | ReplacementReason::OwnerMove { .. },
         }) => Some(db!(conn.query_row(
             "SELECT json_extract(route_binding_json,'$.process_profile_id') FROM task_attempts
                  WHERE task_id=?1 AND attempt_id=?2 AND role='executor'",
@@ -980,14 +962,17 @@ fn route_basis_on(
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Option<String>> {
     let project = &task.project_id;
-    let pinned = super::super::tasks::task_launch_binding_on(conn, &task.task_id)?
-        .and_then(|launch| launch.route);
-    let (selected, provider_sources) = match (pinned, proposal) {
-        (Some(pinned), _) if pinned.scope()? != binding.scope()? => return Ok(None),
-        (Some(pinned), _) => (pinned_executor_route_on(conn, project, &pinned)?, None),
-        (None, Some(proposal))
-            if matches!(proposal.reason, ReplacementReason::CyberPolicy { .. }) =>
+    let (selected, provider_sources) = match proposal {
+        None if (task.r#gen == 0 || (task.r#gen == 1 && task.status == TaskStatus::Claimed))
+            && let Some(initial) = tasks::task_launch_binding_on(conn, &task.task_id)?
+                .and_then(|launch| launch.route) =>
         {
+            if initial.scope()? != binding.scope()? {
+                return Ok(None);
+            }
+            (project_route_on(conn, project, &initial.route_id)?, None)
+        }
+        Some(proposal) if matches!(proposal.reason, ReplacementReason::CyberPolicy { .. }) => {
             let fallback =
                 provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?;
             let selected = fallback
@@ -997,17 +982,11 @@ fn route_basis_on(
             (selected, Some(fallback.sources))
         }
         _ => {
-            // Candidate order is enforced at selection. A retained claim or
-            // replacement still needs membership, even if it moved before the
-            // failed profile. Removing the profile revokes its authority.
-            let selected = class_routes_on(
-                conn,
-                project,
-                tasks::task_class_on(conn, &task.task_id)?,
-                None,
-            )?
-            .into_iter()
-            .find(|(_, route)| route.id == binding.route_id);
+            // Recheck the same policy suffix or explicit Owner choice at
+            // the Gate, claim and final Start fence.
+            let selected = executor_routes_on(conn, &task.task_id, project, proposal)?
+                .into_iter()
+                .find(|(_, route)| route.id == binding.route_id);
             (selected, None)
         }
     };
@@ -1043,23 +1022,20 @@ fn route_basis_on(
     Ok(Some(core::task_revision_digest(basis.as_bytes())))
 }
 
-fn pinned_executor_route_on(
+pub(super) fn project_route_on(
     conn: &Connection,
     project: &str,
-    binding: &AcceptedRouteBinding,
+    id: &str,
 ) -> Result<Option<(i64, RouteDefinition)>> {
     let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
         return Ok(None);
     };
     let accepted = definitions::routes(conn)?;
     let route = accepted.definition.and_then(|routes| {
-        routes.route.into_iter().find(|route| {
-            route.id == binding.route_id
-                && route.harness == binding.harness
-                && route.model == binding.model
-                && route.account == binding.account_id
-                && eligible_executor_route(route, &project.profiles)
-        })
+        routes
+            .route
+            .into_iter()
+            .find(|route| route.id == id && eligible_executor_route(route, &project.profiles))
     });
     Ok(route.map(|route| (accepted.routes_rev, route)))
 }

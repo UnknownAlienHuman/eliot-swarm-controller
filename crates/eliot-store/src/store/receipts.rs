@@ -677,7 +677,7 @@ pub(crate) fn write_binding(
             "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
              UNION ALL
              SELECT principal, method, digest, 'null' FROM task_admissions
-             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.steer',
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.move', 'task.steer',
                  'task.interrupt', 'task.gate.decide', 'task.manager.start', 'task.done', 'task.note', 'task.blocked')
              LIMIT 1",
             [id],
@@ -746,7 +746,7 @@ pub(crate) fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
                 UNION ALL SELECT 1 FROM task_admissions
-                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.steer',
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.move', 'task.steer',
                  'task.interrupt', 'task.gate.decide', 'task.manager.start', 'task.done', 'task.note', 'task.blocked'))",
             [id],
             |row| row.get(0),

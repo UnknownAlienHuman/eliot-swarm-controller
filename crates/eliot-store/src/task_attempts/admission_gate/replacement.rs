@@ -113,6 +113,23 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
     }
     match summary.held_reason.as_deref() {
         Some("provider" | REPLACE_WAIT) => {
+            // The admission itself is the durable request until a Gate exists.
+            // A new revision or generation cannot inherit the Owner's choice.
+            if summary.held_reason.as_deref() == Some(REPLACE_WAIT)
+                && let Some((id, prior_attempt_id, route_id)) = db!(conn.query_row(
+                    "SELECT id,json_extract(receipt,'$.prior_attempt_id'),json_extract(receipt,'$.route_id')
+                     FROM task_admissions WHERE task_id=?1 AND method='task.move'
+                       AND json_extract(receipt,'$.response.rev')=?2 AND json_extract(receipt,'$.gen')=?3
+                     ORDER BY control_seq DESC LIMIT 1",
+                    params![task, summary.rev, summary.r#gen],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).optional())
+            {
+                return Ok(Some(ReplacementProposal {
+                    prior_attempt_id,
+                    reason: ReplacementReason::OwnerMove { id, route_id },
+                }));
+            }
             if let Some((verdict_id, prior_attempt_id)) =
                 analysis::replacement_proposal_on(conn, task)?
             {
@@ -240,9 +257,14 @@ fn replacement_basis_on(
         return Ok(None);
     };
     let applies = match &proposal.reason {
+        ReplacementReason::OwnerMove { .. } => !prior.quarantined,
         ReplacementReason::Provider { hold_scope } => {
-            provider_holds::task_route_hold_on(conn, &prior.route, None)?
-                .is_some_and(|(scope, _)| &scope == hold_scope)
+            // Once authorized, the replacement owns continuation. A short
+            // cooldown expiring between Gate, claim and Start must not strand
+            // the successor waiting for the original Hold to reappear.
+            task.held_reason.as_deref() != Some("provider")
+                || provider_holds::task_route_hold_on(conn, &prior.route, None)?
+                    .is_some_and(|(scope, _)| &scope == hold_scope)
         }
         ReplacementReason::CyberPolicy { refusal_seq } => {
             tasks::latest_task_cyber_policy_refusal_on(conn, &task.task_id)?.is_some_and(
@@ -313,10 +335,7 @@ pub(super) fn approved_replacement_on(
         .filter(|replacement| replacement.view.state == TaskGateState::Approved))
 }
 
-pub(super) fn pending_replacement_on(
-    conn: &Connection,
-    task: &str,
-) -> Result<Option<ReplacementAuthority>> {
+fn pending_replacement_on(conn: &Connection, task: &str) -> Result<Option<ReplacementAuthority>> {
     let raw: Option<String> = db!(conn.query_row(
         "SELECT json_extract(counters,'$.executor_replacement') FROM tasks WHERE id=?1",
         [task],
@@ -443,6 +462,7 @@ pub(super) fn decide_replacement_gate_tx(
                     "provider"
                 }
                 ReplacementReason::Analysis { .. } => "analysis",
+                ReplacementReason::OwnerMove { .. } => REPLACE_WAIT,
             }
             .to_owned(),
         );
@@ -495,11 +515,9 @@ fn authorize_replacement_tx(
         }
         return analysis::apply_replacement_proposal_tx(tx, &task.task_id, verdict_id, now);
     }
-    if matches!(
-        replacement.proposal.reason,
-        ReplacementReason::CyberPolicy { .. }
-    ) {
-        // The refusal names no Hold; once authorized, nothing remains to wait on.
+    if replacement.proposal.reason.uses_fallback() {
+        // The Hold still protects the source route. The new executor is
+        // neither waiting for that Hold nor probing it.
         tasks::set_provider_wait_tx(tx, &task.task_id, None)?;
     }
     let mut state = load_task_execution_state_on(tx, &task.task_id)?;
@@ -740,6 +758,7 @@ impl Store {
                 return Ok(events);
             }
             let reason = match &proposal.reason {
+                ReplacementReason::OwnerMove { .. } => "owner_move",
                 ReplacementReason::Provider { .. } => "route_unavailable",
                 ReplacementReason::CyberPolicy { .. } => "cyber_policy",
                 ReplacementReason::Analysis { .. } => "analysis_verdict",
