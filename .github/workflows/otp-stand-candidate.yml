@@ -1,0 +1,25 @@
+name: OTP stand candidate
+on:
+  push:
+    branches: [swarm/01M9WN33N0AEBZHC7WFTYDJR84-g1]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile the stand executable
+        run: cargo build --locked --profile dev -p eliot --bin swarm
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: otp-stand-windows
+          path: target/debug/swarm.exe
+          retention-days: 1
+          if-no-files-found: error
