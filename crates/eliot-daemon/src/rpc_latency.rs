@@ -13,7 +13,7 @@ use std::{
     panic::Location,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -355,14 +355,8 @@ mod writer {
         ($s:ident, ensure_committed_reads) => { $s.statement()?.current().ensure_committed_reads() };
         // Discovery coverage and retained paths live on the writer connection.
         ($s:ident, cleanup_listing_snapshot, $($arg:ident),*) => { $s.statement()?.current().cleanup_listing_snapshot($($arg),*) };
-        ($s:ident, ensure_task_control_durable) => {{
-            $s.observe();
-            $s.statement()?.current().ensure_task_control_durable()
-        }};
-        ($s:ident, projection_revision) => {{
-            $s.observe();
-            $s.statement()?.current().projection_revision()
-        }};
+        ($s:ident, ensure_task_control_durable) => { $s.statement()?.current().ensure_task_control_durable() };
+        ($s:ident, projection_revision) => { $s.statement()?.current().projection_revision() };
         ($s:ident, reserve_worktree_cache, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_cache($($arg),*) };
         ($s:ident, reserve_worktree_scratch, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_scratch($($arg),*) };
         // These checks require a healthy writer and autocommit. Run their
@@ -670,25 +664,6 @@ mod writer {
         // Each operation binds the complete argument list before the private
         // statement acquires the writer. A rejected group still answers every ID.
         macro_rules! change {
-        // The Store rechecks the exact oldest sequence and hash. A later
-        // admission must not invalidate that immutable journal witness.
-        ($s:ident, acknowledge_task_control, $seq:ident, $hash:ident) => {{
-            $s.observed.set(None);
-            $s.change(|store| store.acknowledge_task_control($seq, $hash))
-        }};
-        ($s:ident, record_task_control_notice, $message:ident, $now:ident) => {{
-            $s.observed.set(None);
-            $s.change(|store| store.record_task_control_notice($message, $now))
-        }};
-        // The Store rechecks the exact claim fence in its own transaction:
-        // Task revision and status, prior Attempt custody and Gate authority,
-        // the accepted route and qualification, Holds and account capacity.
-        // An unrelated write, including a no-op writer invocation, must not
-        // invalidate that proposal; a stale one still cannot admit.
-        ($s:ident, reconcile_task_replacement, $input:ident, $now:ident) => {{
-            $s.observed.set(None);
-            $s.change(|store| store.reconcile_task_replacement($input, $now))
-        }};
         ($s:ident, $name:ident, $items:ident, $now:ident; group) => {{
             let count = $items.len();
             $s.change(|store| Ok(store.$name($items, $now)))
@@ -738,7 +713,7 @@ mod writer {
             admit_task_interrupt(principal: &str, request: &TaskInterruptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
             admit_task_steer(principal: &str, request: &TaskSteerRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
             cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
-            create_task(principal: &str, request: &TaskCreateRequest, policy: Result<AcceptedWorkflowPolicy>, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            create_task(principal: &str, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             decide_task_gate(principal: &str, request: &TaskGateDecisionRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             mail_send(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
@@ -761,7 +736,6 @@ mod writer {
                 blocked: Vec<(AcceptedRouteBinding, RouteQualificationBinding)>,
                 now: i64,
             ) -> Result<Change<TaskClaimOutcome>> {
-                self.observed.set(None);
                 self.change(|store| {
                     store.ensure_task_control_durable()?;
                     for (binding, qualification) in blocked {
@@ -809,10 +783,6 @@ mod writer {
                 input: &TaskClaimInput,
                 now: i64,
             ) -> Result<Change<TaskManagerStartResponse>> {
-                // As with claim_task: the Store rechecks revision, authority,
-                // route, qualification, Holds and capacity in its transaction,
-                // so an unrelated write must not invalidate this proposal.
-                self.observed.set(None);
                 match caller {
                     Some(caller) => self.authorized(caller, |store, name| {
                         store.admit_task_manager(Some(name), request, input, now)
@@ -846,6 +816,7 @@ mod writer {
             background_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str, verb: &str) -> Result<bool>;
             begin_automatic_cleanup_apply(request: &CleanupApplyRequest, now: i64) -> Result<ReservedCleanup>;
             begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest, now: i64, job: bool) -> Result<ReservedCleanup>;
+            reconcile_cleanup_receipt(principal: &str, request: &CleanupApplyRequest) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>>;
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             begin_remote_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
@@ -872,7 +843,7 @@ mod writer {
             commit_acl_repair_notice(notice: &eliot_core::api::NotifyDefinitionArgs, now: i64) -> Result<Event>;
             commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Result<Event>;
             continue_due_provider_task(task: &str, hold: Option<&str>, reactions_enabled: bool, now: i64) -> Result<Vec<Event>>;
-            create_task_from_launch(launch: &SubmitCommand, definition: TaskDefinition, policy: AcceptedWorkflowPolicy, binding: Option<TaskLaunchBinding>, check_binding: Option<TaskLaunchCheckBinding>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            create_task_from_launch(launch: &SubmitCommand, definition: TaskDefinition, expected_revisions: (i64, i64), binding: Option<TaskLaunchBinding>, check_binding: Option<TaskLaunchCheckBinding>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             create_task_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             detach_chats(principal: &str, request: &ChatDetachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             digest_register(principal: &str, request: &SwarmDigestRequest, hidden: &[bool], now: i64) -> Result<DigestRegistered>;
@@ -1272,7 +1243,6 @@ mod writer {
 
     pub(crate) struct StoreLock {
         writer: AsyncMutex<Store>,
-        epoch: AtomicU64,
         mode_fence: tokio::sync::RwLock<()>,
         /// File publication excludes changes to project use and policy-dependent
         /// admission only. Always acquire before queueing for the SQL writer.
@@ -1313,17 +1283,14 @@ mod writer {
 
     // Caller-owned preparation state. No writer lease, exclusive queue slot or
     // reference to the writable connection can escape a statement. A read pins
-    // a committed projection until the next mutation. If a competing statement
-    // changes the Store, refuse the stale decision before starting SQL.
-    // Statements whose transaction rechecks its exact inputs reset this fence
-    // instead, so an unrelated write never invalidates their proposal.
+    // a committed projection until the next mutation. Each write transaction
+    // rechecks its exact inputs, so an unrelated write never invalidates it.
     type ManagerPolicy = Arc<eliot_core::Result<Vec<eliot_core::RemoteManagerGrant>>>;
 
     pub(crate) struct StoreAdmission<'a> {
         store: &'a StoreLock,
         site: &'static Location<'static>,
         snapshot: OnceCell<eliot_core::Result<eliot_store::Projection<'a>>>,
-        observed: Cell<Option<u64>>,
         remote: Option<GrantSnapshot<'a>>,
         managers: Option<ManagerPolicy>,
         // Ordinary admissions share this fence. Only shutdown changes mode.
@@ -1334,10 +1301,7 @@ mod writer {
     impl StoreAdmission<'_> {
         fn snapshot(&self) -> eliot_core::Result<&Store> {
             self.snapshot
-                .get_or_init(|| {
-                    self.observe();
-                    self.store.readers.snapshot()
-                })
+                .get_or_init(|| self.store.readers.snapshot())
                 .as_deref()
                 .map_err(Clone::clone)
         }
@@ -1346,7 +1310,6 @@ mod writer {
             &self,
             read: impl FnOnce(&Store) -> eliot_core::Result<T>,
         ) -> eliot_core::Result<T> {
-            self.observe();
             {
                 let lease = self.statement()?;
                 lease.current().ensure_committed_reads()?;
@@ -1363,48 +1326,31 @@ mod writer {
             result
         }
 
-        fn observe(&self) {
-            if self.observed.get().is_none() {
-                self.observed
-                    .set(Some(self.store.epoch.load(Ordering::Acquire)));
-            }
-        }
-
-        fn busy() -> eliot_core::Error {
-            eliot_core::Error::new(
-                eliot_core::ErrorCode::Busy,
-                "Store changed during admission; retry with the original operation ID",
-            )
-        }
-
         fn statement(&self) -> eliot_core::Result<WriterLease<'_>> {
             let store = self.store;
             let raw = match store.writer.try_lock() {
                 Ok(raw) => raw,
-                Err(_) if self.immediate => return Err(Self::busy()),
                 Err(_) => {
                     // A prepared write may have won the race since async admission.
                     // Never park a runtime worker behind its own executor.
                     let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle)
+                    match (self.immediate, tokio::runtime::Handle::try_current()) {
+                        (false, Ok(handle))
                             if handle.runtime_flavor()
                                 == tokio::runtime::RuntimeFlavor::MultiThread =>
                         {
                             tokio::task::block_in_place(|| store.writer.blocking_lock())
                         }
-                        Ok(_) => return Err(Self::busy()),
-                        Err(_) => store.writer.blocking_lock(),
+                        (false, Err(_)) => store.writer.blocking_lock(),
+                        _ => {
+                            return Err(eliot_core::Error::new(
+                                eliot_core::ErrorCode::Busy,
+                                "Store writer is busy; retry with the original operation ID",
+                            ));
+                        }
                     }
                 }
             };
-            if self
-                .observed
-                .get()
-                .is_some_and(|seen| seen != store.epoch.load(Ordering::Acquire))
-            {
-                return Err(Self::busy());
-            }
             Ok(store.guard(raw, self.site))
         }
 
@@ -1420,11 +1366,6 @@ mod writer {
                 .writer()
                 .set_remote_manager_policy(self.managers.clone());
             let result = apply(lease.writer());
-            // A subsequent statement may depend on this result. Preserve the
-            // fence through our own release, never through another writer's.
-            self.observed.set(Some(
-                self.store.epoch.load(Ordering::Relaxed).wrapping_add(1),
-            ));
             drop(lease);
             result
         }
@@ -1469,7 +1410,6 @@ mod writer {
     struct WriterLease<'a> {
         _local: std::marker::PhantomData<std::rc::Rc<()>>,
         guard: Option<MutexGuard<'a, Store>>,
-        changed: bool,
         store: &'a StoreLock,
         site: &'static Location<'static>,
         acquired: Instant,
@@ -1478,7 +1418,6 @@ mod writer {
 
     impl WriterLease<'_> {
         fn writer(&mut self) -> &mut Store {
-            self.changed = true;
             self.guard.as_deref_mut().expect("live Store guard")
         }
 
@@ -1498,9 +1437,6 @@ mod writer {
                 self.guard.as_ref().expect("live writer").is_write_faulted(),
                 Ordering::Release,
             );
-            if self.changed {
-                self.store.epoch.fetch_add(1, Ordering::Release);
-            }
             let hold = self.acquired.elapsed();
             // Keep aggregation and logging outside the writer.
             drop(self.guard.take());
@@ -1557,7 +1493,6 @@ mod writer {
                 readers: Arc::new(readers),
                 last_write_faulted: AtomicBool::new(store.is_write_faulted()),
                 writer: AsyncMutex::new(store),
-                epoch: AtomicU64::new(0),
                 mode_fence: tokio::sync::RwLock::new(()),
                 ordinary_waiter: Semaphore::new(1),
                 owner_gate_waiters: Semaphore::new(8),
@@ -1604,7 +1539,6 @@ mod writer {
             WriterLease {
                 _local: std::marker::PhantomData,
                 guard: Some(guard),
-                changed: false,
                 store: self,
                 site,
                 acquired: Instant::now(),
@@ -1702,7 +1636,6 @@ mod writer {
                 store: self,
                 site,
                 snapshot: OnceCell::new(),
-                observed: Cell::new(None),
                 remote: None,
                 managers: None,
                 _mode: mode,

@@ -63,17 +63,16 @@ pub(crate) fn restore_analysis_author_tx(
 pub(crate) fn create_task_definition_tx(
     tx: &Transaction<'_>,
     request: &TaskCreateRequest,
-    policy: Result<AcceptedWorkflowPolicy>,
     scope_admission: Result<()>,
     now: i64,
 ) -> Result<TaskMutationResponse> {
     request.validate()?;
     require_registered_task_project(tx, &request.definition.project_id)?;
     scope_admission?;
-    let policy = policy?;
+    let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
     check_dependencies(tx, &request.id, &request.definition.depends)?;
     let mut definition = request.definition.clone();
-    let review = *definition.review.get_or_insert(policy.review.enabled);
+    let review = *definition.review.get_or_insert(workflow.review.enabled);
     let (status, held_reason) = match definition.mode {
         TaskMode::Direct => (TaskStatus::Ready, None),
         TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
@@ -86,7 +85,7 @@ pub(crate) fn create_task_definition_tx(
     params![request.id, enum_text(status)?, definition.source_request,
         encode_json(&definition.scope)?, enum_text(definition.kind)?,
         enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
-        held_reason, definition.project_id, policy.workflow_rev, initial_task_counters()?, now],
+        held_reason, definition.project_id, workflow_rev, initial_task_counters()?, now],
 ));
     insert_revision(tx, &request.id, 1, None, &definition)?;
     sync_task_wait_tx(tx, &request.id, held_reason, now)?;

@@ -92,19 +92,11 @@ impl TaskLaunchCheckBinding {
     }
 }
 
-fn validate_task_launch_check_binding_tx(
-    conn: &Connection,
+fn validate_task_launch_check_binding(
+    workflow: &WorkflowDefinition,
     definition: &TaskDefinition,
-    workflow_rev: i64,
     binding: &TaskLaunchCheckBinding,
 ) -> Result<()> {
-    let (accepted_rev, workflow) = accepted_task_workflow(conn)?;
-    if accepted_rev != workflow_rev {
-        return Err(Error::new(
-            ErrorCode::StaleSubject,
-            "Accepted workflow changed before bound Task admission",
-        ));
-    }
     workflow.validate().map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -259,7 +251,7 @@ impl Store {
         &mut self,
         launch: &SubmitCommand,
         definition: TaskDefinition,
-        policy: AcceptedWorkflowPolicy,
+        expected_revisions: (i64, i64),
         binding: Option<TaskLaunchBinding>,
         check_binding: Option<TaskLaunchCheckBinding>,
         secrets: &core::SecretPolicy,
@@ -283,7 +275,7 @@ impl Store {
             binding,
             check_binding,
         };
-        self.admit_launch_task(method, control, Ok(policy), secrets, now)
+        self.admit_launch_task(method, control, Some(expected_revisions), secrets, now)
     }
 
     pub fn task_launch_binding(&self, task: &str) -> Result<Option<TaskLaunchBinding>> {
@@ -301,7 +293,7 @@ impl Store {
         &mut self,
         method: &str,
         control: LaunchTaskControl,
-        policy: Result<AcceptedWorkflowPolicy>,
+        expected_revisions: Option<(i64, i64)>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -318,12 +310,24 @@ impl Store {
         };
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
+                let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
+                let registration =
+                    crate::projects::project_registration_tx(tx, &request.definition.project_id)?;
+                // Boot replay verifies the original control frame. Every fresh
+                // launch depends on both revisions, even without frozen bindings.
+                if let Some((expected_workflow, expected_project)) = expected_revisions
+                    && (workflow_rev != expected_workflow
+                        || registration
+                            .as_ref()
+                            .is_none_or(|p| p.revision != expected_project))
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleSubject,
+                        "Goal launch policy changed before admission",
+                    ));
+                }
                 if let Some(binding) = &control.binding {
                     binding.validate()?;
-                    let registration = crate::projects::project_registration_tx(
-                        tx,
-                        &request.definition.project_id,
-                    )?;
                     if registration
                         .as_ref()
                         .is_none_or(|project| !binding.matches_project(project))
@@ -371,18 +375,14 @@ impl Store {
                         }
                     }
                 }
-                if let (Some(check_binding), Some(workflow_rev)) = (
-                    &control.check_binding,
-                    policy.as_ref().ok().map(|policy| policy.workflow_rev),
-                ) {
-                    validate_task_launch_check_binding_tx(
-                        tx,
+                if let Some(check_binding) = &control.check_binding {
+                    validate_task_launch_check_binding(
+                        &workflow,
                         &request.definition,
-                        workflow_rev,
                         check_binding,
                     )?;
                 }
-                let response = create_task_definition_tx(tx, &request, policy, Ok(()), now)?;
+                let response = create_task_definition_tx(tx, &request, Ok(()), now)?;
                 let receipt = LaunchTaskReceipt {
                     response: response.clone(),
                     launch_digest: control.launch_digest,

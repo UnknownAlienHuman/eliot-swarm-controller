@@ -40,28 +40,36 @@ impl Router {
             require_owner(principal)?;
         }
         let name = principal_name(principal);
-        let payload = encoded(&request)?;
         let mut store = self.inner.store.admission().await;
-        if let Some(mut retained) =
-            store.cleanup_apply_replay(&name, &request.id, APPLY, &payload)?
-        {
-            let active = self.cleanup_worker_is_live(&request.id);
-            if !active {
-                // The exact retry can also reconcile a previously dispatched
-                // worktree command whose durable applied result arrived late.
-                let (plan, response, _) =
-                    store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
-                retained = response;
-                if self.resume_native_apply(&mut store, &name, &request, &plan, &retained)? {
-                    retained.state = Some(CleanupJobState::Running);
-                    return cleanup_reply(visible_apply(retained, true));
-                }
+        // A busy slot permits readback only. Reconcile late worktree results
+        // for an inactive job without competing with its own live worker.
+        let worker = match self.claim_cleanup_worker(&request.id) {
+            Ok(worker) => worker,
+            Err(error) => {
+                let active = self.cleanup_worker_is_live(&request.id);
+                let retained = if active {
+                    store.cleanup_apply_replay(&name, &request.id, APPLY, &encoded(&request)?)?
+                } else {
+                    store
+                        .reconcile_cleanup_receipt(&name, &request)?
+                        .map(|(_, response)| response)
+                };
+                return cleanup_reply(visible_apply(retained.ok_or(error)?, active));
             }
-            return cleanup_reply(visible_apply(retained, active));
-        }
-        let worker = self.claim_cleanup_worker(&request.id)?;
+        };
+        // One Store statement replays and reserves under the writer lock, so an
+        // unrelated write cannot invalidate the admission. A None attempt is the
+        // retained receipt, including late worktree reconciliation.
         let (plan, mut response, attempt) =
             store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
+        if attempt.is_none() {
+            if self.resume_native_apply(worker, &mut store, &name, &request, &plan, &response)? {
+                response.state = Some(CleanupJobState::Running);
+                return cleanup_reply(visible_apply(response, true));
+            }
+            let active = self.cleanup_worker_is_live(&request.id);
+            return cleanup_reply(visible_apply(response, active));
+        }
         let accepted = visible_apply(response.clone(), true);
         tokio::spawn(async move {
             let _attempt = attempt;
@@ -88,15 +96,13 @@ impl Router {
     /// mutations and worktree removals keep their original dispatch fence.
     pub(super) fn resume_native_apply(
         &self,
+        worker: CleanupWorker,
         store: &mut crate::rpc_latency::StoreAdmission<'_>,
         principal: &str,
         request: &CleanupApplyRequest,
         plan: &CleanupPlan,
         response: &CleanupApplyResponse,
     ) -> Result<bool> {
-        let Ok(worker) = self.claim_cleanup_worker(&request.id) else {
-            return Ok(false);
-        };
         let Some(attempt) = store.reserve_native_recovery(principal, request, plan, response)?
         else {
             return Ok(false);
@@ -152,14 +158,22 @@ impl Router {
         })?;
         let payload = encoded(&request)?;
         let mut store = self.inner.store.admission().await;
-        if let Some(status) = store.cleanup_bulk_replay(OWNER, &request.id, APPLY_ALL, &payload)? {
-            return cleanup_reply(self.visible_bulk_status(
-                &store,
-                OWNER,
-                status,
-                self.cleanup_worker_is_live(&request.id),
-            )?);
-        }
+        // Reserve the slot before persisting Running. A busy slot can still
+        // serve an exact retry, but must never leave an unstarted job behind.
+        let worker = match self.claim_cleanup_worker(&request.id) {
+            Ok(worker) => worker,
+            Err(error) => {
+                let retained = store
+                    .cleanup_bulk_replay(OWNER, &request.id, APPLY_ALL, &payload)?
+                    .ok_or(error)?;
+                return cleanup_reply(self.visible_bulk_status(
+                    &store,
+                    OWNER,
+                    retained,
+                    self.cleanup_worker_is_live(&request.id),
+                )?);
+            }
+        };
         let mut status = CleanupJobStatus {
             id: request.id.clone(),
             state: CleanupJobState::Running,
@@ -170,10 +184,7 @@ impl Router {
         };
         let accepted = status.clone();
         let accepted_value = encoded(&accepted)?;
-        // The ordinary Store admission validates the ULID retry window on a
-        // receipt miss, including after write-history retention prunes it.
-        let worker = self.claim_cleanup_worker(&request.id)?;
-        store.record_write(
+        let admission = store.record_write(
             &request.id,
             OWNER,
             APPLY_ALL,
@@ -181,6 +192,12 @@ impl Router {
             &accepted_value,
             now_ms(),
         )?;
+        if !admission.is_new {
+            drop(worker);
+            let retained: CleanupJobStatus = serde_json::from_value(admission.result)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))?;
+            return cleanup_reply(self.visible_bulk_status(&store, OWNER, retained, false)?);
+        }
         tokio::spawn(async move {
             let router = &worker.0;
             let result = router
@@ -234,7 +251,6 @@ impl Router {
         Ok(())
     }
 
-    // Admission and worker registration both run behind the Store lock.
     pub(super) fn claim_cleanup_worker(&self, id: &str) -> Result<CleanupWorker> {
         let mut active = self.inner.cleanup_worker.lock_recover();
         self.check_cleanup_slot(active.as_deref())?;

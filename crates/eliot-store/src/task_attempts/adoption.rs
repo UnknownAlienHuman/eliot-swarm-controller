@@ -145,21 +145,12 @@ impl Store {
                         "Task Project registration changed after adoption preflight",
                     ));
                 }
-                let (workflow_rev, workflow) = super::tasks::accepted_task_workflow(tx)?;
                 let create = TaskCreateRequest {
                     id: request.id.clone(),
                     definition: request.definition.clone(),
                 };
-                let created = super::tasks::create_task_definition_tx(
-                    tx,
-                    &create,
-                    Ok(super::definitions::AcceptedWorkflowPolicy {
-                        workflow_rev,
-                        review: workflow.review,
-                    }),
-                    scope_admission,
-                    now,
-                )?;
+                let created =
+                    super::tasks::create_task_definition_tx(tx, &create, scope_admission, now)?;
                 let candidates = admission_gate::selected_routes_for_task_on(tx, &request.id, &request.definition.project_id)?;
                 let (routes_rev, route) = if replay_adopt_outcome.is_some() {
                     candidates.into_iter().find(|(_, route)| route.id == request.route_id)

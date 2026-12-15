@@ -80,16 +80,14 @@ impl Router {
         let subject = match recovery {
             NativeRecovery::Session(subject) => *subject,
             NativeRecovery::Cascade(principal, request) => {
-                let payload = encoded(&request)?;
                 let mut store = self.inner.store.admission().await;
-                if !self.cleanup_worker_is_live(&request.id)
-                    && store
-                        .cleanup_apply_replay(&principal, &request.id, "cleanup.apply", &payload)?
-                        .is_some()
+                if let Ok(worker) = self.claim_cleanup_worker(&request.id)
+                    && let Some((plan, response)) =
+                        store.reconcile_cleanup_receipt(&principal, &request)?
                 {
-                    let (plan, response, _) =
-                        store.begin_cleanup_apply(&principal, &request, now_ms(), true)?;
-                    self.resume_native_apply(&mut store, &principal, &request, &plan, &response)?;
+                    self.resume_native_apply(
+                        worker, &mut store, &principal, &request, &plan, &response,
+                    )?;
                 }
                 return Ok(());
             }

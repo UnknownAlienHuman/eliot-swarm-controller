@@ -226,18 +226,10 @@ impl Router {
                 let (store, admission) = self.lock_after_task_controls(false).await?;
                 (store, Some(admission))
             };
-            // Keep the Store guard through admission so a workflow edit cannot
-            // move the head between the policy read and the Task commit.
-            let workflow = store.current_workflow_policy();
+            // The Store reads the workflow head inside the Task commit, so an
+            // unrelated write between admission and commit cannot invalidate it.
             let change = crate::rpc_latency::measure_admission(|| {
-                store.create_task(
-                    &caller,
-                    &request,
-                    workflow,
-                    scope_admission,
-                    &policy,
-                    now_ms(),
-                )
+                store.create_task(&caller, &request, scope_admission, &policy, now_ms())
             })?;
 
             (
@@ -729,22 +721,11 @@ impl Router {
                 return Ok(Some(receipt));
             }
             self.check_command_admission_mode("launch")?;
-            if store.current_workflow_policy()?.workflow_rev != policy.workflow_rev
-                || store
-                    .get_project_registration("owner", &project)?
-                    .is_none_or(|current| current.revision != registration.revision)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleSubject,
-                    "Goal launch policy changed before admission",
-                ));
-            }
-
             verified_policy?;
             let change = store.create_task_from_launch(
                 launch,
                 definition,
-                policy,
+                (policy.workflow_rev, registration.revision),
                 binding,
                 check_binding,
                 &secrets,

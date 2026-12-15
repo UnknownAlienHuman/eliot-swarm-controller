@@ -339,13 +339,12 @@ impl Store {
         self.reserve_cleanup_apply("owner", request, now, CleanupAdmission::Automatic)
     }
 
-    fn reserve_cleanup_apply(
+    /// Reconcile an exact retry without admitting new cleanup work.
+    pub fn reconcile_cleanup_receipt(
         &mut self,
         principal: &str,
         request: &CleanupApplyRequest,
-        now: i64,
-        mode: CleanupAdmission,
-    ) -> Result<ReservedCleanup> {
+    ) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>> {
         self.ensure_writer_healthy()?;
         request.validate()?;
         let payload = serde_json::to_value(request)
@@ -382,6 +381,19 @@ impl Store {
                 replay::reconcile_worktrees(&tx, principal, request, &plan, &mut response)?;
                 commit_transaction(tx, &self.write_faulted)?;
             }
+            return Ok(Some((plan, response)));
+        }
+        Ok(None)
+    }
+
+    fn reserve_cleanup_apply(
+        &mut self,
+        principal: &str,
+        request: &CleanupApplyRequest,
+        now: i64,
+        mode: CleanupAdmission,
+    ) -> Result<ReservedCleanup> {
+        if let Some((plan, response)) = self.reconcile_cleanup_receipt(principal, request)? {
             return Ok((plan, response, None));
         }
         let mut plan = self.cleanup_plan(principal, &request.plan_id)?;

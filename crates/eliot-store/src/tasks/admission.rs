@@ -356,18 +356,14 @@ pub(crate) fn create_folder_task_tx(
     let admission =
         TaskAdmission::prepare("folder", &request.id, "task.create", request, secrets, now)?;
     admission.commit(tx, |tx| {
-        let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
+        let (workflow_rev, _) = accepted_task_workflow(tx)?;
         if workflow_rev != workflow_revision {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "Workflow changed before folder Task admission",
             ));
         }
-        let policy = AcceptedWorkflowPolicy {
-            workflow_rev,
-            review: workflow.review,
-        };
-        create_task_definition_tx(tx, request, Ok(policy), Ok(()), now)
+        create_task_definition_tx(tx, request, Ok(()), now)
     })
 }
 
@@ -427,7 +423,6 @@ impl Store {
         &mut self,
         principal: &str,
         request: &TaskCreateRequest,
-        policy: Result<AcceptedWorkflowPolicy>,
         scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
@@ -439,7 +434,7 @@ impl Store {
             request,
             secrets,
             now,
-            |tx| create_task_definition_tx(tx, request, policy, scope_admission, now),
+            |tx| create_task_definition_tx(tx, request, scope_admission, now),
         )
     }
 
@@ -454,10 +449,9 @@ impl Store {
         let mut admission =
             TaskAdmission::prepare("trigger", &request.id, "task.create", request, secrets, now)?;
         admission.trigger = Some(trigger);
-        let policy = self.current_workflow_policy();
         self.task_write(|tx| {
             admission.commit(tx, |tx| {
-                create_task_definition_tx(tx, request, policy, scope_admission, now)
+                create_task_definition_tx(tx, request, scope_admission, now)
             })
         })
     }
@@ -632,13 +626,11 @@ impl Store {
             ))
             .map_err(sql_error!())?;
         let applied = (|| {
-            let policy = self.current_workflow_policy();
             match record.method.as_str() {
                 "task.create" => self
                     .create_task(
                         "owner",
                         &decode_control_payload(&record)?,
-                        policy,
                         Ok(()),
                         secrets,
                         record.at,
@@ -648,7 +640,7 @@ impl Store {
                     .admit_launch_task(
                         &record.method,
                         decode_control_payload(&record)?,
-                        policy,
+                        None,
                         secrets,
                         record.at,
                     )
