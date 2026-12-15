@@ -10,6 +10,18 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+### Idle Task result after a Git read failure, 2026-12-14 (#2482)
+
+**Measured on Windows at `22f93a829`** with Git 2.56.1.windows.2 and a disposable Rust caller using the real controller, Store and worktrees. Moving `.git` aside after admission caused one `rev-parse` exit 128. Restoring it without a Task event triggered no immediate work. Operation `01M9VXKXV1ZNY66C6RME7BTVX6` retried once, 12 ms after its two-second deadline. Event 2 settled submission 1 at revision 1 in `checking`.
+
+### Pending results during unrelated Stop and Cancel requests, 2026-12-14 (#2482)
+
+**Measured at `22f93a829`** with four pending submissions and Git unavailable. At 0, 32 and 64 completed controls, the controller had run 9, 89 and 182 iterations, started 4, 8 and 13 observations and acquired 28, 62 and 105 result writer leases. Store recorded 32 pauses and 32 cancellations. After Git returned, result events 75, 70, 69 and 71 settled submissions 1–4 respectively, once each with their original IDs and revision 1.
+
+### Task controller restart during a Git outage, 2026-12-14 (#2482)
+
+**Measured at `22f93a829`** after another 32 Stops and 32 Cancels. Recreating the Router and controller and reopening SQLite during the outage gave 184 cumulative iterations, 20 observation starts and 146 result writer leases before restoration. Result events 71, 75, 69 and 70 settled submissions 1–4 once each. Across both four-Task runs the minimum same-Task interval was 2,038 ms. All nine submissions reached `checking` with matching `done_seq`, cleared waits and no resubmission. Attempts were seeded. Native stop proof and whole-process crash recovery were outside the probe.
+
 ### Disk claim receipts and independent model choices, 2026-12-14 (#2491)
 
 **Measured on Windows at `29bfaadf0`**, 201 samples per path with 0 and 1,000 unrelated waiters. Reclaim selected only the current ready and claim-gated disk waits (p99 0.928/7.134 ms). Both expired timers also fired. Independent selection with two models on one permitted profile selected reviewer, aggregate reviewer and analyst (projection p99 0.634/5.676 ms). An independent model on an excluded profile selected none. Both paths took zero writer locks. Shared-profile pairs were supplied directly to the projection because Task routes exclude legacy profiles. Control selection p99 was 0.574/1.461 ms for Stop and 0.882/1.105 ms for Cancel.

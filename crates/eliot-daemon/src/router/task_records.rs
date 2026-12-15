@@ -1262,11 +1262,12 @@ impl Router {
         task_reply(change.value)
     }
 
+    /// Returns false only when Store has scheduled another observation.
     pub(super) async fn drive_task_result(
         &self,
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (scan_writer, remote, superseded, submission, work, retry) = {
             let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
@@ -1289,7 +1290,7 @@ impl Router {
                 .await
                 .retained_local_scan_writer(task_id)?
             else {
-                return Ok(());
+                return Ok(true);
             };
             // A restored image can predate the arming write. In that
             // case the old unarmed bit is not absence proof.
@@ -1319,7 +1320,7 @@ impl Router {
                 Ok(Some(SecretScanOutcome::Finding)) => None,
                 Ok(Some(SecretScanOutcome::Unavailable)) => Some(ErrorCode::Unavailable),
                 Err(error) => Some(error.code),
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
             };
 
             let events = self
@@ -1344,7 +1345,7 @@ impl Router {
                         .store
                         .defer_task_done(task_id, submission.seq, &detail)
                         .await?;
-                    return Err(error.with_where("task.done.observe"));
+                    return Ok(false);
                 }
                 Err(error) => TaskDoneObservation::Rejected {
                     detail: self.safe_task_check_error(&error),
@@ -1363,7 +1364,7 @@ impl Router {
         } else if let Some(retry) = retry {
             self.drive_local_secret_scan_retry(retry, shutdown).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn drive_local_secret_scan_retry(
