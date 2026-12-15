@@ -22,6 +22,8 @@ mod transcript;
 use super::move_ui;
 use super::*;
 use crate::state::ConversationTarget;
+use eliot_core::api::CommandSubmitRequest;
+use eliot_core::api::auth_login::{AuthLoginRequest, AuthLoginResponse};
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
 
@@ -941,13 +943,15 @@ impl DesktopApp {
                 let turn = bound.turn.clone().unwrap_or_default();
                 let key = format!("interrupt:{}:{}:{turn}", bound.agent, bound.generation);
                 self.submit_watched(context, "Stop", key, move |data_dir, mutation_id| {
-                    client::block_on(client::submit_interrupt(
-                        data_dir,
+                    let mut request = CommandSubmitRequest::submit(
                         mutation_id,
-                        &bound.agent,
-                        bound.generation,
-                        turn,
-                    ))
+                        Some(bound.agent.clone()),
+                        "interrupt",
+                        serde_json::json!({}),
+                    );
+                    request.expected_generation = Some(bound.generation);
+                    request.expected_turn_id = Some(turn);
+                    client::block_on(client::call(data_dir, &request))
                 });
             }
             ChatMsg::StopTurnChosen => {
@@ -1015,9 +1019,16 @@ impl DesktopApp {
                 self.chat.sign_in_status =
                     Some((epoch, format!("Requesting a {harness} sign-in…")));
                 let _task = context.spawn_background(move |_| {
-                    let result = client::block_on(client::auth_login(&data_dir, &harness, None))
-                        .map(|reply| format!("{:?}", reply.status).to_lowercase())
-                        .map_err(|error| error.user_message());
+                    let result = client::block_on(eliot_client::client_call_typed(
+                        &data_dir,
+                        "auth.login",
+                        &AuthLoginRequest {
+                            harness: harness.clone(),
+                            revision: None,
+                        },
+                    ))
+                    .map(|reply: AuthLoginResponse| format!("{:?}", reply.status).to_lowercase())
+                    .map_err(|error| error.user_message());
                     Message::Chat(ChatMsg::SignInFinished(epoch, harness, result))
                 });
             }
@@ -1079,18 +1090,20 @@ impl DesktopApp {
                     choice.as_deref().unwrap_or_default()
                 );
                 self.submit_watched(context, verb, key, move |data_dir, mutation_id| {
-                    client::block_on(client::submit_approval(
-                        data_dir,
+                    let name = if approve { "approve" } else { "deny" };
+                    let mut args = serde_json::Map::new();
+                    if let Some(choice) = choice {
+                        args.insert("choice_id".to_owned(), serde_json::Value::String(choice));
+                    }
+                    let mut command = CommandSubmitRequest::submit(
                         mutation_id,
-                        client::ApprovalInput {
-                            agent: request.binding.agent.clone(),
-                            generation: request.binding.generation,
-                            request: request.binding.request.clone().unwrap_or_default(),
-                            approve,
-                            choice,
-                            feedback: None,
-                        },
-                    ))
+                        Some(request.binding.agent.clone()),
+                        name,
+                        serde_json::Value::Object(args),
+                    );
+                    command.expected_generation = Some(request.binding.generation);
+                    command.request_id = Some(request.binding.request.clone().unwrap_or_default());
+                    client::block_on(client::call(data_dir, &command))
                 });
             }
             ChatMsg::AnswerRequested(request) => {
@@ -1115,14 +1128,21 @@ impl DesktopApp {
                     crate::chat::text_hash(&answer)
                 );
                 self.submit_watched(context, "Answer", key, move |data_dir, mutation_id| {
-                    client::block_on(client::submit_answer(
-                        data_dir,
+                    if !answers.is_object() {
+                        return Err(eliot_core::Error::new(
+                            eliot_core::ErrorCode::Invalid,
+                            "answers must be a JSON object keyed by question id",
+                        ));
+                    }
+                    let mut command = CommandSubmitRequest::submit(
                         mutation_id,
-                        &request.binding.agent,
-                        request.binding.generation,
-                        request.binding.request.as_deref().unwrap_or_default(),
-                        answers,
-                    ))
+                        Some(request.binding.agent.clone()),
+                        "answer",
+                        serde_json::json!({ "answers": answers }),
+                    );
+                    command.expected_generation = Some(request.binding.generation);
+                    command.request_id = Some(request.binding.request.clone().unwrap_or_default());
+                    client::block_on(client::call(data_dir, &command))
                 });
             }
             ChatMsg::HoldCleared(epoch, outcome) => {
@@ -1214,13 +1234,14 @@ impl DesktopApp {
                     "Force stop",
                     key,
                     move |data_dir, mutation_id| {
-                        client::block_on(client::submit_stop(
-                            data_dir,
+                        let mut request = CommandSubmitRequest::submit(
                             mutation_id,
-                            &bound.agent,
-                            bound.generation,
-                            true,
-                        ))
+                            Some(bound.agent.clone()),
+                            "stop",
+                            serde_json::json!({ "force": true }),
+                        );
+                        request.expected_generation = Some(bound.generation);
+                        client::block_on(client::call(data_dir, &request))
                     },
                 );
                 if sent {
@@ -1264,13 +1285,24 @@ impl DesktopApp {
         self.set_status(format!("Add as a note ({mutation_id})…"));
         let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |_| {
-            let outcome = client::block_on(client::submit_inject(
-                &data_dir,
-                mutation_id,
-                &agent,
-                generation,
-                &text,
-            ))
+            let outcome = client::block_on(async {
+                client::check_text(&text, eliot_core::limits::MAX_TEXT_BYTES)?;
+                let args = serde_json::to_value(eliot_core::InjectArgs {
+                    text: text.clone(),
+                    point: eliot_core::InjectPoint::Soonest,
+                    expires_at_ms: None,
+                })
+                .map_err(|_| {
+                    eliot_core::Error::new(
+                        eliot_core::ErrorCode::Invalid,
+                        "the note could not be encoded",
+                    )
+                })?;
+                let mut request =
+                    CommandSubmitRequest::submit(mutation_id, Some(agent.clone()), "inject", args);
+                request.expected_generation = Some(generation);
+                client::call(&data_dir, &request).await
+            })
             .map(|reply| submit_note(&reply));
             Message::Chat(ChatMsg::NoteSubmitted(epoch, agent, revision, outcome))
         });
@@ -1318,13 +1350,14 @@ impl DesktopApp {
         let bound = BoundAction::agent_control(agent, generation);
         let key = format!("stop:{}:{}:false", bound.agent, bound.generation);
         let sent = self.submit_watched(context, "Stop Agent", key, move |data_dir, mutation_id| {
-            client::block_on(client::submit_stop(
-                data_dir,
+            let mut request = CommandSubmitRequest::submit(
                 mutation_id,
-                &bound.agent,
-                bound.generation,
-                false,
-            ))
+                Some(bound.agent.clone()),
+                "stop",
+                serde_json::json!({ "force": false }),
+            );
+            request.expected_generation = Some(bound.generation);
+            client::block_on(client::call(data_dir, &request))
         });
         if sent {
             self.chat.stopping = Some((agent.to_owned(), generation));

@@ -324,7 +324,7 @@ pub async fn fleet_totals(data_dir: &Path) -> Result<FleetTotals> {
             ..AgentListRequest::default()
         };
         async move {
-            crate::client::list_agents(data_dir, &params)
+            crate::client::call(data_dir, &params)
                 .await
                 .map(|page| page.total)
         }

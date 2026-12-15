@@ -688,10 +688,12 @@ pub(crate) fn submit_request(
     verb: &str,
     args: Value,
 ) -> Result<SubmitCommand, Failure> {
-    let mut request = SubmitCommand::new(mutation_id(supplied_id)?, verb);
-    request.target = target;
-    request.args = args;
-    Ok(request)
+    Ok(SubmitCommand::submit(
+        mutation_id(supplied_id)?,
+        target,
+        verb,
+        args,
+    ))
 }
 
 pub(crate) async fn submit_command(

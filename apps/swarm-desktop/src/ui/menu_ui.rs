@@ -48,6 +48,31 @@
 //! project the settings writer's `projects` section (k92 contract §2).
 
 use super::*;
+use eliot_core::api::{
+    AgentArchiveRequest, AgentDeleteRequest, AgentTreeResponse, ChatAttachRequest,
+    ChatDetachRequest, ChatTagRequest,
+};
+
+/// One organization mutation: placement or tags, never authority. The
+/// revision is the link revision the menu observed (0 for no overlay row);
+/// the Store refuses a write whose revision moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Organize {
+    Attach {
+        agent: String,
+        project: String,
+        revision: i64,
+    },
+    Detach {
+        agent: String,
+        revision: i64,
+    },
+    Tag {
+        agent: String,
+        tags: Vec<String>,
+        revision: i64,
+    },
+}
 
 /// What a right-click menu acts on, captured when it opened.
 #[derive(Clone, Debug, PartialEq)]
@@ -597,7 +622,7 @@ impl DesktopApp {
                 let agent = chooser.agent;
                 self.submit_organize(
                     format!("Attach to {}", choice.name),
-                    client::Organize::Attach {
+                    Organize::Attach {
                         agent: agent.id.clone(),
                         project: choice.project,
                         revision: agent.organization_revision.unwrap_or(0),
@@ -680,7 +705,7 @@ impl DesktopApp {
                     let tags = nav::field_tags(&std::mem::take(&mut self.menu.tag_fields));
                     self.submit_organize(
                         "Tags".to_owned(),
-                        client::Organize::Tag {
+                        Organize::Tag {
                             agent: agent.id.clone(),
                             tags,
                             revision: agent.organization_revision.unwrap_or(0),
@@ -848,12 +873,17 @@ impl DesktopApp {
         let what = if archived { "Archive" } else { "Unarchive" };
         self.set_status(format!("{what} ({mutation_id})…"));
         let _task = context.spawn_background(move |_| {
-            let outcome = client::block_on(client::archive_agent(
-                &data_dir,
-                mutation_id,
-                &agent.id,
-                archived,
-            ));
+            let outcome = client::block_on(async {
+                let request = AgentArchiveRequest {
+                    id: mutation_id,
+                    agent: agent.id.clone(),
+                    archived,
+                };
+                request.validate()?;
+                let reply: AgentTreeResponse =
+                    eliot_client::client_call_typed(&data_dir, "agent.archive", &request).await?;
+                Ok(reply.affected)
+            });
             Message::Menu(MenuMsg::Archived(agent, archived, reopen, outcome))
         });
     }
@@ -1057,7 +1087,7 @@ impl DesktopApp {
             (Action::Detach, Target::Agent(agent)) => {
                 self.submit_organize(
                     "Detach from project".to_owned(),
-                    client::Organize::Detach {
+                    Organize::Detach {
                         agent: agent.id.clone(),
                         revision: agent.organization_revision.unwrap_or(0),
                     },
@@ -1108,14 +1138,24 @@ impl DesktopApp {
             let key = format!("delete:{id}");
             let leave = Some(id.clone());
             self.submit_lifecycle("Delete", key, leave, context, move |data_dir, mutation| {
-                client::block_on(client::delete_agent(data_dir, mutation, &id, generation)).map(
-                    |count| {
-                        format!(
-                            "{} removed",
-                            eliot_core::count_words(count as u64, "task", "tasks")
-                        )
-                    },
-                )
+                client::block_on(async {
+                    let request = AgentDeleteRequest {
+                        native_subtree: generation.is_some(),
+                        native_subtree_generation: generation,
+                        id: mutation,
+                        agent: id,
+                    };
+                    request.validate()?;
+                    let reply: AgentTreeResponse =
+                        eliot_client::client_call_typed(data_dir, "agent.delete", &request).await?;
+                    Ok(reply.affected)
+                })
+                .map(|count| {
+                    format!(
+                        "{} removed",
+                        eliot_core::count_words(count as u64, "task", "tasks")
+                    )
+                })
             });
         }
     }
@@ -1165,12 +1205,48 @@ impl DesktopApp {
     fn submit_organize(
         &mut self,
         what: String,
-        change: client::Organize,
+        change: Organize,
         context: &ComponentContext<Self>,
     ) {
         let key = format!("organize:{change:?}");
         self.submit_lifecycle(&what, key, None, context, move |data_dir, id| {
-            client::block_on(client::organize(data_dir, id, change)).map(|reply| {
+            let result = match change {
+                Organize::Attach {
+                    agent,
+                    project,
+                    revision,
+                } => client::block_on(client::call(
+                    data_dir,
+                    &ChatAttachRequest {
+                        id,
+                        agents: vec![agent],
+                        project,
+                        expected_revision: Some(vec![revision]),
+                    },
+                )),
+                Organize::Detach { agent, revision } => client::block_on(client::call(
+                    data_dir,
+                    &ChatDetachRequest {
+                        id,
+                        agents: vec![agent],
+                        expected_revision: Some(vec![revision]),
+                    },
+                )),
+                Organize::Tag {
+                    agent,
+                    tags,
+                    revision,
+                } => client::block_on(client::call(
+                    data_dir,
+                    &ChatTagRequest {
+                        id,
+                        agents: vec![agent],
+                        tags,
+                        expected_revision: Some(vec![revision]),
+                    },
+                )),
+            };
+            result.map(|reply| {
                 reply
                     .links
                     .iter()

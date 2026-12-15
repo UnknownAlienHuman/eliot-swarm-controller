@@ -18,8 +18,9 @@ use super::*;
 use crate::feed::DecisionReceipt;
 use eliot_core::api::{
     OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse,
-    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxResponse, ProfileCommandIssue,
-    auth_login::{AuthLoginResponse, AuthLoginStatus},
+    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
+    ProfileCommandIssue,
+    auth_login::{AuthLoginRequest, AuthLoginResponse, AuthLoginStatus},
 };
 
 /// The choice that asks the daemon for its recommended action.
@@ -586,7 +587,13 @@ impl DesktopApp {
                         choice: choice.clone(),
                         args,
                     };
-                    let result = client::block_on(client::owner_decide(&data_dir, &request));
+                    let result = client::block_on(async {
+                        request.validate()?;
+                        let reply: OwnerDecideResponse =
+                            eliot_client::client_call_typed(&data_dir, "owner.decide", &request)
+                                .await?;
+                        Ok(reply)
+                    });
                     Message::Inbox(InboxMsg::Decided(key, at, choice, words, Box::new(result)))
                 });
             }
@@ -607,11 +614,18 @@ impl DesktopApp {
                 self.inbox.auth_signing.insert(task.clone());
                 self.inbox.auth_outcomes.remove(&task);
                 let _task = context.spawn_background(move |_| {
-                    let result = client::block_on(client::auth_login(
-                        &data_dir,
-                        &harness,
-                        Some(revision.clone()),
-                    ));
+                    let result = client::block_on(async {
+                        let reply: AuthLoginResponse = eliot_client::client_call_typed(
+                            &data_dir,
+                            "auth.login",
+                            &AuthLoginRequest {
+                                harness,
+                                revision: Some(revision),
+                            },
+                        )
+                        .await?;
+                        Ok(reply)
+                    });
                     Message::Inbox(InboxMsg::AuthLoginResult(task, Box::new(result)))
                 });
             }
@@ -826,8 +840,19 @@ impl DesktopApp {
         }
         let after = self.inbox.after.clone();
         self.spawn_read(context, move || {
-            let read = client::block_on(client::owner_inbox(&data_dir, after))
-                .map_err(|error| error.user_message());
+            let request = OwnerInboxRequest {
+                after,
+                limit: Some(OwnerInboxRequest::MAX_ROWS),
+            };
+            let read: Fallible<OwnerInboxResponse> = match request.effective_limit() {
+                Err(error) => Err(error.user_message()),
+                Ok(_) => client::block_on(eliot_client::client_call_typed(
+                    &data_dir,
+                    "owner.inbox",
+                    &request,
+                ))
+                .map_err(|error| error.user_message()),
+            };
             ShellMsg::Inbox(InboxMsg::Loaded(read))
         });
     }
@@ -943,7 +968,13 @@ impl DesktopApp {
         // The original request also covers loss before the binding committed.
         request.readback = matches!(operation, BatchOperation::Read);
         let _task = context.spawn_background(move |_| {
-            let result = client::block_on(client::owner_decide_bulk(&data_dir, &request));
+            let result = client::block_on(async {
+                request.validate()?;
+                let reply: OwnerBulkDecideResponse =
+                    eliot_client::client_call_typed(&data_dir, "owner.decide.bulk", &request)
+                        .await?;
+                Ok(reply)
+            });
             Message::Inbox(InboxMsg::BatchFinished(
                 request.id,
                 operation,

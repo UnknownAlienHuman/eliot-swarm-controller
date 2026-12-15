@@ -1,50 +1,37 @@
-//! Typed RPC caller for the desktop client.
+//! The desktop's one way to the daemon.
 //!
-//! Every call goes through the existing authenticated daemon client
-//! (`eliot_client::client_call_typed` and the `eliot_core::api` DTOs) and runs
-//! the same request/response validators the CLI runs; deserialization alone
-//! is not validation. There is no second executor, no UI-owned database and
-//! no new endpoint. Configuration reads and writes (profiles, projects,
-//! rules, scripts) live in [`crate::config_client`], the Settings page's one
+//! Screens pass `eliot_core::api` request values to [`call`] (async) or
+//! [`load`] (one blocking worker read with its reply mapping); both run on
+//! the application's one tokio runtime and through the existing
+//! authenticated daemon client, with the same request/response validators
+//! the CLI runs. Deserialization alone is not validation. There is no
+//! per-method function here: what stays composes more than one call
+//! (paging, polling, fan-out, compat fallbacks) or is shared request
+//! plumbing. Configuration reads and writes (profiles, projects, rules,
+//! scripts) live in [`crate::config_client`], the Settings page's one
 //! client module.
 
 use eliot_core::ErrorCode;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
     time::Duration,
 };
 
-use eliot_core::api::HarnessListResponse;
 #[cfg(windows)]
 use eliot_core::api::auth_login::{
     MAX_NATIVE_AUTH_HELPER_FRAME_BYTES, NATIVE_AUTH_HELPER_PROTOCOL_VERSION, NativeAuthHelperReply,
     NativeAuthHelperRequest, NativeAuthOperation,
 };
 use eliot_core::api::{
-    AgentArchiveRequest, AgentDeleteRequest, AgentGetRequest, AgentGetResponse, AgentListRequest,
-    AgentListResponse, AgentResultRequest, AgentResultResponse, AgentTreeResponse, ArchivedFilter,
-    ChatAttachRequest, ChatDetachRequest, ChatOrganizationMutationResponse,
-    ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest, Checked,
-    CleanupApplyRequest, CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan,
-    CleanupPlanRequest, CleanupStatusRequest, CommandCancelRequest, CommandCancelResponse,
-    CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest, CommandResolution,
-    CommandResolveRequest, CommandResolveResponse, CommandSubmitRequest, CommandSubmitResponse,
-    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse,
-    EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
-    EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary, HandoffRequest,
-    HandoffResponse, HarnessModelsRequest, HarnessModelsResponse, LaunchIntentGetRequest,
-    LaunchIntentView, LaunchQueueListRequest, LaunchQueueRequest, LaunchQueueView, OrgGroupView,
-    ReparentRequest, ReparentResponse, SwitchRequest, SwitchResponse, TurnPreviewWatchRequest,
-    TurnPreviewWatchResponse, UsageSummaryRequest, UsageSummaryResponse,
-    auth_login::{
-        AuthDesktopClaimRequest, AuthDesktopClaimResponse, AuthDesktopPollRequest,
-        AuthDesktopPollResponse, AuthDesktopReportRequest, AuthDesktopReportResponse,
-        AuthLoginRequest, AuthLoginResponse,
-    },
+    AgentListRequest, AgentListResponse, AgentResultRequest, AgentResultResponse, ArchivedFilter,
+    ChatOrganizationRequest, ChatOrganizationResponse, Checked, CleanupApplyRequest,
+    CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan, CleanupPlanRequest,
+    CleanupStatusRequest, CommandGetRequest, DaemonStatusRequest, DaemonStatusResponse,
+    DiagnoseRequest, EventsBoundsRequest, EventsFilter, EventsReadRequest, EventsReadResponse,
+    EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary, LaunchQueueListRequest,
+    LaunchQueueView, OrgGroupView,
 };
-use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{Command, Error, Result};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -63,28 +50,45 @@ pub fn data_dir() -> Result<PathBuf> {
     eliot_client::resolve_data_dir(None)
 }
 
-pub async fn harness_ui(data_dir: &Path) -> Result<Weak<HarnessListResponse>> {
-    eliot_client::harness_ui(data_dir)
-        .await
-        .map(|inventory| Arc::downgrade(&inventory))
-}
-
 /// One fresh mutation id per user action. Callers retain it and pass it back
 /// on retry instead of minting a second id.
 pub fn new_mutation_id() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-/// Drive one async daemon call from a non-async UI worker thread.
+/// The application's one tokio runtime, built once and shared by every
+/// worker thread's [`block_on`]. It is `Send` and `Sync`: concurrent
+/// `block_on` calls from different worker threads each drive their own
+/// work on the calling thread.
+static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("desktop tokio runtime")
+    })
+}
+
+/// Drive one async daemon call from a non-async UI worker thread, on the
+/// application's one runtime.
 pub fn block_on<F>(future: F) -> F::Output
 where
     F: std::future::Future,
 {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("desktop tokio runtime")
-        .block_on(future)
+    runtime().block_on(future)
+}
+
+/// One daemon request from a worker thread: the request's own check, the
+/// authenticated call and the reply's check against the request (see
+/// [`call`]), then `on_reply` maps the outcome to the worker's return.
+/// Screens pass request values; there is no per-method function here.
+pub fn load<R, T>(data_dir: &Path, request: R, on_reply: impl FnOnce(Result<R::Reply>) -> T) -> T
+where
+    R: Checked,
+{
+    on_reply(block_on(call(data_dir, &request)))
 }
 
 /// One daemon call: the request's own check, the authenticated call, and
@@ -228,7 +232,9 @@ pub fn invalid_reply(method: &str, what: &str) -> Error {
     )
 }
 
-fn check_text(text: &str, max_bytes: usize) -> Result<()> {
+/// One owned input text, bound the way every submitter bounds it: never
+/// blank, never over `max_bytes`.
+pub fn check_text(text: &str, max_bytes: usize) -> Result<()> {
     if text.trim().is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -242,57 +248,6 @@ fn check_text(text: &str, max_bytes: usize) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// One validated `agent.list` page. The response passes the canonical
-/// `validate_response` (row filters, cursor, totals), not only row checks.
-pub async fn list_agents(data_dir: &Path, params: &AgentListRequest) -> Result<AgentListResponse> {
-    let reply: AgentListResponse = call(data_dir, params).await?;
-    Ok(reply)
-}
-
-/// The `agent.list` error, worded for the sidebar's Show archived toggle.
-pub fn archived_filter_error(error: &Error) -> String {
-    error.user_message()
-}
-
-/// `agent.archive` (Owner only): hide or show an idle or ended Agent tree
-/// in the default list (archiving an ended one needs its custody resolved);
-/// durable, idempotent by mutation id. Returns the number of Agents it
-/// changed.
-pub async fn archive_agent(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    archived: bool,
-) -> Result<usize> {
-    let request = AgentArchiveRequest {
-        id: mutation_id,
-        agent: agent.to_owned(),
-        archived,
-    };
-    request.validate()?;
-    let reply: AgentTreeResponse = typed_call(data_dir, "agent.archive", &request).await?;
-    Ok(reply.affected)
-}
-
-/// `agent.delete` cleans up eligible task worktrees and native chats before
-/// removing the stopped or failed tree's records.
-pub async fn delete_agent(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    native_subtree_generation: Option<i64>,
-) -> Result<usize> {
-    let request = AgentDeleteRequest {
-        native_subtree: native_subtree_generation.is_some(),
-        native_subtree_generation,
-        id: mutation_id,
-        agent: agent.to_owned(),
-    };
-    request.validate()?;
-    let reply: AgentTreeResponse = typed_call(data_dir, "agent.delete", &request).await?;
-    Ok(reply.affected)
 }
 
 /// Follow progress pages until there is a review the caller can show or use.
@@ -412,61 +367,6 @@ fn lacks_disk_usage_freshness(error: &Error) -> bool {
             .is_some_and(|details| details.field == "params.<unknown-field>")
 }
 
-async fn typed_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
-    data_dir: &Path,
-    method: &str,
-    request: &Req,
-) -> Result<Resp> {
-    let params = serde_json::to_value(request).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            format!("{method} request could not be encoded"),
-        )
-    })?;
-    let mut raw = eliot_client::client_call(data_dir, method, params).await?;
-    eliot_core::api::discovery::decode_reply(method, &mut raw)
-        .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))
-}
-
-/// Full readback for one Agent: generation, active turn, pending requests,
-/// profile snapshot and effective settings.
-pub async fn get_agent(data_dir: &Path, id: &str) -> Result<AgentGetResponse> {
-    let params = AgentGetRequest::new(id);
-    let reply: AgentGetResponse = call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// One `turn.preview.watch` long poll for the live draft of exactly this
-/// turn: its current state without `revision`; with the last revision
-/// returned, a wait of up to 20 s for another one (a timeout echoes it with
-/// no preview).
-pub async fn turn_preview_watch(
-    data_dir: &Path,
-    agent: &str,
-    generation: i64,
-    turn_id: &str,
-    revision: Option<u64>,
-) -> Result<TurnPreviewWatchResponse> {
-    let params = TurnPreviewWatchRequest {
-        agent: agent.to_owned(),
-        generation,
-        turn_id: turn_id.to_owned(),
-        revision,
-    };
-    call(data_dir, &params).await
-}
-
-/// Owner-scoped failure diagnosis for one command, Agent or agent:turn.
-/// The desktop shows the one-line summary in Agent details; the full chain
-/// lives behind `swarm why`.
-pub async fn diagnose(data_dir: &Path, target: &str) -> Result<DiagnoseResponse> {
-    let params = DiagnoseRequest {
-        target: target.to_owned(),
-    };
-    let reply: DiagnoseResponse = call(data_dir, &params).await?;
-    Ok(reply)
-}
-
 /// Why a submitted input did not start, or `None` while its command is
 /// still pending or went through. A rejected or failed command is definite
 /// (Retry may submit again); `unknown` is not, and neither is a pending
@@ -514,7 +414,10 @@ pub async fn input_failure(
         origin: field("origin").unwrap_or_else(|| "unknown".to_owned()),
         definite,
     };
-    if let Ok(reply) = diagnose(data_dir, target).await
+    let diagnosis = DiagnoseRequest {
+        target: target.to_owned(),
+    };
+    if let Ok(reply) = call(data_dir, &diagnosis).await
         && let Some(step) = eliot_core::api::diagnosis_reason(&reply.steps)
     {
         if read.state == CommandState::Cancelled {
@@ -555,7 +458,7 @@ pub async fn agent_results(
 ) -> Result<TranscriptResults> {
     let mut params = AgentResultRequest::new(agent);
     params.limit = limit;
-    let first = agent_result_page(data_dir, &params).await?;
+    let first = call(data_dir, &params).await?;
     let mut turns = first.turns;
     let mut next = first.next;
     let mut boundaries = first.generation_boundaries;
@@ -563,7 +466,7 @@ pub async fn agent_results(
         let Some(before) = next.take() else { break };
         params.before = Some(before);
         params.limit = limit - turns.len();
-        let page = agent_result_page(data_dir, &params).await?;
+        let page: AgentResultResponse = call(data_dir, &params).await?;
         if page.generation != first.generation || (page.turns.is_empty() && page.next.is_some()) {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -582,14 +485,6 @@ pub async fn agent_results(
     })
 }
 
-async fn agent_result_page(
-    data_dir: &Path,
-    params: &AgentResultRequest,
-) -> Result<AgentResultResponse> {
-    let page = call(data_dir, params).await?;
-    Ok(page)
-}
-
 /// Filter for one conversation: its Agent and the kinds the view consumes,
 /// so the feed never carries the tool/token traffic of the whole fleet.
 pub fn chat_filter(agent: &str) -> EventsFilter {
@@ -600,16 +495,9 @@ pub fn chat_filter(agent: &str) -> EventsFilter {
     }
 }
 
-/// Retention floor and committed high-water: the snapshot cursor.
-pub async fn events_bounds(data_dir: &Path, filter: &EventsFilter) -> Result<EventsBoundsResponse> {
-    let params = EventsBoundsRequest {
-        filter: filter.clone(),
-    };
-    call(data_dir, &params).await
-}
-
-/// One validated `events.read` page strictly after `after`.
-pub async fn events_read(
+/// One validated `events.read` page strictly after `after`, shared by the
+/// event compositions below.
+async fn events_read(
     data_dir: &Path,
     after: i64,
     limit: usize,
@@ -618,23 +506,6 @@ pub async fn events_read(
     let params = EventsReadRequest {
         after,
         limit,
-        filter: filter.clone(),
-    };
-    call(data_dir, &params).await
-}
-
-/// Long-poll for the first event after `after` matching `filter`, waiting
-/// at most `wait_ms`: the reply's `next` is the cursor to wait from next.
-async fn events_wait(
-    data_dir: &Path,
-    after: i64,
-    filter: &EventsFilter,
-    wait_ms: u64,
-) -> Result<EventsSubscribeResponse> {
-    let params = EventsSubscribeRequest {
-        after,
-        limit: 1,
-        wait_ms,
         filter: filter.clone(),
     };
     call(data_dir, &params).await
@@ -655,7 +526,18 @@ pub async fn event_batch(
     use crate::live::{COALESCE_MS, DRAIN_LIMIT, DRAIN_PAGES, WAKE_WAIT_MS};
 
     let mut batch = if wake {
-        let page = events_wait(data_dir, after, filter, WAKE_WAIT_MS).await?;
+        // Long-poll for the first event, waiting at most `WAKE_WAIT_MS`:
+        // the reply's `next` is the cursor to wait from next.
+        let page = call(
+            data_dir,
+            &EventsSubscribeRequest {
+                after,
+                limit: 1,
+                wait_ms: WAKE_WAIT_MS,
+                filter: filter.clone(),
+            },
+        )
+        .await?;
         if page.lagged || (page.events.is_empty() && !page.truncated) {
             return Ok(page);
         }
@@ -682,23 +564,6 @@ pub async fn event_batch(
         }
     }
     Ok(batch)
-}
-
-/// Read `(from, through]` for the filter to the end. Events above `through`
-/// are dropped: live delivery continues from `through` and will carry them,
-/// so nothing is applied twice or skipped. An agent filter keeps the work to
-/// that Agent's own rows (the daemon reads them through its agent index).
-pub async fn scan_events(
-    data_dir: &Path,
-    from: i64,
-    through: i64,
-    filter: &EventsFilter,
-) -> Result<Vec<eliot_core::Event>> {
-    let scan = scan_pages(from, through, usize::MAX, &|| false, |after| {
-        events_read(data_dir, after, EVENT_SCAN_ROWS, filter)
-    })
-    .await?;
-    Ok(scan.events)
 }
 
 /// What a budgeted scan read and where it stopped.
@@ -807,7 +672,16 @@ pub async fn input_texts(
         .any(|(_, read)| read.as_ref().is_ok_and(redacted_mail));
     let mail: Vec<eliot_core::api::MailDelivery> = if redacted {
         futures_util::stream::iter(deliveries)
-            .map(|delivery| read_mail(data_dir, agent, delivery))
+            // One delivery of the mailbox (`mail.read`, read-only; the
+            // Owner names the mailbox).
+            .map(|delivery| async move {
+                let request = eliot_core::api::MailReadRequest {
+                    agent: Some(agent.to_owned()),
+                    delivery_id: (*delivery).clone(),
+                };
+                let read: eliot_core::api::MailDelivery = call(data_dir, &request).await?;
+                Ok::<_, Error>(read)
+            })
             .buffer_unordered(MAX_CONCURRENT_READS)
             .filter_map(|read| async move { read.ok() })
             .collect()
@@ -834,21 +708,6 @@ pub async fn input_texts(
 fn redacted_mail(read: &Command) -> bool {
     read.args.get("notice_kind").and_then(Value::as_str) == Some("mail")
         && read.args.get("redacted").and_then(Value::as_bool) == Some(true)
-}
-
-/// One delivery of `agent`'s mailbox (`mail.read`, read-only; the Owner
-/// names the mailbox).
-pub async fn read_mail(
-    data_dir: &Path,
-    agent: &str,
-    delivery: &str,
-) -> Result<eliot_core::api::MailDelivery> {
-    let request = eliot_core::api::MailReadRequest {
-        agent: Some(agent.to_owned()),
-        delivery_id: delivery.to_owned(),
-    };
-    let read: eliot_core::api::MailDelivery = call(data_dir, &request).await?;
-    Ok(read)
 }
 
 /// What a retained command put in front of the model: a Swarm note
@@ -879,47 +738,6 @@ fn input_text(read: &Command) -> InputText {
     InputText::Loaded(text)
 }
 
-fn submit_request(
-    mutation_id: String,
-    target: Option<String>,
-    verb: &str,
-    args: Value,
-) -> Result<CommandSubmitRequest> {
-    let mut request = CommandSubmitRequest::new(mutation_id, verb);
-    request.target = target;
-    request.args = args;
-    Ok(request)
-}
-
-async fn submit(data_dir: &Path, request: &CommandSubmitRequest) -> Result<CommandSubmitResponse> {
-    let reply: CommandSubmitResponse = call(data_dir, request).await?;
-    Ok(reply)
-}
-
-/// One retained command with its admitted args and state.
-/// Swarm autonomy (`autonomy.get`, Owner only): the daemon's last 24 hours
-/// when `since_ms` is `None`, else from `since_ms` to now.
-pub async fn autonomy(
-    data_dir: &Path,
-    since_ms: Option<i64>,
-) -> Result<eliot_core::api::AutonomyResponse> {
-    let request = eliot_core::api::AutonomyRequest { since_ms };
-    eliot_client::client_call_typed(data_dir, "autonomy.get", &request).await
-}
-
-/// One page of the Owner decision queue (`owner.inbox`).
-pub async fn owner_inbox(
-    data_dir: &Path,
-    after: Option<String>,
-) -> Result<eliot_core::api::OwnerInboxResponse> {
-    let request = eliot_core::api::OwnerInboxRequest {
-        after,
-        limit: Some(eliot_core::api::OwnerInboxRequest::MAX_ROWS),
-    };
-    request.effective_limit()?;
-    eliot_client::client_call_typed(data_dir, "owner.inbox", &request).await
-}
-
 pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSidebarResponse> {
     use eliot_core::api::{DaemonSidebarRequest, DaemonSidebarResponse, ProfileCommandIssue};
 
@@ -941,25 +759,6 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
         };
     ProfileCommandIssue::validate_list(&status.profile_command_issues)?;
     Ok(status)
-}
-
-/// Decide one inbox item (`owner.decide`): an offered choice, `recommended`
-/// or `snooze`, bound to the revision shown. The caller keeps `id` and
-/// sends it again on retry; a stale item comes back as `stale_item`.
-pub async fn owner_decide(
-    data_dir: &Path,
-    request: &eliot_core::api::OwnerDecideRequest,
-) -> Result<eliot_core::api::OwnerDecideResponse> {
-    request.validate()?;
-    eliot_client::client_call_typed(data_dir, "owner.decide", request).await
-}
-
-pub async fn owner_decide_bulk(
-    data_dir: &Path,
-    request: &eliot_core::api::OwnerBulkDecideRequest,
-) -> Result<eliot_core::api::OwnerBulkDecideResponse> {
-    request.validate()?;
-    eliot_client::client_call_typed(data_dir, "owner.decide.bulk", request).await
 }
 
 /// One Owner assignment mutation: `project.assignment.claim` (a named
@@ -1010,80 +809,6 @@ pub async fn assignment_change(
         return Err(invalid_reply(method, "it names another project"));
     }
     Ok(reply)
-}
-
-/// One Owner `project.transfer` action (begin, launch, commit or cancel)
-/// at the assignment revision shown. The same request reads its retained
-/// result back; a fresh id checks a changed condition.
-pub async fn project_transfer(
-    data_dir: &Path,
-    request: &eliot_core::api::ProjectTransferRequest,
-) -> Result<eliot_core::api::ProjectTransferResult> {
-    request.validate()?;
-    let reply: eliot_core::api::ProjectTransferResult = eliot_client::client_call_typed(
-        data_dir,
-        eliot_core::api::PROJECT_TRANSFER_METHOD,
-        request,
-    )
-    .await?;
-    if reply.id != request.id || reply.assignment.project != request.project {
-        return Err(invalid_reply(
-            eliot_core::api::PROJECT_TRANSFER_METHOD,
-            "it does not match the request",
-        ));
-    }
-    Ok(reply)
-}
-
-/// Queue a note for the project's other working Agents
-/// (`project.broadcast`): each recipient with its captured generation,
-/// turn and insertion command.
-pub async fn project_broadcast(
-    data_dir: &Path,
-    request: &eliot_core::api::ProjectBroadcastRequest,
-) -> Result<eliot_core::api::ProjectBroadcastResponse> {
-    call(data_dir, request).await
-}
-
-/// Queue native sign-in for one harness, optionally bound to the inbox
-/// revision shown by the desktop. This is a direct Owner action, not an
-/// `owner.decide` choice.
-pub async fn auth_login(
-    data_dir: &Path,
-    harness: &str,
-    revision: Option<String>,
-) -> Result<AuthLoginResponse> {
-    let request = AuthLoginRequest {
-        harness: harness.to_owned(),
-        revision,
-    };
-    eliot_client::client_call_typed(data_dir, "auth.login", &request).await
-}
-
-/// Read native login work for the interactive Owner desktop.
-pub async fn auth_desktop_poll(data_dir: &Path) -> Result<AuthDesktopPollResponse> {
-    eliot_client::client_call_typed(data_dir, "auth.desktop.poll", &AuthDesktopPollRequest {}).await
-}
-
-/// Claim one exact native login task after the desktop is ready to launch it.
-pub async fn auth_desktop_claim(
-    data_dir: &Path,
-    harness: &str,
-    revision: &str,
-) -> Result<AuthDesktopClaimResponse> {
-    let request = AuthDesktopClaimRequest {
-        harness: harness.to_owned(),
-        revision: revision.to_owned(),
-    };
-    eliot_client::client_call_typed(data_dir, "auth.desktop.claim", &request).await
-}
-
-/// Report one native login probe or the outcome of its exact console attempt.
-pub async fn auth_desktop_report(
-    data_dir: &Path,
-    request: &AuthDesktopReportRequest,
-) -> Result<AuthDesktopReportResponse> {
-    eliot_client::client_call_typed(data_dir, "auth.desktop.report", request).await
 }
 
 /// Exchange one request with the installed sibling in this desktop's environment.
@@ -1142,7 +867,9 @@ pub(crate) async fn native_auth_helper(
     Ok(reply)
 }
 
-pub async fn read_command(data_dir: &Path, id: &str) -> Result<Command> {
+/// One retained command with its admitted args and state, shared by the
+/// readback compositions.
+async fn read_command(data_dir: &Path, id: &str) -> Result<Command> {
     let params = CommandGetRequest::new(id);
     let command: Command = call(data_dir, &params).await?;
     Ok(command)
@@ -1181,56 +908,6 @@ pub enum LaunchPlace {
 /// Command admission).
 pub type LaunchGoal = serde_json::Map<String, Value>;
 
-/// Submit the first input with the selected launch. A compatible workspace
-/// Goal returns a Task receipt; an Agent launch returns its linked input.
-pub async fn submit_launch(
-    data_dir: &Path,
-    mutation_id: String,
-    target: LaunchTarget,
-    place: &LaunchPlace,
-    text: Option<String>,
-    goal: Option<LaunchGoal>,
-) -> Result<CommandSubmitResponse> {
-    let mut args = launch_args(target, place, text, goal, MAX_EVENT_BYTES)?;
-    if !matches!(place, LaunchPlace::Chat) {
-        args["task_intake"] = Value::Bool(true);
-    }
-    submit(
-        data_dir,
-        &submit_request(mutation_id, None, "launch", args)?,
-    )
-    .await
-}
-
-/// `launch.enqueue`: the same launch arguments as a durable intent the
-/// daemon admits when the Account has room (`docs/spec/api.md`,
-/// Command admission). The intent has no Agent or command until admitted;
-/// an exact retry with the same id reads the current intent back.
-pub async fn enqueue_launch(
-    data_dir: &Path,
-    mutation_id: String,
-    target: LaunchTarget,
-    place: &LaunchPlace,
-    text: Option<String>,
-    goal: Option<LaunchGoal>,
-) -> Result<LaunchIntentView> {
-    let mut args = launch_args(target, place, text, goal, MAX_TEXT_BYTES)?;
-    if !matches!(place, LaunchPlace::Chat) {
-        args["task_intake"] = Value::Bool(true);
-    }
-    let request = LaunchQueueRequest {
-        id: mutation_id,
-        args,
-    };
-    request.validate()?;
-    let reply: LaunchIntentView =
-        eliot_client::client_call_typed(data_dir, "launch.enqueue", &request).await?;
-    if reply.id != request.id {
-        return Err(invalid_reply("launch.enqueue", "it names another intent"));
-    }
-    Ok(reply)
-}
-
 /// Most `chat.organization` group pages, `launch.queue` pages and
 /// `organization.changed` event pages one sidebar refresh reads; the daemon
 /// pages at 1,000 groups.
@@ -1267,22 +944,6 @@ pub async fn chat_organization(
     ))
 }
 
-/// `launch.intent.get`: one queued launch intent's current state, also
-/// after the daemon admitted or refused it.
-pub async fn launch_intent(data_dir: &Path, id: &str) -> Result<LaunchIntentView> {
-    let request = LaunchIntentGetRequest { id: id.to_owned() };
-    request.validate()?;
-    let reply: LaunchIntentView =
-        eliot_client::client_call_typed(data_dir, "launch.intent.get", &request).await?;
-    if reply.id != request.id {
-        return Err(invalid_reply(
-            "launch.intent.get",
-            "it names another intent",
-        ));
-    }
-    Ok(reply)
-}
-
 /// Read interactive launch intents and their wait reasons across queue pages.
 pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
     let mut interactive = Vec::new();
@@ -1314,169 +975,6 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
     })
 }
 
-/// One organization mutation: placement or tags, never authority. The
-/// revision is the link revision the menu observed (0 for no overlay row);
-/// the Store refuses a write whose revision moved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Organize {
-    Attach {
-        agent: String,
-        project: String,
-        revision: i64,
-    },
-    Detach {
-        agent: String,
-        revision: i64,
-    },
-    Tag {
-        agent: String,
-        tags: Vec<String>,
-        revision: i64,
-    },
-}
-
-/// `chat.attach`, `chat.detach` or `chat.tag` for one Agent, with the
-/// committed link read back and bound to the request.
-pub async fn organize(
-    data_dir: &Path,
-    mutation_id: String,
-    change: Organize,
-) -> Result<ChatOrganizationMutationResponse> {
-    match change {
-        Organize::Attach {
-            agent,
-            project,
-            revision,
-        } => {
-            let request = ChatAttachRequest {
-                id: mutation_id,
-                agents: vec![agent],
-                project,
-                expected_revision: Some(vec![revision]),
-            };
-            let reply = call(data_dir, &request).await?;
-            Ok(reply)
-        }
-        Organize::Detach { agent, revision } => {
-            let request = ChatDetachRequest {
-                id: mutation_id,
-                agents: vec![agent],
-                expected_revision: Some(vec![revision]),
-            };
-            let reply = call(data_dir, &request).await?;
-            Ok(reply)
-        }
-        Organize::Tag {
-            agent,
-            tags,
-            revision,
-        } => {
-            let request = ChatTagRequest {
-                id: mutation_id,
-                agents: vec![agent],
-                tags,
-                expected_revision: Some(vec![revision]),
-            };
-            let reply = call(data_dir, &request).await?;
-            Ok(reply)
-        }
-    }
-}
-
-/// The ordinary launch arguments of one launch or queued intent, as Core's
-/// [`LaunchCommandArgs`](eliot_core::api::LaunchCommandArgs): the place, the
-/// frozen choice, the first prompt and the Owner's Goal fields.
-fn launch_args(
-    target: LaunchTarget,
-    place: &LaunchPlace,
-    text: Option<String>,
-    goal: Option<LaunchGoal>,
-    max_text_bytes: usize,
-) -> Result<Value> {
-    if let Some(text) = text.as_deref() {
-        check_text(text, max_text_bytes)?;
-    }
-    let nonblank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
-    let mut args = eliot_core::api::LaunchCommandArgs {
-        text,
-        goal,
-        ..Default::default()
-    };
-    match place {
-        LaunchPlace::Workspace(workspace) => args.workspace = Some(workspace.clone()),
-        LaunchPlace::Worktree(workspace) => {
-            args.workspace = Some(workspace.clone());
-            // Empty: the daemon names the standard branch.
-            args.worktree = Some(String::new());
-        }
-        LaunchPlace::Chat => args.chat = Some(true),
-    }
-    match target {
-        LaunchTarget::Routed => {}
-        LaunchTarget::Profile(profile) if !profile.trim().is_empty() => {
-            args.profile = Some(profile);
-        }
-        LaunchTarget::Profile(_) => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "a profile is required for a profile launch",
-            ));
-        }
-        LaunchTarget::Adhoc {
-            harness,
-            model,
-            effort,
-            access,
-        } => {
-            args.harness = Some(harness);
-            args.model = nonblank(model);
-            args.effort = nonblank(effort);
-            args.access = nonblank(access);
-        }
-    }
-    serde_json::to_value(args)
-        .map_err(|error| Error::new(ErrorCode::Internal, format!("launch arguments: {error}")))
-}
-
-/// Mid-run model/effort overlay for the next turn of exactly the generation
-/// shown at click time; the daemon refuses harnesses without a verified
-/// per-turn mechanism.
-pub fn configure_request(
-    agent: &str,
-    generation: i64,
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<CommandSubmitRequest> {
-    let mut args = serde_json::Map::new();
-    if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
-        args.insert("model".to_owned(), Value::String(model));
-    }
-    if let Some(effort) = effort.filter(|effort| !effort.trim().is_empty()) {
-        args.insert("effort".to_owned(), Value::String(effort));
-    }
-    if args.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "configure needs a model or an effort",
-        ));
-    }
-    let mut request = submit_request(
-        new_mutation_id(),
-        Some(agent.to_owned()),
-        "configure",
-        Value::Object(args),
-    )?;
-    request.expected_generation = Some(generation);
-    Ok(request)
-}
-
-/// The first page of a command's retained children.
-pub async fn command_children(data_dir: &Path, id: &str) -> Result<Vec<Command>> {
-    let params = CommandChildrenRequest::new(id);
-    let reply: CommandChildrenResponse = call(data_dir, &params).await?;
-    Ok(reply.children)
-}
-
 /// Most SENDs one handoff dialog reads for an Agent (newest first kept).
 pub const MAX_LISTED_SENDS: usize = 200;
 
@@ -1490,8 +988,25 @@ pub async fn agent_sends(data_dir: &Path, agent: &str) -> Result<(Vec<Command>, 
         kinds: crate::handoff::ADMISSION_KINDS.map(str::to_owned).to_vec(),
         sources: Vec::new(),
     };
-    let bounds = events_bounds(data_dir, &filter).await?;
-    let events = scan_events(data_dir, bounds.pruned_through, bounds.hi, &filter).await?;
+    // Retention floor and committed high-water: the snapshot cursor.
+    let bounds = call(
+        data_dir,
+        &EventsBoundsRequest {
+            filter: filter.clone(),
+        },
+    )
+    .await?;
+    // Every event to the high-water; an agent filter keeps the work to
+    // that Agent's own rows (the daemon reads them through its agent index).
+    let events = scan_pages(
+        bounds.pruned_through,
+        bounds.hi,
+        usize::MAX,
+        &|| false,
+        |after| events_read(data_dir, after, EVENT_SCAN_ROWS, &filter),
+    )
+    .await?
+    .events;
     let mut ids = crate::handoff::send_ids(&events, agent);
     let omitted = ids.len().saturating_sub(MAX_LISTED_SENDS);
     ids.drain(..omitted);
@@ -1501,465 +1016,4 @@ pub async fn agent_sends(data_dir: &Path, agent: &str) -> Result<(Vec<Command>, 
         .collect()
         .await;
     Ok((reads.into_iter().collect::<Result<_>>()?, omitted))
-}
-
-/// Owner task transfer to an existing Agent. The same request (id
-/// included) is also the readback: the daemon returns the committed result
-/// and the current brief gate, never a second transfer.
-pub async fn handoff(data_dir: &Path, request: &HandoffRequest) -> Result<HandoffResponse> {
-    let reply: HandoffResponse = call(data_dir, request).await?;
-    Ok(reply)
-}
-
-/// Owner launch-plus-handoff. The first reply is the reservation; the same
-/// request again reads the components back and never launches another Agent.
-pub async fn switch(data_dir: &Path, request: &SwitchRequest) -> Result<SwitchResponse> {
-    let reply: SwitchResponse = call(data_dir, request).await?;
-    Ok(reply)
-}
-
-/// Owner assertion over a held handoff brief (`unknown`, or a failed brief
-/// asserted applied). It records the owner as the source and resends nothing.
-pub async fn resolve_command(
-    data_dir: &Path,
-    id: String,
-    command: &str,
-    resolution: CommandResolution,
-    reason: String,
-) -> Result<CommandResolveResponse> {
-    let request = CommandResolveRequest {
-        id,
-        command_id: command.to_owned(),
-        resolution,
-        reason,
-    };
-    let reply: CommandResolveResponse = call(data_dir, &request).await?;
-    Ok(reply)
-}
-
-/// Owner withdrawal of one accepted/queued handoff input (no effect).
-pub async fn cancel_command(
-    data_dir: &Path,
-    id: String,
-    command: &str,
-) -> Result<CommandCancelResponse> {
-    let request = CommandCancelRequest {
-        id,
-        command_id: command.to_owned(),
-    };
-    request.validate()?;
-    let reply: CommandCancelResponse =
-        eliot_client::client_call_typed(data_dir, "command.cancel", &request).await?;
-    if reply.command_id != request.command_id {
-        return Err(invalid_reply("command.cancel", "it names another command"));
-    }
-    Ok(reply)
-}
-
-/// Owner manager change bound to both exact generations; the daemon
-/// validates topology, limits and state inside one Store transaction.
-pub async fn reparent(data_dir: &Path, request: &ReparentRequest) -> Result<ReparentResponse> {
-    request.validate()?;
-    let reply: ReparentResponse =
-        eliot_client::client_call_typed(data_dir, "swarm.reparent", request).await?;
-    if reply.id != request.id {
-        return Err(invalid_reply("swarm.reparent", "it names another mutation"));
-    }
-    Ok(reply)
-}
-
-/// The harness catalogue with its default model/effort and `configure`
-/// support: under ad-hoc defaults, or under one Agent's frozen route.
-pub async fn harness_models(
-    data_dir: &Path,
-    harness: &str,
-    agent: Option<&str>,
-) -> Result<HarnessModelsResponse> {
-    let params = HarnessModelsRequest {
-        harness: harness.to_owned(),
-        profile: None,
-        agent: agent.map(str::to_owned),
-        workspace: None,
-    };
-    let reply: HarnessModelsResponse = call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// Follow-up input to an existing Agent: plain SEND admission, no turn
-/// capture. Generation/turn binding is only added by turn-control verbs.
-pub async fn submit_send(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    text: &str,
-) -> Result<CommandSubmitResponse> {
-    check_text(text, MAX_EVENT_BYTES)?;
-    submit(
-        data_dir,
-        &submit_request(
-            mutation_id,
-            Some(agent.to_owned()),
-            "send",
-            serde_json::json!({ "text": text }),
-        )?,
-    )
-    .await
-}
-
-/// Steer exactly the active turn and generation captured at click time with
-/// `text`: supported steering of that turn, not a renamed SEND. A harness
-/// without native steering refuses it (`unsupported`).
-pub async fn submit_steer(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-    turn_id: String,
-    text: &str,
-) -> Result<CommandSubmitResponse> {
-    check_text(text, MAX_TEXT_BYTES)?;
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "steer",
-        serde_json::json!({ "text": text }),
-    )?;
-    request.expected_generation = Some(generation);
-    request.expected_turn_id = Some(turn_id);
-    submit(data_dir, &request).await
-}
-
-/// Resume the retained Agent at the generation captured at click time. With
-/// nonblank `text` the daemon admits the linked `<id>/send` in the same
-/// transaction; the prompt is never sent again after admission.
-pub async fn submit_resume(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-    text: Option<&str>,
-) -> Result<CommandSubmitResponse> {
-    let mut args = serde_json::Map::new();
-    if let Some(text) = text {
-        check_text(text, MAX_EVENT_BYTES)?;
-        args.insert("text".to_owned(), Value::String(text.to_owned()));
-    }
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "resume",
-        Value::Object(args),
-    )?;
-    request.expected_generation = Some(generation);
-    submit(data_dir, &request).await
-}
-
-/// Detach an observed Agent at the generation captured at click time: the
-/// observation ends; nobody's process is stopped.
-pub async fn submit_detach(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-) -> Result<CommandSubmitResponse> {
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "detach",
-        serde_json::json!({}),
-    )?;
-    request.expected_generation = Some(generation);
-    submit(data_dir, &request).await
-}
-
-/// Interrupt exactly the turn and generation captured at click time; the
-/// binding is never re-read, so a later turn cannot be interrupted instead.
-pub async fn submit_interrupt(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-    turn_id: String,
-) -> Result<CommandSubmitResponse> {
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "interrupt",
-        serde_json::json!({}),
-    )?;
-    request.expected_generation = Some(generation);
-    request.expected_turn_id = Some(turn_id);
-    submit(data_dir, &request).await
-}
-
-fn approval_args(choice: Option<String>, feedback: Option<String>) -> Value {
-    let mut args = serde_json::Map::new();
-    if let Some(choice) = choice {
-        args.insert("choice_id".to_owned(), Value::String(choice));
-    }
-    if let Some(feedback) = feedback {
-        args.insert("feedback".to_owned(), Value::String(feedback));
-    }
-    Value::Object(args)
-}
-
-/// Exact pending-request reply inputs, captured together at click time.
-pub struct ApprovalInput {
-    /// Target Agent id.
-    pub agent: String,
-    /// Agent generation observed when the control was armed.
-    pub generation: i64,
-    /// Pending request id being answered.
-    pub request: String,
-    /// True for approve, false for deny.
-    pub approve: bool,
-    /// Optional choice payload for choice-bearing requests.
-    pub choice: Option<String>,
-    /// Optional operator feedback.
-    pub feedback: Option<String>,
-}
-
-/// Approve or deny one exact pending request: the request id captured at
-/// click time, never re-read after a selection change.
-pub async fn submit_approval(
-    data_dir: &Path,
-    mutation_id: String,
-    input: ApprovalInput,
-) -> Result<CommandSubmitResponse> {
-    let verb = if input.approve { "approve" } else { "deny" };
-    let mut request = submit_request(
-        mutation_id,
-        Some(input.agent),
-        verb,
-        approval_args(input.choice, input.feedback),
-    )?;
-    request.expected_generation = Some(input.generation);
-    request.request_id = Some(input.request);
-    submit(data_dir, &request).await
-}
-
-/// Answer a pending question that is not a binary approval. The payload must
-/// already be a JSON object keyed by question id; it is never built by
-/// guessing from the pending details.
-pub async fn submit_answer(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-    request_id: &str,
-    answers: Value,
-) -> Result<CommandSubmitResponse> {
-    if !answers.is_object() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "answers must be a JSON object keyed by question id",
-        ));
-    }
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "answer",
-        serde_json::json!({ "answers": answers }),
-    )?;
-    request.expected_generation = Some(generation);
-    request.request_id = Some(request_id.to_owned());
-    submit(data_dir, &request).await
-}
-
-/// Bounded usage totals with explicit coverage for one Agent.
-pub async fn usage_summary(data_dir: &Path, agent: &str) -> Result<UsageSummaryResponse> {
-    let params = UsageSummaryRequest {
-        agent: Some(agent.to_owned()),
-        generation: None,
-        project: None,
-        root: None,
-    };
-    let reply: UsageSummaryResponse = call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// A note into the Agent's context without a new turn (`inject` at
-/// `soonest`): at the running turn's next safe point when the harness has
-/// one, else with the next input. Bound to the generation shown at click
-/// time; the Store freezes the turn it captures.
-pub async fn submit_inject(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-    text: &str,
-) -> Result<CommandSubmitResponse> {
-    check_text(text, MAX_TEXT_BYTES)?;
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "inject",
-        serde_json::to_value(eliot_core::InjectArgs {
-            text: text.to_owned(),
-            point: eliot_core::InjectPoint::Soonest,
-            expires_at_ms: None,
-        })
-        .map_err(|_| Error::new(ErrorCode::Invalid, "the note could not be encoded"))?,
-    )?;
-    request.expected_generation = Some(generation);
-    submit(data_dir, &request).await
-}
-
-/// The Agent's Eliot Goal (`goal.get`); `None` when it has none.
-pub async fn goal_get(data_dir: &Path, agent: &str) -> Result<Option<eliot_core::api::GoalView>> {
-    let request = eliot_core::api::GoalGetRequest {
-        agent: agent.to_owned(),
-        mode: eliot_core::api::GoalMode::Eliot,
-    };
-    match call(data_dir, &request).await {
-        Err(error) if error.code == ErrorCode::NotFound => Ok(None),
-        reply => reply,
-    }
-}
-
-/// Lifecycle stop of exactly the generation observed at click time. This is
-/// the explicit Agent action, never a substitute for interrupting a turn.
-pub async fn submit_stop(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    generation: i64,
-    force: bool,
-) -> Result<CommandSubmitResponse> {
-    let mut request = submit_request(
-        mutation_id,
-        Some(agent.to_owned()),
-        "stop",
-        serde_json::json!({ "force": force }),
-    )?;
-    request.expected_generation = Some(generation);
-    submit(data_dir, &request).await
-}
-
-/// The Changes tab's Git snapshot of one Agent's worktree (`agent.git`):
-/// dirty paths with their porcelain status, commits and committed paths
-/// against the frozen base, and the complete line counts when probed.
-pub async fn agent_git(data_dir: &Path, id: &str) -> Result<eliot_core::api::AgentGitResponse> {
-    let request = eliot_core::api::AgentGitRequest::new(id);
-    let reply: eliot_core::api::AgentGitResponse = call(data_dir, &request).await?;
-    Ok(reply)
-}
-
-/// The Changes tab's review digest (`agent.patch_digest`): the files of the
-/// patch against the worktree base and the attention lists.
-pub async fn patch_digest(
-    data_dir: &Path,
-    id: &str,
-) -> Result<eliot_core::api::AgentPatchDigestResponse> {
-    let request = eliot_core::api::AgentPatchDigestRequest {
-        id: id.to_owned(),
-        generation: None,
-    };
-    let reply: eliot_core::api::AgentPatchDigestResponse = call(data_dir, &request).await?;
-    Ok(reply)
-}
-
-/// One bounded unified patch of an Agent's current workspace for Changes
-/// (`agent.diff`): the source's files, or one literal path in it; with a
-/// generation, the read refuses a newer run (`stale_generation`).
-pub async fn agent_diff(
-    data_dir: &Path,
-    request: &eliot_core::api::AgentDiffRequest,
-) -> Result<eliot_core::api::AgentDiffResponse> {
-    call(data_dir, request).await
-}
-
-/// The first page of an Agent's scoped process records (`agent.processes`),
-/// for the Terminal tab's read-only Agent processes list.
-pub async fn agent_processes(
-    data_dir: &Path,
-    id: &str,
-) -> Result<eliot_core::api::AgentProcessesResponse> {
-    let request = eliot_core::api::AgentProcessesRequest::new(id);
-    let reply: eliot_core::api::AgentProcessesResponse = call(data_dir, &request).await?;
-    Ok(reply)
-}
-
-/// The current OS samples of an Agent's processes (`agent.stats`), for the
-/// Terminal tab's resources beside each process record.
-pub async fn agent_stats(data_dir: &Path, id: &str) -> Result<eliot_core::api::AgentStatsResponse> {
-    call(data_dir, &eliot_core::api::AgentStatsRequest::new(id)).await
-}
-
-/// The first page of one exact Agent run's retained task bindings
-/// (`binding.list`), for Details › Task.
-pub async fn binding_list(
-    data_dir: &Path,
-    agent: &str,
-    generation: i64,
-) -> Result<eliot_core::api::BindingListResponse> {
-    let request = eliot_core::api::BindingListRequest {
-        agent: agent.to_owned(),
-        generation,
-        limit: eliot_core::api::TASK_RECORD_PAGE_SIZE,
-        cursor: None,
-    };
-    call(data_dir, &request).await
-}
-
-/// One page of one allowlisted section of a task record (`binding.get`); with
-/// `revision`, pinned to that Git snapshot.
-pub async fn binding_get(
-    data_dir: &Path,
-    request: &eliot_core::api::BindingGetRequest,
-) -> Result<eliot_core::api::BindingGetResponse> {
-    call(data_dir, request).await
-}
-
-/// An Agent's active advisory claims (`claim.list`), for Details › Work.
-pub async fn claim_list(
-    data_dir: &Path,
-    agent: &str,
-) -> Result<eliot_core::api::ClaimListResponse> {
-    let request = eliot_core::api::ClaimListRequest {
-        project: None,
-        agent: Some(agent.to_owned()),
-    };
-    call(data_dir, &request).await
-}
-
-/// One page of an Agent's unread mail (`mail.inbox`, no long-poll). Reading
-/// marks nothing: Details shows another Agent's mail without acknowledging it.
-pub async fn mail_inbox(
-    data_dir: &Path,
-    agent: &str,
-    limit: usize,
-) -> Result<eliot_core::api::MailInboxResponse> {
-    let request = eliot_core::api::MailInboxRequest {
-        agent: Some(agent.to_owned()),
-        limit: Some(limit),
-        after: None,
-        wait_ms: 0,
-        thread: None,
-        reply_to: None,
-    };
-    let reply: eliot_core::api::MailInboxResponse = call(data_dir, &request).await?;
-    Ok(reply)
-}
-
-/// `git.integrate` through `command.submit`: the daemon merges the pinned
-/// branch commits with the base in its own checkout and runs the project
-/// check; the worktree and the remote stay as they are.
-pub async fn submit_integrate(
-    data_dir: &Path,
-    mutation_id: String,
-    definition: &eliot_core::api::GitIntegrateDefinitionArgs,
-) -> Result<CommandSubmitResponse> {
-    definition.validate()?;
-    let args = serde_json::to_value(definition).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "the integration request could not be encoded",
-        )
-    })?;
-    submit(
-        data_dir,
-        &submit_request(mutation_id, None, "git.integrate", args)?,
-    )
-    .await
 }

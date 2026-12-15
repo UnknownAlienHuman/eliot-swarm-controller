@@ -42,6 +42,16 @@ impl CommandSubmitRequest {
         }
     }
 
+    /// One submit request with its routing: the caller's mutation id,
+    /// target, verb and args. The one constructor the CLI and the desktop
+    /// share; verb bindings stay with each caller.
+    pub fn submit(id: String, target: Option<String>, verb: &str, args: Value) -> Self {
+        let mut request = Self::new(id, verb);
+        request.target = target;
+        request.args = args;
+        request
+    }
+
     /// Whether the request carries a target, generation, turn, request or
     /// probe binding. The selector has its own verb-specific rules.
     pub fn has_agent_bindings(&self) -> bool {

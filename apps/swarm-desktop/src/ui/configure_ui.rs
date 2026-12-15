@@ -4,7 +4,10 @@
 //! panel.
 
 use super::*;
-use crate::state::{ConfigureAction, ConfigureResult, ConversationTarget, reconcile_configure};
+use crate::state::{
+    ConfigureAction, ConfigureResult, ConversationTarget, configure_request, reconcile_configure,
+};
+use eliot_core::api::{AgentGetRequest, CommandGetRequest, HarnessModelsRequest};
 
 /// Reads after which a failed catalogue stops re-reading on every
 /// open: further tries need an explicit retry or a refresh (#681).
@@ -63,12 +66,12 @@ fn run_configure(
     reconcile_configure(
         request,
         action,
-        |id| client::block_on(client::read_command(data_dir, id)),
+        |id| client::block_on(client::call(data_dir, &CommandGetRequest::new(id))),
         |original| {
             let reply = client::block_on(client::call(data_dir, original))?;
             Ok(settle_command(data_dir, &reply.command_id, 90, cancelled))
         },
-        |agent| client::block_on(client::get_agent(data_dir, agent)),
+        |agent| client::block_on(client::call(data_dir, &AgentGetRequest::new(agent))),
         cancelled,
     )
 }
@@ -197,7 +200,7 @@ impl DesktopApp {
                         choice.0,
                         choice.1,
                     )?;
-                    client::configure_request(&agent, generation, model, effort).ok()
+                    configure_request(&agent, generation, model, effort).ok()
                 }) else {
                     return;
                 };
@@ -370,8 +373,16 @@ impl DesktopApp {
         self.configure.loading = Some((request, agent.clone(), generation));
         let harness = detail.harness.clone();
         let _task = context.spawn_background(move |_| {
-            let reply = client::block_on(client::harness_models(&data_dir, &harness, Some(&agent)))
-                .map_err(|error| error.to_string());
+            let reply = client::load(
+                &data_dir,
+                HarnessModelsRequest {
+                    harness,
+                    profile: None,
+                    agent: Some(agent.clone()),
+                    workspace: None,
+                },
+                |result| result.map_err(|error| error.to_string()),
+            );
             Message::Configure(ConfigureMsg::CatalogLoaded(
                 request,
                 Box::new(configure::Catalog {

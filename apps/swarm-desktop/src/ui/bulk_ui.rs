@@ -17,7 +17,8 @@
 
 use super::*;
 use eliot_core::api::{
-    ArtifactKind, CleanupApplyRequest, CleanupApplyResponse, CleanupPlanRequest, CleanupScope,
+    AgentArchiveRequest, AgentDeleteRequest, AgentTreeResponse, ArtifactKind, CleanupApplyRequest,
+    CleanupApplyResponse, CleanupPlanRequest, CleanupScope,
 };
 
 /// What a bulk action does.
@@ -838,10 +839,31 @@ impl DesktopApp {
         let mutation = self.ledger.id_for(&step_key(op, &agent));
         let _task = context.spawn_background(move |_| {
             let outcome = match op {
-                BulkOp::ArchiveFinished => {
-                    client::block_on(client::archive_agent(&data_dir, mutation, &agent, true))
-                }
-                _ => client::block_on(client::delete_agent(&data_dir, mutation, &agent, None)),
+                BulkOp::ArchiveFinished => client::block_on(async {
+                    let request = AgentArchiveRequest {
+                        id: mutation.clone(),
+                        agent: agent.clone(),
+                        archived: true,
+                    };
+                    request.validate()?;
+                    let reply: AgentTreeResponse =
+                        eliot_client::client_call_typed(&data_dir, "agent.archive", &request)
+                            .await?;
+                    Ok(reply.affected)
+                }),
+                _ => client::block_on(async {
+                    let request = AgentDeleteRequest {
+                        native_subtree: false,
+                        native_subtree_generation: None,
+                        id: mutation.clone(),
+                        agent: agent.clone(),
+                    };
+                    request.validate()?;
+                    let reply: AgentTreeResponse =
+                        eliot_client::client_call_typed(&data_dir, "agent.delete", &request)
+                            .await?;
+                    Ok(reply.affected)
+                }),
             };
             Message::Bulk(BulkMsg::Stepped(seq, index, outcome))
         });

@@ -284,7 +284,12 @@ impl DesktopApp {
                 choice,
                 args,
             };
-            let result = client::block_on(client::owner_decide(&data_dir, &request));
+            let result = client::block_on(async {
+                request.validate()?;
+                let reply: OwnerDecideResponse =
+                    eliot_client::client_call_typed(&data_dir, "owner.decide", &request).await?;
+                Ok(reply)
+            });
             Message::Chat(ChatMsg::OwnerDecided(target, words, Box::new(result)))
         });
     }

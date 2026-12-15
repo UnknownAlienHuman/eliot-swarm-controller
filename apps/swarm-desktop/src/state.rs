@@ -343,6 +343,38 @@ impl Mutation {
     }
 }
 
+/// Mid-run model/effort overlay for the next turn of exactly the generation
+/// shown at click time; the daemon refuses harnesses without a verified
+/// per-turn mechanism. The ledger holds the built request.
+pub fn configure_request(
+    agent: &str,
+    generation: i64,
+    model: Option<String>,
+    effort: Option<String>,
+) -> eliot_core::Result<eliot_core::SubmitCommand> {
+    let mut args = serde_json::Map::new();
+    if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+        args.insert("model".to_owned(), serde_json::Value::String(model));
+    }
+    if let Some(effort) = effort.filter(|effort| !effort.trim().is_empty()) {
+        args.insert("effort".to_owned(), serde_json::Value::String(effort));
+    }
+    if args.is_empty() {
+        return Err(eliot_core::Error::new(
+            eliot_core::ErrorCode::Invalid,
+            "configure needs a model or an effort",
+        ));
+    }
+    let mut request = eliot_core::SubmitCommand::submit(
+        crate::client::new_mutation_id(),
+        Some(agent.to_owned()),
+        "configure",
+        serde_json::Value::Object(args),
+    );
+    request.expected_generation = Some(generation);
+    Ok(request)
+}
+
 impl MutationLedger {
     /// ULID for this action key, minting once and reusing afterwards.
     pub fn id_for(&mut self, key: &str) -> String {
@@ -534,10 +566,8 @@ pub fn inert_receipt_recovery(before: &AgentGetResponse, after: &AgentGetRespons
     };
     let key = &format!("configure:{agent}:{generation}");
     let choice = (Some("two"), Some("high"));
-    let fresh = || {
-        crate::client::configure_request(agent, generation, Some("two".into()), Some("high".into()))
-            .ok()
-    };
+    let fresh =
+        || configure_request(agent, generation, Some("two".into()), Some("high".into())).ok();
     let missing = || Error::new(ErrorCode::NotFound, "no retained command");
     let mut current = before.clone();
     current.agent.profile_snapshot = serde_json::json!({"model":"one","effort":"low"});

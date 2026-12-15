@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::SentSteer;
+use eliot_core::api::CommandGetRequest;
 
 impl DesktopApp {
     /// Submit one draft action on a worker.
@@ -44,22 +45,54 @@ impl DesktopApp {
                     let id = mutation_id.clone();
                     let submitted = match &action {
                         DraftAction::Send { agent } => {
-                            client::submit_send(&data_dir, id, agent, &text).await
+                            async {
+                                client::check_text(&text, eliot_core::limits::MAX_EVENT_BYTES)?;
+                                let request = CommandSubmitRequest::submit(
+                                    id,
+                                    Some(agent.clone()),
+                                    "send",
+                                    serde_json::json!({ "text": text.as_str() }),
+                                );
+                                client::call(&data_dir, &request).await
+                            }
+                            .await
                         }
                         DraftAction::Steer(bound) => {
-                            client::submit_steer(
-                                &data_dir,
-                                id,
-                                &bound.agent,
-                                bound.generation,
-                                bound.turn.clone().unwrap_or_default(),
-                                &text,
-                            )
+                            async {
+                                client::check_text(&text, eliot_core::limits::MAX_TEXT_BYTES)?;
+                                let mut request = CommandSubmitRequest::submit(
+                                    id,
+                                    Some(bound.agent.clone()),
+                                    "steer",
+                                    serde_json::json!({ "text": text.as_str() }),
+                                );
+                                request.expected_generation = Some(bound.generation);
+                                request.expected_turn_id =
+                                    Some(bound.turn.clone().unwrap_or_default());
+                                client::call(&data_dir, &request).await
+                            }
                             .await
                         }
                         DraftAction::Resume { agent, generation } => {
-                            let text = (!blank).then_some(text.as_str());
-                            client::submit_resume(&data_dir, id, agent, *generation, text).await
+                            async {
+                                let mut args = serde_json::Map::new();
+                                if let Some(text) = (!blank).then_some(text.as_str()) {
+                                    client::check_text(text, eliot_core::limits::MAX_EVENT_BYTES)?;
+                                    args.insert(
+                                        "text".to_owned(),
+                                        serde_json::Value::String(text.to_owned()),
+                                    );
+                                }
+                                let mut request = CommandSubmitRequest::submit(
+                                    id,
+                                    Some(agent.clone()),
+                                    "resume",
+                                    serde_json::Value::Object(args),
+                                );
+                                request.expected_generation = Some(*generation);
+                                client::call(&data_dir, &request).await
+                            }
+                            .await
                         }
                     };
                     let (command_id, state, linked, recovered) = match submitted {
@@ -74,7 +107,7 @@ impl DesktopApp {
                             // admitted instead of submitting again under a new id.
                             let (command_id, state, linked) =
                                 recover_retained(&action, &mutation_id, blank, async |id: &str| {
-                                    client::read_command(&data_dir, id).await
+                                    client::call(&data_dir, &CommandGetRequest::new(id)).await
                                 })
                                 .await
                                 .map_err(|_| {

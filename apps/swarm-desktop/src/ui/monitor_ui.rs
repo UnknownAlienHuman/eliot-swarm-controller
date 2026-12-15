@@ -10,6 +10,7 @@ use crate::monitor::{Filter, MonitorRow, ProjectRef, Tree};
 use crate::nav::Checkout;
 use crate::ui::chat_ui::DraftAction;
 use eliot_core::AgentState;
+use eliot_core::api::AutonomyRequest;
 
 #[derive(Clone, Debug)]
 pub(super) enum MonitorMsg {
@@ -481,8 +482,12 @@ impl DesktopApp {
                 ));
             }
             let since = week.then(|| crate::handoff::now_ms() - crate::autonomy_view::WEEK_MS);
-            let read = client::block_on(client::autonomy(&data_dir, since))
-                .map_err(|error| error.user_message());
+            let read = client::block_on(eliot_client::client_call_typed(
+                &data_dir,
+                "autonomy.get",
+                &AutonomyRequest { since_ms: since },
+            ))
+            .map_err(|error| error.user_message());
             Message::Monitor(MonitorMsg::AutonomyLoaded(seq, Box::new(read)))
         });
     }

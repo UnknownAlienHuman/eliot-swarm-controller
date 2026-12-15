@@ -22,11 +22,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use eliot_core::api::{
-    AgentDiffRequest, AgentDiffResponse, AgentGitResponse, AgentPatchDigestResponse,
-    AgentProcessesResponse, AgentStatsResponse, BindingGetRequest, BindingListItem,
-    ClaimListResponse, GitDiffFile, GitDiffSource, GitIntegrateOutcome, GitIntegrateStatus,
-    GitView, MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, ObservationView,
-    TaskSnapshotManifest,
+    AgentDiffRequest, AgentDiffResponse, AgentGitRequest, AgentGitResponse,
+    AgentPatchDigestRequest, AgentPatchDigestResponse, AgentProcessesRequest,
+    AgentProcessesResponse, AgentStatsRequest, AgentStatsResponse, BindingGetRequest,
+    BindingListItem, BindingListRequest, ClaimListRequest, ClaimListResponse, GitDiffFile,
+    GitDiffSource, GitIntegrateOutcome, GitIntegrateStatus, GitView, MAX_DIFF_TEXT_BYTES,
+    MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, ObservationView, TaskSnapshotManifest,
 };
 
 use super::*;
@@ -980,9 +981,15 @@ impl DesktopApp {
             }
             let request = Diff::request(&agent, None, source, None);
             let (git, digest, diff) = client::block_on(futures_util::future::join3(
-                client::agent_git(&data_dir, &agent),
-                client::patch_digest(&data_dir, &agent),
-                client::agent_diff(&data_dir, &request),
+                client::call(&data_dir, &AgentGitRequest::new(&agent)),
+                client::call(
+                    &data_dir,
+                    &AgentPatchDigestRequest {
+                        id: agent.clone(),
+                        generation: None,
+                    },
+                ),
+                client::call(&data_dir, &request),
             ));
             Message::Pane(PaneMsg::ChangesLoaded(
                 epoch,
@@ -1032,7 +1039,7 @@ impl DesktopApp {
                 return Message::Pane(PaneMsg::FileLoaded(epoch, None));
             }
             let request = Diff::request(&agent, Some(generation), source, Some(path));
-            let read = client::block_on(client::agent_diff(&data_dir, &request)).map(Diff::of);
+            let read = client::block_on(client::call(&data_dir, &request)).map(Diff::of);
             Message::Pane(PaneMsg::FileLoaded(epoch, Some(Box::new(read))))
         }));
     }
@@ -1063,8 +1070,8 @@ impl DesktopApp {
                 return Message::Pane(PaneMsg::ProcessesLoaded(epoch, None));
             }
             let (processes, stats) = client::block_on(futures_util::future::join(
-                client::agent_processes(&data_dir, &agent),
-                client::agent_stats(&data_dir, &agent),
+                client::call(&data_dir, &AgentProcessesRequest::new(&agent)),
+                client::call(&data_dir, &AgentStatsRequest::new(&agent)),
             ));
             let read = ProcessesRead {
                 processes: processes.map_err(|error| error.user_message()),
@@ -1122,11 +1129,25 @@ impl DesktopApp {
         self.pane.changes.merge = Merge::Running(agent.clone());
         let mutation_id = client::new_mutation_id();
         let _task = context.spawn_background(move |cancel| {
-            let result = client::block_on(client::submit_integrate(
-                &data_dir,
-                mutation_id,
-                &definition,
-            ))
+            let result = client::block_on(async {
+                definition.validate()?;
+                let args = serde_json::to_value(&definition).map_err(|_| {
+                    eliot_core::Error::new(
+                        eliot_core::ErrorCode::Invalid,
+                        "the integration request could not be encoded",
+                    )
+                })?;
+                client::call(
+                    &data_dir,
+                    &eliot_core::api::CommandSubmitRequest::submit(
+                        mutation_id,
+                        None,
+                        "git.integrate",
+                        args,
+                    ),
+                )
+                .await
+            })
             .map_err(|error| error.user_message())
             .and_then(|reply| {
                 super::settle_command(&data_dir, &reply.command_id, 15 * 60, &|| {
@@ -2490,9 +2511,17 @@ impl DesktopApp {
 /// the first page of its saved task text at that same Git revision. Never
 /// a reconstruction from the conversation.
 async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<TaskRecord, String> {
-    let list = client::binding_list(data_dir, agent, generation)
-        .await
-        .map_err(|error| error.user_message())?;
+    let list = client::call(
+        data_dir,
+        &BindingListRequest {
+            agent: agent.to_owned(),
+            generation,
+            limit: eliot_core::api::TASK_RECORD_PAGE_SIZE,
+            cursor: None,
+        },
+    )
+    .await
+    .map_err(|error| error.user_message())?;
     let records = list.tasks.len();
     let partial = list.next_cursor.is_some();
     let Some(item) = list.tasks.last().cloned() else {
@@ -2511,7 +2540,7 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
         content_digest: None,
         offset: None,
     };
-    let manifest_page = client::binding_get(data_dir, &section("manifest", None))
+    let manifest_page = client::call(data_dir, &section("manifest", None))
         .await
         .map_err(|error| error.user_message())?;
     let manifest: TaskSnapshotManifest = serde_json::from_str(&manifest_page.text)
@@ -2519,7 +2548,7 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
     let revision = manifest_page.revision;
     let text = if manifest.task_saved {
         Some(
-            client::binding_get(data_dir, &section("task.md", Some(revision.clone())))
+            client::call(data_dir, &section("task.md", Some(revision.clone())))
                 .await
                 .map(|page| (page.text, page.next_offset.is_some()))
                 .map_err(|error| error.user_message()),
@@ -2542,9 +2571,15 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
 /// Read one Agent's active claims for Details › Work.
 async fn work_record(data_dir: &Path, agent: &str) -> Result<WorkRecord, String> {
     Ok(WorkRecord {
-        claims: client::claim_list(data_dir, agent)
-            .await
-            .map_err(|error| error.user_message()),
+        claims: client::call(
+            data_dir,
+            &ClaimListRequest {
+                project: None,
+                agent: Some(agent.to_owned()),
+            },
+        )
+        .await
+        .map_err(|error| error.user_message()),
     })
 }
 

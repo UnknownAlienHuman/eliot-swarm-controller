@@ -13,7 +13,9 @@ use crate::handoff::{self, Outcome, SendRow, Submitted};
 use eliot_core::CommandState;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    CommandResolution, HandoffRequest, HarnessModelsResponse, SwitchLaunch, SwitchRequest,
+    CommandCancelRequest, CommandCancelResponse, CommandChildrenRequest, CommandResolution,
+    CommandResolveRequest, HandoffRequest, HarnessModelsRequest, HarnessModelsResponse,
+    SwitchLaunch, SwitchRequest,
 };
 
 /// Same-ID readbacks of an orchestrating switch: one every two seconds for
@@ -261,8 +263,16 @@ impl DesktopApp {
                 };
                 let (epoch, harness) = (self.handoff.epoch, (*harness).to_owned());
                 let _task = context.spawn_background(move |_| {
-                    let reply = client::block_on(client::harness_models(&data_dir, &harness, None))
-                        .map_err(|error| error.to_string());
+                    let reply = client::load(
+                        &data_dir,
+                        HarnessModelsRequest {
+                            harness: harness.clone(),
+                            profile: None,
+                            agent: None,
+                            workspace: None,
+                        },
+                        |result| result.map_err(|error| error.to_string()),
+                    );
                     Message::Handoff(HandoffMsg::CatalogLoaded(epoch, harness, Box::new(reply)))
                 });
             }
@@ -461,18 +471,42 @@ impl DesktopApp {
                 );
                 let label = format!("Resolve the brief as {}", resolution.as_str());
                 self.handoff_owner_action(key, label, context, move |data_dir, id| {
-                    client::block_on(client::resolve_command(
-                        data_dir, id, &command, resolution, reason,
-                    ))
-                    .map(|reply| format!("now {}", handoff::state_name(reply.state)))
+                    client::load(
+                        data_dir,
+                        CommandResolveRequest {
+                            id,
+                            command_id: command,
+                            resolution,
+                            reason,
+                        },
+                        |result| {
+                            result.map(|reply| format!("now {}", handoff::state_name(reply.state)))
+                        },
+                    )
                 });
             }
             HandoffMsg::CancelRequested(command) => {
                 let key = format!("cancel:{command}");
                 let label = "Withdraw the input".to_owned();
                 self.handoff_owner_action(key, label, context, move |data_dir, id| {
-                    client::block_on(client::cancel_command(data_dir, id, &command))
-                        .map(|reply| format!("now {}", handoff::state_name(reply.state)))
+                    client::block_on(async {
+                        let request = CommandCancelRequest {
+                            id,
+                            command_id: command,
+                        };
+                        request.validate()?;
+                        let reply: CommandCancelResponse =
+                            eliot_client::client_call_typed(data_dir, "command.cancel", &request)
+                                .await?;
+                        if reply.command_id != request.command_id {
+                            return Err(client::invalid_reply(
+                                "command.cancel",
+                                "it names another command",
+                            ));
+                        }
+                        Ok(reply)
+                    })
+                    .map(|reply| format!("now {}", handoff::state_name(reply.state)))
                 });
             }
             HandoffMsg::OwnerDone(epoch, label, result) => {
@@ -629,10 +663,10 @@ impl DesktopApp {
             }
             let reply = client::block_on(async {
                 match &submitted {
-                    Submitted::Handoff(request) => client::handoff(&data_dir, request)
+                    Submitted::Handoff(request) => client::call(&data_dir, request)
                         .await
                         .map(|reply| Outcome::Handoff(Box::new(reply))),
-                    Submitted::Switch(request) => client::switch(&data_dir, request)
+                    Submitted::Switch(request) => client::call(&data_dir, request.as_ref())
                         .await
                         .map(|reply| Outcome::Switch(Box::new(reply))),
                 }
@@ -647,8 +681,11 @@ impl DesktopApp {
         };
         let (epoch, id) = (self.handoff.epoch, id.to_owned());
         let _task = context.spawn_background(move |_| {
-            let children = client::block_on(client::command_children(&data_dir, &id))
-                .map_err(|error| error.to_string());
+            let children = client::load(&data_dir, CommandChildrenRequest::new(&id), |result| {
+                result
+                    .map(|reply| reply.children)
+                    .map_err(|error| error.to_string())
+            });
             Message::Handoff(HandoffMsg::ChildrenLoaded(epoch, children))
         });
     }

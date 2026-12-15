@@ -143,7 +143,19 @@ impl DesktopApp {
                 }
                 let request = binding.request(mutation_id);
                 let _task = context.spawn_background(move |_| {
-                    let result = client::block_on(client::reparent(&data_dir, &request));
+                    let result = client::block_on(async {
+                        request.validate()?;
+                        let reply: ReparentResponse =
+                            eliot_client::client_call_typed(&data_dir, "swarm.reparent", &request)
+                                .await?;
+                        if reply.id != request.id {
+                            return Err(client::invalid_reply(
+                                "swarm.reparent",
+                                "it names another mutation",
+                            ));
+                        }
+                        Ok(reply)
+                    });
                     Message::Move(MoveMsg::Settled(binding, request.id, result))
                 });
             }
@@ -243,7 +255,7 @@ impl DesktopApp {
                     |request| {
                         let data_dir = data_dir.clone();
                         async move {
-                            let reply = client::list_agents(&data_dir, &request).await?;
+                            let reply = client::call(&data_dir, &request).await?;
                             Ok(reparent::Page {
                                 rows: reply
                                     .agents

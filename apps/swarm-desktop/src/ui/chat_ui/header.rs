@@ -48,24 +48,27 @@ impl DesktopApp {
             Action::Resume => {
                 let key = format!("resume:{}:{}", bound.agent, bound.generation);
                 self.submit_watched(context, "Resume", key, move |data_dir, mutation_id| {
-                    client::block_on(client::submit_resume(
-                        data_dir,
+                    let mut request = CommandSubmitRequest::submit(
                         mutation_id,
-                        &bound.agent,
-                        bound.generation,
-                        None,
-                    ))
+                        Some(bound.agent.clone()),
+                        "resume",
+                        serde_json::json!({}),
+                    );
+                    request.expected_generation = Some(bound.generation);
+                    client::block_on(client::call(data_dir, &request))
                 });
             }
             Action::DetachObserver => {
                 let key = format!("detach:{}:{}", bound.agent, bound.generation);
                 self.submit_watched(context, "Detach", key, move |data_dir, mutation_id| {
-                    client::block_on(client::submit_detach(
-                        data_dir,
+                    let mut request = CommandSubmitRequest::submit(
                         mutation_id,
-                        &bound.agent,
-                        bound.generation,
-                    ))
+                        Some(bound.agent.clone()),
+                        "detach",
+                        serde_json::json!({}),
+                    );
+                    request.expected_generation = Some(bound.generation);
+                    client::block_on(client::call(data_dir, &request))
                 });
             }
             Action::ForceStop => {
