@@ -93,7 +93,10 @@ impl Store {
                         return Ok(Some(Vec::new()));
                     }
                     let (revision, workflow) = accepted_task_workflow(tx)?;
-                    if current.workflow_rev < revision {
+                    if current.workflow_rev < revision
+                        || (error.failure_where.as_deref() == Some("publication.admission.checks")
+                            && can_recheck_source(tx, &current)?)
+                    {
                         let event = recheck_workflow_tx(tx, &current, revision, &workflow, now)?;
                         return Ok(Some(vec![event]));
                     }
@@ -159,6 +162,16 @@ pub(super) fn readmit_tx(
         )?);
     }
     Ok(())
+}
+
+fn can_recheck_source(tx: &Transaction<'_>, source: &TaskPublicationCandidate) -> Result<bool> {
+    Ok(crate::check_runs::stale_frozen_check_on(
+        tx,
+        &source.author,
+        source.workflow_rev,
+        &source.check_runs,
+    )?
+    .is_some())
 }
 
 fn recheck_workflow_tx(
@@ -294,10 +307,7 @@ pub(super) fn hold_publication_tx(
         return Ok(events);
     }
     if step.rebuild.is_some()
-        && matches!(
-            integration_check_work_on(tx, &rebuild_scope(step), &step.rebuild_checks, step.candidate.workflow_rev)?,
-            TaskCheckStep::Run(run) if run.running
-        )
+        && matches!(step.check_work(tx)?, TaskCheckStep::Run(run) if run.running)
     {
         // Local custody must be reconciled by the check worker.
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
@@ -310,6 +320,31 @@ pub(super) fn hold_publication_tx(
             .is_some_and(|since| step.transport.registration_revision < since)
     {
         return requalify_tx(tx, &step.id, "queued", now);
+    }
+    // Source receipts belong to the individual Tasks, not the combined
+    // tree. Release the unsent prefix before changing a member's result.
+    if error.failure_where.as_deref() == Some("publication.admission.checks")
+        && !step.origin_wait_expired
+    {
+        if let Some(events) = discard_changed_train_tx(tx, step, now)? {
+            return Ok(events);
+        }
+        let sources = step
+            .candidate
+            .train_members()
+            .map(|(source, _)| source)
+            .chain(step.candidate.train.is_none().then_some(&step.candidate));
+        for source in sources {
+            if can_recheck_source(tx, source)?
+                && !integration_control_pending(tx, &source.author.task)?
+                && current_candidate(tx, &source.author.task)? == *source
+            {
+                let (revision, workflow) = accepted_task_workflow(tx)?;
+                let mut events = requalify_tx(tx, &step.id, "queued", now)?;
+                events.push(recheck_workflow_tx(tx, source, revision, &workflow, now)?);
+                return Ok(events);
+            }
+        }
     }
     let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
     if step.origin_wait_expired {

@@ -1,6 +1,8 @@
 //! Committed Task controller wake projections.
 use super::*;
-use crate::tasks::{PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE};
+use crate::tasks::{
+    PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
+};
 use std::collections::HashSet;
 
 /// One projection, never authority to write. The selected Store operation
@@ -23,13 +25,16 @@ impl Store {
 
     pub fn prepare_task_dispatch_wait(
         task: &str,
-        rows: &[(&str, &str)],
+        rows: &[(&str, &str, Option<&str>)],
     ) -> Option<core::api::OwnerWait> {
         (!rows.is_empty()).then(|| core::api::OwnerWait {
             reason: format!(
                 "Task {task} dispatched without effect: {}",
                 rows.iter()
-                    .map(|(kind, id)| format!("kind={kind} op_id={id}"))
+                    .map(|(kind, id, failure)| match failure {
+                        Some(detail) => format!("kind={kind} op_id={id} ({detail})"),
+                        None => format!("kind={kind} op_id={id}"),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -468,6 +473,17 @@ impl Store {
                     UNION ALL SELECT t.id,{TASK_DONE_DUE} {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} {claim_filter}
                        AND t.id NOT IN (SELECT key FROM json_each(?2))
                        AND (t.id,json_extract(e.data,'$.scope.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
+                    UNION ALL SELECT t.id,json_extract(w.value,'$.value.next_at_ms')
+                      FROM tasks t JOIN json_each(t.counters,'$.waits') w
+                      JOIN check_runs c ON c.id=substr(w.key,length('task-check:')+1) AND c.task_id=t.id
+                      WHERE w.key GLOB 'task-check:*' {claim_filter}
+                        AND json_extract(w.value,'$.value.next_at_ms') IS NOT NULL
+                        AND ((t.status='checking' AND c.rev=t.rev AND c.gen=t.gen
+                          AND c.status IN ('queued','running')
+                          AND c.id IN (SELECT value FROM json_each(t.result,'$.check_run_ids')))
+                          OR EXISTS(SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.id=c.id))
+                        AND t.id NOT IN (SELECT key FROM json_each(?2))
+                        AND (t.id,c.id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
                     UNION ALL SELECT task_id,deadline FROM dispatch WHERE
                        (control OR task_id NOT IN (SELECT key FROM json_each(?2)))
                        AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='runtime')

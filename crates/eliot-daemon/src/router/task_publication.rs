@@ -425,7 +425,9 @@ impl Router {
             }
             return;
         }
-        let queued = event.data["status"] == "queued";
+        // A rechecked member retains its earlier FIFO ticket, so its green
+        // event can wake discovery even when it cannot claim the slot directly.
+        let queued = event.data["status"] == "queued" || event.kind == "task.checks_green";
         let router = self.clone();
         let stop = shutdown.clone();
         let work = self
@@ -1377,8 +1379,10 @@ fn publication_wait_reason(error: &Error) -> Option<&'static str> {
         Some("publication.origin.read" | "publication.hardened.unreadable") => {
             "integration_origin_unreadable"
         }
-        _ if error.code.is_transient() || error.code.is_stale() => return None,
+        // Re-reading the same frozen evidence cannot make it pass.
+        Some("publication.admission.checks") => "integration_preflight",
         Some("publication.admission.workflow") => "integration_workflow_changed",
+        _ if error.code.is_transient() || error.code.is_stale() => return None,
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
         }

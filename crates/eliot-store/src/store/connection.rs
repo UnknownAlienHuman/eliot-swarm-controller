@@ -497,7 +497,9 @@ impl Store {
 
     pub(crate) fn ensure_writer_healthy(&self) -> Result<()> {
         self.write_faulted.ensure_not_corrupt()?;
-        if self.write_faulted.recovery.get().is_some() || !self.connection.is_autocommit() {
+        let open_write_transaction =
+            !self.connection.is_autocommit() && !db!(self.connection.is_readonly("main"));
+        if self.write_faulted.recovery.get().is_some() || open_write_transaction {
             self.write_faulted.defer_recovery();
             return Err(Error::new(
                 ErrorCode::Unavailable,

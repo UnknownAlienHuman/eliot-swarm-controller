@@ -13,6 +13,11 @@ type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
 
 const WORKTREE_READERS: usize = 4;
 
+struct SuppressedDispatch {
+    through: i64,
+    failure: Option<String>,
+}
+
 #[derive(Default)]
 struct TaskQueue {
     // A rebuild covers earlier dependency events, never exact Task or parent wakes.
@@ -25,7 +30,7 @@ struct TaskQueue {
     // Only a dispatch for this same Task can unblock its pending work.
     waiting: HashSet<String>,
     // Each no-op is fenced at its own post-dispatch Store snapshot.
-    suppressed: HashMap<String, HashMap<DispatchKey, i64>>,
+    suppressed: HashMap<String, HashMap<DispatchKey, SuppressedDispatch>>,
     changed_waits: HashSet<String>,
     // Disposable wake times only. Store still owns every pending operation.
     timers: BTreeSet<(i64, String)>,
@@ -127,7 +132,7 @@ impl TaskQueue {
     fn task_event(&mut self, task: &str, seq: i64) {
         if let Some(rows) = self.suppressed.get_mut(task) {
             let before = rows.len();
-            rows.retain(|_, through| *through >= seq);
+            rows.retain(|_, row| row.through >= seq);
             if rows.len() != before {
                 self.changed_waits.insert(task.to_owned());
             }
@@ -588,6 +593,30 @@ impl Router {
         dispatch: TaskDispatch,
         result: Result<bool>,
     ) -> Result<()> {
+        let failure = result.as_ref().err().map(|error| {
+            let policy = self.secret_policy_snapshot();
+            let (kind, id) = dispatch.key();
+            crate::logging::record(
+                &policy,
+                "task.dispatch_blocked",
+                &[("task_id", &task), ("kind", kind), ("operation", &id)],
+                Some(error),
+            );
+            format!(
+                "{}: {}",
+                error.code,
+                policy.redact_bounded(&error.message, 1024)
+            )
+        });
+        // The previous daemon cannot deliver an exit event. An inconclusive
+        // custody or cleanup read has its own Store deadline. Suppression
+        // would strand that exact run until an unrelated Task event.
+        if matches!(&dispatch, TaskDispatch::Result(_, phase)
+            if phase.starts_with("check:") || phase.starts_with("superseded_check_writer:"))
+            && matches!(&result, Err(error) if error.code == ErrorCode::CustodyUnproven)
+        {
+            return Ok(());
+        }
         // Observation already fenced this submission in Store. The worker's
         // refresh arms its deadline even if no further journal write occurs.
         if matches!(dispatch, TaskDispatch::Result(..)) && matches!(result, Ok(false)) {
@@ -633,11 +662,26 @@ impl Router {
             .await;
         match readback {
             Ok(Some(through)) => {
+                // A failed result read can leave the exact submission due.
+                // Suppressing its key would also filter out its only deadline.
+                if let TaskDispatch::Result(_, phase) = &dispatch
+                    && let Err(error) = &result
+                    && error.code.is_transient()
+                    && let Some(seq) = phase
+                        .strip_prefix("done_submission:")
+                        .and_then(|seq| seq.parse::<i64>().ok())
+                {
+                    if let Err(write_error) = self.defer_task_submission(&task, seq, error).await {
+                        self.defer_task_reconcile(&task, &write_error, &mut queue.deferred)
+                            .await?;
+                    }
+                    return Ok(());
+                }
                 queue
                     .suppressed
                     .entry(task.clone())
                     .or_default()
-                    .insert(dispatch.key(), through);
+                    .insert(dispatch.key(), SuppressedDispatch { through, failure });
                 queue.changed_waits.insert(task.clone());
                 queue.wake(&task);
             }
@@ -751,7 +795,9 @@ impl Router {
             let fences: HashMap<_, _> = queue
                 .suppressed
                 .iter()
-                .filter_map(|(task, rows)| Some((task.clone(), *rows.values().min()?)))
+                .filter_map(|(task, rows)| {
+                    Some((task.clone(), rows.values().map(|r| r.through).min()?))
+                })
                 .collect();
             let waits = self
                 .read_snapshot(move |store| {
@@ -785,7 +831,10 @@ impl Router {
                 .suppressed
                 .get(&task)
                 .into_iter()
-                .flat_map(|rows| rows.keys().map(|(kind, id)| (*kind, id.as_str())))
+                .flat_map(|rows| {
+                    rows.iter()
+                        .map(|((kind, id), row)| (*kind, id.as_str(), row.failure.as_deref()))
+                })
                 .collect();
             rows.sort_unstable();
             let wait = eliot_store::Store::prepare_task_dispatch_wait(&task, &rows);
