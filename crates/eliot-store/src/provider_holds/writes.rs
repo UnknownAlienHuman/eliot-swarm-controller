@@ -8,7 +8,7 @@ pub(super) const INCREMENT_ROUTE_STREAK: &str =
 pub(super) const CLEAR_ROUTE_STREAK: &str = "DELETE FROM provider_route_streaks WHERE scope=?1";
 pub(super) const CLAIM_SEND_PROBE: &str = "UPDATE provider_holds
              SET state = 'probing', probe_command = ?1, updated_at = ?2,
-                 automatic_probes = MIN(automatic_probes + ?4, ?5)
+                 automatic_probes = automatic_probes + ?4
              WHERE scope = ?3 AND kind IN ('rate_limit','quota','outage','breaker')
                AND state = 'held' AND probe_command IS NULL
                AND task_probe_op IS NULL
@@ -108,14 +108,14 @@ pub(crate) fn reserve_task_probe_tx(
     scope: &core::CommandScope,
     now: i64,
 ) -> Result<()> {
-    let [now, ceiling, cutoff] = probe_times(now);
+    let [now, cutoff] = probe_times(now);
     let changed = tx
         .execute(
             &format!(
-                "UPDATE provider_holds AS h SET task_probe_op=?5,next_probe_at=NULL,updated_at=?1
-             WHERE h.scope=?4 AND h.task_only=1 AND {PROBE_DUE}"
+                "UPDATE provider_holds AS h SET task_probe_op=?4,next_probe_at=NULL,updated_at=?1
+             WHERE h.scope=?3 AND h.task_only=1 AND {PROBE_DUE}"
             ),
-            params![now, ceiling, cutoff, hold, scope.op_id],
+            params![now, cutoff, hold, scope.op_id],
         )
         .map_err(sql_error!())?;
     if changed != 1 {
@@ -615,11 +615,10 @@ pub(crate) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
         "UPDATE provider_holds
          SET retry_after = NULL,
              next_probe_at = CASE WHEN kind IN ('rate_limit', 'quota') AND state = 'held'
-                  AND probe_outcome_unknown = 0 AND automatic_probes < ?1
-                  THEN updated_at + CASE probe_attempts WHEN 0 THEN ?2 WHEN 1 THEN ?3 ELSE ?4 END END
-         WHERE retry_after - updated_at > ?5",
+                  AND probe_outcome_unknown = 0
+                  THEN updated_at + CASE probe_attempts WHEN 0 THEN ?1 WHEN 1 THEN ?2 ELSE ?3 END END
+         WHERE retry_after - updated_at > ?4",
         params![
-            core::MAX_AUTOMATIC_PROVIDER_PROBES,
             AUTOMATIC_PROBE_BACKOFF_MS[0],
             AUTOMATIC_PROBE_BACKOFF_MS[1],
             AUTOMATIC_PROBE_BACKOFF_MS[2],
@@ -682,36 +681,30 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let due = {
-                let mut query = tx.prepare(
-                    "SELECT scope, kind, probe_outcome_unknown FROM provider_holds
+                let mut query = tx
+                    .prepare(
+                        "SELECT scope, kind FROM provider_holds
                      WHERE attention_notified = 0 AND state = 'held'
                        AND NOT EXISTS (
                          SELECT 1 FROM messages m WHERE m.recipient=0
                            AND m.thread='hold:' || provider_holds.scope
                            AND m.owner_wait_closed_at IS NULL
                        )
-                       AND (probe_outcome_unknown = 1 OR (retry_after IS NULL AND automatic_probes >= ?1))
+                       AND probe_outcome_unknown = 1
                      ORDER BY held_since, scope LIMIT 4",
-                ).map_err(sql_error!())?;
+                    )
+                    .map_err(sql_error!())?;
                 query
-                    .query_map([core::MAX_AUTOMATIC_PROVIDER_PROBES], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, bool>(2)?,
-                        ))
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                     })
                     .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(sql_error!())?
             };
             let mut admitted = Vec::with_capacity(due.len());
-            for (scope, kind, unknown) in due {
-                let reason = if unknown {
-                    "last probe is unresolved"
-                } else {
-                    "probe budget exhausted"
-                };
+            for (scope, kind) in due {
+                let reason = "last probe is unresolved";
                 let mut request =
                     core::SubmitCommand::new(ulid::Ulid::generate().to_string(), "notify");
                 let message = policy.redact_text(&format!(

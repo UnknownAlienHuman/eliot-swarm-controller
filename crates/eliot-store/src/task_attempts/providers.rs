@@ -205,7 +205,7 @@ impl Store {
         now: i64,
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let [now, ceiling, cutoff] = provider_holds::probe_times(now);
+            let [now, cutoff] = provider_holds::probe_times(now);
             let row: Option<(String, Option<String>)> = db!(tx
                 .query_row(
                     &format!(
@@ -214,10 +214,10 @@ impl Store {
                     JOIN task_runtime_intents i ON i.op_id=probe.task_probe_op
                     WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
                     ORDER BY probe.scope LIMIT 1) END
-                    {} AND t.id=?5 AND h.scope IS ?6",
+                    {} AND t.id=?4 AND h.scope IS ?5",
                         provider_holds::recoverable_provider_tasks()
                     ),
-                    params![now, ceiling, cutoff, CYBER_POLICY_WAIT, task, hold],
+                    params![now, cutoff, CYBER_POLICY_WAIT, task, hold],
                     |row| Ok((row.get(0)?, row.get(1)?))
                 )
                 .optional());

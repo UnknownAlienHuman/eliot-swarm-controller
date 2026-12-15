@@ -363,23 +363,16 @@ pub(crate) fn admit_send_tx(
             "provider probe claim is not bound to its admitted SEND",
         ));
     }
-    let spent = automatic && hold.automatic_probes + 1 == core::MAX_AUTOMATIC_PROVIDER_PROBES;
     let changed = tx
         .execute(
             writes::CLAIM_SEND_PROBE,
-            params![
-                command_id,
-                now,
-                scope,
-                automatic,
-                core::MAX_AUTOMATIC_PROVIDER_PROBES
-            ],
+            params![command_id, now, scope, automatic],
         )
         .map_err(sql_error!())?;
     if changed != 1 {
         return Err(provider_held());
     }
-    let mut events = vec![
+    let events = vec![
         crate::insert_daemon_event(
             tx,
             now,
@@ -408,20 +401,6 @@ pub(crate) fn admit_send_tx(
             }),
         )?,
     ];
-    if spent {
-        events.push(crate::insert_daemon_event(
-            tx,
-            now,
-            "provider.hold_probe_budget_exhausted",
-            "provider",
-            None,
-            None,
-            json!({
-                "scope": scope, "automatic_probes": core::MAX_AUTOMATIC_PROVIDER_PROBES,
-                "probe_command": command_id, "owner_attention": true,
-            }),
-        )?);
-    }
     Ok(events)
 }
 

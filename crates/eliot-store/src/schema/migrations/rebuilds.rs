@@ -387,7 +387,7 @@ impl Store {
                  CREATE INDEX provider_holds_reset_due ON provider_holds(retry_after, scope)
                      WHERE retry_after IS NOT NULL AND state = 'held'
                        AND kind IN ('rate_limit','quota');",
-                core::MAX_AUTOMATIC_PROVIDER_PROBES,
+                6,
             )).map_err(sql_error!())?;
             tx.execute_batch(autonomy::PROVIDER_HOLD_AGE_INDEX)
                 .map_err(sql_error!())?;

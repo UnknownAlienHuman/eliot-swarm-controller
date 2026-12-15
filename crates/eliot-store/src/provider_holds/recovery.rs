@@ -356,13 +356,13 @@ impl Store {
 
     pub fn due_provider_tasks(&self, now: i64) -> Result<Vec<(String, Option<String>)>> {
         self.ensure_committed_reads()?;
-        let [now, ceiling, cutoff] = probe_times(now);
+        let [now, cutoff] = probe_times(now);
         let mut stmt = db!(self.connection.prepare_cached(&format!(
             "SELECT t.id,h.scope {} ORDER BY h.next_probe_at,t.updated_at,t.id",
             recoverable_provider_tasks()
         )));
         let rows = db!(stmt.query_map(
-            params![now, ceiling, cutoff, crate::tasks::CYBER_POLICY_WAIT],
+            params![now, cutoff, crate::tasks::CYBER_POLICY_WAIT],
             |row| Ok((row.get(0)?, row.get(1)?))
         ));
         Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
@@ -372,13 +372,13 @@ impl Store {
     pub fn due_provider_probes(&self, now: i64) -> Result<Vec<ProviderProbeCandidate>> {
         self.ensure_committed_reads()?;
         let mut routes_by_scope = standalone_probe_routes(&self.connection)?;
-        let [now, ceiling, cutoff] = probe_times(now);
+        let [now, cutoff] = probe_times(now);
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "SELECT scope, probe_profile, task_only FROM provider_holds h
              WHERE {PROBE_DUE} AND kind!='auth' AND (task_only=1 OR probe_profile IS NOT NULL)
              ORDER BY next_probe_at, scope"
         )));
-        let mut rows = db!(statement.query(params![now, ceiling, cutoff]));
+        let mut rows = db!(statement.query(params![now, cutoff]));
         let mut due = Vec::new();
         while let Some(row) = db!(rows.next()) {
             let scope: String = db!(row.get(0));

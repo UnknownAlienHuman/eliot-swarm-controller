@@ -133,16 +133,13 @@ pub(super) fn attention(connection: &Connection, limit: usize) -> Result<Vec<Pro
             "SELECT scope, kind, retry_after, next_probe_at, probe_command, state, updated_at,
                 held_since, automatic_probes, probe_outcome_unknown, source
          FROM provider_holds
-         WHERE probe_outcome_unknown = 1 OR (automatic_probes >= ?1 AND retry_after IS NULL)
+         WHERE probe_outcome_unknown = 1
             OR (scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0)
-         ORDER BY scope LIMIT ?2",
+         ORDER BY scope LIMIT ?1",
         )
         .map_err(sql_error!())?;
     let rows = statement
-        .query_map(
-            params![eliot_core::MAX_AUTOMATIC_PROVIDER_PROBES, limit as i64],
-            raw_hold_from_row,
-        )
+        .query_map(params![limit as i64], raw_hold_from_row)
         .map_err(sql_error!())?;
     rows.map(|row| hold_from_raw(row.map_err(sql_error!())?))
         .collect()

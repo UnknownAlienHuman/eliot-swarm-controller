@@ -486,7 +486,7 @@ impl Store {
                  SET automatic_probes = MIN({limit}, probe_attempts + CASE WHEN state='probing' THEN 1 ELSE 0 END),
                      next_probe_at = CASE WHEN probe_attempts >= {limit} THEN NULL ELSE next_probe_at END;
                  INSERT INTO schema_migrations(version) VALUES (73);",
-                    limit = core::MAX_AUTOMATIC_PROVIDER_PROBES,
+                    limit = 6,
                 ),
             ),
             (
@@ -835,7 +835,7 @@ impl Store {
                      WHERE json_type(data,'$.turn_id')='text';
                  CREATE INDEX owner_inbox_hold_events
                      ON events(CAST(json_extract(data,'$.scope') AS TEXT),seq)
-                     WHERE kind IN ('provider.hold_updated','provider.hold_probe_started','provider.hold_probe_budget_exhausted',
+                     WHERE kind IN ('provider.hold_updated','provider.hold_probe_started',
                                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred');
                  CREATE INDEX owner_inbox_timer_events
                      ON events(CAST(json_extract(data,'$.rule') AS TEXT),json_extract(data,'$.schedule_revision'),seq)

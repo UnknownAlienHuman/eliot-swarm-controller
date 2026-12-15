@@ -864,7 +864,6 @@ pub struct ProviderHold {
     pub probe_outcome_unknown: bool,
 }
 
-pub const MAX_AUTOMATIC_PROVIDER_PROBES: u32 = 6;
 pub const UNATTRIBUTED_PROVIDER_HOLD_REASON: &str =
     "legacy account hold has no attributable harness";
 /// Allows weekly quota windows while bounding untrusted vendor deadlines.

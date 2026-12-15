@@ -1050,9 +1050,7 @@ An unresolved `Probing` claim is never cleared by time. When no reset is supplie
 Store persists `next_probe_at` and the completed-probe count. The initial probe is due
 after one minute. Known failed probes back off to five minutes and then thirty minutes.
 Probing never stops on a count: it continues at the thirty-minute backoff until
-the hold clears. Claiming the sixth automatic probe records
-`provider.hold_probe_budget_exhausted` once as an Owner attention notice. The Owner can see the scope in
-`daemon.status.provider_probe_attention` and use the existing hold controls.
+the hold clears.
 A provider-supplied reset still clears the hold when due.
 For due Muse subscription-quota holds, maintenance reads the native allowance
 through the shared [quota path](api.md). Fresh account-wide headroom observed
@@ -1077,8 +1075,8 @@ probe is due, the native SEND probe owns quota-based release.
 Each admitted probe records `provider.hold_probe_started` and known
 completion records `provider.hold_probe_finished`. A successful exact-turn native
 completion with no restriction clears the hold. A known failure keeps the hold,
-records the reason, releases only its claim and persists the next backoff while
-budget remains. Startup sweeps ended
+records the reason, releases only its claim and persists the next backoff.
+Startup sweeps ended
 maintenance Agents. Once the exact Agent's custody drains, an unresolved automatic
 probe releases its claim, records `provider.hold_probe_outcome_unknown` and pauses
 automation for Owner review. Maintenance also pauses a task-bearing launch's exact
@@ -1316,7 +1314,7 @@ are per kind under [daemon attention](configuration.md#automatic-attention-setti
 | `no_progress` | Read native status, queue one short question for the bound turn, and route one attention notice. With `interrupt = true`, wait another full quiet window before interrupting and routing the notice. A newer Owner send or steer bound to that turn vetoes the automatic interrupt. |
 | `no_code_progress` | Ask once with the duration since the last worktree change and the available tool and message counts, then route one attention notice. |
 | Process loss | After exact custody exit and reader drain, reopen the retained session once, after delivering its loss notice. For an active turn, read the exact native history and keep the turn unknown when no terminal is proven. A proven-undispatched direct SEND waits for Resume to reopen its exact native session and keeps its original command ID. The same loss path handles retained active-turn losses at startup and honors `on_restart = "hold"`. Every label of one plugin exit without a session terminal qualifies: `root_exited`, `stream_eof_without_session_terminal` or `plugin_owner_closed_without_session_terminal`, whichever the host observed first. Other unresolved work stays fenced. |
-| Provider refusal | Keep the existing provider hold, opt-in next-preset routing and bounded due probes. If the hold's automatic probe budget is exhausted or a probe stays unresolved, send one Owner notice. |
+| Provider refusal | Keep the existing provider hold, opt-in next-preset routing and bounded due probes. If a probe stays unresolved, send one Owner notice. |
 
 | Repeated command failure | Three matching failures of the same command and output in one turn put one concise fact and question into that turn. |
 | `children_unattended` | Queue one report for the manager. |

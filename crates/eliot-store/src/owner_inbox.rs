@@ -2193,7 +2193,7 @@ fn project_holds(
                 h.automatic_probes,h.probe_outcome_unknown,
                 h.updated_at,
                 COALESCE((SELECT MAX(e.seq) FROM events e WHERE CAST(json_extract(e.data,'$.scope') AS TEXT)=h.scope
-                  AND e.kind IN ('provider.hold_updated','provider.hold_probe_started','provider.hold_probe_budget_exhausted',
+                  AND e.kind IN ('provider.hold_updated','provider.hold_probe_started',
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
                 h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
@@ -2272,9 +2272,7 @@ fn project_holds(
         let unattributed = eliot_core::is_unattributed_provider_hold(&scope);
         let needs_owner = unattributed
             || unknown
-            || (state == eliot_core::ProviderHoldState::Held
-                && (reset_at.is_none()
-                    || attempts >= i64::from(eliot_core::MAX_AUTOMATIC_PROVIDER_PROBES)));
+            || (state == eliot_core::ProviderHoldState::Held && reset_at.is_none());
         let result = liveness::mover(
             &LivenessObject::Hold {
                 state,
@@ -2365,10 +2363,8 @@ fn project_holds(
                 "legacy_account_hold_needs_owner_clear_harness_unattributed"
             } else if unknown {
                 "provider_probe_outcome_unknown"
-            } else if retry.is_none() && next_probe.is_none() {
-                "provider_hold_needs_owner_release"
             } else {
-                "provider_probe_budget_exhausted"
+                "provider_hold_needs_owner_release"
             };
             let mismatch_reason = source
                 .as_deref()
