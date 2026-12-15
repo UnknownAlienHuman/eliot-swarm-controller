@@ -19,7 +19,7 @@ use crate::platform::script_file::{
 };
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
-    run_integration_process, run_integration_process_with_input, run_owned_process,
+    run_integration_process, run_integration_process_with_input, run_progress_process,
 };
 use eliot_core::{
     SecretPolicy,
@@ -35,7 +35,6 @@ use std::{
 };
 
 const MAIN: &str = "refs/heads/main";
-const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 #[cfg(any(windows, target_os = "linux"))]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
@@ -342,7 +341,7 @@ async fn freeze_origin(
         advertised_oid: base.to_owned(),
         tracking_ref: "refs/remotes/eliot-publish/main".to_owned(),
         expected_old_oid: None,
-        timeout_ms: PUBLICATION_TIMEOUT_MS,
+        legacy_timeout_ms: (),
         credential_helper,
         hardened,
     };
@@ -385,11 +384,7 @@ pub(crate) async fn fetch_cloud_result_branch(
     let full_ref = format!("refs/heads/{branch}");
     let validator = GitProbe::new()?;
     let valid_ref = validator
-        .workspace_command(
-            root,
-            &["check-ref-format", &full_ref],
-            Instant::now() + GIT_CLEANUP_TIME,
-        )
+        .workspace_command(root, &["check-ref-format", &full_ref], None)
         .await?;
     if valid_ref.code != 0 {
         return Err(not_allowed("Cloud result branch or OID is invalid"));
@@ -402,18 +397,16 @@ pub(crate) async fn fetch_cloud_result_branch(
     // branch with the same repository-scoped read credential.
     let frozen = freeze_origin(registration, expected_oid).await?;
     frozen.validate()?;
-    let deadline = operation_deadline(frozen.timeout_ms)?;
-    let git =
-        match PublicationGit::open_transport(root, &id, &frozen, deadline, shutdown, false).await {
-            Ok(git) => git,
-            Err(error) => {
-                if error.code != ErrorCode::Unknown {
-                    cleanup(root, &id);
-                }
-                return Err(error);
+    let git = match PublicationGit::open_transport(root, &id, &frozen, shutdown, false).await {
+        Ok(git) => git,
+        Err(error) => {
+            if error.code != ErrorCode::Unknown {
+                cleanup(root, &id);
             }
-        };
-    let (tip, quiescent) = git.fetch_ref_tip_until(&full_ref, deadline).await;
+            return Err(error);
+        }
+    };
+    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(&full_ref).await;
     if quiescent {
         cleanup(root, &id);
     }
@@ -501,11 +494,8 @@ pub(crate) async fn fetch_workspace_base(
     // The repository's existing OID selects the object format for the transport.
     // The Workspace base comes from the private transport's FETCH_HEAD.
     let transport = freeze_origin(registration, local_oid).await?;
-    let deadline = operation_deadline(transport.timeout_ms)?;
     let id = Ulid::generate().to_string();
-    let git = match PublicationGit::open_transport(root, &id, &transport, deadline, shutdown, false)
-        .await
-    {
+    let git = match PublicationGit::open_transport(root, &id, &transport, shutdown, false).await {
         Ok(git) => git,
         Err(error) => {
             if error.code != ErrorCode::Unknown {
@@ -514,7 +504,7 @@ pub(crate) async fn fetch_workspace_base(
             return Err(error);
         }
     };
-    let (tip, quiescent) = git.fetch_ref_tip_until(MAIN, deadline).await;
+    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(MAIN).await;
     if quiescent {
         cleanup(root, &id);
     }
@@ -544,8 +534,7 @@ impl PublicationGit {
         frozen: &FrozenGitFetch,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
-        let deadline = operation_deadline(frozen.timeout_ms)?;
-        Self::open_transport(root, id, frozen, deadline, shutdown, false).await
+        Self::open_transport(root, id, frozen, shutdown, false).await
     }
 
     pub(crate) async fn open(
@@ -577,15 +566,13 @@ impl PublicationGit {
                 "Task publication target differs from its frozen input",
             ));
         }
-        let deadline = operation_deadline(frozen.timeout_ms)?;
-        Self::open_transport(root, &step.id, frozen, deadline, shutdown, existing_only).await
+        Self::open_transport(root, &step.id, frozen, shutdown, existing_only).await
     }
 
     async fn open_transport(
         root: &Path,
         id: &str,
         frozen: &FrozenGitFetch,
-        deadline: Instant,
         shutdown: watch::Receiver<bool>,
         existing_only: bool,
     ) -> Result<Self> {
@@ -600,8 +587,7 @@ impl PublicationGit {
             if existing_only {
                 return Err(error);
             }
-            ensure_transport_view(root, id, &git, &repo, frozen, deadline, shutdown.clone())
-                .await?;
+            ensure_transport_view(root, id, &git, &repo, frozen, shutdown.clone()).await?;
         }
         let view = private_view_path(root, id)?;
         let object_directory = shared_object_directory(&repo.common_dir)?;
@@ -860,7 +846,6 @@ impl PublicationGit {
                 &self.view,
                 &args,
                 &diff,
-                operation_deadline(PUBLICATION_TIMEOUT_MS)?,
                 self.shutdown.clone(),
             )
             .await?,
@@ -947,7 +932,6 @@ impl PublicationGit {
             &self.view,
             &args,
             message,
-            operation_deadline(PUBLICATION_TIMEOUT_MS)?,
             self.shutdown.clone(),
         )
         .await?;
@@ -1073,8 +1057,7 @@ impl PublicationGit {
     }
 
     pub(crate) async fn fetch_tip(&self) -> Result<String> {
-        let deadline = operation_deadline(PUBLICATION_TIMEOUT_MS)?;
-        self.fetch_ref_tip_until(MAIN, deadline)
+        self.fetch_ref_tip_with_quiescence(MAIN)
             .await
             .0
             .map_err(origin_read_error)
@@ -1082,30 +1065,22 @@ impl PublicationGit {
 
     async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
         validate_publication_branch_ref(full_ref)?;
-        let deadline = operation_deadline(PUBLICATION_TIMEOUT_MS)?;
-        self.fetch_ref_tip_until(full_ref, deadline).await.0
+        self.fetch_ref_tip_with_quiescence(full_ref).await.0
     }
 
-    async fn fetch_ref_tip_until(
-        &self,
-        full_ref: &str,
-        deadline: Instant,
-    ) -> (Result<String>, bool) {
+    async fn fetch_ref_tip_with_quiescence(&self, full_ref: &str) -> (Result<String>, bool) {
         // `GIT_DIR` and `GIT_COMMON_DIR` bind both fetch and readback to this
         // transport's private view, never to the registered checkout's Git dir.
         // A successful fetch replaces this view's FETCH_HEAD before it is read.
         let fetched = self
-            .run_until(
-                &[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    PRIVATE_REMOTE,
-                    full_ref,
-                ],
-                deadline,
-            )
+            .run(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                PRIVATE_REMOTE,
+                full_ref,
+            ])
             .await;
         let quiescent = fetched.as_ref().is_ok_and(|result| result.quiescent);
         let tip = fetched.and_then(successful).and_then(|_| {
@@ -1265,20 +1240,8 @@ impl PublicationGit {
     }
 
     async fn run(&self, args: &[&str]) -> Result<ProcessResult> {
-        self.run_until(args, operation_deadline(PUBLICATION_TIMEOUT_MS)?)
-            .await
-    }
-
-    async fn run_until(&self, args: &[&str], deadline: Instant) -> Result<ProcessResult> {
         let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
-        run_transport_command(
-            &self.process,
-            &self.view,
-            &args,
-            deadline,
-            self.shutdown.clone(),
-        )
-        .await
+        run_transport_command(&self.process, &self.view, &args, self.shutdown.clone()).await
     }
 }
 
@@ -1375,12 +1338,11 @@ fn validate_publication_branch_ref_for_task(
 )]
 pub(super) async fn run_sender(
     command: Command,
-    timeout: Duration,
     policy: Arc<SecretPolicy>,
     shutdown: watch::Receiver<bool>,
     lease: IntegrationLease,
 ) -> Result<ProcessResult> {
-    let outcome = run_integration_process(command, timeout, policy, shutdown, lease).await;
+    let outcome = run_integration_process(command, policy, shutdown, lease).await;
     let capture = match outcome {
         ProcessOutcome::Completed(capture)
         | ProcessOutcome::Failed {
@@ -1438,25 +1400,6 @@ fn endpoint_matches_github(endpoint: &str, gh: &ProjectGitHubCliView) -> Result<
     Ok(path == gh.repository)
 }
 
-pub(crate) async fn run_gh(
-    gh: &ProjectGitHubCliView,
-    args: &[&str],
-    workspace: &str,
-    policy: &Arc<SecretPolicy>,
-    timeout: Duration,
-    cancellation: watch::Receiver<bool>,
-) -> Result<ProcessOutcome> {
-    let command = build_gh_command(gh, args, workspace)?;
-    Ok(run_owned_process(
-        command,
-        Vec::new(),
-        timeout,
-        Arc::clone(policy),
-        cancellation,
-    )
-    .await)
-}
-
 #[expect(
     clippy::disallowed_types,
     reason = "This builder freezes the GitHub CLI child command for one publication effect."
@@ -1470,7 +1413,6 @@ fn build_gh_command(gh: &ProjectGitHubCliView, args: &[&str], workspace: &str) -
     Ok(command)
 }
 
-const TASK_PR_TIMEOUT: Duration = Duration::from_secs(60);
 const TASK_PR_API_VERSION: &str = "X-GitHub-Api-Version: 2026-03-10";
 
 pub(crate) enum TaskPrRead {
@@ -1486,5 +1428,5 @@ pub(crate) enum TaskPrRead {
 mod forge;
 pub(crate) use forge::{
     close_cleanup_pr, read_cleanup_pr, read_task_external_ci, read_task_pr, send_task_pr,
-    task_github_repository, task_pr_repository, validate_github_paths,
+    task_pr_repository, validate_github_paths,
 };

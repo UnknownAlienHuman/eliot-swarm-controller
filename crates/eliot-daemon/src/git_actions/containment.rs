@@ -12,7 +12,7 @@ use crate::{
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, WorkspacePreparation, api::is_git_oid};
 use std::path::Path;
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 /// Require the remote merge proof between the Workspace Git identity checks.
 pub(crate) async fn require_early_reclaim_merge(
@@ -104,7 +104,7 @@ async fn prove_default_remote_ancestry(
     // at the remote itself instead of through the local origin/HEAD ref.
     let remote = "origin";
     let url = branch_remote_url(probe, common, remote, deadline).await?;
-    let (branch, advertised) = branch_default(data_root, checkout, remote, &url, deadline).await?;
+    let (branch, advertised) = branch_default(data_root, checkout, remote, &url, None).await?;
     prove_remote_cleanup_ancestry(
         data_root,
         checkout,
@@ -160,7 +160,7 @@ async fn prove_pushed_worktree_tip(
         &url,
         Some(branch),
         CleanupTransportOp::ListHeads,
-        deadline,
+        None,
     )
     .await?;
     if heads.interrupted || !heads.quiescent || heads.exit_code != Some(0) {
@@ -197,7 +197,7 @@ pub(crate) async fn classify_branch(
     checkout: &str,
     common: &Path,
     branch: &str,
-    deadline: Instant,
+    cancellation: watch::Receiver<bool>,
 ) -> Result<BranchClassification> {
     if !valid_cleanup_branch(branch) {
         return Err(Error::new(
@@ -208,21 +208,27 @@ pub(crate) async fn classify_branch(
     let repo = common;
     let probe = GitProbe::new()?;
     let branch_ref = format!("refs/heads/{branch}");
-    let remote = branch_upstream_remote(&probe, repo, &branch_ref, deadline).await?;
-    let url = branch_remote_url(&probe, repo, &remote, deadline).await?;
-    let default_tip =
-        fetch_default_tip(&probe, data_root, checkout, repo, &remote, &url, deadline).await?;
-    let tip =
-        branch_rev_parse(&probe, repo, &branch_ref, ErrorCode::BranchAbsent, deadline).await?;
-    let upstream =
-        branch_upstream_tip(&probe, repo, &branch_ref, &remote, branch, deadline).await?;
+    let remote = branch_upstream_remote(&probe, repo, &branch_ref, None).await?;
+    let url = branch_remote_url(&probe, repo, &remote, None).await?;
+    let default_tip = fetch_default_tip(
+        &probe,
+        data_root,
+        checkout,
+        repo,
+        &remote,
+        &url,
+        cancellation.clone(),
+    )
+    .await?;
+    let tip = branch_rev_parse(&probe, repo, &branch_ref, ErrorCode::BranchAbsent, None).await?;
+    let upstream = branch_upstream_tip(&probe, repo, &branch_ref, &remote, branch).await?;
     let unpushed = match upstream.as_deref() {
         Some(upstream) => {
             let count = probe
                 .workspace_command(
                     repo,
                     &["rev-list", "--max-count=1", &format!("{upstream}..{tip}")],
-                    deadline,
+                    None,
                 )
                 .await
                 .map_err(|_| {
@@ -247,7 +253,7 @@ pub(crate) async fn classify_branch(
             "branch carries commits its upstream tracking ref lacks",
         ));
     }
-    prove_containment(&probe, repo, &tip, &default_tip, deadline).await?;
+    prove_containment(&probe, repo, &tip, &default_tip, None).await?;
     let remote_heads = run_cleanup_transport(
         data_root,
         checkout,
@@ -255,7 +261,7 @@ pub(crate) async fn classify_branch(
         &url,
         Some(branch),
         CleanupTransportOp::ListHeads,
-        deadline,
+        Some(cancellation),
     )
     .await
     .map_err(|_| {
@@ -292,7 +298,7 @@ async fn fetch_default_tip(
     repo: &Path,
     remote: &str,
     url: &str,
-    deadline: Instant,
+    cancellation: watch::Receiver<bool>,
 ) -> Result<String> {
     // A fresh fetch through the same isolated transport as the approved
     // fetch action: private view, isolated HOME and config, no
@@ -306,7 +312,7 @@ async fn fetch_default_tip(
         url,
         None,
         CleanupTransportOp::FetchPrune,
-        deadline,
+        Some(cancellation.clone()),
     )
     .await
     .map_err(|error| match error.code.as_str() {
@@ -330,16 +336,10 @@ async fn fetch_default_tip(
         ));
     }
     let (default_name, advertised_tip) =
-        branch_default(data_root, checkout, remote, url, deadline).await?;
+        branch_default(data_root, checkout, remote, url, Some(cancellation)).await?;
     let default_ref = format!("refs/remotes/{remote}/{default_name}");
-    let default_tip = branch_rev_parse(
-        probe,
-        repo,
-        &default_ref,
-        ErrorCode::NoDefaultBranch,
-        deadline,
-    )
-    .await?;
+    let default_tip =
+        branch_rev_parse(probe, repo, &default_ref, ErrorCode::NoDefaultBranch, None).await?;
     if default_tip != advertised_tip {
         return Err(Error::new(
             ErrorCode::NoDefaultBranch,
@@ -353,8 +353,9 @@ async fn branch_upstream_remote(
     probe: &crate::git_monitor::GitProbe,
     repo: &Path,
     branch_ref: &str,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<String> {
+    let deadline = deadline.into();
     let remote = probe
         .workspace_command(
             repo,
@@ -403,8 +404,9 @@ pub(crate) async fn branch_remote_url(
     probe: &crate::git_monitor::GitProbe,
     repo: &Path,
     remote: &str,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<String> {
+    let deadline = deadline.into();
     let key = format!("remote.{remote}.url");
     let configured = probe
         .workspace_command(repo, &["config", "--get", &key], deadline)
@@ -442,7 +444,7 @@ pub(crate) async fn branch_default(
     checkout: &str,
     remote: &str,
     url: &str,
-    deadline: Instant,
+    cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<(String, String)> {
     // The upstream HEAD symref is read fresh from the remote through the
     // isolated transport; a stale local remote-HEAD pointer alone never
@@ -454,7 +456,7 @@ pub(crate) async fn branch_default(
         url,
         None,
         CleanupTransportOp::ListSymrefHead,
-        deadline,
+        cancellation,
     )
     .await
         && symref.exit_code == Some(0)
@@ -491,13 +493,12 @@ async fn branch_upstream_tip(
     branch_ref: &str,
     remote: &str,
     branch: &str,
-    deadline: Instant,
 ) -> Result<Option<String>> {
     let upstream = probe
         .workspace_command(
             repo,
             &["for-each-ref", "--format=%(upstream)", branch_ref],
-            deadline,
+            None,
         )
         .await
         .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch upstream is unreadable"))?;
@@ -521,7 +522,7 @@ async fn branch_upstream_tip(
         .into_iter()
         .filter(|name| !name.is_empty())
     {
-        match branch_rev_parse(probe, repo, reference, ErrorCode::BranchAbsent, deadline).await {
+        match branch_rev_parse(probe, repo, reference, ErrorCode::BranchAbsent, None).await {
             Ok(oid) => return Ok(Some(oid)),
             Err(error) if error.code == ErrorCode::BranchAbsent => {}
             Err(error) => return Err(error),

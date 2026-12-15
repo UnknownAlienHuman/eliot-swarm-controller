@@ -211,49 +211,35 @@ impl Router {
             TaskExternalCiWork::Probe(probe) => probe,
         };
 
-        let timeout = Duration::from_millis(probe.timeout_ms);
-        let deadline = Instant::now() + timeout;
         let policy = self.secret_policy_snapshot();
-        let repository_id = if timeout.is_zero() {
-            None
-        } else {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match task_publication::task_github_repository(
+        let repository_id = match task_publication::task_pr_repository(
+            &probe.github,
+            &step.transport.endpoint,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(repository_id)
+                if probe
+                    .expected_repository_id
+                    .is_none_or(|expected| expected == repository_id) =>
+            {
+                Some(repository_id)
+            }
+            _ => None,
+        };
+        let observations = if repository_id.is_some() {
+            task_publication::read_task_external_ci(
                 &probe.github,
-                &step.transport.endpoint,
+                new_oid,
+                &probe.requirements,
                 &step.transport.canonical_checkout,
                 &policy,
-                remaining,
                 shutdown.clone(),
             )
             .await
-            {
-                Ok(repository_id)
-                    if probe
-                        .expected_repository_id
-                        .is_none_or(|expected| expected == repository_id) =>
-                {
-                    Some(repository_id)
-                }
-                _ => None,
-            }
-        };
-        let observations = if repository_id.is_some() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                BTreeMap::new()
-            } else {
-                task_publication::read_task_external_ci(
-                    &probe.github,
-                    new_oid,
-                    &probe.requirements,
-                    &step.transport.canonical_checkout,
-                    &policy,
-                    remaining,
-                    shutdown.clone(),
-                )
-                .await
-            }
         } else {
             BTreeMap::new()
         };

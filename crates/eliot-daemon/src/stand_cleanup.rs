@@ -3052,9 +3052,13 @@ async fn cleanup_stand_external_git_with_policy(
             admin_identity: String::new(),
             planned_tip: tip.clone(),
         };
-        match Box::pin(delete_local_branch(&binding, tip.as_deref(), async |_| {
-            Ok(())
-        }))
+        let (_guard, cancellation) = tokio::sync::watch::channel(false);
+        match Box::pin(delete_local_branch(
+            &binding,
+            tip.as_deref(),
+            cancellation,
+            async |_| Ok(()),
+        ))
         .await
         {
             Ok(_) => {

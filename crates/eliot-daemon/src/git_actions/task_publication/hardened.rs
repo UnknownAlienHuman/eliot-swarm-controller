@@ -1,6 +1,6 @@
 //! GitHub credential and policy readback for the selected Task publication.
 
-use crate::scripts::process::{ProcessOutcome, local_process_command, run_owned_process};
+use crate::scripts::process::{ProcessOutcome, local_process_command, run_progress_process};
 use eliot_core::api::HardenedGitHubBinding;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use reqwest::{Client, StatusCode, header::HeaderMap};
@@ -11,7 +11,6 @@ use std::{
     io::{self, BufRead, Read, Write},
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 use tokio::sync::watch;
 
@@ -19,7 +18,6 @@ pub const HELPER: &str = "internal-hardened-github";
 const REQUEST: &str = "ELIOT_HARDENED_GITHUB_REQUEST";
 const API_VERSION: &str = "2026-03-10";
 const MAX_RESPONSE: usize = 256 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,7 +100,7 @@ pub(super) async fn qualify(
     let mut command = local_process_command(current_exe()?)?;
     command.current_dir(view).args([HELPER, "qualify"]);
     bind_helper(&mut command, binding, effect, None)?;
-    match run_owned_process(command, Vec::new(), TIMEOUT, secrets, shutdown).await {
+    match run_progress_process(command, Vec::new(), secrets, shutdown).await {
         ProcessOutcome::Completed(capture)
             if capture.custody_proven() && capture.stdout_complete =>
         {
@@ -128,15 +126,12 @@ pub async fn helper_stdio(action: &str) -> Result<()> {
         .ok_or_else(|| refuse("target", "Hardened publication scope is missing"))?;
     match action {
         "qualify" => {
-            let reply =
-                tokio::time::timeout(TIMEOUT, credential(&request.binding, Some(request.effect)))
-                    .await
-                    .unwrap_or_else(|_| Err(refuse("unreadable", "GitHub qualification timed out")))
-                    .and_then(|(_, evidence)| {
-                        evidence.ok_or_else(|| {
-                            refuse("policy", "GitHub qualification evidence is missing")
-                        })
-                    });
+            let reply = credential(&request.binding, Some(request.effect))
+                .await
+                .and_then(|(_, evidence)| {
+                    evidence
+                        .ok_or_else(|| refuse("policy", "GitHub qualification evidence is missing"))
+                });
             serde_json::to_writer(io::stdout().lock(), &reply)
                 .map_err(|_| refuse("policy", "Cannot write GitHub qualification evidence"))
         }
@@ -167,10 +162,7 @@ pub async fn helper_stdio(action: &str) -> Result<()> {
                 ));
             }
             let effect = request.expected.as_ref().map(|_| request.effect);
-            let (token, evidence) =
-                tokio::time::timeout(TIMEOUT, credential(&request.binding, effect))
-                    .await
-                    .map_err(|_| refuse("credential", "GitHub credential check timed out"))??;
+            let (token, evidence) = credential(&request.binding, effect).await?;
             if evidence != request.expected {
                 return Err(refuse(
                     "policy",
@@ -203,7 +195,6 @@ async fn credential(
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(6))
         .build()
         .map_err(|_| refuse("policy", "Cannot open the GitHub HTTPS reader"))?;
     let repo_path = format!("/repos/{}", binding.cli.repository);
@@ -316,17 +307,20 @@ async fn cli_token(binding: &HardenedGitHubBinding) -> Result<String> {
         )
     })?;
     let (_session, cancellation) = watch::channel(false);
-    let result = super::run_gh(
+    let command = super::build_gh_command(
         &binding.cli,
         &["auth", "token", "--hostname", "github.com"],
         ".",
-        &Arc::new(SecretPolicy::default()),
-        Duration::from_secs(5),
+    )?;
+    let result = run_progress_process(
+        command,
+        Vec::new(),
+        Arc::new(SecretPolicy::default()),
         cancellation,
     )
     .await;
     match result {
-        Ok(ProcessOutcome::Completed(capture))
+        ProcessOutcome::Completed(capture)
             if capture.custody_proven() && capture.stdout_complete =>
         {
             checked_token(capture.stdout)

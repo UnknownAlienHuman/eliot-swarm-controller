@@ -536,13 +536,7 @@ impl Router {
             if !self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
                 return Ok(candidate);
             }
-            if let Err(error) = self
-                .classify_cleanup_branch(
-                    &mut candidate,
-                    Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-                )
-                .await
-            {
+            if let Err(error) = self.classify_cleanup_branch(&mut candidate).await {
                 cleanup_plan_refusal(&mut candidate, bulk, error);
             }
         } else if candidate.artifact.kind == ArtifactKind::NativeSession {
@@ -643,8 +637,7 @@ impl Router {
                         .await;
                 }
                 ArtifactKind::Branch => {
-                    self.classify_cleanup_branch(&mut candidate, deadline)
-                        .await?;
+                    self.classify_cleanup_branch(&mut candidate).await?;
                 }
                 ArtifactKind::NativeSession => {
                     self.prepare_native_cleanup(principal, &mut candidate)

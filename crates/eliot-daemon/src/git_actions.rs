@@ -18,7 +18,6 @@ use crate::daemon_process::wait_family_empty;
 #[cfg(any(windows, unix))]
 use crate::platform::data_dir::{ensure_private_file, ensure_private_root};
 use crate::{
-    common::parse_positive_duration_ms,
     daemon_process::capture_bounded,
     git_monitor::{
         GitBinding, GitProbe, canonical_root, endpoint::endpoint_protocol, git_path_argument,
@@ -63,13 +62,6 @@ use ulid::Ulid;
 
 const GIT_CLEANUP_TIME: Duration = Duration::from_secs(2);
 const PRIVATE_REMOTE: &str = "eliot-approved";
-
-pub(crate) fn git_fetch_timeout_ms(timeout: Option<&str>) -> Result<i64> {
-    match timeout {
-        Some(timeout) => parse_positive_duration_ms(timeout),
-        None => Ok(eliot_core::api::DEFAULT_GIT_FETCH_TIMEOUT_MS),
-    }
-}
 
 pub(crate) struct GitFetchExecution {
     pub state: CommandState,
@@ -154,6 +146,7 @@ pub(crate) async fn prepare_fetch(
     data_root: &Path,
     registration: &ProjectRegistrationView,
     definition: &GitFetchDefinitionArgs,
+    cancellation: watch::Receiver<bool>,
 ) -> Result<FrozenGitFetch> {
     definition.validate()?;
     registration.validate()?;
@@ -184,8 +177,6 @@ pub(crate) async fn prepare_fetch(
             )
         })?
         .clone();
-    let timeout_ms = git_fetch_timeout_ms(definition.timeout.as_deref())?;
-    let advertisement_deadline = operation_deadline(timeout_ms)?;
     endpoint_protocol(&endpoint)?;
 
     verify_project_registration(data_root, registration).await?;
@@ -203,7 +194,7 @@ pub(crate) async fn prepare_fetch(
         &endpoint,
         definition,
         helper.as_ref(),
-        advertisement_deadline,
+        cancellation,
     )
     .await?;
     verify_project_registration(data_root, registration).await?;
@@ -233,7 +224,7 @@ pub(crate) async fn prepare_fetch(
         advertised_oid,
         tracking_ref: definition.tracking_ref.clone(),
         expected_old_oid,
-        timeout_ms,
+        legacy_timeout_ms: (),
         credential_helper: helper,
         hardened: None,
     };
@@ -260,10 +251,6 @@ pub(crate) async fn execute(
     if validate_refs(&frozen.remote, &frozen.source_ref, &frozen.tracking_ref).is_err() {
         return execution(CommandState::Rejected, "native_not_dispatched", None);
     }
-    let effect_deadline = match operation_deadline(frozen.timeout_ms) {
-        Ok(deadline) => deadline,
-        Err(error) => return execution(CommandState::Rejected, error.code.as_str(), None),
-    };
     let view = match private_view_path(data_root, command_id) {
         Ok(view) => view,
         Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", None),
@@ -317,7 +304,6 @@ pub(crate) async fn execute(
         &git,
         &repo,
         frozen,
-        effect_deadline,
         cancellation.clone(),
     )
     .await
@@ -385,14 +371,8 @@ pub(crate) async fn execute(
         OsString::from(PRIVATE_REMOTE),
         OsString::from(format!("{}:{private_ref}", frozen.source_ref)),
     ];
-    let fetch = run_transport_command(
-        &transport_process,
-        &view,
-        &fetch_args,
-        effect_deadline,
-        cancellation.clone(),
-    )
-    .await;
+    let fetch =
+        run_transport_command(&transport_process, &view, &fetch_args, cancellation.clone()).await;
     let fetch = match fetch {
         Ok(result) => result,
         Err(_) => {
@@ -447,7 +427,6 @@ pub(crate) async fn execute(
         &registered_process,
         &repo,
         &frozen.advertised_oid,
-        effect_deadline,
         Some(cancellation.clone()),
     )
     .await
@@ -551,7 +530,7 @@ pub(crate) async fn execute(
             );
         }
     }
-    if Instant::now() >= effect_deadline || *cancellation.borrow() {
+    if *cancellation.borrow() {
         return match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
             Ok(current) if current == frozen.expected_old_oid => execution(
                 CommandState::Failed,
@@ -577,7 +556,6 @@ pub(crate) async fn execute(
         &repo.root,
         &update_args,
         update_input.as_bytes(),
-        effect_deadline,
         cancellation,
     )
     .await;
@@ -848,7 +826,7 @@ pub(crate) async fn prove_remote_cleanup_ancestry(
                 OsString::from(format!("refs/heads/{branch}:refs/heads/preview")),
             ];
             quiescent = false;
-            let fetched = run_owned_git(&process, &view, &args, &[], deadline, None).await?;
+            let fetched = run_owned_git(&process, &view, &args, &[], None).await?;
             quiescent = fetched.quiescent;
             if !quiescent || fetched.interrupted || fetched.exit_code != Some(0) {
                 return Err(unavailable());
@@ -1316,22 +1294,6 @@ fn update_ref_input(frozen: &FrozenGitFetch, new_oid: &str) -> String {
     }
 }
 
-fn operation_deadline(timeout_ms: i64) -> Result<Instant> {
-    let millis = u64::try_from(timeout_ms)
-        .ok()
-        .filter(|millis| *millis > 0)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "git.fetch timeout_ms must be positive"))?;
-    let deadline = std::time::Instant::now()
-        .checked_add(Duration::from_millis(millis))
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "git.fetch timeout deadline is out of range",
-            )
-        })?;
-    Ok(Instant::from_std(deadline))
-}
-
 async fn advertise_ref(
     data_root: &Path,
     git: &GitProbe,
@@ -1339,7 +1301,7 @@ async fn advertise_ref(
     endpoint: &str,
     definition: &GitFetchDefinitionArgs,
     helper: Option<&FrozenSetupFile>,
-    deadline: Instant,
+    cancellation: watch::Receiver<bool>,
 ) -> Result<String> {
     let id = Ulid::generate().to_string();
     let root = private_view_path(data_root, &id)?;
@@ -1354,7 +1316,7 @@ async fn advertise_ref(
         OsString::from(native_endpoint_argument(endpoint)?),
         OsString::from(&definition.source_ref),
     ];
-    let result = run_owned_git(&process, &root, &args, &[], deadline, None).await?;
+    let result = run_owned_git(&process, &root, &args, &[], Some(cancellation)).await?;
     if !result.quiescent {
         return Err(Error::new(
             ErrorCode::Unknown,
@@ -1472,7 +1434,6 @@ async fn ensure_transport_view(
     git: &GitProbe,
     repo: &Repository,
     frozen: &FrozenGitFetch,
-    deadline: Instant,
     cancellation: watch::Receiver<bool>,
 ) -> Result<()> {
     let view = private_view_path(data_root, command_id)?;
@@ -1500,8 +1461,7 @@ async fn ensure_transport_view(
         args.push(OsString::from("--object-format=sha256"));
     }
     args.push(view.as_os_str().to_owned());
-    let initialized =
-        run_owned_git(&process, &view, &args, &[], deadline, Some(cancellation)).await?;
+    let initialized = run_owned_git(&process, &view, &args, &[], Some(cancellation)).await?;
     if !initialized.quiescent {
         return Err(Error::new(
             ErrorCode::Unknown,
@@ -1802,10 +1762,9 @@ async fn run_transport_command(
     process: &GitProcessContext,
     view: &Path,
     args: &[OsString],
-    deadline: Instant,
     cancellation: watch::Receiver<bool>,
 ) -> Result<ProcessResult> {
-    run_owned_git(process, view, args, &[], deadline, Some(cancellation)).await
+    run_owned_git(process, view, args, &[], Some(cancellation)).await
 }
 
 async fn run_repository_command(
@@ -1813,10 +1772,9 @@ async fn run_repository_command(
     checkout: &Path,
     args: &[OsString],
     input: &[u8],
-    deadline: Instant,
     cancellation: watch::Receiver<bool>,
 ) -> Result<ProcessResult> {
-    run_owned_git(process, checkout, args, input, deadline, Some(cancellation)).await
+    run_owned_git(process, checkout, args, input, Some(cancellation)).await
 }
 
 #[expect(
@@ -1828,7 +1786,6 @@ async fn run_owned_git(
     cwd: &Path,
     args: &[OsString],
     input: &[u8],
-    deadline: Instant,
     mut cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<ProcessResult> {
     let toolchain = &context.toolchain;
@@ -1836,9 +1793,6 @@ async fn run_owned_git(
     let helper = context.helper.as_ref();
     let protocol = context.protocol.as_str();
     let binding = context.binding.as_ref();
-    if Instant::now() >= deadline {
-        return Err(unavailable("Git operation deadline elapsed before spawn"));
-    }
     if !matches!(protocol, "https" | "http" | "git" | "file") {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -2057,10 +2011,9 @@ async fn run_owned_git(
             .env("GIT_COMMITTER_DATE", date);
     }
 
-    if Instant::now() >= deadline
-        || cancellation
-            .as_ref()
-            .is_some_and(|receiver| *receiver.borrow())
+    if cancellation
+        .as_ref()
+        .is_some_and(|receiver| *receiver.borrow())
     {
         return Ok(ProcessResult {
             exit_code: None,
@@ -2075,14 +2028,8 @@ async fn run_owned_git(
     if let Some((lease, policy)) = &context.integration_sender {
         let cancellation = cancellation
             .ok_or_else(|| unavailable("Publication sender requires a shutdown signal"))?;
-        return task_publication::run_sender(
-            command,
-            deadline.saturating_duration_since(Instant::now()),
-            policy.clone(),
-            cancellation,
-            lease.clone(),
-        )
-        .await;
+        return task_publication::run_sender(command, policy.clone(), cancellation, lease.clone())
+            .await;
     }
     let mut child = OwnedChild::spawn(command)?;
     let Some(stdout) = child.take_stdout() else {
@@ -2095,6 +2042,11 @@ async fn run_owned_git(
         return Ok(stop_owned_child(&mut child).await);
     };
     let input = input.to_vec();
+    use crate::daemon_process::{ProgressReader, watch_progress};
+    let bytes = Some(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let stdout = ProgressReader(stdout, bytes.clone());
+    let stderr = ProgressReader(stderr, bytes.clone());
+    let progress = watch_progress(child.observer().ok(), child.pid(), bytes, None);
     let captured = async {
         let write = async move {
             if !input.is_empty() {
@@ -2117,28 +2069,29 @@ async fn run_owned_git(
         )?;
         Ok::<_, Error>((stdout, stderr, exit_code, quiescent, quiescence_class))
     };
-    let result = if let Some(receiver) = cancellation.as_mut() {
-        tokio::select! {
-            biased;
-            result = timeout_at(deadline, captured) => Some(result),
-            _ = receiver.changed() => None,
-        }
-    } else {
-        Some(timeout_at(deadline, captured).await)
+    let result = tokio::select! {
+        biased;
+        result = captured => Some(result),
+        _ = async {
+            if let Some(receiver) = cancellation.as_mut() {
+                crate::scripts::process::wait_for_cancellation(receiver).await;
+            } else {
+                std::future::pending().await
+            }
+        } => None,
+        _ = progress => unreachable!(),
     };
     match result {
-        Some(Ok(Ok((stdout, stderr, exit_code, quiescent, quiescence_class)))) => {
-            Ok(ProcessResult {
-                exit_code,
-                stdout,
-                stderr_len: stderr.len(),
-                access_denied: git_access_denied(&stderr),
-                quiescent,
-                quiescence_class,
-                interrupted: false,
-            })
-        }
-        Some(Ok(Err(error)))
+        Some(Ok((stdout, stderr, exit_code, quiescent, quiescence_class))) => Ok(ProcessResult {
+            exit_code,
+            stdout,
+            stderr_len: stderr.len(),
+            access_denied: git_access_denied(&stderr),
+            quiescent,
+            quiescence_class,
+            interrupted: false,
+        }),
+        Some(Err(error))
             if error.code == ErrorCode::OutputTooLarge
                 && args.first().is_some_and(|arg| arg == "diff") =>
         {
@@ -2149,7 +2102,7 @@ async fn run_owned_git(
                 Ok(stopped)
             }
         }
-        Some(Ok(Err(_))) | Some(Err(_)) | None => Ok(stop_owned_child(&mut child).await),
+        Some(Err(_)) | None => Ok(stop_owned_child(&mut child).await),
     }
 }
 
@@ -2280,7 +2233,6 @@ async fn verify_registered_object_graph(
     process: &GitProcessContext,
     repo: &Repository,
     oid: &str,
-    deadline: Instant,
     cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<ProcessResult> {
     let args = [
@@ -2290,7 +2242,7 @@ async fn verify_registered_object_graph(
         OsString::from("--missing=error"),
         OsString::from(oid),
     ];
-    run_owned_git(process, &repo.root, &args, &[], deadline, cancellation).await
+    run_owned_git(process, &repo.root, &args, &[], cancellation).await
 }
 
 fn valid_cleanup_remote(remote: &str) -> bool {
@@ -2333,7 +2285,7 @@ pub(crate) async fn run_cleanup_transport(
     endpoint: &str,
     branch: Option<&str>,
     op: CleanupTransportOp,
-    deadline: Instant,
+    cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<ProcessResult> {
     if !valid_cleanup_remote(remote) {
         return Err(Error::new(
@@ -2415,7 +2367,7 @@ pub(crate) async fn run_cleanup_transport(
             );
         }
     }
-    let result = run_owned_git(&process, &view, &argv, &[], deadline, None).await;
+    let result = run_owned_git(&process, &view, &argv, &[], cancellation).await;
     cleanup_after_settlement(data_root, &view);
     result
 }

@@ -5,7 +5,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
-            let mut probe = match external_ci_policy_on(tx, &step) {
+            let probe = match external_ci_policy_on(tx, &step) {
                 Ok(Some(probe)) => probe,
                 Ok(None) => return Ok(TaskExternalCiWork::NotRequired),
                 Err(error) => {
@@ -32,7 +32,6 @@ impl Store {
             if now < progress.next_probe_at {
                 return Ok(TaskExternalCiWork::Waiting);
             }
-            probe.timeout_ms = u64::try_from(probe.recovery_ms.min(60_000)).unwrap_or_default();
             Ok(TaskExternalCiWork::Probe(Box::new(probe)))
         })
     }
@@ -391,11 +390,12 @@ fn pr_plan(
     let outgoing = outgoing_on(step)?;
     // A retained push may have used the FIFO leader or a pre-generation ref.
     // Follow that exact receipt, including its owner's cleanup fence.
+    // Pre-upgrade transports differ only by the retired timeout key.
     let published: Option<String> = db!(conn
         .query_row(
             "SELECT json_extract(admissions,'$.forge.head_ref') FROM integration_steps
          WHERE task_id=?1 AND kind='push_branch' AND state='done' AND outcome='published'
-           AND input=?2 AND transport=?3 AND new_oid=?4 ORDER BY updated_at DESC,id DESC LIMIT 1",
+           AND input=?2 AND json_remove(transport, '$.timeout_ms')=?3 AND new_oid=?4 ORDER BY updated_at DESC,id DESC LIMIT 1",
             params![
                 step.candidate.author.task,
                 encode_json(&step.candidate)?,
@@ -475,7 +475,7 @@ pub(super) fn verify_forge_predecessor(
     let predecessor: Option<String> = db!(conn
         .query_row(
             "SELECT id FROM integration_steps WHERE task_id=?1 AND kind=?2 AND state='done'
-            AND outcome='published' AND input=?3 AND transport=?4 AND new_oid=?5
+            AND outcome='published' AND input=?3 AND json_remove(transport, '$.timeout_ms')=?4 AND new_oid=?5
             ORDER BY id DESC LIMIT 1",
             params![
                 step.candidate.author.task,
@@ -553,7 +553,7 @@ pub(super) fn external_ci_policy_on(
     {
         let raw: String = db!(conn.query_row(
             "SELECT json_extract(admissions,'$.pr_receipt') FROM integration_steps
-             WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND transport=?3
+             WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND json_remove(transport, '$.timeout_ms')=?3
                AND new_oid=?4 AND json_type(admissions,'$.pr_receipt')='object'
              ORDER BY updated_at DESC,id DESC LIMIT 1",
             params![step.candidate.author.task,encode_json(&step.candidate)?,encode_json(&step.transport)?,outgoing_on(step)?],
@@ -576,7 +576,6 @@ pub(super) fn external_ci_policy_on(
     Ok(Some(TaskExternalCiProbe {
         github,
         requirements,
-        timeout_ms: 0,
         expected_repository_id,
         scope,
         recovery_ms,

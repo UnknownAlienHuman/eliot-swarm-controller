@@ -8,25 +8,6 @@ pub(crate) async fn task_pr_repository(
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
 ) -> Result<u64> {
-    task_github_repository(
-        gh,
-        endpoint,
-        workspace,
-        policy,
-        TASK_PR_TIMEOUT,
-        cancellation,
-    )
-    .await
-}
-
-pub(crate) async fn task_github_repository(
-    gh: &ProjectGitHubCliView,
-    endpoint: &str,
-    workspace: &str,
-    policy: &Arc<SecretPolicy>,
-    timeout: Duration,
-    cancellation: watch::Receiver<bool>,
-) -> Result<u64> {
     verify_github_integration(gh, endpoint)?;
     let path = format!("repos/{}", gh.repository);
     let args = [
@@ -39,16 +20,7 @@ pub(crate) async fn task_github_repository(
         TASK_PR_API_VERSION,
         path.as_str(),
     ];
-    let value = task_gh_json(
-        gh,
-        &args,
-        Vec::new(),
-        workspace,
-        policy,
-        timeout,
-        cancellation,
-    )
-    .await?;
+    let value = task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation).await?;
     value
         .get("id")
         .and_then(Value::as_u64)
@@ -73,17 +45,12 @@ pub(crate) async fn read_task_external_ci(
     requirements: &BTreeMap<String, eliot_core::api::ExternalCiCheck>,
     workspace: &str,
     policy: &Arc<SecretPolicy>,
-    timeout: Duration,
     cancellation: watch::Receiver<bool>,
 ) -> BTreeMap<String, eliot_store::ExternalCiObservation> {
     use eliot_core::api::ExternalCiKind::{CheckRun, CommitStatus};
     use eliot_store::ExternalCiObservation;
 
-    if !is_git_oid(oid)
-        || timeout.is_zero()
-        || gh.validate().is_err()
-        || validate_github_paths(gh).is_err()
-    {
+    if !is_git_oid(oid) || gh.validate().is_err() || validate_github_paths(gh).is_err() {
         return requirements
             .keys()
             .map(|key| (key.clone(), ExternalCiObservation::unreadable()))
@@ -115,17 +82,9 @@ pub(crate) async fn read_task_external_ci(
         if kind == CheckRun {
             args.extend(["-f", "filter=latest"]);
         }
-        task_gh_json(
-            gh,
-            &args,
-            Vec::new(),
-            workspace,
-            policy,
-            timeout,
-            cancellation,
-        )
-        .await
-        .ok()
+        task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation)
+            .await
+            .ok()
     };
     let (check_runs, statuses) = tokio::join!(
         fetch(CheckRun, cancellation.clone()),
@@ -312,16 +271,7 @@ async fn list_task_prs(
         base_query.as_str(),
         path.as_str(),
     ];
-    task_gh_json(
-        gh,
-        &args,
-        Vec::new(),
-        workspace,
-        policy,
-        TASK_PR_TIMEOUT,
-        cancellation,
-    )
-    .await
+    task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation).await
 }
 
 pub(crate) async fn read_task_pr(
@@ -515,16 +465,7 @@ pub(crate) async fn read_cleanup_pr(
             TASK_PR_API_VERSION,
             &path,
         ];
-        let row = task_gh_json(
-            gh,
-            &args,
-            Vec::new(),
-            workspace,
-            policy,
-            TASK_PR_TIMEOUT,
-            cancellation,
-        )
-        .await?;
+        let row = task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation).await?;
         if check(&row)? != number {
             return Err(invalid());
         }
@@ -664,7 +605,6 @@ async fn send_pr_request(
         command,
         serde_json::to_vec(&payload)
             .map_err(|_| Error::new(ErrorCode::Invalid, "PR payload cannot be encoded"))?,
-        TASK_PR_TIMEOUT,
         Arc::clone(policy),
         cancellation,
         lease,
@@ -825,11 +765,9 @@ async fn task_gh_json(
     stdin: Vec<u8>,
     workspace: &str,
     policy: &Arc<SecretPolicy>,
-    timeout: Duration,
     cancellation: watch::Receiver<bool>,
 ) -> Result<Value> {
-    let outcome =
-        task_gh_process(gh, args, stdin, workspace, policy, timeout, cancellation).await?;
+    let outcome = task_gh_process(gh, args, stdin, workspace, policy, cancellation).await?;
     let ProcessOutcome::Completed(capture) = outcome else {
         return Err(Error::new(
             ErrorCode::Unavailable,
@@ -856,11 +794,10 @@ async fn task_gh_process(
     stdin: Vec<u8>,
     workspace: &str,
     policy: &Arc<SecretPolicy>,
-    timeout: Duration,
     cancellation: watch::Receiver<bool>,
 ) -> Result<ProcessOutcome> {
     let command = build_task_gh_command(gh, args, workspace)?;
-    Ok(run_owned_process(command, stdin, timeout, Arc::clone(policy), cancellation).await)
+    Ok(run_progress_process(command, stdin, Arc::clone(policy), cancellation).await)
 }
 
 #[expect(

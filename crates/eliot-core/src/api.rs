@@ -140,17 +140,16 @@ pub use digests::{
     digest_text, digest_thread, fair_excerpt_cap,
 };
 pub use git::{
-    AgentDiffRequest, AgentDiffResponse, DEFAULT_GIT_FETCH_TIMEOUT_MS, FrozenGitFetch, GitDiffFile,
-    GitDiffSource, GitFetchDefinitionArgs, GitFetchOutcome, HardenedGitHubBinding,
-    MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, is_git_oid, valid_diff_path,
+    AgentDiffRequest, AgentDiffResponse, FrozenGitFetch, GitDiffFile, GitDiffSource,
+    GitFetchDefinitionArgs, GitFetchOutcome, HardenedGitHubBinding, MAX_DIFF_TEXT_BYTES,
+    MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, is_git_oid, valid_diff_path,
 };
 pub use git_integrate::{
-    DEFAULT_GIT_INTEGRATE_TIMEOUT_MS, FrozenGitIntegrate, GitIntegrateBranchPin,
-    GitIntegrateCaller, GitIntegrateCheckClassification, GitIntegrateCheckFailure,
-    GitIntegrateDefinitionArgs, GitIntegrateOutcome, GitIntegrateRefUpdate, GitIntegrateSettlement,
-    GitIntegrateStatus, GitIntegrateTargetPin, MAX_GIT_INTEGRATE_BRANCHES,
-    MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES, MAX_GIT_INTEGRATE_CONFLICT_PATHS,
-    validate_integration_branch,
+    FrozenGitIntegrate, GitIntegrateBranchPin, GitIntegrateCaller, GitIntegrateCheckClassification,
+    GitIntegrateCheckFailure, GitIntegrateDefinitionArgs, GitIntegrateOutcome,
+    GitIntegrateRefUpdate, GitIntegrateSettlement, GitIntegrateStatus, GitIntegrateTargetPin,
+    MAX_GIT_INTEGRATE_BRANCHES, MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES,
+    MAX_GIT_INTEGRATE_CONFLICT_PATHS, validate_integration_branch,
 };
 mod update_health;
 pub use update_health::{

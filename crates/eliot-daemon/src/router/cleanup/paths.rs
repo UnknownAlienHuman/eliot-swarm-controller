@@ -565,9 +565,7 @@ impl Router {
                 .git
                 .as_ref()
                 .ok_or_else(|| Error::new(ErrorCode::Invalid, "branch Git binding absent"))?;
-            let tip = self
-                .cleanup_branch_tip(artifact, git, Instant::now() + Duration::from_secs(30))
-                .await?;
+            let tip = self.cleanup_branch_tip(artifact, git).await?;
             return Ok((0, tip.is_none()));
         }
         if let Some(expires_at) = artifact.expires_at

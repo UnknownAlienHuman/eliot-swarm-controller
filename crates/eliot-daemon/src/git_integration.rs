@@ -12,7 +12,7 @@ use crate::{
         CheckProcessLease, CheckProcessOwner, LocalProcessEnvironment, ProcessFailure,
         ProcessLease, ProcessOutcome,
         retained::{CheckOutcome, run_retained_check},
-        run_owned_process,
+        run_integration_process, run_progress_process,
     },
     workspace_git::WorkspaceGit,
 };
@@ -35,11 +35,9 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
 
-const REF_READ_BUDGET: Duration = Duration::from_secs(10);
 const MAX_CONFLICT_PATH_BYTES: usize = 4 * 1024;
 mod secret_scan;
 pub(crate) use secret_scan::{
@@ -55,16 +53,9 @@ pub(crate) async fn freeze(
     registration: &ProjectRegistrationView,
     definition: &GitIntegrateDefinitionArgs,
     caller: Option<GitIntegrateCaller>,
-    timeout_ms: i64,
 ) -> Result<FrozenGitIntegrate> {
     registration.validate()?;
     definition.validate()?;
-    if timeout_ms < 1_000 {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.integrate timeout is too small",
-        ));
-    }
     let (checkout, common_dir) = WorkspaceGit::new()?
         .repository_identity(&registration.checkout)
         .await?;
@@ -87,19 +78,18 @@ pub(crate) async fn freeze(
     }
     let git = GitProbe::new()?;
     let root = Path::new(&registration.checkout);
-    let deadline = Instant::now() + REF_READ_BUDGET;
-    let base_oid = current_branch_oid(&git, root, &definition.base_branch, deadline).await?;
+    let base_oid = current_branch_oid(&git, root, &definition.base_branch).await?;
     let mut branches = Vec::with_capacity(definition.branches.len());
     for name in &definition.branches {
         branches.push(GitIntegrateBranchPin {
             branch: name.clone(),
-            oid: current_branch_oid(&git, root, name, deadline).await?,
+            oid: current_branch_oid(&git, root, name).await?,
         });
     }
     let fast_forward = definition.fast_forward_to.as_deref().map(|name| async {
         Ok::<_, Error>(eliot_core::api::GitIntegrateTargetPin {
             branch: name.to_owned(),
-            expected_oid: current_branch_oid(&git, root, name, deadline).await?,
+            expected_oid: current_branch_oid(&git, root, name).await?,
         })
     });
     let fast_forward = match fast_forward {
@@ -116,19 +106,14 @@ pub(crate) async fn freeze(
         branches,
         caller,
         fast_forward,
-        timeout_ms,
+        legacy_timeout_ms: (),
     };
     frozen.validate()?;
     Ok(frozen)
 }
 
-async fn read_git_line(
-    git: &GitProbe,
-    root: &Path,
-    args: &[&str],
-    deadline: Instant,
-) -> Result<String> {
-    let output = git.workspace_command(root, args, deadline).await?;
+async fn read_git_line(git: &GitProbe, root: &Path, args: &[&str]) -> Result<String> {
+    let output = git.workspace_command(root, args, None).await?;
     if output.code != 0 {
         return Err(unavailable(
             "Git could not read the requested repository fact",
@@ -184,15 +169,6 @@ fn execution(
     }
 }
 
-fn remaining(deadline: Instant) -> Result<Duration> {
-    let value = deadline.saturating_duration_since(Instant::now());
-    if value.is_zero() {
-        Err(unavailable("git.integrate deadline elapsed"))
-    } else {
-        Ok(value)
-    }
-}
-
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| unavailable("Git integration path is not UTF-8"))
@@ -203,11 +179,8 @@ async fn read_git_line_with_index(
     root: &Path,
     args: &[&str],
     index: &Path,
-    deadline: Instant,
 ) -> Result<String> {
-    let output = git
-        .workspace_command_with_index(root, args, index, deadline)
-        .await?;
+    let output = git.workspace_command_with_index(root, args, index).await?;
     if output.code != 0 {
         return Err(unavailable(
             "Git could not read the private integration index",
@@ -230,11 +203,8 @@ async fn read_git_bytes_with_index(
     root: &Path,
     args: &[&str],
     index: &Path,
-    deadline: Instant,
 ) -> Result<Vec<u8>> {
-    let output = git
-        .workspace_command_with_index(root, args, index, deadline)
-        .await?;
+    let output = git.workspace_command_with_index(root, args, index).await?;
     if output.code != 0 {
         return Err(unavailable(
             "Git could not read the private integration worktree",
@@ -245,11 +215,7 @@ async fn read_git_bytes_with_index(
 
 async fn ref_is_checked_out(git: &GitProbe, root: &Path, branch: &str) -> Result<bool> {
     let output = git
-        .workspace_command(
-            root,
-            &["worktree", "list", "--porcelain", "-z"],
-            Instant::now() + REF_READ_BUDGET,
-        )
+        .workspace_command(root, &["worktree", "list", "--porcelain", "-z"], None)
         .await?;
     if output.code != 0 {
         return Err(unavailable("Git could not enumerate checked-out branches"));
@@ -266,11 +232,7 @@ async fn ref_is_checked_out(git: &GitProbe, root: &Path, branch: &str) -> Result
 
 async fn worktree_registered(git: &GitProbe, root: &Path, path: &Path) -> Result<bool> {
     let output = git
-        .workspace_command(
-            root,
-            &["worktree", "list", "--porcelain", "-z"],
-            Instant::now() + REF_READ_BUDGET,
-        )
+        .workspace_command(root, &["worktree", "list", "--porcelain", "-z"], None)
         .await?;
     if output.code != 0 {
         return Err(unavailable(
@@ -345,11 +307,10 @@ async fn run_git_effect(
     run: GitRun<'_>,
 ) -> Result<crate::scripts::process::ProcessOutcome> {
     let command = git
-        .prepare_workspace_effect_with_index(root, args, index, run.deadline)
+        .prepare_workspace_effect_with_index(root, args, index)
         .await?;
-    Ok(crate::scripts::process::run_integration_process(
+    Ok(run_integration_process(
         command,
-        remaining(run.deadline)?,
         Arc::clone(run.policy),
         run.cancellation.clone(),
         run.lease.clone(),
@@ -357,18 +318,12 @@ async fn run_git_effect(
     .await)
 }
 
-async fn current_head(
-    git: &GitProbe,
-    root: &Path,
-    index: &Path,
-    deadline: Instant,
-) -> Result<String> {
+async fn current_head(git: &GitProbe, root: &Path, index: &Path) -> Result<String> {
     let oid = read_git_line_with_index(
         git,
         root,
         &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
         index,
-        deadline,
     )
     .await?;
     if is_git_oid(&oid) {
@@ -383,7 +338,6 @@ async fn verify_private_tree(
     root: &Path,
     index: &Path,
     commit: &str,
-    deadline: Instant,
 ) -> Result<()> {
     let expected_tree = read_git_line_with_index(
         git,
@@ -395,10 +349,9 @@ async fn verify_private_tree(
             &format!("{commit}^{{tree}}"),
         ],
         index,
-        deadline,
     )
     .await?;
-    let index_tree = read_git_line_with_index(git, root, &["write-tree"], index, deadline).await?;
+    let index_tree = read_git_line_with_index(git, root, &["write-tree"], index).await?;
     if !is_git_oid(&expected_tree) || index_tree != expected_tree {
         return Err(unavailable(
             "private index differs from the exact integration commit",
@@ -409,7 +362,6 @@ async fn verify_private_tree(
         root,
         &["status", "--porcelain=v1", "--untracked-files=no", "-z"],
         index,
-        deadline,
     )
     .await?;
     if !status.is_empty() {
@@ -420,18 +372,12 @@ async fn verify_private_tree(
     Ok(())
 }
 
-async fn conflict_paths(
-    git: &GitProbe,
-    root: &Path,
-    index: &Path,
-    deadline: Instant,
-) -> Result<(Vec<String>, bool)> {
+async fn conflict_paths(git: &GitProbe, root: &Path, index: &Path) -> Result<(Vec<String>, bool)> {
     let bytes = read_git_bytes_with_index(
         git,
         root,
         &["diff", "--name-only", "--diff-filter=U", "-z"],
         index,
-        deadline,
     )
     .await?;
     let mut paths = Vec::new();
@@ -503,11 +449,11 @@ async fn merge_branch(
         Err(_) => return MergeResult::Failed("git_integrate_merge_not_started"),
     };
     match process_exit(&result) {
-        Some(0) => match current_head(git, root, index, run.deadline).await {
+        Some(0) => match current_head(git, root, index).await {
             Ok(head) => MergeResult::Merged(head),
             Err(_) => MergeResult::Unknown("git_integrate_merge_readback_unknown"),
         },
-        Some(_) => match conflict_paths(git, root, index, run.deadline).await {
+        Some(_) => match conflict_paths(git, root, index).await {
             Ok((paths, truncated)) if !paths.is_empty() || truncated => {
                 MergeResult::Conflict(paths, truncated)
             }
@@ -542,29 +488,19 @@ async fn reset_to_base(
             "temporary integration worktree could not return to base",
         ));
     }
-    verify_private_tree(git, root, index, base_oid, run.deadline).await
+    verify_private_tree(git, root, index, base_oid).await
 }
 
 async fn run_policy_check(
     argv: &[String],
-    configured_timeout_ms: i64,
     root: &Path,
     index: &Path,
     base_oid: &str,
     run: GitRun<'_>,
 ) -> Result<CheckOutcome> {
-    let remaining_ms = run
-        .deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    if remaining_ms < 1_000 {
-        return Ok(CheckOutcome::Unknown);
-    }
     run_retained_check(
         argv,
         path_text(root)?,
-        configured_timeout_ms.min(remaining_ms),
         Arc::clone(run.policy),
         run.cancellation.clone(),
         base_oid,
@@ -580,7 +516,6 @@ struct IsolationResult {
 
 #[derive(Clone, Copy)]
 struct GitRun<'a> {
-    deadline: Instant,
     policy: &'a Arc<SecretPolicy>,
     cancellation: &'a watch::Receiver<bool>,
     lease: &'a IntegrationLease,
@@ -590,12 +525,11 @@ async fn verify_private_worktree(
     git: &GitProbe,
     root: &Path,
     expected_common_dir: &str,
-    deadline: Instant,
 ) -> Result<()> {
     let root_text = path_text(root)?;
     let (workspace, common_dir) = WorkspaceGit::new()?.repository_identity(root_text).await?;
     let head = git
-        .workspace_command(root, &["symbolic-ref", "-q", "HEAD"], deadline)
+        .workspace_command(root, &["symbolic-ref", "-q", "HEAD"], None)
         .await?;
     if workspace != root_text || common_dir != expected_common_dir || head.code != 1 {
         return Err(unavailable("private integration worktree identity changed"));
@@ -609,24 +543,14 @@ async fn isolate_failed_branches(
     index: &Path,
     frozen: &FrozenGitIntegrate,
     check_argv: &[String],
-    check_timeout_ms: i64,
     run: GitRun<'_>,
 ) -> std::result::Result<IsolationResult, &'static str> {
-    let deadline = run.deadline;
     let mut result = IsolationResult {
         failed: Vec::new(),
         unknown: Vec::new(),
     };
-    for (position, pin) in frozen.branches.iter().enumerate() {
-        if remaining(deadline).is_err() {
-            result.unknown.extend(
-                frozen.branches[position..]
-                    .iter()
-                    .map(|item| item.branch.clone()),
-            );
-            return Ok(result);
-        }
-        verify_private_worktree(git, root, &frozen.common_dir, deadline)
+    for pin in &frozen.branches {
+        verify_private_worktree(git, root, &frozen.common_dir)
             .await
             .map_err(|_| "git_integrate_isolation_worktree_changed")?;
         reset_to_base(git, root, index, &frozen.base_oid, run)
@@ -634,19 +558,10 @@ async fn isolate_failed_branches(
             .map_err(|_| "git_integrate_isolation_reset_unknown")?;
         match merge_branch(git, root, index, pin, run).await {
             MergeResult::Merged(oid) => {
-                verify_private_tree(git, root, index, &oid, deadline)
+                verify_private_tree(git, root, index, &oid)
                     .await
                     .map_err(|_| "git_integrate_isolation_tree_unknown")?;
-                match run_policy_check(
-                    check_argv,
-                    check_timeout_ms,
-                    root,
-                    index,
-                    &frozen.base_oid,
-                    run,
-                )
-                .await
-                {
+                match run_policy_check(check_argv, root, index, &frozen.base_oid, run).await {
                     Ok(CheckOutcome::Passed) => {}
                     Ok(CheckOutcome::Failed { .. }) => {
                         result.failed.push(pin.branch.clone());
@@ -667,18 +582,12 @@ async fn isolate_failed_branches(
     Ok(result)
 }
 
-async fn current_branch_oid(
-    git: &GitProbe,
-    root: &Path,
-    branch: &str,
-    deadline: Instant,
-) -> Result<String> {
+async fn current_branch_oid(git: &GitProbe, root: &Path, branch: &str) -> Result<String> {
     let reference = format!("refs/heads/{branch}^{{commit}}");
     let oid = read_git_line(
         git,
         root,
         &["rev-parse", "--verify", "--end-of-options", &reference],
-        deadline,
     )
     .await?;
     if is_git_oid(&oid) {
@@ -692,13 +601,12 @@ async fn branch_is_ancestor(
     root: &Path,
     ancestor: &str,
     descendant: &str,
-    deadline: Instant,
 ) -> Result<bool> {
     let output = git
         .workspace_command(
             root,
             &["merge-base", "--is-ancestor", ancestor, descendant],
-            deadline,
+            None,
         )
         .await?;
     match output.code {
@@ -726,20 +634,12 @@ async fn update_fast_forward(
         .fast_forward
         .as_ref()
         .ok_or_else(|| failure("git_integrate_target_missing", false))?;
-    match branch_is_ancestor(
-        git,
-        root,
-        &target.expected_oid,
-        integration_oid,
-        run.deadline,
-    )
-    .await
-    {
+    match branch_is_ancestor(git, root, &target.expected_oid, integration_oid).await {
         Ok(true) => {}
         Ok(false) => return Err(failure("git_integrate_target_not_fast_forwardable", false)),
         Err(_) => return Err(failure("git_integrate_target_ancestry_unknown", false)),
     }
-    match current_branch_oid(git, root, &target.branch, run.deadline).await {
+    match current_branch_oid(git, root, &target.branch).await {
         Ok(oid) if oid == target.expected_oid => {}
         Ok(_) => return Err(failure("git_integrate_target_moved", false)),
         Err(_) => return Err(failure("git_integrate_target_readback_unknown", false)),
@@ -768,9 +668,8 @@ async fn update_fast_forward(
             Err(failure("git_integrate_target_update_unknown", true))
         }
         Ok(effect) => {
-            let deadline = Instant::now() + REF_READ_BUDGET;
             let checked_out = ref_is_checked_out(git, root, &target.branch).await;
-            let current = current_branch_oid(git, root, &target.branch, deadline).await;
+            let current = current_branch_oid(git, root, &target.branch).await;
             let installed = current.as_ref().is_ok_and(|oid| oid == integration_oid);
             let update_succeeded = process_exit(&effect) == Some(0);
             match (checked_out, current) {
@@ -786,19 +685,12 @@ async fn update_fast_forward(
                     ];
                     let (_cancel_guard, cancellation) = watch::channel(false);
                     let rollback_run = GitRun {
-                        deadline: Instant::now() + REF_READ_BUDGET,
                         cancellation: &cancellation,
                         ..run
                     };
                     let compensated =
                         run_git_effect(git, root, &rollback, index, rollback_run).await;
-                    let observed = current_branch_oid(
-                        git,
-                        root,
-                        &target.branch,
-                        Instant::now() + REF_READ_BUDGET,
-                    )
-                    .await;
+                    let observed = current_branch_oid(git, root, &target.branch).await;
                     let code = match (compensated.as_ref().ok(), observed) {
                         (Some(effect), Ok(oid))
                             if process_exit(effect) == Some(0) && oid == target.expected_oid =>
@@ -915,8 +807,7 @@ pub(crate) async fn execute(
         }
     };
     let repo = Path::new(&frozen.canonical_checkout);
-    let preflight_deadline = Instant::now() + REF_READ_BUDGET;
-    match current_branch_oid(&git, repo, &frozen.base_branch, preflight_deadline).await {
+    match current_branch_oid(&git, repo, &frozen.base_branch).await {
         Ok(oid) if oid == frozen.base_oid => {}
         Ok(_) => {
             result.failure_code = Some("git_integrate_base_ref_moved".to_owned());
@@ -928,7 +819,7 @@ pub(crate) async fn execute(
         }
     }
     for pin in &frozen.branches {
-        match current_branch_oid(&git, repo, &pin.branch, preflight_deadline).await {
+        match current_branch_oid(&git, repo, &pin.branch).await {
             Ok(oid) if oid == pin.oid => {}
             Ok(_) => {
                 result.failure_code = Some("git_integrate_source_ref_moved".to_owned());
@@ -941,7 +832,7 @@ pub(crate) async fn execute(
         }
     }
     if let Some(target) = &frozen.fast_forward {
-        match current_branch_oid(&git, repo, &target.branch, preflight_deadline).await {
+        match current_branch_oid(&git, repo, &target.branch).await {
             Ok(oid) if oid == target.expected_oid => {}
             Ok(_) => {
                 result.failure_code = Some("git_integrate_target_ref_moved".to_owned());
@@ -1017,22 +908,12 @@ pub(crate) async fn execute(
     }
     let lease = IntegrationLease::for_record(store, &record);
     let run = GitRun {
-        deadline: Instant::now() + Duration::from_millis(frozen.timeout_ms as u64),
         policy: &secret_policy,
         cancellation: &cancellation,
         lease: &lease,
     };
     let mut settled = match Scratch::allocate(data_root, &record) {
-        Ok(scratch) => {
-            execute_in_scratch(
-                &git,
-                frozen,
-                (&check.argv, check.fixed_deadline_ms()),
-                &scratch,
-                run,
-            )
-            .await
-        }
+        Ok(scratch) => execute_in_scratch(&git, frozen, &check.argv, &scratch, run).await,
         Err(_) => execution(
             frozen,
             CommandState::Failed,
@@ -1058,7 +939,7 @@ pub(crate) async fn execute(
 async fn execute_in_scratch(
     git: &GitProbe,
     frozen: &FrozenGitIntegrate,
-    check: (&[String], i64),
+    check: &[String],
     scratch: &Scratch,
     run: GitRun<'_>,
 ) -> GitIntegrateExecution {
@@ -1108,7 +989,7 @@ async fn execute_in_scratch(
         }
     }
 
-    if verify_private_worktree(git, root, &frozen.common_dir, run.deadline)
+    if verify_private_worktree(git, root, &frozen.common_dir)
         .await
         .is_err()
     {
@@ -1153,7 +1034,7 @@ async fn execute_in_scratch(
             }
         }
     }
-    if verify_private_tree(git, root, index, &integration_oid, run.deadline)
+    if verify_private_tree(git, root, index, &integration_oid)
         .await
         .is_err()
     {
@@ -1164,32 +1045,29 @@ async fn execute_in_scratch(
             Some("git_integrate_combined_tree_unknown"),
         );
     }
-    match run_policy_check(check.0, check.1, root, index, &frozen.base_oid, run).await {
+    match run_policy_check(check, root, index, &frozen.base_oid, run).await {
         Ok(CheckOutcome::Passed) => {}
         Ok(CheckOutcome::Failed { exit_code, output }) => {
-            let (state, code, isolation) = match isolate_failed_branches(
-                git, root, index, frozen, check.0, check.1, run,
-            )
-            .await
-            {
-                Ok(isolation) => (
-                    CommandState::Failed,
-                    "git_integrate_check_failed",
-                    isolation,
-                ),
-                Err(code) => (
-                    CommandState::Unknown,
-                    code,
-                    IsolationResult {
-                        failed: Vec::new(),
-                        unknown: frozen
-                            .branches
-                            .iter()
-                            .map(|pin| pin.branch.clone())
-                            .collect(),
-                    },
-                ),
-            };
+            let (state, code, isolation) =
+                match isolate_failed_branches(git, root, index, frozen, check, run).await {
+                    Ok(isolation) => (
+                        CommandState::Failed,
+                        "git_integrate_check_failed",
+                        isolation,
+                    ),
+                    Err(code) => (
+                        CommandState::Unknown,
+                        code,
+                        IsolationResult {
+                            failed: Vec::new(),
+                            unknown: frozen
+                                .branches
+                                .iter()
+                                .map(|pin| pin.branch.clone())
+                                .collect(),
+                        },
+                    ),
+                };
             let classification = if !isolation.unknown.is_empty() {
                 GitIntegrateCheckClassification::IsolationUnknown
             } else if !isolation.failed.is_empty() {
@@ -1218,10 +1096,10 @@ async fn execute_in_scratch(
         }
     }
 
-    if verify_private_worktree(git, root, &frozen.common_dir, run.deadline)
+    if verify_private_worktree(git, root, &frozen.common_dir)
         .await
         .is_err()
-        || verify_private_tree(git, root, index, &integration_oid, run.deadline)
+        || verify_private_tree(git, root, index, &integration_oid)
             .await
             .is_err()
     {

@@ -254,7 +254,12 @@ impl Router {
             self.inner.store.begin_git_removal(row, &id, &boot).await
         };
         if !matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
-            return crate::workspace_git::branch_retirement::retire_pin(row, authorize).await;
+            return crate::workspace_git::branch_retirement::retire_pin(
+                row,
+                self.operation_cancellation_receiver(),
+                authorize,
+            )
+            .await;
         }
         let changed = || {
             Error::new(
@@ -290,7 +295,7 @@ impl Router {
             .strip_prefix("refs/heads/")
             .ok_or_else(changed)?;
         let policy = Arc::new(eliot_core::SecretPolicy::default());
-        let (_hold, shutdown) = tokio::sync::watch::channel(false);
+        let shutdown = self.operation_cancellation_receiver();
         let mut git = PublicationGit::open_cleanup(root, &id, &frozen, shutdown.clone()).await?;
         let mut sending = false;
         let result = async {
@@ -333,7 +338,7 @@ impl Router {
                     &row.repo,
                     remote,
                     &frozen.endpoint,
-                    Instant::now() + Duration::from_secs(30),
+                    Some(shutdown.clone()),
                 )
                 .await?;
                 if protected == head {
@@ -421,7 +426,7 @@ impl Router {
             &crate::git_monitor::GitProbe::new()?,
             Path::new(&row.common),
             remote,
-            Instant::now() + Duration::from_secs(30),
+            None,
         )
         .await?;
         if row.endpoint_digest.as_ref()
@@ -440,7 +445,7 @@ impl Router {
             advertised_oid: row.oid.clone(),
             tracking_ref: format!("refs/remotes/{remote}/{}", branch.branch),
             expected_old_oid: Some(row.oid.clone()),
-            timeout_ms: 60_000,
+            legacy_timeout_ms: (),
             credential_helper: None,
             hardened: None,
         })
@@ -719,20 +724,25 @@ impl Router {
             };
             let expected = (item.reason != "already_absent").then_some(artifact.identity.as_str());
             self.check_cleanup_worker_shutdown()?;
-            let retirement = delete_local_branch(git, expected, async |creating| {
-                self.inner
-                    .store
-                    .reserve_branch_retirement(
-                        &request.id,
-                        artifact,
-                        creating,
-                        remote_classification
-                            .as_ref()
-                            .filter(|c| c.present)
-                            .map(|c| (c.remote.as_str(), c.url.as_str())),
-                    )
-                    .await
-            })
+            let retirement = delete_local_branch(
+                git,
+                expected,
+                self.operation_cancellation_receiver(),
+                async |creating| {
+                    self.inner
+                        .store
+                        .reserve_branch_retirement(
+                            &request.id,
+                            artifact,
+                            creating,
+                            remote_classification
+                                .as_ref()
+                                .filter(|c| c.present)
+                                .map(|c| (c.remote.as_str(), c.url.as_str())),
+                        )
+                        .await
+                },
+            )
             .await?;
             return match retirement {
                 BranchRetirement::Deleted => Ok(CleanupRemoval::Removed(0)),

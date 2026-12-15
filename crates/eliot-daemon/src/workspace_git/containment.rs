@@ -13,9 +13,11 @@ pub(crate) async fn prove_containment(
     repo: &Path,
     tip: &str,
     default_tip: &str,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<()> {
-    let deadline = deadline.min(Instant::now() + CONTENT_TIME);
+    let deadline = deadline
+        .into()
+        .map(|at| at.min(Instant::now() + CONTENT_TIME));
     if repo
         .join("info/grafts")
         .try_exists()
@@ -81,7 +83,7 @@ async fn delta_matches(
     base: &str,
     commit: &str,
     expected: &BTreeMap<&[u8], &[u8]>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<bool> {
     let delta = tree_delta(probe, repo, base, commit, deadline).await?;
     let actual = raw_entries(&delta)?;
@@ -98,7 +100,7 @@ async fn tree_delta(
     repo: &Path,
     base: &str,
     tip: &str,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Vec<u8>> {
     let result = proof_command(
         probe,
@@ -149,13 +151,14 @@ pub(crate) async fn proof_command(
     probe: &GitProbe,
     repo: &Path,
     args: &[&str],
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<Captured> {
+    let deadline = deadline.into();
     probe
         .workspace_command(repo, args, deadline)
         .await
         .map_err(|_| {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
                 Error::new(
                     ErrorCode::MergeScanDeadline,
                     "upstream content scan timed out",
@@ -185,7 +188,7 @@ pub(crate) async fn branch_rev_parse(
     repo: &Path,
     reference: &str,
     missing_code: ErrorCode,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<String> {
     let parsed = probe
         .workspace_command(repo, &["rev-parse", "--verify", reference], deadline)

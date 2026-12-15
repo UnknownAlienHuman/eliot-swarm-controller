@@ -439,7 +439,6 @@ impl WorkspaceManager {
         let _ = run_integration_process_with_input(
             command,
             input,
-            GIT_TIME,
             Arc::new(SecretPolicy::default()),
             shutdown,
             lease,

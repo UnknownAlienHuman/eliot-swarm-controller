@@ -3,8 +3,8 @@
 use crate::git_monitor::GitBinding;
 use eliot_core::api::CleanupGitBinding;
 use eliot_core::{Error, ErrorCode, Result};
-use std::{path::Path, time::Duration};
-use tokio::time::Instant;
+use std::path::Path;
+use tokio::{sync::watch, time::Instant};
 
 /// How a Git resource removal attempt ended. A foreign tip is final: the
 /// ref belongs to someone else now and must be preserved, never deleted.
@@ -43,8 +43,9 @@ pub(crate) async fn read_local_branch_state(
     repo: &str,
     common: &Path,
     branch: &str,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<LocalBranchState> {
+    let deadline = deadline.into();
     if !valid_cleanup_branch(branch) {
         return Err(Error::new(
             ErrorCode::InvalidBranch,
@@ -83,12 +84,12 @@ pub(crate) enum BranchRetirement {
 pub(crate) async fn delete_local_branch(
     git: &CleanupGitBinding,
     expected_tip: Option<&str>,
+    cancellation: watch::Receiver<bool>,
     reserve: impl AsyncFnOnce(bool) -> Result<()>,
 ) -> Result<BranchRetirement> {
     let repo = git.repo.as_str();
     let common = Path::new(&git.common);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let state = read_local_branch_state(repo, common, &git.branch, deadline).await?;
+    let state = read_local_branch_state(repo, common, &git.branch, None).await?;
     let Some(tip) = state.branch.as_deref() else {
         return Ok(BranchRetirement::AlreadyAbsent(state.archive));
     };
@@ -102,7 +103,7 @@ pub(crate) async fn delete_local_branch(
     let probe = crate::git_monitor::GitProbe::new()?;
     let branch_ref = format!("refs/heads/{}", git.branch);
     let archive_ref = format!("refs/eliot/archive/{}", git.branch);
-    ensure_branch_detached(&probe, repo, common, &git.branch, deadline).await?;
+    ensure_branch_detached(&probe, repo, common, &git.branch).await?;
     reserve(state.archive.is_none()).await?;
     let archive = match state.archive {
         Some(_) => format!("verify {archive_ref} {tip}"),
@@ -111,17 +112,18 @@ pub(crate) async fn delete_local_branch(
     let transaction = format!(
         "start\noption no-deref\n{archive}\noption no-deref\ndelete {branch_ref} {tip}\nprepare\ncommit\n"
     );
-    let refusal = run_branch_ref_transaction(&probe, repo, common, &transaction, deadline).await?;
+    let refusal =
+        run_branch_ref_transaction(&probe, repo, common, &transaction, cancellation).await?;
     let unknown = || {
         Error::new(
             ErrorCode::Unknown,
             "exact local branch retirement could not be confirmed",
         )
     };
-    let branch_after = cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline)
+    let branch_after = cleanup_ref_oid(&probe, repo, common, &branch_ref, None)
         .await
         .map_err(|_| unknown())?;
-    let archive_after = cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
+    let archive_after = cleanup_ref_oid(&probe, repo, common, &archive_ref, None)
         .await
         .map_err(|_| unknown())?;
     if archive_after.as_deref() == Some(tip) && branch_after.is_none() {
@@ -151,6 +153,7 @@ pub(crate) async fn delete_local_branch(
 /// Verify independent reachability and both tips in the same ref transaction.
 pub(crate) async fn retire_pin(
     row: &eliot_store::GitResource,
+    cancellation: watch::Receiver<bool>,
     authorize: impl AsyncFnOnce() -> Result<()>,
 ) -> std::result::Result<(), GitRemovalFailure> {
     let failed = GitRemovalFailure::Failed;
@@ -172,10 +175,9 @@ pub(crate) async fn retire_pin(
             "Unrecognized retained ref",
         )));
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
     let probe = crate::git_monitor::GitProbe::new()?;
     let common = Path::new(&row.common);
-    let read = |name| cleanup_ref_oid(&probe, &row.repo, common, name, deadline);
+    let read = |name| cleanup_ref_oid(&probe, &row.repo, common, name, None);
     let Some(observed) = read(reference).await? else {
         // Only a committed removal can explain absence. Losing an archive
         // before dispatch may mean losing the only copy of an unmerged tip.
@@ -216,7 +218,7 @@ pub(crate) async fn retire_pin(
                 git_dir: common,
                 common_dir: common,
             },
-            deadline,
+            None,
         )
         .await?
         .code
@@ -228,7 +230,7 @@ pub(crate) async fn retire_pin(
     let transaction = format!(
         "start\noption no-deref\nverify refs/heads/main {main}\noption no-deref\ndelete {reference} {oid}\nprepare\ncommit\n"
     );
-    run_branch_ref_transaction(&probe, &row.repo, common, &transaction, deadline).await?;
+    run_branch_ref_transaction(&probe, &row.repo, common, &transaction, cancellation).await?;
     if read(reference).await?.is_some() {
         return Err(failed(Error::new(
             ErrorCode::BranchDeleteRefused,
@@ -243,7 +245,6 @@ async fn ensure_branch_detached(
     repo: &str,
     common: &Path,
     branch: &str,
-    deadline: Instant,
 ) -> Result<()> {
     let binding = GitBinding {
         git_dir: common,
@@ -254,7 +255,7 @@ async fn ensure_branch_detached(
             Path::new(repo),
             &["worktree", "list", "--porcelain", "-z"],
             binding,
-            deadline,
+            None,
         )
         .await
         .map_err(|_| {
@@ -285,14 +286,13 @@ async fn ensure_branch_detached(
 
 pub(crate) async fn confirm_retirement(git: &CleanupGitBinding, oid: &str) -> Result<()> {
     let probe = crate::git_monitor::GitProbe::new()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
     let common = Path::new(&git.common);
     let branch = format!("refs/heads/{}", git.branch);
     let archive = format!("refs/eliot/archive/{}", git.branch);
-    if cleanup_ref_oid(&probe, &git.repo, common, &branch, deadline)
+    if cleanup_ref_oid(&probe, &git.repo, common, &branch, None)
         .await?
         .is_some()
-        || cleanup_ref_oid(&probe, &git.repo, common, &archive, deadline)
+        || cleanup_ref_oid(&probe, &git.repo, common, &archive, None)
             .await?
             .as_deref()
             != Some(oid)
@@ -310,7 +310,7 @@ async fn cleanup_ref_oid(
     repo: &str,
     common: &Path,
     reference: &str,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<String>> {
     let binding = GitBinding {
         git_dir: common,
@@ -369,7 +369,7 @@ async fn run_branch_ref_transaction(
     repo: &str,
     common: &Path,
     transaction: &str,
-    deadline: Instant,
+    cancellation: watch::Receiver<bool>,
 ) -> Result<Option<String>> {
     use crate::scripts::process::{ProcessFailure, ProcessOutcome};
     let binding = GitBinding {
@@ -377,25 +377,11 @@ async fn run_branch_ref_transaction(
         common_dir: common,
     };
     let command = probe
-        .prepare_workspace_command(
-            Path::new(repo),
-            &["update-ref", "--stdin"],
-            binding,
-            deadline,
-        )
+        .prepare_workspace_command(Path::new(repo), &["update-ref", "--stdin"], binding, None)
         .await?;
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    if timeout.is_zero() {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "branch retirement deadline elapsed",
-        ));
-    }
-    let (_keep_open, cancellation) = tokio::sync::watch::channel(false);
-    match crate::scripts::process::run_owned_process(
+    match crate::scripts::process::run_progress_process(
         command,
         transaction.as_bytes().to_vec(),
-        timeout,
         std::sync::Arc::new(eliot_core::SecretPolicy::default()),
         cancellation,
     )

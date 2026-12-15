@@ -1,7 +1,6 @@
 //! Frozen Git range and publication scans under the shared process runner.
 use super::*;
 
-const SECRET_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const SECRET_SCANNER: &str = "betterleaks";
 const MAX_SECRET_SCAN_CONFIG_BYTES: usize = 16 * 1024;
 const PUBLICATION_SCAN_ARGS: [&str; 9] = [
@@ -321,15 +320,7 @@ async fn prepare_bound(
     ensure_no_scan_ignore(root)?;
     let source = git_path_argument(root)?;
     let git = GitProbe::new()?;
-    if read_git_line(
-        &git,
-        root,
-        &["rev-parse", "--is-shallow-repository"],
-        Instant::now() + REF_READ_BUDGET,
-    )
-    .await?
-        != "false"
-    {
+    if read_git_line(&git, root, &["rev-parse", "--is-shallow-repository"]).await? != "false" {
         return Err(unavailable(
             "Secret scan could not prove the complete frozen Git range",
         ));
@@ -365,19 +356,16 @@ async fn prepare_bound(
         files = None;
     }
     let scanner_digest = executable_digest(&scanner, pinned).await?;
-    let deadline = Instant::now() + REF_READ_BUDGET;
     let live_tree = read_git_line(
         &git,
         root,
         &["rev-parse", "--verify", &format!("{tip}^{{tree}}")],
-        deadline,
     )
     .await?;
     let live_base = read_git_line(
         &git,
         root,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-        deadline,
     )
     .await?;
     if live_tree != tree || live_base != base {
@@ -385,7 +373,7 @@ async fn prepare_bound(
             "Secret scan could not prove the complete frozen Git range",
         ));
     }
-    if let Some(rules) = frozen_secret_scan_rules(&git, root, base, deadline).await? {
+    if let Some(rules) = frozen_secret_scan_rules(&git, root, base).await? {
         environment.set("BETTERLEAKS_CONFIG_TOML", rules);
     }
     let (version, rules_digest) = tokio::try_join!(
@@ -413,7 +401,7 @@ async fn prepare_bound(
     let command_digest = sha256_hex(
         &serde_json::to_vec(&json!({
             "scanner": SECRET_SCANNER, "version": version, "executable_digest": scanner_digest,
-            "argv": secret_scan_args(&revision), "timeout_seconds": SECRET_SCAN_TIMEOUT.as_secs(),
+            "argv": secret_scan_args(&revision),
         }))
         .map_err(|_| unavailable("Secret scan command identity is malformed"))?,
     );
@@ -479,10 +467,9 @@ async fn scanner_metadata(
     let mut command = environment.command(scanner);
     command.current_dir(source).args(args);
     let (_sender, shutdown) = watch::channel(false);
-    let output = run_owned_process(
+    let output = run_progress_process(
         command,
         Vec::new(),
-        REF_READ_BUDGET,
         Arc::new(SecretPolicy::default()),
         shutdown,
     )
@@ -553,11 +540,10 @@ async fn frozen_secret_scan_rules(
     git: &GitProbe,
     root: &Path,
     base: &str,
-    deadline: Instant,
 ) -> Result<Option<String>> {
     for path in [".betterleaks.toml", ".gitleaks.toml"] {
         let entry = git
-            .workspace_command(root, &["ls-tree", "-z", base, "--", path], deadline)
+            .workspace_command(root, &["ls-tree", "-z", base, "--", path], None)
             .await?;
         if entry.code != 0 {
             return Err(unavailable(
@@ -565,7 +551,7 @@ async fn frozen_secret_scan_rules(
             ));
         }
         if !entry.stdout.is_empty() {
-            return read_secret_scan_rules_blob(git, root, path, &entry.stdout, deadline)
+            return read_secret_scan_rules_blob(git, root, path, &entry.stdout)
                 .await
                 .map(Some);
         }
@@ -578,7 +564,6 @@ async fn read_secret_scan_rules_blob(
     root: &Path,
     path: &str,
     entry: &[u8],
-    deadline: Instant,
 ) -> Result<String> {
     let entry = std::str::from_utf8(entry)
         .map_err(|_| unavailable("Frozen Betterleaks configuration entry is invalid"))?;
@@ -592,7 +577,7 @@ async fn read_secret_scan_rules_blob(
         })
         .filter(|oid| is_git_oid(oid))
         .ok_or_else(|| unavailable("Frozen Betterleaks configuration must be a regular file"))?;
-    let length = read_git_line(git, root, &["cat-file", "-s", oid], deadline)
+    let length = read_git_line(git, root, &["cat-file", "-s", oid])
         .await?
         .parse::<usize>()
         .ok()
@@ -600,7 +585,7 @@ async fn read_secret_scan_rules_blob(
         .ok_or_else(|| {
             unavailable("Frozen Betterleaks configuration exceeds the supported size")
         })?;
-    let raw = git.workspace_blob(root, oid, length, deadline).await?;
+    let raw = git.workspace_blob(root, oid, length).await?;
     let rules = String::from_utf8(raw)
         .map_err(|_| unavailable("Frozen Betterleaks configuration must be UTF-8"))?;
     let parsed: toml::Table = toml::from_str(&rules)

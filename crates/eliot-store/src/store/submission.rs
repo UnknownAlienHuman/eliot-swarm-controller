@@ -338,7 +338,6 @@ impl Store {
         &self,
         principal: &str,
         request: &SubmitCommand,
-        timeout_ms: i64,
     ) -> Result<Option<Admission>> {
         require_nonempty(principal, "principal")?;
         self.ensure_committed_reads()?;
@@ -371,9 +370,8 @@ impl Store {
                 "command request exceeds 1 MiB",
             ));
         }
-        let semantic_args = definition.binding_args(timeout_ms)?;
-        let semantic_payload = admission::command_semantic_payload(request, semantic_args)?;
-        let payload_digest = canonical::digest(&semantic_payload)?;
+        let semantic_args = definition.binding_args()?;
+        let payload_digest = self.git_replay_digest(request, semantic_args)?;
         if let Some(admission) = admission::replay_command_binding(
             &self.connection,
             principal,
@@ -404,7 +402,6 @@ impl Store {
         &self,
         principal: &str,
         request: &SubmitCommand,
-        timeout_ms: i64,
     ) -> Result<Option<Admission>> {
         require_nonempty(principal, "principal")?;
         self.ensure_committed_reads()?;
@@ -431,15 +428,14 @@ impl Store {
                     "git.integrate definition args are malformed",
                 )
             })?;
-        let semantic_args = definition.binding_args(timeout_ms)?;
+        let semantic_args = definition.binding_args()?;
         if encode_json(request)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
                 "command request exceeds 1 MiB",
             ));
         }
-        let semantic_payload = admission::command_semantic_payload(request, semantic_args)?;
-        let payload_digest = canonical::digest(&semantic_payload)?;
+        let payload_digest = self.git_replay_digest(request, semantic_args)?;
         if let Some(admission) = admission::replay_command_binding(
             &self.connection,
             principal,
@@ -462,6 +458,20 @@ impl Store {
         }
         Ok(None)
     }
+
+    // Older bindings included the normalized timeout in the digest. Rebuild
+    // only that component from the retained row, leaving all caller-selected
+    // names and the principal subject to the ordinary replay comparison.
+    fn git_replay_digest(&self, request: &SubmitCommand, mut args: Value) -> Result<Vec<u8>> {
+        if let Some(command) = load_command(&self.connection, &request.id)?
+            && command.verb == request.verb
+            && let Some(ms) = command.args.get("timeout_ms").and_then(Value::as_i64)
+        {
+            args["timeout"] = Value::String(format!("{ms}ms"));
+        }
+        canonical::digest(&admission::command_semantic_payload(request, args)?)
+    }
+
     fn submit_restart_resume_inner(
         &mut self,
         request: SubmitCommand,

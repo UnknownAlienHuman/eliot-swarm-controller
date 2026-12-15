@@ -46,6 +46,17 @@ pub(crate) enum LogLevel {
     Debug = 1,
 }
 
+pub(crate) fn record_process_stall(fields: &[(&str, u64)]) {
+    write_record(
+        &SecretPolicy::default(),
+        "process.stalled",
+        &[],
+        None,
+        Some(debug_detail(fields)),
+        None,
+    );
+}
+
 impl LogLevel {
     pub(crate) fn parse(value: &str) -> Result<Self> {
         match value {

@@ -20,7 +20,6 @@ pub(crate) enum CheckOutcome {
 pub(crate) async fn run_retained_check(
     argv: &[String],
     workspace: &str,
-    _deadline_ms: i64,
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
     base_oid: &str,

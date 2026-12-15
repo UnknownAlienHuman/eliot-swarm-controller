@@ -132,8 +132,6 @@ pub struct GitDiffFile {
     pub truncated: bool,
 }
 
-/// Default for the optional rule-authored fetch timeout.
-pub const DEFAULT_GIT_FETCH_TIMEOUT_MS: i64 = 10 * 60 * 1_000;
 /// Literal rule input. The Router freezes registration and transport state before
 /// admitting a command.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,15 +160,14 @@ impl GitFetchDefinitionArgs {
         Ok(())
     }
 
-    /// Build the stable caller payload using the daemon's parsed effective timeout.
-    pub fn binding_args(&self, timeout_ms: i64) -> Result<Value> {
+    /// The former timeout is not part of new command identities.
+    pub fn binding_args(&self) -> Result<Value> {
         self.validate()?;
         canonical_git_fetch_binding_args(
             &self.repository,
             &self.remote,
             &self.source_ref,
             &self.tracking_ref,
-            timeout_ms,
         )
     }
 }
@@ -191,7 +188,13 @@ pub struct FrozenGitFetch {
     /// `None` means the tracking ref was absent when the intent was frozen.
     #[serde(deserialize_with = "required_expected_old_oid")]
     pub expected_old_oid: Option<String>,
-    pub timeout_ms: i64,
+    #[serde(
+        default,
+        rename = "timeout_ms",
+        skip_serializing,
+        deserialize_with = "ignore_legacy_timeout"
+    )]
+    pub legacy_timeout_ms: (),
     /// When present, this is the receipt for the explicitly approved manager helper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_helper: Option<FrozenSetupFile>,
@@ -252,9 +255,6 @@ impl FrozenGitFetch {
         if let Some(oid) = &self.expected_old_oid {
             validate_oid(oid, "expected_old_oid")?;
         }
-        if self.timeout_ms <= 0 {
-            return Err(invalid("git.fetch timeout_ms must be positive"));
-        }
         if let Some(receipt) = &self.credential_helper {
             validate_setup_file(receipt)?;
         }
@@ -284,7 +284,6 @@ impl FrozenGitFetch {
             &self.remote,
             &self.source_ref,
             &self.tracking_ref,
-            self.timeout_ms,
         )
     }
 }
@@ -325,22 +324,26 @@ fn validate_literal(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+// Accept just the retired key under deny_unknown_fields. It must not affect
+// equality between a retained transport and a freshly prepared one.
+pub(super) fn ignore_legacy_timeout<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<(), D::Error> {
+    i64::deserialize(d).map(drop)
+}
+
 fn canonical_git_fetch_binding_args(
     repository: &str,
     remote: &str,
     source_ref: &str,
     tracking_ref: &str,
-    timeout_ms: i64,
 ) -> Result<Value> {
-    if timeout_ms <= 0 {
-        return Err(invalid("git.fetch timeout_ms must be positive"));
-    }
     let args = GitFetchDefinitionArgs {
         repository: repository.to_owned(),
         remote: remote.to_owned(),
         source_ref: source_ref.to_owned(),
         tracking_ref: tracking_ref.to_owned(),
-        timeout: Some(format!("{timeout_ms}ms")),
+        timeout: None,
     };
     args.validate()?;
     serde_json::to_value(args).map_err(|_| invalid("git.fetch binding args cannot be encoded"))

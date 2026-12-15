@@ -195,7 +195,6 @@ pub enum TaskExternalCiWork {
 pub struct TaskExternalCiProbe {
     pub github: ProjectGitHubCliView,
     pub requirements: BTreeMap<String, ExternalCiCheck>,
-    pub timeout_ms: u64,
     pub expected_repository_id: Option<u64>,
     scope: ExternalCiScope,
     recovery_ms: i64,

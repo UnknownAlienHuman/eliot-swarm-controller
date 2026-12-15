@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
-pub const DEFAULT_GIT_INTEGRATE_TIMEOUT_MS: i64 = 10 * 60 * 1_000;
 pub const MAX_GIT_INTEGRATE_BRANCHES: usize = 32;
 pub const MAX_GIT_INTEGRATE_CONFLICT_PATHS: usize = 128;
 pub const MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES: usize = 6 * 1024;
@@ -52,15 +51,14 @@ impl GitIntegrateDefinitionArgs {
         Ok(())
     }
 
-    pub fn binding_args(&self, timeout_ms: i64) -> Result<Value> {
+    pub fn binding_args(&self) -> Result<Value> {
         self.validate()?;
-        validate_timeout(timeout_ms)?;
         serde_json::to_value(Self {
             repository: self.repository.clone(),
             base_branch: self.base_branch.clone(),
             branches: self.branches.clone(),
             fast_forward_to: self.fast_forward_to.clone(),
-            timeout: Some(format!("{timeout_ms}ms")),
+            timeout: None,
         })
         .map_err(|_| invalid("git.integrate binding args cannot be encoded"))
     }
@@ -125,7 +123,13 @@ pub struct FrozenGitIntegrate {
     pub caller: Option<GitIntegrateCaller>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_forward: Option<GitIntegrateTargetPin>,
-    pub timeout_ms: i64,
+    #[serde(
+        default,
+        rename = "timeout_ms",
+        skip_serializing,
+        deserialize_with = "super::git::ignore_legacy_timeout"
+    )]
+    pub legacy_timeout_ms: (),
 }
 
 impl FrozenGitIntegrate {
@@ -154,7 +158,7 @@ impl FrozenGitIntegrate {
         if let Some(target) = &self.fast_forward {
             target.validate()?;
         }
-        validate_timeout(self.timeout_ms)
+        Ok(())
     }
 
     pub fn binding_args(&self) -> Result<Value> {
@@ -167,9 +171,9 @@ impl FrozenGitIntegrate {
                 .fast_forward
                 .as_ref()
                 .map(|target| target.branch.clone()),
-            timeout: Some(format!("{}ms", self.timeout_ms)),
+            timeout: None,
         }
-        .binding_args(self.timeout_ms)
+        .binding_args()
     }
 }
 
@@ -305,15 +309,6 @@ mod settlement {
 }
 
 pub use settlement::GitIntegrateOutcome as GitIntegrateSettlement;
-
-fn validate_timeout(value: i64) -> Result<()> {
-    if !(1_000..=DEFAULT_GIT_INTEGRATE_TIMEOUT_MS).contains(&value) {
-        return Err(invalid(
-            "git.integrate timeout must be between 1000 and 600000 ms",
-        ));
-    }
-    Ok(())
-}
 
 fn literal(value: &str, field: &str, max_bytes: usize) -> Result<()> {
     if value.trim().is_empty()

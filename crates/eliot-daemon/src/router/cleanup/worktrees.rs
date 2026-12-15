@@ -721,56 +721,55 @@ impl Router {
                 ),
             )
         };
-        timeout(Duration::from_secs(90), async {
-            loop {
-                let command = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.get_command(&admission.command.id))
-                    .map_err(|_| unknown())?
-                    .ok_or_else(unknown)?;
-                match command.state {
-                    CommandState::Applied => return Ok(0),
-                    CommandState::Unknown => return Err(unknown()),
-                    state if state.is_terminal() => {
-                        if state == CommandState::Failed
-                            && command
-                                .outcome
-                                .as_ref()
-                                .is_some_and(eliot_store::Store::worktree_failure_may_have_effect)
-                        {
-                            return Err(unknown());
-                        }
-                        let refusal = command
+        loop {
+            let command = self
+                .inner
+                .store
+                .read(|snapshot| snapshot.get_command(&admission.command.id))
+                .map_err(|_| unknown())?
+                .ok_or_else(unknown)?;
+            match command.state {
+                CommandState::Applied => return Ok(0),
+                CommandState::Unknown => return Err(unknown()),
+                state if state.is_terminal() => {
+                    if state == CommandState::Failed
+                        && command
                             .outcome
                             .as_ref()
-                            .map(|outcome| outcome.get("result").unwrap_or(outcome));
-                        let code = refusal
-                            .and_then(|outcome| outcome.get("code"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("worktree_remove_refused");
-                        let code = ErrorCode::decode_wire(code).ok_or_else(|| {
-                            Error::new(ErrorCode::InvalidReply, "stored error code exceeds limit")
-                        })?;
-                        let message = refusal
-                            .and_then(|outcome| outcome.get("message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("worktree removal settled without a recorded reason");
-                        let error = Error::new(code, message);
-                        return Err(
-                            match refusal.and_then(|outcome| outcome["where"].as_str()) {
-                                Some(location) => error.with_where(location),
-                                None => error,
-                            },
-                        );
+                            .is_some_and(eliot_store::Store::worktree_failure_may_have_effect)
+                    {
+                        return Err(unknown());
                     }
-                    _ => {}
+                    let refusal = command
+                        .outcome
+                        .as_ref()
+                        .map(|outcome| outcome.get("result").unwrap_or(outcome));
+                    let code = refusal
+                        .and_then(|outcome| outcome.get("code"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("worktree_remove_refused");
+                    let code = ErrorCode::decode_wire(code).ok_or_else(|| {
+                        Error::new(ErrorCode::InvalidReply, "stored error code exceeds limit")
+                    })?;
+                    let message = refusal
+                        .and_then(|outcome| outcome.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("worktree removal settled without a recorded reason");
+                    let error = Error::new(code, message);
+                    return Err(
+                        match refusal.and_then(|outcome| outcome["where"].as_str()) {
+                            Some(location) => error.with_where(location),
+                            None => error,
+                        },
+                    );
                 }
-                progress.changed().await.map_err(|_| unknown())?;
+                _ => {}
             }
-        })
-        .await
-        .map_err(|_| unknown())?
+            if self.is_force_requested() {
+                return Err(unknown());
+            }
+            progress.changed().await.map_err(|_| unknown())?;
+        }
     }
 
     pub(super) fn require_detached_cleanup_branch(
@@ -804,7 +803,7 @@ impl Router {
             &git.repo,
             Path::new(&git.common),
             &git.branch,
-            Instant::now() + Duration::from_secs(60),
+            self.operation_cancellation_receiver(),
         )
         .await
     }
@@ -812,27 +811,25 @@ impl Router {
     pub(super) async fn classify_cleanup_branch(
         &self,
         candidate: &mut CleanupCandidate,
-        deadline: Instant,
     ) -> Result<()> {
         let artifact = &mut candidate.artifact;
         let git = artifact
             .git
             .as_ref()
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent"))?;
-        candidate.reason =
-            if let Some(tip) = self.cleanup_branch_tip(artifact, git, deadline).await? {
-                if tip != artifact.identity {
-                    self.inner
-                        .store
-                        .refresh_cleanup_branch_tip(artifact, &tip)
-                        .await?;
-                    artifact.identity = tip;
-                }
-                "local_branch_retirement"
-            } else {
-                "already_absent"
+        candidate.reason = if let Some(tip) = self.cleanup_branch_tip(artifact, git).await? {
+            if tip != artifact.identity {
+                self.inner
+                    .store
+                    .refresh_cleanup_branch_tip(artifact, &tip)
+                    .await?;
+                artifact.identity = tip;
             }
-            .to_owned();
+            "local_branch_retirement"
+        } else {
+            "already_absent"
+        }
+        .to_owned();
         candidate.verdict = "safe".to_owned();
         candidate.bytes = Some(0);
         Ok(())
@@ -842,11 +839,10 @@ impl Router {
         &self,
         artifact: &ArtifactView,
         git: &CleanupGitBinding,
-        deadline: Instant,
     ) -> Result<Option<String>> {
         self.require_detached_cleanup_branch(artifact, git)?;
         Ok(
-            read_local_branch_state(&git.repo, Path::new(&git.common), &git.branch, deadline)
+            read_local_branch_state(&git.repo, Path::new(&git.common), &git.branch, None)
                 .await?
                 .branch,
         )

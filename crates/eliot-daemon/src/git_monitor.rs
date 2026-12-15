@@ -1439,15 +1439,14 @@ impl GitProbe {
         root: &Path,
         oid: &str,
         bytes: usize,
-        deadline: Instant,
     ) -> Result<Vec<u8>> {
         if !eliot_core::api::is_git_oid(oid) {
             return Err(unavailable("Git blob identity is invalid"));
         }
-        let overrides = self.safe_overrides(root, deadline).await?;
+        let overrides = self.safe_overrides(root, None).await?;
         let command = self.build_command(root, &["cat-file", "blob", oid], &overrides, None)?;
         let (code, content) =
-            Self::capture_git(command, &[], deadline, |stdout| bounded_read(stdout, bytes)).await?;
+            Self::capture_git(command, &[], None, |stdout| bounded_read(stdout, bytes)).await?;
         if code != 0 || content.len() != bytes {
             return Err(unavailable("Git blob readback differs from its bound size"));
         }
@@ -1584,12 +1583,11 @@ impl GitProbe {
         root: &Path,
         args: &[&str],
         index_file: &Path,
-        deadline: Instant,
     ) -> Result<Captured> {
-        let overrides = self.safe_overrides(root, deadline).await?;
+        let overrides = self.safe_overrides(root, None).await?;
         let command =
             self.build_command_with_index(root, args, &overrides, None, Some(index_file))?;
-        let (code, stdout) = Self::capture_git(command, &[], deadline, |stdout| {
+        let (code, stdout) = Self::capture_git(command, &[], None, |stdout| {
             bounded_read(stdout, OUTPUT_BYTES)
         })
         .await?;
@@ -1605,12 +1603,8 @@ impl GitProbe {
         root: &Path,
         args: &[&str],
         index_file: &Path,
-        deadline: Instant,
     ) -> Result<Command> {
-        let overrides = self.safe_overrides(root, deadline).await?;
-        if Instant::now() >= deadline {
-            return Err(unavailable("Git effect preparation deadline elapsed"));
-        }
+        let overrides = self.safe_overrides(root, None).await?;
         self.build_command_with_index(root, args, &overrides, None, Some(index_file))
     }
 
@@ -2104,38 +2098,12 @@ impl GitProbe {
     }
 }
 
-// A failed observation never proves a stall. Keep waiting on the owned child
-// and retry acquisition so a temporary custody gap cannot disable monitoring.
 async fn wait_git_read(child: &mut OwnedChild) -> Result<ExitStatus> {
-    use eliot_plugin::process_activity::{
-        ProcessActivitySnapshot, StallDetector, StallObservation,
-    };
-
-    const SAMPLE: Duration = Duration::from_secs(2);
-    const QUIET: Duration = Duration::from_secs(30);
-    let mut detector = StallDetector::new(SAMPLE * 3);
-    loop {
-        tokio::select! {
-            biased;
-            status = child.wait() => return status,
-            _ = tokio::time::sleep_until(Instant::now() + SAMPLE) => {}
-        }
-        let activity = match child.observer() {
-            Ok(observer) => tokio::task::spawn_blocking(move || {
-                observer.snapshot("git", crate::common::now_ms())?;
-                Ok::<_, Error>(observer.activity_snapshot())
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(ProcessActivitySnapshot::UNKNOWN),
-            Err(_) => ProcessActivitySnapshot::UNKNOWN,
-        };
-        if detector.observe(std::time::Instant::now(), 0, activity, QUIET)
-            == StallObservation::Stalled
-        {
-            return Err(unavailable("Git read stopped making progress"));
-        }
+    let progress =
+        crate::daemon_process::watch_progress(child.observer().ok(), child.pid(), None, None);
+    tokio::select! {
+        status = child.wait() => status,
+        _ = progress => unreachable!(),
     }
 }
 

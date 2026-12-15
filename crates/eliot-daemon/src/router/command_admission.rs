@@ -3,20 +3,6 @@
 use super::*;
 use crate::rpc_latency::StoreChecks as _;
 
-fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
-    let value = match timeout {
-        Some(timeout) => crate::common::parse_positive_duration_ms(timeout)?,
-        None => eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS,
-    };
-    if !(1_000..=eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS).contains(&value) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.integrate timeout must be between 1000 and 600000 ms",
-        ));
-    }
-    Ok(value)
-}
-
 pub(crate) struct PreparedSubmission {
     pub(crate) request: SubmitCommand,
     pub(crate) workspace: Option<WorkspacePreparationInput>,
@@ -682,30 +668,25 @@ impl Router {
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
         request.validate()?;
-        let timeout_ms = match kind {
+        match kind {
             GitSubmission::Fetch => {
                 let definition = eliot_core::api::discovery::decode_params_at::<
                     GitFetchDefinitionArgs,
                 >(request.args.clone(), "params.args")?;
                 definition.validate()?;
-                crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?
             }
             GitSubmission::Integrate => {
                 let definition = eliot_core::api::discovery::decode_params_at::<
                     eliot_core::api::GitIntegrateDefinitionArgs,
                 >(request.args.clone(), "params.args")?;
                 definition.validate()?;
-                let timeout_ms = git_integrate_timeout_ms(definition.timeout.as_deref())?;
+
                 authorize_command(principal, &mut request)?;
                 self.authorize_submission_scope(&mut request, principal)
                     .await?;
-                timeout_ms
             }
         };
-        if let Some(response) = self
-            .retained_git_submit(kind, principal, &request, timeout_ms)
-            .await?
-        {
+        if let Some(response) = self.retained_git_submit(kind, principal, &request).await? {
             return Ok(response);
         }
 
@@ -723,10 +704,7 @@ impl Router {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(response) = self
-                    .retained_git_submit(kind, principal, &request, timeout_ms)
-                    .await?
-                {
+                if let Some(response) = self.retained_git_submit(kind, principal, &request).await? {
                     return Ok(response);
                 }
                 return Err(error);
@@ -742,9 +720,7 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                let replay = self
-                    .retained_git_submit(kind, principal, &request, timeout_ms)
-                    .await;
+                let replay = self.retained_git_submit(kind, principal, &request).await;
                 return settle_admission_reply(error, replay);
             }
         };
@@ -770,17 +746,14 @@ impl Router {
         kind: GitSubmission,
         principal: &Principal,
         request: &CommandSubmitRequest,
-        timeout_ms: i64,
     ) -> Result<Option<Value>> {
         let admission = {
             let store = self.inner.store.readers().snapshot()?;
             let principal = principal_name(principal);
             match kind {
-                GitSubmission::Fetch => {
-                    store.replay_git_fetch_submission(&principal, request, timeout_ms)
-                }
+                GitSubmission::Fetch => store.replay_git_fetch_submission(&principal, request),
                 GitSubmission::Integrate => {
-                    store.replay_git_integrate_submission(&principal, request, timeout_ms)
+                    store.replay_git_integrate_submission(&principal, request)
                 }
             }
         }?;
@@ -829,7 +802,7 @@ impl Router {
             eliot_core::api::GitIntegrateDefinitionArgs,
         >(request.args.clone(), "params.args")?;
         definition.validate()?;
-        let timeout_ms = git_integrate_timeout_ms(definition.timeout.as_deref())?;
+
         let caller = match principal {
             Principal::Owner => None,
             Principal::Agent { id, generation } => {
@@ -941,8 +914,7 @@ impl Router {
             &registration,
         )
         .await?;
-        let frozen =
-            crate::git_integration::freeze(&registration, &definition, caller, timeout_ms).await?;
+        let frozen = crate::git_integration::freeze(&registration, &definition, caller).await?;
         request.args = serde_json::to_value(frozen).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
@@ -1028,8 +1000,7 @@ impl Router {
             "params.args",
         )?;
         definition.validate()?;
-        let timeout_ms = crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?;
-        let _binding_args = definition.binding_args(timeout_ms)?;
+
         self.check_command_admission_mode(&request.verb)?;
 
         let registration = match principal {
@@ -1058,9 +1029,13 @@ impl Router {
                 "git.fetch registration changed before preparation",
             ));
         }
-        let frozen =
-            crate::git_actions::prepare_fetch(&self.inner.data_root, &registration, &definition)
-                .await?;
+        let frozen = crate::git_actions::prepare_fetch(
+            &self.inner.data_root,
+            &registration,
+            &definition,
+            self.operation_cancellation_receiver(),
+        )
+        .await?;
         request.args = serde_json::to_value(frozen).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
