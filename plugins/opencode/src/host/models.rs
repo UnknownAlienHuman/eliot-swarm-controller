@@ -521,10 +521,8 @@ impl ModelCatalogueReadback {
         }
     }
 
-    pub(super) fn attach(self, mut effective: Value) -> Value {
-        effective["context_limit"] = json!(self.context);
-        effective["output_limit"] = json!(self.output);
-        with_model_catalogue_diagnostic(effective, self.omits_model)
+    pub(super) fn parts(self) -> (Option<i64>, Option<i64>, bool) {
+        (self.context, self.output, self.omits_model)
     }
 }
 

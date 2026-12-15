@@ -303,14 +303,10 @@ impl OpenCodePlugin {
     fn parse_start_request(&self, params: &AgentStartParams) -> Result<Box<ParsedStart>> {
         let _timing = crate::native::startup::Step::new("frozen_admission");
         params.validate()?;
-        // The daemon sends agent.start exactly once per freshly spawned
-        // plugin process: a bound or settled plugin never starts again.
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "OpenCode plugin already received agent.start",
-            ));
-        }
+        ensure_fresh_start(
+            self.session.is_some() || self.failed_start.is_some(),
+            "OpenCode",
+        )?;
         let (initialized, profile) = self.start_prereqs(params)?;
         let requested_mcp_policy = policy_from_snapshot(profile)?;
         let goal_audit_read_only = match profile.get("goal_audit_read_only") {
@@ -469,12 +465,7 @@ impl OpenCodePlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("OpenCode"))?;
-        if params.initial.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "OpenCode start does not accept input; send it as a separate command",
-            ));
-        }
+        ensure_no_start_input(params, "OpenCode")?;
         validate_source_plan(
             "OpenCode",
             &["session", "turn", "message", "tool", "request"],
@@ -798,21 +789,7 @@ impl OpenCodePlugin {
             .as_ref()
             .and_then(|model| model.variant.clone());
         let location_ok = launch_location_matches(&created, &parsed.workspace);
-        let mut effective = json!({
-            "model": effective_model.clone(),
-            "model_verified": model_verified,
-            "model_source": model_source,
-            "model_variant": effective_variant.clone(),
-            "effort": effective_variant,
-            "effort_verified": effort_verified,
-            "cwd": created.location.as_ref().map(|location| location.directory.clone()),
-        });
-        effective = model_catalogue.attach(effective);
-        if created.model.is_none()
-            && let Some(default) = native_default_model
-        {
-            effective["native_default_model"] = json!(default);
-        }
+        let (context_limit, output_limit, catalogue_omits_model) = model_catalogue.parts();
         let (mcp_servers, mcp_servers_verified) =
             match Self::prove_agent_mcp(parsed, &session, cutoff).await {
                 Ok(proof) => proof,
@@ -824,9 +801,6 @@ impl OpenCodePlugin {
                     );
                 }
             };
-        effective["mcp_servers"] = mcp_servers;
-        effective["mcp_servers_verified"] = json!(mcp_servers_verified);
-        effective["mcp_policy"] = json!(parsed.requested_mcp_policy.as_str());
         // A project `subagent` allow would beat the isolated global config
         // under last-match-wins evaluation, so `deny` profiles prove the
         // stored session carries the wildcard deny as the last rule of its
@@ -876,16 +850,59 @@ impl OpenCodePlugin {
                 );
             }
         };
-        effective["native_subagents"] = json!(if deny_native_subagents {
-            "deny"
-        } else {
-            "allow"
+        let mut extra = vec![
+            ("model_source".to_owned(), json!(model_source)),
+            ("model_variant".to_owned(), json!(effective_variant.clone())),
+            ("context_limit".to_owned(), json!(context_limit)),
+            ("output_limit".to_owned(), json!(output_limit)),
+            (
+                "native_subagents".to_owned(),
+                json!(if deny_native_subagents {
+                    "deny"
+                } else {
+                    "allow"
+                }),
+            ),
+            (
+                "native_subagents_verified".to_owned(),
+                json!(policy_verified),
+            ),
+            (
+                "goal_audit_read_only".to_owned(),
+                json!(parsed.goal_audit_read_only),
+            ),
+            (
+                "goal_audit_read_only_verified".to_owned(),
+                json!(!parsed.goal_audit_read_only || policy_verified),
+            ),
+        ];
+        if created.model.is_none()
+            && let Some(default) = native_default_model
+        {
+            extra.push(("native_default_model".to_owned(), json!(default)));
+        }
+        let effective = start_effective_readback(StartEffectiveReadback {
+            model: effective_model,
+            model_verified: Some(model_verified),
+            effort: effective_variant,
+            effort_verified,
+            cwd: Some(
+                created
+                    .location
+                    .as_ref()
+                    .map(|location| location.directory.clone()),
+            ),
+            mcp_servers: Some((mcp_servers, mcp_servers_verified)),
+            mcp_policy: Some(parsed.requested_mcp_policy.as_str().to_owned()),
+            catalogue_omits_model,
+            context_points: if parsed.goal_audit_read_only {
+                vec![]
+            } else {
+                vec![InjectPoint::NextInput]
+            },
+            extra,
+            ..Default::default()
         });
-        effective["native_subagents_verified"] = json!(policy_verified);
-        effective["goal_audit_read_only"] = json!(parsed.goal_audit_read_only);
-        effective["goal_audit_read_only_verified"] =
-            json!(!parsed.goal_audit_read_only || policy_verified);
-        let effective = context_effective(effective, parsed.goal_audit_read_only);
         if (parsed.requested_model.is_some() && !model_verified) || !effort_verified || !location_ok
         {
             return self.fail_created_start(
@@ -1096,29 +1113,20 @@ impl OpenCodePlugin {
             );
         }
         session.phase = SessionPhase::Ready;
-        let result = json!({
-            "agent_id": parsed.params.agent_id,
-            "generation": parsed.params.generation,
-            "command_id": parsed.params.command_id,
-            "state": "ready",
-            "native_scope": session.server.native_scope(),
-            "native_ref": created.id,
-            "requested": {
-                "model": parsed.requested_model,
-                "effort": parsed.requested_effort,
-                "cwd": parsed.workspace.to_string_lossy(),
-            },
-            "effective": effective,
+        let requested = start_requested_plan(StartRequestedPlan {
+            model: parsed.requested_model.clone(),
+            effort: parsed.requested_effort.clone(),
+            cwd: parsed.workspace.to_string_lossy().into_owned(),
+            ..Default::default()
         });
+        let result = start_ready_result(
+            &parsed.params,
+            session.server.native_scope(),
+            &created.id,
+            requested,
+            effective,
+        );
         self.session = Some(session);
         Ok(result)
-    }
-}
-
-fn context_effective(effective: Value, goal_audit_read_only: bool) -> Value {
-    if goal_audit_read_only {
-        with_context_points(effective, &[])
-    } else {
-        with_context_points(effective, &[InjectPoint::NextInput])
     }
 }

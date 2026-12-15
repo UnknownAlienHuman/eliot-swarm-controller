@@ -21,9 +21,9 @@ use eliot_core::{Error, Result};
 use eliot_plugin::{
     AgentStartParams, CommitSink, PeerClient,
     session::{
-        ResumeSubject, TargetEnvironment, agent_resume_subject, frozen_start_profile,
-        frozen_start_program, frozen_start_workspace, optional_profile_text, target_environment,
-        validate_source_plan,
+        ResumeSubject, TargetEnvironment, agent_resume_subject, ensure_no_start_input,
+        frozen_start_profile, frozen_start_program, frozen_start_workspace, optional_profile_text,
+        target_environment, validate_source_plan,
     },
     skill,
 };
@@ -48,12 +48,7 @@ pub(super) fn prepare_profile(
     initialized: &Initialized,
     uses_task_source: bool,
 ) -> Result<PreparedStart> {
-    if params.initial.is_some() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Muse start does not accept input; send it as a separate command",
-        ));
-    }
+    ensure_no_start_input(params, "Muse")?;
     let resume_subject = agent_resume_subject(params, "Muse").map_err(|mut error| {
         if error.code == ErrorCode::Unknown {
             error.code = ErrorCode::NativeReadback;
