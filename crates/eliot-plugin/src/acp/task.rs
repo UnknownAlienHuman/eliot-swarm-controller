@@ -101,9 +101,21 @@ impl TaskSource {
                 ),
             ));
         }
-        let command_scope = if let Some(command_id) = data.get("command_id").and_then(Value::as_str)
-        {
-            self.input_scopes
+        let scope = self.event_scope(
+            data.get("command_id").and_then(Value::as_str),
+            data.get("turn_id").and_then(Value::as_str),
+        )?;
+        self.retain_scoped(scope, kind, native_id, data).await
+    }
+
+    pub(crate) fn event_scope(
+        &self,
+        command: Option<&str>,
+        turn: Option<&str>,
+    ) -> Result<CommandScope> {
+        if let Some(command) = command
+            && let Some(scope) = self
+                .input_scopes
                 .lock()
                 .map_err(|_| {
                     Error::new(
@@ -111,48 +123,36 @@ impl TaskSource {
                         format!("{} Task input scope is unavailable", super::vendor::label()),
                     )
                 })?
-                .get(command_id)
+                .get(command)
                 .cloned()
-        } else {
-            None
-        };
-        let turn_scope = if command_scope.is_none() {
-            if let Some(turn_id) = data.get("turn_id").and_then(Value::as_str) {
-                self.turn_scopes
-                    .lock()
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::SourceIntegrity,
-                            format!("{} Task turn scope is unavailable", super::vendor::label()),
-                        )
-                    })?
-                    .get(turn_id)
-                    .cloned()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let has_turn_binding = data.get("command_id").and_then(Value::as_str).is_some()
-            || data.get("turn_id").and_then(Value::as_str).is_some();
-        let scope = command_scope.or(turn_scope).map_or_else(
-            || {
-                if has_turn_binding {
-                    Err(Error::new(
+        {
+            return Ok(scope);
+        }
+        if let Some(turn) = turn
+            && let Some(scope) = self
+                .turn_scopes
+                .lock()
+                .map_err(|_| {
+                    Error::new(
                         ErrorCode::SourceIntegrity,
-                        format!(
-                            "{} Task event has no exact input scope binding",
-                            super::vendor::label()
-                        ),
-                    ))
-                } else {
-                    Ok(self.scope.clone())
-                }
-            },
-            Ok,
-        )?;
-        self.retain_scoped(scope, kind, native_id, data).await
+                        format!("{} Task turn scope is unavailable", super::vendor::label()),
+                    )
+                })?
+                .get(turn)
+                .cloned()
+        {
+            return Ok(scope);
+        }
+        if command.is_some() || turn.is_some() {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                format!(
+                    "{} Task event has no exact input scope binding",
+                    super::vendor::label()
+                ),
+            ));
+        }
+        Ok(self.scope.clone())
     }
 
     async fn retain_scoped(

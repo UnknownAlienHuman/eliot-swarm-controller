@@ -2275,12 +2275,17 @@ impl State {
                     | AcpUpdate::ToolCall { .. }
                     | AcpUpdate::ToolCallUpdate { .. }
             )
+            && let Ok(scope) = self
+                .task_source
+                .as_ref()
+                .map(|source| source.event_scope(pending.command.as_deref(), Some(&pending.turn)))
+                .transpose()
         {
             self.progress.pulse(
                 Some(self.host.clone()),
                 &pending.turn,
                 &self.credential,
-                None,
+                scope.map(|scope| json!(scope)),
             );
         }
         let unknown_tool_status = match &update {
@@ -3146,6 +3151,9 @@ impl State {
         item: &str,
         data: Value,
     ) -> Result<()> {
+        if self.task_source.is_some() && eliot_core::TaskSourceBatch::is_progress_kind(kind) {
+            return Ok(());
+        }
         if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,

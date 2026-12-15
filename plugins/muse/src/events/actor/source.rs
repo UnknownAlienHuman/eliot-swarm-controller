@@ -22,6 +22,9 @@ impl EventProcessor {
         data: Value,
     ) -> Result<()> {
         if let Some(source) = &self.task {
+            if eliot_core::TaskSourceBatch::is_progress_kind(kind) {
+                return Ok(());
+            }
             if self.writes_blocked {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,

@@ -1544,6 +1544,7 @@ impl EventProcessor {
             }
         }
         match envelope.event_type.as_str() {
+            kind if self.task_source.is_some() && kind.starts_with("session.tool.") => Ok(()),
             "server.connected" => {
                 self.status.connected = true;
                 Ok(())
@@ -2713,6 +2714,9 @@ impl EventProcessor {
 
     async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
         if let Some(source) = &self.task_source {
+            if eliot_core::TaskSourceBatch::is_progress_kind(kind) {
+                return Ok(());
+            }
             let scope = data
                 .get("turn_id")
                 .and_then(Value::as_str)

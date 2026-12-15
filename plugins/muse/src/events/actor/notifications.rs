@@ -66,9 +66,12 @@ impl EventProcessor {
             && params.get("sessionId").and_then(Value::as_str) == Some(session_id)
             && native_notification_turn_id(&params) == Some(turn_id)
         {
-            let scope = self.task.as_ref().map(|source| json!(source.scope()));
-            self.progress
-                .pulse(Some(self.host.clone()), turn_id, &self.credential, scope);
+            self.progress.pulse(
+                Some(self.host.clone()),
+                turn_id,
+                &self.credential,
+                self.task_progress_scope.clone(),
+            );
         }
         self.apply_notification(method, params).await?;
         if let Some(key) = applied_key {
@@ -414,7 +417,9 @@ impl EventProcessor {
                 {
                     return Ok(());
                 }
-                self.start_tool(&notification.item).await?;
+                if self.task.is_none() {
+                    self.start_tool(&notification.item).await?;
+                }
             }
             "item/updated" => {
                 // Full re-emission at a higher revision; no per-delta event
@@ -492,7 +497,7 @@ impl EventProcessor {
                                 .awaiting_model
                                 .push((notification.item.item_id, text.to_owned()));
                         }
-                    } else {
+                    } else if self.task.is_none() {
                         self.complete_tool(&notification.item).await?;
                     }
                 }

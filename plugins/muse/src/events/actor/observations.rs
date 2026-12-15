@@ -74,6 +74,16 @@ impl EventProcessor {
             model::Fact::Response { task, model } if self.turn_model.tasks.contains(task) => model,
             model::Fact::Response { .. } => return Ok(()),
         };
+        if self.task.is_some() {
+            // Provider records use a subscription envelope, outside the usual
+            // native item progress path. The terminal carries any mismatch.
+            self.progress.pulse(
+                Some(self.host.clone()),
+                signal.turn_id,
+                &self.credential,
+                self.task_progress_scope.clone(),
+            );
+        }
         let native_id = event_id(
             signal.session_id,
             signal.turn_id,

@@ -1,4 +1,5 @@
-//! Commits stall evidence against the exact turn and its last native fact.
+//! Commits stall evidence against the exact turn. Task activity is fenced
+//! by the live pulse counter and the durable start and terminal boundaries.
 
 use super::*;
 use eliot_core::{
@@ -213,15 +214,7 @@ fn task_turn_progress_on(
                  AND source='runtime' AND current=1
              ORDER BY seq DESC LIMIT 1
          )
-         SELECT turn_id, scope, (
-             SELECT seq FROM events INDEXED BY events_task_turn_progress
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
-                 AND family IN ('turn','message','tool','request') AND native_id IS NOT NULL
-                 AND seq>=started.seq AND task_rev=started.task_rev
-                 AND json_extract(data,'$.scope.op_id')=started.op_id
-                 AND json_extract(data,'$.turn_id')=started.turn_id
-             ORDER BY seq DESC LIMIT 1
-         ) FROM started WHERE NOT EXISTS (
+         SELECT turn_id, scope, seq FROM started WHERE NOT EXISTS (
              SELECT 1 FROM events INDEXED BY events_task_turn_progress
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
                  AND family IN ('turn','message','tool','request')

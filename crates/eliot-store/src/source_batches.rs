@@ -561,6 +561,7 @@ fn replay_task_batch(
     ));
     let mut first_seq = i64::MAX;
     let mut last_seq = i64::MIN;
+    let mut last_cursor = None;
     for (index, event) in events.iter().enumerate() {
         let retained = db!(lookup
             .query_row(
@@ -581,6 +582,11 @@ fn replay_task_batch(
             )
             .optional());
         let Some(retained) = retained else {
+            // Older journals can contain progress interleaved with facts.
+            // Preserve positive receipts when their original rows still exist.
+            if core::TaskSourceBatch::is_progress_kind(&event.kind) {
+                continue;
+            }
             return Ok(None);
         };
         if retained.kind != event.kind
@@ -592,17 +598,22 @@ fn replay_task_batch(
                 "Task native id was reused with different content or scope",
             ));
         }
-        if index + 1 == events.len() && retained.cursor.as_deref() != cursor {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task native batch cursor does not match its retained event",
-            ));
-        }
+        last_cursor = retained.cursor;
         first_seq = first_seq.min(retained.seq);
         last_seq = last_seq.max(retained.seq);
     }
     if events.is_empty() {
         return Ok(None);
+    }
+    if last_seq == i64::MIN {
+        // A progress-only frame has no Store position and moves no checkpoint.
+        first_seq = 0;
+        last_seq = 0;
+    } else if last_cursor.as_deref() != cursor {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task native batch cursor does not match its retained event",
+        ));
     }
     Ok(Some(BatchAck {
         first_seq,
@@ -670,12 +681,7 @@ fn task_event_parent(event: &NativeEvent) -> Result<TaskEventParent> {
 fn is_late_task_fact(event: &NativeEvent) -> bool {
     matches!(
         event.kind.as_str(),
-        "turn.started"
-            | "turn.completed"
-            | "turn.usage"
-            | "turn.native_child_usage"
-            | "tool.completed"
-            | "session.usage"
+        "turn.started" | "turn.completed" | "turn.usage" | "turn.native_child_usage"
     ) || is_workflow_child(event)
         || (event.kind == "turn.notice"
             && matches!(
@@ -749,6 +755,45 @@ pub struct PreparedTaskSourceBatch<'a> {
 }
 
 impl<'a> PreparedTaskSourceBatch<'a> {
+    pub fn progress_only(&self) -> bool {
+        self.batch
+            .events
+            .iter()
+            .all(|event| core::TaskSourceBatch::is_progress_kind(&event.kind))
+    }
+
+    fn replay(&self, conn: &Connection) -> Result<Option<BatchAck>> {
+        let intent = task_start_intent(conn, self.runtime)?;
+        if intent.source_state != "open" {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task source was not opened before native facts",
+            ));
+        }
+        task_attempts::require_task_source_scope_on(conn, self.runtime, &self.scope)?;
+        if intent.source_last_batch_id.as_deref() == Some(self.batch.batch_id.as_str()) {
+            if intent.source_cursor != self.batch.cursor
+                || intent.source_last_batch_digest.as_deref() != Some(self.batch_digest.as_slice())
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task batch id was reused with different content or cursor",
+                ));
+            }
+            return task_batch_ack(&intent, self.batch.cursor.clone(), self.refused.clone())
+                .map(Some);
+        }
+        replay_task_batch(
+            conn,
+            self.runtime,
+            &self.scope,
+            self.batch.cursor.as_deref(),
+            &self.batch.events,
+            &self.event_payload_digests,
+            &self.refused,
+        )
+    }
+
     pub fn new(
         runtime: &'a core::CommandScope,
         batch: core::TaskSourceBatch,
@@ -1025,6 +1070,23 @@ impl Store {
         self.put_prepared_task_batch(prepared, now, turn_capture)
     }
 
+    /// An attached older Runtime may still offer a journaled progress frame.
+    /// Verify the original binding and any retained IDs on the reader only.
+    pub fn task_progress_ack(
+        &self,
+        prepared: &PreparedTaskSourceBatch<'_>,
+    ) -> Result<Change<BatchAck>> {
+        prepared
+            .replay(&self.connection)?
+            .map(Change::without_events)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task frame requires a durable receipt",
+                )
+            })
+    }
+
     /// Commit a batch whose redaction, bounds, and digests were prepared
     /// before acquiring the Store writer.
     pub fn put_prepared_task_batch(
@@ -1038,6 +1100,9 @@ impl Store {
                 ErrorCode::Invalid,
                 "invalid native fact timestamp",
             ));
+        }
+        if prepared.progress_only() {
+            return self.task_progress_ack(&prepared);
         }
         self.ensure_writer_healthy()?;
         let result = self
@@ -1053,6 +1118,14 @@ impl Store {
         now: i64,
         turn_capture: Option<&task_attempts::TaskTurnCapture>,
     ) -> Result<Change<BatchAck>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        if let Some(ack) = prepared.replay(&tx)? {
+            commit_transaction(tx, &self.write_faulted)?;
+            return Ok(Change::without_events(ack));
+        }
         let PreparedTaskSourceBatch {
             runtime,
             scope,
@@ -1062,18 +1135,6 @@ impl Store {
             event_payload_digests,
             parents,
         } = prepared;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let intent = task_start_intent(&tx, runtime)?;
-        if intent.source_state != "open" {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task source was not opened before native facts",
-            ));
-        }
-        task_attempts::require_task_source_scope_on(&tx, runtime, &scope)?;
         let current = match super::task_attempts::require_current_task_scope_on(&tx, &scope) {
             Ok(()) => {
                 super::task_attempts::task_source_runtime_on(&tx, &scope)?.as_ref() == Some(runtime)
@@ -1088,47 +1149,18 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        if intent.source_last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
-            if intent.source_cursor == batch.cursor
-                && intent
-                    .source_last_batch_digest
-                    .as_deref()
-                    .is_some_and(|digest| digest == batch_digest.as_slice())
-            {
-                let ack = task_batch_ack(&intent, batch.cursor, refused)?;
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(Change {
-                    value: ack,
-                    events: Vec::new(),
-                });
-            }
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task batch id was reused with different content or cursor",
-            ));
-        }
-
-        if let Some(ack) = replay_task_batch(
-            &tx,
-            runtime,
-            &scope,
-            batch.cursor.as_deref(),
-            &batch.events,
-            &event_payload_digests,
-            &refused,
-        )? {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Change {
-                value: ack,
-                events: Vec::new(),
-            });
-        }
 
         let stale = !current;
-        let event_count = batch.events.len();
-        let mut committed = Vec::with_capacity(event_count);
+        let last_fact = batch
+            .events
+            .iter()
+            .rposition(|event| !core::TaskSourceBatch::is_progress_kind(&event.kind));
+        let mut committed = Vec::with_capacity(batch.events.len());
         let mut observation_events = Vec::new();
         for (index, (mut event, parent)) in batch.events.into_iter().zip(parents).enumerate() {
+            if core::TaskSourceBatch::is_progress_kind(&event.kind) {
+                continue;
+            }
             let accepted = refused.binary_search(&index).is_err();
             if accepted && stale && !is_late_task_fact(&event) {
                 continue;
@@ -1200,7 +1232,7 @@ impl Store {
             } else {
                 family_for_kind(&event.kind)?
             };
-            let cursor = (index + 1 == event_count)
+            let cursor = (Some(index) == last_fact)
                 .then_some(batch.cursor.as_deref())
                 .flatten();
             if stale

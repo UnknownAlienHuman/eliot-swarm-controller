@@ -263,6 +263,25 @@ pub struct TaskSourceBatch {
     pub cursor: Option<String>,
 }
 
+impl TaskSourceBatch {
+    /// Task runtimes report these on the live progress channel. Turn outcomes,
+    /// control receipts and accounted usage remain durable facts.
+    pub fn is_progress_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "tool.started"
+                | "tool.completed"
+                | "tool.file.edited"
+                | "tool.background_ended"
+                | "turn.model_observed"
+                | "session.usage"
+                | "hook.before_tool"
+                | "hook.after_tool"
+                | "hook.before_model"
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptRole {

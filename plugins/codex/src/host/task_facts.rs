@@ -296,7 +296,7 @@ async fn observe_task_facts(
                 "Task native fact stream has a gap",
             ));
         }
-        let observed_at = matches!(method.as_str(), "turn/completed" | "item/started")
+        let observed_at = (method == "turn/completed")
             .then(events::task_clock_now)
             .transpose()?;
         let observed_thread = params

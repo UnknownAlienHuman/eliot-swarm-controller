@@ -258,6 +258,7 @@ impl EventProcessor {
             data["effort"] = json!(effort);
         }
         self.reset_turn_model();
+        self.task_progress_scope = self.task.as_ref().map(|source| json!(source.scope()));
         if !context.is_empty() {
             data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
         }
@@ -268,18 +269,15 @@ impl EventProcessor {
                     "Muse correction has no Task event source",
                 )
             })?;
-            source
-                .retain_turn_correction(
-                    input_scope.as_ref().ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "Muse correction input has no exact Attempt scope",
-                        )
-                    })?,
-                    native_id,
-                    data,
-                    &input,
+            let scope = input_scope.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Muse correction input has no exact Attempt scope",
                 )
+            })?;
+            self.task_progress_scope = Some(json!(scope));
+            source
+                .retain_turn_correction(scope, native_id, data, &input)
                 .await?;
         } else {
             self.commit_event("turn.started", native_id, data).await?;
