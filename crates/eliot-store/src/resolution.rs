@@ -1213,11 +1213,7 @@ fn ensure_resolution_write_id(connection: &Connection, id: &str) -> Result<()> {
             "resolution write id is already used by a command",
         ));
     }
-    crate::ensure_no_digest_id(
-        connection,
-        id,
-        "resolution write id is already used by a completion digest",
-    )
+    Ok(())
 }
 
 fn stored_command_resolution(

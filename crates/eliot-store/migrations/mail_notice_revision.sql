@@ -86,13 +86,3 @@ WHEN (OLD.target IS NOT NEW.target OR OLD.generation IS NOT NEW.generation
  AND EXISTS (SELECT 1 FROM messages m WHERE m.recipient IN (OLD.target, NEW.target)
              AND m.read_at IS NULL AND m.wake = 1 AND m.sender = 'swarm')
 BEGIN UPDATE mail_notice_revision SET revision = revision + 1 WHERE singleton = 1; END;
-
-CREATE TRIGGER mail_notice_revision_digests_insert AFTER INSERT ON completion_digests
-BEGIN UPDATE mail_notice_revision SET revision = revision + 1 WHERE singleton = 1; END;
-CREATE TRIGGER mail_notice_revision_digests_delete AFTER DELETE ON completion_digests
-BEGIN UPDATE mail_notice_revision SET revision = revision + 1 WHERE singleton = 1; END;
-CREATE TRIGGER mail_notice_revision_digests_update
-AFTER UPDATE OF parent, requester, delivered_mail_id ON completion_digests
-WHEN OLD.parent IS NOT NEW.parent OR OLD.requester IS NOT NEW.requester
-  OR OLD.delivered_mail_id IS NOT NEW.delivered_mail_id
-BEGIN UPDATE mail_notice_revision SET revision = revision + 1 WHERE singleton = 1; END;

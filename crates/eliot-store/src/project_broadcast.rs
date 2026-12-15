@@ -69,9 +69,7 @@ impl Store {
             }
             admission_mode?;
             validate_id_age(&request.id, now)?;
-            if command_binding(&tx, &request.id)?.is_some()
-                || super::digest_id_bound(&tx, &request.id)?
-            {
+            if command_binding(&tx, &request.id)?.is_some() {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "project broadcast id is already used by a command",

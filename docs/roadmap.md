@@ -142,19 +142,12 @@ trigger formatting, checks, review or continuation.
       The Owner inbox shows decisions waiting over 24 hours from the existing
       projection. The age filter narrows the Owner inbox before paging.
       Windows permission guards recognize executable basenames and quoted paths.
-- [x] **Child completion wakes by default (#883).** A new `child.run`
-      returns its exact result if ready and registers the existing completion
-      wake while the child is pending. A fresh self-registered completion can
-      wake an eligible idle parent during the ordinary mail cooldown.
-      Explicit bounded waits remain available.
 - [x] **Historical deadline observations (#873).** The pre-retirement run
       recorded an OpenCode retry and learned quiet-gap thresholds. Current
       Task checks use their accepted workflow and frozen policy deadline.
-- [x] **File wake (#833).** OpenCode arms a file condition, ends its turn and
-      receives one follow-up when the file appears in its worktree.
 - [x] **Background-process wake (#879, #881, #883).** Claude Haiku started a
       60-second background command and ended its turn; Swarm woke it once with
-      exit code 7. An Agent with its own wake got no duplicate; a stopped Agent got nothing.
+      exit code 7. A stopped Agent got nothing.
 - [x] **Worktree notes and task cards (#881, #882, #883).** Claude Haiku
       received one in-turn note with the full path and corrective action for
       two edits to the same outside file. OpenCode 2.2.7 and Antigravity 1.5.14
@@ -234,7 +227,7 @@ Checked layers record delivered increments, not full crash/load qualification.
 - [x] **3. Project transfer.** Build on H1/H2/H3 to transfer authority, team and
   workspace bindings atomically, with explicit drain and unknown handling.
   Reject stale Owner and Agent launch intents, and move pending and unread
-  child wakes and cleanup with the workers while retaining the original receipts.
+  cleanup with the workers while retaining the original receipts.
 - [x] **4a. Headless chat and work organization.** Grouped projection with
   attach/detach placement and tags (schema v64). The Owner can continue a
   projectless chat in an active assignment through switch and handoff, with

@@ -223,11 +223,6 @@ impl Store {
                     "Task fact operation id is already bound to another mutation",
                 ));
             }
-            super::ensure_no_digest_id(
-                tx,
-                &request.id,
-                "Task fact operation id is bound to a completion digest",
-            )?;
             validate_id_age(&request.id, now)?;
             let mut events = Vec::new();
             if kind == TaskFactKind::Done {

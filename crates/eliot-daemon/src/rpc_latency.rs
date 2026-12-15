@@ -399,7 +399,6 @@ mod writer {
     }
         checks! {
             child_worktree_branch(agent: &str, generation: i64) -> Result<Option<String>>;
-            completion_restart_input(agent: &str, generation: i64, turn_id: &str) -> Result<Option<String>>;
             has_open_git_sources_within(worktree_path: &str) -> Result<bool>;
             inference_token_hash(client: &str, version: i64) -> Result<Option<String>>;
             render_injection(command: &Command, text: &str) -> Result<String>;
@@ -433,7 +432,6 @@ mod writer {
             cleanup_artifact_matches_registration(artifact: &ArtifactView) -> Result<bool>;
             cleanup_authorized(principal: &str, artifact: &ArtifactView) -> Result<bool>;
             cleanup_listing_snapshot(saved_snapshot: Option<i64>, include_owner_issues: bool) -> Result<(i64, Vec<CleanupInventoryIssue>)>;
-            closed_completion_parent_eligible(agent: &str, generation: i64) -> Result<bool>;
             command_still_stuck(subject: &str, reason: &str, now: i64) -> Result<bool>;
             current_workflow_policy() -> Result<AcceptedWorkflowPolicy>;
             due_task_infra_probe(task: &str, now: i64) -> Result<Option<TaskInfraProbe>>;
@@ -448,7 +446,6 @@ mod writer {
             get_agent_owner_rules_delivery(id: &str) -> Result<Option<OwnerRulesDeliveryView>>;
             get_agent_token(agent: &str, generation: i64) -> Result<Option<String>>;
             get_command(id: &str) -> Result<Option<Command>>;
-            get_completion_digest(id: &str) -> Result<Option<DigestRow>>;
             get_linked_send(parent: &str) -> Result<Option<Command>>;
             get_project_registration(principal: &str, id: &str) -> Result<Option<eliot_core::api::ProjectRegistrationView>>;
             get_session_usage(agent: &str, generation: i64) -> Result<Option<SessionUsage>>;
@@ -818,9 +815,6 @@ mod writer {
             adopt_external_task(principal: &str, request: &TaskAdoptRequest, claim: &TaskClaimInput, accepted_project: &ProjectRegistrationView, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskAdoptResponse>>;
             advance_context_notes_cursor(seq: i64) -> Result<()>;
             advance_task_infra_retry(task: &str, now: i64) -> Result<Vec<Event>>;
-            agent_wake_finish(id: &str, generation: i64, command_id: Option<&str>, state: &str, now: i64) -> Result<bool>;
-            agent_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str) -> Result<bool>;
-            agent_wake_mark_unknown(id: &str, generation: i64, command_id: Option<&str>, now: i64) -> Result<bool>;
             apply_drained_task_plan(task_id: &str, now: i64) -> Result<Vec<Event>>;
             apply_task_config(scope: &CommandScope, request: &eliot_core::api::CommandSubmitRequest, qualified_effort: &str, now: i64) -> Result<Change<eliot_core::api::CommandSubmitResponse>>;
             attach_chats(principal: &str, request: &ChatAttachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
@@ -858,7 +852,6 @@ mod writer {
             create_task_from_launch(launch: &SubmitCommand, definition: TaskDefinition, expected_revisions: (i64, i64), binding: Option<TaskLaunchBinding>, check_binding: Option<TaskLaunchCheckBinding>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             create_task_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             detach_chats(principal: &str, request: &ChatDetachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
-            digest_register(principal: &str, request: &SwarmDigestRequest, hidden: &[bool], now: i64) -> Result<DigestRegistered>;
             dispatch(id: &str, now: i64) -> Result<Change<Command>>;
             dispatch_stop_interrupt(stop_id: &str, now: i64) -> Result<Change<Command>>;
             dispatch_with_native_store_binding(id: &str, now: i64, expected_agent: &Agent, binding: &eliot_core::ProfileStoreResult) -> Result<Change<Command>>;
@@ -882,7 +875,6 @@ mod writer {
             inference_text(client: &str, version: i64, request: &InferenceTextRequest, route: &Value, now: i64) -> Result<(InferenceReceipt, bool)>;
             launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectAssignmentResult>>;
             mail_send_as_swarm(request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
-            mail_send_digest_delivery(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             mail_send_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;
             mark_lost_with_exit(agent: &str, generation: i64, now: i64, reason: &str, evidence: &AgentLossEvidence) -> Result<Vec<Event>>;
@@ -1054,7 +1046,7 @@ mod writer {
             settle_settings_history(revision: i64, status: SettingsHistoryStatus) -> ();
             upsert_project_registration(principal: &str, input: &ProjectRegistrationInput;) -> Change<ProjectRegistrationView>;
             inference_retirement_complete(client: &str, id: &str) -> ();
-            ensure_wake_indexes() -> ();
+            ensure_background_wake_indexes() -> ();
             #[cfg(windows)]
             commit_failed_generation_job_exit(snapshot: &FailedGenerationExitSnapshot;) -> Vec<Event>;
             resolve_failed_custody(request: &FailedCustodyResolveRequest, observed: &FailedGenerationExitSnapshot;) -> Change<FailedCustodyResolveResponse>;
@@ -1077,13 +1069,6 @@ mod writer {
             admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Change<bool>;
             admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute];) -> Vec<Event>;
             advance_work_truth_cursor(event: &Event, skip: Option<&str>;) -> Vec<Event>;
-            agent_wake_arm(principal: &str, request: &AgentWakeRequest;) -> AgentWakeResponse;
-            agent_wake_delivery_pre_admission_failure(id: &str, generation: i64, now: i64, failure_reason: &str) -> bool;
-            agent_wake_expire(id: &str, generation: i64, now: i64) -> bool;
-            agent_wake_mark_stale(id: &str, generation: i64, now: i64) -> bool;
-            agent_wake_mark_unknown(id: &str, generation: i64, command_id: Option<&str>, now: i64) -> bool;
-            agent_wake_prune(now: i64, limit: usize) -> usize;
-            agent_wake_satisfy(id: &str, generation: i64, fact: &str, now: i64, allow_equal_seconds_deadline: bool) -> bool;
             apply_agent_config(command_id: &str;) -> AgentConfig;
             apply_agent_config_native(command_id: &str; native_model: Option<String>, native_effort: Option<String>) -> AgentConfig;
             apply_unknown_native_configure(proof: &ConfigureReadback;) -> eliot_store::AgentConfig;

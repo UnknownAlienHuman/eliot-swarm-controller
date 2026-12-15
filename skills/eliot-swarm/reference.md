@@ -8,10 +8,10 @@ readback. Add `--metadata` to result when you need the current Agent metadata.
 ## Call shapes
 
 Pass only documented fields. Supply `id` to `agent.get`, `to` (canonical
-`a<number>` ids) and `text` to `mail.send`, and `text` to launch with `child.run`.
+`a<number>` ids) and `text` to `mail.send`.
 Local MCP can mint an omitted mutation `id`, but retain your own ID before sending
 when you need recovery after a wholly lost reply. Remote mutations require it.
-A `child.run` continuation passes that `id` with `wait_ms`. Use `swarm_search` to
+Use `swarm_search` to
 inspect the full argument schema before guessing a field. A caller-supplied
 mutation id is forwarded unchanged and echoed in success or structured error
 results. After an uncertain mutation, read back with that same id before
@@ -19,24 +19,17 @@ deciding whether another action is necessary.
 
 ## Delegation
 
-`child.run` is available to ordinary Agents. It inherits the caller's profile and
-creates a separate managed worktree from the parent's local branch. The initial
-request is `{id, text, sources?, profile?, worktree?, base?, wait_ms?}`.
-Omit `worktree` or pass `""` for a generated branch; a name requests that managed
-branch. An explicit `base` requires `worktree` and must be reachable from the
-parent's current branch tip. It returns immediately by default and
-wakes the parent with the pending result. Supply a positive `wait_ms` to wait now.
-A returned id reads the same child's result with `{id, wait_ms?}`.
+An ordinary Agent can submit a `launch` through `command.submit` and inspect its
+linked commands with `command.children`. To wait for work, pass the input command
+ID to `swarm.wait`, for example `{"commands":["<command-id>"],"mode":"all","wait_ms":30000}`.
+A wait observes the same command or exact turn each time. Check `status`,
+`final_text` and available `facts`. If the text is truncated, use `agent.result`
+with the exact Agent, generation and turn.
 
-With a pending completion wake, continue your work or finish the turn so Swarm
-can deliver the result. Read `status`, `final_text` and available `facts`.
-Use `agent.result` with the exact Agent, generation and turn if the text is truncated.
-
-Use `swarm.wait` for a bounded wait on exact, already known child commands or turns. Use `agent.patch_digest` to review an Agent's changes and `usage.summary` for bounded usage totals.
+Use `agent.patch_digest` to review an Agent's changes and `usage.summary` for bounded usage totals.
 
 Task Attempts use their Task methods. An aggregate manager submits `task.plan`
-and the controller creates child Tasks. `child.run` is not available to that
-principal; a second Agent launch loop is not needed.
+and the controller creates child Tasks.
 
 ## Mail
 

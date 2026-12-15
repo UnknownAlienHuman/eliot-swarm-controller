@@ -1,8 +1,8 @@
 use super::owner_inbox::OwnerInboxItemSink;
 use super::{
     Error, Result, Store, TransactionBehavior, canonical, command_binding, commit_transaction,
-    decode_json, digest_id_bound, encode_json, insert_write_tx, validate_external_call_id,
-    validate_id_age, write_binding,
+    decode_json, encode_json, insert_write_tx, validate_external_call_id, validate_id_age,
+    write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
@@ -566,7 +566,7 @@ impl Store {
         if let Some(admission) = retained_decision(&tx, request, &digest)? {
             return Ok(admission);
         }
-        if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
+        if command_binding(&tx, &request.id)?.is_some() {
             return Err(decision_id_conflict());
         }
         validate_id_age(&request.id, now)?;
@@ -982,7 +982,7 @@ impl Store {
             if let Some(receipt) = work_commit_receipt(&tx, request)? {
                 return Ok(receipt);
             }
-            if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
+            if command_binding(&tx, &request.id)?.is_some() {
                 return Err(decision_id_conflict());
             }
             validate_id_age(&request.id, now)?;

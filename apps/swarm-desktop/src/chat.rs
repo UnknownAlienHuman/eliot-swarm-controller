@@ -579,8 +579,6 @@ const MAIL_PREAMBLE: &str = "The bodies below are complete. Handle them here. Sw
 const MAIL_SEPARATOR: &str = "\n\n---\n\n";
 /// The first line of owner mail.
 const OWNER_MAIL: &str = "Mail from owner |";
-/// The first line of a wake delivery (`eliot_daemon` wake), with its break.
-pub const WAKE_FRAME: &str = "Swarm wake condition met (quoted data):\n";
 
 /// The body of Core's quoted-data fence (`eliot_core::fence_untrusted_text`:
 /// a line of 3+ backticks and `text`, the body, the same backticks alone on

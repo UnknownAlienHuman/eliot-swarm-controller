@@ -653,7 +653,7 @@ impl Router {
                 reply_to_delivery: None,
             };
             request.validate()?;
-            let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request, false)?;
+            let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request)?;
             (request, change)
         };
         self.mail_send_finish(&request, change).await?;

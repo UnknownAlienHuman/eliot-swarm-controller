@@ -926,15 +926,6 @@ fn commit_transfer(
         workspace::transfer_workspace_custody(tx, path, from, to, now, &mut events)?;
     }
     write_next_assignment(tx, &value.assignment, Some((to_num, to.generation)), None)?;
-    digests::follow_project_transfer(
-        tx,
-        from,
-        to,
-        &moved.value.moved,
-        mail_limits,
-        now,
-        &mut events,
-    )?;
     child_cleanup::follow_project_transfer(
         tx,
         from,

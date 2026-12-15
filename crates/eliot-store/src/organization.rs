@@ -896,7 +896,7 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        if write_exists(&self.connection, id)? || digest_id_bound(&self.connection, id)? {
+        if write_exists(&self.connection, id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "organization operation id is already in use",

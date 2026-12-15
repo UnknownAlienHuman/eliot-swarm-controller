@@ -59,10 +59,6 @@ pub use coordination::{
     GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAdmission, VarSetAudit,
     VarSetGroupOutcome,
 };
-pub use digests::{
-    DigestRegisterOutcome, DigestRegistered, DigestRow, DigestTurn, PendingDigestRows,
-    SkippedDigestRow, child_run_digest_id,
-};
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
@@ -127,7 +123,6 @@ mod context;
 mod coordination;
 pub use coordination::MAX_VAR_WRITE_GROUP;
 
-mod digests;
 mod dispatch;
 pub use dispatch::{GroupedUserEventOutcome, HARNESS_UPGRADE_PRINCIPAL, MAX_DISPATCH_GROUP};
 mod event_coverage;
@@ -220,11 +215,9 @@ pub use tasks::{
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};
+mod background_wakes;
 mod turn_recovery;
 pub(crate) mod usage;
-mod wakes;
-pub use wakes::{AgentWakeRecord, AgentWakeTurnReadiness, agent_wake_delivery_args};
-mod background_wakes;
 pub use background_wakes::{
     BackgroundWakeArmContext, BackgroundWakeArmInput, BackgroundWakeRecord,
     BackgroundWakeToolWindow,

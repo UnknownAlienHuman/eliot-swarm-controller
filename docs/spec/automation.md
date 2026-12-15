@@ -830,10 +830,9 @@ adapter's task and wake-scope facts to determine whether a survivor can arm when
 `tool.background_ended` commits. Swarm retains one `waiting`
 row in `background_process_wakes`. Nothing arms when the turn ended with a stop or
 interrupt, when it ran no native tool (including a turn started by a wake), or
-when the Agent has an open or same-turn
-[self-wake](coordination.md#agent-self-wake-833-item-3). It also does not arm when an
-automatic wake is open for the generation or already ran for that turn, or the
-process already had one in the generation. A lagging or replayed completion arms
+when the Agent has an automatic wake open for the generation. A previous wake
+for that turn or for that process in this generation also prevents another wake.
+A lagging or replayed completion arms
 only while the Agent has no active turn (or that same turn) and no newer turn has
 started. An Agent declares a long-lived server with `emit` topic
 `background.server` and data `pid` or `command`. A matching process and its shell
@@ -862,9 +861,9 @@ Redaction of the command and tail masks known Swarm secrets literally plus commo
 PASSWORD or API_KEY. Other secret forms in a command line or output can remain. After `daemon.background_wake_max_wait_secs`
 (default 1,800, at most 86,400) the note says the process is still running. An
 unknown observation, a stop, a generation change or a terminal Agent retires the
-wake without delivery. Delivery follows the self-wake rules: bounded pre-admission
-retries, a delivery command id checked before any retry, and no replay of a
-retained unknown.
+wake without delivery. Delivery uses its reserved command id, bounded
+pre-admission retries and readback before retry; a retained unknown is never
+replayed.
 
 `swarm show` prints the pending automatic wake (`pending_background_wake` in
 `agent.get`). The `swarm autonomy` Swarm fact notes row counts settled automatic

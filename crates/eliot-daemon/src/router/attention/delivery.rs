@@ -389,12 +389,8 @@ async fn send_child_notice(
         };
         request.validate()?;
         // Admit under the same guard that proved the recipient and its child turns.
-        let change = router.mail_send_locked(
-            &mut store,
-            eliot_core::api::SWARM_MAIL_SENDER,
-            &request,
-            false,
-        )?;
+        let change =
+            router.mail_send_locked(&mut store, eliot_core::api::SWARM_MAIL_SENDER, &request)?;
         Ok((request, change))
     };
     match delivery {

@@ -177,7 +177,6 @@ impl<'a> TaskAdmission<'a> {
                 "Task operation id is already bound to another mutation",
             ));
         }
-        ensure_no_digest_id(tx, id, "Task operation id is bound to a completion digest")?;
         let trigger = if let Some(trigger) = trigger {
             Some((trigger, trigger.require_current_tx(tx, id)?))
         } else {

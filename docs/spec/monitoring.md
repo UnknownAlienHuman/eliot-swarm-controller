@@ -211,7 +211,7 @@ servers, or Swarm or configured MCP servers. A configured MCP server matches by 
 program and arguments, never by a generic launcher name such as `npx` or `node`.
 When a candidate's ancestor also qualifies, the ancestor wins. On Windows Swarm opens a query handle to the armed
 identity and keeps it only once the wake commits, so the exact exit code survives the harness closing
-its own handle. A refused or failed arm, a self-wake and every retirement close
+its own handle. A refused or failed arm and every retirement close
 it. Without a handle (after a restart or a failed open), each check probes the
 exact PID and creation FILETIME directly and reopens the handle while the process
 runs, so exit detection does not depend on the monitor target. An exit observed
@@ -1433,7 +1433,7 @@ page shows no line.
 ## Views
 
 The daemon supervises the Task controller, Task publication, retention,
-process monitoring, Git, attention, mail reoffer and completion digest workers.
+process monitoring, Git, attention and mail reoffer workers.
 Each worker restarts independently after an unexpected failure. Retry delays
 increase from 250 ms to at most 30 s. `swarm status` exposes worker health,
 the last redacted failure cause and the number of scheduled restart attempts.
@@ -1614,8 +1614,7 @@ log lines and resets on daemon restart.
 
 Intentional waits stay outside both the method windows and the slowest-call
 list. This includes `swarm.wait`, `events.subscribe`, `inject.wait`, and
-`mail.inbox` with a positive wait and `child.run` with a positive effective
-wait, including continuations that use the default. Ordinary `events.read`
+`mail.inbox` with a positive wait. Ordinary `events.read`
 and `events.bounds` remain measured.
 
 ## Swarm autonomy
@@ -1672,16 +1671,11 @@ mail. The note identifies the command and reason and points to command
 inspection and the Owner inbox. A retained delivery suppresses another note
 for that command and reason. Existing mail presentation and wake rules apply.
 
-`daemon.status` and `owner.inbox` project current Store facts on read. Parked is
-separate from Moving and Long: only a current idle or waiting Agent with an
-unexpired `agent_wakes` row bound to its exact generation and turn is Parked.
-An idle Agent's bound turn must be completed; a waiting Agent's exact active
-turn must still be running with its owned native source or process observed.
-Seconds wakes are Parked only until their retained due time; other self-wakes
-remain Parked until they settle or expire. A pending Owner request remains
-Asked ahead of wake evidence. Unbound timers, stale or expired wakes, and a
-waiting turn without an active wake keep their existing Moving/Long/Stuck
-classification.
+`daemon.status` and `owner.inbox` project current Store facts on read. A
+pending Owner request remains Asked ahead of execution-state evidence. Parked
+Task Attempts remain distinct from Agent liveness classifications; idle,
+waiting, stale and expired Agent observations retain their existing
+Moving/Long/Stuck classification.
 
 Stuck inbox rows keep `recommended` absent when Store facts do not prove a safe
 correction; available inspection choices remain executable. A stuck managed

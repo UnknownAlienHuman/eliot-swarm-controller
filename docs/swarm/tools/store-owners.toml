@@ -37,7 +37,7 @@ legacy_writers = []
 callers = [
     "src/monitor.rs",
     "src/router.rs",
-    "src/router/child_run.rs",
+    "src/router/wait.rs",
     "src/router/patch_digest.rs",
 ]
 
@@ -58,12 +58,6 @@ name = "agent_successors"
 owner = "src/switch.rs"
 legacy_writers = []
 callers = ["src/router/switch.rs"]
-
-[[table]]
-name = "agent_wakes"
-owner = "src/wakes.rs"
-legacy_writers = []
-callers = ["src/router/wake.rs"]
 
 [[table]]
 name = "agents"
@@ -89,7 +83,7 @@ callers = [
     "src/router/auth_login.rs",
     "src/router/background_wake.rs",
     "src/router/catalog.rs",
-    "src/router/child_run.rs",
+    "src/router/wait.rs",
     "src/router/cleanup/apply.rs",
     "src/router/cleanup/automatic.rs",
     "src/router/cleanup/child_completion.rs",
@@ -121,7 +115,6 @@ callers = [
     "src/router/task_card.rs",
     "src/router/turn_preview.rs",
     "src/router/update_health.rs",
-    "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/update_backup.rs",
     "src/workspaces.rs",
@@ -187,7 +180,7 @@ callers = ["src/router/work_truth.rs"]
 name = "background_process_wakes"
 owner = "src/background_wakes.rs"
 legacy_writers = []
-callers = ["src/router.rs", "src/router/background_wake.rs"]
+callers = ["src/router.rs", "src/router/background_wake.rs", "src/router/wake.rs"]
 
 [[table]]
 name = "broken_native_sessions"
@@ -229,7 +222,7 @@ callers = ["src/router/cleanup/delete.rs"]
 name = "claims"
 owner = "src/attribution.rs"
 legacy_writers = []
-callers = ["src/router/attribution.rs", "src/router/child_run.rs", "src/router/patch_digest.rs"]
+callers = ["src/router/attribution.rs", "src/router/wait.rs", "src/router/patch_digest.rs"]
 
 [[table]]
 name = "cleanup_plans"
@@ -261,7 +254,7 @@ callers = [
     "src/router/attention/steps.rs",
     "src/router/attribution.rs",
     "src/router/background_wake.rs",
-    "src/router/child_run.rs",
+    "src/router/wait.rs",
     "src/router/cleanup/automatic.rs",
     "src/router/cleanup/worktrees.rs",
     "src/router/command.rs",
@@ -277,16 +270,9 @@ callers = [
     "src/router/resolution.rs",
     "src/router/status.rs",
     "src/router/task_card.rs",
-    "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/workspaces.rs",
 ]
-
-[[table]]
-name = "completion_digests"
-owner = "src/digests.rs"
-legacy_writers = []
-callers = ["src/router/child_run.rs", "src/router/digests.rs"]
 
 [[table]]
 name = "context_noted_paths"
@@ -347,7 +333,6 @@ callers = [
     "src/router/launch_refusal.rs",
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
-    "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/update_backup.rs",
     "src/workspaces.rs",
@@ -386,7 +371,7 @@ callers = [
 name = "git_committed_oids"
 owner = "src/git.rs"
 legacy_writers = []
-callers = ["src/monitor.rs", "src/router/child_run.rs"]
+callers = ["src/monitor.rs", "src/router/wait.rs"]
 
 [[table]]
 name = "git_integration_custody"
@@ -435,7 +420,7 @@ name = "goal_markers"
 owner = "src/agent_lifecycle.rs"
 legacy_writers = []
 callers = [
-    "src/router/child_run.rs",
+    "src/router/wait.rs",
     "src/router/command.rs",
     "src/router/diagnose.rs",
     "src/router/goals.rs",
@@ -450,7 +435,7 @@ name = "goals"
 owner = "src/agent_lifecycle.rs"
 legacy_writers = []
 callers = [
-    "src/router/child_run.rs",
+    "src/router/wait.rs",
     "src/router/command.rs",
     "src/router/diagnose.rs",
     "src/router/goals.rs",
@@ -874,7 +859,7 @@ callers = [
     "src/plugin_host/host/source_intake.rs",
     "src/router.rs",
     "src/router/attention/observe.rs",
-    "src/router/child_run.rs",
+    "src/router/wait.rs",
     "src/router/command.rs",
     "src/router/command_verbs.rs",
     "src/router/context_notes.rs",
@@ -930,7 +915,6 @@ callers = [
     "src/router/patch_digest.rs",
     "src/router/patch_digest/diff_text.rs",
     "src/router/resolution.rs",
-    "src/router/wake.rs",
     "src/stand_cleanup.rs",
     "src/workspaces.rs",
 ]
@@ -962,7 +946,6 @@ callers = [
     "src/router/coordination.rs",
     "src/router/launch_refusal.rs",
     "src/router/owner_inbox_bulk.rs",
-    "src/router/wake.rs",
     "src/scripts.rs",
     "src/workspaces.rs",
 ]

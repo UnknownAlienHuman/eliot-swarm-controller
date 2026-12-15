@@ -1152,7 +1152,6 @@ fn delete_tree_tx(
     delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     delete_db!(agent_edits::delete_agent_tree_edits_tx(tx));
     delete_db!(workspace::delete_agent_tree_workspaces_tx(tx));
-    delete_db!(wakes::delete_agent_tree_wakes_tx(tx));
     delete_db!(background_wakes::delete_agent_tree_background_wakes_tx(tx));
     delete_db!(delete_agent_tree_turns(tx));
     delete_db!(native_events::delete_agent_tree_pending_requests_tx(tx));
@@ -1169,7 +1168,6 @@ fn delete_tree_tx(
     delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
     delete_db!(coordination::delete_agent_tree_notices(tx));
     delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
-    delete_db!(digests::delete_agent_tree_digests_tx(tx));
     cleanup::delete_agent_tree_artifacts_tx(tx, now)?;
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
     if !retention::restore_needs_refs(tx)? {

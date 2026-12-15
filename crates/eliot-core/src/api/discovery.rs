@@ -560,7 +560,6 @@ impl Method {
     pub fn is_launch(&self, params: &Value) -> bool {
         match self.handler {
             MethodHandler::LaunchEnqueue | MethodHandler::ProjectAssignmentLaunch => true,
-            MethodHandler::ChildRun => params.get("text").is_some(),
             MethodHandler::CommandSubmit => params["verb"] == "launch",
             _ => false,
         }
@@ -573,8 +572,6 @@ impl Method {
             | MethodHandler::EventsSubscribe
             | MethodHandler::InjectWait
             | MethodHandler::TurnPreviewWatch => true,
-            MethodHandler::ChildRun => super::ChildRunRequest::deserialize(params)
-                .is_ok_and(|request| request.effective_wait_ms() > 0),
             MethodHandler::MailInbox => params["wait_ms"].as_u64().is_some_and(|wait| wait > 0),
             _ => false,
         }
@@ -978,18 +975,9 @@ macro_rules! swarm_methods {
             EventsSubscribe: "events.subscribe", $crate::api::EventsSubscribeRequest => $crate::api::EventsSubscribeResponse,
                 false, [Owner, Agent], false, 65, direct events_subscribe(request, principal),
                 checked, "Long-poll a bounded event page, at most 30 seconds.", {"after":0,"limit":20,"wait_ms":1000};
-            ChildRun: "child.run", $crate::api::ChildRunRequest => $crate::api::ChildRunResponse,
-                true, [Agent], false, 30, direct child_run(request, principal),
-                "Launch one child with its first input. A new call returns immediately by default and sends a durable completion wake when the result is pending. Set wait_ms to wait for the result now.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Review the requested source and summarize the result."};
-            AgentWake: "agent.wake", $crate::api::AgentWakeRequest => $crate::api::AgentWakeResponse,
-                true, [Agent], false, 30, direct agent_wake(request, principal),
-                checked, "Arm one wake for your own active turn and return immediately. Use file_appears for a completion file in your managed worktree or process_exit for an exact owned process. After the turn settles, Swarm sends one completion fact.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"file_appears","path":"out/build.done"},"timeout_secs":7200};
             SwarmWait: "swarm.wait", $crate::api::SwarmWaitRequest => $crate::api::SwarmWaitResponse,
                 false, [Owner, Agent], false, 30, direct swarm_wait(request, principal),
                 "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000};
-            SwarmDigest: "swarm.digest", $crate::api::SwarmDigestRequest => $crate::api::SwarmDigestResponse,
-                true, [Owner, Agent], false, 30, direct swarm_digest(request, principal),
-                "Register a durable completion digest with the standard mail wake.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":"a1","mode":"all","commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[]};
             SwarmReparent: "swarm.reparent", $crate::api::ReparentRequest => $crate::api::ReparentResponse,
                 true, [Owner], false, 30, direct swarm_reparent(request, principal),
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};

@@ -17,10 +17,10 @@ use eliot_core::{
     GitSnapshot, ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState,
     Result, SessionUsage, SourceGap, WorkspacePhase, WorkspacePreparation,
     api::{
-        ChildRunLineCounts, FilesystemInvalidationState, FilesystemInvalidationView,
-        GitObservation, GitView, LivenessBasis, LivenessView, MonitoringSourceState,
-        ObservationData, ObservationView, ProcessStatsView, SourceState, StatsCoverage,
-        WorkspaceObservation, WorkspaceView,
+        FilesystemInvalidationState, FilesystemInvalidationView, GitObservation, GitView,
+        LivenessBasis, LivenessView, MonitoringSourceState, ObservationData, ObservationView,
+        ProcessStatsView, SourceState, StatsCoverage, WaitLineCounts, WorkspaceObservation,
+        WorkspaceView,
     },
 };
 use eliot_plugin::{
@@ -157,7 +157,7 @@ mod patch_reads;
 mod wakes;
 
 struct State {
-    wakes: Arc<wakes::WakeHints>,
+    wakes: wakes::WakeHints,
     store: crate::rpc_latency::StoreHandle,
     projection_readers: Arc<eliot_store::ProjectionReaders>,
     bus: Bus,
@@ -371,7 +371,7 @@ impl Monitoring {
     ) -> Self {
         Self {
             inner: Arc::new(State {
-                wakes: Arc::default(),
+                wakes: wakes::WakeHints::default(),
                 store,
                 projection_readers,
                 bus,
@@ -1320,7 +1320,7 @@ impl Monitoring {
                 if !work.available {
                     return None;
                 }
-                Some(ChildRunLineCounts {
+                Some(WaitLineCounts {
                     files_changed: work.files_changed?,
                     insertions: work.insertions?,
                     deletions: work.deletions?,
@@ -1762,17 +1762,12 @@ impl Monitoring {
         if let Some(sender) = registration {
             let workspace = workspace.to_owned();
             let common_dir = common_dir.map(str::to_owned);
-            // The backend retains only the hint sink, never its own monitor.
-            let wakes = Arc::clone(&self.inner.wakes);
             // Registration may block in recursive filesystem I/O. Its detached
             // thread never holds Tokio shutdown, Store, cache, or watcher locks.
             if std::thread::Builder::new()
                 .name("eliot-fs-watch".to_owned())
                 .spawn(move || {
-                    let path = workspace.clone();
-                    let watcher = watch_checkout(&workspace, common_dir.as_deref(), move || {
-                        wakes.workspace_changed(&path);
-                    });
+                    let watcher = watch_checkout(&workspace, common_dir.as_deref());
                     let _ = sender.send(watcher);
                 })
                 .is_err()
@@ -1813,9 +1808,6 @@ impl Monitoring {
                 group.common_dir.as_deref(),
                 live_workspaces.contains(&workspace),
             );
-            if dirty {
-                self.inner.wakes.workspace_changed(&workspace);
-            }
             let (due, earliest, quiet, history_cursor) = {
                 let mut cache = target.cache.lock_recover();
                 let earliest = cache.last_attempt.map(|at| at + SAMPLE_INTERVAL);
@@ -1855,11 +1847,6 @@ impl Monitoring {
                 || (!final_flush && earliest.is_some_and(|earliest| Instant::now() < earliest))
             {
                 continue;
-            }
-            // Reuse the monitor's fallback observation when native coverage
-            // is unavailable. The wake worker never schedules file polling.
-            if !healthy && !dirty {
-                self.inner.wakes.workspace_changed(&workspace);
             }
             if final_flush && let Some(earliest) = earliest {
                 // A final read may bypass error backoff, but never the minimum probe interval.

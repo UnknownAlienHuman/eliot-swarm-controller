@@ -1242,10 +1242,9 @@ its own effect link for readback after batch expiry.
 A deleted receipt advances the expiry fence in the same transaction. Cleanup
 must never make an accepted ID look new or replay an external effect.
 
-The sweep prunes delivered completion digests seven days after `delivered_at`
-and acknowledged mail seven days after `read_at`, oldest first in both cases.
-Pending digests, unread mail, inline acknowledgement evidence, and open owner
-waits stay available. A removed delivery admitted with a skew-bounded write ID
+The sweep prunes acknowledged mail seven days after `read_at`, oldest first.
+Unread mail, inline acknowledgement evidence, and open owner waits stay
+available. A removed delivery admitted with a skew-bounded write ID
 reads `history_gap` on its mailbox. A repeated acknowledgement succeeds as
 already acknowledged.
 

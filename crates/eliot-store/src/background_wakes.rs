@@ -2,8 +2,8 @@
 
 use super::{
     Error, Result, Store, agent_has_active_stop_tx, command_binding, commit_transaction,
-    digest_id_bound, format_agent_id, load_agent_by_num, load_turn, parse_agent_id,
-    process_record_from_row, validate_limit, write_binding,
+    format_agent_id, load_agent_by_num, load_turn, parse_agent_id, process_record_from_row,
+    validate_limit, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
@@ -533,7 +533,8 @@ impl Store {
         .transpose()
     }
 
-    pub(crate) fn ensure_background_wake_indexes(&self) -> Result<()> {
+    pub fn ensure_background_wake_indexes(&self) -> Result<()> {
+        self.ensure_writer_healthy()?;
         self.connection
             .execute_batch(
                 "CREATE INDEX IF NOT EXISTS background_wakes_retry
@@ -542,6 +543,40 @@ impl Store {
                  ON background_process_wakes(expires_at) WHERE state='waiting';",
             )
             .map_err(sql_error!())
+    }
+
+    pub fn background_wake_process(
+        &self,
+        agent: &str,
+        generation: i64,
+        identity: &ProcessIdentity,
+    ) -> Result<Option<ProcessRecord>> {
+        if generation <= 0 {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "process generation is invalid",
+            ));
+        }
+        let start_time = i64::try_from(identity.start_time)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "process start time is out of range"))?;
+        let direct_owner = format!("agent:{agent}#{generation}");
+        let workspace_owner = format!("workspace:{agent}#{generation}");
+        let boot = (!cfg!(windows)).then_some(identity.host_boot_id.as_str());
+        let process = self.connection.query_row(
+            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
+             FROM processes WHERE owner IN (?1, ?2) AND pid = ?3 AND start_time = ?4
+               AND (?5 IS NULL OR host_boot_id = ?5)
+             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
+            params![
+                direct_owner,
+                workspace_owner,
+                identity.pid,
+                start_time,
+                boot
+            ],
+            process_record_from_row,
+        );
+        process.optional().map_err(sql_error!())
     }
 
     pub fn next_background_wake(&self, now: i64) -> Result<Option<i64>> {
@@ -795,28 +830,6 @@ impl Store {
     }
 }
 
-pub(super) struct WaitingBackgroundWakeCancellation {
-    pub(super) agent: i64,
-    pub(super) generation: i64,
-    pub(super) settled_at: i64,
-}
-
-pub(super) fn cancel_waiting_background_wake_tx(
-    tx: &Transaction<'_>,
-    cancellation: WaitingBackgroundWakeCancellation,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE background_process_wakes
-             SET state = 'cancelled', settled_at = ?1
-             WHERE agent = ?2 AND generation = ?3 AND state = 'waiting'",
-        params![
-            cancellation.settled_at,
-            cancellation.agent,
-            cancellation.generation
-        ],
-    )
-}
-
 pub(super) fn delete_agent_tree_background_wakes_tx(
     tx: &Transaction<'_>,
 ) -> rusqlite::Result<usize> {
@@ -838,15 +851,12 @@ pub(super) fn mark_inject_delivery_pending_tx(
     )
 }
 
-pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Result<String> {
+fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Result<String> {
     for _ in 0..8 {
         let id = Ulid::generate().to_string();
         let reserved_wake_id: bool = tx
             .query_row(
                 "SELECT EXISTS(
-                     SELECT 1 FROM agent_wakes
-                     WHERE id = ?1 OR delivery_command_id = ?1
-                 ) OR EXISTS(
                      SELECT 1 FROM background_process_wakes
                      WHERE id = ?1 OR delivery_command_id = ?1
                  )",
@@ -857,7 +867,6 @@ pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Res
         if id != wake_id
             && command_binding(tx, &id)?.is_none()
             && write_binding(tx, &id)?.is_none()
-            && !digest_id_bound(tx, &id)?
             && !reserved_wake_id
         {
             return Ok(id);
@@ -959,21 +968,6 @@ fn background_wake_arm_eligible_tx(
         )
         .map_err(sql_error!())?;
     if interrupted {
-        return Ok(false);
-    }
-    let manual_wake_open: bool = connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM agent_wakes
-                 WHERE agent = ?1 AND generation = ?2
-                   AND (state IN ('waiting', 'satisfied', 'delivery_pending')
-                        OR (turn_id = ?3 AND state <> 'stale'))
-             )",
-            params![agent_num, generation, turn_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if manual_wake_open {
         return Ok(false);
     }
     let auto_wake_open: bool = connection

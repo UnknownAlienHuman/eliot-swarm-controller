@@ -14,11 +14,11 @@
 
 use super::{
     Change, DaemonEventInput, Error, MAX_EVENT_BYTES, OwnerProcess, Result, Store, canonical,
-    command_binding, commit_transaction, decode_json, digest_id_bound, encode_json,
-    enforce_page_bytes, has_pending_send_input, has_unknown_gate, history_expired,
-    insert_daemon_event_for_command, insert_daemon_event_input, insert_write_receipt_tx,
-    load_agent_by_num, load_command_record, owner_submission_event_tx, validate_external_call_id,
-    validate_limit, validate_mutation_admission, validate_ulid, write_binding,
+    command_binding, commit_transaction, decode_json, encode_json, enforce_page_bytes,
+    has_pending_send_input, has_unknown_gate, history_expired, insert_daemon_event_for_command,
+    insert_daemon_event_input, insert_write_receipt_tx, load_agent_by_num, load_command_record,
+    owner_submission_event_tx, validate_external_call_id, validate_limit,
+    validate_mutation_admission, validate_ulid, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -29,7 +29,7 @@ use eliot_core::{
         MailLimits, MailMode, MailReadRequest, MailSendRequest, MailSendResponse,
         SWARM_MAIL_SENDER, VarDefinitionArgs, VarGetRequest, VarGetResponse, VarListCursor,
         VarListEntry, VarListRequest, VarListResponse, VarScope, VarSetRequest, VarSetResponse,
-        digest_thread, parse_var_scope,
+        parse_var_scope,
     },
     fence_untrusted_text, parse_agent_id,
 };
@@ -508,31 +508,6 @@ pub(super) fn close_retired_workspace_resume_waits_tx(
     Ok(())
 }
 
-macro_rules! self_completion_mail {
-    () => {
-        "m.sender = 'swarm' AND EXISTS (
-            SELECT 1 FROM completion_digests d
-            WHERE COALESCE(d.transferred_mail_id, d.delivered_mail_id) = m.delivery_id AND d.parent = m.recipient
-              AND (d.requester = ('agent:a' || m.recipient || ':' || m.recipient_generation)
-                   OR EXISTS (SELECT 1 FROM agents child
-                      WHERE child.id = d.transferred_child AND child.parent = d.parent))
-        )"
-    };
-}
-
-/// An untouched result can bypass cooldown once. The claim advances the
-/// notice time even if submit refuses before native dispatch.
-/// Uses outer Agent and notice aliases `a` and `mn`.
-const FRESH_COMPLETION_WAKE_SQL: &str = concat!(
-    "EXISTS (SELECT 1 FROM messages m
-    WHERE m.recipient = a.id AND m.recipient_generation = a.generation
-      AND m.wake = 1 AND m.read_at IS NULL
-      AND m.presented_at IS NULL AND m.presentation_command IS NULL
-      AND m.inline_wake_retries = 0 AND m.admitted_at > mn.last_notice_at
-      AND ",
-    self_completion_mail!(),
-    ")"
-);
 /// Bound lock hold time and rollback work when concurrent writes share a commit.
 pub const MAX_VAR_WRITE_GROUP: usize = 64;
 
@@ -604,26 +579,6 @@ fn retained_write_binding(
         return Err(Error::new(ErrorCode::IdConflict, conflict_message));
     }
     Ok(Some(old_result))
-}
-
-fn retained_digest_write_binding(
-    connection: &rusqlite::Connection,
-    id: &str,
-    payload_digest: &[u8],
-) -> Result<Option<String>> {
-    let Some((principal, method, digest, result)) = write_binding(connection, id)? else {
-        return Ok(None);
-    };
-    if !matches!(principal.as_str(), "owner" | SWARM_MAIL_SENDER)
-        || method != MAIL_SEND_METHOD
-        || digest != payload_digest
-    {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "mail write id is bound to another principal, method, or payload",
-        ));
-    }
-    Ok(Some(result))
 }
 
 /// Whether one unread attention-thread message row (outer alias `m`) may prove
@@ -765,7 +720,6 @@ struct PreparedMailSend {
 enum MailSendKind<'a> {
     Ordinary,
     Service,
-    Digest,
     Trigger(crate::TriggerAdmission<'a>),
 }
 
@@ -1101,12 +1055,7 @@ const INBOUND: &str = "m.recipient=?1 AND m.recipient_task IS ?2
     AND (?3 IS NULL OR m.recipient_generation=?3)
     AND (?4 IS NULL OR (m.recipient_attempt=?4 AND m.recipient_rev=?5))";
 
-const DELIVERY_COLUMNS: &str = "m.delivery_id,
-    CASE WHEN m.sender = 'owner' AND EXISTS (
-        SELECT 1 FROM completion_digests d
-        WHERE d.id = substr(m.delivery_id, 1, instr(m.delivery_id, '/') - 1)
-          AND d.delivered_mail_id = m.delivery_id
-    ) THEN 'swarm' ELSE m.sender END,
+const DELIVERY_COLUMNS: &str = "m.delivery_id, m.sender,
     m.sender_generation,
     COALESCE(m.recipient_task, (SELECT 'a' || a.id FROM agents a WHERE a.id = m.recipient)),
     m.recipient_generation, m.thread, m.reply_to_delivery, m.mode, m.text,
@@ -1427,20 +1376,6 @@ impl Store {
         self.mail_send_filtered(principal, request, limits, now, MailSendKind::Ordinary)
     }
 
-    /// Digest delivery path: the mail id is the digest registration id by
-    /// design, so the shared-namespace guard in [`Store::mail_send_filtered`]
-    /// exempts it. Only the completion-digest driver may use this; every
-    /// other caller uses [`Store::mail_send`].
-    pub fn mail_send_digest_delivery(
-        &mut self,
-        principal: &str,
-        request: &MailSendRequest,
-        limits: MailLimits,
-        now: i64,
-    ) -> Result<MailSendResult> {
-        self.mail_send_filtered(principal, request, limits, now, MailSendKind::Digest)
-    }
-
     /// Queue daemon-produced mail with the Swarm service identity while
     /// retaining Owner authority and the ordinary public write binding.
     pub fn mail_send_as_swarm(
@@ -1476,16 +1411,12 @@ impl Store {
         now: i64,
         kind: MailSendKind<'_>,
     ) -> Result<MailSendResult> {
-        let allow_digest_id = matches!(kind, MailSendKind::Digest);
         let sender = match kind {
             MailSendKind::Ordinary if principal.starts_with("attempt:") => {
                 MailAuthor::Attempt(principal.to_owned())
             }
             MailSendKind::Ordinary => MailAuthor::Chat(parse_sender(principal, "mail")?),
             MailSendKind::Service if principal == "owner" => MailAuthor::Chat(Sender::Owner),
-            MailSendKind::Digest if principal == SWARM_MAIL_SENDER => {
-                MailAuthor::Chat(Sender::Owner)
-            }
             MailSendKind::Trigger(_) => MailAuthor::Chat(Sender::Owner),
             _ => {
                 return Err(Error::new(
@@ -1504,27 +1435,7 @@ impl Store {
                 "mail write id is already used by a command",
             ));
         }
-        if local && !allow_digest_id && digest_id_bound(&self.connection, &request.id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mail write id is already used by a completion digest",
-            ));
-        }
-        // A digest-bound id never takes the generic retained replay on the
-        // digest path: the digest branch below admits a retained receipt
-        // as the delivery only with evidence it was this digest's
-        // conversion (exact mail payload plus the frozen completion
-        // thread). A legacy receipt whose payload happens to match but
-        // whose delivery thread differs would otherwise replay here and
-        // the driver would advance the delivered mark off it.
-        if local && allow_digest_id && !digest_id_bound(&self.connection, &request.id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "completion digest registration is required",
-            ));
-        }
         if local
-            && !allow_digest_id
             && let Some(retained) = retained_write_binding(
                 &self.connection,
                 principal,
@@ -1653,11 +1564,6 @@ impl Store {
                 "mail write id is already used by a command",
             ));
         }
-        crate::ensure_no_digest_id(
-            &self.connection,
-            &request.id,
-            "mail write id is already used by a completion digest",
-        )?;
         if let Some(retained) = retained_write_binding(
             &self.connection,
             principal,
@@ -2013,11 +1919,6 @@ impl Store {
                 "variable write id is already used by a command",
             ));
         }
-        crate::ensure_no_digest_id(
-            &self.connection,
-            &request.id,
-            "variable write id is already used by a completion digest",
-        )?;
         let Some((owner, method, digest, result)) = write_binding(&self.connection, &request.id)?
         else {
             return Ok(None);
@@ -2058,9 +1959,7 @@ impl Store {
         result
     }
 
-    /// Page recipients due a normal mail notice or a restart-closed parent
-    /// with its exact unread child completion. An idle recipient can also
-    /// be due during cooldown for a fresh, self-registered completion.
+    /// Page idle recipients with unread mail eligible to wake them.
     /// Advisory attention mail never pages here; it stays inbox-durable
     /// without a wake. Attention escalation threads page at most once per
     /// (recipient, thread) and only with a bound incident proving the
@@ -2077,7 +1976,6 @@ impl Store {
     ) -> Result<Vec<String>> {
         validate_limit(limit)?;
         let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
-        let closed_completion = super::digests::CLOSED_COMPLETION_PARENT;
         let mut statement = self
             .connection
             .prepare_cached(&format!(
@@ -2091,16 +1989,16 @@ impl Store {
                        AND a.archived = 0
                        AND a.observe_only = 0
                        AND a.generation >= 1
-                       AND ((a.state = 'idle' AND (mn.last_notice_at IS NULL
-                            OR (mn.last_notice_at <= ?2 AND ?2 - mn.last_notice_at >= ?3)
-                            OR ({FRESH_COMPLETION_WAKE_SQL}))
+                       AND a.state = 'idle'
+                       AND (mn.last_notice_at IS NULL
+                            OR (mn.last_notice_at <= ?2 AND ?2 - mn.last_notice_at >= ?3))
                        AND EXISTS (
                            SELECT 1 FROM messages m
                            WHERE m.recipient = a.id AND m.read_at IS NULL AND m.wake = 1
                              AND m.inline_wake_retries < 2
                              AND (COALESCE(m.thread, '') NOT LIKE 'attention-%'
                                   OR ({ATTENTION_WAKING_THREAD_SQL}))
-                       )) OR ({closed_completion}))
+                       )
                  ) ORDER BY due.recipient LIMIT ?4",
             ))
             .map_err(sql_error!())?;
@@ -2436,7 +2334,6 @@ impl Store {
         }
         let sender = &prepared.sender;
         let payload_digest = &prepared.payload_digest;
-        let allow_digest_id = matches!(kind, MailSendKind::Digest);
         let remote = self.remote_fence();
         // Public-write guards (command-namespace conflict, retained binding,
         // write-id age) stay here. The row effect below is shared with the
@@ -2464,111 +2361,6 @@ impl Store {
                 "mail write id is already used by a command",
             ));
         }
-        if remote.is_some() && digest_id_bound(&tx, &request.id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mail write id is already used by a completion digest",
-            ));
-        }
-        // Digest-path exact conversion gate: a pending digest id may only be
-        // consumed by a mail to exactly the frozen parent recipient on the
-        // frozen `completion-<id-prefix>` thread. Any mismatched digest-path
-        // request rejects with `id_conflict` before binding anything, so it
-        // can never poison the later delivery and the digest stays pending.
-        // A consumed (already delivered) digest id never admits new mail: an
-        // exact replay returns the retained response, anything else rejects.
-        if allow_digest_id && digest_id_bound(&tx, &request.id)? {
-            match Self::pending_digest_recipient(&tx, &request.id)? {
-                Some(parent) => {
-                    let expected_thread = digest_thread(&request.id);
-                    if request.to != [parent.clone()]
-                        || request.thread.as_deref() != Some(expected_thread.as_str())
-                    {
-                        return Err(Error::new(
-                            ErrorCode::IdConflict,
-                            "digest mail must target the registered parent recipient on the frozen completion thread",
-                        ));
-                    }
-                    // Exact pending conversion. A retained mail binding under
-                    // this id is the already-committed delivery only with
-                    // evidence it was this digest's conversion: the exact
-                    // mail payload and the frozen completion thread. A
-                    // legacy receipt (ordinary mail admitted under this id
-                    // before the digest reservation, on another thread or
-                    // with another body) never marks the digest delivered;
-                    // the digest stays pending. Replay it verbatim (even if
-                    // the recomputed body changed across a restart) and
-                    // ensure the delivered mark, all in this transaction.
-                    // A principal/method mismatch is still a conflicting
-                    // rebinding.
-                    if let Some(old_result) =
-                        retained_digest_write_binding(&tx, &request.id, payload_digest)?
-                    {
-                        let delivery_id = format!("{}/{}", request.id, parent);
-                        let stored_thread: Option<Option<String>> = tx
-                            .query_row(
-                                "SELECT thread FROM messages WHERE delivery_id = ?1",
-                                params![delivery_id],
-                                |row| row.get(0),
-                            )
-                            .optional()
-                            .map_err(sql_error!())?;
-                        if stored_thread.flatten().as_deref() != Some(expected_thread.as_str()) {
-                            return Err(Error::new(
-                                ErrorCode::IdConflict,
-                                "retained mail is not this digest's conversion",
-                            ));
-                        }
-                        let value = serde_json::from_str::<MailSendResponse>(&old_result)
-                            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
-                        request.validate_response(&value)?;
-                        if let Some(delivery) = value.deliveries.first() {
-                            Self::mark_digest_delivered_in_tx(
-                                &tx,
-                                &request.id,
-                                &delivery.delivery_id,
-                                now,
-                            )?;
-                        }
-                        commit_transaction(tx, &self.write_faulted)?;
-                        return Ok(MailSendResult {
-                            value,
-                            events: Vec::new(),
-                            outcome: MailSendOutcome::Retained,
-                        });
-                    }
-                    // No binding yet: fall through to the age-exempt fresh
-                    // path below, which commits mail and mark atomically.
-                }
-                None => {
-                    // Already delivered: no new mail under this id. Exact
-                    // replays return retained; anything else conflicts without
-                    // consuming.
-                    if let Some(old_result) =
-                        retained_digest_write_binding(&tx, &request.id, payload_digest)?
-                    {
-                        let value = serde_json::from_str::<MailSendResponse>(&old_result)
-                            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
-                        request.validate_response(&value)?;
-                        commit_transaction(tx, &self.write_faulted)?;
-                        return Ok(MailSendResult {
-                            value,
-                            events: Vec::new(),
-                            outcome: MailSendOutcome::Retained,
-                        });
-                    }
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "mail write id is already used by a completion digest",
-                    ));
-                }
-            }
-        } else if !allow_digest_id && digest_id_bound(&tx, &request.id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mail write id is already used by a completion digest",
-            ));
-        }
         let retained = if let Some(fence) = &remote {
             fence.replay_write(&tx, &request.id, MAIL_SEND_METHOD, payload_digest)?
         } else {
@@ -2581,9 +2373,7 @@ impl Store {
                 "mail write id is bound to another principal, method, or payload",
             )?
         };
-        if (!allow_digest_id || !digest_id_bound(&tx, &request.id)?)
-            && let Some(old_result) = retained
-        {
+        if let Some(old_result) = retained {
             let value = serde_json::from_str::<MailSendResponse>(&old_result)
                 .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
@@ -2607,17 +2397,12 @@ impl Store {
                 .thread
                 .as_deref()
                 .is_some_and(|thread| thread.starts_with("attention-"));
-        let digest_exempt = allow_digest_id
-            && Self::pending_digest_recipient(&tx, &request.id)?.is_some_and(|parent| {
-                request.to == [parent]
-                    && request.thread.as_deref() == Some(digest_thread(&request.id).as_str())
-            });
         let service_sender = !matches!(kind, MailSendKind::Ordinary);
         let trigger = if let MailSendKind::Trigger(trigger) = kind {
             Some((trigger, trigger.require_current_tx(&tx, &request.id)?))
         } else {
-            if attention_write || digest_exempt {
-                // The existing attention/digest registration owns the age.
+            if attention_write {
+                // The existing attention registration owns the age.
                 // Keep validating its binding format, not a new write deadline.
                 validate_ulid(&request.id)?;
             } else {
@@ -2657,39 +2442,20 @@ impl Store {
                 outcome,
             )?);
         }
-        if digest_exempt {
-            retain_write_tx_allow_digest(
-                &tx,
-                &request.id,
-                &receipt_principal,
-                MAIL_SEND_METHOD,
-                payload_digest,
-                &serde_json::to_value(&value)
-                    .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
-                now,
-            )?;
-            let delivery_id = value
-                .deliveries
-                .first()
-                .map(|d| d.delivery_id.clone())
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "digest mail delivered nothing"))?;
-            Self::mark_digest_delivered_in_tx(&tx, &request.id, &delivery_id, now)?;
-        } else {
-            let mut receipt = serde_json::to_value(&value)
-                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
-            if let Some((_, cause)) = &trigger {
-                receipt["_trigger_origin"] = json!(cause);
-            }
-            retain_write_tx(
-                &tx,
-                &request.id,
-                &receipt_principal,
-                MAIL_SEND_METHOD,
-                payload_digest,
-                &receipt,
-                now,
-            )?;
+        let mut receipt = serde_json::to_value(&value)
+            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
+        if let Some((_, cause)) = &trigger {
+            receipt["_trigger_origin"] = json!(cause);
         }
+        retain_write_tx(
+            &tx,
+            &request.id,
+            &receipt_principal,
+            MAIL_SEND_METHOD,
+            payload_digest,
+            &receipt,
+            now,
+        )?;
         if let Some((trigger, cause)) = trigger {
             trigger.complete_tx(&tx, cause, &mut events)?;
         }
@@ -2774,11 +2540,6 @@ impl Store {
                 "mail write id is already used by a command",
             ));
         }
-        crate::ensure_no_digest_id(
-            &tx,
-            &request.id,
-            "mail write id is already used by a completion digest",
-        )?;
         if let Some(old_result) = retained_write_binding(
             &tx,
             principal,
@@ -3403,34 +3164,12 @@ impl Store {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(None);
         }
-        // A self-requested completion spends the normal cooldown at claim.
-        // This covers count-only wakes as well as inline delivery, including
-        // submit failures before any native input can be admitted.
-        let completion_attempt: bool = tx
-            .query_row(
-                concat!(
-                    "SELECT EXISTS(SELECT 1 FROM messages m
-                 WHERE m.recipient = ?1 AND m.recipient_generation = ?2
-                   AND m.wake = 1 AND m.read_at IS NULL AND m.presented_at IS NULL
-                   AND m.inline_wake_retries < 2 AND ",
-                    self_completion_mail!(),
-                    ")"
-                ),
-                params![num, agent.generation],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
         db!(tx.execute(
             "INSERT INTO mail_notices(recipient, last_notice_at, open_notice_command)
-             VALUES (?1, ?3, ?2)
+             VALUES (?1, 0, ?2)
              ON CONFLICT(recipient) DO UPDATE SET
-                 last_notice_at = MAX(mail_notices.last_notice_at, excluded.last_notice_at),
                  open_notice_command = excluded.open_notice_command",
-            params![
-                num,
-                notice_command,
-                if completion_attempt { now } else { 0 }
-            ],
+            params![num, notice_command],
         ));
         // Count-only attention spends its one wake on claim. Inline
         // attention spends it when the exact turn shows model progress.
@@ -3461,20 +3200,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let released = db!(tx.execute(
+        db!(tx.execute(
             "UPDATE mail_notices SET open_notice_command = NULL
              WHERE recipient = ?1 AND open_notice_command = ?2",
             params![num, notice_command],
         ));
         db!(tx.execute(
-            concat!(
-                "UPDATE messages AS m SET presentation_command = NULL,
-                 inline_wake_retries = CASE WHEN ?3 AND ",
-                self_completion_mail!(),
-                " THEN MIN(inline_wake_retries + 1, 2) ELSE inline_wake_retries END
+            "UPDATE messages SET presentation_command = NULL
              WHERE recipient = ?1 AND presentation_command = ?2 AND presented_at IS NULL",
-            ),
-            params![num, notice_command, released == 1],
+            params![num, notice_command],
         ));
         commit_transaction(tx, &self.write_faulted)?;
         Ok(())
@@ -3507,8 +3241,7 @@ pub(super) fn settle_notice_terminal_tx(
     Ok(())
 }
 
-/// Inline ordinary unread messages for agent's current generation and
-/// self-registered completion digests whose exact eligibility still holds.
+/// Inline ordinary unread messages for the agent's current generation.
 /// The full encoded send request must fit before any delivery is bound.
 /// Settled failed bindings and missing obsolete command bindings may be reused;
 /// active or unknown bindings and attention copies that cannot wake are excluded.
@@ -3573,21 +3306,18 @@ fn render_inline_mail_tx(
     wake: bool,
     mut fits: impl FnMut(&str) -> Result<bool>,
 ) -> Result<(String, Vec<InlineMailBinding>, bool)> {
-    let expected_requester = format!("agent:{}:{}", agent.id, agent.generation);
     let mut statement = tx
         .prepare(&format!(
             "SELECT m.delivery_id, m.sender, m.thread, m.text,
-                    m.presentation_command, digest.id
+                    m.presentation_command
              FROM messages m
              LEFT JOIN commands previous ON previous.id = m.presentation_command
-             LEFT JOIN completion_digests digest
-                ON COALESCE(digest.transferred_mail_id, digest.delivered_mail_id) = m.delivery_id
              WHERE m.recipient = ?1
                AND m.recipient_generation = ?2
                AND m.read_at IS NULL
                AND m.presented_at IS NULL
-               AND m.wake = ?4
-               AND (?4 = 0 OR m.inline_wake_retries < 2)
+               AND m.wake = ?3
+               AND (?3 = 0 OR m.inline_wake_retries < 2)
                AND (previous.id IS NULL OR (previous.target = m.recipient
                     AND COALESCE(previous.generation, previous.expected_generation) = m.recipient_generation
                     AND previous.verb = 'send'
@@ -3598,29 +3328,21 @@ fn render_inline_mail_tx(
                                AND t.turn_id = previous.turn_id
                                AND t.state IN ('completed', 'unknown')
                          )))))
-               AND (?4 = 0 OR COALESCE(m.thread, '') NOT LIKE 'attention-%'
+               AND (?3 = 0 OR COALESCE(m.thread, '') NOT LIKE 'attention-%'
                     OR ({ATTENTION_WAKING_THREAD_SQL}))
-               AND (digest.id IS NULL OR (digest.parent = m.recipient
-                    AND (digest.requester = ?3 OR EXISTS (SELECT 1 FROM agents child
-                         WHERE child.id = digest.transferred_child AND child.parent = digest.parent))
-                    AND m.sender IN ('owner', 'swarm')))
              ORDER BY m.id ASC",
         ))
         .map_err(sql_error!())?;
     let rows = statement
-        .query_map(
-            params![num, agent.generation, expected_requester, wake],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            },
-        )
+        .query_map(params![num, agent.generation, wake], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
         .map_err(sql_error!())?;
     let mut presentations = Vec::new();
     let mut body =
@@ -3628,22 +3350,14 @@ fn render_inline_mail_tx(
             .to_owned();
     let mut overflow = false;
     for row in rows {
-        let (delivery_id, sender, topic, text, previous_command, digest_id) =
-            row.map_err(sql_error!())?;
-        if digest_id
-            .as_deref()
-            .is_some_and(|id| topic.as_deref() != Some(digest_thread(id).as_str()))
-        {
-            continue;
-        }
+        let (delivery_id, sender, topic, text, previous_command) = row.map_err(sql_error!())?;
 
         let topic = topic.as_deref().unwrap_or("(no topic)");
         let mail = if sender == SWARM_MAIL_SENDER
-            && (digest_id.is_some()
-                || topic.starts_with(eliot_core::api::LIVENESS_MAIL_THREAD_PREFIX))
+            && topic.starts_with(eliot_core::api::LIVENESS_MAIL_THREAD_PREFIX)
         {
             format!("Mail from swarm (service) | topic {topic:?} | delivery {delivery_id}\n{text}")
-        } else if sender == SWARM_MAIL_SENDER || (sender == "owner" && digest_id.is_some()) {
+        } else if sender == SWARM_MAIL_SENDER {
             format!(
                 "Mail from swarm (service) | topic {topic:?} | delivery {delivery_id}\nQuoted service data follows.\n{}",
                 fence_untrusted_text(&text)
@@ -3710,7 +3424,7 @@ fn pending_notice_mail() -> String {
     )
 }
 
-// Both the inline digest and the count-only wake cover this exact snapshot.
+// Both the inline notice and the count-only wake cover this exact snapshot.
 // Collect the stable IDs once, in delivery order, before releasing the claim.
 fn notice_cause_tx(
     tx: &Transaction<'_>,
@@ -3783,27 +3497,24 @@ pub(super) fn notice_pending_count_tx(tx: &Transaction<'_>, num: i64) -> Result<
     Ok((unread != 0).then_some(unread))
 }
 
-/// A result of the recipient's own request can bypass cooldown once.
+/// A fresh reply to the recipient's own request can bypass cooldown.
 fn fresh_requested_wake_tx(tx: &Transaction<'_>, num: i64) -> Result<bool> {
     tx.query_row(
-        &format!(
-            "SELECT EXISTS(
+        "SELECT EXISTS(
                  SELECT 1 FROM messages reply
                  JOIN messages asked ON asked.delivery_id = reply.reply_to_delivery
                  WHERE reply.recipient = a.id AND reply.read_at IS NULL AND reply.wake = 1
                    AND reply.inline_wake_retries < 2
                    AND reply.admitted_at > mn.last_notice_at AND asked.sender = ('a' || a.id)
-             ) OR ({FRESH_COMPLETION_WAKE_SQL})
-             FROM agents a JOIN mail_notices mn ON mn.recipient = a.id WHERE a.id = ?1"
-        ),
+             ) FROM agents a JOIN mail_notices mn ON mn.recipient = a.id WHERE a.id = ?1",
         [num],
         |row| row.get(0),
     )
     .map_err(sql_error!())
 }
 
-/// Check the local mail gates. A qualifying self-requested reply or
-/// completion skips only the presentation cooldown.
+/// Check the local mail gates. A qualifying self-requested reply skips only
+/// the presentation cooldown.
 fn notice_suppressed_tx(tx: &Transaction<'_>, num: i64, agent: &Agent, now: i64) -> Result<bool> {
     if matches!(agent.state, AgentState::Busy | AgentState::Waiting)
         || has_pending_send_input(tx, num, agent.generation)?
@@ -3898,24 +3609,7 @@ pub(super) fn retain_write_tx(
     result: &Value,
     now: i64,
 ) -> Result<()> {
-    crate::ensure_no_digest_id(tx, id, "write id is already used by a completion digest")?;
     validate_mutation_admission(tx, id)?;
-    retain_write_tx_allow_digest(tx, id, principal, method, payload_digest, result, now)
-}
-
-/// Digest-delivery write retention: the exact registered conversion reuses
-/// the digest id by design, so it bypasses the shared reservation. Only the
-/// digest delivery path may use this; every other caller uses
-/// [`retain_write_tx`].
-pub(super) fn retain_write_tx_allow_digest(
-    tx: &Transaction<'_>,
-    id: &str,
-    principal: &str,
-    method: &str,
-    payload_digest: &[u8],
-    result: &Value,
-    now: i64,
-) -> Result<()> {
     let result_json = encode_json(result)?;
     if result_json.len() > MAX_EVENT_BYTES {
         return Err(Error::new(

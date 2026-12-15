@@ -116,7 +116,10 @@ impl CleanupGroup {
             ArtifactKind::Branch => Self::Branches,
             ArtifactKind::Worktree => Self::Worktrees,
             ArtifactKind::Build => Self::Build,
-            ArtifactKind::Temp => Self::Temp,
+            ArtifactKind::Temp
+            | ArtifactKind::RuntimeScratch
+            | ArtifactKind::IntegrationScratch
+            | ArtifactKind::ReaderScratch => Self::Temp,
             ArtifactKind::NativeSession => Self::Sessions,
             ArtifactKind::ProjectRegistration => Self::ProjectRegistrations,
             ArtifactKind::Other if candidate.artifact.purpose == "Swarm chat directory" => {

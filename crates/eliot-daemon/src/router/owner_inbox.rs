@@ -364,7 +364,7 @@ impl Router {
                 thread: Some(thread),
                 reply_to_delivery: None,
             };
-            let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request, false)?;
+            let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request)?;
             (request, change)
         };
         self.mail_send_finish(&request, change).await?;

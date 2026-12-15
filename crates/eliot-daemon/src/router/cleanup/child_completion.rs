@@ -400,7 +400,7 @@ impl Router {
                     "child cleanup parent binding changed before notice submission",
                 ));
             }
-            self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request, false)?
+            self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request)?
         };
         self.mail_send_finish(&request, change).await?;
         self.inner

@@ -223,10 +223,6 @@ pub(crate) enum CliCommand {
     Events(EventsArgs),
     /// Wait for a frozen set of child commands/turns with all/any semantics.
     Wait(WaitArgs),
-    /// Schedule one input to yourself when a completion file exists, then end the turn (Agent only).
-    Wake(WakeArgs),
-    /// Register a durable completion digest delivering one coalesced parent mailbox result.
-    Digest(DigestArgs),
     /// Move one Agent subtree, or all children, to another manager (Owner only).
     Reparent(ReparentArgs),
     /// Transfer task inputs, claims and children to an existing Agent.
@@ -1680,40 +1676,6 @@ pub(crate) struct WaitArgs {
     /// End the wait when the calling Agent receives new mail.
     #[arg(long)]
     pub(crate) mail: bool,
-}
-
-#[derive(Args)]
-pub(crate) struct WakeArgs {
-    /// Regular file relative to this Agent's managed worktree.
-    #[arg(long, value_name = "PATH")]
-    pub(crate) file: String,
-    /// Expire if the work has not finished within this many seconds.
-    #[arg(long, default_value_t = eliot_core::api::DEFAULT_AGENT_WAKE_TIMEOUT_SECS)]
-    pub(crate) timeout_seconds: u64,
-}
-
-#[derive(Args)]
-pub(crate) struct DigestArgs {
-    /// Complete when every entry is terminal.
-    #[arg(long, conflicts_with = "any")]
-    pub(crate) all: bool,
-    /// Complete when any entry is terminal.
-    #[arg(long, conflicts_with = "all")]
-    pub(crate) any: bool,
-    /// Parent Agent mailbox for the one coalesced result.
-    #[arg(long, value_name = "AGENT")]
-    pub(crate) to: String,
-    /// Command ids, or `agent/generation/turn_id` for exact turn bindings.
-    #[arg(value_name = "ID")]
-    pub(crate) ids: Vec<String>,
-    /// Explicit command ids, preserved verbatim. Use for ids containing `/`
-    /// (such as linked `<id>/send` and nested derived ids), which a
-    /// positional would reject or misread as a turn.
-    #[arg(long, value_name = "COMMAND")]
-    pub(crate) command: Vec<String>,
-    /// Explicit exact turn bindings, `agent/generation/turn_id`.
-    #[arg(long, value_name = "TURN")]
-    pub(crate) turn: Vec<String>,
 }
 
 #[derive(Args)]

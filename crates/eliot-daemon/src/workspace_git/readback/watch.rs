@@ -13,7 +13,6 @@ const PROJECT_WATCH_CHECKOUTS: usize = 256;
 pub(crate) fn watch_checkout(
     workspace: &str,
     common: Option<&str>,
-    wake: impl Fn() + Send + 'static,
 ) -> Result<WorkspaceInvalidation> {
     use notify::RecursiveMode;
 
@@ -53,22 +52,25 @@ pub(crate) fn watch_checkout(
         }
         scope.linked = Some((admin, common));
     }
-    WorkspaceInvalidation::watch_paths(paths, wake, move |path, _kind| {
-        if scope.binding_changed(path) {
-            WatchChange::Lost
-        } else if scope.includes(path) {
-            WatchChange::Content
-        } else {
-            WatchChange::Ignore
-        }
-    })
+    WorkspaceInvalidation::watch_paths(
+        paths,
+        || {},
+        move |path, _kind| {
+            if scope.binding_changed(path) {
+                WatchChange::Lost
+            } else if scope.includes(path) {
+                WatchChange::Content
+            } else {
+                WatchChange::Ignore
+            }
+        },
+    )
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn watch_checkout(
     _workspace: &str,
     _common: Option<&str>,
-    _wake: impl Fn() + Send + 'static,
 ) -> Result<WorkspaceInvalidation> {
     Err(Error::new(
         ErrorCode::Unavailable,

@@ -545,7 +545,6 @@ Agent Goal records through `goal.get`.
 | `turn.get` | implemented running/completed/unknown turn read |
 | `turn.preview.watch` | long-poll the bounded in-memory assistant preview for one exact live turn |
 | `swarm.wait` | bounded wait over a frozen child command/turn set with all/any, timeout and honest per-entry outcomes |
-| `swarm.digest` | durable digest over a frozen child set delivering one coalesced parent mailbox result with the standard mail wake |
 | `command.resolve`, `turn.resolve` | constrained Owner resolution of unknown outcomes, interrupted switch checkout release, and asserted application of a failed handoff brief |
 | `swarm.switch` | Owner launch-plus-handoff to a new Agent, using normal launch and the H2 transfer |
 | `swarm.handoff`, `command.cancel` | atomic task transfer to an existing Agent; Owner or issuing-manager withdrawal of undispatched SEND |
@@ -1571,8 +1570,7 @@ per Account. A deferred direct reply has `state=queued`, a `launch_intent` in
 `outcome`, and null Agent, generation and linked command. Use
 `swarm launch-queue ID` to inspect the wait.
 The CLI prints the intent unless `--wait` requests settlement. Desktop
-watches the same ID. A pending `child.run` returns `still_running` without
-an Agent and can be continued by ID.
+watches the same ID.
 
 The [Store](../../crates/eliot-store/src/launch_queue.rs) binds a deferred
 direct launch separately from an explicit `--queue` request. Retry the
@@ -2387,8 +2385,8 @@ another turn, send or generation, for a turn the Owner or an earlier terminal al
 resolved, or for an unknown that came from loss, stop or the adapter itself (or whose
 settlement event has expired) is refused as before. Consumers see the same
 unknown-to-terminal transition as after an Owner resolution: the unknown-turn send gate
-opens and wakes queued sends, and unsatisfied waits and digests read the native
-outcome. A wait or digest already answered with `unknown` is not re-delivered.
+opens and wakes queued sends, and unsatisfied waits read the native outcome.
+A wait already answered with `unknown` is not re-delivered.
 
 When an upgraded terminal row lacks retained evidence of either native completion
 or an Owner assertion, its source and reported outcome are both `unknown`. The
@@ -2607,7 +2605,7 @@ delivery to that mailbox.
 An Agent caller may wait only on what its frozen control scope permits, the same
 rule as `agent.list` and direct reads; the set holds at most 256 entries. The daemon
 reuses existing command/turn readback and its event bus for wakeups; there is no
-scheduler or persistent workflow beyond the digest below. Run and project-rule principals are rejected;
+scheduler or persistent workflow for these waits. Run and project-rule principals are rejected;
 Owner and Agent principals are allowed. Timeout never cancels admitted work. The CLI is
 `swarm wait --all|--any [--mail] --timeout-seconds N ID...`, where an `ID` containing `/` is an
 exact `agent/generation/turn_id` turn ref whose first segment is an `a<number>`
@@ -2620,7 +2618,7 @@ With `--mail`, the CLI accepts at most 30 seconds so the mail watermark belongs
 to a single server wait.
 
 Each visible settled child Agent result (`succeeded`, `failed` or `interrupted`) also carries
-the shared bounded `ChildRunFacts` DTO: generation-attributed edit paths and their
+the shared bounded `WaitFacts` DTO: generation-attributed edit paths and their
 timestamps, workspace line counts, recent commit IDs, any historical Goal check
 exit code and time for that generation, and whether a change is outside the Agent's active
 claims. The CLI carries these fields through the same `WaitEntryResult`. Facts are
@@ -2634,63 +2632,6 @@ mismatch does not prove `false`. No active claims leaves `outside_claims` unobse
 Missing/stale targets and partial Git, history or claim evidence also remain
 `unobserved`. Claims remain advisory. The combined facts in one wait response are
 bounded to 3 MiB.
-
-`swarm.digest` is the durable completion digest over the same frozen child set.
-The request carries `id` (caller ULID, stable effect identity), `to` (one parent
-Agent mailbox), `mode` (default `all`), and `commands`/`turns` (1..=256 entries,
-frozen at admission like `swarm.wait`). An Agent caller may digest only to its own
-mailbox and only entries within its frozen control scope; out-of-scope entries read
-`not_visible` at registration and stay masked at delivery, which recomputes as
-owner and never widens scope. A retry of the same registration keeps the first
-admitted mask, so an entry hidden then reads `not_visible` (and takes no excerpt
-budget) even after it moves into scope. At delivery, before writing excerpts, the
-daemon also rechecks that the recipient (`to`) currently has scope over each entry
-(intersected with the registration-time mask, including for Owner-registered
-digests and workers reparented away before completion): entries where the
-recipient lacks scope deliver status-only without `agent`, `turn_id`,
-`final_text` or `truncated`. That recheck and the mail insert run under one Store
-lock, so a reparent lands either before the check (status-only) or after the
-committed mail. When the mode condition holds over terminal entries
-(`still_running` is the only non-terminal status; `not_found`/`not_visible` count
-as settled honest outcomes), the daemon delivers exactly one coalesced `mail.send`
-(queue) result to the parent: mail id is the digest id, thread is
-`completion-<id-prefix>`, and the body lists every entry outcome with its turn
-identity once (a turn entry's id is `agent/generation/turn_id`; a command entry
-adds `agent` and `turn_id`); an entry without a turn binding (outside the
-recipient's scope, or `not_visible`) is named by its request position only
-(`- turn #3: succeeded`), never printing the id, while the response keeps the
-caller's original id. Answer-bearing entries carry `truncated` and a fairly
-allocated bounded `final_text` excerpt for authorized completed bound turns within
-`MAX_MAIL_TEXT_BYTES` (32 KiB), with NUL escaped (`\0`) before budgeting so one
-answer never blocks the digest and earlier answers never starve later ones. A
-quarter of that bound (or the whole answer demand when smaller) stays reserved
-for excerpts across the batch; answer-bearing entries take the status-line
-budget first and status-only entries fill what remains in request order, so a
-wall of long status-only identities can never drop the only answer. The kept
-entries render in request order and the rest are cut with an explicit
-`... N more entries truncated` line, so a full batch of long identities never
-spends the bound before any answer;
-`SwarmDigestResponse.results`
-uses `WaitEntryResult` with `not_visible` entries completely masked and
-out-of-recipient-scope entries reduced to status-only. Visible settled entries
-carry no observed work facts; fact collection is limited to `swarm.wait` and `child.run`.
-The completion mail carries its bounded status and answer excerpt. Same id plus same
-payload replays the retained registration and mail without a second delivery; same
-id plus a different payload or principal rejects `id_conflict`. Reconnect or restart
-replays the same mail id, so the digest is never duplicated. The driver sweeps
-pending registrations with a progressing keyset cursor that seeks after the last
-examined `(created_at, id)` and wraps once it passes the sweep high-water
-observed at sweep start, so pending or undeliverable registrations at the front
-never starve later eligible ones even while new registrations keep arriving;
-new arrivals join the next sweep. A digest registered by its recipient in the
-current generation is eligible for inline presentation under the ordinary mail
-wake budget. Other digest deliveries remain available through the mailbox.
-The digest emits no `x.user.agent.attention` event; a successful completion stays
-distinct from an attention incident and no model call is needed to poll. The CLI is
-`swarm digest --all|--any --to PARENT ID...` with the same `ID` shape as
-`swarm wait`; it exits 0 when the digest is accepted (pending or delivered).
-Neither the digest nor existing persistent HTTP notifications wake a
-disconnected/stateless external client.
 
 The following single-target server-side wait semantics are a future API contract; they
 do not add `agent.wait` to the current method set. Current CLI `--wait` behavior is
@@ -3186,13 +3127,8 @@ A routed recipient with `wake_on_mail` (profile snapshot, default true) may
 receive one coalesced wake per minute with at most one open notice
 command per recipient. An unread reply
 whose `reply_to_delivery` names mail the recipient itself sent, admitted after
-the last presentation, skips the one-minute cooldown once. A fresh Swarm
-completion digest registered by the same recipient generation has the same
-one-attempt exception. The open-notice, busy, pending-input, provider-hold and
-unknown gates still apply.
-A completion claim spends cooldown even if submission is refused. Inline
-submission refusals count toward the two wake attempts. Earlier-generation
-and handed-off completions use the ordinary one-minute cooldown.
+the last presentation, skips the one-minute cooldown once. The open-notice,
+busy, pending-input, provider-hold and unknown gates still apply.
 Eligible mail for the current generation is presented with sender, thread,
 delivery ID and body within the encoded wake budget. Peer bodies are fenced
 untrusted data. The exact wake's first committed model output or successful
@@ -3837,8 +3773,8 @@ completes removal (CLI exit 0).
 Daemon RPC commands accept `--json` and `--data-dir`, and RPC mutations accept
 `--id`. The local update and stand commands use individual IDs for their
 internal writes. Stand commands take the stand path directly. CLI Agent targets
-are positional; `--to` remains the named-recipient selector for `msg send` and
-`digest`. Pagination uses `--after` and `--limit`; cursor-based pages use
+are positional; `--to` remains the named-recipient selector for `msg send`.
+Pagination uses `--after` and `--limit`; cursor-based pages use
 `--cursor`. `--data-dir`, `--json`,
 `--generation`, and `--project` keep one spelling across command families.
 For one compatibility release, the former pagination flags remain aliases:
@@ -3945,7 +3881,6 @@ swarm plugin NAME | plugin-test ... | hook ... | mcp
 swarm harnesses | doctor | quota --harness H [--profile P] | identity
 swarm launch-queue [INTENT] [--project P] [--after A]
 swarm archive A | unarchive A | delete A
-swarm digest --to AGENT [--all|--any] [--command ID]... [--turn AGENT/GENERATION/TURN_ID]... [ID]...
 swarm reparent [AGENT] --parent M --generation N --parent-generation N [--children-of M]
 swarm handoff FROM --to AGENT --generation N --to-generation N --task-command CMD [COMMANDS]... [--no-wait] [--timeout-seconds N]
 swarm switch FROM --generation N [--task-command CMD] [COMMANDS]... [--profile P | --role R | --harness H] [--project PROJECT] [--no-wait]

@@ -112,17 +112,6 @@ impl Store {
                 "mutation id is already used by a command",
             ));
         }
-        // Completion-digest registrations reserve the shared mutation-id
-        // namespace: a generic write admitted under a pending digest id
-        // would poison the later digest delivery with a write binding.
-        // Only the exact registered digest-delivery conversion (through
-        // `mail_send_digest_delivery`) may reuse the id.
-        if digest_id_bound(&tx, id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "write id is already used by a completion digest",
-            ));
-        }
         if tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM switch_child_id_reservations WHERE id=?1)",
@@ -642,9 +631,6 @@ pub(crate) fn validate_mutation_admission(connection: &Connection, id: &str) -> 
                     UNION ALL
                     SELECT 1 FROM task_admissions
                         WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
-                    UNION ALL
-                    SELECT 1 FROM completion_digests
-                        WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
                 )",
             )
             .map_err(sql_error!())?
@@ -687,16 +673,6 @@ pub(crate) fn write_binding(
         .map_err(sql_error!())
 }
 
-pub(crate) fn digest_id_bound(connection: &Connection, id: &str) -> Result<bool> {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM completion_digests WHERE id = ?1)",
-            [id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
-}
-
 pub(crate) fn read_cleanup_receipt<T: DeserializeOwned>(json: &str) -> Result<T> {
     serde_json::from_str(json)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))
@@ -718,27 +694,13 @@ pub(crate) fn replay_cleanup_write<T: DeserializeOwned>(
         }
         return read_cleanup_receipt(&result).map(Some);
     }
-    if command_binding(conn, id)?.is_some() || digest_id_bound(conn, id)? {
+    if command_binding(conn, id)?.is_some() {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "cleanup id is already in use",
         ));
     }
     Ok(None)
-}
-
-/// Shared digest-ID reservation: no public write path may bind a fresh
-/// pending digest id. Only the exact registered digest-delivery conversion
-/// (through `mail_send_digest_delivery`) may reuse the id.
-pub(crate) fn ensure_no_digest_id(
-    connection: &Connection,
-    id: &str,
-    what: &'static str,
-) -> Result<()> {
-    if digest_id_bound(connection, id)? {
-        return Err(Error::new(ErrorCode::IdConflict, what));
-    }
-    Ok(())
 }
 
 pub(crate) fn write_exists(connection: &Connection, id: &str) -> Result<bool> {

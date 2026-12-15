@@ -714,10 +714,9 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     );
     let liveness = &response.liveness;
     outln!(
-        "Liveness: {} moving (incl. queued/idle/scheduled) · {} flagged for owner · {} parked · {} stuck · {} long",
+        "Liveness: {} moving (incl. queued/idle/scheduled) · {} flagged for owner · {} stuck · {} long",
         liveness.moving,
         liveness.asked,
-        liveness.parked,
         liveness.stuck,
         liveness.long
     );

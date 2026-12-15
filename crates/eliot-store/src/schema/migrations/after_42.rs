@@ -282,8 +282,6 @@ impl Store {
                 58,
                 "CREATE INDEX IF NOT EXISTS commands_prune_roots ON commands(created_at, id)
                     WHERE parent_command IS NULL;
-                 CREATE INDEX IF NOT EXISTS completion_digests_pending_cursor
-                    ON completion_digests(delivered_at, created_at, id);
                  CREATE INDEX IF NOT EXISTS agents_list_archived_state
                     ON agents(archived, state, id);
                  CREATE INDEX IF NOT EXISTS workspaces_start_command
@@ -721,32 +719,7 @@ impl Store {
             ),
             (
                 82,
-                "CREATE TABLE agent_wakes (
-                     id TEXT PRIMARY KEY,
-                     agent INTEGER NOT NULL REFERENCES agents(id),
-                     generation INTEGER NOT NULL CHECK(generation > 0),
-                     turn_id TEXT NOT NULL,
-                     condition TEXT NOT NULL CHECK(json_valid(condition)),
-                     state TEXT NOT NULL CHECK(state IN (
-                         'waiting', 'satisfied', 'delivery_pending',
-                         'delivered', 'not_matched', 'failed', 'unknown', 'stale', 'expired'
-                     )),
-                     fact TEXT,
-                     delivery_command_id TEXT NOT NULL UNIQUE,
-                     delivery_attempts INTEGER NOT NULL DEFAULT 0 CHECK(delivery_attempts >= 0),
-                     delivery_next_at INTEGER NOT NULL DEFAULT 0,
-                     created_at INTEGER NOT NULL,
-                     expires_at INTEGER NOT NULL CHECK(expires_at > created_at),
-                     settled_at INTEGER,
-                     FOREIGN KEY(agent, generation, turn_id)
-                         REFERENCES turns(agent, generation, turn_id)
-                 );
-                 CREATE INDEX agent_wakes_state_cursor
-                     ON agent_wakes(state, created_at, id);
-                 CREATE UNIQUE INDEX agent_wakes_one_open_per_generation
-                     ON agent_wakes(agent, generation)
-                     WHERE state IN ('waiting','satisfied','delivery_pending');
-                 INSERT INTO schema_migrations(version) VALUES (82);",
+                "INSERT INTO schema_migrations(version) VALUES (82);",
             ),
             (
                 83,

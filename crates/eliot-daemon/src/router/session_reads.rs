@@ -57,11 +57,12 @@ impl Router {
         if command.verb == "send"
             && let Some(args) = command.args.as_object_mut()
             && (args.get("inline_digest").and_then(Value::as_bool) == Some(true)
+                // Older inline notices lack the flag. Only the count is public.
                 || (args.get("notice_kind").and_then(Value::as_str) == Some("mail")
-                    && args
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| text.starts_with("Eliot completion digest "))))
+                    && args.get("text").and_then(Value::as_str).is_some_and(|text| {
+                        text.strip_suffix(" unread: mail.inbox, then mail.ack")
+                            .is_none_or(|count| count.parse::<usize>().is_err())
+                    })))
         {
             args.remove("inline_digest");
             args.insert(

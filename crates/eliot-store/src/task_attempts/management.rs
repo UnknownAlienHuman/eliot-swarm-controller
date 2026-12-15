@@ -375,7 +375,6 @@ impl Store {
             if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
                 return Err(Error::new(ErrorCode::IdConflict, "Manager assignment id is already bound"));
             }
-            super::ensure_no_digest_id(tx, &request.id, "Manager assignment id is already bound to a digest")?;
             let state = load_task_execution_state_on(tx, &request.task_id)?;
             if state.rev != request.expected_rev {
                 return Err(Error::new(ErrorCode::StaleRevision, "Task revision changed before manager admission"));

@@ -1,11 +1,12 @@
 //! Agent lifecycle and coordination writes.
 use super::args::{
     AnswerArgs, ApproveArgs, AttachArgs, CompactArgs, ConfigureArgs, DenyArgs, DetachArgs,
-    DigestArgs, DiscoverArgs, GenerationArgs, InjectCliArgs, InterruptArgs, LaunchArgs,
-    LaunchQueueArgs, ModelsArgs, PageArgs, QuotaArgs, ReadGenerationArgs, ResumeArgs, SendArgs,
-    SteerArgs, StopArgs, WaitArgs, WakeArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
+    DiscoverArgs, GenerationArgs, InjectCliArgs, InterruptArgs, LaunchArgs, LaunchQueueArgs,
+    ModelsArgs, PageArgs, QuotaArgs, ReadGenerationArgs, ResumeArgs, SendArgs, SteerArgs, StopArgs,
+    WaitArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
 };
 use super::render;
+use super::support::read_and_print;
 use super::support::{
     DEFAULT_WAIT_SECONDS, Failure, INTERRUPTED_EXIT_CODE, MAX_ANSWERS_FILE_BYTES, command_value,
     mutation_id, parse_goal_json, print_value, response_exit_code, submit_and_print,
@@ -13,15 +14,13 @@ use super::support::{
     validate_limit, validate_no_policy, wait_deadline, wait_for_command, wait_for_linked_turn,
     wait_for_turn,
 };
-use super::support::{mutate_and_print, read_and_print};
 use super::waits::{WaitClient, unsettled};
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
-    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, AgentWakeCondition, AgentWakeRequest,
-    CommandGetRequest, ExternalSessionAdoptionPreflight, HarnessListRequest, HarnessModelsRequest,
-    HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest, SwarmDigestResponse,
-    SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, CommandGetRequest,
+    ExternalSessionAdoptionPreflight, HarnessListRequest, HarnessModelsRequest,
+    HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::{
     CommandText, ConfigureCommandArgs, InjectArgs, InjectPoint, ResumeCommandArgs, StopCommandArgs,
@@ -902,20 +901,6 @@ pub(crate) async fn run_worktree(
     }
 }
 
-pub(crate) async fn run_wake(
-    args: WakeArgs,
-    data_dir: PathBuf,
-    json_output: bool,
-    id: Option<String>,
-) -> Result<u8, Failure> {
-    let request = AgentWakeRequest {
-        id: mutation_id(id)?,
-        condition: AgentWakeCondition::FileAppears { path: args.file },
-        timeout_secs: args.timeout_seconds,
-    };
-    mutate_and_print!(&data_dir, json_output, request)
-}
-
 pub(crate) async fn run_wait(
     WaitArgs {
         all,
@@ -941,22 +926,6 @@ pub(crate) async fn run_wait(
         json_output,
     )
     .await
-}
-
-pub(crate) async fn run_digest(
-    DigestArgs {
-        all,
-        any,
-        to,
-        ids,
-        command,
-        turn,
-    }: DigestArgs,
-    data_dir: PathBuf,
-    json_output: bool,
-    id: Option<String>,
-) -> Result<u8, Failure> {
-    swarm_digest(&data_dir, all, any, to, ids, command, turn, json_output, id).await
 }
 
 pub(crate) async fn run_reparent(
@@ -1340,19 +1309,29 @@ pub(crate) async fn swarm_wait(
     let mode = if all { "all" } else { "any" };
     let mut commands = Vec::new();
     let mut turns = Vec::new();
+    // A slash in a positional ID denotes an exact turn. Explicit --command
+    // preserves opaque IDs such as the linked <id>/send.
     for id in ids {
-        match positional_wait_target("swarm wait", &id)? {
-            WaitTarget::Command(command) => commands.push(command),
-            WaitTarget::Turn(turn) => turns.push(turn),
+        if id.contains('/') {
+            turns.push(parse_wait_turn_ref(&id)?);
+        } else if id.trim().is_empty() {
+            return Err(Failure::new(2, "swarm wait ids must be non-empty strings"));
+        } else {
+            commands.push(id);
         }
     }
-    explicit_wait_targets(
-        "swarm wait",
-        &mut commands,
-        &mut turns,
-        &explicit_commands,
-        &explicit_turns,
-    )?;
+    for command in explicit_commands {
+        if command.trim().is_empty() {
+            return Err(Failure::new(
+                2,
+                "swarm wait --command ids must be non-empty strings",
+            ));
+        }
+        commands.push(command);
+    }
+    for turn in explicit_turns {
+        turns.push(parse_wait_turn_ref(&turn)?);
+    }
     if commands.is_empty() && turns.is_empty() {
         return Err(Failure::new(2, "swarm wait requires 1..=256 captured ids"));
     }
@@ -1368,127 +1347,7 @@ pub(crate) async fn swarm_wait(
     Ok(swarm_wait_exit_code(&response))
 }
 
-/// Durable completion digest over a frozen set of child commands/turns.
-/// Registers one parent mailbox recipient; the daemon delivers exactly one
-/// coalesced mail when the set satisfies `all`/`any` and wakes through the
-/// standard mail notice. Reusing `--id` replays the same digest without a
-/// second mail. Exit 0 when the digest is accepted (pending or delivered).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The operation's distinct inputs remain explicit at its established call boundary."
-)]
-pub(crate) async fn swarm_digest(
-    data_dir: &Path,
-    all: bool,
-    any: bool,
-    to: String,
-    ids: Vec<String>,
-    explicit_commands: Vec<String>,
-    explicit_turns: Vec<String>,
-    json_output: bool,
-    id: Option<String>,
-) -> Result<u8, Failure> {
-    if all == any {
-        return Err(Failure::new(
-            2,
-            "swarm digest requires exactly one of --all or --any",
-        ));
-    }
-    if to.trim().is_empty() {
-        return Err(Failure::new(2, "swarm digest requires --to AGENT"));
-    }
-    if ids.len() > MAX_SWARM_WAIT_TARGETS {
-        return Err(Failure::new(
-            2,
-            "swarm digest requires 1..=256 captured ids",
-        ));
-    }
-    let mode = if all { "all" } else { "any" };
-    let mut commands = Vec::new();
-    let mut turns = Vec::new();
-    for id in ids {
-        match positional_wait_target("swarm digest", &id)? {
-            WaitTarget::Command(command) => commands.push(command),
-            WaitTarget::Turn(turn) => turns.push(turn),
-        }
-    }
-    explicit_wait_targets(
-        "swarm digest",
-        &mut commands,
-        &mut turns,
-        &explicit_commands,
-        &explicit_turns,
-    )?;
-    if commands.is_empty() && turns.is_empty() {
-        return Err(Failure::new(
-            2,
-            "swarm digest requires 1..=256 captured ids",
-        ));
-    }
-    let params = SwarmDigestRequest::new(mutation_id(id)?, to, mode, commands, turns);
-    params.validate().map_err(Failure::for_mutation)?;
-    let response: SwarmDigestResponse =
-        crate::cli::support::call_typed(data_dir, "swarm.digest", &params)
-            .await
-            .map_err(Failure::for_mutation)?;
-    params
-        .validate_response(&response)
-        .map_err(Failure::invalid_response)?;
-    render::reply(&response, json_output, "swarm.digest response is invalid")?;
-    Ok(0)
-}
-
-/// One `swarm wait` / `swarm digest` target: an opaque command id or an exact
-/// turn binding.
-pub(crate) enum WaitTarget {
-    Command(String),
-    Turn(WaitTurnRef),
-}
-
-/// The historical positional rule, unchanged: an id containing `/` parses as
-/// an exact turn ref, anything else is an opaque command preserved verbatim
-/// (including `cmd:legacy`). `cli` names the caller for usage errors
-/// (`swarm wait` / `swarm digest`).
-pub(crate) fn positional_wait_target(cli: &str, id: &str) -> Result<WaitTarget, Failure> {
-    if id.contains('/') {
-        parse_wait_turn_ref(id).map(WaitTarget::Turn)
-    } else if id.trim().is_empty() {
-        Err(Failure::new(
-            2,
-            format!("{cli} ids must be non-empty strings"),
-        ))
-    } else {
-        Ok(WaitTarget::Command(id.to_owned()))
-    }
-}
-
-/// Explicit `--command` / `--turn` disambiguation after the positional ids:
-/// commands are preserved verbatim (use for ids containing `/` such as
-/// linked `<id>/send` and nested derived ids, which positionals reject or
-/// misread); turns keep the strict `agent/generation/turn_id` shape.
-pub(crate) fn explicit_wait_targets(
-    cli: &str,
-    commands: &mut Vec<String>,
-    turns: &mut Vec<WaitTurnRef>,
-    explicit_commands: &[String],
-    explicit_turns: &[String],
-) -> Result<(), Failure> {
-    for command in explicit_commands {
-        if command.trim().is_empty() {
-            return Err(Failure::new(
-                2,
-                format!("{cli} --command ids must be non-empty strings"),
-            ));
-        }
-        commands.push(command.clone());
-    }
-    for turn in explicit_turns {
-        turns.push(parse_wait_turn_ref(turn)?);
-    }
-    Ok(())
-}
-
-pub(crate) fn parse_wait_turn_ref(id: &str) -> Result<WaitTurnRef, Failure> {
+fn parse_wait_turn_ref(id: &str) -> Result<WaitTurnRef, Failure> {
     let mut parts = id.splitn(3, '/');
     let agent = parts.next().unwrap_or_default();
     let generation = parts.next().unwrap_or_default();
