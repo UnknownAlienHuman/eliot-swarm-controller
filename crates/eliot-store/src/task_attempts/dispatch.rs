@@ -1,11 +1,5 @@
 use super::*;
 
-pub enum TaskRevisionOutcome<'a> {
-    Acknowledged(&'a eliot_core::TaskRevisionAck),
-    Absent,
-    AccountRefused,
-}
-
 impl Store {
     pub fn task_runtime_intent(&self, scope: &CommandScope) -> Result<Option<TaskRuntimeIntent>> {
         self.ensure_committed_reads()?;

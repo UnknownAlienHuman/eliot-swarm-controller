@@ -197,10 +197,10 @@ pub use task_attempts::{
     TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
     TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
     TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind, TaskIntentWork,
-    TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRevisionOutcome,
-    TaskRuntimeIntent, TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback,
-    TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
+    TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
+    TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
+    TaskWorkspaceHandoff, verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,

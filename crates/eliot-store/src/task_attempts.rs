@@ -49,7 +49,6 @@ pub use corrections::TaskCorrectionReadback;
 pub(super) use corrections::settle_task_input_corrections;
 pub use detector::{TaskDetectorSteer, TaskStopCallback, TaskStopDecision, TaskTurnCapture};
 pub(super) use detector::{record_task_turn_observation_tx, settle_unreported_turn_tx};
-pub use dispatch::TaskRevisionOutcome;
 pub(crate) use edits::{
     decide_dependency_gate_tx, decide_verdict_gate_tx, task_held_resume_on, verdict_task_gate_on,
 };
@@ -84,7 +83,6 @@ use intents::{
 };
 pub(crate) use intents::{record_task_source_cursor_tx, write_runtime_receipt};
 pub(crate) use projections::{TaskOwnerWaitRow, owner_inbox_task_waits};
-use providers::hold_running_task_provider_auth_tx;
 pub(crate) use providers::task_account_blocker_on;
 pub(crate) use remote::load_remote_runtime_on;
 pub use remote::{RemoteProviderStateClass, TaskRemoteImportBinding, TaskRemoteRuntime};

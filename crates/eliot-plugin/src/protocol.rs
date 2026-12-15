@@ -672,43 +672,6 @@ pub struct AgentModelsParams {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ObserverAttachParams {
-    pub agent_id: String,
-    pub generation: i64,
-    pub command_id: String,
-    pub mode: String,
-    pub native_scope: String,
-    pub native_ref: String,
-    pub profile: Value,
-    pub target_environment: Value,
-    #[serde(default)]
-    pub source_plan: Option<Value>,
-    #[serde(default)]
-    pub source_state: Option<Value>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObserverSnapshotParams {
-    pub agent_id: String,
-    pub generation: i64,
-    pub native_scope: String,
-    pub native_ref: String,
-    pub observation: eliot_core::api::ObservationQuery,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObserverDetachParams {
-    pub agent_id: String,
-    pub generation: i64,
-    pub command_id: String,
-    pub native_scope: String,
-    pub native_ref: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChildParams {
     pub credential: String,
     pub registration: eliot_core::ChildRegistration,
