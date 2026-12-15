@@ -32,14 +32,19 @@ pub(crate) fn valid_cleanup_branch(branch: &str) -> bool {
         && !branch.ends_with(".lock")
 }
 
-/// Pin a local branch tip for retirement without an upstream containment
-/// scan. The archive ref collision check is local and never contacts a remote.
-pub(crate) async fn pin_local_branch_tip(
+pub(crate) struct LocalBranchState {
+    pub branch: Option<String>,
+    pub archive: Option<String>,
+}
+
+/// An archive can collide only with a live branch. Once the branch is gone
+/// the archive is independent evidence and gives cleanup no deletion rights.
+pub(crate) async fn read_local_branch_state(
     repo: &str,
     common: &Path,
     branch: &str,
     deadline: Instant,
-) -> Result<String> {
+) -> Result<LocalBranchState> {
     if !valid_cleanup_branch(branch) {
         return Err(Error::new(
             ErrorCode::InvalidBranch,
@@ -55,15 +60,21 @@ pub(crate) async fn pin_local_branch_tip(
         cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline),
         cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
     );
-    let tip =
-        branch?.ok_or_else(|| Error::new(ErrorCode::BranchAbsent, "local branch is absent"))?;
-    if archive?.is_some_and(|archived| archived != tip) {
+    let (branch, archive) = (branch?, archive?);
+    if let (Some(tip), Some(archived)) = (&branch, &archive)
+        && tip != archived
+    {
         return Err(Error::new(
             ErrorCode::ArchiveCollision,
             "local branch archive ref already names a different tip",
         ));
     }
-    Ok(tip)
+    Ok(LocalBranchState { branch, archive })
+}
+
+pub(crate) enum BranchRetirement {
+    Deleted,
+    AlreadyAbsent(Option<String>),
 }
 
 /// Atomically create or verify the local archive ref and CAS-delete the
@@ -71,62 +82,34 @@ pub(crate) async fn pin_local_branch_tip(
 /// immediately before each transaction.
 pub(crate) async fn delete_local_branch(
     git: &CleanupGitBinding,
-    expected_tip: &str,
+    expected_tip: Option<&str>,
     reserve: impl AsyncFnOnce(bool) -> Result<()>,
-) -> Result<()> {
-    if !valid_cleanup_branch(&git.branch) {
-        return Err(Error::new(
-            ErrorCode::InvalidBranch,
-            "branch name is not admissible",
-        ));
-    }
-    if !eliot_core::api::is_git_oid(expected_tip) {
-        return Err(Error::new(
-            ErrorCode::InvalidBranch,
-            "branch tip is invalid",
-        ));
-    }
+) -> Result<BranchRetirement> {
     let repo = git.repo.as_str();
     let common = Path::new(&git.common);
-    let probe = crate::git_monitor::GitProbe::new()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let branch_ref = format!("refs/heads/{}", git.branch);
-    let archive_ref = format!("refs/eliot/archive/{}", git.branch);
-    let branch_tip = cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline).await?;
-    let archive_tip = cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline).await?;
-    if archive_tip
-        .as_deref()
-        .is_some_and(|archived| archived != expected_tip)
-    {
+    let state = read_local_branch_state(repo, common, &git.branch, deadline).await?;
+    let Some(tip) = state.branch.as_deref() else {
+        return Ok(BranchRetirement::AlreadyAbsent(state.archive));
+    };
+    // A plan that observed absence never authorizes deleting a recreated ref.
+    if Some(tip) != expected_tip {
         return Err(Error::new(
-            ErrorCode::ArchiveCollision,
-            "local branch archive ref already names a different tip",
+            ErrorCode::IdentityChanged,
+            "branch tip moved since planning",
         ));
     }
-    match branch_tip.as_deref() {
-        Some(tip) if tip != expected_tip => {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "branch tip moved since planning",
-            ));
-        }
-        None if archive_tip.as_deref() == Some(expected_tip) => return Ok(()),
-        None => {
-            return Err(Error::new(
-                ErrorCode::BranchAbsent,
-                "local branch is absent",
-            ));
-        }
-        Some(_) => {}
-    }
+    let probe = crate::git_monitor::GitProbe::new()?;
+    let branch_ref = format!("refs/heads/{}", git.branch);
+    let archive_ref = format!("refs/eliot/archive/{}", git.branch);
     ensure_branch_detached(&probe, repo, common, &git.branch, deadline).await?;
-    reserve(archive_tip.is_none()).await?;
-    let archive = match archive_tip {
-        Some(_) => format!("verify {archive_ref} {expected_tip}"),
-        None => format!("create {archive_ref} {expected_tip}"),
+    reserve(state.archive.is_none()).await?;
+    let archive = match state.archive {
+        Some(_) => format!("verify {archive_ref} {tip}"),
+        None => format!("create {archive_ref} {tip}"),
     };
     let transaction = format!(
-        "start\noption no-deref\n{archive}\noption no-deref\ndelete {branch_ref} {expected_tip}\nprepare\ncommit\n"
+        "start\noption no-deref\n{archive}\noption no-deref\ndelete {branch_ref} {tip}\nprepare\ncommit\n"
     );
     let refusal = run_branch_ref_transaction(&probe, repo, common, &transaction, deadline).await?;
     let unknown = || {
@@ -141,12 +124,12 @@ pub(crate) async fn delete_local_branch(
     let archive_after = cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
         .await
         .map_err(|_| unknown())?;
-    if archive_after.as_deref() == Some(expected_tip) && branch_after.is_none() {
-        return Ok(());
+    if archive_after.as_deref() == Some(tip) && branch_after.is_none() {
+        return Ok(BranchRetirement::Deleted);
     }
     if let Some(refusal) = refusal
-        && branch_after == branch_tip
-        && archive_after == archive_tip
+        && branch_after == state.branch
+        && archive_after == state.archive
     {
         // Git is run with LC_ALL=C. This D/F conflict includes the
         // blocking ref and the exact archive ref Git tried to create.

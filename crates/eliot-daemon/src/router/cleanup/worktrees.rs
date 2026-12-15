@@ -5,7 +5,7 @@ use crate::git_actions::containment::{
 };
 use crate::platform::script_file::measurement::disk_directory_bytes;
 use crate::rpc_latency::StoreChecks as _;
-use crate::workspace_git::branch_retirement::pin_local_branch_tip;
+use crate::workspace_git::branch_retirement::read_local_branch_state;
 
 pub(super) const EARLY_RECLAIM: &str = "merged_into_remote_default";
 
@@ -773,11 +773,11 @@ impl Router {
         .map_err(|_| unknown())?
     }
 
-    pub(super) async fn cleanup_branch_classification(
+    pub(super) fn require_detached_cleanup_branch(
         &self,
         artifact: &ArtifactView,
         git: &CleanupGitBinding,
-    ) -> Result<BranchClassification> {
+    ) -> Result<()> {
         let workspace = self
             .inner
             .store
@@ -792,6 +792,13 @@ impl Router {
                 "the retained worktree still uses this branch",
             ));
         }
+        Ok(())
+    }
+
+    pub(super) async fn cleanup_branch_classification(
+        &self,
+        git: &CleanupGitBinding,
+    ) -> Result<BranchClassification> {
         classify_branch(
             &self.inner.data_root,
             &git.repo,
@@ -812,16 +819,21 @@ impl Router {
             .git
             .as_ref()
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent"))?;
-        let tip = self.cleanup_branch_tip(artifact, git, deadline).await?;
-        if tip != artifact.identity {
-            self.inner
-                .store
-                .refresh_cleanup_branch_tip(artifact, &tip)
-                .await?;
-            artifact.identity = tip;
-        }
+        candidate.reason =
+            if let Some(tip) = self.cleanup_branch_tip(artifact, git, deadline).await? {
+                if tip != artifact.identity {
+                    self.inner
+                        .store
+                        .refresh_cleanup_branch_tip(artifact, &tip)
+                        .await?;
+                    artifact.identity = tip;
+                }
+                "local_branch_retirement"
+            } else {
+                "already_absent"
+            }
+            .to_owned();
         candidate.verdict = "safe".to_owned();
-        candidate.reason = "local_branch_retirement".to_owned();
         candidate.bytes = Some(0);
         Ok(())
     }
@@ -831,22 +843,13 @@ impl Router {
         artifact: &ArtifactView,
         git: &CleanupGitBinding,
         deadline: Instant,
-    ) -> Result<String> {
-        let workspace = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_workspace(&artifact.agent))?;
-        if workspace.is_some_and(|workspace| {
-            workspace.phase != WorkspacePhase::Removed
-                && workspace.requested_branch == git.branch
-                && workspace.repo_common_dir == git.common
-        }) {
-            return Err(Error::new(
-                ErrorCode::WorktreeAttached,
-                "the retained worktree still uses this branch",
-            ));
-        }
-        pin_local_branch_tip(&git.repo, Path::new(&git.common), &git.branch, deadline).await
+    ) -> Result<Option<String>> {
+        self.require_detached_cleanup_branch(artifact, git)?;
+        Ok(
+            read_local_branch_state(&git.repo, Path::new(&git.common), &git.branch, deadline)
+                .await?
+                .branch,
+        )
     }
 }
 

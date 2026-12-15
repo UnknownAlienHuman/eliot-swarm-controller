@@ -210,6 +210,32 @@ fn ref_id(op: &str, reference: &str) -> String {
     )
 }
 
+/// Record an observed archive with the absent branch's receipt. As for a
+/// pre-existing archive after CAS, the terminal row grants no removal rights.
+pub(super) fn record_preserved_archive_tx(
+    tx: &Transaction<'_>,
+    op: &str,
+    artifact: &ArtifactView,
+    oid: &str,
+) -> Result<()> {
+    let git = artifact
+        .git
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing branch binding"))?;
+    let reference = format!("refs/eliot/archive/{}", git.branch);
+    let id = ref_id(op, &format!("{}:{reference}", git.common));
+    record_git_tx(
+        tx,
+        &id,
+        &id,
+        json!({
+            "kind":"archive_ref", "op_id":op, "state":"removed", "preserve":true,
+            "agent":artifact.agent, "gen":artifact.generation, "branch":artifact,
+            "repo":git.repo, "common":git.common, "reference":reference, "oid":oid
+        }),
+    )
+}
+
 pub(crate) fn reserve_task_ref_tx(
     tx: &Connection,
     op: &str,
@@ -392,6 +418,7 @@ impl Store {
             &mut response,
             artifact,
             &outcome,
+            None,
         )
     }
 

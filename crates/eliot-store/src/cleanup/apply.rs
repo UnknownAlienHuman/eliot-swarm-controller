@@ -474,6 +474,7 @@ impl Store {
         response: &mut CleanupApplyResponse,
         artifact: &ArtifactView,
         outcome: &CleanupItemOutcome,
+        preserved_archive: Option<&str>,
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
         let tx = self
@@ -481,6 +482,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         if artifact.kind != ArtifactKind::NativeSession {
+            if let Some(oid) = preserved_archive {
+                ledger::record_preserved_archive_tx(&tx, &request.id, artifact, oid)?;
+            }
             Self::settle_cleanup_item_tx(&tx, principal, request, response, artifact, outcome)?;
             return commit_transaction(tx, &self.write_faulted);
         }

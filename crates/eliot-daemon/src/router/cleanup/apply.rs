@@ -1,7 +1,9 @@
 use super::*;
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::rpc_latency::StoreChecks as _;
-use crate::workspace_git::branch_retirement::{GitRemovalFailure, delete_local_branch};
+use crate::workspace_git::branch_retirement::{
+    BranchRetirement, GitRemovalFailure, delete_local_branch,
+};
 
 pub(super) const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 
@@ -17,7 +19,9 @@ pub(super) enum CleanupApplyMode<'a> {
 
 pub(super) enum CleanupRemoval {
     Removed(u64),
-    AlreadyAbsent,
+    AlreadyAbsent {
+        archive: Option<String>,
+    },
     NativeSessionsDeleted,
     NativeCascade {
         confirmed: Vec<String>,
@@ -27,9 +31,18 @@ pub(super) enum CleanupRemoval {
 
 impl CleanupRemoval {
     fn outcome(self, item: &CleanupCandidate) -> CleanupItemOutcome {
+        let mut detail = None;
         let (bytes_reclaimed, reason, native_effects, complete) = match self {
             Self::Removed(bytes) => (bytes, None, Vec::new(), true),
-            Self::AlreadyAbsent => (0, Some("already_absent".to_owned()), Vec::new(), true),
+            Self::AlreadyAbsent { archive } => {
+                if let (Some(oid), Some(git)) = (archive, &item.artifact.git) {
+                    detail = Some(format!(
+                        "branch archive refs/eliot/archive/{} at {oid}",
+                        git.branch
+                    ));
+                }
+                (0, Some("already_absent".to_owned()), Vec::new(), true)
+            }
             Self::NativeSessionsDeleted => (
                 0,
                 Some("native_session_deleted".to_owned()),
@@ -54,7 +67,7 @@ impl CleanupRemoval {
             artifact_id: item.artifact.id.clone(),
             outcome: if complete { "removed" } else { "unknown" }.to_owned(),
             reason,
-            detail: None,
+            detail,
             bytes_reclaimed,
         }
     }
@@ -589,6 +602,10 @@ impl Router {
             if matches!(removal, Ok(CleanupRemoval::Removed(_))) {
                 self.signal_launch_wake();
             }
+            let preserved_archive = match &removal {
+                Ok(CleanupRemoval::AlreadyAbsent { archive }) => archive.clone(),
+                _ => None,
+            };
             let outcome = match removal {
                 Ok(removal) => removal.outcome(item),
                 Err(error) => CleanupItemOutcome {
@@ -619,8 +636,14 @@ impl Router {
             response.bytes_reclaimed += outcome.bytes_reclaimed;
             let previous = std::mem::replace(&mut response.items[index], outcome.clone());
             let mut store = self.inner.store.admission().await;
-            let settled =
-                store.settle_cleanup_item(name, request, response, &item.artifact, &outcome);
+            let settled = store.settle_cleanup_item(
+                name,
+                request,
+                response,
+                &item.artifact,
+                &outcome,
+                preserved_archive.as_deref(),
+            );
             if item.artifact.kind == ArtifactKind::Branch {
                 self.signal_progress();
             }
@@ -680,27 +703,23 @@ impl Router {
                     ));
                 }
             }
-            // Local retirement pins the current local tip. An explicit remote
-            // deletion retains its existing fresh upstream and containment gate.
+            self.require_detached_cleanup_branch(artifact, git)?;
+            // Explicit remote deletion still requires live containment proof.
             let remote_classification = if request.delete_remote {
-                Some(self.cleanup_branch_classification(artifact, git).await?)
+                let classification = self.cleanup_branch_classification(git).await?;
+                if classification.tip != artifact.identity {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "branch tip moved since the plan was retained",
+                    ));
+                }
+                Some(classification)
             } else {
                 None
             };
-            let tip = if let Some(classification) = &remote_classification {
-                classification.tip.as_str().to_owned()
-            } else {
-                self.cleanup_branch_tip(artifact, git, Instant::now() + Duration::from_secs(30))
-                    .await?
-            };
-            if tip != artifact.identity {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "branch tip moved since the plan was retained",
-                ));
-            }
+            let expected = (item.reason != "already_absent").then_some(artifact.identity.as_str());
             self.check_cleanup_worker_shutdown()?;
-            delete_local_branch(git, &artifact.identity, async |creating| {
+            let retirement = delete_local_branch(git, expected, async |creating| {
                 self.inner
                     .store
                     .reserve_branch_retirement(
@@ -715,7 +734,16 @@ impl Router {
                     .await
             })
             .await?;
-            return Ok(CleanupRemoval::Removed(0));
+            return match retirement {
+                BranchRetirement::Deleted => Ok(CleanupRemoval::Removed(0)),
+                BranchRetirement::AlreadyAbsent(_) if request.delete_remote => Err(Error::new(
+                    ErrorCode::BranchAbsent,
+                    "local branch is absent",
+                )),
+                BranchRetirement::AlreadyAbsent(archive) => {
+                    Ok(CleanupRemoval::AlreadyAbsent { archive })
+                }
+            };
         }
         if artifact.kind == ArtifactKind::NativeSession {
             return self
@@ -728,7 +756,7 @@ impl Router {
                 .await
                 .map(|bytes| {
                     if item.reason == "already_absent" {
-                        CleanupRemoval::AlreadyAbsent
+                        CleanupRemoval::AlreadyAbsent { archive: None }
                     } else {
                         CleanupRemoval::Removed(bytes)
                     }
@@ -787,7 +815,7 @@ impl Router {
                     error
                 }
             })?;
-            return Ok(CleanupRemoval::AlreadyAbsent);
+            return Ok(CleanupRemoval::AlreadyAbsent { archive: None });
         }
         if item.reason == "already_absent" {
             return Err(Error::new(
@@ -1107,7 +1135,14 @@ impl Router {
             let _ = self
                 .inner
                 .store
-                .settle_cleanup_item("owner", &apply, &mut response, &item.artifact, &outcome)
+                .settle_cleanup_item(
+                    "owner",
+                    &apply,
+                    &mut response,
+                    &item.artifact,
+                    &outcome,
+                    None,
+                )
                 .await;
         }
         if response.bytes_reclaimed > 0 {

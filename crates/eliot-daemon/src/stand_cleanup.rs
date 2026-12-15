@@ -14,7 +14,7 @@ use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guar
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
 use crate::workspace_git::{
     RemovalBranch, WorkspaceGit,
-    branch_retirement::{delete_local_branch, pin_local_branch_tip},
+    branch_retirement::{delete_local_branch, read_local_branch_state},
     containment::branch_rev_parse,
 };
 use eliot_client::data_dir::{path_comparison_key, read_only_stand_exists};
@@ -2422,13 +2422,17 @@ pub(crate) async fn plan_external_git(
                 "stand branch is checked out in another worktree",
             ));
         }
-        let tip = pin_local_branch_tip(
+        let Some(tip) = read_local_branch_state(
             &rec.preparation.repo_path,
             &common,
             &rec.preparation.requested_branch,
             deadline,
         )
-        .await?;
+        .await?
+        .branch
+        else {
+            continue;
+        };
         git.require_automatic_removal_merge(&rec.preparation, &tip, deadline)
             .await?;
     }
@@ -3025,7 +3029,7 @@ async fn cleanup_stand_external_git_with_policy(
             report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
             continue;
         }
-        let tip = match pin_local_branch_tip(
+        let tip = match read_local_branch_state(
             &rec.preparation.repo_path,
             &common,
             &rec.preparation.requested_branch,
@@ -3033,7 +3037,7 @@ async fn cleanup_stand_external_git_with_policy(
         )
         .await
         {
-            Ok(tip) => tip,
+            Ok(state) => state.branch,
             Err(error) => {
                 report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
                 continue;
@@ -3046,10 +3050,14 @@ async fn cleanup_stand_external_git_with_policy(
             worktree: rec.preparation.worktree_path.clone(),
             admin: String::new(),
             admin_identity: String::new(),
-            planned_tip: Some(tip.clone()),
+            planned_tip: tip.clone(),
         };
-        match Box::pin(delete_local_branch(&binding, &tip, async |_| Ok(()))).await {
-            Ok(()) => {
+        match Box::pin(delete_local_branch(&binding, tip.as_deref(), async |_| {
+            Ok(())
+        }))
+        .await
+        {
+            Ok(_) => {
                 registration.settled_external_branches.push(branch_key);
                 write_stand_registration(registry, registry_file, registration)?;
                 report.branch(rec, "removed", None, None);
