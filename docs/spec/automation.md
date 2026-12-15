@@ -1194,12 +1194,12 @@ artifact store is needed.
 
 The selected transport config must match the frozen endpoint/helper values and the fixed
 safe-config builder. Revalidate repository identity and that config before dispatch and
-readback. Use explicit Git argv, bounded stdout/stderr and the existing
-[`WorkspaceGit::repository_identity`](../../crates/eliot-daemon/src/workspace_git.rs),
-[`git_path_argument`](../../crates/eliot-daemon/src/git_monitor.rs) and
-[`OwnedChild::spawn`](../../crates/eliot-daemon/src/platform/custody.rs) helpers. Git and
-the script runner share bounded stream capture and platform exit and process-family
-observation. Each caller classifies the resulting facts for its own command contract.
+readback. [`git_command`](../../crates/eliot-daemon/src/git_monitor.rs#L240) clears the
+environment for both local probes and transport. Local reads use a fenced leaf.
+Transport supplies private configuration roots and the approved helper path.
+The [process supervisor](../../crates/eliot-daemon/src/scripts/process.rs) runs Git,
+workspace commands and checks, waits for pipe drainage and verifies family exit.
+Callers interpret the resulting evidence for their own command contract.
 The optional `manager` credential helper is an explicit canonical file receipt, runs headless,
 and reuses only the existing noninteractive manager login. Its receipt is never persisted
 as a secret or sent on stdin/logs; omission disables helpers and there is no authentication

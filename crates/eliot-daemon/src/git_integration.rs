@@ -12,7 +12,7 @@ use crate::{
         CheckProcessLease, CheckProcessOwner, LocalProcessEnvironment, ProcessFailure,
         ProcessLease, ProcessOutcome,
         retained::{CheckOutcome, run_retained_check},
-        run_integration_process, run_progress_process,
+        run_integration_process_with_input,
     },
     workspace_git::WorkspaceGit,
 };
@@ -309,8 +309,9 @@ async fn run_git_effect(
     let command = git
         .prepare_workspace_effect_with_index(root, args, index)
         .await?;
-    Ok(run_integration_process(
+    Ok(run_integration_process_with_input(
         command,
+        Vec::new(),
         Arc::clone(run.policy),
         run.cancellation.clone(),
         run.lease.clone(),
@@ -504,7 +505,7 @@ async fn run_policy_check(
         Arc::clone(run.policy),
         run.cancellation.clone(),
         base_oid,
-        (index, run.lease.clone()),
+        (git_path_argument(index)?, run.lease.clone()),
     )
     .await
 }

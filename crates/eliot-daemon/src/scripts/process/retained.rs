@@ -6,7 +6,7 @@ use super::{
     local_process_command, run_check_process,
 };
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 const MAX_FAILURE_CONTEXT_BYTES: usize = 6 * 1024;
@@ -23,7 +23,7 @@ pub(crate) async fn run_retained_check(
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
     base_oid: &str,
-    (index_file, lease): (&Path, IntegrationLease),
+    (index_file, lease): (String, IntegrationLease),
 ) -> Result<CheckOutcome> {
     let (program, args) = argv
         .split_first()
@@ -31,10 +31,8 @@ pub(crate) async fn run_retained_check(
     let mut command = local_process_command(program)?;
     command.args(args).current_dir(workspace);
     command.env(TASK_BASE_ENV, base_oid);
-    command.env(
-        "GIT_INDEX_FILE",
-        crate::git_monitor::git_path_argument(index_file)?,
-    );
+    command.env("GIT_INDEX_FILE", index_file);
+
     let outcome = run_check_process(
         command,
         Vec::new(),

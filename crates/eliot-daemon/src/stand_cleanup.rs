@@ -11,7 +11,8 @@ use crate::platform::script_file::cleanup::remove_dir_all;
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 #[cfg(windows)]
 use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
-use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
+use crate::platform::{is_reparse_point, worktree_guard::WorktreeWriteGuard};
+use crate::scripts::process::GitProcess;
 use crate::workspace_git::{
     RemovalBranch, WorkspaceGit,
     branch_retirement::{delete_local_branch, read_local_branch_state},
@@ -30,9 +31,9 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+
 #[expect(
     clippy::disallowed_types,
     reason = "Stand cleanup executes prepared non-force Git worktree removal commands under OwnedChild custody."
@@ -44,9 +45,8 @@ pub use crate::platform::script_file::STAND_MARKER;
 const MAX_RECORD_BYTES: u64 = 32 * 1024;
 const MAX_STAND_ENTRIES: usize = 200_000;
 const MAX_STAND_DEPTH: usize = 64;
-const STAND_OUTPUT_BYTES: usize = 128 * 1024;
+
 const STAND_GIT_TIME: Duration = Duration::from_secs(60);
-const STAND_CUSTODY_CLEANUP_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2258,96 +2258,26 @@ fn checked_stand_scratch_file(
     clippy::disallowed_types,
     reason = "This helper runs the prepared non-force Git worktree removal command under OwnedChild custody."
 )]
-async fn run_prepared_stand_command(mut command: Command, deadline: Instant) -> Result<()> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = OwnedChild::spawn(command).map_err(|error| {
+async fn run_prepared_stand_command(command: Command, deadline: Instant) -> Result<()> {
+    let mut child = GitProcess::start(command, true, None).map_err(|error| {
         Error::new(
             ErrorCode::Unknown,
             format!("stand worktree removal command could not start: {error}"),
         )
     })?;
-    let stdout = child.take_stdout();
-    let stderr = child.take_stderr();
-    let quiescent = if let (Some(stdout), Some(stderr)) = (stdout, stderr) {
-        let capture = async {
-            let (_, _, status) = tokio::try_join!(
-                drain_stand_output(stdout),
-                drain_stand_output(stderr),
-                child.wait(),
-            )?;
-            Ok::<_, Error>(status)
-        };
-        match timeout_at(deadline, capture).await {
-            Ok(Ok(_status)) => {
-                #[cfg(windows)]
-                {
-                    matches!(
-                        child.wait_family_empty(STAND_CUSTODY_CLEANUP_TIME).await,
-                        Ok(true)
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    true
-                }
-            }
-            _ => terminate_and_wait_empty(&mut child).await,
-        }
-    } else {
-        terminate_and_wait_empty(&mut child).await
-    };
-    if !quiescent {
+    // The guarded caller determines the effect by repository readback.
+    if child
+        .workspace(deadline, None)
+        .await
+        .quiescence_class
+        .is_some()
+    {
         return Err(Error::new(
             ErrorCode::Unknown,
             "stand worktree removal child custody did not settle",
         ));
     }
     Ok(())
-}
-
-async fn terminate_and_wait_empty(child: &mut OwnedChild) -> bool {
-    let signalled = child.terminate().is_ok();
-    let deadline = Instant::now() + STAND_CUSTODY_CLEANUP_TIME;
-    let reaped = matches!(timeout_at(deadline, child.wait()).await, Ok(Ok(_)));
-    #[cfg(windows)]
-    {
-        signalled
-            && reaped
-            && matches!(
-                child.wait_family_empty(STAND_CUSTODY_CLEANUP_TIME).await,
-                Ok(true)
-            )
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = signalled;
-        reaped
-    }
-}
-
-async fn drain_stand_output<R: AsyncRead + Unpin>(mut stream: R) -> Result<()> {
-    let mut buffer = vec![0_u8; 4096];
-    let mut total = 0_usize;
-    loop {
-        let count = stream
-            .read(&mut buffer)
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unknown, "stand removal output read failed"))?;
-        if count == 0 {
-            return Ok(());
-        }
-        total = total.saturating_add(count);
-        if total > STAND_OUTPUT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "stand removal output exceeds capture bound",
-            ));
-        }
-    }
 }
 
 pub(crate) async fn plan_external_git(

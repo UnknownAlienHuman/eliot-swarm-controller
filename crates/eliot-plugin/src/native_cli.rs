@@ -32,23 +32,23 @@ use crate::{harness_diagnostic, spawn_stderr};
 #[cfg(windows)]
 pub use crate::native_transport::hide_console;
 
-/// Kill-on-close Job owned by one CLI-context one-shot read on Windows.
-/// The guard is held until the read returns (or the future is cancelled);
-/// closing the last Job handle terminates any surviving family members.
+#[cfg(windows)]
+pub use oneshot_job::create_kill_on_close_job;
+
+/// Shared Windows Job creation for CLI child guards and daemon process custody.
+/// A one-shot read holds its returned guard until completion or cancellation,
+/// so closing its last Job handle terminates surviving family members.
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "One-shot family custody requires this isolated Job Object FFI adapter."
+    reason = "Windows process-family custody requires this isolated Job Object FFI adapter."
 )]
 mod oneshot_job {
     use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
     #[link(name = "ntdll")]
@@ -56,59 +56,61 @@ mod oneshot_job {
         fn NtResumeProcess(process_handle: HANDLE) -> i32;
     }
 
-    pub(super) struct OneShotJob {
-        handle: HANDLE,
-    }
+    /// Create and configure the shared kill-on-close Job used by Windows
+    /// process custody. A named collision remains distinguishable by its OS
+    /// error code so the daemon can report a custody conflict.
+    pub fn create_kill_on_close_job(
+        name: Option<&std::ffi::OsStr>,
+        leaf_limit: bool,
+    ) -> io::Result<OwnedHandle> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
 
-    // The Job handle is uniquely owned: it is never duplicated or shared
-    // between threads, and no handle operation runs concurrently (assign and
-    // resume complete before the guard is held across await; only CloseHandle
-    // runs on drop). Moving ownership between threads is therefore safe.
-    unsafe impl Send for OneShotJob {}
-
-    impl OneShotJob {
-        fn new() -> io::Result<Self> {
-            // SAFETY: null attributes request default security for an unnamed
-            // private Job; no name buffer is involved.
-            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: `limits` has the exact structure and size required by
-            // this information class and outlives the call.
-            let configured = unsafe {
-                SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            if configured == 0 {
-                let error = io::Error::last_os_error();
-                // SAFETY: handle was created above and is not shared.
-                unsafe { CloseHandle(handle) };
-                return Err(error);
-            }
-            Ok(Self { handle })
+        let name = name.map(|name| name.encode_wide().chain(Some(0)).collect::<Vec<_>>());
+        // SAFETY: null attributes request default security; a supplied name is
+        // NUL-terminated and remains live for this call.
+        let raw = unsafe {
+            CreateJobObjectW(
+                std::ptr::null(),
+                name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+            )
+        };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // Capture this immediately: CreateJobObjectW returns a handle to the
+        // existing object on a name collision.
+        let collision = name.is_some() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: CreateJobObjectW returned a new owned handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        if collision {
+            return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32));
         }
 
-        fn assign(&self, process: HANDLE) -> io::Result<()> {
-            // SAFETY: both handles are live and owned by this spawn operation.
-            if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if leaf_limit {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
         }
-    }
-
-    impl Drop for OneShotJob {
-        fn drop(&mut self) {
-            // SAFETY: handle was created above and is uniquely owned here.
-            unsafe { CloseHandle(self.handle) };
+        // SAFETY: `limits` has the exact structure and size required by this
+        // information class and outlives the call.
+        if unsafe {
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
         }
+        Ok(handle)
     }
 
     /// Spawn `command` suspended into a fresh kill-on-close Job, then resume
@@ -121,11 +123,11 @@ mod oneshot_job {
     )]
     pub(super) fn spawn_local_job_child(
         command: &mut tokio::process::Command,
-    ) -> io::Result<(tokio::process::Child, OneShotJob)> {
+    ) -> io::Result<(tokio::process::Child, OwnedHandle)> {
         command
             .as_std_mut()
             .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let job = OneShotJob::new()?;
+        let job = create_kill_on_close_job(None, false)?;
         let mut child = command.spawn()?;
         let Some(process) = child.raw_handle() else {
             let _ = child.start_kill();
@@ -133,7 +135,9 @@ mod oneshot_job {
                 "one-shot child process handle is unavailable",
             ));
         };
-        if let Err(error) = job.assign(process) {
+        // SAFETY: both handles are live and owned by this spawn operation.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process) } == 0 {
+            let error = io::Error::last_os_error();
             let _ = child.start_kill();
             return Err(error);
         }

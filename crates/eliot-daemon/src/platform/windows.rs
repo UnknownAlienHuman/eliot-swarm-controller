@@ -64,12 +64,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAndIoAccountingInformation, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, IsProcessInJob, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAndIoAccountingInformation,
+    JobObjectBasicProcessIdList, OpenJobObjectW, QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -468,7 +465,7 @@ pub(crate) fn create_pipe_server(
 }
 
 pub(crate) struct Job {
-    handle: HANDLE,
+    handle: OwnedHandle,
     query: Arc<Mutex<Option<QueryHandle>>>,
     family_empty_confirmed: Arc<AtomicBool>,
 }
@@ -728,9 +725,11 @@ impl JobMembership {
 
 // The owned kernel handle may be transferred to another thread; no borrowed
 // pointer or thread-affine state is stored in this wrapper.
-unsafe impl Send for Job {}
-
 impl Job {
+    fn raw_handle(&self) -> HANDLE {
+        self.handle.as_raw_handle() as HANDLE
+    }
+
     fn query_handle(&self) -> Result<std::sync::MutexGuard<'_, Option<QueryHandle>>> {
         let mut query = self.query.lock_recover();
         if query.is_none() {
@@ -741,7 +740,7 @@ impl Job {
             if unsafe {
                 DuplicateHandle(
                     GetCurrentProcess(),
-                    self.handle,
+                    self.raw_handle(),
                     GetCurrentProcess(),
                     &mut handle,
                     0x0004,
@@ -795,7 +794,7 @@ impl Job {
 
     pub(crate) fn is_empty(&self) -> Result<bool> {
         self.family_empty_confirmed.store(false, Ordering::Release);
-        let (pids, complete) = job_members(self.handle)?;
+        let (pids, complete) = job_members(self.raw_handle())?;
         let empty = complete && pids.is_empty();
         self.family_empty_confirmed.store(empty, Ordering::Release);
         Ok(empty)
@@ -815,7 +814,7 @@ impl Job {
 
     pub(crate) fn assign_current_process(&self) -> Result<()> {
         // SAFETY: the Job is owned and the pseudo-handle denotes this Runtime.
-        if unsafe { AssignProcessToJobObject(self.handle, GetCurrentProcess()) } == 0 {
+        if unsafe { AssignProcessToJobObject(self.raw_handle(), GetCurrentProcess()) } == 0 {
             return Err(io_error(
                 "assign Runtime root to its named Job",
                 std::io::Error::last_os_error(),
@@ -829,56 +828,22 @@ impl Job {
     }
 
     fn new_with_leaf_limit(leaf: bool, name: Option<&str>) -> Result<Self> {
-        let name = name.map(|name| {
-            OsStr::new(name)
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<u16>>()
-        });
-        // SAFETY: null attributes request default security; the name is either
-        // null (private Job) or a NUL-terminated buffer that outlives the call.
         let handle =
-            unsafe { CreateJobObjectW(null(), name.as_ref().map_or(null(), |name| name.as_ptr())) };
-        if handle.is_null() {
-            return Err(io_error(
-                "create process Job Object",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: GetLastError reads this thread's error from the call above.
-        if name.is_some() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            // SAFETY: handle was opened above and is not shared.
-            unsafe { CloseHandle(handle) };
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyConflict,
-                "a Job Object with this custody name already exists",
-            ));
-        }
-
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if leaf {
-            // Microsoft JOBOBJECT_BASIC_LIMIT_INFORMATION: a second process
-            // exceeds this Job's limit and cannot be admitted. No breakaway flags.
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        }
-        // SAFETY: `limits` has the exact structure and size required by this
-        // information class and remains valid for the duration of the call.
-        if unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        } == 0
-        {
-            let error = std::io::Error::last_os_error();
-            // SAFETY: handle was created above and is not shared.
-            unsafe { CloseHandle(handle) };
-            return Err(io_error("configure process Job Object", error));
-        }
+            match eliot_plugin::native_cli::create_kill_on_close_job(name.map(OsStr::new), leaf) {
+                Ok(handle) => handle,
+                Err(error)
+                    if name.is_some()
+                        && error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) =>
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyConflict,
+                        "a Job Object with this custody name already exists",
+                    ));
+                }
+                Err(error) => {
+                    return Err(io_error("create or configure process Job Object", error));
+                }
+            };
         Ok(Self {
             handle,
             query: Arc::new(Mutex::new(None)),
@@ -891,7 +856,7 @@ impl Job {
         // The process was created with CREATE_SUSPENDED, so assignment occurs
         // before any child instruction can execute.
         // SAFETY: both handles are live and owned by this launch operation.
-        if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
+        if unsafe { AssignProcessToJobObject(self.raw_handle(), process) } == 0 {
             let error = std::io::Error::last_os_error();
             let mut in_job = 0;
             // SAFETY: process is still suspended and the output flag is writable.
@@ -917,7 +882,7 @@ impl Job {
         let status = unsafe { NtResumeProcess(process) };
         if status < 0 {
             // SAFETY: the Job owns the suspended process and kills its members.
-            unsafe { TerminateJobObject(self.handle, 1) };
+            unsafe { TerminateJobObject(self.raw_handle(), 1) };
             return Err(Error::new(
                 ErrorCode::ProcessResumeFailed,
                 format!("NtResumeProcess returned status {status:#x}"),
@@ -928,7 +893,7 @@ impl Job {
 
     pub(crate) fn terminate(&self) -> Result<()> {
         // SAFETY: this wrapper owns a live Job handle.
-        if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
+        if unsafe { TerminateJobObject(self.raw_handle(), 1) } == 0 {
             Err(io_error(
                 "terminate process Job Object",
                 std::io::Error::last_os_error(),
@@ -946,8 +911,6 @@ impl Drop for Job {
         // original handle: kill-on-close remains effective even if termination fails.
         let _ = self.terminate();
         self.query.lock_recover().take();
-        // SAFETY: this object uniquely owns the handle.
-        unsafe { CloseHandle(self.handle) };
     }
 }
 

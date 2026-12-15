@@ -885,86 +885,27 @@ impl WorkspaceManager {
         &self,
         scope: &CommandScope,
         #[cfg(windows)] start: &str,
-        mut command: Command,
+        command: Command,
     ) -> Result<()> {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = {
-            self.inner
-                .store
-                .admission()
-                .await
-                .require_task_workspace_creation(scope, now_ms())?;
+        self.inner
+            .store
+            .admission()
+            .await
+            .require_task_workspace_creation(scope, now_ms())?;
+        crate::scripts::process::run_workspace_mutator(
+            command,
             #[cfg(windows)]
-            let child = OwnedChild::spawn_integration(command, start, async |identity| {
+            start,
+            #[cfg(any(windows, target_os = "linux"))]
+            async |identity| {
                 self.inner
                     .store
                     .record_task_workspace_process(scope, identity)
                     .await
-            })
-            .await;
-            #[cfg(not(windows))]
-            let child = OwnedChild::spawn_report(command);
-            let child = child.map_err(crate::platform::custody::AgentSpawnError::into_error)?;
-            #[cfg(target_os = "linux")]
-            {
-                let identity = child.linux_root_identity().ok_or_else(|| {
-                    problem(
-                        ErrorCode::Unknown,
-                        "Task workspace Git identity is unavailable",
-                    )
-                })?;
-                self.inner
-                    .store
-                    .record_task_workspace_process(scope, &identity)
-                    .await?;
-            }
-            child
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let exited = timeout_at(Instant::now() + GIT_TIME, child.wait_exit_unreaped()).await;
-            if !matches!(exited, Ok(Ok(()))) {
-                let _ = child.terminate();
-                return Err(problem(
-                    ErrorCode::Unknown,
-                    "Task workspace Git exit needs readback",
-                ));
-            }
-            if !child.wait_group_empty_except_leader(CLEANUP_TIME).await? {
-                return Err(problem(
-                    ErrorCode::Unknown,
-                    "Task workspace Git family is still live",
-                ));
-            }
-        }
-        match timeout_at(Instant::now() + GIT_TIME, child.wait()).await {
-            Ok(Ok(status)) if status.success() => {
-                #[cfg(windows)]
-                if !child.wait_family_empty(CLEANUP_TIME).await? {
-                    return Err(problem(
-                        ErrorCode::Unknown,
-                        "Task workspace Git family is still live",
-                    ));
-                }
-                Ok(())
-            }
-            Ok(_) => Err(problem(
-                ErrorCode::Unknown,
-                "Task workspace Git creation needs readback",
-            )),
-            Err(_) => {
-                let _ = child.terminate();
-                let _ = timeout_at(Instant::now() + CLEANUP_TIME, child.wait()).await;
-                Err(problem(
-                    ErrorCode::Unknown,
-                    "Task workspace Git creation timed out",
-                ))
-            }
-        }
+            },
+            GIT_TIME,
+        )
+        .await
     }
 }
 

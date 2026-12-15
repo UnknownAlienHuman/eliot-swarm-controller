@@ -797,7 +797,7 @@ async fn task_gh_process(
     cancellation: watch::Receiver<bool>,
 ) -> Result<ProcessOutcome> {
     let command = build_task_gh_command(gh, args, workspace)?;
-    Ok(run_progress_process(command, stdin, Arc::clone(policy), cancellation).await)
+    Ok(run_check_process(command, stdin, Arc::clone(policy), cancellation, None, None).await)
 }
 
 #[expect(

@@ -312,7 +312,8 @@ fn spawn_http(config: &CloudMcpConfig, data_root: &Path, credential: &str) -> Re
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     add_minimal_os_environment(&mut command)?;
-    OwnedChild::spawn(command)
+    crate::scripts::process::spawn_process(command)
+        .map_err(crate::platform::custody::AgentSpawnError::into_error)
 }
 
 #[expect(
@@ -345,7 +346,8 @@ fn spawn_tunnel(
         // Connector diagnostics may include private route and credential data.
         .stderr(Stdio::null());
     add_minimal_os_environment(&mut command)?;
-    OwnedChild::spawn(command)
+    crate::scripts::process::spawn_process(command)
+        .map_err(crate::platform::custody::AgentSpawnError::into_error)
 }
 
 /// Supervisor-owned stderr capture for one managed child, following the

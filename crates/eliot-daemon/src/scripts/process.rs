@@ -6,7 +6,6 @@ use crate::daemon_process::{
     BoundedCapture, CheckStallEvidence, ProgressReader, capture_bounded, watch_progress,
 };
 use crate::platform::{CustodyGuarantee, CustodyObserver, OwnedChild, custody::AgentSpawnError};
-#[cfg(windows)]
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
 use eliot_plugin::{StderrCapture, spawn_stderr};
@@ -29,7 +28,7 @@ use std::{
 use tokio::process::Command;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::ChildStdin,
+    process::{ChildStdin, ChildStdout},
     sync::watch,
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
@@ -351,7 +350,7 @@ impl IntegrationLease {
         }
         #[cfg(not(windows))]
         {
-            OwnedChild::spawn_report(command)
+            spawn_process(command)
         }
     }
 
@@ -518,7 +517,7 @@ impl ProcessLease {
                 )
                 .await;
                 #[cfg(not(windows))]
-                OwnedChild::spawn_report(command)
+                spawn_process(command)
             }
         }
     }
@@ -535,7 +534,259 @@ impl ProcessLease {
     }
 }
 
-struct InterruptedProcess<'a> {
+/// Long-lived services and native readers take over the live pipes themselves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "Transfer a prepared command into process custody."
+)]
+pub(crate) fn spawn_process(mut command: Command) -> Result<OwnedChild, AgentSpawnError> {
+    command.kill_on_drop(true);
+    OwnedChild::spawn_report(command)
+}
+
+pub(crate) type GitStdout = ProgressReader<ChildStdout>;
+
+pub(crate) struct GitProcess<'a> {
+    child: OwnedChild,
+    input: Option<&'a [u8]>,
+    pub(crate) observer: Option<CustodyObserver>,
+}
+
+pub(crate) struct GitCapture<T> {
+    pub(crate) result: eliot_core::Result<(ExitStatus, T, Vec<u8>)>,
+    // Absence proves that cleanup settled, including on cancellation or an I/O error.
+    pub(crate) quiescence_class: Option<&'static str>,
+}
+
+pub(crate) async fn git_output(
+    reader: impl AsyncRead + Unpin,
+    cap: usize,
+    stream: &'static str,
+) -> eliot_core::Result<Vec<u8>> {
+    let capture = capture_bounded(reader, cap, 8192)
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Git output capture failed"))?;
+    if capture.exceeded {
+        return Err(Error::new(
+            ErrorCode::OutputTooLarge,
+            "Git output exceeded the process capture bound",
+        )
+        .with_where(stream));
+    }
+    Ok(capture.bytes)
+}
+
+impl<'a> GitProcess<'a> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Git probes require a fenced leaf unless helpers were admitted."
+    )]
+    pub(crate) fn start(
+        mut command: Command,
+        allow_helpers: bool,
+        input: Option<&'a [u8]>,
+    ) -> eliot_core::Result<Self> {
+        command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = if allow_helpers {
+            OwnedChild::spawn(command)?
+        } else {
+            OwnedChild::spawn_leaf(command).map_err(|error| {
+                if error.code == ErrorCode::Unavailable {
+                    Error::new(ErrorCode::GitLeafFenceUnavailable, *error.message)
+                } else {
+                    error
+                }
+            })?
+        };
+        let observer = child.observer().ok();
+        Ok(Self {
+            child,
+            observer,
+            input,
+        })
+    }
+
+    pub(crate) async fn workspace(
+        &mut self,
+        deadline: Instant,
+        cancellation: Option<&mut watch::Receiver<bool>>,
+    ) -> GitCapture<Vec<u8>> {
+        const LIMIT: usize = 128 * 1024;
+        self.capture(
+            Some(deadline),
+            cancellation,
+            LIMIT,
+            CLEANUP_GRACE,
+            |stdout| git_output(stdout, LIMIT, "git.stdout"),
+        )
+        .await
+    }
+
+    pub(crate) async fn capture<T, F: Future<Output = eliot_core::Result<T>>>(
+        &mut self,
+        deadline: Option<Instant>,
+        cancellation: Option<&mut watch::Receiver<bool>>,
+        stderr_limit: usize,
+        grace: Duration,
+        read: impl FnOnce(GitStdout) -> F,
+    ) -> GitCapture<T> {
+        let counter = deadline.is_none().then(|| Arc::new(AtomicU64::new(0)));
+        let progress = watch_progress(
+            self.observer.clone(),
+            self.child.pid(),
+            counter.clone(),
+            None,
+        );
+        let input = self.input;
+        let stdin = self.child.take_stdin();
+        let stdout = self.child.take_stdout();
+        let stderr = self.child.take_stderr();
+        let pipes = async move {
+            let missing = || Error::new(ErrorCode::ProcessPipes, "Git pipes are unavailable");
+            let write = async move {
+                if let Some(bytes) = input {
+                    let mut pipe = stdin.ok_or_else(missing)?;
+                    pipe.write_all(bytes)
+                        .await
+                        .map_err(|_| Error::new(ErrorCode::Unavailable, "Git stdin failed"))?;
+                    pipe.shutdown().await.map_err(|_| {
+                        Error::new(ErrorCode::Unavailable, "Git stdin close failed")
+                    })?;
+                }
+                Ok(())
+            };
+            let (out, err, ()) = tokio::try_join!(
+                read(ProgressReader(stdout.ok_or_else(missing)?, counter.clone())),
+                git_output(
+                    ProgressReader(stderr.ok_or_else(missing)?, counter),
+                    stderr_limit,
+                    "git.stderr"
+                ),
+                write,
+            )?;
+            Ok((out, err))
+        };
+        let mut running = RunningProcess::new(&mut self.child, self.observer.as_ref());
+        match running
+            .supervise(pipes, deadline, cancellation, progress, Some(grace))
+            .await
+        {
+            Ok((status, (out, err))) => GitCapture {
+                result: Ok((status, out, err)),
+                quiescence_class: None,
+            },
+            Err(halt) => {
+                let (status, _, settled) = stop_and_wait(
+                    running.child,
+                    running.observer,
+                    running.root_exit_observed,
+                    running.status,
+                )
+                .await;
+                let class = match &halt {
+                    Halt::Family(None) => Some("timeout"),
+                    Halt::Family(Some(error)) => Some(match error.code {
+                        ErrorCode::PlatformIo => "platform_io",
+                        ErrorCode::ProcessCustodyUnknown => "process_custody_unknown",
+                        _ => "other",
+                    }),
+                    _ if !settled || status.is_none() => Some("timeout"),
+                    _ => None,
+                };
+                let error = match halt {
+                    Halt::Io(error) => error,
+                    Halt::Stop(StopReason::Failure(ProcessFailure::Cancelled)) => {
+                        Error::new(ErrorCode::Cancelled, "Git process cancelled")
+                    }
+                    Halt::Stop(StopReason::Failure(ProcessFailure::Timeout)) => {
+                        Error::new(ErrorCode::Timeout, "Git process timed out")
+                    }
+                    _ => Error::new(
+                        ErrorCode::Unavailable,
+                        "Git process exit or family cleanup is unconfirmed",
+                    ),
+                };
+                GitCapture {
+                    result: Err(error),
+                    quiescence_class: class,
+                }
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Record workspace custody before allowing the Task Git mutator to proceed."
+)]
+pub(crate) async fn run_workspace_mutator(
+    mut command: Command,
+    #[cfg(windows)] start: &str,
+    #[cfg(any(windows, target_os = "linux"))] record: impl AsyncFnOnce(
+        &eliot_core::ProcessIdentity,
+    ) -> eliot_core::Result<()>,
+    timeout: Duration,
+) -> eliot_core::Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    let spawn = OwnedChild::spawn_integration(command, start, record).await;
+    #[cfg(not(windows))]
+    let spawn = spawn_process(command);
+    let mut child = spawn.map_err(AgentSpawnError::into_error)?;
+    let observer = child.observer().ok();
+    let unknown = || {
+        Error::new(
+            ErrorCode::Unknown,
+            "Task workspace Git creation needs readback",
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let identity = child.linux_root_identity().ok_or_else(unknown)?;
+        if let Err(error) = record(&identity).await {
+            terminate_and_wait(&mut child, observer.as_ref()).await;
+            return Err(error);
+        }
+    }
+    let mut running = RunningProcess::new(&mut child, observer.as_ref());
+    match running
+        .supervise(
+            std::future::ready(Ok::<_, ()>(())),
+            Some(Instant::now() + timeout),
+            None,
+            std::future::pending(),
+            Some(CLEANUP_GRACE),
+        )
+        .await
+    {
+        Ok((status, ())) if status.success() => Ok(()),
+        Ok(_) => Err(unknown()),
+        Err(_) => {
+            stop_and_wait(
+                running.child,
+                running.observer,
+                running.root_exit_observed,
+                running.status,
+            )
+            .await;
+            Err(unknown())
+        }
+    }
+}
+
+struct RunningProcess<'a> {
     child: &'a mut OwnedChild,
     observer: Option<&'a CustodyObserver>,
     custody: CustodyGuarantee,
@@ -567,19 +818,6 @@ pub(crate) async fn run_owned_process(
         None,
     )
     .await
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "This runner binds an integration child to its durable Git lease."
-)]
-pub(crate) async fn run_integration_process(
-    command: Command,
-    policy: Arc<SecretPolicy>,
-    cancellation: watch::Receiver<bool>,
-    lease: IntegrationLease,
-) -> ProcessOutcome {
-    run_integration_process_with_input(command, Vec::new(), policy, cancellation, lease).await
 }
 
 #[expect(
@@ -618,19 +856,6 @@ pub(crate) async fn run_check_process(
     stall_tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
 ) -> ProcessOutcome {
     run_supervised_process(command, stdin, None, policy, cancellation, lease, stall_tx).await
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "Unleased Git and forge commands use the same progress supervisor."
-)]
-pub(crate) async fn run_progress_process(
-    command: Command,
-    stdin: Vec<u8>,
-    policy: Arc<SecretPolicy>,
-    cancellation: watch::Receiver<bool>,
-) -> ProcessOutcome {
-    run_supervised_process(command, stdin, None, policy, cancellation, None, None).await
 }
 
 #[expect(
@@ -709,6 +934,142 @@ async fn run_supervised_process(
     outcome
 }
 
+/// The caller owns the pipe policy (streaming parser, redacted diagnostics or
+/// check evidence). Only this supervisor waits for the leader and its family.
+/// Keep exit evidence in the caller's frame even if a select branch interrupts I/O.
+enum Halt<E> {
+    Io(E),
+    Stop(StopReason),
+    Family(Option<Error>),
+}
+
+impl<'a> RunningProcess<'a> {
+    fn new(child: &'a mut OwnedChild, observer: Option<&'a CustodyObserver>) -> Self {
+        Self {
+            custody: child.guarantee(),
+            child,
+            observer,
+            status: None,
+            root_exit_observed: false,
+            check_executable: None,
+        }
+    }
+
+    async fn supervise<T, E>(
+        &mut self,
+        pipes: impl Future<Output = Result<T, E>>,
+        deadline: Option<Instant>,
+        cancellation: Option<&mut watch::Receiver<bool>>,
+        progress: impl Future<Output = ()>,
+        family_grace: Option<Duration>,
+    ) -> Result<(ExitStatus, T), Halt<E>> {
+        #[cfg(windows)]
+        let custody_proven = self.custody == CustodyGuarantee::Exact;
+        #[cfg(not(windows))]
+        let custody_proven = self.custody != CustodyGuarantee::Unknown && self.observer.is_some();
+        if !custody_proven {
+            return Err(Halt::Stop(StopReason::Unknown(ProcessUncertainty::Custody)));
+        }
+        let run = async {
+            let root = async {
+                match wait_root_exit(self.child).await {
+                    #[cfg(not(target_os = "linux"))]
+                    Ok(RootExitWait::Reaped(exit)) => self.status = Some(exit),
+                    #[cfg(target_os = "linux")]
+                    Ok(RootExitWait::Unreaped) => {}
+                    Err(_) => {
+                        return Err(Halt::Stop(StopReason::Unknown(ProcessUncertainty::Exit)));
+                    }
+                }
+                self.root_exit_observed = true;
+                Ok(())
+            };
+            let (output, ()) = tokio::try_join!(async { pipes.await.map_err(Halt::Io) }, root)?;
+            let until = family_grace
+                .map(|grace| Instant::now() + grace)
+                .or(deadline);
+            match wait_for_quiescence(self.child, self.observer, until).await {
+                Ok(true) => {}
+                Ok(false) if family_grace.is_none() && deadline.is_some() => {
+                    return Err(Halt::Stop(StopReason::Failure(ProcessFailure::Timeout)));
+                }
+                Ok(false) => return Err(Halt::Family(None)),
+                Err(error) => return Err(Halt::Family(Some(error))),
+            }
+            Ok(output)
+        };
+        let output = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(rx) = cancellation {
+                    wait_for_cancellation(rx).await;
+                } else {
+                    std::future::pending().await
+                }
+            } => return Err(Halt::Stop(StopReason::Failure(ProcessFailure::Cancelled))),
+            _ = async {
+                if let Some(at) = deadline { sleep_until(at).await }
+                else { std::future::pending().await }
+            } => return Err(Halt::Stop(StopReason::Failure(ProcessFailure::Timeout))),
+            _ = progress, if deadline.is_none() => unreachable!(),
+            result = run => result?,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            // Retain the birth-checked leader until the last group signal and
+            // scan. Never signal a saved PGID after reaping its leader.
+            let _ = self.child.terminate();
+            if !matches!(
+                self.child
+                    .wait_group_empty_except_leader(CLEANUP_GRACE)
+                    .await,
+                Ok(true)
+            ) {
+                return Err(Halt::Family(None));
+            }
+            self.status = match timeout_at(Instant::now() + CLEANUP_GRACE, self.child.wait()).await
+            {
+                Ok(Ok(status)) => Some(status),
+                _ => return Err(Halt::Stop(StopReason::Unknown(ProcessUncertainty::Exit))),
+            };
+            if !matches!(
+                self.observer
+                    .and_then(|o| o.known_process_group_empty().ok()),
+                Some(true)
+            ) {
+                return Err(Halt::Family(None));
+            }
+        }
+        Ok((self.status.expect("supervised root was reaped"), output))
+    }
+}
+
+impl ProcessIo {
+    async fn complete(&mut self) -> Result<(), StopReason> {
+        let input = async {
+            let result = (&mut self.stdin_task).await;
+            let ok = matches!(result, Ok(Ok(())));
+            self.stdin_result = Some(result);
+            ok.then_some(())
+                .ok_or(StopReason::Unknown(ProcessUncertainty::Stdin))
+        };
+        let output = async {
+            let result = (&mut self.stdout_task).await;
+            let outcome = match &result {
+                Ok(Ok(capture)) if capture.stdout.exceeded => {
+                    Err(StopReason::Failure(ProcessFailure::OutputLimit))
+                }
+                Ok(Ok(_)) => Ok(()),
+                _ => Err(StopReason::Unknown(ProcessUncertainty::Stdout)),
+            };
+            self.stdout_result = Some(result);
+            outcome
+        };
+        tokio::try_join!(input, output)?;
+        Ok(())
+    }
+}
+
 enum RootExitWait {
     #[cfg(not(target_os = "linux"))]
     Reaped(ExitStatus),
@@ -761,7 +1122,7 @@ async fn run_owned_process_inner(
     let spawn = if let Some(lease) = &lease {
         lease.spawn(command).await
     } else {
-        OwnedChild::spawn_report(command)
+        spawn_process(command)
     };
     let mut child = match spawn {
         Ok(child) => child,
@@ -819,7 +1180,7 @@ async fn run_owned_process_inner(
     let stdout_pipe = ProgressReader(stdout_pipe, stall_output.clone());
     let stderr_pipe = ProgressReader(stderr_pipe, stall_output.clone());
     let progress = watch_progress(observer.clone(), child.pid(), stall_output, stall_tx);
-    tokio::pin!(progress);
+
     let (stdout_task, stderr_task) =
         match lease.as_ref().and_then(ProcessLease::policy_output_limit) {
             Some(limit) => (
@@ -844,210 +1205,30 @@ async fn run_owned_process_inner(
         stdout_result: None,
         stderr_task,
     };
-    #[cfg(target_os = "linux")]
-    let status = None;
-    #[cfg(not(target_os = "linux"))]
-    let mut status = None;
-    let mut root_exit_observed = false;
-    let custody_unavailable = {
-        #[cfg(windows)]
-        {
-            false
-        }
-        #[cfg(unix)]
-        {
-            custody == CustodyGuarantee::Unknown || observer.is_none()
-        }
-        #[cfg(not(any(windows, unix)))]
-        {
-            true
-        }
-    };
-    let mut stop = custody_unavailable.then_some(StopReason::Unknown(ProcessUncertainty::Custody));
+    let mut running = RunningProcess::new(&mut child, observer.as_ref());
+    running.check_executable = check_executable.clone();
 
-    while stop.is_none() {
-        if io.stdin_result.is_some() && io.stdout_result.is_some() && root_exit_observed {
-            break;
-        }
-
-        tokio::select! {
-            biased;
-            _ = wait_for_cancellation(&mut cancellation) => {
-                stop = Some(StopReason::Failure(ProcessFailure::Cancelled));
-            }
-            _ = async {
-                match deadline {
-                    Some(at) => sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            }, if deadline.is_some() => {
-                stop = Some(StopReason::Failure(ProcessFailure::Timeout));
-            }
-            _ = &mut progress, if deadline.is_none() => unreachable!(),
-            result = &mut io.stdin_task, if io.stdin_result.is_none() => {
-                let complete = matches!(&result, Ok(Ok(())));
-                io.stdin_result = Some(result);
-                if !complete {
-                    stop = Some(StopReason::Unknown(ProcessUncertainty::Stdin));
-                }
-            }
-            result = &mut io.stdout_task, if io.stdout_result.is_none() => {
-                let output_limit = matches!(&result, Ok(Ok(capture)) if capture.stdout.exceeded);
-                let complete = matches!(&result, Ok(Ok(_)));
-                io.stdout_result = Some(result);
-                if output_limit {
-                    stop = Some(StopReason::Failure(ProcessFailure::OutputLimit));
-                } else if !complete {
-                    stop = Some(StopReason::Unknown(ProcessUncertainty::Stdout));
-                }
-            }
-            result = wait_root_exit(&mut child), if !root_exit_observed => {
-                match result {
-                    #[cfg(not(target_os = "linux"))]
-                    Ok(RootExitWait::Reaped(exit)) => {
-                        status = Some(exit);
-                        root_exit_observed = true;
-                    }
-                    #[cfg(target_os = "linux")]
-                    Ok(RootExitWait::Unreaped) => root_exit_observed = true,
-                    Err(_) => stop = Some(StopReason::Unknown(ProcessUncertainty::Exit)),
-                }
-            }
-        }
-    }
-
-    let interrupted = InterruptedProcess {
-        child: &mut child,
-        observer: observer.as_ref(),
-        custody,
-        status,
-        root_exit_observed,
-        check_executable: check_executable.clone(),
-    };
-    if let Some(stop) = stop {
-        return settle_interrupted(interrupted, stop, io).await;
-    }
-
-    if !root_exit_observed {
-        return ProcessOutcome::Unknown {
-            reason: ProcessUncertainty::Exit,
-            quiescent: false,
-        };
-    }
-    let stdout = match io.stdout_result.take() {
-        Some(Ok(Ok(stdout))) => stdout,
-        _ => unreachable!("stdout errors exit through the cleanup path"),
-    };
-    if !matches!(io.stdin_result.as_ref(), Some(Ok(Ok(())))) || stdout.stdout.exceeded {
-        io.stdout_result = Some(Ok(Ok(stdout)));
-        return settle_interrupted(
-            interrupted,
-            StopReason::Unknown(ProcessUncertainty::Stdin),
-            io,
+    let status = match running
+        .supervise(
+            io.complete(),
+            deadline,
+            Some(&mut cancellation),
+            progress,
+            None,
         )
-        .await;
-    }
-
-    let quiescence = match deadline {
-        Some(at) => tokio::select! {
-            biased;
-            _ = wait_for_cancellation(&mut cancellation) => {
-                Err(StopReason::Failure(ProcessFailure::Cancelled))
-            }
-            _ = sleep_until(at) => {
-                Err(StopReason::Failure(ProcessFailure::Timeout))
-            }
-            result = wait_for_quiescence(interrupted.child, interrupted.observer, at) => {
-                result.map_err(|_| StopReason::Unknown(ProcessUncertainty::Quiescence))
-            }
-        },
-        None => tokio::select! {
-            biased;
-            _ = wait_for_cancellation(&mut cancellation) => {
-                Err(StopReason::Failure(ProcessFailure::Cancelled))
-            }
-            _ = &mut progress => unreachable!(),
-            result = wait_for_quiescence_unbounded(interrupted.child, interrupted.observer) => {
-                result.map_err(|_| StopReason::Unknown(ProcessUncertainty::Quiescence))
-            }
-        },
-    };
-    match quiescence {
-        Ok(true) => {}
-        Ok(false) => {
-            io.stdout_result = Some(Ok(Ok(stdout)));
-            let stop = match deadline {
-                Some(_) => StopReason::Failure(ProcessFailure::Timeout),
-                None => StopReason::Unknown(ProcessUncertainty::Quiescence),
-            };
-            return settle_interrupted(interrupted, stop, io).await;
-        }
-        Err(stop) => {
-            io.stdout_result = Some(Ok(Ok(stdout)));
-            return settle_interrupted(interrupted, stop, io).await;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
+        .await
     {
-        if let Some(stop) = pending_interruption_opt(deadline, &cancellation) {
-            io.stdout_result = Some(Ok(Ok(stdout)));
-            return settle_interrupted(interrupted, stop, io).await;
-        }
-
-        // The pre-reap observation is read-only. Reuse the validated owner
-        // signal, then rescan while the exact leader still anchors the PGID.
-        let _ = interrupted.child.terminate();
-        let final_quiescent = matches!(
-            interrupted
-                .child
-                .wait_group_empty_except_leader(CLEANUP_GRACE)
-                .await,
-            Ok(true)
-        );
-        if !final_quiescent {
-            io.stdout_result = Some(Ok(Ok(stdout)));
-            return settle_interrupted(
-                interrupted,
-                StopReason::Unknown(ProcessUncertainty::Quiescence),
-                io,
-            )
-            .await;
-        }
-        if let Some(stop) = pending_interruption_opt(deadline, &cancellation) {
-            io.stdout_result = Some(Ok(Ok(stdout)));
-            return settle_interrupted(interrupted, stop, io).await;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    let status = match timeout_at(Instant::now() + CLEANUP_GRACE, child.wait()).await {
-        Ok(Ok(status)) => status,
-        _ => {
-            return ProcessOutcome::Unknown {
-                reason: ProcessUncertainty::Exit,
-                quiescent: false,
+        Ok((status, ())) => status,
+        Err(halt) => {
+            let stop = match halt {
+                Halt::Io(stop) | Halt::Stop(stop) => stop,
+                Halt::Family(_) => StopReason::Unknown(ProcessUncertainty::Quiescence),
             };
+            return settle_interrupted(running, stop, io).await;
         }
     };
-    #[cfg(target_os = "linux")]
-    if !matches!(
-        observer
-            .as_ref()
-            .and_then(|observer| observer.known_process_group_empty().ok()),
-        Some(true)
-    ) {
-        return ProcessOutcome::Unknown {
-            reason: ProcessUncertainty::Quiescence,
-            quiescent: false,
-        };
-    }
-    #[cfg(not(target_os = "linux"))]
-    let Some(status) = status else {
-        return ProcessOutcome::Unknown {
-            reason: ProcessUncertainty::Exit,
-            quiescent: false,
-        };
+    let Some(Ok(Ok(stdout))) = io.stdout_result.take() else {
+        unreachable!("stdout errors exit through the cleanup path")
     };
 
     let stderr = finish_stderr(io.stderr_task, Instant::now() + CLEANUP_GRACE).await;
@@ -1189,26 +1370,12 @@ async fn write_stdin(mut stdin: ChildStdin, bytes: Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-async fn settle_interrupted(
-    interrupted: InterruptedProcess<'_>,
-    stop: StopReason,
-    io: ProcessIo,
-) -> ProcessOutcome {
-    let InterruptedProcess {
-        child,
-        observer,
-        custody,
-        mut status,
-        root_exit_observed,
-        check_executable,
-    } = interrupted;
-    let ProcessIo {
-        mut stdin_task,
-        stdin_result,
-        mut stdout_task,
-        mut stdout_result,
-        stderr_task,
-    } = io;
+async fn stop_and_wait(
+    child: &mut OwnedChild,
+    observer: Option<&CustodyObserver>,
+    root_exit_observed: bool,
+    mut status: Option<ExitStatus>,
+) -> (Option<ExitStatus>, bool, bool) {
     #[cfg(target_os = "linux")]
     let root_exit_observed = root_exit_observed || child.try_wait_exit_unreaped().unwrap_or(false);
     let exit_was_known_before_cleanup = root_exit_observed;
@@ -1217,7 +1384,8 @@ async fn settle_interrupted(
     #[cfg(target_os = "linux")]
     let quiescent = {
         let mut root_exit_observed = root_exit_observed;
-        settle_linux_custody(child, observer, &mut root_exit_observed, &mut status).await
+        status.is_none()
+            && settle_linux_custody(child, observer, &mut root_exit_observed, &mut status).await
     };
     #[cfg(not(target_os = "linux"))]
     let quiescent = {
@@ -1231,7 +1399,7 @@ async fn settle_interrupted(
 
         let quiescent = if status.is_some() {
             matches!(
-                wait_for_quiescence(child, observer, cleanup_deadline).await,
+                wait_for_quiescence(child, observer, Some(cleanup_deadline)).await,
                 Ok(true)
             )
         } else {
@@ -1244,12 +1412,38 @@ async fn settle_interrupted(
             // The Job remains a safe family handle after the direct process exits.
             let _ = child.terminate();
             matches!(
-                wait_for_quiescence(child, observer, Instant::now() + CLEANUP_GRACE).await,
+                wait_for_quiescence(child, observer, Some(Instant::now() + CLEANUP_GRACE)).await,
                 Ok(true)
             )
         };
         quiescent
     };
+
+    (status, exit_was_known_before_cleanup, quiescent)
+}
+
+async fn settle_interrupted(
+    interrupted: RunningProcess<'_>,
+    stop: StopReason,
+    io: ProcessIo,
+) -> ProcessOutcome {
+    let RunningProcess {
+        child,
+        observer,
+        custody,
+        status,
+        root_exit_observed,
+        check_executable,
+    } = interrupted;
+    let ProcessIo {
+        mut stdin_task,
+        stdin_result,
+        mut stdout_task,
+        mut stdout_result,
+        stderr_task,
+    } = io;
+    let (status, exit_was_known_before_cleanup, quiescent) =
+        stop_and_wait(child, observer, root_exit_observed, status).await;
 
     let capture_deadline = Instant::now() + CLEANUP_GRACE;
     let stdin_result = match stdin_result {
@@ -1477,35 +1671,26 @@ impl StopReason {
 }
 
 async fn terminate_and_wait(child: &mut OwnedChild, observer: Option<&CustodyObserver>) -> bool {
-    let _ = child.terminate();
-    #[cfg(target_os = "linux")]
-    {
-        let mut root_exit_observed = false;
-        let mut status = None;
-        return settle_linux_custody(child, observer, &mut root_exit_observed, &mut status).await;
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let deadline = Instant::now() + CLEANUP_GRACE;
-        let status = matches!(timeout_at(deadline, child.wait()).await, Ok(Ok(_)));
-        status
-            && matches!(
-                wait_for_quiescence(child, observer, deadline).await,
-                Ok(true)
-            )
-    }
+    stop_and_wait(child, observer, false, None).await.2
 }
 
 async fn wait_for_quiescence(
     child: &mut OwnedChild,
     observer: Option<&CustodyObserver>,
-    deadline: Instant,
-) -> Result<bool, ()> {
+    deadline: Option<Instant>,
+) -> eliot_core::Result<bool> {
     #[cfg(any(windows, target_os = "linux"))]
     {
         let _ = observer;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        wait_family_empty(child, remaining).await.map_err(|_| ())
+        loop {
+            let remaining = deadline.map_or(CLEANUP_GRACE, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            let empty = wait_family_empty(child, remaining).await?;
+            if empty || deadline.is_some() {
+                return Ok(empty);
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -1514,55 +1699,20 @@ async fn wait_for_quiescence(
             return Ok(false);
         };
         loop {
-            match observer.known_process_group_empty().map_err(|_| ())? {
-                true => return Ok(true),
-                false if Instant::now() >= deadline => return Ok(false),
-                false => {
-                    sleep_until((Instant::now() + Duration::from_millis(50)).min(deadline)).await;
-                }
+            if observer.known_process_group_empty()? {
+                return Ok(true);
             }
+            let now = Instant::now();
+            if deadline.is_some_and(|at| now >= at) {
+                return Ok(false);
+            }
+            let next = now + Duration::from_millis(50);
+            sleep_until(deadline.map_or(next, |at| at.min(next))).await;
         }
     }
     #[cfg(not(any(windows, unix)))]
     {
         let _ = (child, observer, deadline);
-        Ok(false)
-    }
-}
-
-async fn wait_for_quiescence_unbounded(
-    child: &mut OwnedChild,
-    observer: Option<&CustodyObserver>,
-) -> Result<bool, ()> {
-    #[cfg(any(windows, target_os = "linux"))]
-    {
-        let _ = observer;
-        loop {
-            match wait_family_empty(child, Duration::from_secs(5)).await {
-                Ok(true) => return Ok(true),
-                Ok(false) => continue,
-                Err(_) => return Err(()),
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let _ = child;
-        let Some(observer) = observer else {
-            return Ok(false);
-        };
-        loop {
-            match observer.known_process_group_empty().map_err(|_| ())? {
-                true => return Ok(true),
-                false => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (child, observer);
         Ok(false)
     }
 }
