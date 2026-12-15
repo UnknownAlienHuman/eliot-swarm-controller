@@ -772,18 +772,6 @@ impl Router {
                     }
                 });
         }
-        if let Some(expires_at) = artifact.expires_at
-            && now_ms() < expires_at
-        {
-            return Err(Error::new(
-                if is_stand_artifact(artifact) {
-                    ErrorCode::StandNotExpired
-                } else {
-                    ErrorCode::NotExpired
-                },
-                "artifact has not expired",
-            ));
-        }
         if let Some((missing, parent)) = self.observe_cleanup_directory_absence(artifact)? {
             if item.reason != "already_absent" && missing != Path::new(&artifact.path) {
                 return Err(Error::new(
@@ -826,6 +814,18 @@ impl Router {
                 }
             })?;
             return Ok(CleanupRemoval::AlreadyAbsent { archive: None });
+        }
+        if let Some(expires_at) = artifact.expires_at
+            && now_ms() < expires_at
+        {
+            return Err(Error::new(
+                if is_stand_artifact(artifact) {
+                    ErrorCode::StandNotExpired
+                } else {
+                    ErrorCode::NotExpired
+                },
+                "artifact has not expired",
+            ));
         }
         if item.reason == "already_absent" {
             return Err(Error::new(
