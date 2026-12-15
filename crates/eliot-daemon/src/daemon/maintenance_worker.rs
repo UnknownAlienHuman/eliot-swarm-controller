@@ -6,8 +6,13 @@ use crate::{
     config, logging,
     maintenance::{maintenance_join_error, run_epochs},
 };
-use eliot_core::{Result, SecretPolicy};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::watch;
 
 type PendingCatalogues = Arc<tokio::sync::Mutex<Vec<eliot_store::ModelCatalogueArtifact>>>;
@@ -32,7 +37,18 @@ pub(super) async fn run(
     catalogues: PendingCatalogues,
 ) -> Result<()> {
     let reactions_enabled = initial.attention.provider_refusal.enabled;
+    #[cfg(windows)]
+    let legacy_scratch = run_legacy_scratch_import(
+        store.clone(),
+        data_root.clone(),
+        policy.clone(),
+        shutdown.clone(),
+        Duration::from_secs(initial.retention.maintenance_interval_seconds()),
+    );
+    #[cfg(not(windows))]
+    let legacy_scratch = std::future::ready(Ok(()));
     tokio::try_join!(
+        legacy_scratch,
         run_retention(
             store.clone(),
             router.clone(),
@@ -54,6 +70,51 @@ pub(super) async fn run(
         run_historical_turn_reconciliation(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_cleanup_inventory_discovery(router, policy, shutdown),
     )?;
+    Ok(())
+}
+
+/// Independent of automatic deletion policy and of catalogue retirement.
+/// Drain the blocking pass on shutdown. Only failed scans need another pass.
+#[cfg(windows)]
+async fn run_legacy_scratch_import(
+    store: crate::rpc_latency::StoreHandle,
+    root: PathBuf,
+    policy: Arc<SecretPolicy>,
+    mut shutdown: watch::Receiver<bool>,
+    retry: Duration,
+) -> Result<()> {
+    while !*shutdown.borrow() {
+        let store = store.clone();
+        let root = root.clone();
+        let scan_policy = policy.clone();
+        let stop = shutdown.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(
+                crate::update_backup::import_legacy_runtime_scratch(
+                    &root,
+                    &store,
+                    &scan_policy,
+                    &stop,
+                ),
+            )
+        })
+        .await
+        .map_err(|error| maintenance_join_error("legacy Runtime scratch scan", &error))
+        .and_then(|result| result);
+        let Err(error) = result else {
+            break;
+        };
+        logging::record(
+            &policy,
+            "daemon.runtime_scratch_import_failed",
+            &[],
+            Some(&error),
+        );
+        tokio::select! {
+            _ = tokio::time::sleep_until(tokio::time::Instant::now() + retry) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
     Ok(())
 }
 
@@ -438,7 +499,92 @@ async fn run_stale_update_backup_sweep(
     Ok(())
 }
 
-async fn retry_catalogues(
+fn catalogue_reader_exited(process: &eliot_core::ProcessIdentity) -> bool {
+    if !matches!(crate::platform::exact_process_alive(process), Ok(false)) {
+        return false;
+    }
+    // Windows readers run in kill-on-close Jobs. A Linux process group
+    // can outlive both the daemon and the recorded leader on the same boot.
+    #[cfg(target_os = "linux")]
+    return crate::platform::unix::host_boot_id().is_ok_and(|boot| {
+        boot != process.host_boot_id
+            || matches!(
+                crate::platform::unix::recorded_process_group_empty(process.pid),
+                Ok(true)
+            )
+    });
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// Inventory may observe a reader created after publication. Check its
+/// binding when reporting and never add discoveries to the boot receipts.
+async fn inventory_catalogues(
+    plugins: &Path,
+    store: &crate::rpc_latency::StoreHandle,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<()> {
+    use crate::platform::script_file::{Directory, cleanup};
+
+    if fs::symlink_metadata(plugins).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    // Discovery must allow current readers to write and close on Windows.
+    let scan = Directory::open_for_measurement(plugins)
+        .ok()
+        .and_then(|parent| {
+            let entries = parent.entries().ok()?;
+            Some((parent, entries))
+        });
+    let Some((parent, entries)) = scan else {
+        store.admission().await.report_model_catalogue(
+            &plugins.to_string_lossy(),
+            "model_catalogue_scan_unavailable",
+            None,
+        )?;
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if *shutdown.borrow() {
+            break;
+        }
+        let Ok(meta) = parent.entry_metadata(&entry) else {
+            continue;
+        };
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || crate::platform::is_reparse_point(&meta)
+        {
+            continue;
+        }
+        let path = plugins
+            .join(entry.file_name())
+            .join(eliot_plugin::protocol::MODEL_READER_DIR);
+        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let identity = Directory::open_for_measurement(&path)
+            .and_then(|dir| cleanup::catalogue_identity(&dir))
+            .ok();
+        let reason = if identity.is_some() {
+            "model_catalogue_orphan"
+        } else {
+            "model_catalogue_scan_unavailable"
+        };
+        store.admission().await.report_model_catalogue(
+            &path.to_string_lossy(),
+            reason,
+            identity.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs on a blocking worker. Only the frozen receipt can authorize a
+/// removal. The Store statement for the plan ends before recursive I/O.
+async fn sweep_catalogues(
+    data_root: PathBuf,
+    inventory: bool,
     store: crate::rpc_latency::StoreHandle,
     catalogues: PendingCatalogues,
     shutdown: watch::Receiver<bool>,
@@ -447,16 +593,33 @@ async fn retry_catalogues(
     use eliot_store::ModelCatalogueSettlement;
 
     let mut pending = catalogues.lock().await;
+    let plugins = fs::canonicalize(data_root)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "model catalogue root unavailable"))?
+        .join("plugins");
     for index in (0..pending.len()).rev() {
         if *shutdown.borrow() {
-            break;
+            return Ok(());
         }
         let row = &pending[index];
-        if !super::catalogue_reader_exited(&row.process) {
+        let instance = Path::new(&row.path).parent();
+        let settlement = if instance.and_then(Path::parent) != Some(plugins.as_path()) {
+            store.admission().await.report_model_catalogue(
+                &row.path,
+                "model_catalogue_retained",
+                None,
+            )?;
+            ModelCatalogueSettlement::Retained
+        } else if !catalogue_reader_exited(&row.process) {
+            if inventory {
+                store.admission().await.report_model_catalogue(
+                    &row.path,
+                    "model_catalogue_retained",
+                    None,
+                )?;
+            }
             continue;
-        }
-        let settlement = if store.admission().await.plan_model_catalogue_removal(row)? {
-            let _ = tokio::task::block_in_place(|| cleanup::remove_model_catalogue_dir(row));
+        } else if store.admission().await.plan_model_catalogue_removal(row)? {
+            let _ = cleanup::remove_model_catalogue_dir(row);
             store
                 .admission()
                 .await
@@ -495,6 +658,9 @@ async fn retry_catalogues(
         }
         pending.swap_remove(index);
     }
+    if inventory && !*shutdown.borrow() {
+        inventory_catalogues(&plugins, &store, &shutdown).await?;
+    }
     Ok(())
 }
 
@@ -517,6 +683,8 @@ async fn run_retention(
     );
     git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery = tokio::task::JoinSet::<Result<()>>::new();
+    let mut catalogue_sweep = tokio::task::JoinSet::<Result<()>>::new();
+    let mut inventory = true;
     let mut stale_backup_sweep = tokio::task::JoinSet::<Result<()>>::new();
     let mut boot = true;
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
@@ -537,10 +705,15 @@ async fn run_retention(
                 record_stale_update_backup_task(&policy, joined);
                 continue;
             }
+            Some(joined) = catalogue_sweep.join_next(), if !catalogue_sweep.is_empty() => {
+                if record_catalogue_sweep(&policy, joined).is_ok() {
+                    inventory = false;
+                }
+                continue;
+            }
             _ = git_gc.tick() => {
                 if *shutdown.borrow() {
-                    drain_stale_update_backup_tasks(&mut stale_backup_sweep, &policy).await;
-                    return Ok(());
+                    break;
                 }
                 if let Err(error) = crate::work_truth_repo::collect_garbage(&data_root).await {
                     logging::record(&policy, "daemon.work_truth_gc_failed", &[], Some(&error));
@@ -549,15 +722,13 @@ async fn run_retention(
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    drain_stale_update_backup_tasks(&mut stale_backup_sweep, &policy).await;
-                    return Ok(());
+                    break;
                 }
                 continue;
             }
         }
         if *shutdown.borrow() {
-            drain_stale_update_backup_tasks(&mut stale_backup_sweep, &policy).await;
-            return Ok(());
+            break;
         }
         // Reuse the existing maintenance cadence. A slow sweep stays off the
         // runtime threads and never overlaps the prior pass.
@@ -567,18 +738,22 @@ async fn run_retention(
             stale_backup_sweep
                 .spawn(async move { run_stale_update_backup_sweep(data_root, policy).await });
         }
-        // Reuse retention's startup and periodic wake. A slow inventory scan
-        // or reader must not stall retention or enqueue overlapping sweeps.
+        // Inventory once even with no receipts. A slow catalogue sweep must
+        // neither overlap its retry nor delay unrelated custody recovery.
+        if catalogue_sweep.is_empty() && (inventory || !catalogues.lock().await.is_empty()) {
+            let root = data_root.clone();
+            let store = store.clone();
+            let catalogues = catalogues.clone();
+            let shutdown = shutdown.clone();
+            catalogue_sweep.spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(sweep_catalogues(
+                    root, inventory, store, catalogues, shutdown,
+                ))
+            });
+        }
         if recovery.is_empty() {
             let router = router.clone();
             let shutdown = shutdown.clone();
-            if !catalogues.lock().await.is_empty() {
-                recovery.spawn(retry_catalogues(
-                    store.clone(),
-                    catalogues.clone(),
-                    shutdown.clone(),
-                ));
-            }
             // Boot runs its own pass after accepted command recovery.
             if !boot {
                 let router = router.clone();
@@ -636,6 +811,23 @@ async fn run_retention(
         // Also re-arm failed reads and waits when no handle could be pinned.
         router.custody_wake().notify_one();
     }
+    drain_stale_update_backup_tasks(&mut stale_backup_sweep, &policy).await;
+    while let Some(joined) = catalogue_sweep.join_next().await {
+        let _ = record_catalogue_sweep(&policy, joined);
+    }
+    Ok(())
+}
+
+fn record_catalogue_sweep(
+    policy: &SecretPolicy,
+    joined: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    joined
+        .map_err(|error| maintenance_join_error("model catalogue sweep", &error))
+        .and_then(|result| result)
+        .inspect_err(|error| {
+            logging::record(policy, "daemon.catalogue_sweep_failed", &[], Some(error))
+        })
 }
 
 fn record_stale_update_backup_task(

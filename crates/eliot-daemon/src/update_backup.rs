@@ -1894,16 +1894,20 @@ fn prove_runtime_command(
         .is_some_and(|intent| intent.intent_kind == kind && witnessed(intent.dispatch_state)))
 }
 
-/// Consume pre-ledger receipts at startup only. A directory name by itself
-/// never establishes ownership. A crash after commit can replay the import.
 #[cfg(windows)]
-pub(crate) fn import_legacy_runtime_scratch(
-    root: &Path,
-    store: &mut Store,
-    policy: &eliot_core::SecretPolicy,
-) -> Result<()> {
-    use crate::common::now_ms;
-    use crate::platform::script_file::{Directory, read};
+const LEGACY_SCRATCH_SUFFIX: &str = ".temp.json";
+
+/// The scan and a start racing ahead of it use the same pinned receipt.
+/// Only maintenance retires the marker, after the Store writer is released.
+#[cfg(windows)]
+async fn import_legacy_receipt(
+    parent: &crate::platform::script_file::Directory,
+    journal: &str,
+    bytes: &[u8],
+    store: &crate::rpc_latency::StoreHandle,
+    expected: Option<&Binding>,
+) -> Result<crate::platform::script_file::Directory> {
+    use crate::platform::script_file::Directory;
 
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1913,19 +1917,96 @@ pub(crate) fn import_legacy_runtime_scratch(
         identity: String,
     }
 
+    let old: LegacyReceipt = serde_json::from_slice(bytes)
+        .map_err(|_| restore_gap("invalid legacy Runtime scratch receipt"))?;
+    old.binding.scope.validate()?;
+    eliot_core::validate_command_id(&old.binding.start_op_id)?;
+    if old.binding.path(&parent.path)? != parent.path.join(journal)
+        || expected.is_some_and(|binding| *binding != old.binding)
+        || !retention::runtime_directory_name(&old.directory)
+        || !old.identity.rsplit_once(':').is_some_and(|(id, created)| {
+            matches!(
+                serde_json::from_str(id),
+                Ok(eliot_plugin::FileIdentity::Windows { .. })
+            ) && created.parse::<u128>().is_ok()
+        })
+    {
+        return Err(restore_gap("legacy Runtime scratch binding changed"));
+    }
+    // Absence can mean the directory moved. It does not prove migration.
+    let path = parent.path.join(&old.directory);
+    let directory = Directory::open(&path)?;
+    let owner = retention::runtime_owner(&old.binding);
+    store.read(|snapshot| {
+        // A committed import can outlive the original start evidence. The
+        // writer rechecks this exact receipt before accepting a replay.
+        if snapshot.active_scratch(&owner)?.is_some_and(|row| {
+            Path::new(&row.artifact.path) == path && row.artifact.identity == old.identity
+        }) {
+            return Ok(());
+        }
+        // Workspace setup may have created scratch before native dispatch.
+        if let eliot_core::ExecutionScope::AgentGeneration {
+            agent_id,
+            generation,
+        } = &old.binding.scope
+        {
+            // The pre-ledger receipt can outlive its Agent. The ledger keeps
+            // the exact scope and reclamation still checks workspace custody.
+            if old.binding.start_rev.is_none()
+                && (snapshot.get_agent(agent_id)?.is_none()
+                    || snapshot.get_workspace(agent_id)?.is_some_and(|workspace| {
+                        workspace.target_generation == *generation
+                            && workspace.start_command_id == old.binding.start_op_id
+                    }))
+            {
+                return Ok(());
+            }
+        }
+        prove_runtime_start(snapshot, &old.binding, journal).map(drop)
+    })?;
+    if directory.creation_identity()? == old.identity {
+        store
+            .import_runtime_scratch(owner, &path, &old.identity)
+            .await?;
+    } else if expected.is_none() {
+        // Only maintenance can settle a verified receipt for a foreign
+        // directory. The event grants no rights over its replacement.
+        store.record_foreign_runtime_scratch(journal).await?;
+    } else {
+        return Err(restore_gap("legacy Runtime scratch was replaced"));
+    }
+    Ok(directory)
+}
+
+/// One post-publication pass. A crash after commit replays the same identity.
+#[cfg(windows)]
+pub(crate) async fn import_legacy_runtime_scratch(
+    root: &Path,
+    store: &crate::rpc_latency::StoreHandle,
+    policy: &eliot_core::SecretPolicy,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    use crate::platform::script_file::Directory;
+    use crate::rpc_latency::RetentionWait;
+
     let plugins = root.join("plugins");
-    if !plugins.try_exists().map_err(journal_io)? {
+    let scan_error = |error| io_error("enumerate legacy Runtime scratch receipts", error);
+    if !plugins.try_exists().map_err(scan_error)? {
         return Ok(());
     }
     let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
     let parent = Directory::open(&plugins)?;
-    for entry in fs::read_dir(&plugins).map_err(journal_io)? {
-        let name = entry.map_err(journal_io)?.file_name();
+    for entry in parent.entries().map_err(scan_error)? {
+        if *shutdown.borrow() {
+            break;
+        }
+        let name = entry.map_err(scan_error)?.file_name();
         let Some(marker) = name.to_str() else {
             continue;
         };
         let Some(journal) = marker
-            .strip_suffix(".temp.json")
+            .strip_suffix(LEGACY_SCRATCH_SUFFIX)
             .filter(|s| runtime_journal_name(s))
         else {
             continue;
@@ -1938,56 +2019,25 @@ pub(crate) fn import_legacy_runtime_scratch(
                 "Check the original Runtime receipt and directory identity.".to_owned(),
             ),
         };
-        let import = (|| -> Result<()> {
+        let import = async {
             let mut file = parent.pinned_file(marker)?;
-            let bytes = read(&mut file)?;
+            let bytes = crate::platform::script_file::read(&mut file)?;
             // An unchanged corrupt receipt already has its Owner decision.
             // A corrected receipt must be eligible for import at the same path.
             wait.reason = format!(
                 "Invalid legacy Runtime scratch receipt or binding {marker} (SHA-256 {}).",
                 eliot_core::task_revision_digest(&bytes)
             );
-            if store.runtime_retention_wait_matches(marker, Some(&wait))? {
+            if store.read(|s| s.runtime_retention_wait_matches(marker, Some(&wait)))? {
                 return Ok(());
             }
-            let old: LegacyReceipt = serde_json::from_slice(&bytes)
-                .map_err(|_| restore_gap("invalid legacy Runtime scratch receipt"))?;
-            if old.binding.path(&plugins)? != plugins.join(journal)
-                || !retention::runtime_directory_name(&old.directory)
-                || !old.identity.rsplit_once(':').is_some_and(|(id, created)| {
-                    matches!(
-                        serde_json::from_str(id),
-                        Ok(eliot_plugin::FileIdentity::Windows { .. })
-                    ) && created.parse::<u128>().is_ok()
-                })
-            {
-                return Err(restore_gap("legacy Runtime scratch binding changed"));
-            }
-            let path = plugins.join(&old.directory);
-            if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                let directory = Directory::open(&path)?;
-                if directory.creation_identity()? != old.identity {
-                    store.record_foreign_runtime_scratch(journal, now_ms())?;
-                } else {
-                    if matches!(
-                        old.binding.scope,
-                        eliot_core::ExecutionScope::TaskAttempt { .. }
-                    ) {
-                        prove_runtime_start(store, &old.binding, journal)?;
-                    }
-                    store.import_runtime_scratch(
-                        retention::runtime_owner(&old.binding),
-                        &path,
-                        &old.identity,
-                        now_ms(),
-                    )?;
-                }
-            }
+            // Keep the verified directory pinned through marker retirement.
+            let _directory = import_legacy_receipt(&parent, journal, &bytes, store, None).await?;
+            store.apply(RetentionWait(marker, None)).await?;
             drop(file);
-            store.sync_runtime_retention_wait(marker, None, now_ms())?;
             parent.remove_file(marker, &bytes)
-        })();
+        }
+        .await;
         if let Err(error) = import {
             crate::logging::record(
                 policy,
@@ -2002,10 +2052,11 @@ pub(crate) fn import_legacy_runtime_scratch(
                 )
             {
                 wait.reason = format!("Legacy Runtime scratch receipt {marker} is pending.");
-                wait.next_step = "Startup will retry the import.".to_owned();
+                wait.next_step =
+                    "Maintenance will retry the import on the next daemon start.".to_owned();
                 wait.owner_action = None;
             }
-            store.sync_runtime_retention_wait(marker, Some(&wait), now_ms())?;
+            store.apply(RetentionWait(marker, Some(&wait))).await?;
         }
     }
     Ok(())

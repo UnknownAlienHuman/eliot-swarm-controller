@@ -53,7 +53,34 @@ pub(crate) async fn prepare_runtime_temp(
         let plugins = crate::platform::data_dir::ensure_private_data_dir(root.join("plugins"))?;
         let parent = Directory::open(&plugins)?;
         let owner = runtime_owner(binding);
-        let path = if let Some(row) = store.read(|snapshot| snapshot.active_scratch(&owner))? {
+        // Check only this start. A missing marker after maintenance retired it
+        // implies the import is already visible to the following Store read.
+        let journal = binding.path(&parent.path)?;
+        let name = journal
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| restore_gap("Runtime journal name is invalid"))?;
+        let marker = format!("{name}{LEGACY_SCRATCH_SUFFIX}");
+        let pending = existing_store_file(&parent.path.join(&marker))?;
+        let mut active = store.read(|snapshot| snapshot.active_scratch(&owner))?;
+        if pending && active.is_none() {
+            let import = async {
+                let mut file = parent.pinned_file(&marker)?;
+                let bytes = crate::platform::script_file::read(&mut file)?;
+                import_legacy_receipt(&parent, name, &bytes, store, Some(binding)).await
+            }
+            .await;
+            // Maintenance may have committed and retired the marker between
+            // the lookup and open. Never allocate a second path on a miss.
+            active = store.read(|snapshot| snapshot.active_scratch(&owner))?;
+            if active.is_none() {
+                import?;
+                return Err(restore_gap(
+                    "legacy Runtime scratch import lost its binding",
+                ));
+            }
+        }
+        let path = if let Some(row) = active {
             let leaf = runtime_leaf(&parent.path, &row)?;
             if row.artifact.state != "live"
                 || Directory::open(&parent.path.join(leaf))?.creation_identity()?
@@ -277,6 +304,10 @@ fn reclaim_runtime_scratch(
         .ok_or_else(|| restore_gap("Runtime journal name is invalid"))?;
     let parent = Directory::open(plugins)?;
     let leaf = runtime_leaf(&parent.path, row)?.to_owned();
+    // Preserve the evidence needed to replay a committed legacy import.
+    if existing_store_file(&parent.path.join(format!("{name}{LEGACY_SCRATCH_SUFFIX}")))? {
+        return Ok(());
+    }
     let operator = lock_retention(root)?;
     if !store
         .readers

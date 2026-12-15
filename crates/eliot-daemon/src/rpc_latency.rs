@@ -530,6 +530,25 @@ mod writer {
             workspace_removal_eligibility(agent: &str, now: i64) -> Result<WorkspacePreparation>;
         }
         impl super::StoreAdmission<'_> {
+            /// Check the current binding and publish the observation in one
+            /// statement so a newly bound catalogue is not reported as orphaned.
+            pub(crate) fn report_model_catalogue(
+                &mut self,
+                path: &str,
+                reason: &str,
+                observed_identity: Option<&str>,
+            ) -> Result<()> {
+                self.change(|store| {
+                    if let Some(identity) = observed_identity
+                        && store.model_catalogue_bound(path, identity)?
+                    {
+                        return Ok(());
+                    }
+                    store.report_model_catalogue(path, reason);
+                    Ok(())
+                })
+            }
+
             pub(crate) fn cleanup_apply_replay(
                 &self,
                 principal: &str,
@@ -1197,6 +1216,10 @@ mod writer {
             reserve_child_cleanup_ids(child: &str, generation: i64) -> ChildCleanupJob;
             reserve_integration_custody(record: &IntegrationCustody;) -> ScratchArtifact;
             reserve_scratch(owner: ScratchOwner, path: &std::path::Path;) -> ScratchArtifact;
+            #[cfg(windows)]
+            import_runtime_scratch(owner: ScratchOwner, path: &std::path::Path, identity: &str;) -> ();
+            #[cfg(windows)]
+            record_foreign_runtime_scratch(journal: &str;) -> ();
             bind_scratch(row: &ScratchArtifact, identity: &str) -> ScratchArtifact;
             settle_scratch(row: &ScratchArtifact, outcome: ScratchOutcome<'_>;) -> ();
             reserve_branch_retirement(op: &str, artifact: &ArtifactView, creating: bool, remote: Option<(&str, &str)>;) -> ();
