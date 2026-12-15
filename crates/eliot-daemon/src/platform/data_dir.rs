@@ -839,12 +839,6 @@ fn open_or_create_lock_file(path: &Path) -> Result<File> {
     }
 }
 
-/// Check the former AppData stand registry before trusting a record in it. A
-/// packaged process may read it, so this does not apply the redirection refusal.
-pub(crate) fn validate_former_registry(path: &Path) -> Result<()> {
-    validate_private_root(path)
-}
-
 pub(crate) fn ensure_private_root(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
