@@ -441,18 +441,7 @@ pub(crate) mod scratch {
     }
 }
 
-/// Retained cleanup plans. A full ledger self-heals on retain (see
-/// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
-const MAX_CLEANUP_PLANS: i64 = 1_024;
-/// Reclaimable plans deleted per self-heal batch: fully settled consumed
-/// plans and abandoned never-consumed previews, oldest first.
-const CLEANUP_PLAN_RECLAIM_BATCH: i64 = 64;
-
 const SWARM_PLUGIN_INSTANCE_PURPOSE: &str = "Swarm plugin instance directory";
-const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
-/// Bound daemon-owned custody metadata within one Agent generation. This is
-/// deliberately per generation: user artifact capacity must not stop launches.
-const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 
 pub(super) const STARTUP_NATIVE_SESSION_PURPOSE: &str = "failed native start";
 
@@ -1594,11 +1583,6 @@ impl CleanupPrune {
 }
 
 impl Store {
-    pub fn artifact_capacity(&self) -> Result<ArtifactCapacityView> {
-        self.ensure_committed_reads()?;
-        artifact_capacity(&self.connection)
-    }
-
     pub(crate) fn prune_cleanup_metadata(
         &mut self,
         batch: CleanupPrune,
@@ -1631,7 +1615,7 @@ impl Store {
             }
             CleanupPrune::Tombstones(ids) => {
                 // Recheck the max sequence, native-session fence and references
-                // in the current bounded plan ledger before deleting any key.
+                // in the current plan ledger before deleting any key.
                 let sql = tombstones(
                     "cleanup_plans",
                     "a.id IN (SELECT value FROM json_each(:ids)) AND",
@@ -1859,9 +1843,6 @@ impl Store {
                 && (previous.generation < artifact.generation
                     || (previous.generation == artifact.generation && artifact.state == "unknown"))
             {
-                if previous.generation != artifact.generation {
-                    require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
-                }
                 artifact.id = previous.id;
                 tx.execute(
                     "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
@@ -1894,7 +1875,6 @@ impl Store {
                 return commit_transaction(tx, &self.write_faulted);
             }
             if let Some(workspace) = superseding_workspace(&tx, &existing, &artifact)? {
-                require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
                 artifact.id.clone_from(&existing.id);
                 tx.execute(
                     "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
@@ -1935,7 +1915,6 @@ impl Store {
                 "daemon artifact custody path has another binding",
             ));
         }
-        require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
         insert_artifact(&tx, agent_num, &artifact)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -2083,12 +2062,6 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        if artifact_capacity(&tx)?.active >= ACTIVE_ARTIFACT_LIMIT {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "active artifact registration limit reached; see Owner artifact capacity status",
-            ));
-        }
         {
             let mut query = tx
                 .prepare("SELECT path FROM artifacts WHERE id <> ?1")
@@ -2190,7 +2163,6 @@ impl Store {
         principal: &str,
         plan: &CleanupPlan,
         listing: Option<&str>,
-        now: i64,
     ) -> Result<()> {
         if plan.items.len() > MAX_CLEANUP_ITEMS
             || plan.items.iter().any(|item| {
@@ -2200,25 +2172,6 @@ impl Store {
             })
         {
             return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
-        }
-        let mut count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM cleanup_plans", [], |r| r.get(0))
-            .map_err(sql_error!())?;
-        if count >= MAX_CLEANUP_PLANS {
-            count -= prune_reclaimable_cleanup_plans_tx(tx, now)?;
-            if count >= MAX_CLEANUP_PLANS {
-                let stranded = count_stranded_consumed_plans_tx(tx)?;
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    if stranded > 0 {
-                        format!(
-                            "cleanup plan ledger is full (1024 entries); {stranded} consumed plans stranded by uncertain settlement (receipt pruned)"
-                        )
-                    } else {
-                        "cleanup plan ledger is full (1024 entries)".to_owned()
-                    },
-                ));
-            }
         }
         let assignment_binding = project_assignment::coordination_binding(tx, principal)?;
         let mut body = serde_json::to_value(plan)
@@ -2692,140 +2645,6 @@ fn superseding_workspace(
         return Ok(None);
     }
     Ok(Some(workspace))
-}
-
-fn require_daemon_custody_room(connection: &Connection, agent: i64, generation: i64) -> Result<()> {
-    let count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM artifacts WHERE agent=?1 AND generation=?2
-      AND json_extract(body,'$.state') IN ('registered','unknown','ownership_root')",
-            params![agent, generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if count >= DAEMON_CUSTODY_LIMIT_PER_GENERATION {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "daemon artifact custody limit reached for this Agent generation",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapacityView> {
-    // Only a current generation that can register can hold a slot. Retained
-    // cleanup rows still carry custody and keep their original state.
-    connection
-        .query_row(
-            &format!(
-                "SELECT (SELECT COUNT(*) FROM agents g CROSS JOIN artifacts a
-                         ON g.id=a.agent AND g.generation=a.generation
-                         WHERE {NONTERMINAL_AGENTS_WHERE}
-                           AND a.cleanup_state IN ('registered','unknown')),
-                        (SELECT COUNT(*) FROM artifacts WHERE json_extract(body, '$.state') = 'ownership_root'),
-                        (SELECT COUNT(*) FROM artifacts WHERE json_extract(body, '$.state') = 'removed')"
-            ),
-            [],
-            |row| {
-                Ok(ArtifactCapacityView {
-                    active: row.get(0)?,
-                    limit: ACTIVE_ARTIFACT_LIMIT,
-                    ownership_roots: row.get(1)?,
-                    tombstones: row.get(2)?,
-                })
-            },
-        )
-        .map_err(sql_error!())
-}
-
-/// Bounded self-heal for a full cleanup-plan ledger, oldest first. Deletes
-/// fully settled consumed plans (their receipt is retained and no item
-/// outcome is `unknown`, so the exact-apply replay and the unknown-attempt
-/// fences no longer need the row), consumed plans whose receipt is gone but
-/// whose own settlement is terminal and known (no item artifact is still
-/// `unknown`, so retention-time pruning stranded a row that exact replay can
-/// no longer use anyway), and abandoned never-consumed previews (older than
-/// the write-id retry window plus clock skew, so no live manager can still
-/// be about to apply them). Never touches a plan with an outstanding
-/// `unknown` attempt, a receipt-less consumed plan with an uncertain outcome,
-/// or a fresh preview. Returns the reclaimed count.
-fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<i64> {
-    let settled = prune_settled_cleanup_plans_tx(tx, i64::MAX, CLEANUP_PLAN_RECLAIM_BATCH)?;
-    // A consumed plan whose receipt was pruned before retention pinned
-    // consumed receipts can never replay (exact replay needs the receipt) and
-    // can never settle further through this row. Reclaim it when its own
-    // settlement is terminal and known: none of its item artifacts is still
-    // `unknown`. An uncertain outcome keeps the row; the full-ledger refusal
-    // names those stranded plans as the blocker. Nothing is replayed and no
-    // outcome is invented here, only the unusable plan row is deleted.
-    let stranded = tx
-        .execute(
-            &format!(
-                "DELETE FROM cleanup_plans WHERE id IN (
-                 SELECT p.id FROM cleanup_plans p
-                 WHERE p.apply_id IS NOT NULL AND {UNBOUND_DELETE_PLAN}
-                   AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.id = p.apply_id)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM json_each(p.body, '$.items') i
-                       JOIN artifacts a ON a.id = json_extract(i.value, '$.artifact.id')
-                       WHERE json_extract(a.body, '$.state') = 'unknown'
-                   )
-                 ORDER BY p.id LIMIT ?1
-             )"
-            ),
-            [CLEANUP_PLAN_RECLAIM_BATCH],
-        )
-        .map_err(sql_error!())? as i64;
-    // A manager that previews applies promptly; a preview nobody consumed
-    // within the retry window is abandoned, and its delayed apply reads
-    // `not_found` so the manager re-previews through this same path.
-    let stale_cutoff = now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS);
-    let stale = prune_stale_cleanup_plans_tx(tx, stale_cutoff, CLEANUP_PLAN_RECLAIM_BATCH)?;
-    Ok(settled + stranded + stale)
-}
-
-fn prune_settled_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64, limit: i64) -> Result<i64> {
-    tx.execute(
-        &format!(
-            "DELETE FROM cleanup_plans WHERE id IN ({})",
-            settled_cleanup_plan_select()
-        ),
-        named_params! { ":plan_cutoff": cutoff, ":plan_limit": limit },
-    )
-    .map(|rows| rows as i64)
-    .map_err(sql_error!())
-}
-
-fn prune_stale_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64, limit: i64) -> Result<i64> {
-    tx.execute(
-        &format!(
-            "DELETE FROM cleanup_plans WHERE id IN ({})",
-            stale_cleanup_plan_select()
-        ),
-        named_params! { ":plan_cutoff": cutoff, ":plan_limit": limit },
-    )
-    .map(|rows| rows as i64)
-    .map_err(sql_error!())
-}
-
-/// Consumed plans whose receipt is gone and whose outcome is still uncertain
-/// (one of their item artifacts is `unknown`): kept by the reclaim above and
-/// reported as the blocker when the ledger stays full. Never replayed, never
-/// re-settled, and never given an invented outcome here.
-fn count_stranded_consumed_plans_tx(tx: &Transaction<'_>) -> Result<i64> {
-    tx.query_row(
-        "SELECT COUNT(*) FROM cleanup_plans p
-         WHERE p.apply_id IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.id = p.apply_id)
-           AND EXISTS (
-               SELECT 1 FROM json_each(p.body, '$.items') i
-               JOIN artifacts a ON a.id = json_extract(i.value, '$.artifact.id')
-               WHERE json_extract(a.body, '$.state') = 'unknown'
-           )",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
 }
 
 impl Store {

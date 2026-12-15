@@ -630,7 +630,7 @@ impl Store {
                     "cleanup id is already in use",
                 ));
             }
-            Self::retain_cleanup_plan_tx(&tx, "owner", plan, None, now)?;
+            Self::retain_cleanup_plan_tx(&tx, "owner", plan, None)?;
             let response = Self::admit_cleanup_apply_tx(
                 &tx,
                 "owner",

@@ -438,7 +438,7 @@ impl Router {
                 self.check_cleanup_worker_shutdown()?;
                 let now = now_ms();
                 store
-                    .retain_cleanup_plan(OWNER, &plan, now)
+                    .retain_cleanup_plan(OWNER, &plan)
                     .and_then(|()| store.begin_cleanup_apply(OWNER, &request, now, false))
             };
             let (_, mut response, _attempt) = match admission {

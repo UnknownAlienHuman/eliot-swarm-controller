@@ -24,14 +24,13 @@ pub enum OwnerInboxKind {
     Handoff,
     /// Work that is not fully recorded in Git.
     WorkNotInGit,
-    ArtifactCapacity,
     CleanupWorktrees,
     TaskWait,
     TriggerWait,
 }
 
 impl OwnerInboxKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 15] = [
         Self::HarnessRequest,
         Self::UnknownCommand,
         Self::UnknownTurn,
@@ -44,7 +43,6 @@ impl OwnerInboxKind {
         Self::HarnessAuth,
         Self::Handoff,
         Self::WorkNotInGit,
-        Self::ArtifactCapacity,
         Self::CleanupWorktrees,
         Self::TaskWait,
         Self::TriggerWait,
@@ -64,7 +62,6 @@ impl OwnerInboxKind {
             Self::HarnessAuth => "harness_auth",
             Self::Handoff => "handoff",
             Self::WorkNotInGit => "work_not_in_git",
-            Self::ArtifactCapacity => "artifact_capacity",
             Self::CleanupWorktrees => "cleanup_worktrees",
             Self::TaskWait => "task_wait",
             Self::TriggerWait => "trigger_wait",

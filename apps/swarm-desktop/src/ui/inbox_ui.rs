@@ -284,7 +284,6 @@ fn kind_title(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::Handoff => "Handoffs to check",
         OwnerInboxKind::WorkNotInGit => "Work not in Git",
         OwnerInboxKind::HarnessAuth => "Harness sign-in",
-        OwnerInboxKind::ArtifactCapacity => "Artifact capacity",
         OwnerInboxKind::CleanupWorktrees => "Worktrees awaiting a decision",
         OwnerInboxKind::TaskWait => "Waiting Tasks",
         OwnerInboxKind::TriggerWait => "Disabled triggers",
@@ -305,7 +304,6 @@ fn kind_word(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::Handoff => "Handoff to check",
         OwnerInboxKind::WorkNotInGit => "Not in Git",
         OwnerInboxKind::HarnessAuth => "Sign-in",
-        OwnerInboxKind::ArtifactCapacity => "Capacity",
         OwnerInboxKind::CleanupWorktrees => "Worktree cleanup",
         OwnerInboxKind::TaskWait => "Task wait",
         OwnerInboxKind::TriggerWait => "Disabled trigger",
@@ -335,7 +333,6 @@ fn kind_nouns(kind: OwnerInboxKind) -> (&'static str, &'static str) {
         OwnerInboxKind::TaskWait => ("waiting Task", "waiting Tasks"),
         OwnerInboxKind::TriggerWait => ("disabled trigger", "disabled triggers"),
         OwnerInboxKind::HarnessAuth => ("sign-in", "sign-ins"),
-        OwnerInboxKind::ArtifactCapacity => ("capacity warning", "capacity warnings"),
         OwnerInboxKind::CleanupWorktrees => ("cleanup sweep", "cleanup sweeps"),
     }
 }

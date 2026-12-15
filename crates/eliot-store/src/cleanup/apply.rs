@@ -213,23 +213,10 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)
     }
 
-    /// Retain one cleanup plan preview. A full ledger self-heals before it
-    /// refuses admission: the retain reclaims fully settled consumed plans,
-    /// receipt-less consumed plans with terminal settlement, and abandoned
-    /// never-consumed previews, oldest first, so ordinary preview/apply
-    /// cycles can never wedge the ledger. Plans with an outstanding `unknown`
-    /// attempt, receipt-less consumed plans with an uncertain outcome, and
-    /// fresh previews are never reclaimed. Anything still full afterwards
-    /// keeps the `unavailable` refusal, naming stranded receipt-less plans as
-    /// the blocker when they are the reason: delete or settle plans through
-    /// the ordinary apply/settle paths and preview again.
-    pub fn retain_cleanup_plan(
-        &mut self,
-        principal: &str,
-        plan: &CleanupPlan,
-        now: i64,
-    ) -> Result<()> {
-        self.retain_cleanup_plan_page(principal, plan, None, now)
+    /// Retain one cleanup plan preview. Retention prunes settled and stale
+    /// plan rows; the retain itself never refuses admission.
+    pub fn retain_cleanup_plan(&mut self, principal: &str, plan: &CleanupPlan) -> Result<()> {
+        self.retain_cleanup_plan_page(principal, plan, None)
     }
 
     pub fn retain_cleanup_plan_page(
@@ -237,14 +224,13 @@ impl Store {
         principal: &str,
         plan: &CleanupPlan,
         listing: Option<&str>,
-        now: i64,
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        Self::retain_cleanup_plan_tx(&tx, principal, plan, listing, now)?;
+        Self::retain_cleanup_plan_tx(&tx, principal, plan, listing)?;
         commit_transaction(tx, &self.write_faulted)
     }
 

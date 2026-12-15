@@ -2664,8 +2664,6 @@ pub struct DaemonStatusResponse {
     pub automatic_cleanup: Option<AutomaticCleanupView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_usage: Option<DiskUsageView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_capacity: Option<super::ArtifactCapacityView>,
     /// Exact fleet-wide commands awaiting dispatch. Older daemons omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_commands_count: Option<usize>,
