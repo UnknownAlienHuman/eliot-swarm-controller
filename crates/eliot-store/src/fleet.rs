@@ -364,13 +364,12 @@ impl Store {
         status: AgentStatusProjection,
         facts: FleetPageFacts,
     ) -> Result<AgentSummary> {
-        let mut state = parse_enum(&record.state, "Agent state")?;
-        if state == AgentState::Idle
-            && facts.stream_refused
-            && core::api::HarnessCapabilities::of(&record.harness).stream_failure_closes_input
-        {
-            state = AgentState::Waiting;
-        }
+        let state: AgentState = parse_enum(&record.state, "Agent state")?;
+        let state = core::liveness::input_state(
+            state,
+            core::api::HarnessCapabilities::of(&record.harness).stream_failure_closes_input,
+            facts.stream_refused,
+        );
         let id = format_agent_id(record.id);
         let activity = if record.origin == "native" && record.observe_only {
             Some(native_children::activity_from_facts(

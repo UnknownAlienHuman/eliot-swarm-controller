@@ -306,21 +306,17 @@ pub(crate) fn agent_mark(state: AgentState, status_line: Option<&str>) -> Option
 }
 
 /// An Agent's state mark in a page row, the sidebar's static marks: the
-/// accent dot while it works, the attention icon while it waits, the
-/// error icon; the resting icon when ready, none when stopped.
+/// shared verdict's tone and label.
 pub(crate) fn state_mark(state: AgentState) -> Option<View> {
-    let (mark, word) = match state {
-        AgentState::Created | AgentState::Starting | AgentState::Busy => {
-            (Some(controls::RowMark::Working), "Working")
-        }
-        AgentState::Waiting => (Some(controls::RowMark::Waiting), "Waiting for you"),
-        AgentState::Idle => (Some(controls::RowMark::Idle), "Ready"),
-        AgentState::Failed => (Some(controls::RowMark::Failed), "Failed"),
-        AgentState::Lost => (Some(controls::RowMark::Failed), "Lost"),
-        AgentState::Unknown => (Some(controls::RowMark::Failed), "Unknown"),
-        AgentState::Stopped => (None, "Stopped"),
+    let verdict = eliot_core::agent_verdict(state, None);
+    let mark = match verdict.tone {
+        eliot_core::AgentTone::Working => Some(controls::RowMark::Working),
+        eliot_core::AgentTone::Waiting => Some(controls::RowMark::Waiting),
+        eliot_core::AgentTone::Idle => Some(controls::RowMark::Idle),
+        eliot_core::AgentTone::Failed => Some(controls::RowMark::Failed),
+        eliot_core::AgentTone::None => None,
     };
-    mark.map(|mark| controls::row_mark(mark, word))
+    mark.map(|mark| controls::row_mark(mark, verdict.label))
 }
 
 /// A row's text (`.item .tx`): the title and one supporting line, both

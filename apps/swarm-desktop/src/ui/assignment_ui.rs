@@ -946,7 +946,11 @@ impl DesktopApp {
                         crate::picker::harness_model_label(&row.harness, row.model.as_deref())
                     }),
                     manager.branch.clone(),
-                    Some(crate::monitor::state_words(manager.state).to_owned()),
+                    Some(
+                        eliot_core::agent_verdict(manager.state, None)
+                            .label
+                            .to_owned(),
+                    ),
                 ]
                 .into_iter()
                 .flatten()
@@ -1011,7 +1015,7 @@ impl DesktopApp {
                         agent: id.clone(),
                         generation: row.generation,
                         title: self.agent_title(id),
-                        words: crate::monitor::state_words(row.state).to_owned(),
+                        words: eliot_core::agent_verdict(row.state, None).label.to_owned(),
                     })
                 })
                 .collect()
@@ -1028,7 +1032,7 @@ impl DesktopApp {
                 words: format!(
                     "{} · {}",
                     crate::picker::harness_model_label(&agent.harness, agent.model.as_deref()),
-                    crate::monitor::state_words(agent.state)
+                    eliot_core::agent_verdict(agent.state, None).label
                 ),
             })
             .collect()

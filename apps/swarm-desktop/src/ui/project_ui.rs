@@ -961,7 +961,8 @@ fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>
 /// line, the age or +/− at the end; it opens the conversation.
 fn task_row(line: &TaskLine, group: &str, context: &mut ViewContext<ProjectView>) -> View {
     let agent = &line.agent;
-    let waiting = matches!(agent.state, AgentState::Waiting);
+    let waiting =
+        eliot_core::agent_verdict(agent.state, None).class == eliot_core::AgentClass::Waiting;
     let content = Grid::new()
         .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
         .column_spacing(tokens::spacing::INSET)

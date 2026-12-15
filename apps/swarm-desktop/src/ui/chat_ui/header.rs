@@ -204,27 +204,28 @@ impl DesktopApp {
         let held = detail
             .and_then(|detail| detail.provider_hold.as_ref())
             .is_some_and(|hold| hold.state == eliot_core::ProviderHoldState::Held);
-        let shown = match state {
-            // A hold shows on a task that is waiting for its provider; an
-            // ended one says it ended.
-            eliot_core::AgentState::Idle
-            | eliot_core::AgentState::Waiting
-            | eliot_core::AgentState::Created
-            | eliot_core::AgentState::Starting
-                if held =>
-            {
-                State::Hold
+        // A hold shows on a task that is waiting for its provider; an
+        // ended one says it ended. A busy agent keeps working through it.
+        let verdict = eliot_core::agent_verdict(state, None);
+        let shown = if held
+            && matches!(
+                state,
+                eliot_core::AgentState::Idle
+                    | eliot_core::AgentState::Waiting
+                    | eliot_core::AgentState::Created
+                    | eliot_core::AgentState::Starting
+            ) {
+            State::Hold
+        } else {
+            match verdict.class {
+                eliot_core::AgentClass::Working => State::Working(verdict.label),
+                eliot_core::AgentClass::Waiting => State::Waiting(verdict.label),
+                eliot_core::AgentClass::Ready => State::Idle(verdict.label),
+                eliot_core::AgentClass::Stopped => State::Stopped(verdict.label),
+                eliot_core::AgentClass::Failed
+                | eliot_core::AgentClass::Lost
+                | eliot_core::AgentClass::Unknown => State::Failed(verdict.label),
             }
-            eliot_core::AgentState::Busy => State::Working("Working"),
-            eliot_core::AgentState::Created | eliot_core::AgentState::Starting => {
-                State::Working("Starting")
-            }
-            eliot_core::AgentState::Waiting => State::Waiting,
-            eliot_core::AgentState::Idle => State::Idle,
-            eliot_core::AgentState::Stopped => State::Stopped,
-            eliot_core::AgentState::Failed => State::Failed("Failed"),
-            eliot_core::AgentState::Lost => State::Failed("Lost"),
-            eliot_core::AgentState::Unknown => State::Failed("Outcome unknown"),
         };
         // Project · branch under the title.
         let workspace = detail
@@ -425,21 +426,22 @@ pub(super) enum GoalUnknown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
     Working(&'static str),
-    Waiting,
+    Waiting(&'static str),
     Hold,
-    Idle,
-    Stopped,
+    Idle(&'static str),
+    Stopped(&'static str),
     Failed(&'static str),
 }
 
 impl State {
     fn word(self) -> &'static str {
         match self {
-            Self::Working(word) | Self::Failed(word) => word,
-            Self::Waiting => "Waiting for you",
+            Self::Working(word)
+            | Self::Waiting(word)
+            | Self::Idle(word)
+            | Self::Stopped(word)
+            | Self::Failed(word) => word,
             Self::Hold => "Provider hold",
-            Self::Idle => "Idle",
-            Self::Stopped => "Stopped",
         }
     }
 
@@ -450,10 +452,10 @@ impl State {
         let word = self.word();
         match self {
             Self::Working(_) => Some(controls::row_mark(RowMark::Working, word)),
-            Self::Waiting => Some(controls::row_mark(RowMark::Waiting, word)),
+            Self::Waiting(_) => Some(controls::row_mark(RowMark::Waiting, word)),
             Self::Failed(_) => Some(controls::row_mark(RowMark::Failed, word)),
             Self::Hold => Some(controls::icon(controls::glyph::HOLD)),
-            Self::Idle | Self::Stopped => None,
+            Self::Idle(_) | Self::Stopped(_) => None,
         }
     }
 }

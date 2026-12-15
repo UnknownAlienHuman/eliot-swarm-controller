@@ -1047,11 +1047,13 @@ fn loss_step(event: &Event, at: Option<i64>) -> DiagnoseStep {
 /// else agent state) rendered as origin, target, what, where and message.
 fn summary_for(target: &str, steps: &[DiagnoseStep], fallback_what: &str) -> String {
     if healthy_agent(steps) {
+        let code = steps[0].code.as_deref().unwrap_or("idle");
+        let words =
+            serde_json::from_value::<eliot_core::AgentState>(Value::String(code.to_owned()))
+                .map(|state| eliot_core::agent_verdict(state, None).label)
+                .unwrap_or(code);
         return bound_chars(
-            &format!(
-                "{target} is {}; nothing has failed in recent retained history",
-                steps[0].code.as_deref().unwrap_or("idle")
-            ),
+            &format!("{target} is {words}; nothing has failed in recent retained history"),
             MAX_DIAGNOSE_SUMMARY_CHARS,
         );
     }

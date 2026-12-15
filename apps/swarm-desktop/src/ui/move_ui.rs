@@ -320,7 +320,7 @@ impl DesktopApp {
                     let mut note = format!(
                         "{} · {}",
                         crate::picker::harness_label(&agent.harness),
-                        monitor::state_words(agent.state)
+                        eliot_core::agent_verdict(agent.state, None).label
                     );
                     if let Some(parent) = &agent.parent {
                         note.push_str(&format!(" · works under “{}”", title_of(parent)));

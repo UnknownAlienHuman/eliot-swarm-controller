@@ -497,20 +497,6 @@ pub fn outcome_words(outcome: &str) -> String {
     }
 }
 
-/// An Agent state in words, for people.
-pub fn state_words(state: AgentState) -> &'static str {
-    match state {
-        AgentState::Unknown => "State couldn't be confirmed",
-        AgentState::Created | AgentState::Starting => "Starting",
-        AgentState::Idle => "Ready",
-        AgentState::Busy => "Working",
-        AgentState::Waiting => "Waiting for you",
-        AgentState::Stopped => "Stopped",
-        AgentState::Failed => "Failed",
-        AgentState::Lost => "Lost",
-    }
-}
-
 /// The selected structured diagnosis reason, in words; healthy state alone
 /// does not create a failure notice.
 pub fn diagnosis_line(reply: &DiagnoseResponse) -> Option<String> {
@@ -713,37 +699,31 @@ impl MonitorRow {
         }
     }
 
-    /// The row's status in words. A native child reads as its observed
-    /// activity, and as "Ended with parent" once its parent's session ended
-    /// (`ended_with_parent`, `docs/spec/core.md`).
+    /// The row's status in words from the shared verdict. A native child
+    /// reads as its observed activity, and as "Ended with parent" once its
+    /// parent's session ended (`ended_with_parent`, `docs/spec/core.md`).
     pub fn status_words(&self) -> &'static str {
-        if !self.native_child {
-            return state_words(self.state);
-        }
-        match (self.state, self.activity) {
-            (AgentState::Stopped, _) => "Ended with parent",
-            (_, Some(NativeChildActivityState::Running)) => "Working",
-            (_, Some(NativeChildActivityState::Idle)) => "Idle",
-            (_, Some(NativeChildActivityState::Interrupted)) => "Interrupted",
-            (_, Some(NativeChildActivityState::Stopped)) => "Stopped",
-            (_, Some(NativeChildActivityState::Lost)) => "Lost",
-            _ => state_words(self.state),
-        }
+        let activity = self.native_child.then_some(self.activity).flatten();
+        eliot_core::agent_verdict(self.state, activity).label
     }
 
     /// The Agent ended (stopped, failed or lost): it has no live process.
     pub fn ended(&self) -> bool {
         matches!(
-            self.state,
-            AgentState::Stopped | AgentState::Failed | AgentState::Lost
+            eliot_core::agent_verdict(self.state, None).class,
+            eliot_core::AgentClass::Stopped
+                | eliot_core::AgentClass::Failed
+                | eliot_core::AgentClass::Lost
         )
     }
 
     /// A lost or failed Agent Swarm controls, with no open turn: Resume
     /// starts its next generation.
     pub fn resumable(&self) -> bool {
-        matches!(self.state, AgentState::Lost | AgentState::Failed)
-            && !self.native_child
+        matches!(
+            eliot_core::agent_verdict(self.state, None).class,
+            eliot_core::AgentClass::Lost | eliot_core::AgentClass::Failed
+        ) && !self.native_child
             && self.active_turn.is_none()
     }
 
@@ -756,14 +736,15 @@ impl MonitorRow {
                 _ => Group::Idle,
             };
         }
-        match self.state {
-            AgentState::Waiting | AgentState::Failed | AgentState::Lost | AgentState::Unknown => {
-                Group::Attention
-            }
-            AgentState::Stopped => Group::Stopped,
+        match eliot_core::agent_verdict(self.state, None).class {
+            eliot_core::AgentClass::Waiting
+            | eliot_core::AgentClass::Failed
+            | eliot_core::AgentClass::Lost
+            | eliot_core::AgentClass::Unknown => Group::Attention,
+            eliot_core::AgentClass::Stopped => Group::Stopped,
             _ if attention.is_some() => Group::Attention,
-            AgentState::Busy | AgentState::Starting | AgentState::Created => Group::Working,
-            AgentState::Idle => Group::Idle,
+            eliot_core::AgentClass::Working => Group::Working,
+            eliot_core::AgentClass::Ready => Group::Idle,
         }
     }
 
