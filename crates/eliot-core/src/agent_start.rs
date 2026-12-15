@@ -244,7 +244,9 @@ impl TaskAttemptInitialSendParams {
     }
 }
 
-/// Private request to apply an authorized revision at a native turn boundary.
+/// Identity of a retained Task revision: the intent scope plus its card digest.
+/// The daemon settles unconfirmed legacy revisions against it; no adapter
+/// implements the old revision RPC anymore.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRevisionChangedParams {
@@ -263,14 +265,6 @@ impl TaskRevisionChangedParams {
         }
         Ok(())
     }
-}
-
-/// Receipt for the frozen revision operation and the task card the Runtime read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskRevisionAck {
-    pub scope: CommandScope,
-    pub task_md_digest: String,
 }
 
 pub fn task_revision_digest(bytes: &[u8]) -> String {

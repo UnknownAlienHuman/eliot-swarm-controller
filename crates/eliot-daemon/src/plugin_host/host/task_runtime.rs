@@ -12,7 +12,7 @@ use crate::rpc_latency::StoreChecks as _;
 use eliot_core::{
     AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
     RuntimeDeadlines, SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams,
-    TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
+    TaskNativeSession,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskKind,
         TaskTurnAction, TaskTurnControlReceipt,
@@ -331,29 +331,6 @@ impl PluginHost {
         Ok(())
     }
 
-    fn decode_task_revision_ack(
-        request: &TaskRevisionChangedParams,
-        value: Value,
-    ) -> Result<TaskRevisionAck> {
-        let ack: TaskRevisionAck = serde_json::from_value(value).or_json_error(
-            ErrorCode::NativeReadback,
-            "Task revision operation omitted a valid ACK",
-        )?;
-        if ack.scope != request.scope {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Task revision ACK scope does not match its request",
-            ));
-        }
-        if ack.task_md_digest != request.task_md_digest {
-            return Err(Error::new(
-                ErrorCode::StaleRevision,
-                "Task revision ACK digest does not match its request",
-            ));
-        }
-        Ok(ack)
-    }
-
     async fn record_native_session(
         &self,
         scope: &CommandScope,
@@ -392,28 +369,6 @@ impl PluginHost {
         let secret = crate::common::task_stop_secret(&self.state.owner_token, scope)?;
         self.state.secrets.lock_recover().insert(secret.clone());
         Ok(secret)
-    }
-
-    /// Read back the native revision after an uncertain revision update.
-    pub(crate) async fn read_task_revision(
-        &self,
-        request: &TaskRevisionChangedParams,
-    ) -> Result<Option<TaskRevisionAck>> {
-        request.validate()?;
-        let client = self.retained_task_plugin(&request.scope)?;
-        let value = client
-            .call(
-                "task.revision_readback",
-                serde_json::to_value(request).or_json_error(
-                    ErrorCode::Internal,
-                    "Task revision readback params could not be encoded",
-                )?,
-            )
-            .await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        Self::decode_task_revision_ack(request, value).map(Some)
     }
 
     /// A revision card is acknowledged only by its committed source receipt.

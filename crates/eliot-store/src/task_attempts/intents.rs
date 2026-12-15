@@ -536,36 +536,15 @@ pub(super) fn write_task_intent_reason_tx(
 }
 
 impl Store {
-    /// Settle an exact revision outcome. Only absence re-arms a current
-    /// revision. An account refusal settles the intent and holds the Task
-    /// together, while an obsolete revision retires without a Hold.
+    /// Re-arm an unconfirmed legacy revision. No adapter answers the old
+    /// revision RPC, so absence is the only outcome: a current revision
+    /// returns to `planned` for the correction path, an obsolete one retires.
     pub fn settle_task_revision(
         &mut self,
         request: &eliot_core::TaskRevisionChangedParams,
-        outcome: TaskRevisionOutcome<'_>,
         now: i64,
-    ) -> Result<Change<bool>> {
+    ) -> Result<()> {
         request.validate()?;
-        if let TaskRevisionOutcome::Acknowledged(ack) = outcome {
-            ack.scope.validate()?;
-            eliot_core::TaskRevisionChangedParams {
-                scope: ack.scope.clone(),
-                task_md_digest: ack.task_md_digest.clone(),
-            }
-            .validate()?;
-            if ack.scope != request.scope {
-                return Err(Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Task revision ACK scope does not match its request",
-                ));
-            }
-            if ack.task_md_digest != request.task_md_digest {
-                return Err(Error::new(
-                    ErrorCode::StaleRevision,
-                    "Task revision ACK digest does not match its request",
-                ));
-            }
-        }
         self.task_write(|tx| {
             let scope_json = encode_runtime_json(&request.scope)?;
             let row: Option<(String, String, Option<String>)> = tx
@@ -577,7 +556,7 @@ impl Store {
                 )
                 .optional()
                 .map_err(sql_error!())?;
-            let Some((kind, dispatch, reason)) = row else {
+            let Some((kind, _dispatch, reason)) = row else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     "Task revision intent was not found",
@@ -604,62 +583,15 @@ impl Store {
                         && attempt.authorized_rev == request.scope.rev
                         && matches!(state.status, TaskStatus::Running | TaskStatus::Claimed)
                 });
-            if matches!(outcome, TaskRevisionOutcome::Acknowledged(_)) {
-                if dispatch == "applied" {
-                    return Ok(Change::without_events(current));
-                }
-                if !matches!(dispatch.as_str(), "sending" | "unknown") {
-                    return Ok(Change::without_events(false));
-                }
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents SET state='applied',updated_at=?2
-                             WHERE op_id=?1 AND kind='revision_changed'
-                               AND state IN ('sending','unknown') AND scope_json=?3",
-                        params![request.scope.op_id, now, scope_json],
-                    )
-                    .map_err(sql_error!())?;
-                let events = if changed == 1 {
-                    vec![insert_task_event(
-                        tx,
-                        now,
-                        "task.revision_acknowledged",
-                        &request.scope.task,
-                        json!({
-                            "scope": request.scope,
-                            "task_md_digest": request.task_md_digest
-                        }),
-                    )?]
-                } else {
-                    Vec::new()
-                };
-                return Ok(Change {
-                    value: changed == 1 && current,
-                    events,
-                });
-            }
-            let next_state = match (current, outcome) {
-                (true, TaskRevisionOutcome::AccountRefused) => "refused",
-                (true, _) => "planned",
-                (false, _) => "superseded",
-            };
-            let changed = tx
-                .execute(
-                    "UPDATE task_runtime_intents SET state=?2,updated_at=?3
-                         WHERE op_id=?1 AND kind='revision_changed'
-                           AND state IN ('sending','unknown') AND scope_json=?4",
-                    params![request.scope.op_id, next_state, now, scope_json],
-                )
-                .map_err(sql_error!())?;
-            let events = if changed == 1 && next_state == "refused" {
-                hold_running_task_provider_auth_tx(tx, &request.scope, now)?
-            } else {
-                Vec::new()
-            };
-            Ok(Change {
-                value: false,
-                events,
-            })
+            let next_state = if current { "planned" } else { "superseded" };
+            tx.execute(
+                "UPDATE task_runtime_intents SET state=?2,updated_at=?3
+                     WHERE op_id=?1 AND kind='revision_changed'
+                       AND state IN ('sending','unknown') AND scope_json=?4",
+                params![request.scope.op_id, next_state, now, scope_json],
+            )
+            .map_err(sql_error!())?;
+            Ok(())
         })
     }
 

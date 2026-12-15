@@ -54,8 +54,8 @@ pub use agent::{
 };
 pub use agent_start::{
     AgentStartParams, RuntimeDeadlines, TaskAttemptInitialSendParams, TaskAttemptStartParams,
-    TaskCorrectionBinding, TaskInputCorrections, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams, TaskSendConfig, task_revision_digest,
+    TaskCorrectionBinding, TaskInputCorrections, TaskNativeSession, TaskRevisionChangedParams,
+    TaskSendConfig, task_revision_digest,
 };
 pub use api::native_profile::CyberAccessProgram;
 pub use background_wake::{

@@ -1247,7 +1247,7 @@ mod writer {
             settle_task_infra_probe(probe: &TaskInfraProbe, failure: Option<&str>;) -> Vec<Event>;
             settle_task_integration(id: &str, outcome: IntegrationOutcome, observed_oid: Option<&str>, detail: Option<&str>;) -> Vec<Event>;
             settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
-            settle_task_revision(request: &eliot_core::TaskRevisionChangedParams, outcome: TaskRevisionOutcome<'_>;) -> Change<bool>;
+            settle_task_revision(request: &eliot_core::TaskRevisionChangedParams;) -> ();
             settle_task_start_adoption(start: &CommandScope, readback: &CommandScope, identity: &ProcessIdentity, session: &eliot_core::TaskNativeSession;) -> Change<bool>;
             settle_trigger(trigger_id: &str, firing: &TriggerFiringView, settlement: TriggerSettlement;) -> ();
             settle_unsent_task_revision_input(runtime: &CommandScope, scope: &CommandScope, operation: &str, exited: bool;) -> bool;

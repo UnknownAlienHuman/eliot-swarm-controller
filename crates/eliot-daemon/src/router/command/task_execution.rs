@@ -20,8 +20,8 @@ use eliot_core::{
 };
 use eliot_store::{
     GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer,
-    TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRevisionOutcome,
-    TaskRuntimeIntent, TaskStopProof,
+    TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent,
+    TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -1426,7 +1426,8 @@ impl Router {
             return Ok(());
         }
         // Older daemons could send a revision RPC before freezing any native
-        // input. Read that exact RPC back before using the new delivery path.
+        // input. No adapter answers that RPC, so an unconfirmed legacy
+        // revision re-arms to the correction path instead of stalling on readback.
         let params = TaskRevisionChangedParams {
             scope: scope.clone(),
             task_md_digest: intent.revision_digest.ok_or_else(|| {
@@ -1436,33 +1437,7 @@ impl Router {
                 )
             })?,
         };
-        let result = self.inner.plugin_host.read_task_revision(&params).await;
-        let outcome = match &result {
-            Ok(Some(ack)) => TaskRevisionOutcome::Acknowledged(ack),
-            Ok(None) => TaskRevisionOutcome::Absent,
-            Err(error) if eliot_core::api::harness::is_codex_account_fence(error) => {
-                TaskRevisionOutcome::AccountRefused
-            }
-            Err(error) => {
-                return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Readback,
-                        "task.revision_unconfirmed",
-                        error,
-                    )
-                    .await;
-            }
-        };
-        let change = self
-            .inner
-            .store
-            .settle_task_revision(&params, outcome)
-            .await?;
-        self.publish_locked(&change.events);
-        if change.value {
-            self.send_task_revision_initial_turn(scope, None).await?;
-        }
+        self.inner.store.settle_task_revision(&params).await?;
         Ok(())
     }
 
