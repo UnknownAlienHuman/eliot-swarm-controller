@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = PROBE_COUNT_CAP_REMOVAL_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TASK_WAITS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -119,6 +119,7 @@ const SCOPED_ARTIFACT_VERSION: i64 = 221;
 const TYPED_ARTIFACT_SCRATCH_VERSION: i64 = 222;
 const DROP_CHILD_WAITS_VERSION: i64 = 223;
 const PROBE_COUNT_CAP_REMOVAL_VERSION: i64 = 224;
+const TASK_WAITS_VERSION: i64 = 225;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -832,6 +833,18 @@ impl Store {
              CREATE INDEX provider_holds_task_probe ON provider_holds(task_probe_op)
                  WHERE task_probe_op IS NOT NULL;",
         );
+        if current < TASK_WAITS_VERSION {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            let now = db!(tx.query_row("SELECT unixepoch()*1000", [], |row| row.get(0)));
+            tasks::migrate_task_waits_tx(&tx, now)?;
+            db!(tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [TASK_WAITS_VERSION]
+            ));
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+        }
         Ok(())
     }
 

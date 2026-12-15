@@ -93,9 +93,9 @@ fn write_task_wait_tx(
     )
 }
 
-/// Import open pre-split notices on restart. Retain the original delivery
+/// Import open pre-split notices at Store upgrade. Retain the original delivery
 /// (including its acknowledgement) when the Owner still has a decision.
-pub(crate) fn recover_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+pub(crate) fn migrate_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
     let mut stmt = db!(tx.prepare(
         "SELECT thread,text,admitted_at FROM messages WHERE recipient=0 AND sender='swarm'
          AND owner_wait_closed_at IS NULL AND (thread GLOB 'task:*' OR thread GLOB 'task-*')"
