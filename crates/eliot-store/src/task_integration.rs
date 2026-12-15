@@ -113,6 +113,92 @@ pub enum IntegrationPhase {
     PrUnknown,
 }
 
+// The journal also owns cleanup, which reuses a step for successive effects.
+// Only a proved cleanup effect can return an in-flight row to planned.
+#[derive(Clone, Copy, PartialEq)]
+enum StepFrom {
+    LocalPlanned,
+    LocalSending,
+    Unsent,
+    MainPlanned,
+    MainPending,
+    ForgePlanned,
+    ForgePending,
+    CleanupPlanned,
+    CleanupPending,
+    CleanupUnstarted,
+    LegacyRemote,
+}
+
+impl StepFrom {
+    fn guard(self, next: &str) -> Result<&'static str> {
+        use StepFrom::*;
+        Ok(match (self, next) {
+            (LocalPlanned, "sending") => "kind IN ('merge_test','squash') AND state='planned'",
+            (LocalSending, "done") => "kind IN ('merge_test','squash') AND state='sending'",
+            (Unsent, "failed" | "cancelled") => {
+                "kind<>'cleanup' AND
+                (state='planned' OR (kind IN ('merge_test','squash') AND state='sending'))"
+            }
+            (MainPlanned, "sending") => {
+                "kind='push_main' AND state='planned' AND outcome IS NOT 'gate_wait'"
+            }
+            (MainPlanned, "done" | "cancelled") => "kind='push_main' AND state='planned'",
+            (MainPending, "unknown" | "done" | "failed") => {
+                "kind='push_main' AND state IN ('sending','unknown')"
+            }
+            (ForgePlanned, "sending") => "kind IN ('push_branch','pr') AND state='planned'",
+            (ForgePending, "unknown") => "kind IN ('push_branch','pr') AND state='sending'",
+            (ForgePending, "done" | "failed") => {
+                "kind IN ('push_branch','pr') AND state IN ('sending','unknown')"
+            }
+            (CleanupPlanned, "planned" | "sending" | "cancelled") => {
+                "kind='cleanup' AND state='planned'"
+            }
+            (CleanupPending, "unknown" | "planned" | "done" | "cancelled" | "failed") => {
+                "kind='cleanup' AND state IN ('sending','unknown')"
+            }
+            (CleanupUnstarted, "cancelled") => "kind='cleanup' AND state IN ('planned','failed')",
+            (LegacyRemote, "cancelled") => {
+                "kind='cleanup' AND state IN ('planned','sending','unknown')
+                AND json_extract(admissions,'$.effect')='remove_remote_branch'"
+            }
+            _ => return Err(stale("Invalid IntegrationStep transition")),
+        })
+    }
+}
+
+/// Only the legacy migration addresses a set of rows. All live transitions
+/// must win the guarded write before their Task or Workspace can advance.
+fn advance(
+    tx: &Transaction<'_>,
+    from: StepFrom,
+    next: &str,
+    columns: &'static str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<()> {
+    let guard = from.guard(next)?;
+    let subject = if from == StepFrom::LegacyRemote {
+        ""
+    } else {
+        "id=?1 AND "
+    };
+    let sql = format!(
+        "UPDATE integration_steps SET state=?{}, {columns} WHERE {subject}({guard})",
+        values.len() + 1
+    );
+    let count = db!(tx.execute(
+        &sql,
+        rusqlite::params_from_iter(values.iter().chain(params![next]))
+    ));
+    if from != StepFrom::LegacyRemote && count != 1 {
+        return Err(stale(
+            "IntegrationStep no longer matches its expected state",
+        ));
+    }
+    Ok(())
+}
+
 impl IntegrationPhase {
     pub fn effect_pending(self) -> bool {
         matches!(
@@ -339,10 +425,13 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
     };
     let transition =
         reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='failed',outcome='requalification_required',updated_at=?2 WHERE id=?1",
+    advance(
+        tx,
+        StepFrom::Unsent,
+        "failed",
+        "outcome='requalification_required',updated_at=?2",
         params![id, now],
-    ));
+    )?;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
     apply_task_execution_state_tx(tx, &transition.state, now)?;
     let event = integration_event(
@@ -392,26 +481,36 @@ impl Store {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if !step.origin_wait_expired || !core::api::is_git_oid(observed) {
-                return Err(stale("Origin readback does not match the unsent IntegrationStep"));
+                return Err(stale(
+                    "Origin readback does not match the unsent IntegrationStep",
+                ));
             }
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
             let task = &step.candidate.author.task;
             let state = load_task_execution_state_on(tx, task)?;
-            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("integration_unknown")
-                || state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen
+            if state.status != TaskStatus::Held
+                || state.held_reason.as_deref() != Some("integration_unknown")
+                || state.rev != step.candidate.author.rev
+                || state.r#gen != step.candidate.author.r#gen
             {
                 return Err(stale("Task changed while awaiting origin"));
             }
-            db!(tx.execute(
-                "UPDATE integration_steps SET state='failed',outcome='remote_unreadable',observed_oid=?2,updated_at=?3 WHERE id=?1",
+            advance(
+                tx,
+                StepFrom::Unsent,
+                "failed",
+                "outcome='remote_unreadable',observed_oid=?2,updated_at=?3",
                 params![id, observed, now],
-            ));
+            )?;
             supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled {
-                outcome: IntegrationTaskOutcome::NotSent,
-            })?;
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::IntegrationSettled {
+                    outcome: IntegrationTaskOutcome::NotSent,
+                },
+            )?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             let event = integration_event(tx, task, id, "task.integration_origin_restored", now)?;
             set_publication_result_tx(tx, task, event.seq, None, now)?;
@@ -510,10 +609,13 @@ impl Store {
             verify_admission(tx, &step.candidate, &step.transport)?;
             use IntegrationPhase::*;
             if matches!(step.phase, MergeTestPlanned | SquashPlanned) {
-                db!(tx.execute(
-                    "UPDATE integration_steps SET state='sending',updated_at=?2 WHERE id=?1",
+                advance(
+                    tx,
+                    StepFrom::LocalPlanned,
+                    "sending",
+                    "updated_at=?2",
                     params![id, now],
-                ));
+                )?;
                 sync_task_wait_tx(
                     tx,
                     &step.candidate.author.task,
@@ -563,11 +665,22 @@ impl Store {
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok((events, None));
             }
-            db!(tx.execute(
-                "UPDATE integration_steps SET state='done',outcome='ok',observed_oid=?2,updated_at=?3 WHERE id=?1",
+            advance(
+                tx,
+                StepFrom::LocalSending,
+                "done",
+                "outcome='ok',observed_oid=?2,updated_at=?3",
                 params![id, observed, now],
-            ));
-            insert_step(tx, next, "squash", &step.candidate, &step.transport, None, now)?;
+            )?;
+            insert_step(
+                tx,
+                next,
+                "squash",
+                &step.candidate,
+                &step.transport,
+                None,
+                now,
+            )?;
             Ok((Vec::new(), Some(next.to_owned())))
         })
     }
@@ -771,10 +884,7 @@ impl Store {
             }
             let checked = publication_check_receipts_on(tx, &scope, step.candidate.workflow_rev, &step.rebuild_checks)?;
             if integration_control_pending(tx, &scope.task)? {
-                db!(tx.execute(
-                    "UPDATE integration_steps SET state='done',outcome='rebased',updated_at=?2 WHERE id=?1",
-                    params![id, now],
-                ));
+                advance(tx, StepFrom::LocalSending, "done", "outcome='rebased',updated_at=?2", params![id, now])?;
                 return Ok((finish_cancelled_preparation(tx, &step, now)?,None));
             }
             if let Some(events)=discard_changed_train_tx(tx,&step,now)? {
@@ -795,7 +905,7 @@ impl Store {
                     TaskPublicationMode::Main=>"push_main",
                     _=>"push_branch",
                 };
-                db!(tx.execute("UPDATE integration_steps SET state='done',outcome='train_checked',updated_at=?2 WHERE id=?1",params![id,now]));
+                advance(tx, StepFrom::LocalSending, "done", "outcome='train_checked',updated_at=?2", params![id, now])?;
                 insert_step(tx,&next,kind,&stack,&target,Some(&stack.commit),now)?;
                 return Ok((Vec::new(),Some(next)));
             }
@@ -812,10 +922,7 @@ impl Store {
                 outcome: IntegrationTaskOutcome::Rebased { review },
             })?;
             let admission = RebuildAdmission { rebuild: rebuild.clone(), check_runs: step.rebuild_checks.clone(), carried_review };
-            db!(tx.execute(
-                "UPDATE integration_steps SET state='done',outcome='rebased',admissions=?2,updated_at=?3 WHERE id=?1",
-                params![id, encode_json(&admission)?, now],
-            ));
+            advance(tx, StepFrom::LocalSending, "done", "outcome='rebased',admissions=?2,updated_at=?3", params![id, encode_json(&admission)?, now])?;
             set_integration_task_result_tx(tx, &scope.task, Some(&TaskResult::Change {
                 scope: scope.clone(), base: rebuild.base.clone(), tree: rebuild.tree.clone(),
                 commit: rebuild.commit.clone(), workflow_rev: step.candidate.workflow_rev,
@@ -848,16 +955,27 @@ impl Store {
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok((events, None));
             }
-            db!(tx.execute(
-                "UPDATE integration_steps SET state='done',outcome='ok',new_oid=?2,updated_at=?3 WHERE id=?1",
+            advance(
+                tx,
+                StepFrom::LocalSending,
+                "done",
+                "outcome='ok',new_oid=?2,updated_at=?3",
                 params![id, new_oid, now],
-            ));
+            )?;
             let mode = publication_policy(tx, &step)?.task_publication;
             let kind = match mode {
                 TaskPublicationMode::Main => "push_main",
                 TaskPublicationMode::Branch | TaskPublicationMode::PullRequest => "push_branch",
             };
-            insert_step(tx, push_id, kind, &step.candidate, &step.transport, Some(new_oid), now)?;
+            insert_step(
+                tx,
+                push_id,
+                kind,
+                &step.candidate,
+                &step.transport,
+                Some(new_oid),
+                now,
+            )?;
             Ok((Vec::new(), Some(push_id.to_owned())))
         })
     }
@@ -943,12 +1061,9 @@ impl Store {
             if let Some(receipt) = qualified.hardened_receipt {
                 admissions["hardened_github"] = json!(receipt);
             }
-            require_sender_write(db!(tx.execute(
-                "UPDATE integration_steps
-                 SET state='sending',admissions=?2,sender_boot=?3,updated_at=?4 WHERE id=?1
-                   AND outcome IS NOT 'gate_wait'",
+            advance(tx, StepFrom::MainPlanned, "sending", "admissions=?2,sender_boot=?3,updated_at=?4",
                 params![id, encode_json(&admissions)?, sender_boot, now],
-            )))?;
+            )?;
             if let Some(train) = &step.candidate.train {
                 for member in train.members.iter().skip(1) {
                     let follower=&member.candidate.author.task;
@@ -1082,9 +1197,9 @@ fn release_train_tx(
         ("train_withdrawn", "task.integration_train_withdrawn")
     };
     let left_end = members[(members.len() - 1) / 2].ticket;
-    db!(tx.execute("UPDATE integration_steps SET state='failed',outcome=?2,updated_at=?3,
-         admissions=json_set(COALESCE(admissions,'{}'),'$.first_ticket',?4,'$.left_end',?5,'$.right_end',?6)
-         WHERE id=?1",params![step.id,outcome,now,members[0].ticket,left_end,members[members.len()-1].ticket]));
+    advance(tx, StepFrom::Unsent, "failed", "outcome=?2,updated_at=?3,
+         admissions=json_set(COALESCE(admissions,'{}'),'$.first_ticket',?4,'$.left_end',?5,'$.right_end',?6)",
+         params![step.id,outcome,now,members[0].ticket,left_end,members[members.len()-1].ticket])?;
     if integration_control_pending(tx, task)? {
         return finish_cancelled_preparation(tx, step, now);
     }
@@ -1127,11 +1242,13 @@ fn train_receipt_tx(
 }
 
 fn reject_main_step_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
-    require_sender_write(db!(tx.execute(
-        "UPDATE integration_steps SET state='cancelled',outcome='gate_rejected',updated_at=?2
-         WHERE id=?1 AND kind='push_main' AND state='planned'",
+    advance(
+        tx,
+        StepFrom::MainPlanned,
+        "cancelled",
+        "outcome='gate_rejected',updated_at=?2",
         params![id, now],
-    )))
+    )
 }
 
 fn postpone_main_gate_probe_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
@@ -1149,11 +1266,14 @@ fn settle_empty_squash_tx(
 ) -> Result<Vec<Event>> {
     let task = &step.candidate.author.task;
     let observed = &step.candidate.base;
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='done',outcome='empty_squash',new_oid=?2,
-         observed_oid=?2,admissions=?3,updated_at=?4 WHERE id=?1",
+    advance(
+        tx,
+        StepFrom::MainPlanned,
+        "done",
+        "outcome='empty_squash',new_oid=?2,
+         observed_oid=?2,admissions=?3,updated_at=?4",
         params![step.id, observed, encode_json(admissions)?, now],
-    ));
+    )?;
     let state = load_task_execution_state_on(tx, task)?;
     let transition = reduce_task_execution(
         &state,
@@ -1209,15 +1329,18 @@ fn cancel_preparation_tx(
     } else {
         false
     };
-    let (state, outcome) = if checked {
-        ("done", "rebased")
+    let (from, state, outcome) = if checked {
+        (StepFrom::LocalSending, "done", "rebased")
     } else {
-        ("cancelled", "cancelled")
+        (StepFrom::Unsent, "cancelled", "cancelled")
     };
-    db!(tx.execute(
-        "UPDATE integration_steps SET state=?2,outcome=?3,updated_at=?4 WHERE id=?1",
-        params![step.id, state, outcome, now],
-    ));
+    advance(
+        tx,
+        from,
+        state,
+        "outcome=?2,updated_at=?3",
+        params![step.id, outcome, now],
+    )?;
     finish_cancelled_preparation(tx, step, now).map(Some)
 }
 
@@ -1379,49 +1502,6 @@ fn retain_cleanup_admission_tx(tx: &Connection, values: impl rusqlite::Params) -
     Ok(())
 }
 
-fn begin_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='sending',new_oid=?2,admissions=?3,sender_boot=?4,
-                   outcome=NULL,updated_at=?5 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
-fn cancel_invalid_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state='cancelled',outcome='restart_clean_authority_invalid',updated_at=?2 WHERE id=?1",values));
-    Ok(())
-}
-
-fn fail_unsent_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='failed',outcome='not_sent',sender_armed=0,
-                     sender_process=NULL,updated_at=?2 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
-fn close_invalid_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='cancelled',outcome='restart_clean_authority_invalid',
-                     sender_boot=NULL,sender_armed=0,sender_started=0,sender_process=NULL,
-                     observed_oid=?2,updated_at=?3 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
-fn advance_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state=?2,admissions=?3,sender_boot=NULL,sender_armed=0,
-                 sender_started=0,sender_process=NULL,outcome=CASE WHEN ?2='done' THEN 'ok' END,
-                 observed_oid=?4,updated_at=?5 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
 /// The ledger owns scheduling and process custody. The publication owner
 /// authenticates the exact receipt and rechecks workflow authority at send.
 fn publication_removal_on(
@@ -1525,13 +1605,13 @@ pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> 
             db!(row.get(2)),
         )?;
     }
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='cancelled',outcome='migrated_to_artifacts'
-        WHERE kind='cleanup' AND json_extract(admissions,'$.effect')='remove_remote_branch'
-          AND state IN ('planned','sending','unknown')",
-        []
-    ));
-    Ok(())
+    advance(
+        tx,
+        StepFrom::LegacyRemote,
+        "cancelled",
+        "outcome='migrated_to_artifacts'",
+        &[],
+    )
 }
 
 impl Store {
@@ -1577,49 +1657,11 @@ impl Store {
     }
 }
 
-fn record_cleanup_gate_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state=?2,outcome=?3,admissions=?4,updated_at=?5 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
-fn invalidate_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state='cancelled',outcome='restart_clean_authority_invalid',updated_at=?2
-         WHERE id=?1 AND kind='cleanup' AND state IN ('planned','failed')",values));
-    Ok(())
-}
-
-fn mark_cleanup_wait_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state=CASE WHEN state='sending' THEN 'unknown' ELSE state END,
-             outcome=?2,updated_at=?3 WHERE id=?1",values));
-    Ok(())
-}
-
-fn send_forge_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state='sending',admissions=?2,sender_boot=?3,updated_at=?4 WHERE id=?1",values));
-    Ok(())
-}
-
-fn hold_forge_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='unknown',outcome=?2,updated_at=?3 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
 fn refresh_forge_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
     db!(tx.execute(
         "UPDATE integration_steps SET outcome=?2,updated_at=?3 WHERE id=?1",
         values
     ));
-    Ok(())
-}
-
-fn settle_forge_step_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state=?2,outcome=?3,observed_oid=?4,admissions=?5,updated_at=?6 WHERE id=?1",values));
     Ok(())
 }
 
@@ -1629,19 +1671,5 @@ fn observe_held_push_tx(tx: &Connection, values: impl rusqlite::Params) -> Resul
                          outcome=CASE WHEN ?4 THEN 'access_unknown' ELSE outcome END WHERE id=?1",
         values
     ));
-    Ok(())
-}
-
-fn await_push_origin_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET state='unknown',outcome='remote_unreadable'
-                             WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
-fn record_push_outcome_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("UPDATE integration_steps SET state=?2,outcome=?3,observed_oid=?4,updated_at=?5 WHERE id=?1",values));
     Ok(())
 }

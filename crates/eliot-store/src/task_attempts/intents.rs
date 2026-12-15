@@ -36,6 +36,60 @@ pub enum TaskDispatchState {
     Superseded,
 }
 
+use TaskDispatchState::*;
+
+const IN_FLIGHT: &[TaskDispatchState] = &[Sending, Unknown];
+const OPEN: &[TaskDispatchState] = &[Planned, Sending, Unknown];
+const RECOVERABLE: &[TaskDispatchState] = &[Planned, Sending, Unknown, Applied];
+
+impl TaskDispatchState {
+    fn allows(self, next: Self) -> bool {
+        match self {
+            Planned => matches!(
+                next,
+                Sending | Refused | Unknown | Superseded | ConfirmedAbsent
+            ),
+            Sending | Unknown => matches!(
+                next,
+                Planned | Unknown | Applied | Refused | ConfirmedAbsent | Superseded
+            ),
+            // Remote polling can revise a start receipt. Recovery can retire
+            // an acknowledged revision when its original runtime is replaced.
+            Applied => matches!(next, Applied | Unknown | Refused | Superseded),
+            Refused | ConfirmedAbsent | Superseded => false,
+        }
+    }
+}
+
+/// Only static column assignments and operation fences enter the SQL text.
+/// State names come from the same enum encoding as the intent reader.
+fn advance(
+    tx: &Transaction<'_>,
+    expected: &[TaskDispatchState],
+    next: TaskDispatchState,
+    columns: &'static str,
+    guard: &'static str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<usize> {
+    if expected.is_empty() || !expected.iter().all(|prior| prior.allows(next)) {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "Invalid Task intent transition",
+        ));
+    }
+    let sql = format!(
+        "UPDATE task_runtime_intents SET state=?{}, {columns}
+         WHERE ({guard}) AND state IN (SELECT value FROM json_each(?{}))",
+        values.len() + 1,
+        values.len() + 2
+    );
+    let states = params![enum_text(next)?, encode_json(&expected)?];
+    Ok(db!(tx.execute(
+        &sql,
+        rusqlite::params_from_iter(values.iter().chain(states))
+    )))
+}
+
 /// Exact Git snapshot of a stopped Task writer. The start intent retains
 /// the scanned plan and the settled stop copies it into its receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,18 +170,14 @@ pub(crate) fn write_runtime_receipt(
     state: &str,
     now: i64,
 ) -> Result<bool> {
-    Ok(db!(tx.execute(
-        "UPDATE task_runtime_intents SET state=?2,updated_at=?3
-         WHERE op_id=?1 AND scope_json=?4 AND kind=?5 AND state=?6",
-        params![
-            scope.op_id,
-            state,
-            now,
-            encode_json(scope)?,
-            enum_text(kind)?,
-            enum_text(prior)?
-        ],
-    )) == 1)
+    Ok(advance(
+        tx,
+        &[prior],
+        read_runtime_enum(state)?,
+        "updated_at=?1",
+        "op_id=?2 AND scope_json=?3 AND kind=?4",
+        params![now, scope.op_id, encode_json(scope)?, enum_text(kind)?],
+    )? == 1)
 }
 
 impl TaskRuntimeIntent {
@@ -135,7 +185,7 @@ impl TaskRuntimeIntent {
         self.intent_kind == TaskIntentKind::Start
             && self.attempt.status == AttemptStatus::Starting
             && self.attempt.authorized_rev == self.scope.rev
-            && self.initial_turn_state == Some(TaskDispatchState::ConfirmedAbsent)
+            && self.initial_turn_state == Some(ConfirmedAbsent)
             && self
                 .initial_turn_op_id
                 .as_deref()
@@ -146,7 +196,7 @@ impl TaskRuntimeIntent {
     /// Workspace or custody. Ordinary dispatch requires a prepared Workspace.
     pub fn is_unbound_restored_adoption_start(&self) -> bool {
         self.intent_kind == TaskIntentKind::Start
-            && self.dispatch_state == TaskDispatchState::Unknown
+            && self.dispatch_state == Unknown
             && self.external_adoption.is_some()
             && self.workspace.is_none()
             && self.process_identity.is_none()
@@ -219,11 +269,14 @@ pub(super) fn settle_remote_start_intent_tx(
     reason: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents SET state=?2,reason=COALESCE(?3,reason),updated_at=?4
-         WHERE op_id=?1 AND scope_json=?5 AND kind='start' AND state IN ('sending','unknown','applied')",
-        params![scope.op_id,state,reason,now,encode_json(scope)?],
-    ));
+    advance(
+        tx,
+        &[Sending, Unknown, Applied],
+        read_runtime_enum(state)?,
+        "reason=COALESCE(?1,reason),updated_at=?2",
+        "op_id=?3 AND scope_json=?4 AND kind='start'",
+        params![reason, now, scope.op_id, encode_json(scope)?],
+    )?;
     Ok(())
 }
 
@@ -232,12 +285,14 @@ pub(super) fn retain_remote_control_intents_tx(
     scope: &CommandScope,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='unknown',reason=COALESCE(reason,'remote_orphaned'),updated_at=?4
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-           AND kind IN ('stop','revision_changed') AND state IN ('planned','sending','unknown')",
-        params![scope.task,scope.r#gen,scope.attempt_id,now],
-    ));
+    advance(
+        tx,
+        OPEN,
+        Unknown,
+        "reason=COALESCE(reason,'remote_orphaned'),updated_at=?1",
+        "task_id=?2 AND gen=?3 AND attempt_id=?4 AND kind IN ('stop','revision_changed')",
+        params![now, scope.task, scope.r#gen, scope.attempt_id],
+    )?;
     Ok(())
 }
 
@@ -247,13 +302,19 @@ pub(super) fn settle_remote_control_intents_tx(
     stop_proven: bool,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents
-         SET state=CASE kind WHEN 'stop' THEN 'confirmed_absent' ELSE 'superseded' END,updated_at=?4
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND state IN ('planned','sending','unknown')
-           AND (kind='revision_changed' OR (?5 AND kind='stop'))",
-        params![scope.task, scope.r#gen, scope.attempt_id, now, stop_proven],
-    ));
+    for (kind, next) in [("revision_changed", Superseded), ("stop", ConfirmedAbsent)] {
+        if kind == "stop" && !stop_proven {
+            continue;
+        }
+        advance(
+            tx,
+            OPEN,
+            next,
+            "updated_at=?1",
+            "task_id=?2 AND gen=?3 AND attempt_id=?4 AND kind=?5",
+            params![now, scope.task, scope.r#gen, scope.attempt_id, kind],
+        )?;
+    }
     Ok(())
 }
 
@@ -264,12 +325,15 @@ pub(super) fn supersede_cancelled_task_dispatches_tx(
     task: &str,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
-         WHERE task_id=?1 AND state='planned' AND kind IN ('start','revision_changed')
-           AND EXISTS (SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
-        params![task, now],
-    ));
+    advance(
+        tx,
+        &[Planned],
+        Superseded,
+        "updated_at=?1",
+        "task_id=?2 AND kind IN ('start','revision_changed')
+         AND EXISTS (SELECT 1 FROM tasks WHERE id=?2 AND status='cancelled')",
+        params![now, task],
+    )?;
     Ok(())
 }
 
@@ -312,24 +376,7 @@ pub(super) fn supersede_unsent_task_commands(
     attempt: &TaskAttempt,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='superseded',updated_at=?5
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND rev<?4
-           AND kind IN ('start','revision_changed') AND state='planned'",
-        params![
-            attempt.task,
-            attempt.r#gen,
-            attempt.id,
-            attempt.authorized_rev,
-            now
-        ],
-    ));
-    let owner = core::ExecutionScope::TaskAttempt {
-        task_id: attempt.task.clone(),
-        r#gen: attempt.r#gen,
-        attempt_id: attempt.id.clone(),
-    };
-    corrections::supersede_stored_corrections_tx(tx, &owner, Some(attempt.authorized_rev))
+    supersede_dispatches_tx(tx, attempt, Some(attempt.authorized_rev), now)
 }
 
 pub(super) fn supersede_paused_task_commands_tx(
@@ -337,18 +384,30 @@ pub(super) fn supersede_paused_task_commands_tx(
     attempt: &TaskAttempt,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='superseded',updated_at=?4
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-           AND kind IN ('start','revision_changed') AND state='planned'",
-        params![attempt.task, attempt.r#gen, attempt.id, now],
-    ));
+    supersede_dispatches_tx(tx, attempt, None, now)
+}
+
+fn supersede_dispatches_tx(
+    tx: &Transaction<'_>,
+    attempt: &TaskAttempt,
+    before: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    advance(
+        tx,
+        &[Planned],
+        Superseded,
+        "updated_at=?1",
+        "task_id=?2 AND gen=?3 AND attempt_id=?4 AND (?5 IS NULL OR rev<?5)
+         AND kind IN ('start','revision_changed')",
+        params![now, attempt.task, attempt.r#gen, attempt.id, before],
+    )?;
     let owner = core::ExecutionScope::TaskAttempt {
         task_id: attempt.task.clone(),
         r#gen: attempt.r#gen,
         attempt_id: attempt.id.clone(),
     };
-    corrections::supersede_stored_corrections_tx(tx, &owner, None)
+    corrections::supersede_stored_corrections_tx(tx, &owner, before)
 }
 
 pub(crate) fn record_task_source_cursor_tx(
@@ -547,16 +606,16 @@ impl Store {
         request.validate()?;
         self.task_write(|tx| {
             let scope_json = encode_runtime_json(&request.scope)?;
-            let row: Option<(String, String, Option<String>)> = tx
+            let row: Option<(String, Option<String>)> = tx
                 .query_row(
-                    "SELECT kind,state,reason FROM task_runtime_intents
+                    "SELECT kind,reason FROM task_runtime_intents
                          WHERE op_id=?1 AND scope_json=?2",
                     params![request.scope.op_id, scope_json],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(sql_error!())?;
-            let Some((kind, _dispatch, reason)) = row else {
+            let Some((kind, reason)) = row else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     "Task revision intent was not found",
@@ -583,14 +642,14 @@ impl Store {
                         && attempt.authorized_rev == request.scope.rev
                         && matches!(state.status, TaskStatus::Running | TaskStatus::Claimed)
                 });
-            let next_state = if current { "planned" } else { "superseded" };
-            tx.execute(
-                "UPDATE task_runtime_intents SET state=?2,updated_at=?3
-                     WHERE op_id=?1 AND kind='revision_changed'
-                       AND state IN ('sending','unknown') AND scope_json=?4",
-                params![request.scope.op_id, next_state, now, scope_json],
-            )
-            .map_err(sql_error!())?;
+            advance(
+                tx,
+                IN_FLIGHT,
+                if current { Planned } else { Superseded },
+                "updated_at=?1",
+                "op_id=?2 AND kind='revision_changed' AND scope_json=?3",
+                params![now, request.scope.op_id, scope_json],
+            )?;
             Ok(())
         })
     }
@@ -648,18 +707,20 @@ impl Store {
                         previous_expiry
                     },
                 });
-                if work == TaskIntentWork::Readback && state == "sending" {
-                    let kind = read_runtime_enum(&kind)?;
-                    if kind == TaskIntentKind::RevisionChanged {
-                        db!(tx.execute("UPDATE task_runtime_intents SET state='unknown' WHERE op_id=?1", [&scope.op_id]));
-                    } else {
-                        NativeOperation::task(tx, scope, kind)?.transition(tx, CommandState::Unknown, now)?;
+                let readback = work == TaskIntentWork::Readback && state == "sending";
+                if readback && kind == "revision_changed" {
+                    advance(tx, &[Sending], Unknown, "reason=?2,updated_at=?3",
+                        "op_id=?1 AND kind='revision_changed'",
+                        params![scope.op_id, encode_runtime_json(&reason)?, now])?;
+                } else {
+                    if readback {
+                        NativeOperation::task(tx, scope, read_runtime_enum(&kind)?)?.transition(tx, CommandState::Unknown, now)?;
                     }
+                    db!(tx.execute(
+                        "UPDATE task_runtime_intents SET reason=?2,updated_at=?3 WHERE op_id=?1",
+                        params![scope.op_id, encode_runtime_json(&reason)?, now],
+                    ));
                 }
-                db!(tx.execute(
-                    "UPDATE task_runtime_intents SET reason=?2,updated_at=?3 WHERE op_id=?1",
-                    params![scope.op_id, encode_runtime_json(&reason)?, now],
-                ));
                 if work == TaskIntentWork::RecoverStart || kind == "stop" {
                     // A distinct custody failure may already require Owner intervention.
                     if db!(tx.query_row(
@@ -746,10 +807,13 @@ impl Store {
         now: i64,
     ) -> Result<bool> {
         self.task_write(|tx| {
-            let Some((pending_scope, pending_operation)) = source::pending_task_revision_input_on(tx, runtime)? else {
+            let Some((pending_scope, pending_operation)) =
+                source::pending_task_revision_input_on(tx, runtime)?
+            else {
                 return Ok(false);
             };
-            if pending_scope != *scope || pending_operation != operation
+            if pending_scope != *scope
+                || pending_operation != operation
                 || task_source_runtime_on(tx, scope)?.as_ref() != Some(runtime)
             {
                 return Ok(false);
@@ -765,19 +829,31 @@ impl Store {
                 && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
                 && state.current_attempt.as_ref().is_some_and(|attempt| {
                     scope.validate_for(attempt).is_ok()
-                        && matches!(attempt.status, AttemptStatus::Starting | AttemptStatus::Running)
+                        && matches!(
+                            attempt.status,
+                            AttemptStatus::Starting | AttemptStatus::Running
+                        )
                 });
             let intent = runtime::load_task_runtime_intent_on(tx, scope)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task revision intent missing"))?;
             let logical_id = format!("task-turn-{}", scope.op_id);
-            if !NativeOperation::TaskInput(&intent, &logical_id).advance(tx, CommandState::Rejected, previous.as_deref(), None, now)? {
+            if !NativeOperation::TaskInput(&intent, &logical_id).advance(
+                tx,
+                CommandState::Rejected,
+                previous.as_deref(),
+                None,
+                now,
+            )? {
                 return Ok(false);
             }
-            db!(tx.execute(
-                "UPDATE task_runtime_intents SET state=CASE WHEN ?2 THEN 'planned' ELSE 'superseded' END,
-                     updated_at=?3 WHERE op_id=?1",
-                params![scope.op_id, replan, now],
-            ));
+            advance(
+                tx,
+                IN_FLIGHT,
+                if replan { Planned } else { Superseded },
+                "updated_at=?1",
+                "op_id=?2",
+                params![now, scope.op_id],
+            )?;
             reason.wait = None;
             write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
             corrections::release_unsent_task_corrections_tx(tx, scope, operation)?;
@@ -856,136 +932,146 @@ impl Store {
         scope.validate()?;
         require_nonempty(turn_op_id, "Task turn operation ID")?;
         self.task_write(|tx| {
-                let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
-                    return Ok(None);
-                };
-                let state = load_task_execution_state_on(tx, &scope.task)?;
-                if scope.rev != state.rev
-                    || scope.validate_for(&intent.attempt).is_err()
-                    || state
-                        .current_attempt
-                        .as_ref()
-                        .is_none_or(|attempt| attempt.id != scope.attempt_id)
-                {
-                    return Ok(None);
-                }
-                let revision_input = intent.intent_kind == TaskIntentKind::RevisionChanged
-                    && intent.dispatch_state == TaskDispatchState::Planned;
-                let boundary = if revision_input {
-                    match task_terminal_turn_binding(tx, scope) {
-                        Ok(boundary) => Some(boundary),
-                        Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => return Ok(None),
-                        Err(error) => return Err(error),
+            let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
+                return Ok(None);
+            };
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if scope.rev != state.rev
+                || scope.validate_for(&intent.attempt).is_err()
+                || state
+                    .current_attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.id != scope.attempt_id)
+            {
+                return Ok(None);
+            }
+            let revision_input = intent.intent_kind == TaskIntentKind::RevisionChanged
+                && intent.dispatch_state == Planned;
+            let boundary = if revision_input {
+                match task_terminal_turn_binding(tx, scope) {
+                    Ok(boundary) => Some(boundary),
+                    Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                        return Ok(None);
                     }
-                } else {
-                    None
-                };
-                let command_allowed = match intent.intent_kind {
-                    TaskIntentKind::Start => {
-                        intent.dispatch_state == TaskDispatchState::Applied
-                            && task_source_runtime_on(tx, scope)?.as_ref() == Some(scope)
-                            && intent
-                                .attempt
-                                .role
-                                .matches_task(state.status, state.held_reason.as_deref())
-                            && intent.attempt.status == AttemptStatus::Starting
-                    }
-                    TaskIntentKind::RevisionChanged => {
-                        (revision_input || intent.dispatch_state == TaskDispatchState::Applied)
-                            && turn_op_id == format!("task-turn-{}", scope.op_id)
-                            && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
-                            && matches!(
-                                intent.attempt.status,
-                                AttemptStatus::Starting | AttemptStatus::Running
-                            )
-                    }
-                    _ => false,
-                };
-                if !command_allowed {
-                    return Ok(None);
+                    Err(error) => return Err(error),
                 }
-                let revision_turn = intent.intent_kind == TaskIntentKind::RevisionChanged;
-                let retry = intent.initial_turn_state == Some(TaskDispatchState::ConfirmedAbsent);
-                let dispatch_id = if retry && revision_turn {
-                    Ulid::generate().to_string()
-                } else {
-                    turn_op_id.to_owned()
-                };
-                if intent.attempt.role == AttemptRole::Manager {
-                    require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
+            } else {
+                None
+            };
+            let command_allowed = match intent.intent_kind {
+                TaskIntentKind::Start => {
+                    intent.dispatch_state == Applied
+                        && task_source_runtime_on(tx, scope)?.as_ref() == Some(scope)
+                        && intent
+                            .attempt
+                            .role
+                            .matches_task(state.status, state.held_reason.as_deref())
+                        && intent.attempt.status == AttemptStatus::Starting
                 }
-                if provider_holds::task_route_hold_on(
-                    tx,
-                    &intent.attempt.route_binding,
-                    Some(scope),
-                )?
+                TaskIntentKind::RevisionChanged => {
+                    (revision_input || intent.dispatch_state == Applied)
+                        && turn_op_id == format!("task-turn-{}", scope.op_id)
+                        && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                        && matches!(
+                            intent.attempt.status,
+                            AttemptStatus::Starting | AttemptStatus::Running
+                        )
+                }
+                _ => false,
+            };
+            if !command_allowed {
+                return Ok(None);
+            }
+            let revision_turn = intent.intent_kind == TaskIntentKind::RevisionChanged;
+            let retry = intent.initial_turn_state == Some(ConfirmedAbsent);
+            let dispatch_id = if retry && revision_turn {
+                Ulid::generate().to_string()
+            } else {
+                turn_op_id.to_owned()
+            };
+            if intent.attempt.role == AttemptRole::Manager {
+                require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
+            }
+            if provider_holds::task_route_hold_on(tx, &intent.attempt.route_binding, Some(scope))?
                 .is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::ProviderHeld,
-                        "Task route entered a provider Hold",
-                    ));
-                }
-                let config = super::config_overlay::task_send_config(tx, scope)?;
-                let previous_turn_id = match boundary {
-                    Some((turn, state, runtime_id)) => {
-                        let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
-                        // Older Stores could clear the turn on a confirmed-absent send.
-                        if turn.is_none() && state.as_deref() == Some("confirmed_absent") {
-                            last_task_terminal_turn_on(tx, scope, &runtime_id)?
-                        } else {
-                            turn
-                        }
-                    }
-                    None => None,
-                };
-                if !NativeOperation::TaskInput(&intent, turn_op_id).advance(tx, CommandState::Dispatched, None, None, now)? {
-                    return Ok(None);
-                }
-                db!(tx.execute(
-                    "UPDATE task_runtime_intents SET turn_config_revision=?2 WHERE op_id=?1",
-                    params![scope.op_id, config.config_revision]
+            {
+                return Err(Error::new(
+                    ErrorCode::ProviderHeld,
+                    "Task route entered a provider Hold",
                 ));
-                let input = corrections::freeze_task_corrections_tx(
-                    tx,
-                    scope,
-                    &dispatch_id,
-                    core::TaskAttemptInitialSendParams {
-                        scope: scope.clone(),
-                        text: text?,
-                        next_turn_op_id: None,
-                        previous_turn_id,
-                        config,
-                        corrections: None,
-                        correction_texts: Vec::new(),
-                    },
-                    revision_input,
-                )?;
-                if revision_input || dispatch_id != turn_op_id {
-                    let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
-                    if dispatch_id != turn_op_id {
-                        reason.retry_turn = Some(RetryInitialTurn {
-                            dispatch_id: dispatch_id.clone(),
-                            proof: initial_turn_proof_on(tx, &input)?,
-                            applied: false,
-                        });
+            }
+            let config = super::config_overlay::task_send_config(tx, scope)?;
+            let previous_turn_id = match boundary {
+                Some((turn, state, runtime_id)) => {
+                    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
+                    // Older Stores could clear the turn on a confirmed-absent send.
+                    if turn.is_none() && state.as_deref() == Some("confirmed_absent") {
+                        last_task_terminal_turn_on(tx, scope, &runtime_id)?
+                    } else {
+                        turn
                     }
-                    if revision_input {
-                        let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(|| {
-                            Error::new(ErrorCode::SourceIntegrity, "Task correction has no open Runtime")
-                        })?;
-                        reason.revision_input = true;
-                        reason.previous_turn_id.clone_from(&input.previous_turn_id);
-                        db!(tx.execute(
-                            "UPDATE task_runtime_intents SET state='sending',source_runtime_id=?2,updated_at=?3
-                             WHERE op_id=?1 AND kind='revision_changed' AND state='planned'",
-                            params![scope.op_id, runtime.op_id, now],
-                        ));
-                    }
-                    write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
                 }
-                Ok(Some((dispatch_id, input)))
-            })
+                None => None,
+            };
+            if !NativeOperation::TaskInput(&intent, turn_op_id).advance(
+                tx,
+                CommandState::Dispatched,
+                None,
+                None,
+                now,
+            )? {
+                return Ok(None);
+            }
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET turn_config_revision=?2 WHERE op_id=?1",
+                params![scope.op_id, config.config_revision]
+            ));
+            let input = corrections::freeze_task_corrections_tx(
+                tx,
+                scope,
+                &dispatch_id,
+                core::TaskAttemptInitialSendParams {
+                    scope: scope.clone(),
+                    text: text?,
+                    next_turn_op_id: None,
+                    previous_turn_id,
+                    config,
+                    corrections: None,
+                    correction_texts: Vec::new(),
+                },
+                revision_input,
+            )?;
+            if revision_input || dispatch_id != turn_op_id {
+                let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
+                if dispatch_id != turn_op_id {
+                    reason.retry_turn = Some(RetryInitialTurn {
+                        dispatch_id: dispatch_id.clone(),
+                        proof: initial_turn_proof_on(tx, &input)?,
+                        applied: false,
+                    });
+                }
+                if revision_input {
+                    let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task correction has no open Runtime",
+                        )
+                    })?;
+                    reason.revision_input = true;
+                    reason.previous_turn_id.clone_from(&input.previous_turn_id);
+                    advance(
+                        tx,
+                        &[Planned],
+                        Sending,
+                        "source_runtime_id=?1,updated_at=?2",
+                        "op_id=?3 AND kind='revision_changed'",
+                        params![runtime.op_id, now, scope.op_id],
+                    )?;
+                }
+                write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
+            }
+            Ok(Some((dispatch_id, input)))
+        })
     }
 
     pub fn note_task_turn_send_failure(
@@ -1020,15 +1106,18 @@ impl Store {
                     return Ok(false);
                 }
                 if intent.revision_input_operation.is_some() {
-                    db!(tx.execute(
-                        "UPDATE task_runtime_intents SET state=CASE
-                            WHEN NOT ?2 THEN 'unknown'
-                            WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_runtime_intents.task_id AND t.rev=task_runtime_intents.rev
-                                        AND t.gen=task_runtime_intents.gen AND t.current_attempt_id=task_runtime_intents.attempt_id)
-                            THEN 'planned' ELSE 'superseded' END,updated_at=?3
-                         WHERE op_id=?1 AND state IN ('sending','unknown')",
-                        params![scope.op_id, not_dispatched, now],
-                    ));
+                    let next = if !not_dispatched {
+                        Unknown
+                    } else if db!(tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_runtime_intents i
+                            ON t.id=i.task_id AND t.rev=i.rev AND t.gen=i.gen AND t.current_attempt_id=i.attempt_id
+                            WHERE i.op_id=?1)", [&scope.op_id], |row| row.get::<_, bool>(0),
+                    )) {
+                        Planned
+                    } else {
+                        Superseded
+                    };
+                    advance(tx, IN_FLIGHT, next, "updated_at=?1", "op_id=?2", params![now, scope.op_id])?;
                 }
                 if not_dispatched {
                     corrections::release_unsent_task_corrections_tx(tx, scope, turn_op_id)?;
@@ -1160,11 +1249,14 @@ pub(super) fn apply_revision_input_tx(
     scope: &CommandScope,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='applied',updated_at=?2
-                     WHERE op_id=?1 AND state IN ('sending','unknown')",
-        params![scope.op_id, now],
-    ));
+    advance(
+        tx,
+        IN_FLIGHT,
+        Applied,
+        "updated_at=?1",
+        "op_id=?2",
+        params![now, scope.op_id],
+    )?;
     Ok(())
 }
 
@@ -1181,13 +1273,14 @@ pub(super) fn supersede_recovered_revisions_tx(
     start: &CommandScope,
     now: i64,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE task_runtime_intents SET state='superseded',updated_at=?4
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='revision_changed'
-                   AND state IN ('planned','sending','unknown','applied')",
-        params![start.task, start.r#gen, start.attempt_id, now],
-    )
-    .map_err(sql_error!())?;
+    advance(
+        tx,
+        RECOVERABLE,
+        Superseded,
+        "updated_at=?1",
+        "task_id=?2 AND gen=?3 AND attempt_id=?4 AND kind='revision_changed'",
+        params![now, start.task, start.r#gen, start.attempt_id],
+    )?;
     Ok(())
 }
 
@@ -1198,14 +1291,14 @@ pub(super) fn retain_adopted_start_tx(
     attempt_id: &str,
     now: i64,
 ) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE task_runtime_intents SET state='unknown',updated_at=?4
-                         WHERE op_id=?1 AND task_id=?2 AND gen=?3 AND attempt_id=?5
-                           AND kind='start' AND state IN ('planned','sending','unknown','applied')",
-            params![start_id, request.id, 1, now, attempt_id,],
-        )
-        .map_err(sql_error!())?;
+    let changed = advance(
+        tx,
+        RECOVERABLE,
+        Unknown,
+        "updated_at=?1",
+        "op_id=?2 AND task_id=?3 AND gen=?4 AND attempt_id=?5 AND kind='start'",
+        params![now, start_id, request.id, 1, attempt_id],
+    )?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
