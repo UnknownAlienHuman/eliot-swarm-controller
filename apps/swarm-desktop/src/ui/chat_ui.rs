@@ -3,9 +3,10 @@
 //! composer (context chips, the field, model/access chips and Send, with
 //! Interrupt while a turn runs).
 //!
-//! Enter sends and Shift+Enter keeps the line break: the keyboard hook
-//! ([`crate::shortcuts::take_plain_enter`]) tells the composer's text change
-//! that came from Enter without Shift, and that change submits instead.
+//! Enter sends and Shift+Enter keeps the line break: the window's key
+//! handler ([`crate::shortcuts::take_plain_enter`]) tells the composer's
+//! text change that came from Enter without Shift, and that change submits
+//! instead.
 //! While a turn runs, Send steers exactly that turn (the Codex composer's
 //! behaviour); a steer refused because the turn just ended (or a harness
 //! without steering) goes as the next message, said in one line. The

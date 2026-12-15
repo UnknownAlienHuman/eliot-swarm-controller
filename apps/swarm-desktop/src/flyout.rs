@@ -13,10 +13,10 @@
 //! - [`hide`] calls `FlyoutBase.Hide`.
 //! - `FlyoutBase.Closed` (light dismiss, Esc, a chosen item, [`hide`])
 //!   reaches the window as `Shortcut::FlyoutClosed` with the epoch the
-//!   flyout was shown with, through the keyboard hook's channel. The
-//!   handler only enqueues; the window then drops the registrations of
-//!   flyouts that are no longer open ([`release`]), as do [`hide`] and
-//!   every show.
+//!   flyout was shown with, through the callback the window left with
+//!   [`crate::shortcuts::observe`]. The handler only enqueues; the window
+//!   then drops the registrations of flyouts that are no longer open
+//!   ([`release`]), as do [`hide`] and every show.
 //! - [`MenuDress`] gives a menu what Reactor's text-only `MenuItem` cannot:
 //!   an accessible name on the `MenuFlyout` (its presenter reads it) and,
 //!   per item, a `FontIcon` with the item's glyph (Segoe Fluent Icons, the

@@ -1,6 +1,6 @@
 //! Desktop screen: one native WinUI 3 window through Reactor.
 //!
-//! Donor: `windows-reactor` 0.100.0 (Microsoft windows-rs,
+//! Donor: `windows-reactor` 0.101.0 (Microsoft windows-rs,
 //! https://github.com/microsoft/windows-rs), MIT OR Apache-2.0, rust-version
 //! 1.95. Used as a direct dependency; no donor source is copied.
 //!
@@ -19,10 +19,11 @@
 //! scrolls it to the end through its `ElementRef` (`request_scroll_to`).
 //! A "N new" jump button is not built (k98). Code blocks are monospace
 //! (`TextBlock::font_family`). There is no clipboard (see
-//! [`crate::clipboard`]), no IME composition event and no key events on
-//! `TextBox`: Enter sends through the window's thread keyboard hook, which
-//! marks the line break that Enter without Shift typed into the composer
-//! ([`crate::shortcuts::take_plain_enter`]); Shift+Enter keeps it.
+//! [`crate::clipboard`]) and no IME composition event. The window's keys
+//! arrive as `PreviewKeyDown` on its root ([`crate::shortcuts`]): Enter
+//! sends by marking the line break that Enter without Shift typed into
+//! the composer ([`crate::shortcuts::take_plain_enter`]); Shift+Enter
+//! keeps it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -961,7 +962,6 @@ impl Component for DesktopApp {
                 search: shell_ui::Search::default(),
                 search_ref: ElementRef::new(),
                 found: Default::default(),
-                shortcuts: None,
                 pace: live::Pace::default(),
                 sidebar_collapsed: false,
                 overlay_open: false,
@@ -1043,14 +1043,16 @@ impl Component for DesktopApp {
         if let Ok(data_dir) = app.data_dir.clone() {
             let _start = app.start_connection(data_dir, 0, context);
         }
-        // On the UI thread, before its message loop runs.
-        match crate::shortcuts::install() {
-            Ok(chords) => {
-                app.nav.shortcuts = Some(Arc::new(Mutex::new(chords)));
-                app.watch_shortcuts(context);
+        // On the UI thread, before its message loop runs: native signals
+        // with no Reactor event (a flyout's Closed, a focus move, a caught
+        // panic) reach the window through this callback.
+        crate::shortcuts::observe({
+            let sender = context.sender();
+            move |found| {
+                let _ = sender.send(Message::Shell(ShellMsg::Shortcut(found)));
             }
-            Err(error) => app.status = error,
-        }
+        });
+        app.watch_foreground(context);
         app
     }
 

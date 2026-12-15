@@ -1105,7 +1105,7 @@ fn rename_row(renaming: &Renaming, indent: f64, context: &mut ViewContext<Sideba
 
 /// The inline tag editor in place of a row's title: one field per tag
 /// with its remove button, an empty field for a new tag, then Save and
-/// Cancel (Enter saves through the window's keyboard hook). Nothing is
+/// Cancel (Enter saves through the window's key handler). Nothing is
 /// split, so every existing tag round-trips as it is.
 fn tags_row(renaming: &Renaming, indent: f64, context: &mut ViewContext<Sidebar>) -> View {
     let fields = &renaming.tags;

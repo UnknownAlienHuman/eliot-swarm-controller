@@ -81,9 +81,10 @@ fn usable(handle: HANDLE) -> bool {
 
 /// Record every panic in `desktop.log`, then report it as before (to the
 /// terminal when there is one). A panic inside a native boundary (a
-/// window hook or a WinUI event handler, [`native_boundary`]) only queues
-/// its line: file I/O and terminal output there could outlast a hook's
-/// time limit; the UI thread writes it ([`drain_deferred`]).
+/// WinUI event handler, [`native_boundary`]) only queues its line: file
+/// I/O and terminal output there could fail and unwind out of the
+/// `extern "system"` function; the UI thread writes it
+/// ([`drain_deferred`]).
 pub fn install_panic_hook() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -116,7 +117,7 @@ impl Drop for NativeBoundary {
     }
 }
 
-/// Enter a native boundary (a hook procedure, a WinUI event handler).
+/// Enter a native boundary (a WinUI event handler).
 pub fn native_boundary() -> NativeBoundary {
     NATIVE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
     NativeBoundary(())
@@ -154,13 +155,12 @@ pub fn note(error: &str) {
 /// Whether this session already told the window about a caught panic.
 static PANIC_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A panic stopped at a native boundary (a WinUI event handler or one of
-/// the window's hooks), where unwinding would abort the process. Here it
-/// only queues its line and, the first time this session, enqueues the
-/// window's notice (`Shortcut::Panicked`): no file I/O and no terminal
-/// output, which could outlast a hook's time limit or fail and unwind out
-/// of the `extern "system"` function. The UI thread writes the line to the
-/// log and shows the notice ([`drain_deferred`]).
+/// A panic stopped at a native boundary (a WinUI event handler), where
+/// unwinding would abort the process. Here it only queues its line and,
+/// the first time this session, enqueues the window's notice
+/// (`Shortcut::Panicked`): no file I/O and no terminal output, which could
+/// fail and unwind out of the `extern "system"` function. The UI thread
+/// writes the line to the log and shows the notice ([`drain_deferred`]).
 pub fn caught_panic(source: &str, panic: &(dyn std::any::Any + Send)) {
     let what = panic
         .downcast_ref::<&str>()

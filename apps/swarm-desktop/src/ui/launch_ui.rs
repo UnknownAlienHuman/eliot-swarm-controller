@@ -20,15 +20,15 @@
 //! [`super::picker_ui`]) and `crate::flyout` opens it once the render that
 //! attached it committed, closes it when a choice is made and reports a
 //! light dismiss (a press outside it), which closes the state here.
-//! Reactor 0.100.0 cannot open or close a flyout from code nor say that it
-//! closed. The highlight keys of an open popover come from the window's
-//! keyboard hook ([`crate::shortcuts`]), so its search field keeps the
+//! Reactor 0.101.0 cannot open or close a flyout from code nor say that it
+//! closed. The highlight keys of an open popover come from its content's
+//! key handler ([`crate::shortcuts`]), so its search field keeps the
 //! keyboard.
 
 use super::*;
 use crate::picker::{self, Choice, Item, Pick, Row};
 use crate::settings::Access;
-use crate::shortcuts::{Popover as HookPopover, PopoverKey};
+use crate::shortcuts::{Popover, PopoverKey};
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::ModelsCatalogWatchResponse;
 use eliot_core::api::{
@@ -150,7 +150,7 @@ pub(super) enum LaunchMsg {
     /// An effort step of the open Agent's effort popover: configure it for
     /// the next turn.
     EffortChosen(String),
-    /// A popover key from the keyboard hook.
+    /// A popover key from the window's key handler.
     Key(PopoverKey),
     /// After the render that bound the highlighted row: bring it into view.
     Reveal(u64),
@@ -1013,7 +1013,7 @@ impl DesktopApp {
             self.launch.preset = None;
             self.launch.open = Some(pop);
             self.request_show(context);
-            crate::shortcuts::set_popover(HookPopover::Panel);
+            crate::shortcuts::set_popover(Popover::Panel);
             self.read_usage(context);
             return;
         }
@@ -1074,13 +1074,13 @@ impl DesktopApp {
                     self.load_catalog(context);
                 }
                 self.launch.highlight = picker::initial(&self.picker_rows());
-                crate::shortcuts::set_popover(HookPopover::Picker);
+                crate::shortcuts::set_popover(Popover::Picker);
                 self.post_focus_field(FIELD_FOCUS_TRIES, 0, context);
                 self.reveal(context);
             }
             Pop::Access => {
                 self.launch.access_highlight = Some(self.launch.access());
-                crate::shortcuts::set_popover(HookPopover::List);
+                crate::shortcuts::set_popover(Popover::List);
             }
             Pop::Project => {
                 self.launch.project_query.clear();
@@ -1088,7 +1088,7 @@ impl DesktopApp {
                     self.selected_project()
                         .map_or_else(|| OTHER_FOLDER.to_owned(), |p| p.workspace.clone()),
                 );
-                crate::shortcuts::set_popover(HookPopover::List);
+                crate::shortcuts::set_popover(Popover::List);
                 self.post_focus_field(FIELD_FOCUS_TRIES, 0, context);
             }
             Pop::Effort => {
@@ -1100,9 +1100,9 @@ impl DesktopApp {
                     .map(str::to_owned);
                 self.ensure_catalog(context);
                 // Left and right step the effort, Enter applies it.
-                crate::shortcuts::set_popover(HookPopover::Picker);
+                crate::shortcuts::set_popover(Popover::Picker);
             }
-            Pop::Usage => crate::shortcuts::set_popover(HookPopover::List),
+            Pop::Usage => crate::shortcuts::set_popover(Popover::List),
             Pop::Quotas => {}
         }
         self.ensure_catalog_watch(context);
@@ -1133,7 +1133,7 @@ impl DesktopApp {
     pub(super) fn close_popover(&mut self) {
         if self.launch.open.take().is_some() {
             crate::flyout::hide(crate::flyout::POPOVER_ANCHOR);
-            crate::shortcuts::set_popover(HookPopover::None);
+            crate::shortcuts::set_popover(Popover::None);
             if self.launch.preset.take().is_none() {
                 // Keyboard focus goes back to the composer (no-op while unbound).
                 self.take_focus(FocusTarget::Composer);

@@ -2220,6 +2220,7 @@ dependencies = [
  "ulid",
  "url",
  "windows-core",
+ "windows-pickers",
  "windows-reactor",
  "windows-reference",
  "windows-sys 0.101.0",
@@ -2855,6 +2856,14 @@ source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b
 
 [[package]]
 name = "windows-numerics"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b1121cf81662f18"
+dependencies = [
+ "windows-core",
+]
+
+[[package]]
+name = "windows-pickers"
 version = "0.101.0"
 source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b1121cf81662f18"
 dependencies = [

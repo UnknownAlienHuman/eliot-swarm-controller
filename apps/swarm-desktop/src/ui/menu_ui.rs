@@ -481,8 +481,7 @@ pub(super) struct MenuState {
     /// The attach chooser, while it is open.
     pub(super) attach: Option<AttachChooser>,
     /// The Enter presses counted when the rename or tag edit started
-    /// (`crate::shortcuts::enter_presses`): the Enter that chose it in the
-    /// menu must not commit it.
+    /// (`crate::shortcuts::enter_presses`): only a later Enter commits it.
     pub(super) rename_enter: u64,
     /// The epoch of the last show (`crate::flyout`).
     epoch: u64,
