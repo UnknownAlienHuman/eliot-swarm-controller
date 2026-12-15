@@ -269,6 +269,7 @@ fn publication_trailers(step: &TaskIntegrationStep) -> String {
 }
 
 mod stack;
+pub(crate) use stack::Merge;
 
 mod check_cache;
 #[cfg(any(windows, target_os = "linux"))]

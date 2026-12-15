@@ -149,7 +149,7 @@ impl Store {
         self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
             let launch = if intent.attempt.role == AttemptRole::Executor {
-                workspace_binding_on(tx, scope)?
+                crate::tasks::task_launch_binding_on(tx, &scope.task)?
             } else {
                 None
             };
@@ -209,7 +209,7 @@ impl Store {
                 ));
                 if handoff != expected_handoff.as_ref()
                     || rework.is_some_and(|rework| {
-                        input.base_oid != rework.workspace_seed()
+                        input.base_oid != rework.rejected_commit
                             || core::workspace_path_key(&input.repo_common_dir)
                                 != core::workspace_path_key(&rework.common_dir)
                     })
@@ -455,7 +455,7 @@ fn workspace_predecessor(
         return Ok(None);
     }
     let scope = &start.scope;
-    let bound_branch = workspace_binding_on(conn, scope)?
+    let bound_branch = crate::tasks::task_launch_binding_on(conn, &scope.task)?
         .and_then(|binding| binding.branch)
         .is_some();
     let source: Option<(i64, Option<String>, bool)> = db!(conn
@@ -537,13 +537,6 @@ fn workspace_predecessor(
         || workspace.attempt.role != AttemptRole::Executor
     {
         return Err(unproven());
-    }
-    // Only a verified, stopped predecessor may be left behind. A later
-    // replacement must keep work already ported by the new generation.
-    if task_integration_rework_on(conn, scope)?
-        .is_some_and(|rework| rework.starts_on_main() && generation <= rework.source.r#gen)
-    {
-        return Ok(None);
     }
     Ok(Some(workspace))
 }

@@ -291,19 +291,6 @@ impl Store {
                     events,
                 });
             }
-            // A conflict leaves the source branch intact for porting. Retire
-            // the local ref only after no successor Attempt needs it: an
-            // unresolved conflict failure at this generation, or a merge
-            // test still in flight, keeps the branch for the next executor.
-            if effect == TaskCleanupEffect::RemoveBranch
-                && successor_branch_need_on(tx, &step.workspace.scope)?
-            {
-                let events = wait_cleanup_tx(tx, &step, "successor_branch", now, false)?;
-                return Ok(Change {
-                    value: false,
-                    events,
-                });
-            }
             if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                 return Err(cleanup_integrity());
             }
@@ -826,29 +813,6 @@ fn released_workspace_on(conn: &Connection, scope: &CommandScope, task_rev: i64)
     )))
 }
 
-/// A successor executor ports an unresolved conflict from this
-/// generation's branch (`local_rework_instructions` reads the local ref).
-/// The need ends at a terminal Task, once a later generation records its
-/// own failed merge test, or when the failure is no longer at the Task rev
-/// a successor would read. An unfinished merge test keeps the branch: its
-/// conflict outcome would recreate the same need after deletion.
-fn successor_branch_need_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
-    Ok(db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status NOT IN ('done','cancelled'))
-           AND (EXISTS(SELECT 1 FROM integration_steps f JOIN tasks t ON t.id=f.task_id
-                       WHERE f.task_id=?1 AND f.rev=t.rev AND f.kind='merge_test'
-                         AND f.state='failed' AND f.outcome='conflict' AND f.gen=?2
-                         AND NOT EXISTS(SELECT 1 FROM integration_steps s
-                                        WHERE s.task_id=?1 AND s.kind='merge_test'
-                                          AND s.state='failed' AND s.gen>?2 AND s.rev=t.rev))
-                OR EXISTS(SELECT 1 FROM integration_steps p JOIN tasks t ON t.id=p.task_id
-                          WHERE p.task_id=?1 AND p.rev=t.rev AND p.kind='merge_test'
-                            AND p.state IN ('planned','sending','unknown') AND p.gen=?2))",
-        params![scope.task, scope.r#gen],
-        |row| row.get(0),
-    )))
-}
-
 fn cleanup_task_terminal_on(
     conn: &Connection,
     scope: &CommandScope,
@@ -979,10 +943,6 @@ fn record_cleanup_wait_tx(
             "Swarm will plan a fresh cleanup after confirming Workspace custody.",
             None,
         ),
-        "successor_branch" => (
-            "Swarm will retire the branch once no successor Attempt needs it for a conflict port.",
-            None,
-        ),
         "update_acceptance" => (
             "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
             Some(
@@ -1036,84 +996,4 @@ fn cleanup_integrity() -> Error {
         ErrorCode::SourceIntegrity,
         "Cleanup IntegrationStep does not match its retained Workspace",
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn branch_need_db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE tasks(id,rev,status);
-             INSERT INTO tasks VALUES ('T',2,'running');
-             CREATE TABLE integration_steps(task_id,rev,kind,state,outcome,gen);",
-        )
-        .unwrap();
-        db
-    }
-
-    fn scope(generation: i64) -> CommandScope {
-        CommandScope {
-            task: "T".into(),
-            rev: 2,
-            r#gen: generation,
-            attempt_id: "attempt".into(),
-            op_id: "start".into(),
-        }
-    }
-
-    fn merge_test(db: &Connection, generation: i64, state: &str, outcome: Option<&str>, rev: i64) {
-        db.execute(
-            "INSERT INTO integration_steps VALUES ('T',?1,'merge_test',?2,?3,?4)",
-            params![rev, state, outcome, generation],
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn unresolved_conflict_keeps_the_source_branch() {
-        let db = branch_need_db();
-        merge_test(&db, 1, "failed", Some("conflict"), 2);
-        assert!(successor_branch_need_on(&db, &scope(1)).unwrap());
-    }
-
-    #[test]
-    fn later_failed_merge_test_releases_the_source_branch() {
-        let db = branch_need_db();
-        merge_test(&db, 1, "failed", Some("conflict"), 2);
-        merge_test(&db, 2, "failed", Some("conflict"), 2);
-        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
-        assert!(successor_branch_need_on(&db, &scope(2)).unwrap());
-    }
-
-    #[test]
-    fn terminal_task_releases_the_source_branch() {
-        let db = branch_need_db();
-        merge_test(&db, 1, "failed", Some("conflict"), 2);
-        db.execute("UPDATE tasks SET status='done' WHERE id='T'", [])
-            .unwrap();
-        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
-    }
-
-    #[test]
-    fn unfinished_merge_test_keeps_the_source_branch() {
-        let db = branch_need_db();
-        merge_test(&db, 1, "sending", None, 2);
-        assert!(successor_branch_need_on(&db, &scope(1)).unwrap());
-    }
-
-    #[test]
-    fn non_conflict_failure_needs_no_branch() {
-        let db = branch_need_db();
-        merge_test(&db, 1, "failed", Some("rejected"), 2);
-        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
-    }
-
-    #[test]
-    fn superseded_rev_failure_needs_no_branch() {
-        let db = branch_need_db();
-        merge_test(&db, 1, "failed", Some("conflict"), 1);
-        assert!(!successor_branch_need_on(&db, &scope(1)).unwrap());
-    }
 }

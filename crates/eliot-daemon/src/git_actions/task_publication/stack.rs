@@ -1,5 +1,10 @@
 use super::*;
 
+pub(crate) enum Merge<T> {
+    Clean(T),
+    Conflict(String),
+}
+
 impl PublicationGit {
     /// Rebuild one train member against the current parent. `step` supplies
     /// the publication lease and deterministic timestamp; candidate owns the
@@ -9,12 +14,12 @@ impl PublicationGit {
         step: &TaskIntegrationStep,
         candidate: &TaskPublicationCandidate,
         base: &str,
-    ) -> Result<Option<IntegrationRebuildInput>> {
+    ) -> Result<Merge<IntegrationRebuildInput>> {
         self.verify_candidate_input(candidate).await?;
         if candidate.base == base {
             // The reviewed range may contain multiple commits. Its final
             // tree is already exact; only the outgoing squash needs one parent.
-            return Ok(Some(IntegrationRebuildInput {
+            return Ok(Merge::Clean(IntegrationRebuildInput {
                 base: candidate.base.clone(),
                 tree: candidate.tree.clone(),
                 commit: candidate.commit.clone(),
@@ -27,8 +32,9 @@ impl PublicationGit {
                 "Origin main no longer descends from the checked base",
             ));
         }
-        let Some(tree) = self.merge_tree(candidate, base).await? else {
-            return Ok(None);
+        let tree = match self.merge_tree(candidate, base).await? {
+            Merge::Clean(tree) => tree,
+            Merge::Conflict(paths) => return Ok(Merge::Conflict(paths)),
         };
         let commit = self
             .commit_tree(&step.id, &tree, base, b"Prepare rebuilt Task candidate\n")
@@ -37,7 +43,7 @@ impl PublicationGit {
             self.patch_id(&candidate.base, &candidate.commit),
             self.patch_id(base, &commit),
         )?;
-        Ok(Some(IntegrationRebuildInput {
+        Ok(Merge::Clean(IntegrationRebuildInput {
             base: base.to_owned(),
             tree,
             commit,
@@ -50,12 +56,13 @@ impl PublicationGit {
         &self,
         candidate: &TaskPublicationCandidate,
         base: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Merge<String>> {
         let merge_base = format!("--merge-base={}", candidate.base);
         let result = self
             .run(&[
                 "merge-tree",
                 "--write-tree",
+                "--name-only",
                 "--no-messages",
                 &merge_base,
                 base,
@@ -63,13 +70,23 @@ impl PublicationGit {
             ])
             .await?;
         if result.quiescent && !result.interrupted && result.exit_code == Some(1) {
-            return Ok(None);
+            // With --no-messages Git prints the tree, then one quoted path per line.
+            let output = String::from_utf8_lossy(&result.stdout);
+            let Some((tree, paths)) = output.split_once('\n') else {
+                return Err(unavailable("Git conflict is missing its tree"));
+            };
+            if !is_git_oid(tree.trim_end()) {
+                return Err(unavailable("Git conflict returned an invalid tree"));
+            }
+            return Ok(Merge::Conflict(
+                paths.trim_end_matches(['\r', '\n']).to_owned(),
+            ));
         }
         let tree = one_line(&successful(result)?)?;
         if !is_git_oid(&tree) {
             return Err(unavailable("Git rebuild returned an invalid tree"));
         }
-        Ok(Some(tree))
+        Ok(Merge::Clean(tree))
     }
 
     pub(crate) async fn squash_member(

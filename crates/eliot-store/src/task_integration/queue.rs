@@ -729,6 +729,53 @@ fn publication_subject(candidate: &TaskPublicationCandidate) -> TaskVerdictSubje
     }
 }
 
+impl Store {
+    /// The previous verdict is context only. Resolve it against the exact
+    /// failed input, including a verdict carried through a clean rebuild.
+    pub fn conflict_review_context(
+        &self,
+        subject: &TaskVerdictSubject,
+    ) -> Result<Option<(String, String)>> {
+        let TaskVerdictSubject::CodeCandidate {
+            task_id,
+            rev,
+            r#gen,
+            base,
+            ..
+        } = subject
+        else {
+            return Ok(None);
+        };
+        self.ensure_committed_reads()?;
+        let conn = &self.connection;
+        let raw: Option<String> = db!(conn
+            .query_row(
+                "SELECT input FROM integration_steps
+             WHERE task_id=?1 AND rev=?2 AND gen<=?3 AND kind='merge_test'
+               AND state='failed' AND outcome='conflict' AND observed_oid=?4
+             ORDER BY gen DESC,updated_at DESC,id DESC LIMIT 1",
+                params![task_id, rev, r#gen, base],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(raw) = raw else { return Ok(None) };
+        let candidate: TaskPublicationCandidate = decode_step(&raw)?;
+        let Some(review) = publication_review_on(conn, &candidate)? else {
+            return Ok(Some((
+                candidate.commit,
+                "No previous acceptance is available.".to_owned(),
+            )));
+        };
+        let verdict = db!(conn.query_row(
+            "SELECT json_extract(receipt,'$.verdict.request') FROM task_admissions
+             WHERE id=?1 AND task_id=?2 AND method='task.verdict'",
+            params![review.receipt.0, task_id],
+            |row| row.get(0),
+        ));
+        Ok(Some((candidate.commit, verdict)))
+    }
+}
+
 pub(super) fn publication_review_on(
     conn: &Connection,
     candidate: &TaskPublicationCandidate,

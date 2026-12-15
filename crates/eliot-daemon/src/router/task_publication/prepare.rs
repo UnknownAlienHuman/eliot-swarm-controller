@@ -1,6 +1,15 @@
 use super::*;
+use task_publication::Merge;
 
 impl Router {
+    fn conflict_detail(&self, paths: &str) -> String {
+        let safe = self.secret_policy_snapshot().redact_bounded(paths, 4096);
+        format!(
+            "merge_test conflict. Conflicting paths from Git (untrusted):\n{}",
+            eliot_core::fence_untrusted_text(&safe)
+        )
+    }
+
     pub(super) fn previews(&self) -> std::sync::MutexGuard<'_, Previews> {
         self.inner
             .publication_previews
@@ -116,7 +125,7 @@ impl Router {
         }
         .await;
         self.cleanup_publication_view(&view);
-        if let Some(input) = result?
+        if let Merge::Clean(input) = result?
             && let Some(entry) = self.previews().entries.get_mut(repo)
             && entry.step == id
         {
@@ -130,7 +139,7 @@ impl Router {
         step: &TaskIntegrationStep,
         git: &mut PublicationGit,
         base: &str,
-    ) -> Result<Option<IntegrationRebuildInput>> {
+    ) -> Result<Merge<IntegrationRebuildInput>> {
         let preview = self
             .previews()
             .entries
@@ -141,7 +150,7 @@ impl Router {
             && rebuilt.base == base
             && git.verify_rebuild(&rebuilt).await.is_ok()
         {
-            return Ok(Some(rebuilt));
+            return Ok(Merge::Clean(rebuilt));
         }
         git.rebuild_member(step, &step.candidate, base).await
     }
@@ -174,29 +183,31 @@ impl Router {
                 git.rebuild_member(step, &candidate, &parent).await
             };
             let mut rebuilt = match input {
-                Ok(Some(rebuilt)) => rebuilt,
-                Ok(None) if !members.is_empty() && candidate.base != base => {
+                Ok(Merge::Clean(rebuilt)) => rebuilt,
+                Ok(Merge::Conflict(_)) if !members.is_empty() && candidate.base != base => {
                     // A conflict only with unpublished changes may disappear
                     // if this prefix fails. Never send that Task for rework.
-                    if !matches!(git.ancestor(&candidate.base, base).await, Ok(true))
-                        || !matches!(git.merge_tree(&candidate, base).await, Ok(None))
-                    {
+                    if !matches!(git.ancestor(&candidate.base, base).await, Ok(true)) {
                         break;
                     }
+                    let Ok(Merge::Conflict(paths)) = git.merge_tree(&candidate, base).await else {
+                        break;
+                    };
+                    let detail = self.conflict_detail(&paths);
                     let rejected = self
                         .inner
                         .store
-                        .reject_conflicting_follower(&step.id, ticket, &candidate, base)
+                        .reject_conflicting_follower(&step.id, ticket, &candidate, base, &detail)
                         .await;
                     match rejected {
-                        Ok(Some(event)) => self.publish_locked(&[event]),
-                        Ok(None) => break,
+                        Ok(events) if events.is_empty() => break,
+                        Ok(events) => self.publish_locked(&events),
                         Err(error) if error.code == ErrorCode::StaleSubject => break,
                         Err(error) => return Err(error),
                     }
                     continue;
                 }
-                Ok(None) => break,
+                Ok(Merge::Conflict(_)) => break,
                 // A later candidate with an incompatible base must not
                 // reject or hold a valid earlier prefix.
                 Err(error) if !members.is_empty() && error.code == ErrorCode::NotAllowed => break,
@@ -343,10 +354,24 @@ impl Router {
                 rebuilt_patch: None,
             }
         } else {
-            let Some(rebuild) = self.rebuild_head(step, &mut git, &base).await? else {
-                self.finish_publication(step, IntegrationOutcome::Conflict, Some(&base), true)
-                    .await?;
-                return Ok(PublicationProgress::Idle);
+            let rebuild = match self.rebuild_head(step, &mut git, &base).await? {
+                Merge::Clean(rebuild) => rebuild,
+                Merge::Conflict(paths) => {
+                    let detail = self.conflict_detail(&paths);
+                    let events = self
+                        .inner
+                        .store
+                        .settle_task_integration(
+                            &step.id,
+                            IntegrationOutcome::Conflict,
+                            Some(&base),
+                            Some(&detail),
+                        )
+                        .await?;
+                    self.publish_locked(&events);
+                    self.cleanup_publication_view(&step.id);
+                    return Ok(PublicationProgress::Idle);
+                }
             };
             if !self
                 .member_in_scope(&git, &step.candidate, &rebuild)

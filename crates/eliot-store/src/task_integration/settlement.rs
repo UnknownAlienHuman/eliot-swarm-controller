@@ -22,6 +22,56 @@ pub(super) fn apply_publication_outcome_tx(
     Ok(transition.state.status)
 }
 
+pub(super) fn reject_for_rework_tx(
+    tx: &Transaction<'_>,
+    state: &core::TaskExecutionState,
+    id: &str,
+    main: Option<&str>,
+    detail: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let task = &state.task_id;
+    let (_, definition) = crate::tasks::task_definition_on(tx, task)?;
+    let instruction = match main {
+        Some(oid) => format!(
+            "Merge exactly main {oid} into this Task branch or rebase onto it. Resolve the conflicts, \
+             preserve main's changes, commit and submit again. {detail}"
+        ),
+        None => format!(
+            "Integration checks failed. Correct the result on this Task branch and submit again. {detail}"
+        ),
+    };
+    let resume = crate::task_attempts::task_held_resume_on(
+        tx,
+        state,
+        &definition,
+        format!("rebuild-rejected-{id}"),
+        &instruction,
+    )?;
+    let transition = reduce_task_execution(
+        state,
+        &TaskExecutionEvent::IntegrationChecksRejected { resume },
+    )?;
+    // Keep the journal's stable conflict classification independent of filenames.
+    let detail = if main.is_some() {
+        "merge_test conflict"
+    } else {
+        detail
+    };
+    let event = insert_task_event(
+        tx,
+        now,
+        "task.step_rejected",
+        task,
+        json!({"task_id":task,"step_id":id,"detail":detail}),
+    )?;
+    let mut events = crate::task_attempts::persist_task_result_transition_tx(tx, &transition, now)?;
+    set_publication_result_tx(tx, task, 0, None, now)?;
+    set_integration_task_result_tx(tx, task, None)?;
+    events.push(event);
+    Ok(events)
+}
+
 pub(super) fn settle_integration_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -198,36 +248,29 @@ pub(super) fn settle_integration_tx(
         gate_events.extend(finish_cancelled_preparation(tx, &step, now)?);
         return Ok(gate_events);
     }
+    if matches!(outcome, Conflict | Red) {
+        let main = if outcome == Conflict {
+            observed_oid
+        } else {
+            None
+        };
+        gate_events.extend(reject_for_rework_tx(
+            tx,
+            &state,
+            id,
+            main,
+            detail.unwrap_or_default(),
+            now,
+        )?);
+        supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+        return Ok(gate_events);
+    }
     let mut data = json!({"task_id":task,"step_id":id});
-    if let Some(detail) = detail.or((outcome == Conflict).then_some("merge_test conflict")) {
+    if let Some(detail) = detail {
         data["detail"] = json!(detail);
     }
     let event = insert_task_event(tx, now, event_kind, task, data)?;
-    let status = if outcome == Red {
-        let (_, definition) = crate::tasks::task_definition_on(tx, task)?;
-        let resume = crate::task_attempts::task_held_resume_on(
-            tx,
-            &state,
-            &definition,
-            format!("rebuild-rejected-{id}"),
-            &format!(
-                "Integration checks failed. Correct the result on this Task branch and submit again. {}",
-                detail.unwrap_or_default()
-            ),
-        )?;
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::IntegrationChecksRejected { resume },
-        )?;
-        gate_events.extend(crate::task_attempts::persist_task_result_transition_tx(
-            tx,
-            &transition,
-            now,
-        )?);
-        transition.state.status
-    } else {
-        apply_publication_outcome_tx(tx, &state, result, now)?
-    };
+    let status = apply_publication_outcome_tx(tx, &state, result, now)?;
     if outcome == AccessUnknown {
         sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
     }

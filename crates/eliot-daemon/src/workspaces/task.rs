@@ -24,43 +24,6 @@ pub(crate) struct NewerMainCommits {
 }
 
 impl WorkspaceManager {
-    pub(crate) async fn local_rework_instructions(
-        workspace: &Path,
-        rework: &TaskIntegrationRework,
-    ) -> Result<String> {
-        let Some((port, mut instructions)) = rework.port_instructions() else {
-            return Ok(format!(
-                "The integrator rejected Task commit {} against publication main at {}. \
-                 Keep the Task's changes on this Workspace branch. Merge that exact main commit \
-                 (or rebase the Task changes onto it), resolve the integration failure, and \
-                 commit the corrected result before submitting done.",
-                rework.rejected_commit, rework.required_base,
-            ));
-        };
-        let reference = if port.repository_id.is_some() {
-            let pin = cloud_task_result_ref(&rework.source);
-            instructions.push_str(&format!(" The provider tip is pinned locally at {pin}."));
-            pin
-        } else {
-            format!("refs/heads/{}", port.branch)
-        };
-        let commit = format!("{reference}^{{commit}}");
-        if read_task_result_ref(&GitProbe::new()?, workspace, &commit)
-            .await?
-            .as_deref()
-            != Some(&port.tip)
-        {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "Conflict port blocked: restore local ref {reference} at {} before retrying",
-                    port.tip,
-                ),
-            ));
-        }
-        Ok(instructions)
-    }
-
     /// Read the dedicated cloud Task pin. The presence of the object alone is
     /// not evidence that this generation pinned it.
     pub(crate) async fn cloud_task_result_is_pinned(
@@ -517,7 +480,7 @@ impl WorkspaceManager {
         let launch = if role == eliot_core::AttemptRole::Executor {
             self.inner
                 .store
-                .read(|snapshot| snapshot.task_workspace_binding(scope))?
+                .read(|snapshot| snapshot.task_launch_binding(&scope.task))?
         } else {
             None
         };
@@ -545,8 +508,6 @@ impl WorkspaceManager {
             } else {
                 None
             };
-            // Conflicts start on the observed main. Older rejections without
-            // a retained Workspace still seed from the rejected Candidate.
             let rejected = if handoff.is_none() && role == eliot_core::AttemptRole::Executor {
                 self.inner
                     .store
@@ -564,7 +525,7 @@ impl WorkspaceManager {
                 let seed = handoff
                     .as_ref()
                     .map(|handoff| handoff.tip.as_str())
-                    .or_else(|| rejected.as_ref().map(TaskIntegrationRework::workspace_seed));
+                    .or_else(|| rejected.as_ref().map(|work| work.rejected_commit.as_str()));
                 let explicit_base = launch
                     .as_ref()
                     .and_then(|launch| launch.base_oid.as_deref());
@@ -699,7 +660,7 @@ impl WorkspaceManager {
             let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
                 return Ok(());
             };
-            let launch = store.task_workspace_binding(&probe.scope)?;
+            let launch = store.task_launch_binding(&probe.scope.task)?;
             (probe, launch)
         };
         let outcome = async {
@@ -803,7 +764,7 @@ impl WorkspaceManager {
             && let Some(branch) = self
                 .inner
                 .store
-                .read(|snapshot| snapshot.task_workspace_binding(scope))?
+                .read(|snapshot| snapshot.task_launch_binding(&scope.task))?
                 .and_then(|binding| binding.branch)
         {
             return Ok((branch, true));

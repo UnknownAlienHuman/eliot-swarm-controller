@@ -1,9 +1,7 @@
 //! Copilot's remote Runtime uses the original Store start and Attempt fences.
 
 use super::{Router, now_ms, transient_admission_change};
-use crate::git_actions::task_publication::{
-    cloud_forge_binding, fetch_cloud_result_branch, qualify_cloud_policy,
-};
+use crate::git_actions::task_publication::{cloud_forge_binding, qualify_cloud_policy};
 use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{ProcessOutcome, local_process_command, run_owned_process};
 use eliot_core::api::{
@@ -159,14 +157,6 @@ impl Router {
         {
             return self.defer_task_disk_reserve(scope, detail).await;
         }
-        let rework = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_integration_rework(scope));
-        let rework = match rework {
-            Ok(rework) => rework,
-            Err(error) => return self.defer_conflict_port(scope, &error).await,
-        };
         if let Err(error) = self
             .inner
             .workspaces
@@ -180,35 +170,13 @@ impl Router {
                 .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
                 .await;
         }
-        // A local pin (including an imported cloud result) says nothing
-        // about what the next executor can fetch from its repository.
-        if let Some(rework) = rework
-            && let Some((port, instructions)) = rework.port_instructions()
+        if let Some(work) = self
+            .inner
+            .store
+            .read(|store| store.task_integration_rework(scope))?
         {
-            if port
-                .repository_id
-                .is_some_and(|id| id != cloud.forge.policy.repository_id)
-                || fetch_cloud_result_branch(
-                    &self.inner.data_root,
-                    &project,
-                    &port.branch,
-                    &port.tip,
-                    shutdown.clone(),
-                )
-                .await
-                .is_err()
-            {
-                let error = Error::new(
-                    ErrorCode::Unavailable,
-                    format!(
-                        "Conflict port blocked: Copilot cannot verify branch {} at {} in {}/{}. Restore that remote ref or use a local executor",
-                        port.branch, port.tip, cloud.owner, cloud.repository,
-                    ),
-                );
-                return self.defer_conflict_port(scope, &error).await;
-            }
             prompt.push_str("\n\n");
-            prompt.push_str(&instructions);
+            prompt.push_str(&work.instructions());
         }
         if prompt.len() > MAX_PROMPT_BYTES || self.secret_policy_snapshot().contains_text(&prompt) {
             return self

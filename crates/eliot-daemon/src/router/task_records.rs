@@ -1503,7 +1503,7 @@ impl Router {
     ) -> Result<Option<SecretScanOutcome>> {
         let runtime = &binding.runtime;
         let scope = &runtime.scope;
-        let (intent, definition, input, registration, frozen_check_inputs, legacy_rework) = {
+        let (intent, definition, input, registration, frozen_check_inputs) = {
             let store = self.inner.store.readers().snapshot()?;
             let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
                 Error::new(
@@ -1518,7 +1518,7 @@ impl Router {
                     "Cloud Agent result requires a change Task",
                 ));
             }
-            let (input, rework) = store.task_submission_workspace(scope)?;
+            let (input, _) = store.task_submission_workspace(scope)?;
             let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
             let registration = store
                 .get_project_registration("owner", &intent.project_id)?
@@ -1528,14 +1528,7 @@ impl Router {
                         "Cloud result Project registration is unavailable",
                     )
                 })?;
-            (
-                intent,
-                definition,
-                input,
-                registration,
-                frozen_check_inputs,
-                rework.is_some_and(|work| !work.starts_on_main()),
-            )
+            (intent, definition, input, registration, frozen_check_inputs)
         };
         if intent.intent_kind != eliot_store::TaskIntentKind::Start
             || input.project != registration.id
@@ -1621,7 +1614,6 @@ impl Router {
                     std::path::Path::new(&input.repo_path),
                     &input.base_oid,
                     &pinned.commit,
-                    legacy_rework,
                 )
                 .await?;
         }
@@ -1671,18 +1663,13 @@ impl Router {
     /// Shared frozen-base admission rule for Task results: an ordinary result
     /// must not carry main commits newer than its frozen base. Local
     /// submission inspects the executor worktree; cloud import inspects the
-    /// Project repository holding the pinned commit. Only legacy rework
-    /// integrates main into an older Workspace. Conflict ports start on main.
+    /// Project repository holding the pinned commit.
     async fn newer_main_result_rejection(
         &self,
         root: &std::path::Path,
         base_oid: &str,
         commit: &str,
-        legacy_rework: bool,
     ) -> Result<Option<String>> {
-        if legacy_rework {
-            return Ok(None);
-        }
         let Some(newer) = self
             .inner
             .workspaces
@@ -1780,7 +1767,6 @@ impl Router {
                 std::path::Path::new(&input.worktree_path),
                 &input.base_oid,
                 &workspace.commit,
-                rework.as_ref().is_some_and(|work| !work.starts_on_main()),
             )
             .await?;
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?

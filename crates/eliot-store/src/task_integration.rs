@@ -420,7 +420,7 @@ impl Store {
     }
 
     /// A follower conflicting even without the speculative stack needs the
-    /// ordinary conflict handoff. Record a terminal local observation, never
+    /// same rework as the head. Record a terminal local observation, never
     /// another open repository lease or a speculative OID as the rework base.
     pub fn reject_conflicting_follower(
         &mut self,
@@ -428,8 +428,9 @@ impl Store {
         ticket: i64,
         candidate: &TaskPublicationCandidate,
         main: &str,
+        detail: &str,
         now: i64,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let head = read_step(tx, head_id)?;
@@ -450,7 +451,7 @@ impl Store {
                 || integration_control_pending(tx, &head.candidate.author.task)?
                 || integration_control_pending(tx, task)?
             {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             let mut transport = head.transport;
             transport.advertised_oid.clone_from(&candidate.base);
@@ -464,10 +465,7 @@ impl Store {
                 params![id,task,source.rev,source.r#gen,transport.common_dir,
                     encode_json(candidate)?,encode_json(&transport)?,main,now],
             ));
-            settlement::apply_publication_outcome_tx(tx, &started.state, IntegrationTaskOutcome::Rejected, now)?;
-            set_integration_task_result_tx(tx, task, None)?;
-            insert_task_event(tx, now, "task.step_rejected", task,
-                json!({"task_id":task,"step_id":id,"detail":"merge_test conflict"})).map(Some)
+            settlement::reject_for_rework_tx(tx, &started.state, &id, Some(main), detail, now)
         })
     }
 

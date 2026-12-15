@@ -943,16 +943,6 @@ impl Router {
         {
             return self.defer_task_disk_reserve(&scope, detail).await;
         }
-        let rework = if executor {
-            let result = store.read(|snapshot| snapshot.task_integration_rework(&scope));
-            match result {
-                Ok(rework) => rework,
-                Err(error) => return self.defer_conflict_port(&scope, &error).await,
-            }
-        } else {
-            None
-        };
-        let fresh_start = intent.continuation.is_none() && resume_session.is_none();
         let workspace = match self
             .inner
             .workspaces
@@ -1008,7 +998,7 @@ impl Router {
         if !self.task_start_preparation_active(&scope).await? {
             return Ok(());
         }
-        let (mut request, snapshot) = match request {
+        let (request, snapshot) = match request {
             Ok(request) => request,
             Err(error) => {
                 return self
@@ -1016,17 +1006,6 @@ impl Router {
                     .await;
             }
         };
-        if let Some(rework) = rework
-            && (fresh_start || !rework.starts_on_main())
-        {
-            let port = WorkspaceManager::local_rework_instructions(&request.workspace, &rework);
-            let instructions = match port.await {
-                Ok(text) => text,
-                Err(error) => return self.defer_conflict_port(&scope, &error).await,
-            };
-            request.initial_input.push_str("\n\n");
-            request.initial_input.push_str(&instructions);
-        }
         if planned && let Some(detail) = self.disk_reserve_blocker(Some(&request.workspace)).await?
         {
             return self.defer_task_disk_reserve(&scope, detail).await;
@@ -1621,12 +1600,6 @@ impl Router {
         }
     }
 
-    async fn defer_conflict_port(&self, scope: &CommandScope, error: &Error) -> Result<()> {
-        let work = TaskIntentWork::Dispatch;
-        self.defer_task_intent(scope, work, "task.dispatch_blocked", error)
-            .await
-    }
-
     async fn defer_task_disk_reserve(&self, scope: &CommandScope, detail: String) -> Result<()> {
         self.defer_task_intent(
             scope,
@@ -1889,6 +1862,16 @@ impl Router {
                 TASK_INITIAL_INPUT.to_owned()
             }
         };
+        if fresh_start
+            && intent.attempt.role == AttemptRole::Executor
+            && let Some(work) = self
+                .inner
+                .store
+                .read(|store| store.task_integration_rework(&intent.scope))?
+        {
+            initial_input.push_str("\n\n");
+            initial_input.push_str(&work.instructions());
+        }
         if fresh_start
             && intent.attempt.role == AttemptRole::Executor
             && let Some(evidence) = self

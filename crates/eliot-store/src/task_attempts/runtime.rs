@@ -564,7 +564,7 @@ pub(super) fn require_bound_executor_start_on(
     if intent.attempt.role != AttemptRole::Executor {
         return Ok(());
     }
-    let Some(binding) = workspace_binding_on(conn, &intent.scope)? else {
+    let Some(binding) = crate::tasks::task_launch_binding_on(conn, &intent.scope.task)? else {
         return Ok(());
     };
     let project = super::projects::project_registration_tx(conn, &intent.project_id)?;

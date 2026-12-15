@@ -514,7 +514,7 @@ mod writer {
             task_remote_runtime(scope: &CommandScope) -> Result<Option<TaskRemoteRuntime>>;
             task_runtime_intent(scope: &CommandScope) -> Result<Option<TaskRuntimeIntent>>;
             task_source_runtime(scope: &CommandScope) -> Result<Option<CommandScope>>;
-            task_workspace_binding(scope: &CommandScope) -> Result<Option<TaskLaunchBinding>>;
+            task_launch_binding(task: &str) -> Result<Option<TaskLaunchBinding>>;
             trigger_definition_at(trigger_id: &str, rev: i64) -> Result<TriggerDefinition>;
             verify_child_cleanup_manager(expected: &ChildCleanupJob) -> Result<()>;
             work_task_ref(agent: &str, generation: i64) -> Result<Option<String>>;
@@ -1186,7 +1186,7 @@ mod writer {
             recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
             refresh_cleanup_branch_tip(expected: &ArtifactView, tip: &str) -> ();
             refresh_task_publication_gate(step: &TaskIntegrationStep;) -> Vec<Event>;
-            reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str;) -> Option<Event>;
+            reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
             release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
             release_unsent_task_mail(admission: &TaskTurnAdmission) -> ();
             reparent(principal: &str, request: &ReparentRequest;) -> Change<ReparentResponse>;
