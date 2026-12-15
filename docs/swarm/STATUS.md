@@ -133,6 +133,23 @@ Elapsed time starts at first dispatch. The driver allowed a second dispatch at 5
 
 **Observed 2026-12-13.** The Windows update readiness RPC queued behind the Store writer. It now reads the fault flag captured when the writer last released the lock.
 
+### Daemon update under concurrent Store writes, 2026-12-15
+
+**Measured on a private Windows stand.** The daemon and CLI at `f372b22a` ran `swarm --data-dir <stand> daemon update <adf52bb2> --wait-seconds 180 --json` with zero turns and a production-sized synthetic Store. A separate SQLite connection inserted one tick about every 100 ms until it saw the backup manifest. Excerpts from the seed and update logs follow.
+
+```text
+Store bytes 1818488832
+77.6289064s snapshot .eliot.db.update-01M9WJVPJ7SHMAWTVJ1SM19N8T.tmp starts at Some(0), preceding tick 534
+sealed tick count and max (534, 534)
+140.6446015s manifest published, last tick 1060
+200.7488832s updater exit code: 0 backup IDs {".eliot.db.update-01M9WJVPJ7SHMAWTVJ1SM19N8T.tmp"}, commits with backup file 526, during growth 82
+first 534 last 1060 live count 1060 max 1060
+```
+
+Restart `01M9WJVPJ7QGQN63NRZMB180C4` returned `ready` (PID 49520 → 21780, `backup=null`). The replacement reported `admission=open` and `store_write_faulted=false`. The single snapshot stopped at tick 534 and the live Store retained all 1,060 commits. This run preceded the cleanup guard adjustment and did not exercise rollback.
+
+**Net change.** The original task (`5700b1f71` to `141016788`) added 99 lines and removed 102 (net −3). Main already contained the single-copy path. Against review base `66e4a39b`, the guard in `6e54f148` added 4 and removed 2 (net +2). Including these 17 evidence lines, the resubmission adds 21 and removes 2 (net +19).
+
 ### Update readiness C3 — two-Agent private stand, 2026-12-13 UTC
 
 **Windows, historical failure reproduced.** On a private stand running `87508bd6`, stopped Codex a1 generation 1 and removed its clean worktree with Git. The Git operation bypassed Swarm’s removal command. Updating to `1c45e341` returned `partial` (restart `01M9QHN4J5W1Q13VCDPNGFJD89`). The sole resume was refused with `profile_error`, “Codex workspace must be an existing directory”. The stored decision matched the response. Updating that stand again from `1c45e341` to `1686bbbea` returned `ready` with zero probes and one `workspace_removed` exclusion (restart `01M9QHX27ZG0EX6M7VQ42YBHAR`).

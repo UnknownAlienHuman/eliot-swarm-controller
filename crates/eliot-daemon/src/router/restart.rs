@@ -492,9 +492,11 @@ impl Router {
             // but let background writers advance while we copy and hash it.
             self.inner.store.read(|snapshot| {
                 crate::update_backup::check_store_readback(snapshot)?;
-                crate::update_backup::create(&self.inner.data_root, &request.id, snapshot)
+                crate::update_backup::create(&self.inner.data_root, &request.id, snapshot)?;
+                // Releasing the projection can still fail after publication.
+                pending.0 = Some((&self.inner.data_root, &request.id));
+                Ok(())
             })?;
-            pending.0 = Some((&self.inner.data_root, &request.id));
         }
         // Queue behind any in-flight writer, then check current readiness
         // under the fence. An unrelated commit cannot invalidate a snapshot.
