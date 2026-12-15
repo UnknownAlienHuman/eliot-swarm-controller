@@ -19,7 +19,7 @@ use crate::platform::script_file::{
 };
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
-    run_integration_process, run_integration_process_with_input, run_progress_process,
+    run_check_process, run_integration_process_with_input,
 };
 use eliot_core::{
     SecretPolicy,
@@ -1343,7 +1343,8 @@ pub(super) async fn run_sender(
     shutdown: watch::Receiver<bool>,
     lease: IntegrationLease,
 ) -> Result<ProcessResult> {
-    let outcome = run_integration_process(command, policy, shutdown, lease).await;
+    let outcome =
+        run_integration_process_with_input(command, Vec::new(), policy, shutdown, lease).await;
     let capture = match outcome {
         ProcessOutcome::Completed(capture)
         | ProcessOutcome::Failed {

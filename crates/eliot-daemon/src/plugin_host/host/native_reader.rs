@@ -237,7 +237,7 @@ impl PluginHost {
             let _ = scratch.settle(true).await;
             return ReaderOpen::failed(crate::adhoc::discovery_timeout(), ReaderCleanup::Confirmed);
         }
-        let mut child = match OwnedChild::spawn_report(command) {
+        let mut child = match crate::scripts::process::spawn_process(command) {
             Ok(child) => child,
             Err(error) => {
                 let cleanup = match error {

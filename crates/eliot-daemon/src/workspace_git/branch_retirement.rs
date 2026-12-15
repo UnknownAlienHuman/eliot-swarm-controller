@@ -379,11 +379,13 @@ async fn run_branch_ref_transaction(
     let command = probe
         .prepare_workspace_command(Path::new(repo), &["update-ref", "--stdin"], binding, None)
         .await?;
-    match crate::scripts::process::run_progress_process(
+    match crate::scripts::process::run_check_process(
         command,
         transaction.as_bytes().to_vec(),
         std::sync::Arc::new(eliot_core::SecretPolicy::default()),
         cancellation,
+        None,
+        None,
     )
     .await
     {

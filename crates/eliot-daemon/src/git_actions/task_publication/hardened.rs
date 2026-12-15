@@ -1,6 +1,6 @@
 //! GitHub credential and policy readback for the selected Task publication.
 
-use crate::scripts::process::{ProcessOutcome, local_process_command, run_progress_process};
+use crate::scripts::process::{ProcessOutcome, local_process_command, run_check_process};
 use eliot_core::api::HardenedGitHubBinding;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use reqwest::{Client, StatusCode, header::HeaderMap};
@@ -100,7 +100,7 @@ pub(super) async fn qualify(
     let mut command = local_process_command(current_exe()?)?;
     command.current_dir(view).args([HELPER, "qualify"]);
     bind_helper(&mut command, binding, effect, None)?;
-    match run_progress_process(command, Vec::new(), secrets, shutdown).await {
+    match run_check_process(command, Vec::new(), secrets, shutdown, None, None).await {
         ProcessOutcome::Completed(capture)
             if capture.custody_proven() && capture.stdout_complete =>
         {
@@ -312,11 +312,13 @@ async fn cli_token(binding: &HardenedGitHubBinding) -> Result<String> {
         &["auth", "token", "--hostname", "github.com"],
         ".",
     )?;
-    let result = run_progress_process(
+    let result = run_check_process(
         command,
         Vec::new(),
         Arc::new(SecretPolicy::default()),
         cancellation,
+        None,
+        None,
     )
     .await;
     match result {

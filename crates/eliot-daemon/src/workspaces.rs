@@ -7,8 +7,9 @@ use crate::{
     common::now_ms,
     git_monitor::{canonical_root, reject_links},
     monitor::{Monitoring, WorkspaceProcessContext},
-    platform::{CustodyObserver, OwnedChild, worktree_guard::WorktreeWriteGuard},
+    platform::worktree_guard::WorktreeWriteGuard,
     redaction::SecretSet,
+    scripts::process::GitProcess,
     setup,
     workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
 };
@@ -28,7 +29,6 @@ use std::{
     ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -41,7 +41,6 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
     time::{Instant, sleep_until, timeout_at},
 };
@@ -49,7 +48,6 @@ use ulid::Ulid;
 
 mod task;
 
-const OUTPUT_BYTES: usize = 128 * 1024;
 const CLEANUP_TIME: Duration = Duration::from_secs(5);
 const CANCEL_TIME: Duration = Duration::from_secs(15);
 const GIT_TIME: Duration = Duration::from_secs(60);
@@ -3033,7 +3031,7 @@ impl WorkspaceManager {
     async fn run_owned(
         &self,
         slot: &Arc<Slot>,
-        mut command: Command,
+        command: Command,
         deadline: Instant,
         gate: OwnedMutexGuard<()>,
         context: WorkspaceProcessContext,
@@ -3075,15 +3073,7 @@ impl WorkspaceManager {
             WorkspaceRun::Retirement(input) => Some(input),
             _ => None,
         };
-        command
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+
         if let WorkspaceRun::Removal {
             preparation,
             launch_tip,
@@ -3139,7 +3129,7 @@ impl WorkspaceManager {
             }
             slot.note_removal_effect(&context.command_id);
         }
-        let mut child = match OwnedChild::spawn(command) {
+        let mut child = match GitProcess::start(command, true, input.map(str::as_bytes)) {
             Ok(child) => child,
             Err(_) => {
                 let _ = self
@@ -3157,12 +3147,7 @@ impl WorkspaceManager {
                 return result;
             }
         };
-        // Capture exact birth/Job identity before wait() can reap the leader.
-        // This observer never authorizes a signal, including on Unix.
-        let observer = child.observer().ok();
-        let stdout = child.take_stdout();
-        let stderr = child.take_stderr();
-        let stdin = child.take_stdin();
+
         let (cancel, mut cancellation) = watch::channel(false);
         let (done, done_rx) = watch::channel(None);
         *slot.active.lock_recover() = Some(ActiveRun {
@@ -3171,7 +3156,7 @@ impl WorkspaceManager {
         });
         drop(startup);
         drop(gate);
-        let observation = match observer.as_ref() {
+        let observation = match child.observer.as_ref() {
             Some(observer) => self
                 .inner
                 .monitoring
@@ -3187,73 +3172,34 @@ impl WorkspaceManager {
                 .workspace_process_unavailable(&context)
                 .await;
         }
-        let result = if let (Some(stdout), Some(stderr)) = (stdout, stderr) {
-            let capture = async {
-                let write = async {
-                    if let Some(input) = input {
-                        let mut stdin = stdin.ok_or_else(|| {
-                            problem(ErrorCode::Unavailable, "workspace Git stdin is unavailable")
-                        })?;
-                        stdin.write_all(input.as_bytes()).await.map_err(|_| {
-                            problem(ErrorCode::Unavailable, "workspace Git stdin failed")
-                        })?;
-                    }
-                    Ok::<_, Error>(())
-                };
-                let (_, _, (), status) = tokio::try_join!(
-                    drain_bounded(stdout),
-                    drain_bounded(stderr),
-                    write,
-                    child.wait(),
-                )?;
-                Ok::<_, Error>(status)
-            };
-            let captured = tokio::select! {
-                biased;
-                _ = cancellation.changed() => Err("workspace_cancelled"),
-                _ = sleep_until(deadline) => Err("workspace_timeout"),
-                result = capture => result.map_err(|_| "workspace_capture_unknown"),
-            };
-            match captured {
-                Ok(status) => {
-                    #[cfg(windows)]
-                    let quiescent = matches!(child.wait_family_empty(CLEANUP_TIME).await, Ok(true));
-                    #[cfg(unix)]
-                    let quiescent =
-                        wait_known_group_empty(observer.as_ref(), Instant::now() + CLEANUP_TIME)
-                            .await;
-                    #[cfg(not(any(windows, unix)))]
-                    let quiescent = false;
-                    #[cfg(windows)]
-                    if !quiescent {
-                        let _ = cleanup_owned(&mut child, observer.as_ref()).await;
-                    }
-                    match status.code() {
-                        Some(code) if !cfg!(windows) || quiescent => RunResult {
-                            state: RunState::Exited(code),
-                            quiescent,
-                            code: "workspace_process_exit",
-                        },
-                        _ => RunResult {
-                            state: RunState::Interrupted,
-                            quiescent,
-                            code: "workspace_exit_unknown",
-                        },
-                    }
-                }
-                Err(code) => RunResult {
-                    state: RunState::Interrupted,
-                    quiescent: cleanup_owned(&mut child, observer.as_ref()).await,
-                    code,
+        let capture = child.workspace(deadline, Some(&mut cancellation)).await;
+        let quiescent = capture.quiescence_class.is_none();
+        let result = match capture.result {
+            Ok((status, _, _)) => match status.code() {
+                Some(code) => RunResult {
+                    state: RunState::Exited(code),
+                    quiescent,
+                    code: "workspace_process_exit",
                 },
-            }
-        } else {
-            RunResult {
+                None => RunResult {
+                    state: RunState::Interrupted,
+                    quiescent,
+                    code: "workspace_exit_unknown",
+                },
+            },
+            Err(error) => RunResult {
                 state: RunState::Interrupted,
-                quiescent: cleanup_owned(&mut child, observer.as_ref()).await,
-                code: "workspace_pipes_unavailable",
-            }
+                quiescent,
+                code: match error.code {
+                    ErrorCode::Cancelled => "workspace_cancelled",
+                    ErrorCode::Timeout => "workspace_timeout",
+                    ErrorCode::ProcessPipes => "workspace_pipes_unavailable",
+                    _ if !quiescent => "workspace_exit_unknown",
+                    _ => "workspace_capture_unknown",
+                },
+            },
         };
+
         // Persist the terminal edge while the exact owned child/observer still
         // exists; the periodic sampler alone would miss short-lived setup.
         if let Some(observation) = observation {
@@ -3312,67 +3258,6 @@ fn preserved_launch_cleanup(
             .to_owned(),
         location: location.to_owned(),
     })
-}
-
-async fn drain_bounded<R: AsyncRead + Unpin>(mut stream: R) -> Result<()> {
-    let mut buffer = vec![0_u8; 4096];
-    let mut total = 0_usize;
-    loop {
-        let count = stream
-            .read(&mut buffer)
-            .await
-            .map_err(|_| problem(ErrorCode::Unknown, "workspace output read failed"))?;
-        if count == 0 {
-            return Ok(());
-        }
-        total = total.saturating_add(count);
-        if total > OUTPUT_BYTES {
-            return Err(problem(
-                ErrorCode::Unknown,
-                "workspace output exceeds its capture bound",
-            ));
-        }
-    }
-}
-
-async fn cleanup_owned(child: &mut OwnedChild, observer: Option<&CustodyObserver>) -> bool {
-    let signalled = child.terminate().is_ok();
-    let deadline = Instant::now() + CLEANUP_TIME;
-    let reaped = matches!(timeout_at(deadline, child.wait()).await, Ok(Ok(_)));
-    #[cfg(windows)]
-    {
-        let _ = observer;
-        signalled && reaped && matches!(child.wait_family_empty(CLEANUP_TIME).await, Ok(true))
-    }
-    #[cfg(unix)]
-    {
-        let _ = signalled;
-        reaped && wait_known_group_empty(observer, deadline).await
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (signalled, reaped, observer);
-        false
-    }
-}
-
-#[cfg(unix)]
-async fn wait_known_group_empty(observer: Option<&CustodyObserver>, deadline: Instant) -> bool {
-    let Some(observer) = observer else {
-        return false;
-    };
-    loop {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        match observer.known_process_group_empty() {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(_) => return false,
-        }
-        // Saved-PGID observation only. No new signal or PID-only adoption.
-        sleep_until((Instant::now() + Duration::from_millis(50)).min(deadline)).await;
-    }
 }
 
 fn require_same(expected: &WorkspacePreparation, actual: &WorkspacePreparation) -> Result<()> {

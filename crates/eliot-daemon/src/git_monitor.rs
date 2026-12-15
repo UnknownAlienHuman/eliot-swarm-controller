@@ -1,9 +1,10 @@
 //! Local, bounded Git readback. Wire formats follow the official Git 2.55
 //! git-status (porcelain v2/-z), git-ls-files, git-log and git-check-ignore docs.
 //! No donor application code, shell, or network reads. Reads require leaf
-//! custody; the publication path uses the separate scoped effect runner below.
+//! custody. Transport uses the same supervisor with explicitly admitted helpers.
 
-use crate::platform::{OwnedChild, is_reparse_point};
+use crate::platform::is_reparse_point;
+use crate::scripts::process::{GitProcess, GitStdout, git_output};
 use eliot_core::api::{MAX_WHO_PATHS, is_git_oid};
 use eliot_core::{
     Error, ErrorCode, GitBaseline, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result,
@@ -15,7 +16,7 @@ use std::{
     env, fs,
     io::Read,
     path::{Component, Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::ExitStatus,
     time::Duration,
 };
 #[expect(
@@ -24,9 +25,8 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::ChildStdout,
-    time::{Instant, timeout_at},
+    io::{AsyncRead, AsyncReadExt},
+    time::Instant,
 };
 
 pub(crate) mod endpoint;
@@ -226,6 +226,100 @@ struct Status {
     dirty: Vec<GitPathStatus>,
     staged_index: BTreeMap<String, Vec<String>>,
     renamed_from: BTreeSet<String>,
+}
+
+pub(crate) enum GitEnvironment {
+    Local,
+    Transport,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "All Git commands start with an explicit environment."
+)]
+pub(crate) fn git_command(program: &Path, root: &Path, environment: GitEnvironment) -> Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Git uses the selected executable and a scoped helper path."
+    )]
+    let mut command = Command::new(program);
+    command.current_dir(root).env_clear();
+    // Local probes read normal ignore/normalization settings. Transport supplies
+    // private HOME and XDG roots and may need OS credential manager directories.
+    let extra: &[&str] = match environment {
+        GitEnvironment::Local => {
+            command.env("GIT_ALLOW_PROTOCOL", "");
+            &["HOME", "XDG_CONFIG_HOME"]
+        }
+        GitEnvironment::Transport => {
+            command.env("GCM_INTERACTIVE", "Never");
+            &["APPDATA", "LOCALAPPDATA", "ProgramData", "COMSPEC"]
+        }
+    };
+    for name in [
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    {
+        if let Some(value) = env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    for (name, value) in [
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("SSH_ASKPASS", ""),
+        ("GIT_EDITOR", ""),
+        ("GIT_SEQUENCE_EDITOR", ""),
+        ("GIT_PAGER", ""),
+        ("PAGER", ""),
+        ("GIT_EXTERNAL_DIFF", ""),
+        ("GIT_PROTOCOL_FROM_USER", "0"),
+        ("LC_ALL", "C"),
+    ] {
+        command.env(name, value);
+    }
+
+    command.args(["--no-pager", "--no-optional-locks"]);
+    for setting in [
+        "core.fsmonitor=false",
+        "core.preloadIndex=false",
+        "core.untrackedCache=false",
+        "submodule.recurse=false",
+        "protocol.allow=never",
+        "core.alternateRefsCommand=",
+        "gc.auto=0",
+        "maintenance.auto=false",
+    ] {
+        command.args(["-c", setting]);
+    }
+    command
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Git receives explicit indexed configuration overrides."
+)]
+pub(crate) fn git_config(
+    command: &mut Command,
+    overrides: &[(impl AsRef<std::ffi::OsStr>, String)],
+) {
+    // Environment key/value pairs avoid -c's ambiguous '=' split in driver names.
+    command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+    for (index, (key, value)) in overrides.iter().enumerate() {
+        command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
 }
 
 impl GitProbe {
@@ -1423,12 +1517,14 @@ impl GitProbe {
             &overrides,
             None,
         )?;
-        let (code, _) =
-            Self::capture_git_with_helpers(command, &[], Some(deadline), true, |stdout| {
-                bounded_read(stdout, OUTPUT_BYTES)
-            })
-            .await?;
-        require_git_success(code, "private Git garbage collection failed")?;
+        let (status, _) = Self::capture_git_status(command, &[], Some(deadline), true, |stdout| {
+            bounded_read(stdout, OUTPUT_BYTES)
+        })
+        .await?;
+        require_git_success(
+            git_exit_code(status)?,
+            "private Git garbage collection failed",
+        )?;
         Ok(())
     }
 
@@ -1823,12 +1919,8 @@ impl GitProbe {
         binding: Option<GitBinding<'_>>,
         index_file: Option<&Path>,
     ) -> Result<Command> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "This statement constructs a process owned by this module."
-        )]
-        let mut command = Command::new(&self.program);
-        command.current_dir(root).env_clear();
+        let mut command = git_command(&self.program, root, GitEnvironment::Local);
+
         if let Some(binding) = binding {
             command
                 .env("GIT_DIR", git_path_argument(binding.git_dir)?)
@@ -1844,48 +1936,8 @@ impl GitProbe {
             .parent()
             .ok_or_else(|| unavailable("Git executable has no absolute parent"))?;
         command.env("PATH", git_path_argument(executable_dir)?);
-        // Preserve normal ignore/normalization configuration, but never inherit
-        // GIT_* routing, execution, trace, index, or configuration overrides.
-        for name in [
-            "SystemRoot",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "HOME",
-            "USERPROFILE",
-            "HOMEDRIVE",
-            "HOMEPATH",
-            "XDG_CONFIG_HOME",
-        ] {
-            if let Some(value) = env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        for (name, value) in [
-            ("GIT_OPTIONAL_LOCKS", "0"),
-            ("GIT_NO_LAZY_FETCH", "1"),
-            ("GIT_NO_REPLACE_OBJECTS", "1"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_ASKPASS", ""),
-            ("SSH_ASKPASS", ""),
-            ("GIT_EDITOR", ""),
-            ("GIT_SEQUENCE_EDITOR", ""),
-            ("GIT_PAGER", ""),
-            ("PAGER", ""),
-            ("GIT_EXTERNAL_DIFF", ""),
-            ("GIT_ALLOW_PROTOCOL", ""),
-            ("GIT_PROTOCOL_FROM_USER", "0"),
-            ("LC_ALL", "C"),
-        ] {
-            command.env(name, value);
-        }
-        // Environment key/value pairs avoid -c's ambiguous '=' split in driver names.
-        command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
-        for (index, (key, value)) in overrides.iter().enumerate() {
-            command.env(format!("GIT_CONFIG_KEY_{index}"), key);
-            command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
-        }
-        command.args(["--no-pager", "--no-optional-locks"]);
+        git_config(&mut command, overrides);
+
         // check-ignore --stdin -z consumes pathnames and rejects literal
         // pathspec magic. env_clear above also removes inherited pathspec flags.
         // The cache probe uses a fixed built-in glob. All caller-supplied
@@ -1899,18 +1951,10 @@ impl GitProbe {
                 .env("GIT_LITERAL_PATHSPECS", "1");
         }
         for (key, value) in [
-            ("core.fsmonitor", "false"),
-            ("core.preloadIndex", "false"),
             ("index.threads", "1"),
             ("checkout.workers", "1"),
             ("core.hooksPath", null_device()),
-            ("core.untrackedCache", "false"),
-            ("submodule.recurse", "false"),
-            ("protocol.allow", "never"),
             ("log.showSignature", "false"),
-            ("core.alternateRefsCommand", ""),
-            ("gc.auto", "0"),
-            ("maintenance.auto", "false"),
             ("color.ui", "false"),
             // Under core.autocrlf a dirty LF file makes Git warn on stderr,
             // which the leaf fence reads as a failure. safecrlf only checks
@@ -1924,11 +1968,8 @@ impl GitProbe {
         // observation and the later worktree mutation.
         #[cfg(windows)]
         command.args(["-c", "core.longpaths=true"]);
-        command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(args);
+
         Ok(command)
     }
 
@@ -1956,24 +1997,11 @@ impl GitProbe {
         command: Command,
         input: &[u8],
         deadline: impl Into<Option<Instant>>,
-        read_stdout: impl FnOnce(ChildStdout) -> F,
-    ) -> Result<(i32, T)> {
-        Self::capture_git_with_helpers(command, input, deadline.into(), false, read_stdout).await
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This capture path takes ownership of the prepared Git child command."
-    )]
-    async fn capture_git_with_helpers<T, F: Future<Output = Result<T>>>(
-        command: Command,
-        input: &[u8],
-        deadline: Option<Instant>,
-        allow_helpers: bool,
-        read_stdout: impl FnOnce(ChildStdout) -> F,
+        read_stdout: impl FnOnce(GitStdout) -> F,
     ) -> Result<(i32, T)> {
         let (status, stdout) =
-            Self::capture_git_status(command, input, deadline, allow_helpers, read_stdout).await?;
+            Self::capture_git_status(command, input, deadline.into(), false, read_stdout).await?;
+
         Ok((git_exit_code(status)?, stdout))
     }
 
@@ -1986,124 +2014,31 @@ impl GitProbe {
         input: &[u8],
         deadline: Option<Instant>,
         allow_helpers: bool,
-        read_stdout: impl FnOnce(ChildStdout) -> F,
+        read_stdout: impl FnOnce(GitStdout) -> F,
     ) -> Result<(ExitStatus, T)> {
         if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(unavailable("Git observation deadline elapsed"));
         }
-        let child = if allow_helpers {
-            OwnedChild::spawn(command)?
-        } else {
-            OwnedChild::spawn_leaf(command).map_err(|error| {
-                if error.code == ErrorCode::Unavailable {
-                    Error::new(ErrorCode::GitLeafFenceUnavailable, *error.message)
-                } else {
-                    error
-                }
-            })?
-        };
-        Box::pin(Self::capture_git_child(child, input, deadline, read_stdout))
-            .await
-            .map_err(|error| {
-                if error.code == ErrorCode::GitCleanupUnconfirmed {
-                    unavailable(&error.message)
-                } else {
-                    error
-                }
-            })
-    }
-
-    async fn capture_git_child<T, F: Future<Output = Result<T>>>(
-        mut child: OwnedChild,
-        input: &[u8],
-        deadline: Option<Instant>,
-        read_stdout: impl FnOnce(ChildStdout) -> F,
-    ) -> Result<(ExitStatus, T)> {
-        let result = {
-            let capture = async {
-                let stdout = child
-                    .take_stdout()
-                    .ok_or_else(|| unavailable("Git stdout is unavailable"))?;
-                let stderr = child
-                    .take_stderr()
-                    .ok_or_else(|| unavailable("Git stderr is unavailable"))?;
-                let mut stdin = child
-                    .take_stdin()
-                    .ok_or_else(|| unavailable("Git stdin is unavailable"))?;
-                let write = async move {
-                    if !input.is_empty() {
-                        stdin
-                            .write_all(input)
-                            .await
-                            .map_err(|_| unavailable("Git stdin failed"))?;
-                    }
-                    stdin
-                        .shutdown()
-                        .await
-                        .map_err(|_| unavailable("Git stdin close failed"))?;
-                    drop(stdin);
-                    Ok::<_, Error>(())
-                };
-                let (stdout, stderr, (), status) = tokio::try_join!(
-                    read_stdout(stdout),
-                    bounded_read(stderr, STDERR_BYTES),
-                    write,
-                    async {
-                        match deadline {
-                            Some(_) => child.wait().await,
-                            None => wait_git_read(&mut child).await,
-                        }
-                    },
-                )?;
-                // Optional filters may swallow a denied child spawn and return
-                // success. Never turn their diagnostics into a successful poll.
-                // Retain neither the diagnostic text nor possible command secrets.
-                if matches!(status.code(), Some(0 | 1)) && !stderr.is_empty() {
-                    return Err(unavailable(
-                        "Git emitted diagnostics under the leaf process fence",
-                    ));
-                }
-                Ok::<_, Error>((status, stdout))
-            };
-            match deadline {
-                Some(at) => timeout_at(at, capture)
-                    .await
-                    .unwrap_or_else(|_| Err(unavailable("Git observation timed out"))),
-                None => capture.await,
+        let mut child = GitProcess::start(command, allow_helpers, Some(input))?;
+        let capture =
+            Box::pin(child.capture(deadline, None, STDERR_BYTES, CLEANUP_TIME, read_stdout)).await;
+        if capture.quiescence_class.is_some() {
+            return Err(unavailable("Git process cleanup is unconfirmed"));
+        }
+        let (status, stdout, stderr) = capture.result.map_err(|error| match error.code {
+            ErrorCode::Timeout | ErrorCode::ProcessPipes | ErrorCode::OutputTooLarge => {
+                unavailable(&error.message)
             }
-        };
-        // On timeout/cap/error, stop only this owned family and bound cleanup.
-        // wait() remains leader-only; Windows separately confirms its Job empty.
-        let _ = child.terminate();
-        let cleanup = Instant::now() + CLEANUP_TIME;
-        if !matches!(timeout_at(cleanup, child.wait()).await, Ok(Ok(_))) {
-            return Err(Error::new(
-                ErrorCode::GitCleanupUnconfirmed,
-                "Git process cleanup is unconfirmed",
+            _ => error,
+        })?;
+        // Optional filters may swallow a denied child spawn and return success.
+        // Never retain the diagnostics or possible command secrets.
+        if matches!(status.code(), Some(0 | 1)) && !stderr.is_empty() {
+            return Err(unavailable(
+                "Git emitted diagnostics under the leaf process fence",
             ));
         }
-        #[cfg(windows)]
-        if !matches!(
-            child
-                .wait_family_empty(cleanup.saturating_duration_since(Instant::now()))
-                .await,
-            Ok(true)
-        ) {
-            return Err(Error::new(
-                ErrorCode::GitCleanupUnconfirmed,
-                "Git family cleanup is unconfirmed",
-            ));
-        }
-        result
-    }
-}
-
-async fn wait_git_read(child: &mut OwnedChild) -> Result<ExitStatus> {
-    let progress =
-        crate::daemon_process::watch_progress(child.observer().ok(), child.pid(), None, None);
-    tokio::select! {
-        status = child.wait() => status,
-        _ = progress => unreachable!(),
+        Ok((status, stdout))
     }
 }
 
@@ -2161,25 +2096,13 @@ fn resolve_windows_git(program: PathBuf) -> Result<PathBuf> {
     Ok(selected)
 }
 
-async fn bounded_read<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    let mut buffer = vec![0u8; 8192];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|_| unavailable("Git capture failed"))?;
-        if read == 0 {
-            return Ok(output);
-        }
-        if output.len().saturating_add(read) > cap {
-            return Err(unavailable("Git capture exceeds the observation bound"));
-        }
-        output.extend_from_slice(&buffer[..read]);
-    }
+async fn bounded_read<R: AsyncRead + Unpin>(reader: R, cap: usize) -> Result<Vec<u8>> {
+    git_output(reader, cap, "git.stdout")
+        .await
+        .map_err(|error| unavailable(&error.message))
 }
 
-async fn parse_status_stream(stdout: ChildStdout) -> Result<(Status, [u8; 32])> {
+async fn parse_status_stream(stdout: GitStdout) -> Result<(Status, [u8; 32])> {
     let mut reader = stdout;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 8192];
@@ -2369,7 +2292,7 @@ impl StatusBuilder {
 }
 
 async fn read_index(
-    stdout: ChildStdout,
+    stdout: GitStdout,
     gitlinks: Gitlinks<'_>,
 ) -> Result<([u8; 32], BTreeMap<String, bool>)> {
     let mut index = BTreeMap::<String, bool>::new();
@@ -2380,7 +2303,7 @@ async fn read_index(
     Ok((digest, index))
 }
 
-async fn read_path_listing(stdout: ChildStdout) -> Result<BTreeSet<String>> {
+async fn read_path_listing(stdout: GitStdout) -> Result<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
     read_nul_records(stdout, |record| {
         let path = std::str::from_utf8(record)
@@ -2395,7 +2318,7 @@ async fn read_path_listing(stdout: ChildStdout) -> Result<BTreeSet<String>> {
 /// Stream NUL records into a caller-owned reducer. Bounds are shared by index
 /// and workspace path listings; the digest covers the exact raw byte stream.
 async fn read_nul_records(
-    mut stdout: ChildStdout,
+    mut stdout: GitStdout,
     mut on_record: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<[u8; 32]> {
     let mut digest = Sha256::new();

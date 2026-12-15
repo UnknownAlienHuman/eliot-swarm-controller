@@ -467,11 +467,13 @@ async fn scanner_metadata(
     let mut command = environment.command(scanner);
     command.current_dir(source).args(args);
     let (_sender, shutdown) = watch::channel(false);
-    let output = run_progress_process(
+    let output = crate::scripts::process::run_check_process(
         command,
         Vec::new(),
         Arc::new(SecretPolicy::default()),
         shutdown,
+        None,
+        None,
     )
     .await;
     let ProcessOutcome::Completed(capture) = output else {

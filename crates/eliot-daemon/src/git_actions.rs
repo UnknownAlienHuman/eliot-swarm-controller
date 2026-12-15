@@ -13,18 +13,17 @@ use self::{
     unsupported_private_git_directory as ensure_private_root,
     unsupported_private_git_directory as validate_private_root,
 };
-#[cfg(any(windows, target_os = "linux"))]
-use crate::daemon_process::wait_family_empty;
+
 #[cfg(any(windows, unix))]
 use crate::platform::data_dir::{ensure_private_file, ensure_private_root};
 use crate::{
-    daemon_process::capture_bounded,
     git_monitor::{
-        GitBinding, GitProbe, canonical_root, endpoint::endpoint_protocol, git_path_argument,
-        reject_links,
+        GitBinding, GitEnvironment, GitProbe, canonical_root, endpoint::endpoint_protocol,
+        git_command, git_config, git_path_argument, reject_links,
     },
-    platform::{OwnedChild, script_file::cleanup::remove_dir_all},
+    platform::script_file::cleanup::remove_dir_all,
     project_registration::verify_project_registration,
+    scripts::process::{GitProcess, git_output},
     workspace_git::{Repository, WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
 #[cfg(any(windows, unix))]
@@ -45,7 +44,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 #[expect(
@@ -53,11 +51,8 @@ use std::{
     reason = "The Git action owner builds child commands for admitted fetch and publish effects."
 )]
 use tokio::process::Command;
-use tokio::{
-    io::{AsyncRead, AsyncWriteExt},
-    sync::watch,
-    time::{Instant, timeout_at},
-};
+use tokio::{sync::watch, time::Instant};
+
 use ulid::Ulid;
 
 const GIT_CLEANUP_TIME: Duration = Duration::from_secs(2);
@@ -92,15 +87,17 @@ fn git_access_denied(stderr: &[u8]) -> bool {
     })
 }
 
-fn quiescence_class_for(result: &Result<bool>) -> Option<&'static str> {
-    match result {
-        Ok(true) => None,
-        Ok(false) => Some("timeout"),
-        Err(error) => match error.code.as_str() {
-            "platform_io" => Some("platform_io"),
-            "process_custody_unknown" => Some("process_custody_unknown"),
-            _ => Some("other"),
-        },
+impl ProcessResult {
+    fn interrupted(quiescence_class: Option<&'static str>) -> Self {
+        Self {
+            exit_code: None,
+            stdout: Vec::new(),
+            stderr_len: 0,
+            access_denied: false,
+            quiescent: quiescence_class.is_none(),
+            quiescence_class,
+            interrupted: true,
+        }
     }
 }
 
@@ -1777,10 +1774,6 @@ async fn run_repository_command(
     run_owned_git(process, checkout, args, input, Some(cancellation)).await
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "This runner constructs the Git child for an admitted action."
-)]
 async fn run_owned_git(
     context: &GitProcessContext,
     cwd: &Path,
@@ -1803,44 +1796,10 @@ async fn run_owned_git(
         .as_ref()
         .is_some_and(|receiver| *receiver.borrow())
     {
-        return Ok(ProcessResult {
-            exit_code: None,
-            stdout: Vec::new(),
-            stderr_len: 0,
-            access_denied: false,
-            quiescent: true,
-            quiescence_class: None,
-            interrupted: true,
-        });
+        return Ok(ProcessResult::interrupted(None));
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "This statement constructs a process owned by this module."
-    )]
-    let mut command = Command::new(&toolchain.program);
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in [
-        "SystemRoot",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "ProgramData",
-        "COMSPEC",
-    ] {
-        if let Some(value) = env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    let mut command = git_command(&toolchain.program, cwd, GitEnvironment::Transport);
+
     let mut path_entries = Vec::<PathBuf>::new();
     if let Some(helper) = helper {
         let helper_path = PathBuf::from(&helper.canonical_path);
@@ -1895,21 +1854,8 @@ async fn run_owned_git(
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", xdg_config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", global_config)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "")
-        .env("SSH_ASKPASS", "")
-        .env("GIT_EDITOR", "")
-        .env("GIT_SEQUENCE_EDITOR", "")
-        .env("GIT_PAGER", "")
-        .env("PAGER", "")
-        .env("GIT_EXTERNAL_DIFF", "")
-        .env("GIT_PROTOCOL_FROM_USER", "0")
-        .env("LC_ALL", "C")
-        .env("GCM_INTERACTIVE", "Never");
+        .env("GIT_CONFIG_GLOBAL", global_config);
+
     if let Some(binding) = binding {
         command
             .env("GIT_DIR", git_path_argument(&binding.git_dir)?)
@@ -1923,48 +1869,26 @@ async fn run_owned_git(
     }
     let mut overrides = vec![
         ("core.hooksPath", git_path_argument(&environment.hooks)?),
-        ("core.fsmonitor", "false".to_owned()),
-        ("core.untrackedCache", "false".to_owned()),
-        ("core.preloadIndex", "false".to_owned()),
-        ("core.alternateRefsCommand", String::new()),
-        ("gc.auto", "0".to_owned()),
-        ("maintenance.auto", "false".to_owned()),
-        ("submodule.recurse", "false".to_owned()),
-        ("protocol.allow", "never".to_owned()),
-        (
-            "protocol.https.allow",
-            if protocol == "https" {
-                "always"
-            } else {
-                "never"
-            }
-            .to_owned(),
-        ),
-        (
-            "protocol.http.allow",
-            if protocol == "http" {
-                "always"
-            } else {
-                "never"
-            }
-            .to_owned(),
-        ),
-        (
-            "protocol.git.allow",
-            if protocol == "git" { "always" } else { "never" }.to_owned(),
-        ),
-        (
-            "protocol.file.allow",
-            if protocol == "file" {
-                "always"
-            } else {
-                "never"
-            }
-            .to_owned(),
-        ),
         ("credential.interactive", "false".to_owned()),
         ("credential.helper", String::new()),
     ];
+    for (scheme, key) in [
+        ("https", "protocol.https.allow"),
+        ("http", "protocol.http.allow"),
+        ("git", "protocol.git.allow"),
+        ("file", "protocol.file.allow"),
+    ] {
+        overrides.push((
+            key,
+            if scheme == protocol {
+                "always"
+            } else {
+                "never"
+            }
+            .to_owned(),
+        ));
+    }
+
     if helper.is_some() {
         overrides.push(("credential.helper", "manager".to_owned()));
     }
@@ -1996,15 +1920,9 @@ async fn run_owned_git(
         ]);
         task_publication::hardened::bind_helper(&mut command, hardened, effect, expected)?;
     }
-    command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
-    for (index, (key, value)) in overrides.iter().enumerate() {
-        command
-            .env(format!("GIT_CONFIG_KEY_{index}"), key)
-            .env(format!("GIT_CONFIG_VALUE_{index}"), value);
-    }
-    command.args(["--no-pager", "--no-optional-locks"]);
+    git_config(&mut command, &overrides);
     command.args(args);
-    command.env("LC_ALL", "C");
+
     if let Some(date) = &context.commit_date {
         command
             .env("GIT_AUTHOR_DATE", date)
@@ -2015,15 +1933,7 @@ async fn run_owned_git(
         .as_ref()
         .is_some_and(|receiver| *receiver.borrow())
     {
-        return Ok(ProcessResult {
-            exit_code: None,
-            stdout: Vec::new(),
-            stderr_len: 0,
-            access_denied: false,
-            quiescent: true,
-            quiescence_class: None,
-            interrupted: true,
-        });
+        return Ok(ProcessResult::interrupted(None));
     }
     if let Some((lease, policy)) = &context.integration_sender {
         let cancellation = cancellation
@@ -2031,162 +1941,34 @@ async fn run_owned_git(
         return task_publication::run_sender(command, policy.clone(), cancellation, lease.clone())
             .await;
     }
-    let mut child = OwnedChild::spawn(command)?;
-    let Some(stdout) = child.take_stdout() else {
-        return Ok(stop_owned_child(&mut child).await);
-    };
-    let Some(stderr) = child.take_stderr() else {
-        return Ok(stop_owned_child(&mut child).await);
-    };
-    let Some(mut stdin) = child.take_stdin() else {
-        return Ok(stop_owned_child(&mut child).await);
-    };
-    let input = input.to_vec();
-    use crate::daemon_process::{ProgressReader, watch_progress};
-    let bytes = Some(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
-    let stdout = ProgressReader(stdout, bytes.clone());
-    let stderr = ProgressReader(stderr, bytes.clone());
-    let progress = watch_progress(child.observer().ok(), child.pid(), bytes, None);
-    let captured = async {
-        let write = async move {
-            if !input.is_empty() {
-                stdin
-                    .write_all(&input)
-                    .await
-                    .map_err(|_| unavailable("Git stdin write failed"))?;
-            }
-            stdin
-                .shutdown()
-                .await
-                .map_err(|_| unavailable("Git stdin close failed"))?;
-            Ok::<(), Error>(())
-        };
-        let (stdout, stderr, (), (exit_code, quiescent, quiescence_class)) = tokio::try_join!(
-            capture_git_output(stdout, eliot_core::limits::MAX_FRAME_BYTES, "git.stdout"),
-            capture_git_output(stderr, eliot_core::MAX_STDERR_BYTES, "git.stderr"),
-            write,
-            wait_owned_child(&mut child),
-        )?;
-        Ok::<_, Error>((stdout, stderr, exit_code, quiescent, quiescence_class))
-    };
-    let result = tokio::select! {
-        biased;
-        result = captured => Some(result),
-        _ = async {
-            if let Some(receiver) = cancellation.as_mut() {
-                crate::scripts::process::wait_for_cancellation(receiver).await;
-            } else {
-                std::future::pending().await
-            }
-        } => None,
-        _ = progress => unreachable!(),
-    };
-    match result {
-        Some(Ok((stdout, stderr, exit_code, quiescent, quiescence_class))) => Ok(ProcessResult {
-            exit_code,
+    let mut child = GitProcess::start(command, true, Some(input))?;
+    let capture = child
+        .capture(
+            None,
+            cancellation.as_mut(),
+            eliot_core::MAX_STDERR_BYTES,
+            GIT_CLEANUP_TIME,
+            |stdout| git_output(stdout, eliot_core::limits::MAX_FRAME_BYTES, "git.stdout"),
+        )
+        .await;
+    match capture.result {
+        Ok((status, stdout, stderr)) => Ok(ProcessResult {
+            exit_code: status.code(),
             stdout,
             stderr_len: stderr.len(),
             access_denied: git_access_denied(&stderr),
-            quiescent,
-            quiescence_class,
+            quiescent: true,
+            quiescence_class: None,
             interrupted: false,
         }),
-        Some(Err(error))
-            if error.code == ErrorCode::OutputTooLarge
+        Err(error)
+            if capture.quiescence_class.is_none()
+                && error.code == ErrorCode::OutputTooLarge
                 && args.first().is_some_and(|arg| arg == "diff") =>
         {
-            let stopped = stop_owned_child(&mut child).await;
-            if stopped.quiescent {
-                Err(error)
-            } else {
-                Ok(stopped)
-            }
+            Err(error)
         }
-        Some(Err(_)) | None => Ok(stop_owned_child(&mut child).await),
-    }
-}
-
-async fn capture_git_output<R: AsyncRead + Unpin>(
-    reader: R,
-    cap: usize,
-    where_: &'static str,
-) -> Result<Vec<u8>> {
-    let capture = capture_bounded(reader, cap, 64 * 1024)
-        .await
-        .map_err(|_| unavailable("Git output capture failed"))?;
-    if capture.exceeded {
-        return Err(Error::new(
-            ErrorCode::OutputTooLarge,
-            "Git output exceeded the process capture bound",
-        )
-        .with_where(where_));
-    }
-    Ok(capture.bytes)
-}
-
-async fn wait_owned_child(
-    child: &mut OwnedChild,
-) -> Result<(Option<i32>, bool, Option<&'static str>)> {
-    #[cfg(windows)]
-    {
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| unavailable("Git child wait failed"))?;
-        let quiescence: Result<bool> = wait_family_empty(child, GIT_CLEANUP_TIME).await;
-        let quiescence_class = quiescence_class_for(&quiescence);
-        let quiescent = quiescence.unwrap_or(false);
-        Ok((status.code(), quiescent, quiescence_class))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        child
-            .wait_exit_unreaped()
-            .await
-            .map_err(|_| unavailable("Git leader exit observation failed"))?;
-        let quiescence: Result<bool> = wait_family_empty(child, GIT_CLEANUP_TIME).await;
-        let quiescence_class = quiescence_class_for(&quiescence);
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| unavailable("Git child wait failed"))?;
-        let quiescent = quiescence.unwrap_or(false);
-        Ok((status.code(), quiescent, quiescence_class))
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| unavailable("Git child wait failed"))?;
-        Ok((status.code(), false, Some("other")))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = child;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "owned Git process custody is unavailable on this platform",
-        ))
-    }
-}
-
-async fn stop_owned_child(child: &mut OwnedChild) -> ProcessResult {
-    let _ = child.terminate();
-    let (exit_code, quiescent, quiescence_class) =
-        match timeout_at(Instant::now() + GIT_CLEANUP_TIME, wait_owned_child(child)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => (None, false, quiescence_class_for(&Err(error))),
-            Err(_) => (None, false, Some("timeout")),
-        };
-    ProcessResult {
-        exit_code,
-        stdout: Vec::new(),
-        stderr_len: 0,
-        access_denied: false,
-        quiescent,
-        quiescence_class,
-        interrupted: true,
+        Err(_) => Ok(ProcessResult::interrupted(capture.quiescence_class)),
     }
 }
 
