@@ -118,25 +118,86 @@ pub struct RouteQualificationTarget {
     pub restrictions: ProcessRestrictions,
 }
 
+/// The single process-profile revision for Task qualification and Agent route
+/// binding. It covers exactly the process inputs: the executable, the
+/// environment allowlist and literals, the native route identity and binding,
+/// the setup steps, and the verified Codex cyber access program when the
+/// profile sets one. Identity already pinned beside the revision (harness,
+/// model, account, executable, restrictions, credential selector) and
+/// freeze-evolved metadata (observed versions, resolved defaults, bindings,
+/// launch selections) stay out, so the revision is stable from the raw
+/// profile through the frozen launch snapshot to an executable refresh.
 /// Qualification binds launch policy, while capacity is checked separately at admission.
 pub fn process_profile_revision(
     snapshot: &serde_json::Value,
     previous: Option<&str>,
 ) -> Result<String> {
+    let narrow_inputs = serde_json::Value::Array(
+        [
+            "cmd",
+            "pass_env",
+            "literal_env",
+            "native_route_identity",
+            "route_binding",
+            "setup",
+        ]
+        .into_iter()
+        .map(|field| {
+            snapshot
+                .get(field)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .collect(),
+    );
+    let narrow = process_inputs_digest(&narrow_inputs)?;
+    // Profiles without a cyber program keep their previous revision bytes:
+    // the program binds only when set, so `Qualified` still means the
+    // current program was verified.
+    let revision = match snapshot
+        .get("cyber_access_program")
+        .filter(|program| !program.is_null())
+    {
+        None => narrow.clone(),
+        Some(program) => {
+            let mut inputs = narrow_inputs.as_array().cloned().unwrap_or_default();
+            inputs.push(program.clone());
+            process_inputs_digest(&serde_json::Value::Array(inputs))?
+        }
+    };
+    let Some(previous) = previous else {
+        return Ok(revision);
+    };
+    if previous == revision || previous == narrow {
+        return Ok(previous.to_owned());
+    }
+    // Pin an existing revision while the snapshot still matches what issued
+    // it: either broad Task digest (with or without the retired
+    // `capacity_scopes`). Never issue a legacy digest on a fresh revision or
+    // trust it after drift.
     let mut identity = snapshot.clone();
     if let Some(fields) = identity.as_object_mut() {
         fields.remove("capacity_scopes");
     }
-    let revision = qualification_metadata_digest(&identity)?;
-    // An existing qualification may still pin the full pre-upgrade snapshot.
-    // Never issue that digest on a fresh qualification or trust it after drift.
-    if let Some(previous) = previous
-        && previous != revision
-        && previous == qualification_metadata_digest(snapshot)?
-    {
+    if previous == qualification_metadata_digest(&identity)? {
+        return Ok(previous.to_owned());
+    }
+    if previous == qualification_metadata_digest(snapshot)? {
         return Ok(previous.to_owned());
     }
     Ok(revision)
+}
+
+/// Digest over the process inputs. The double SHA-256 preserves previously
+/// issued Agent revisions byte for byte.
+fn process_inputs_digest(value: &serde_json::Value) -> Result<String> {
+    let digest = crate::canonical_json_sha256(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "qualification metadata could not be encoded",
+        )
+    })?;
+    Ok(super::inference::sha256_hex(&digest))
 }
 
 pub fn qualification_metadata_digest(value: &serde_json::Value) -> Result<String> {

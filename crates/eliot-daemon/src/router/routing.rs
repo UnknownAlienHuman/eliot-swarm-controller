@@ -896,18 +896,8 @@ impl Router {
         let mut snapshot = if let Some(parent) = parent.filter(|parent| parent.profile == name) {
             parent.profile_snapshot.clone()
         } else {
-            match self.resolve_profile_cached(name) {
-                Ok(mut snapshot) => {
-                    if crate::config::capture_native_store_inputs(
-                        &mut snapshot,
-                        self.inner.stand_store_root.as_deref(),
-                    )
-                    .is_err()
-                    {
-                        return Ok(Err(RouteSkipReason::InvalidProfile));
-                    }
-                    snapshot
-                }
+            match self.resolved_launch_snapshot(name) {
+                Ok(snapshot) => snapshot,
                 Err(_) => return Ok(Err(RouteSkipReason::InvalidProfile)),
             }
         };
@@ -1012,28 +1002,20 @@ impl Router {
             if !native_installed(&harness, &snapshot) {
                 return Ok(Err(RouteSkipReason::NotInstalled));
             }
-        } else {
-            let cmd = snapshot["cmd"].as_str();
-            match self
-                .resolve_launch_executable(name, &harness, cmd, deadline)
-                .await
-            {
-                Ok(candidate) => {
-                    crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
-                }
-                Err(error) => {
-                    let refusal = eliot_core::AdmissionRefusal::of_parts(
-                        error.code.as_str(),
-                        error.failure_where.as_deref(),
-                        error.origin,
-                    );
-                    if refusal == Some(eliot_core::AdmissionRefusal::ProfileCommand) {
-                        preflight.profile_command_refusal.get_or_insert(error);
-                        return Ok(Err(RouteSkipReason::MissingProfileCommand));
-                    }
-                    return Ok(Err(RouteSkipReason::NotInstalled));
-                }
+        } else if let Err(error) = self
+            .freeze_launch_executable(name, &harness, &mut snapshot, deadline)
+            .await
+        {
+            let refusal = eliot_core::AdmissionRefusal::of_parts(
+                error.code.as_str(),
+                error.failure_where.as_deref(),
+                error.origin,
+            );
+            if refusal == Some(eliot_core::AdmissionRefusal::ProfileCommand) {
+                preflight.profile_command_refusal.get_or_insert(error);
+                return Ok(Err(RouteSkipReason::MissingProfileCommand));
             }
+            return Ok(Err(RouteSkipReason::NotInstalled));
         }
         if !command_bound {
             self.resolve_launch_default(&harness, name, &mut snapshot, deadline)

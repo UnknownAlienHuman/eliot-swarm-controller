@@ -653,7 +653,8 @@ pub(super) fn refreshed_resume_profile_snapshot(
         "cmd_version".to_owned(),
         serde_json::Value::String(version.to_owned()),
     );
-    accepted.process_profile_rev = agent_process_profile_revision(&snapshot)?;
+    let previous = accepted.process_profile_rev.clone();
+    accepted.process_profile_rev = core::api::process_profile_revision(&snapshot, Some(&previous))?;
     snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD] =
         serde_json::to_value(accepted).map_err(|_| {
             Error::new(
@@ -1166,18 +1167,6 @@ fn profile_model(snapshot: &Value) -> Option<&str> {
         .or_else(|| snapshot["daemon_model"].as_str())
 }
 
-fn agent_process_profile_revision(snapshot: &Value) -> Result<String> {
-    let digest = canonical::digest(&json!([
-        snapshot.get("cmd"),
-        snapshot.get("pass_env"),
-        snapshot.get("literal_env"),
-        snapshot.get("native_route_identity"),
-        snapshot.get("route_binding"),
-        snapshot.get("setup"),
-    ]))?;
-    Ok(core::api::inference::sha256_hex(&digest))
-}
-
 pub(super) fn resolve_route(
     conn: &Connection,
     routes_rev: i64,
@@ -1187,7 +1176,13 @@ pub(super) fn resolve_route(
     let model = profile_model(&agent.profile_snapshot);
     // Authority changes have their own admission checks. The automatic probe
     // uses narrower authority while keeping the same executable and route.
-    let process_profile_rev = agent_process_profile_revision(&agent.profile_snapshot)?;
+    let frozen = frozen_binding(agent)?;
+    let process_profile_rev = core::api::process_profile_revision(
+        &agent.profile_snapshot,
+        frozen
+            .as_ref()
+            .map(|binding| binding.process_profile_rev.as_str()),
+    )?;
     let bind = |route: &RouteDefinition| AcceptedRouteBinding {
         route_id: route.id.clone(),
         routes_rev,
@@ -1202,7 +1197,7 @@ pub(super) fn resolve_route(
         process_profile_id: agent.profile.clone(),
         process_profile_rev: process_profile_rev.clone(),
     };
-    if let Some(original) = frozen_binding(agent)? {
+    if let Some(original) = frozen {
         if let Some(route) = routes
             .route
             .iter()

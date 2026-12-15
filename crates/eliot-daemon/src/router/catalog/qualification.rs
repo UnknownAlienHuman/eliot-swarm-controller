@@ -386,6 +386,25 @@ impl Router {
         crate::adhoc::resolve_profile_command_until(profile, harness, cmd, deadline).await
     }
 
+    /// Freeze a freshly resolved snapshot's launch command: discover the
+    /// installed executable from the snapshot's `cmd` selector and write it
+    /// with its version. The single preparation shared by routed and named
+    /// launches; command-bound snapshots keep their carried command and never
+    /// call this. Callers map failures to a skip or a refusal themselves.
+    pub(in crate::router) async fn freeze_launch_executable(
+        &self,
+        profile: &str,
+        harness: &str,
+        snapshot: &mut Value,
+        deadline: Instant,
+    ) -> Result<()> {
+        let selector = snapshot.get("cmd").and_then(Value::as_str);
+        let candidate = self
+            .resolve_launch_executable(profile, harness, selector, deadline)
+            .await?;
+        crate::adhoc::write_profile_command_snapshot(snapshot, candidate)
+    }
+
     /// Find a qualified replacement for the executable within the Agent's
     /// existing route. The retained account, native subject and process
     /// configuration still belong to the original session.

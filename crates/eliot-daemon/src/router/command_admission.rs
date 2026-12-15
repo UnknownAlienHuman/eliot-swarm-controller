@@ -2066,12 +2066,7 @@ impl Router {
                         ),
                     ));
                 }
-                let mut snapshot = self.resolve_profile_cached(name)?;
-                crate::config::capture_native_store_inputs(
-                    &mut snapshot,
-                    self.inner.stand_store_root.as_deref(),
-                )?;
-                crate::config::capture_build_inputs(&mut snapshot, |name| std::env::var_os(name))?;
+                let mut snapshot = self.resolved_launch_snapshot(name)?;
                 let harness = snapshot
                     .get("harness")
                     .and_then(Value::as_str)
@@ -2106,12 +2101,7 @@ impl Router {
                 let profile_name = launch.profile.as_deref().ok_or_else(|| {
                     Error::new(ErrorCode::Invalid, "profile must be a non-empty string")
                 })?;
-                let mut snapshot = self.resolve_profile_cached(profile_name)?;
-                crate::config::capture_native_store_inputs(
-                    &mut snapshot,
-                    self.inner.stand_store_root.as_deref(),
-                )?;
-                crate::config::capture_build_inputs(&mut snapshot, |name| std::env::var_os(name))?;
+                let mut snapshot = self.resolved_launch_snapshot(profile_name)?;
                 let harness = snapshot
                     .get("harness")
                     .and_then(Value::as_str)
@@ -2180,30 +2170,26 @@ impl Router {
                     &name, &harness, cmd, None,
                 ));
             }
+        } else if let Some(candidate) = routing.harness_check_candidate {
+            let version = candidate.version.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Unavailable, "installed version is unavailable")
+            })?;
+            if harness_check::check_model_rank(&snapshot).is_none() {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "the check profile has no cheap model",
+                ));
+            }
+            harness_check::configure_check_snapshot(&mut snapshot, &harness, version);
+            crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate.clone())?;
         } else {
-            let candidate = if let Some(candidate) = routing.harness_check_candidate {
-                let version = candidate.version.as_deref().ok_or_else(|| {
-                    Error::new(ErrorCode::Unavailable, "installed version is unavailable")
-                })?;
-                if harness_check::check_model_rank(&snapshot).is_none() {
-                    return Err(Error::new(
-                        ErrorCode::Unavailable,
-                        "the check profile has no cheap model",
-                    ));
-                }
-                harness_check::configure_check_snapshot(&mut snapshot, &harness, version);
-                candidate.clone()
-            } else {
-                let selector = snapshot.get("cmd").and_then(Value::as_str);
-                self.resolve_launch_executable(
-                    &name,
-                    &harness,
-                    selector,
-                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-                )
-                .await?
-            };
-            crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
+            self.freeze_launch_executable(
+                &name,
+                &harness,
+                &mut snapshot,
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            )
+            .await?;
         }
         // Reused parent snapshots already carry their frozen default; only
         // freshly resolved child snapshots need a freeze. The label matches

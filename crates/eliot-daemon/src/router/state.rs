@@ -447,4 +447,18 @@ impl Router {
             name,
         )
     }
+
+    /// Resolve a named profile into a launch snapshot with its native store
+    /// and build inputs captured. The single preparation shared by routed,
+    /// named and child launches, so the same profile freezes the same fields
+    /// on every path. Callers extract the harness with their own error.
+    pub(super) fn resolved_launch_snapshot(&self, name: &str) -> Result<Value> {
+        let mut snapshot = self.resolve_profile_cached(name)?;
+        crate::config::capture_native_store_inputs(
+            &mut snapshot,
+            self.inner.stand_store_root.as_deref(),
+        )?;
+        crate::config::capture_build_inputs(&mut snapshot, |name| std::env::var_os(name))?;
+        Ok(snapshot)
+    }
 }
