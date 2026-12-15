@@ -270,18 +270,36 @@ pub struct Projection {
 
 async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Projection> {
     use eliot_core::AgentState;
-    let detail = client::get_agent(data_dir, agent).await?;
+    let detail = client::call(data_dir, &eliot_core::api::AgentGetRequest::new(agent)).await?;
     let current = &detail.agent;
-    let goal = client::goal_get(data_dir, agent)
-        .await
-        .map_err(|e| e.user_message());
+    let goal = match client::call(
+        data_dir,
+        &eliot_core::api::GoalGetRequest {
+            agent: agent.to_owned(),
+            mode: eliot_core::api::GoalMode::Eliot,
+        },
+    )
+    .await
+    {
+        Err(error) if error.code == eliot_core::ErrorCode::NotFound => Ok(None),
+        reply => reply,
+    }
+    .map_err(|e| e.user_message());
     let decisions =
         if hints.check_inbox || !current.pending.is_empty() || current.state == AgentState::Unknown
         {
-            client::owner_inbox(data_dir, None)
-                .await
-                .map(|reply| reply.items)
-                .map_err(|e| e.user_message())
+            let request = eliot_core::api::OwnerInboxRequest {
+                after: None,
+                limit: Some(eliot_core::api::OwnerInboxRequest::MAX_ROWS),
+            };
+            if let Err(error) = request.effective_limit() {
+                Err(error.user_message())
+            } else {
+                eliot_client::client_call_typed(data_dir, "owner.inbox", &request)
+                    .await
+                    .map(|reply: eliot_core::api::OwnerInboxResponse| reply.items)
+                    .map_err(|e| e.user_message())
+            }
         } else {
             Ok(Vec::new())
         };
@@ -414,7 +432,13 @@ pub async fn snapshot(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Fallible<Snapshot> {
     let filter = client::chat_filter(agent);
-    let bounds = client::events_bounds(data_dir, &filter).await?;
+    let bounds = client::call(
+        data_dir,
+        &eliot_core::api::EventsBoundsRequest {
+            filter: filter.clone(),
+        },
+    )
+    .await?;
     let projection = projection(data_dir, agent, hints).await?;
     let results = client::agent_results(data_dir, agent, depth.result_limit).await?;
     if projection.detail.agent.agent.generation != results.generation {

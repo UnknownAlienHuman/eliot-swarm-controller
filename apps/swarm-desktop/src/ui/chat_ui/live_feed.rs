@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::api::TurnPreviewWatchRequest;
 
 impl DesktopApp {
     /// Invalidate queued messages as well as dropping both IPC reads. The
@@ -530,12 +531,14 @@ impl DesktopApp {
         preview.task = Some(context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
             let reply = client::block_on(feed::cancellable(
-                client::turn_preview_watch(
+                client::call(
                     &data_dir,
-                    &turn.agent,
-                    turn.generation,
-                    &turn.turn_id,
-                    revision,
+                    &TurnPreviewWatchRequest {
+                        agent: turn.agent.clone(),
+                        generation: turn.generation,
+                        turn_id: turn.turn_id.clone(),
+                        revision,
+                    },
                 ),
                 &cancelled,
             ))

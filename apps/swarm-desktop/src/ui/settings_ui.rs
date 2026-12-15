@@ -959,7 +959,7 @@ impl DesktopApp {
                         // A bounded retained-summary read includes archived tasks,
                         // unlike the sidebar's current page. No native-history I/O.
                         for _ in 0..8 {
-                            let read = client::list_agents(
+                            let read = client::call(
                                 &data,
                                 &AgentListRequest {
                                     archived: eliot_core::api::ArchivedFilter::Include,

@@ -4,7 +4,8 @@ use eliot_client::platform::windows::{LoginConsole, prepare_console};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     auth_login::{
-        AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
+        AuthConsoleIdentity, AuthDesktopClaimRequest, AuthDesktopClaimResponse,
+        AuthDesktopPollRequest, AuthDesktopPollResponse, AuthDesktopReportRequest,
         AuthDesktopReportResponse, AuthDesktopState, NativeAuthHelperReply, NativeAuthOperation,
     },
     harness::NativeAuthState,
@@ -114,7 +115,13 @@ async fn run() {
         if refused.as_ref() == Some(&data_dir) {
             continue;
         }
-        let pending = match crate::client::auth_desktop_poll(&data_dir).await {
+        let polled: eliot_core::Result<AuthDesktopPollResponse> = eliot_client::client_call_typed(
+            &data_dir,
+            "auth.desktop.poll",
+            &AuthDesktopPollRequest {},
+        )
+        .await;
+        let pending = match polled {
             Ok(pending) => pending,
             // This daemon does not let this desktop run native sign-ins: a
             // definite refusal, never retried; quietly.
@@ -177,8 +184,16 @@ async fn run() {
             if !capability.native_login || !work.can_claim {
                 continue;
             }
-            let claimed =
-                crate::client::auth_desktop_claim(&data_dir, &work.harness, &work.revision).await;
+            let claimed: eliot_core::Result<AuthDesktopClaimResponse> =
+                eliot_client::client_call_typed(
+                    &data_dir,
+                    "auth.desktop.claim",
+                    &AuthDesktopClaimRequest {
+                        harness: work.harness.clone(),
+                        revision: work.revision.clone(),
+                    },
+                )
+                .await;
             if let Ok(AuthDesktopClaimResponse {
                 attempt: Some(attempt),
                 start_by_ms: Some(start_by_ms),
@@ -287,8 +302,9 @@ async fn report(
     state: AuthDesktopState,
     console: Option<AuthConsoleIdentity>,
 ) -> eliot_core::Result<AuthDesktopReportResponse> {
-    crate::client::auth_desktop_report(
+    eliot_client::client_call_typed(
         data_dir,
+        "auth.desktop.report",
         &AuthDesktopReportRequest {
             harness: harness.to_owned(),
             revision: revision.to_owned(),

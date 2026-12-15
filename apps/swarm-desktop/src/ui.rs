@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 use eliot_core::Command;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    AgentGetResponse, AgentListOrder, AgentListRequest, CommandSubmitResponse, ProfileListResponse,
-    ProfileSummary, ReparentResponse,
+    AgentGetRequest, AgentGetResponse, AgentListOrder, AgentListRequest, CommandSubmitResponse,
+    ProfileListResponse, ProfileSummary, ReparentResponse,
 };
 use windows_reactor::*;
 
@@ -550,7 +550,22 @@ fn load_queue_blocking(data_dir: &Path, watched: Vec<String>) -> QueueRead {
                 .push(format!("Launch queue not read: {}", error.user_message())),
         }
         for id in watched {
-            match client::launch_intent(data_dir, &id).await {
+            let request = eliot_core::api::LaunchIntentGetRequest { id: id.clone() };
+            let intent = async {
+                request.validate()?;
+                let reply: eliot_core::api::LaunchIntentView =
+                    eliot_client::client_call_typed(data_dir, "launch.intent.get", &request)
+                        .await?;
+                if reply.id != request.id {
+                    return Err(client::invalid_reply(
+                        "launch.intent.get",
+                        "it names another intent",
+                    ));
+                }
+                Ok(reply)
+            }
+            .await;
+            match intent {
                 Ok(intent) => read.intents.push(intent),
                 Err(error) if error.code == ErrorCode::NotFound => read.missing.push(id),
                 Err(_) => {}
@@ -626,15 +641,13 @@ fn load_agents_blocking(
             Some("include") => eliot_core::api::ArchivedFilter::Include,
             _ => eliot_core::api::ArchivedFilter::Exclude,
         };
-        let reply = client::list_agents(data_dir, &request)
-            .await
-            .map_err(|error| {
-                if archived.is_some() {
-                    client::archived_filter_error(&error)
-                } else {
-                    error.to_string()
-                }
-            })?;
+        let reply = client::call(data_dir, &request).await.map_err(|error| {
+            if archived.is_some() {
+                error.user_message()
+            } else {
+                error.to_string()
+            }
+        })?;
         // The default list leaves archived Agents out; the fleet line still
         // counts the live ones (an archived chat may be idle, not stopped).
         // Only a full load of the history takes this second read: branch,
@@ -674,7 +687,7 @@ async fn read_archived(data_dir: &Path, limit: usize) -> Fallible<nav::Archived>
         limit,
         ..AgentListRequest::default()
     };
-    let page = client::list_agents(data_dir, &only)
+    let page = client::call(data_dir, &only)
         .await
         .map_err(|error| error.to_string())?;
     let rows: Vec<UiAgent> = page
@@ -688,7 +701,7 @@ async fn read_archived(data_dir: &Path, limit: usize) -> Fallible<nav::Archived>
 /// One Agent by id, whatever page it is on: `agent.get` decides whether it
 /// exists; a word search on its id supplies its listed title when it can.
 fn read_agent_row(data_dir: &Path, id: &str) -> MutationResult<UiAgent> {
-    let reply = client::block_on(client::get_agent(data_dir, id))?;
+    let reply = client::block_on(client::call(data_dir, &AgentGetRequest::new(id)))?;
     let request = AgentListRequest {
         limit: AGENT_PAGE,
         order: AgentListOrder::Recent,

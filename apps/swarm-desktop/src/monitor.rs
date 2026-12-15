@@ -32,8 +32,9 @@ use std::pin::Pin;
 
 use eliot_core::api::{
     ATTENTION_EVENT_KIND as ATTENTION_KIND, AgentGetResponse, AgentListRequest, AgentListResponse,
-    AgentListRow, DiagnoseResponse, ObservationView, ProcessStatsView, UsageSummaryResponse,
-    WorkSummaryView, stats_coverage_name,
+    AgentListRow, DiagnoseRequest, DiagnoseResponse, EventsBoundsRequest, MailInboxRequest,
+    ObservationView, ProcessStatsView, UsageSummaryRequest, UsageSummaryResponse, WorkSummaryView,
+    stats_coverage_name,
 };
 use eliot_core::{AgentState, NativeChildActivityState};
 use futures_util::StreamExt;
@@ -1042,13 +1043,39 @@ impl DetailUpdate {
         };
         let id = &agent.agent.id;
         Self {
-            usage: read_detail_part(due.usage, client::usage_summary(data_dir, id)).await,
-            diagnosis: read_detail_part(
-                due.diagnosis || diagnose_loss,
-                client::diagnose(data_dir, id),
+            usage: read_detail_part(
+                due.usage,
+                client::call(
+                    data_dir,
+                    &UsageSummaryRequest {
+                        agent: Some(id.clone()),
+                        generation: None,
+                        project: None,
+                        root: None,
+                    },
+                ),
             )
             .await,
-            mail: read_detail_part(due.mail, client::mail_inbox(data_dir, id, MAIL_ROWS)).await,
+            diagnosis: read_detail_part(
+                due.diagnosis || diagnose_loss,
+                client::call(data_dir, &DiagnoseRequest { target: id.clone() }),
+            )
+            .await,
+            mail: read_detail_part(
+                due.mail,
+                client::call(
+                    data_dir,
+                    &MailInboxRequest {
+                        agent: Some(id.clone()),
+                        limit: Some(MAIL_ROWS),
+                        after: None,
+                        wait_ms: 0,
+                        thread: None,
+                        reply_to: None,
+                    },
+                ),
+            )
+            .await,
             agent,
         }
     }
@@ -2029,7 +2056,13 @@ pub async fn read_attention(
     let after = match cursor {
         Some(after) => after,
         None => {
-            let bounds = client::events_bounds(data_dir, &filter).await?;
+            let bounds = client::call(
+                data_dir,
+                &EventsBoundsRequest {
+                    filter: filter.clone(),
+                },
+            )
+            .await?;
             match client::seq_before(
                 data_dir,
                 now_ms.saturating_sub(ATTENTION_WINDOW_MS),
@@ -2184,7 +2217,7 @@ pub async fn refresh(
             }
             let request = list_request(AgentState::Stopped, STOPPED_ROWS, false);
             Read::Stopped(
-                client::list_agents(data_dir, &request)
+                client::call(data_dir, &request)
                     .await
                     .map_err(|error| error.to_string()),
             )
@@ -2216,7 +2249,7 @@ pub async fn refresh(
             };
             Read::Tree(
                 root,
-                client::list_agents(data_dir, &request)
+                client::call(data_dir, &request)
                     .await
                     .map_err(|error| error.to_string()),
             )
@@ -2227,9 +2260,14 @@ pub async fn refresh(
             if cancelled() {
                 return Read::Cancelled;
             }
-            let summary = client::diagnose(data_dir, &key.0)
-                .await
-                .map_err(|error| error.to_string());
+            let summary = client::call(
+                data_dir,
+                &DiagnoseRequest {
+                    target: key.0.clone(),
+                },
+            )
+            .await
+            .map_err(|error| error.to_string());
             Read::Loss(key, summary)
         }));
     }

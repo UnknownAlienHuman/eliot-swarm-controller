@@ -31,7 +31,10 @@ use crate::settings::Access;
 use crate::shortcuts::{Popover as HookPopover, PopoverKey};
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::ModelsCatalogWatchResponse;
-use eliot_core::api::{HarnessListResponse, ModelsCatalogResponse};
+use eliot_core::api::{
+    CommandSubmitRequest, HarnessListResponse, LaunchIntentView, LaunchQueueRequest,
+    ModelsCatalogResponse,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
@@ -1438,7 +1441,9 @@ impl DesktopApp {
         };
         self.launch.harness_ui_loading = true;
         let _task = context.spawn_background(move |_| {
-            let ui = client::block_on(client::harness_ui(&data_dir)).ok();
+            let ui = client::block_on(eliot_client::harness_ui(&data_dir))
+                .ok()
+                .map(|inventory| Arc::downgrade(&inventory));
             Message::Launch(LaunchMsg::HarnessUiLoaded(data_dir, ui))
         });
     }
@@ -1617,15 +1622,18 @@ impl DesktopApp {
         self.set_status(format!("Launching ({mutation_id})…"));
         let _task = context.spawn_background(move |_| {
             Message::Launch(LaunchMsg::LaunchSubmitted(client::block_on(async {
-                let reply = client::submit_launch(
-                    &data_dir,
-                    mutation_id,
+                let mut args = launch_args(
                     target,
                     &place,
                     Some(text.clone()),
                     goal.clone(),
-                )
-                .await?;
+                    eliot_core::limits::MAX_EVENT_BYTES,
+                )?;
+                if !matches!(place, client::LaunchPlace::Chat) {
+                    args["task_intake"] = serde_json::Value::Bool(true);
+                }
+                let request = CommandSubmitRequest::submit(mutation_id, None, "launch", args);
+                let reply = client::call(&data_dir, &request).await?;
                 if reply
                     .outcome
                     .as_ref()
@@ -1797,14 +1805,32 @@ impl DesktopApp {
         self.in_flight_key = Some(key);
         self.set_status(format!("Queueing the launch ({mutation_id})…"));
         let _task = context.spawn_background(move |_| {
-            Message::Launch(LaunchMsg::Queued(client::block_on(client::enqueue_launch(
-                &data_dir,
-                mutation_id,
-                offer.target,
-                &offer.place,
-                Some(offer.text),
-                offer.goal,
-            ))))
+            Message::Launch(LaunchMsg::Queued(client::block_on(async {
+                let mut args = launch_args(
+                    offer.target,
+                    &offer.place,
+                    Some(offer.text),
+                    offer.goal,
+                    eliot_core::limits::MAX_TEXT_BYTES,
+                )?;
+                if !matches!(offer.place, client::LaunchPlace::Chat) {
+                    args["task_intake"] = serde_json::Value::Bool(true);
+                }
+                let request = LaunchQueueRequest {
+                    id: mutation_id,
+                    args,
+                };
+                request.validate()?;
+                let reply: LaunchIntentView =
+                    eliot_client::client_call_typed(&data_dir, "launch.enqueue", &request).await?;
+                if reply.id != request.id {
+                    return Err(client::invalid_reply(
+                        "launch.enqueue",
+                        "it names another intent",
+                    ));
+                }
+                Ok(reply)
+            })))
         });
     }
 
@@ -2196,6 +2222,65 @@ pub(super) fn starting_label(harness: Option<&str>) -> String {
         Some(harness) => format!("Starting {}…", picker::harness_label(harness)),
         None => "Starting…".to_owned(),
     }
+}
+
+/// The ordinary launch arguments of one launch or queued intent, as Core's
+/// [`LaunchCommandArgs`](eliot_core::api::LaunchCommandArgs): the place, the
+/// frozen choice, the first prompt and the Owner's Goal fields.
+fn launch_args(
+    target: client::LaunchTarget,
+    place: &client::LaunchPlace,
+    text: Option<String>,
+    goal: Option<client::LaunchGoal>,
+    max_text_bytes: usize,
+) -> eliot_core::Result<serde_json::Value> {
+    if let Some(text) = text.as_deref() {
+        client::check_text(text, max_text_bytes)?;
+    }
+    let nonblank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+    let mut args = eliot_core::api::LaunchCommandArgs {
+        text,
+        goal,
+        ..Default::default()
+    };
+    match place {
+        client::LaunchPlace::Workspace(workspace) => args.workspace = Some(workspace.clone()),
+        client::LaunchPlace::Worktree(workspace) => {
+            args.workspace = Some(workspace.clone());
+            // Empty: the daemon names the standard branch.
+            args.worktree = Some(String::new());
+        }
+        client::LaunchPlace::Chat => args.chat = Some(true),
+    }
+    match target {
+        client::LaunchTarget::Routed => {}
+        client::LaunchTarget::Profile(profile) if !profile.trim().is_empty() => {
+            args.profile = Some(profile);
+        }
+        client::LaunchTarget::Profile(_) => {
+            return Err(eliot_core::Error::new(
+                eliot_core::ErrorCode::Invalid,
+                "a profile is required for a profile launch",
+            ));
+        }
+        client::LaunchTarget::Adhoc {
+            harness,
+            model,
+            effort,
+            access,
+        } => {
+            args.harness = Some(harness);
+            args.model = nonblank(model);
+            args.effort = nonblank(effort);
+            args.access = nonblank(access);
+        }
+    }
+    serde_json::to_value(args).map_err(|error| {
+        eliot_core::Error::new(
+            eliot_core::ErrorCode::Internal,
+            format!("launch arguments: {error}"),
+        )
+    })
 }
 
 /// A running Agent's access chip: its frozen access level when the launch

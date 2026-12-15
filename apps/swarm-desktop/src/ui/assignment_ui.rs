@@ -25,11 +25,11 @@ use super::project_ui::ProjectView;
 use super::*;
 use eliot_core::AgentState;
 use eliot_core::api::{
-    OrgGroupView, ProjectAssignment, ProjectAssignmentClaimRequest, ProjectAssignmentLaunchRequest,
-    ProjectAssignmentOutcome, ProjectAssignmentReleaseRequest, ProjectAssignmentResult,
-    ProjectAssignmentState, ProjectBroadcastRequest, ProjectBroadcastResponse,
-    ProjectManagerIdentity, ProjectTransferAction, ProjectTransferOutcome, ProjectTransferRequest,
-    ProjectTransferResult,
+    OrgGroupView, PROJECT_TRANSFER_METHOD, ProjectAssignment, ProjectAssignmentClaimRequest,
+    ProjectAssignmentLaunchRequest, ProjectAssignmentOutcome, ProjectAssignmentReleaseRequest,
+    ProjectAssignmentResult, ProjectAssignmentState, ProjectBroadcastRequest,
+    ProjectBroadcastResponse, ProjectManagerIdentity, ProjectTransferAction,
+    ProjectTransferOutcome, ProjectTransferRequest, ProjectTransferResult,
 };
 
 /// Where the transfer goes: an existing idle root of the project at the
@@ -528,7 +528,7 @@ impl DesktopApp {
                 let text = text.clone();
                 let _task = context.spawn_background(move |_| {
                     let request = ProjectBroadcastRequest { id, project, text };
-                    let result = client::block_on(client::project_broadcast(&data_dir, &request));
+                    let result = client::block_on(client::call(&data_dir, &request));
                     Message::Project(ProjectMsg::Assign(AssignMsg::NoteSent(
                         dialog_epoch,
                         key,
@@ -907,7 +907,19 @@ impl DesktopApp {
             action,
         };
         let _task = context.spawn_background(move |_| {
-            let result = client::block_on(client::project_transfer(&data_dir, &request));
+            let result = client::block_on(async {
+                request.validate()?;
+                let reply: ProjectTransferResult =
+                    eliot_client::client_call_typed(&data_dir, PROJECT_TRANSFER_METHOD, &request)
+                        .await?;
+                if reply.id != request.id || reply.assignment.project != request.project {
+                    return Err(client::invalid_reply(
+                        PROJECT_TRANSFER_METHOD,
+                        "it does not match the request",
+                    ));
+                }
+                Ok(reply)
+            });
             Message::Project(ProjectMsg::Assign(AssignMsg::TransferSettled(
                 dialog_epoch,
                 project,
