@@ -141,6 +141,39 @@ pub(crate) fn recover_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()
     Ok(())
 }
 
+pub(crate) fn record_branch_checkpoint_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    binding: &str,
+    tip: &str,
+    registration: i64,
+    confirmed: bool,
+    now: i64,
+) -> Result<bool> {
+    let saved: Option<String> = db!(tx.query_row(
+        "SELECT json_extract(counters,'$.branch_checkpoint.binding') FROM tasks WHERE id=?1",
+        [&task],
+        |row| row.get(0)
+    ));
+    if saved.as_deref() == Some(binding) {
+        if confirmed {
+            db!(tx.execute(
+                "UPDATE tasks SET counters=json_set(counters,'$.branch_checkpoint.confirmed',1)
+                        WHERE id=?1 AND json_extract(counters,'$.branch_checkpoint.confirmed')=0",
+                [&task]
+            ));
+        }
+        return Ok(true);
+    }
+    if confirmed {
+        return Ok(false);
+    }
+    db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.branch_checkpoint',
+                json_object('binding',?2,'tip',?3,'since',?4,'confirmed',0,'registration',?5)) WHERE id=?1",
+                params![task,binding,tip,now,registration]));
+    Ok(true)
+}
+
 pub(crate) fn reset_task_aux_restarts_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
     db!(tx.execute(
         "UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',0) WHERE id=?1",

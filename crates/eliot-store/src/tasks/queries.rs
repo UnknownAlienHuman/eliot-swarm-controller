@@ -140,6 +140,123 @@ pub(crate) fn require_registered_task_project(conn: &Connection, project_id: &st
     Ok(())
 }
 
+impl Store {
+    /// Snapshot pending work without treating held waits or unresolved external
+    /// effects as controller stalls.
+    pub fn pending_controller_work(&self, now: i64) -> Result<Vec<crate::PendingControllerWork>> {
+        self.ensure_committed_reads()?;
+        let task_done = format!(
+            "SELECT 'task_result' AS controller, 'task.done' AS code,
+                    json_extract(e.data,'$.scope.op_id') AS item,
+                    'Task ' || t.id || ' awaits result dispatch. ' ||
+                      COALESCE(json_extract(t.counters,'$.done_wait.detail'),'No observation recorded.') AS message,
+                    e.ts AS since_ms
+               {pending_done} {dispatchable}",
+            pending_done = PENDING_TASK_DONE,
+            dispatchable = TASK_DONE_DISPATCHABLE,
+        );
+        let mut statement = self
+            .connection
+            .prepare(
+                &format!(
+                    "SELECT controller, code, item, message, since_ms FROM (
+                     SELECT CASE WHEN verb LIKE 'task.%' THEN 'task_controller'
+                                 WHEN verb LIKE 'mail.%' THEN 'mail'
+                                 WHEN verb LIKE '%launch%' THEN 'launch'
+                                 WHEN verb LIKE '%provider%' OR verb LIKE '%switch%' THEN 'provider_switch'
+                                 ELSE 'command_dispatch' END AS controller,
+                       verb AS code, id AS item,
+                       verb || ' command ' || id || ' awaits dispatch' AS message,
+                       updated_at AS since_ms
+                     FROM commands WHERE state='accepted' OR (state='queued' AND NOT EXISTS (
+                       SELECT 1 FROM agents a WHERE a.id=commands.target AND a.state IN ('busy','waiting')))
+                     UNION ALL {task_done}
+                     UNION ALL
+                     SELECT 'task_controller','task.claim',t.id,'Ready Task has no claim decision',t.updated_at
+                     FROM tasks t WHERE t.status='ready' AND t.mode='direct' AND t.gate_wait IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM task_admissions a WHERE a.task_id=t.id
+                           AND a.method='task.claim' AND json_extract(a.receipt,'$.task.rev')=t.rev
+                           AND json_array_length(a.receipt,'$.claim_blockers')>0)
+                     UNION ALL
+                     SELECT 'provider_switch','provider.probe',scope,'Provider retry probe is overdue',
+                            MAX(updated_at,COALESCE(retry_after,next_probe_at))
+                     FROM provider_holds WHERE state='held' AND COALESCE(retry_after,next_probe_at)<=?1
+                       AND probe_profile IS NOT NULL AND probe_outcome_unknown=0
+                     UNION ALL
+                     SELECT 'runtime', 'runtime.intent.' || kind, op_id,
+                       kind || ' intent for task ' || task_id || ' awaits completion', updated_at
+                     FROM task_runtime_intents WHERE state IN ('planned','sending') AND kind<>'revision_changed'
+                     UNION ALL
+                     SELECT 'integration', 'integration.' || s.kind, s.id,
+                       s.kind || ' for task ' || s.task_id || ' awaits completion', s.updated_at
+                     FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+                     WHERE s.state IN ('planned','sending')
+                       AND s.outcome IS NOT 'gate_wait' AND t.gate_wait IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM check_runs r WHERE r.task_id=s.task_id AND r.status='running')
+                     UNION ALL
+                     SELECT 'launch', 'launch.enqueue', q.id,
+                       'queued launch ' || q.id || ' awaits launch controller', w.created_at
+                     FROM launch_intents q JOIN writes w ON w.id=q.id
+                     WHERE w.method IN ('launch.enqueue','command.submit.launch')
+                       AND json_extract(w.result,'$.state')='queued' AND json_extract(w.result,'$.reason') IS NULL
+                     UNION ALL
+                     SELECT 'agent_wake','wake.delivery',id,'Wake awaits delivery to Agent ' || agent,
+                         MAX(created_at,delivery_next_at) FROM agent_wakes
+                       WHERE state IN ('satisfied','delivery_pending') AND delivery_next_at<=?1
+                     UNION ALL
+                     SELECT 'task_exports','export.pending',p.task_id || '/' || p.rev,
+                       'Task definition export is pending',t.updated_at
+                     FROM export_pending p JOIN tasks t ON t.id=p.task_id
+                     WHERE p.exported_oid IS NULL AND p.blocked_reason IS NULL
+                     UNION ALL
+                     SELECT 'trigger_scheduler','trigger.pending',c.pending_id,
+                       'Trigger ' || c.trigger_id || ' awaits admission',e.ts
+                     FROM trigger_checkpoints c JOIN events e ON e.seq=c.pending_event_seq
+                     WHERE c.enabled=1 AND c.retired=0 AND c.pending_id IS NOT NULL
+                     UNION ALL
+                     SELECT 'task_publication','branch.pending',id,'Task ' || id || ' awaits origin branch readback',
+                       json_extract(counters,'$.branch_checkpoint.since') FROM tasks
+                       WHERE status IN ('running','checking','queued','review') AND json_extract(counters,'$.branch_checkpoint.confirmed')=0
+                     UNION ALL
+                     SELECT 'checks','check.unsettled',r.id,'Check ' || r.check_id || ' has no active worker receipt',r.started_at
+                     FROM check_runs r WHERE r.status='running' AND r.check_id<>'secret_scan' AND r.ci_receipt IS NULL
+                       AND (json_extract(r.local_receipt,'$.process') IS NULL OR json_extract(r.local_receipt,'$.completed') IS NOT NULL)
+                     UNION ALL
+                     SELECT 'checks','check.queued',r.id,'Task ' || t.id || ' awaits check ' || r.check_id,t.updated_at
+                     FROM check_runs r JOIN tasks t ON t.id=r.task_id
+                     WHERE r.status='queued' AND t.status IN ('checking','integrating') AND r.rev=t.rev AND r.gen=t.gen
+                       AND NOT EXISTS (SELECT 1 FROM check_runs busy WHERE busy.task_id=t.id AND busy.status='running')
+                     UNION ALL
+                     SELECT 'mail', 'mail.delivery', CAST(m.id AS TEXT),
+                       'mail delivery to Agent ' || m.recipient || ' awaits presentation', m.admitted_at
+                     FROM messages m JOIN agents a ON a.id=m.recipient WHERE a.state='idle' AND a.archived=0
+                       AND a.observe_only=0 AND m.inline_wake_retries<2 AND m.presented_at IS NULL AND m.read_at IS NULL
+                       AND m.presentation_command IS NULL AND m.wake=1
+                 ) WHERE since_ms <= ?1 - 180000 ORDER BY controller, since_ms, item"
+                ),
+            )
+            .map_err(sql_error!())?;
+        let mut rows = statement.query([now]).map_err(sql_error!())?;
+        let mut result: Vec<crate::PendingControllerWork> = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let entry = crate::PendingControllerWork {
+                controller: row.get(0).map_err(sql_error!())?,
+                code: row.get(1).map_err(sql_error!())?,
+                item: row.get(2).map_err(sql_error!())?,
+                message: row.get(3).map_err(sql_error!())?,
+                since_ms: row.get(4).map_err(sql_error!())?,
+            };
+            if result
+                .last()
+                .is_none_or(|previous| previous.controller != entry.controller)
+            {
+                result.push(entry);
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// Read just the current revision's selector inside claim and gate checks.
 pub(crate) fn task_class_on(conn: &Connection, task: &str) -> Result<core::api::TaskClass> {
     let class: Option<String> = db!(conn.query_row(

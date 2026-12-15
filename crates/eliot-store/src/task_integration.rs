@@ -542,8 +542,11 @@ impl Store {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let current = match state.status {
-                TaskStatus::Running | TaskStatus::Checking => state.current_attempt.as_ref()
-                    .is_some_and(|a| a.role == core::AttemptRole::Executor && scope.validate_for(a).is_ok()),
+                TaskStatus::Running | TaskStatus::Checking => {
+                    state.current_attempt.as_ref().is_some_and(|a| {
+                        a.role == core::AttemptRole::Executor && scope.validate_for(a).is_ok()
+                    })
+                }
                 TaskStatus::Queued => {
                     let candidate = current_candidate(tx, &scope.task)?;
                     candidate.author == *scope && candidate.commit == tip
@@ -554,28 +557,26 @@ impl Store {
                 return Ok(false);
             }
             let workspace = crate::check_runs::task_scope_workspace_on(tx, scope)?;
-            if !core::api::is_git_oid(tip) || workspace.repo_common_dir != target.common_dir
-                || workspace.requested_branch != scope.workspace_branch(core::AttemptRole::Executor) {
+            if !core::api::is_git_oid(tip)
+                || workspace.repo_common_dir != target.common_dir
+                || workspace.requested_branch != scope.workspace_branch(core::AttemptRole::Executor)
+            {
                 return Err(stale("Task backup requires its own registered branch"));
             }
-            let task = task_summary(tx,&scope.task)?;
-            verify_publication_target(tx,&task.project_id,target)?;
-            let binding = core::task_revision_digest(encode_json(&(scope.execution_scope(),scope.rev,tip,target))?.as_bytes());
-            let saved: Option<String> = db!(tx.query_row(
-                "SELECT json_extract(counters,'$.branch_checkpoint.binding') FROM tasks WHERE id=?1",
-                [&scope.task],|row| row.get(0)));
-            if saved.as_deref() == Some(binding.as_str()) {
-                if confirmed {
-                    db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.branch_checkpoint.confirmed',1)
-                        WHERE id=?1 AND json_extract(counters,'$.branch_checkpoint.confirmed')=0",[&scope.task]));
-                }
-                return Ok(true);
-            }
-            if confirmed { return Ok(false); }
-            db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.branch_checkpoint',
-                json_object('binding',?2,'tip',?3,'since',?4,'confirmed',0,'registration',?5)) WHERE id=?1",
-                params![scope.task,binding,tip,now,target.registration_revision]));
-            Ok(true)
+            let task = task_summary(tx, &scope.task)?;
+            verify_publication_target(tx, &task.project_id, target)?;
+            let binding = core::task_revision_digest(
+                encode_json(&(scope.execution_scope(), scope.rev, tip, target))?.as_bytes(),
+            );
+            crate::tasks::record_branch_checkpoint_tx(
+                tx,
+                &scope.task,
+                &binding,
+                tip,
+                target.registration_revision,
+                confirmed,
+                now,
+            )
         })
     }
 

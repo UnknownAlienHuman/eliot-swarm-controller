@@ -35,7 +35,7 @@
 
 ## 6. Интегратор: ветки, squash, merge, чистка
 
-Для зарегистрированного origin интегратор каждые 30 секунд сверяет ветки активных локальных исполнителей и повторяет сверку при проверке результата. После проверки scope и сканирования секретов он фиксирует намерение в `tasks.counters.branch_checkpoint`, отправляет точный SHA в `refs/heads/swarm/<task>-g<gen>` только fast-forward и читает ref с origin. При потере ответа следующая попытка начинает с чтения ref. Подтверждение ветки не открывает Gate на main. Источники — `crates/eliot-daemon/src/router/task_publication.rs:188` и `crates/eliot-store/src/task_integration.rs:531`. Проверка по коду, без запуска интегратора.
+Для зарегистрированного origin интегратор каждые 30 секунд сверяет ветки активных локальных исполнителей и повторяет сверку при проверке результата. После проверки scope и сканирования секретов он фиксирует намерение в `tasks.counters.branch_checkpoint`, отправляет точный SHA в `refs/heads/swarm/<task>-g<gen>` только fast-forward и читает ref с origin. При потере ответа следующая попытка начинает с чтения ref. Подтверждение ветки не открывает Gate на main. Источники — [task_publication](../../../crates/eliot-daemon/src/router/task_publication.rs#L188) и [task_integration](../../../crates/eliot-store/src/task_integration.rs#L531). Проверка по коду, без запуска интегратора.
 
 ### Устройство
 
