@@ -319,6 +319,8 @@ impl Router {
         let mut resources = JoinSet::<(String, Result<()>)>::new();
         let mut resource_running: HashSet<String> = HashSet::new();
         let mut resource_retry: HashMap<String, Instant> = HashMap::new();
+        let mut readback = tokio::time::interval(RESOURCE_SCOPED_RETRY);
+        readback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut progress = self.progress_receiver();
         let mut dispatches: HashMap<Id, (String, TaskDispatch)> = HashMap::new();
         loop {
@@ -438,6 +440,19 @@ impl Router {
             };
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
+                // A detached writer can exit without a Store event. Reopen
+                // only result observations, never an uncertain native send.
+                _ = readback.tick(), if !queue.suppressed.is_empty() => {
+                    queue.suppressed.retain(|task, rows| {
+                        let before = rows.len();
+                        rows.retain(|(kind, _), _| *kind != "result");
+                        if rows.len() < before {
+                            queue.changed_waits.insert(task.clone());
+                            queue.ready.insert(task.clone());
+                        }
+                        !rows.is_empty()
+                    });
+                }
                 () = deadline, if next.is_some() => {
                     for common in &resource_wakes.git {
                         let slot = format!("{RESOURCE_GIT_PREFIX}{common}");

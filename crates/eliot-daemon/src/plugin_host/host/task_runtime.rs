@@ -1592,13 +1592,7 @@ impl PluginHost {
         if !super::runtime_platform::is_retained_runtime(&identity) {
             return Ok(None);
         }
-        #[cfg(windows)]
-        let (stream, process) = bootstrap.attach(&identity, false).await?;
-        #[cfg(target_os = "linux")]
-        let stream = super::runtime_platform::attach(&bootstrap, &identity, false).await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let connection = super::PluginConnection::new(reader, writer);
-        let value = super::read_runtime_start(&connection.client(), &binding).await?;
+        let (command, connection, value) = super::reconnect_runtime(&bootstrap, &identity).await?;
         let session = task_session_readback(&value, harness)?;
         let journal = open_runtime_journal(&self.state.data_root, binding, false)
             .await?
@@ -1616,11 +1610,6 @@ impl PluginHost {
         })?;
         let instance_dir = self.canonical_plugin_instance_dir(std::path::Path::new(instance))?;
         let credential = bootstrap.source_credential();
-        #[cfg(windows)]
-        let command = crate::platform::OwnedChild::detached_runtime(process, bootstrap.job_name);
-        #[cfg(target_os = "linux")]
-        let command =
-            crate::platform::OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name)?;
         let command = self
             .state
             .agent_custodies

@@ -149,6 +149,10 @@ pub(crate) async fn run_daemon(
         Some(DaemonAction::RunScheduledDaemon) => {
             super::autostart::run_scheduled_daemon(&data_dir).await
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        Some(DaemonAction::RunStandaloneSupervisor { instance }) => {
+            super::autostart::run_standalone_supervisor(&data_dir, &instance).await
+        }
         #[cfg(target_os = "linux")]
         None if args.container_supervisor => {
             let bridge = mcp::AgentMcpBridge::bind(data_dir.clone())

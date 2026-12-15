@@ -244,8 +244,11 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                 }
                 if let Some(child) = daemon.as_mut() {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
+                        Ok(Some(status)) => {
                             daemon = None;
+                            if !status.success() && !owner_stop_pending && signal_stop_at.is_none() {
+                                let _ = record_restart_failure(&root, ulid::Ulid::generate(), RestartManager::UnexpectedExit);
+                            }
                             let candidate_exit = matches!(
                                 handoff.as_ref().map(|plan| plan.phase),
                                 Some(UpdatePhase::Candidate(_))

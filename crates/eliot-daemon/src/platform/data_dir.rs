@@ -1164,17 +1164,23 @@ impl DaemonRestartBudget {
 pub enum RestartManager {
     Systemd,
     WindowsTaskScheduler,
+    StandaloneSupervisor,
+    UnexpectedExit,
     ContainerSupervisor,
 }
 
 impl RestartManager {
     pub fn reason(self) -> &'static str {
         match self {
+            Self::UnexpectedExit => "The supervisor observed an unexpected daemon process exit.",
             Self::Systemd => {
                 "The user systemd manager rejected the Swarm daemon start (start-limit-hit)."
             }
             Self::WindowsTaskScheduler => {
                 "The Windows scheduled action exhausted its Swarm daemon starts."
+            }
+            Self::StandaloneSupervisor => {
+                "The standalone supervisor exhausted its Swarm daemon starts."
             }
             Self::ContainerSupervisor => {
                 "The container supervisor exhausted its Swarm daemon starts."
@@ -1189,6 +1195,10 @@ impl RestartManager {
             }
             Self::WindowsTaskScheduler => {
                 "Review the daemon log and the Swarm task in Task Scheduler, correct the failure, then run the task again."
+            }
+            Self::UnexpectedExit => "Swarm will restart the daemon and reconcile retained work.",
+            Self::StandaloneSupervisor => {
+                "Review the daemon log, correct the failure, then start Swarm again."
             }
             Self::ContainerSupervisor => {
                 "Review the container logs, correct the failure, then start the container."

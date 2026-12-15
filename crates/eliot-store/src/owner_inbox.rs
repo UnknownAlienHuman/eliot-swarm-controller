@@ -240,6 +240,7 @@ pub(crate) fn project_item(
             || subject.starts_with("scratch:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
+            || subject.starts_with("controller-stall:")
             || subject.starts_with("disk-reserve:")
             || subject.starts_with("git-integration:")
             || subject.starts_with("git:retention:")
@@ -642,7 +643,7 @@ fn project_supervisor_waits(
                 OR thread GLOB 'scratch:*'
                 OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
-                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
+                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'controller-stall:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*' OR thread GLOB 'git:retention:*'
                 -- An older daemon can finish cleanup without closing this Envelope.
                 OR (thread GLOB 'git-integration:*' AND EXISTS (
@@ -727,6 +728,7 @@ fn project_supervisor_waits(
                 "daemon-restart" | "daemon-panic" | "store-writer" | "scratch",
                 id,
             ] if ulid::Ulid::from_string(id).is_ok() => (true, Vec::new()),
+            ["controller-stall", name] if !name.is_empty() => (false, Vec::new()),
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
             ["update-stop", id] if !id.is_empty() => {
                 let restored = db

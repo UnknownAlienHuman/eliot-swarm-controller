@@ -17,6 +17,55 @@ struct AdoptableAgent {
     command_guard_policy: CommandGuardPolicy,
 }
 
+/// The old peer may still be retiring when its replacement arrives.
+/// Retry only the authenticated, read-only probe, never a native command.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) async fn reconnect_runtime(
+    bootstrap: &Bootstrap,
+    identity: &ProcessIdentity,
+) -> Result<(OwnedChild, PluginConnection, Value)> {
+    let until = Instant::now() + RPC_DEADLINE;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let probe = async {
+            #[cfg(windows)]
+            let (stream, process) = bootstrap.attach(identity, false).await?;
+            #[cfg(target_os = "linux")]
+            let stream = runtime_platform::attach(bootstrap, identity, false).await?;
+            let (reader, writer) = tokio::io::split(stream);
+            let connection = PluginConnection::new(reader, writer);
+            let value = read_runtime_start(&connection.client(), &bootstrap.binding).await?;
+            #[cfg(windows)]
+            let child = OwnedChild::detached_runtime(process, bootstrap.job_name.clone());
+            #[cfg(target_os = "linux")]
+            let child = OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name.clone())?;
+            Ok::<_, Error>((child, connection, value))
+        };
+        match timeout_at(until, probe).await {
+            Ok(Err(error))
+                if matches!(
+                    error.code,
+                    ErrorCode::PlatformIo
+                        | ErrorCode::Timeout
+                        | ErrorCode::TransportClosed
+                        | ErrorCode::Busy
+                        | ErrorCode::Unknown
+                ) && Instant::now() + delay < until =>
+            {
+                sleep_until(Instant::now() + delay).await;
+                delay = (delay * 2).min(RPC_GRACE);
+            }
+            Ok(result) => return result,
+            Err(_) => {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "Runtime reattachment timed out",
+                ));
+            }
+        }
+    }
+}
+
 pub(super) async fn open_runtime_journal(
     data_root: &Path,
     binding: eliot_plugin::peer::journal::Binding,
@@ -481,13 +530,7 @@ impl PluginHost {
         if !runtime_platform::is_retained_runtime(&identity) {
             return Err(missing());
         }
-        #[cfg(windows)]
-        let (stream, process) = bootstrap.attach(&identity, false).await?;
-        #[cfg(target_os = "linux")]
-        let stream = runtime_platform::attach(&bootstrap, &identity, false).await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let connection = PluginConnection::new(reader, writer);
-        let readback = read_runtime_start(&connection.client(), &binding).await?;
+        let (child, connection, readback) = reconnect_runtime(&bootstrap, &identity).await?;
         let native_ref = readback["native_ref"]
             .as_str()
             .unwrap_or_default()
@@ -540,10 +583,6 @@ impl PluginHost {
             ],
         );
         let command_guard_policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
-        #[cfg(windows)]
-        let child = OwnedChild::detached_runtime(process, bootstrap.job_name);
-        #[cfg(target_os = "linux")]
-        let child = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
         Ok(AdoptableAgent {
             agent: agent.clone(),
             start,

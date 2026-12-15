@@ -25,6 +25,8 @@ pub(super) const WORKER_NAMES: &[&str] = &[
     Router::TASK_CONTROLLER,
     Router::TASK_PUBLICATION,
     "provider_switch",
+    "controller_stalls",
+    "task_checkpoints",
 ];
 
 #[derive(Clone)]

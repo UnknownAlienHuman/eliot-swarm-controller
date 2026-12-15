@@ -1844,6 +1844,20 @@ impl Router {
                 else {
                     return Ok(());
                 };
+                // Also cover a short turn that committed between inventory
+                // ticks. A remote outage must not cancel a running check.
+                if !matches!(&work.step, TaskCheckStep::Run(run) if run.running)
+                    && let Err(error) = self
+                        .checkpoint_commit(scope, &input, tree, commit, shutdown.clone())
+                        .await
+                {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "task.branch_checkpoint_failed",
+                        &[("task", task_id)],
+                        Some(&error),
+                    );
+                }
                 (input, base, tree, commit, Some(scan))
             }
             TaskResult::NoChange {

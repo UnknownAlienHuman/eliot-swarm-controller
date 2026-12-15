@@ -1,17 +1,7 @@
 use super::super::support::{Failure, print_value};
 use super::{canonical_data_dir, canonical_path, io_failure};
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-#[expect(
-    clippy::disallowed_types,
-    reason = "The scheduled action owns its supervised daemon process."
-)]
-use tokio::process::Command;
-use tokio::time::sleep;
-use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
-
 mod scheduler;
 
 pub(crate) async fn install(
@@ -23,114 +13,6 @@ pub(crate) async fn install(
     let result = scheduler::run(root, Some((executable, arguments)), dry_run).await?;
     report_result(&result, json_output);
     Ok(0)
-}
-
-pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, Failure> {
-    use eliot_daemon::crash::{
-        DAEMON_RESTART_LIMIT, DaemonRestartBudget, RestartManager, record_restart_failure,
-    };
-
-    let data = eliot_client::DataDir::open_existing(data_dir)
-        .map_err(|_| Failure::new(1, "scheduled daemon data directory is unavailable"))?;
-    let root = data.path().to_path_buf();
-
-    let executable = std::env::current_exe()
-        .map_err(|_| Failure::new(1, "scheduled daemon executable is unavailable"))?;
-    if !executable.is_file() {
-        return Err(Failure::new(
-            1,
-            "scheduled daemon executable is unavailable",
-        ));
-    }
-
-    let owner_stop_before = owner_stop_stamp(&root)?;
-    let mut budget = DaemonRestartBudget::default();
-    loop {
-        if owner_stop_changed(&root, owner_stop_before)? || another_daemon_owns_root(&root)? {
-            return Ok(0);
-        }
-        budget.record_start();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "The Windows scheduled action supervises the exact installed Swarm executable."
-        )]
-        #[expect(
-            clippy::disallowed_types,
-            reason = "The Windows scheduled action owns this foreground daemon child."
-        )]
-        let mut command = Command::new(&executable);
-        // Task Scheduler can place this supervisor in a Job. The daemon's
-        // pre-Store membership check refuses a child that cannot break away.
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
-        let child = command
-            .arg("--data-dir")
-            .arg(&root)
-            .args(["daemon", "--foreground"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn();
-
-        if let Ok(mut child) = child {
-            let status = child.wait().await.map_err(|_| {
-                Failure::new(
-                    1,
-                    "scheduled daemon child outcome is unknown; automatic retry stopped",
-                )
-            })?;
-            if status.success() {
-                return Ok(0);
-            }
-        }
-
-        if owner_stop_changed(&root, owner_stop_before)? || another_daemon_owns_root(&root)? {
-            return Ok(0);
-        }
-        if budget.exhausted() {
-            record_restart_failure(
-                &root,
-                ulid::Ulid::generate(),
-                RestartManager::WindowsTaskScheduler,
-            )
-            .map_err(|_| Failure::new(1, "could not persist daemon restart exhaustion evidence"))?;
-            return Err(Failure::new(
-                1,
-                "Windows scheduled daemon restart limit reached; see swarm status for recovery",
-            ));
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "The scheduled action waits for the shared daemon restart interval."
-        )]
-        sleep(DAEMON_RESTART_LIMIT.retry_delay()).await;
-    }
-}
-
-fn another_daemon_owns_root(root: &Path) -> Result<bool, Failure> {
-    let info = eliot_client::daemon_info(root)
-        .map_err(|_| Failure::new(1, "could not verify scheduled daemon ownership"))?;
-    let Some(info) = info else {
-        return Ok(false);
-    };
-    eliot_client::daemon_alive(&info)
-        .map_err(|_| Failure::new(1, "could not verify scheduled daemon ownership"))
-}
-
-fn owner_stop_stamp(root: &Path) -> Result<Option<SystemTime>, Failure> {
-    match fs::metadata(root.join(eliot_client::data_dir::OWNER_STOP_FILE)) {
-        Ok(metadata) => metadata
-            .modified()
-            .map(Some)
-            .map_err(|_| Failure::new(1, "could not inspect owner stop evidence")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Failure::new(1, "could not inspect owner stop evidence")),
-    }
-}
-
-fn owner_stop_changed(root: &Path, before: Option<SystemTime>) -> Result<bool, Failure> {
-    let after = owner_stop_stamp(root)?;
-    Ok(after.is_some() && after != before)
 }
 
 pub(crate) async fn uninstall(

@@ -1,8 +1,10 @@
 //! The local execution and receipt path shared by both Task check phases.
 
 use super::{Router, now_ms};
+use crate::common::{scoped_mac, secure_eq};
 use crate::git_actions::task_publication::{self, PublicationGit};
 use crate::git_integration::{boot_id, sender_closed};
+use crate::platform::data_dir::{read_private_bytes, replace_private_file};
 use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
     CheckProcessLease, CheckProcessOwner, ProcessCapture, ProcessFailure, ProcessLease,
@@ -10,7 +12,6 @@ use crate::scripts::process::{
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
-#[cfg(any(windows, target_os = "linux"))]
 use eliot_plugin::sync::LockExt;
 use eliot_store::{Store, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
@@ -164,112 +165,23 @@ impl Router {
             if let Some(cargo) = &cargo {
                 cargo.prepare().await?;
             }
-            let checkout = PublicationGit::prepare_check_checkout(
-                root,
-                &receipt.job_id,
-                (input.checkout, input.common_dir),
-                input.base,
-                input.tree,
-                input.commit,
-                shutdown.clone(),
-            )
-            .await?;
-            let (program, args) = run.command.argv.split_first().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "The frozen check command has no executable",
-                )
-            })?;
-            let mut command = environment.command(program);
-            command.args(args).current_dir(checkout.check_worktree()?);
-            let (cancel, cancellation) = watch::channel(*shutdown.borrow());
-            let (stall_tx, mut stall_rx) = tokio::sync::mpsc::channel(1);
-            let execution = run_check_process(
-                command,
-                Vec::new(),
-                policy.clone(),
-                cancellation,
-                Some(self.check_process_lease(CheckProcessOwner::Policy(Arc::new(run.clone())))),
-                Some(stall_tx),
-            );
-            let monitor = self
-                .watch_check_authority(shutdown.clone(), |store| store.task_check_is_current(run));
-            tokio::pin!(execution);
-            tokio::pin!(monitor);
-            let result = loop {
-                tokio::select! {
-                    result = &mut execution => break result,
-                    () = &mut monitor => {
-                        cancel.send_replace(true);
-                        break execution.await;
-                    }
-                    stalled = stall_rx.recv() => {
-                        if let Some(evidence) = stalled {
-                            let id = run.id.clone();
-                            let check_id = run.check_id.clone();
-                            let _ = self
-                                .inner
-                                .store
-                                .record_task_check_stall(
-                                    &id,
-                                    &check_id,
-                                    evidence.quiet_ms,
-                                    evidence.cpu_time_ns,
-                                    evidence.read_bytes,
-                                    evidence.written_bytes,
-                                    evidence.output_bytes,
-                                )
-                                .await;
-                        }
-                    }
-                }
+            let request = CheckRequest {
+                root: root.clone(),
+                run: run.clone(),
+                initial: matches!(phase, CheckPhase::Initial(_)),
+                checkout: input.checkout.to_owned(),
+                common_dir: input.common_dir.to_owned(),
+                base: input.base.to_owned(),
+                tree: input.tree.to_owned(),
+                commit: input.commit.to_owned(),
+                target: cargo.as_ref().map(|target| target.path.clone()),
+                environment_digest,
+                key: self.check_result_key(run, &receipt),
+                redactions: self.inner.secrets.lock_recover().iter().cloned().collect(),
             };
-            let _ = self.inner.store.clear_task_check_stall(&run.id).await;
-            let capture = match result {
-                ProcessOutcome::Completed(capture)
-                | ProcessOutcome::Failed {
-                    reason: ProcessFailure::Exit,
-                    capture: Some(capture),
-                } if capture.custody_proven() => capture,
-                ProcessOutcome::Completed(_)
-                | ProcessOutcome::Unknown {
-                    quiescent: false, ..
-                } => return Ok(None),
-                ProcessOutcome::ProgramUnrunnable(error)
-                    if matches!(phase, CheckPhase::Initial(_)) =>
-                {
-                    return Ok(Some(TaskCheckOutcome::Rejected(format!(
-                        "Required check {} cannot start. {}",
-                        run.check_id,
-                        policy.redact_bounded(&error.message, 4096),
-                    ))));
-                }
-                ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
-                    return Ok(Some(TaskCheckOutcome::Error(
-                        policy.redact_bounded(&error.message, 4096),
-                    )));
-                }
-                ProcessOutcome::Failed {
-                    reason: ProcessFailure::Cancelled,
-                    ..
-                } if *shutdown.borrow() => return Ok(None),
-                ProcessOutcome::Unknown { reason, .. } => {
-                    return Ok(Some(TaskCheckOutcome::Error(format!(
-                        "Check outcome unavailable: {}",
-                        reason.stable_code()
-                    ))));
-                }
-                ProcessOutcome::Failed { reason, .. } => {
-                    return Ok(Some(TaskCheckOutcome::Error(format!(
-                        "Check execution ended: {reason:?}"
-                    ))));
-                }
-            };
-            checkout
-                .verify_check_checkout(input.base, input.tree, input.commit)
-                .await?;
-            let result = retain_check_output(root, &receipt, run, capture, &policy)?;
-            Ok(Some(result))
+            self.launch_check_worker(run, &request, shutdown).await?;
+            // Initial and recovered workers share the same observation path.
+            Ok(None)
         }
         .await;
         match outcome {
@@ -448,6 +360,51 @@ impl Router {
                     .await;
             }
             let permit = cargo.map(|target| target.permit.clone());
+            let job = check_directory(&self.inner.data_root, &receipt.job_id)?;
+            let mut stopping = self.operation_cancellation_receiver();
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut stall_reported = false;
+            while !policy_worker_closed(&receipt, &job)? {
+                if job.is_dir()
+                    && (self.is_force_requested()
+                        || !self
+                            .inner
+                            .store
+                            .read(|store| store.task_check_is_current(run))?)
+                {
+                    replace_private_file(&job, "cancel", b"stop")?;
+                }
+                if !stall_reported
+                    && let Ok(raw) = read_private_bytes(&job.join("stall"), 1024)
+                    && let Ok(evidence) =
+                        serde_json::from_slice::<crate::daemon_process::CheckStallEvidence>(&raw)
+                {
+                    self.inner
+                        .store
+                        .record_task_check_stall(
+                            &run.id,
+                            &run.check_id,
+                            evidence.quiet_ms,
+                            evidence.cpu_time_ns,
+                            evidence.read_bytes,
+                            evidence.written_bytes,
+                            evidence.output_bytes,
+                        )
+                        .await?;
+                    stall_reported = true;
+                }
+                tokio::select! {
+                    _ = stopping.wait_for(|stop| *stop) => {
+                        if self.is_force_requested() && job.is_dir() {
+                            replace_private_file(&job, "cancel", b"stop")?;
+                        }
+                        return Ok(None);
+                    },
+                    _ = interval.tick() => {}
+                }
+            }
+            self.inner.store.clear_task_check_stall(&run.id).await?;
+            let result = read_worker_result(&job, &self.check_result_key(run, &receipt))?;
             if matches!(self.check_writer_stopped(&receipt, permit).await, Ok(true)) {
                 let settled = {
                     let mut store = self.inner.store.admission().await;
@@ -457,7 +414,8 @@ impl Router {
                         let outcome = if let Some(outcome) = current.completed.clone() {
                             outcome
                         } else {
-                            let outcome = TaskCheckOutcome::interrupted_without_receipt();
+                            let outcome = result
+                                .unwrap_or_else(TaskCheckOutcome::interrupted_without_receipt);
                             store.record_local_check_outcome(run, outcome.clone(), now_ms())?;
                             outcome
                         };
@@ -720,4 +678,303 @@ fn cargo_tests_passed(stdout: &str) -> Option<NonZeroU64> {
         let (passed, _) = counts.split_once(" passed; 0 failed;")?;
         passed.parse().ok()
     })
+}
+
+/// The worker owns all output pipes and process handles. The daemon alone
+/// writes Store. Bootstrap material travels once over private stdin.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckRequest {
+    root: PathBuf,
+    run: TaskCheckRun,
+    initial: bool,
+    checkout: String,
+    common_dir: String,
+    base: String,
+    tree: String,
+    commit: String,
+    target: Option<PathBuf>,
+    environment_digest: String,
+    key: String,
+    redactions: Vec<String>,
+}
+
+fn check_directory(root: &std::path::Path, id: &str) -> Result<PathBuf> {
+    if !ulid::Ulid::from_string(id).is_ok_and(|parsed| parsed.to_string() == id) {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid CheckRun job",
+        ));
+    }
+    Ok(root.join("git-fetch").join(id))
+}
+
+fn check_io(error: std::io::Error) -> Error {
+    Error::new(ErrorCode::PlatformIo, format!("Check worker I/O: {error}"))
+}
+
+fn invalid_result() -> Error {
+    Error::new(ErrorCode::SourceIntegrity, "Invalid check worker receipt")
+}
+
+impl Router {
+    fn check_result_key(&self, run: &TaskCheckRun, receipt: &TaskCheckReceipt) -> String {
+        scoped_mac(
+            &self.inner.owner_token,
+            b"eliot.check-worker.v1\n",
+            format!("{}\0{}\0{}", run.id, run.subject_key, receipt.job_id).as_bytes(),
+        )
+    }
+
+    async fn launch_check_worker(
+        &self,
+        run: &TaskCheckRun,
+        request: &CheckRequest,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let bytes = serde_json::to_vec(request).map_err(|_| invalid_result())?;
+        if bytes.len() > MAX_BOOTSTRAP {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Check worker bootstrap is too large",
+            ));
+        }
+        let mut command = crate::scripts::process::local_process_command(
+            std::env::current_exe().map_err(check_io)?,
+        )?;
+        command
+            .arg("--check-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+        #[cfg(windows)]
+        let (mut child, identity) =
+            crate::platform::windows::runtime::spawn_detached(command, &boot_id()?)
+                .map_err(crate::platform::custody::AgentSpawnError::into_error)?;
+        #[cfg(not(windows))]
+        let (mut child, identity) = {
+            #[cfg(unix)]
+            command.process_group(0);
+            let child = command.spawn().map_err(check_io)?;
+            #[cfg(target_os = "linux")]
+            let identity = {
+                let pid = child.id().ok_or_else(invalid_result)?;
+                let stat = eliot_client::platform::linux_process::read_linux_process_stat(pid)
+                    .map_err(check_io)?;
+                eliot_core::ProcessIdentity {
+                    pid,
+                    start_time: stat.start_ticks,
+                    host_boot_id: boot_id()?,
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let identity: eliot_core::ProcessIdentity = return Err(Error::new(
+                ErrorCode::PlatformUnsupported,
+                "Detached check custody is unsupported",
+            ));
+            (child, identity)
+        };
+        let mut stdin = child.stdin.take().ok_or_else(invalid_result)?;
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        store.arm_task_check(run, &identity)?;
+        drop(store);
+        // No instruction can run on partial input. After arming, even a
+        // broken pipe must go through the recorded birth's recovery path.
+        let _ = stdin.write_all(&bytes).await;
+        drop(stdin);
+        drop(admission);
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(())
+    }
+}
+
+fn policy_worker_closed(receipt: &TaskCheckReceipt, job: &std::path::Path) -> Result<bool> {
+    if !sender_closed(
+        &receipt.job_id,
+        &receipt.boot_id,
+        receipt.armed,
+        receipt.process.as_ref(),
+    )? {
+        return Ok(false);
+    }
+    // The Linux command owns a separate process group. After a worker
+    // crash that group's descendants may still be draining.
+    #[cfg(target_os = "linux")]
+    if job.join("check-group").try_exists().map_err(check_io)? {
+        let process: eliot_core::ProcessIdentity =
+            serde_json::from_slice(&read_private_bytes(&job.join("check-group"), 1024)?)
+                .map_err(|_| invalid_result())?;
+        return sender_closed(&receipt.job_id, &receipt.boot_id, true, Some(&process));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = job;
+    Ok(true)
+}
+
+const MAX_BOOTSTRAP: usize = 16 * 1024 * 1024;
+const RESULT_DOMAIN: &[u8] = b"eliot.check-result.v1\n";
+
+fn read_worker_result(job: &std::path::Path, key: &str) -> Result<Option<TaskCheckOutcome>> {
+    let path = job.join("result");
+    if !path.try_exists().map_err(check_io)? {
+        return Ok(None);
+    }
+    let raw = read_private_bytes(&path, 128 * 1024)?;
+    let (mac, body) = raw.split_at_checked(64).ok_or_else(invalid_result)?;
+    if !secure_eq(
+        std::str::from_utf8(mac).map_err(|_| invalid_result())?,
+        &scoped_mac(key, RESULT_DOMAIN, body),
+    ) {
+        return Err(invalid_result());
+    }
+    serde_json::from_slice(body)
+        .map(Some)
+        .map_err(|_| invalid_result())
+}
+
+pub async fn run_check_worker() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    tokio::io::stdin()
+        .take(MAX_BOOTSTRAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(check_io)?;
+    if bytes.len() > MAX_BOOTSTRAP {
+        return Err(invalid_result());
+    }
+    let input: CheckRequest = serde_json::from_slice(&bytes).map_err(|_| invalid_result())?;
+    let root = &input.root;
+    let run = &input.run;
+    let receipt = run.local_receipt.as_deref().ok_or_else(invalid_result)?;
+    let job = check_directory(root, &receipt.job_id)?;
+    #[cfg(windows)]
+    {
+        let name = crate::platform::custody::agent_custody_name("integration", &receipt.job_id, 1);
+        let custody = crate::platform::windows::Job::new_named_kill_on_close(&name)?;
+        custody.assign_current_process()?;
+        // The worker is a member. Closing the last handle would kill it
+        // before it flushes its result, so leave closure to process exit.
+        let _ = std::mem::ManuallyDrop::new(custody);
+    }
+    let policy = Arc::new(eliot_core::SecretPolicy::new(&input.redactions));
+    let (cancel, shutdown) = watch::channel(false);
+    let outcome: Result<Option<TaskCheckOutcome>> = async {
+        let mut environment = PublicationGit::check_process_environment(
+            root,
+            &receipt.job_id,
+            input.target.as_deref(),
+        )?;
+        environment.set(TASK_BASE_ENV, &input.base);
+        if environment.digest() != input.environment_digest {
+            return Err(invalid_result());
+        }
+        let checkout = PublicationGit::prepare_check_checkout(
+            root,
+            &receipt.job_id,
+            (&input.checkout, &input.common_dir),
+            &input.base,
+            &input.tree,
+            &input.commit,
+            shutdown.clone(),
+        )
+        .await?;
+        if job.join("cancel").try_exists().map_err(check_io)? {
+            return Ok(None);
+        }
+        let (program, args) = run.command.argv.split_first().ok_or_else(invalid_result)?;
+        let mut command = environment.command(program);
+        command.args(args).current_dir(checkout.check_worktree()?);
+        let (stall_tx, mut stall_rx) = tokio::sync::mpsc::channel(1);
+        let execution = run_check_process(
+            command,
+            Vec::new(),
+            policy.clone(),
+            shutdown.clone(),
+            Some(ProcessLease::DetachedCheck {
+                limit: run.output_limit,
+                #[cfg(target_os = "linux")]
+                child_record: job.clone(),
+            }),
+            Some(stall_tx),
+        );
+        tokio::pin!(execution);
+        let mut poll = tokio::time::interval(Duration::from_secs(1));
+        let result = loop {
+            tokio::select! {
+                result = &mut execution => break result,
+                _ = poll.tick() => {
+                    if job.join("cancel").exists() {
+                        cancel.send_replace(true);
+                        break execution.await;
+                    }
+                }
+                Some(evidence) = stall_rx.recv() => {
+                    if let Ok(bytes) = serde_json::to_vec(&evidence) {
+                        let _ = replace_private_file(&job, "stall", &bytes);
+                    }
+                }
+            }
+        };
+        let capture = match result {
+            ProcessOutcome::Completed(capture)
+            | ProcessOutcome::Failed {
+                reason: ProcessFailure::Exit,
+                capture: Some(capture),
+            } if capture.custody_proven() => capture,
+            ProcessOutcome::Completed(_)
+            | ProcessOutcome::Unknown {
+                quiescent: false, ..
+            } => return Ok(None),
+            ProcessOutcome::ProgramUnrunnable(error) if input.initial => {
+                return Ok(Some(TaskCheckOutcome::Rejected(format!(
+                    "Required check {} cannot start. {}",
+                    run.check_id,
+                    policy.redact_bounded(&error.message, 4096),
+                ))));
+            }
+            ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
+                return Ok(Some(TaskCheckOutcome::Error(
+                    policy.redact_bounded(&error.message, 4096),
+                )));
+            }
+            ProcessOutcome::Failed {
+                reason: ProcessFailure::Cancelled,
+                ..
+            } if *shutdown.borrow() => return Ok(None),
+            ProcessOutcome::Unknown { reason, .. } => {
+                return Ok(Some(TaskCheckOutcome::Error(format!(
+                    "Check outcome unavailable: {}",
+                    reason.stable_code()
+                ))));
+            }
+            ProcessOutcome::Failed { reason, .. } => {
+                return Ok(Some(TaskCheckOutcome::Error(format!(
+                    "Check execution ended: {reason:?}"
+                ))));
+            }
+        };
+        checkout
+            .verify_check_checkout(&input.base, &input.tree, &input.commit)
+            .await?;
+        let result = retain_check_output(root, receipt, run, capture, &policy)?;
+        Ok(Some(result))
+    }
+    .await;
+    let result = match outcome {
+        Ok(Some(result)) => result,
+        Ok(None) => return Ok(()),
+        Err(error) => TaskCheckOutcome::Error(policy.redact_bounded(&error.message, 4096)),
+    };
+    let body = serde_json::to_vec(&result).map_err(|_| invalid_result())?;
+    let mut signed = scoped_mac(&input.key, RESULT_DOMAIN, &body).into_bytes();
+    signed.extend_from_slice(&body);
+    replace_private_file(&job, "result", &signed)
 }

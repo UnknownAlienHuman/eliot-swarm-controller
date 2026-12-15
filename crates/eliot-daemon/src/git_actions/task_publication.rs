@@ -1112,6 +1112,59 @@ impl PublicationGit {
             .await
     }
 
+    /// A checkpoint only advances its own Task branch. A lost reply is
+    /// reconciled by reading the same ref before any subsequent push.
+    pub(crate) async fn checkpoint_branch(
+        &mut self,
+        scope: &eliot_core::CommandScope,
+        base: &str,
+        tip: &str,
+    ) -> Result<()> {
+        let head = format!(
+            "refs/heads/{}",
+            scope.workspace_branch(eliot_core::AttemptRole::Executor)
+        );
+        validate_publication_branch_ref_for_task(scope, &head)?;
+        if !self.ancestor(base, tip).await? || base == tip {
+            return Err(not_allowed(
+                "Task branch does not descend from its frozen base",
+            ));
+        }
+        if let Some(old) = self.branch_tip(&head).await? {
+            if old == tip {
+                return Ok(());
+            }
+            if !self.ancestor(&old, tip).await? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Origin Task branch diverged",
+                ));
+            }
+        }
+        let refspec = format!("{tip}:{head}");
+        // This private transport has no repository hooks or ambient Git
+        // configuration. Git's ordinary fast-forward check also covers a race.
+        self.process.checkpoint_refspec = Some(refspec.clone());
+        let sent = self
+            .run(&[
+                "push",
+                "--porcelain",
+                "--no-verify",
+                "--no-recurse-submodules",
+                PRIVATE_REMOTE,
+                &refspec,
+            ])
+            .await;
+        self.process.checkpoint_refspec = None;
+        if self.branch_tip(&head).await?.as_deref() == Some(tip) {
+            return Ok(());
+        }
+        sent?;
+        Err(unavailable(
+            "Origin did not confirm the Task branch checkpoint",
+        ))
+    }
+
     pub(crate) async fn push_branch(
         &mut self,
         scope: &eliot_core::CommandScope,

@@ -108,7 +108,7 @@ impl PreparedSecretScan {
         launch: eliot_store::ScanLaunch,
         receipt: eliot_store::TaskCheckReceipt,
     ) -> CheckProcessOwner {
-        CheckProcessOwner::LocalScan {
+        CheckProcessOwner {
             launch: Arc::new(launch),
             key: Arc::new(self.key.clone()),
             receipt: Arc::new(receipt),
@@ -175,7 +175,7 @@ impl PreparedSecretScan {
             if let Some(lease) = &mut lease {
                 let ProcessLease::Check(CheckProcessLease {
                     owner:
-                        CheckProcessOwner::LocalScan {
+                        CheckProcessOwner {
                             receipt,
                             publication,
                             ..

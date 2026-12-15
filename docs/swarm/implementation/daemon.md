@@ -23,14 +23,18 @@ The native Linux installation enables the optional user unit at [autostart/linux
 
 | Участник | Что наблюдает | При отказе |
 | --- | --- | --- |
-| OS service or container supervisor | Процесс демона | Перезапуск с лимитом, затем независимое уведомление |
+| Системная служба, контейнер или локальный супервизор | Процесс демона | Перезапуск с лимитом, запись причины для владельца |
 | Демон | Writer, контроллеры, API | Отказ writer закрывает dispatch и завершает демон; прочие акторы перезапускаются независимо |
 | Harness supervisor | Actor и Runtime каждого immutable ExecutionScope | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
 | Runtime вне дерева демона | Харнесс, его процессы и дедлайны | Контракт A: смерть runtime прерывает исполнение, работа остаётся в Task и Git |
 | Forge process | Короткий forge/Git вызов | Изолированная Git-конфигурация и явно выбранная auth; ответ или unknown по записанному шагу |
 
-On Windows, the Owner CLI uses local Task Scheduler COM for the current user's logon task. The task uses an interactive token with least privilege. A dry run never registers or deletes a task. Update and removal require an exact owned name, description and principal; the CLI reads back the registered properties or confirmed absence and does not retry an uncertain mutation.
+На Windows и Linux самостоятельный демон после публикации endpoint запускает наблюдателя своего instance ID. Чистое завершение закрывает наблюдение явным сигналом. При обрыве канала супервизор проверяет смерть исходного процесса, отметку остановки владельцем и наличие другого демона. Следующий процесс импортирует свидетельство сбоя в Owner Inbox. Запуск через планировщик Windows использует тот же цикл перезапуска. Контейнер и systemd сохраняют управление своими процессами. Источники — `crates/eliot-daemon/src/daemon.rs:938`, `crates/eliot/src/cli/autostart.rs:36`.
+
+Раз в минуту отдельный worker читает ожидающие операции Store. После трёх минут без перехода у старейшей операции контроллера он открывает Owner Envelope с кодом, причиной и идентификатором. Запись идёт прямо в Inbox, минуя очередь команд. Исчезновение причины закрывает сообщение. Перечень наблюдаемых очередей — `crates/eliot-store/src/coordination.rs:343`. Проверка по коду, остановка демона на стенде не выполнялась.
+
+On Windows, the Owner CLI uses local Task Scheduler COM for the current user's logon task. The task uses an interactive token with least privilege. A dry run never registers or deletes a task. Update and removal require an exact owned name, description and principal. The CLI reads back the registered properties or confirmed absence and does not retry an uncertain mutation.
 
 In the supported Linux image, the in-container supervisor starts the foreground daemon and detached Runtimes separately. A daemon-only replacement uses the shared readback in [runtime.md](runtime.md#граница-отказа). Docker's restart policy applies to the container as a whole. The optional native Linux installer enables a foreground daemon unit under the user's systemd manager with its default group-wide teardown. [docker/Dockerfile:84](../../../docker/Dockerfile#L84), [docker/README.md:25](../../../docker/README.md#L25), [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=).
 

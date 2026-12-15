@@ -50,7 +50,7 @@ pub(crate) async fn wait_family_empty(
 
 /// One stall report for a supervised process: quiet time with no CPU/IO or
 /// output growth. The process keeps running; the caller reports once.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CheckStallEvidence {
     pub(crate) quiet_ms: u64,
     pub(crate) cpu_time_ns: u64,

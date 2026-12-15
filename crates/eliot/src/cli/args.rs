@@ -1822,6 +1822,9 @@ pub(crate) enum DaemonAction {
     #[cfg(windows)]
     #[command(hide = true)]
     RunScheduledDaemon,
+    #[cfg(any(windows, target_os = "linux"))]
+    #[command(hide = true)]
+    RunStandaloneSupervisor { instance: String },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     ReportRestartFailure,

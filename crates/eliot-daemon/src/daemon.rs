@@ -441,6 +441,8 @@ struct DaemonRuntime {
 /// shutdown drain. Task sets precede their shutdown senders so abort-on-drop
 /// preserves ownership if normal draining cannot complete.
 struct DaemonSupervision {
+    #[cfg(any(windows, target_os = "linux"))]
+    supervisor: Option<tokio::process::ChildStdin>,
     store: crate::rpc_latency::StoreHandle,
     connections: JoinSet<()>,
     progress: watch::Receiver<u64>,
@@ -934,6 +936,53 @@ async fn spawn_workers(
             env!("ELIOT_BUILD_VERSION"),
         )?
     };
+    #[cfg(any(windows, target_os = "linux"))]
+    let supervisor = if std::env::var_os("ELIOT_DAEMON_SUPERVISED").is_none()
+        && std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_none()
+        && std::env::var("SYSTEMD_EXEC_PID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            != Some(info.pid)
+    {
+        // Preserve the PID published to stand/update callers. The watcher
+        // pins this birth and owns subsequent children, like Task Scheduler.
+        use std::process::Stdio;
+        #[cfg(windows)]
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        let executable = std::env::current_exe()
+            .map_err(|error| Error::new(ErrorCode::PlatformIo, error.to_string()))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Start the independent daemon supervisor."
+        )]
+        #[expect(
+            clippy::disallowed_types,
+            reason = "The daemon hands off its own verified instance."
+        )]
+        let mut watcher = tokio::process::Command::new(executable);
+        #[cfg(windows)]
+        watcher.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        #[cfg(target_os = "linux")]
+        watcher.process_group(0);
+        let mut child = watcher
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .args(["daemon", "run-standalone-supervisor", &info.instance_id()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .spawn()
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("start daemon supervisor: {error}"),
+                )
+            })?;
+        child.stdin.take()
+    } else {
+        None
+    };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
     if let Some(binding) = conversion_backup
         && let Err(error) = binding.published(data_dir.path())
@@ -1040,6 +1089,22 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         attention_factory,
     ));
+    let stall_store = store.clone();
+    let stall_router = router.clone();
+    let stall_reporter = worker_reporter.clone();
+    workers.spawn(crate::daemon::workers::supervise(
+        "controller_stalls",
+        worker_reporter.clone(),
+        worker_stop.subscribe(),
+        move |shutdown: watch::Receiver<bool>| {
+            run_controller_stall_watch(
+                stall_store.clone(),
+                stall_router.clone(),
+                stall_reporter.clone(),
+                shutdown,
+            )
+        },
+    ));
     let context_router = router.clone();
     workers.spawn(crate::daemon::workers::supervise(
         "context_notes",
@@ -1084,6 +1149,16 @@ async fn spawn_workers(
                     .run_task_controller(&workspaces, &bus, shutdown, admissions)
                     .await
             }
+        },
+    ));
+    let checkpoints = router.clone();
+    workers.spawn(crate::daemon::workers::supervise(
+        "task_checkpoints",
+        worker_reporter.clone(),
+        worker_stop.subscribe(),
+        move |shutdown| {
+            let router = checkpoints.clone();
+            async move { router.run_task_checkpoints(shutdown).await }
         },
     ));
     let task_publication_router = router.clone();
@@ -1298,6 +1373,8 @@ async fn spawn_workers(
     let progress = router.progress_receiver();
     let connections = JoinSet::new();
     Ok(DaemonSupervision {
+        #[cfg(any(windows, target_os = "linux"))]
+        supervisor,
         store,
         connections,
         progress,
@@ -1314,6 +1391,27 @@ async fn spawn_workers(
         router,
         policy,
     })
+}
+
+async fn run_controller_stall_watch(
+    store: crate::rpc_latency::StoreHandle,
+    router: Router,
+    reporter: WorkerReporter,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    reporter.running("controller_stalls");
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            _ = tick.tick() => {
+                let pending = crate::common::read_snapshot(store.readers(), |reader| reader.pending_controller_work(now_ms())).await?;
+                let policy = router.secret_policy_snapshot();
+                store.admission().await.sync_controller_stalls(&pending, &policy, now_ms())?;
+            }
+        }
+    }
 }
 
 struct AclCheck {
@@ -1681,7 +1779,9 @@ async fn shutdown_supervision(
     let router = router.clone();
     let policy = Arc::clone(policy);
     if outcome.is_err() {
-        router.request_force().await;
+        // Losing the listener or a supervisor is not an Owner stop. Leave
+        // detached families and their Store fences for the next daemon.
+        router.close_failed_daemon().await;
     }
     store.finish_var_writes().await;
     cloud_mcp_shutdown.cancel();
@@ -1794,6 +1894,14 @@ async fn shutdown_supervision(
     // Join it before run_owned returns and releases the daemon lock: a new
     // daemon must never recover while the old writer can still replace head.
     let _control_journal = store.task_control_journal.append.lock().await;
+    #[cfg(any(windows, target_os = "linux"))]
+    if outcome.is_ok()
+        && let Some(input) = supervision.supervisor.as_mut()
+    {
+        use tokio::io::AsyncWriteExt;
+        let _ = input.write_all(&[1]).await;
+        let _ = input.shutdown().await;
+    }
     outcome
 }
 

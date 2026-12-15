@@ -33,7 +33,7 @@ impl Store {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            next_step: "Swarm will recheck these operations on the next Store event for this Task."
+            next_step: "Swarm rechecks on this Task's next Store event and polls pending result observations every 30 seconds."
                 .to_owned(),
             next_at_ms: None,
             owner_action: None,

@@ -542,7 +542,15 @@ async fn reader_loop<R>(
         LinesCodec::new_with_max_length(MAX_FRAME_BYTES.saturating_sub(1)),
     );
     let failure = loop {
-        match reader.next().await {
+        // A refused or cancelled attachment has no intake. Release both
+        // halves even when the Runtime is silent so it can accept a new peer.
+        let frame = tokio::select! {
+            _ = requests.closed() => break Error::new(
+                ErrorCode::TransportClosed, "plugin intake retired",
+            ),
+            frame = reader.next() => frame,
+        };
+        match frame {
             Some(Ok(line)) if line.len().saturating_add(1) <= MAX_FRAME_BYTES => {
                 match decode_frame(&line) {
                     Ok(Incoming::Response(response)) => {

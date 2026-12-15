@@ -408,6 +408,11 @@ impl IntegrationLease {
 pub(crate) enum ProcessLease {
     Integration(IntegrationLease),
     Check(CheckProcessLease),
+    DetachedCheck {
+        limit: u64,
+        #[cfg(target_os = "linux")]
+        child_record: std::path::PathBuf,
+    },
 }
 
 #[derive(Clone)]
@@ -419,47 +424,20 @@ pub(crate) struct CheckProcessLease {
 }
 
 #[derive(Clone)]
-pub(crate) enum CheckProcessOwner {
-    Policy(Arc<eliot_store::TaskCheckRun>),
-    LocalScan {
-        launch: Arc<eliot_store::ScanLaunch>,
-        key: Arc<eliot_core::api::SecretScanKey>,
-        receipt: Arc<eliot_store::TaskCheckReceipt>,
-        publication: bool,
-    },
+pub(crate) struct CheckProcessOwner {
+    pub(crate) launch: Arc<eliot_store::ScanLaunch>,
+    pub(crate) key: Arc<eliot_core::api::SecretScanKey>,
+    pub(crate) receipt: Arc<eliot_store::TaskCheckReceipt>,
+    pub(crate) publication: bool,
 }
 
 impl CheckProcessOwner {
-    fn policy_output_limit(&self) -> Option<u64> {
-        match self {
-            Self::Policy(run) => Some(run.output_limit),
-            Self::LocalScan { .. } => None,
-        }
-    }
-
-    #[cfg(windows)]
-    fn job_id(&self) -> &str {
-        match self {
-            Self::Policy(run) => {
-                &run.local_receipt
-                    .as_ref()
-                    .expect("the runner has committed its CheckRun receipt")
-                    .job_id
-            }
-            Self::LocalScan { receipt, .. } => &receipt.job_id,
-        }
-    }
-
     fn arm(&self, store: &mut crate::rpc_latency::StoreAdmission<'_>) -> eliot_core::Result<()> {
-        match self {
-            Self::Policy(run) => store.arm_task_check(run),
-            Self::LocalScan {
-                launch,
-                key,
-                receipt,
-                publication,
-            } => store.arm_local_secret_scan(launch, key, publication.then_some(receipt.as_ref())),
-        }
+        store.arm_local_secret_scan(
+            &self.launch,
+            &self.key,
+            self.publication.then_some(self.receipt.as_ref()),
+        )
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -468,22 +446,17 @@ impl CheckProcessOwner {
         store: &crate::rpc_latency::StoreHandle,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
-        match self {
-            Self::Policy(run) => store.record_task_check_process(run, process).await,
-            Self::LocalScan { launch, key, .. } => {
-                store
-                    .record_local_secret_scan_process(launch, key, process)
-                    .await
-            }
-        }
+        store
+            .record_local_secret_scan_process(&self.launch, &self.key, process)
+            .await
     }
 }
 
 impl ProcessLease {
     fn policy_output_limit(&self) -> Option<u64> {
         match self {
-            Self::Check(check) => check.owner.policy_output_limit(),
-            Self::Integration(_) => None,
+            Self::DetachedCheck { limit, .. } => Some(*limit),
+            Self::Integration(_) | Self::Check(_) => None,
         }
     }
 
@@ -493,6 +466,7 @@ impl ProcessLease {
     )]
     async fn spawn(&self, command: Command) -> Result<OwnedChild, AgentSpawnError> {
         match self {
+            Self::DetachedCheck { .. } => OwnedChild::spawn_report(command),
             Self::Integration(lease) => lease.spawn(command).await,
             Self::Check(lease) => {
                 // Checkout preparation can outlive the previous control fence.
@@ -513,7 +487,7 @@ impl ProcessLease {
                 #[cfg(windows)]
                 return OwnedChild::spawn_integration(
                     command,
-                    lease.owner.job_id(),
+                    &lease.owner.receipt.job_id,
                     async |identity| lease.owner.record_process(&lease.store, identity).await,
                 )
                 .await;
@@ -529,6 +503,12 @@ impl ProcessLease {
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
         match self {
+            Self::DetachedCheck { child_record, .. } => {
+                let bytes = serde_json::to_vec(process).map_err(|_| {
+                    Error::new(eliot_core::ErrorCode::Internal, "encode check group")
+                })?;
+                crate::platform::data_dir::replace_private_file(child_record, "check-group", &bytes)
+            }
             Self::Integration(lease) => lease.record_process(process).await,
             Self::Check(lease) => lease.owner.record_process(&lease.store, process).await,
         }

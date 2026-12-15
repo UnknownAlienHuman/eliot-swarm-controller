@@ -183,6 +183,181 @@ struct Preview {
 impl Router {
     pub(crate) const TASK_PUBLICATION: &str = "task_publication";
 
+    /// Read Git independently of task.done. A whole fast-forward chain is
+    /// retained by publishing its tip, including work still in progress.
+    pub(crate) async fn run_task_checkpoints(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        use futures_util::{StreamExt, stream};
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.note_worker_task_running("task_checkpoints");
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+                _ = tick.tick() => {}
+            }
+            let scopes = self
+                .read_snapshot(|store| store.task_branch_sources())
+                .await?;
+            stream::iter(scopes)
+                .for_each_concurrent(4, |scope| {
+                    let shutdown = shutdown.clone();
+                    async move {
+                        if publication_stopping(&shutdown) {
+                            return;
+                        }
+                        if let Err(error) = self.checkpoint_task(&scope, shutdown).await {
+                            self.publication_error(&scope.op_id, error);
+                        }
+                    }
+                })
+                .await;
+        }
+    }
+
+    async fn checkpoint_task(
+        &self,
+        scope: &eliot_core::CommandScope,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (input, rework) = self
+            .inner
+            .store
+            .read(|s| s.task_submission_workspace(scope))?;
+        if input.requested_branch != scope.workspace_branch(eliot_core::AttemptRole::Executor) {
+            return Ok(());
+        }
+        let work = self
+            .inner
+            .workspaces
+            .inspect_task_workspace_result(
+                scope,
+                eliot_core::AttemptRole::Executor,
+                &input,
+                false,
+                rework.as_ref(),
+            )
+            .await?;
+        if work.rework_complete && work.commit != input.base_oid {
+            self.checkpoint_commit(scope, &input, &work.tree, &work.commit, shutdown)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn checkpoint_commit(
+        &self,
+        scope: &eliot_core::CommandScope,
+        input: &eliot_core::WorkspacePreparationInput,
+        tree: &str,
+        tip: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let lane = self
+            .inner
+            .workspaces
+            .check_lock(&format!(".task-branch/{}", scope.task));
+        let _guard = lane.lock().await;
+        let (definition, registration, checks) = self.inner.store.read(|store| {
+            let (_, definition) = store.task_definition(&scope.task)?;
+            let registration = store
+                .get_project_registration("owner", &definition.project_id)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Missing Task Project"))?;
+            Ok((
+                definition,
+                registration,
+                store.task_launch_check_inputs(&scope.task)?,
+            ))
+        })?;
+        if task_publication::origin_endpoint(&registration).is_none()
+            || input.requested_branch != scope.workspace_branch(eliot_core::AttemptRole::Executor)
+            || self
+                .inner
+                .store
+                .read(|s| s.task_branch_confirmed(scope, tip, registration.revision))?
+        {
+            return Ok(());
+        }
+        crate::project_registration::verify_publication_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
+        let target = task_publication::freeze(&registration, &input.base_oid).await?;
+        let id = Ulid::generate().to_string();
+        let result = async {
+            let mut git =
+                PublicationGit::open_cleanup(&self.inner.data_root, &id, &target, shutdown.clone())
+                    .await?;
+            let project = crate::config::load_project_registration_config(&self.inner.data_root)?
+                .into_iter()
+                .find(|p| p.id == definition.project_id)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "Task Project is no longer configured",
+                    )
+                })?;
+            let paths = git.changed_paths(&input.base_oid, tip).await?;
+            if super::task_scope::task_result_finding(
+                &paths,
+                &definition.scope,
+                project.policy.as_ref(),
+                checks.as_deref(),
+            )
+            .is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task branch exceeds the current write scope",
+                ));
+            }
+            let scan = PreparedSecretScan::for_publication(
+                &target.canonical_checkout,
+                &target.common_dir,
+                [&input.base_oid, tree, tip],
+                None,
+                None,
+            )
+            .await?;
+            if scan
+                .run(self.secret_policy_snapshot(), shutdown.clone())
+                .await
+                != SecretScanOutcome::Passed
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task branch requires a clean secret scan",
+                ));
+            }
+            if publication_stopping(&shutdown)
+                || !self
+                    .lock_after_task_controls(false)
+                    .await?
+                    .0
+                    .task_branch_checkpoint(scope, &target, tip, false, now_ms())?
+            {
+                return Ok(());
+            }
+            git.qualify_hardened(
+                IntegrationPhase::BranchPlanned,
+                self.secret_policy_snapshot(),
+            )
+            .await?;
+            git.checkpoint_branch(scope, &input.base_oid, tip).await?;
+            self.lock_after_task_controls(false)
+                .await?
+                .0
+                .task_branch_checkpoint(scope, &target, tip, true, now_ms())?;
+            Ok(())
+        }
+        .await;
+        self.cleanup_publication_view(&id);
+        result
+    }
+
     pub(crate) async fn run_task_publication(
         &self,
         mut shutdown: watch::Receiver<bool>,
@@ -831,6 +1006,21 @@ impl Router {
         )
         .await
         .map_err(|error| error.with_where("publication.target.registration"))?;
+        if let Some(input) = self
+            .inner
+            .store
+            .read(|s| s.pending_task_checkpoint(candidate))?
+        {
+            self.checkpoint_commit(
+                &candidate.author,
+                &input,
+                &candidate.tree,
+                &candidate.commit,
+                shutdown.clone(),
+            )
+            .await
+            .map_err(|error| error.with_where("publication.origin.read"))?;
+        }
         let transport = task_publication::freeze(registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let event = {

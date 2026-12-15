@@ -469,6 +469,116 @@ impl Store {
         })
     }
 
+    /// Current local executor workspaces only. The authorized revision
+    /// may have advanced since the original start was recorded.
+    pub fn task_branch_sources(&self) -> Result<Vec<CommandScope>> {
+        self.ensure_committed_reads()?;
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT t.id,t.rev,t.gen,a.attempt_id,
+                    (SELECT i.op_id FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
+                      AND i.kind='start' ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1)
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
+             WHERE t.kind='change' AND t.status IN ('running','checking')
+               AND a.role='executor' AND a.authorized_rev=t.rev AND c.workspace_state='ready'
+               AND t.pending_edit_id IS NULL AND json_array_length(t.pending)=0"
+        ));
+        let rows = db!(query.query_map([], |r| Ok(CommandScope {
+            task: r.get(0)?,
+            rev: r.get(1)?,
+            r#gen: r.get(2)?,
+            attempt_id: r.get(3)?,
+            op_id: r.get(4)?,
+        })));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+    }
+
+    /// Only retry an outstanding executor checkpoint, never push a rebuilt
+    /// merge-test commit in its place.
+    pub fn pending_task_checkpoint(
+        &self,
+        candidate: &TaskPublicationCandidate,
+    ) -> Result<Option<core::WorkspacePreparationInput>> {
+        self.ensure_committed_reads()?;
+        let scope = &candidate.author;
+        let pending: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND status='queued'
+              AND json_extract(counters,'$.branch_checkpoint.tip')=?4
+              AND json_extract(counters,'$.branch_checkpoint.confirmed')=0)",
+            params![scope.task,scope.rev,scope.r#gen,candidate.commit],|r| r.get(0)));
+        pending
+            .then(|| crate::check_runs::task_scope_workspace_on(&self.connection, scope))
+            .transpose()
+    }
+
+    pub fn task_branch_confirmed(
+        &self,
+        scope: &CommandScope,
+        tip: &str,
+        registration: i64,
+    ) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4
+                AND json_extract(counters,'$.branch_checkpoint.tip')=?5
+                AND json_extract(counters,'$.branch_checkpoint.registration')=?6
+                AND json_extract(counters,'$.branch_checkpoint.confirmed')=1)",
+            params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,tip,registration], |row| row.get(0))))
+    }
+
+    /// Journal a monotonic ref update before sending. Only an exact remote
+    /// readback can confirm it. The main publication ticket stays independent.
+    pub fn task_branch_checkpoint(
+        &mut self,
+        scope: &CommandScope,
+        target: &FrozenGitFetch,
+        tip: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool> {
+        scope.validate()?;
+        target.validate()?;
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let current = match state.status {
+                TaskStatus::Running | TaskStatus::Checking => state.current_attempt.as_ref()
+                    .is_some_and(|a| a.role == core::AttemptRole::Executor && scope.validate_for(a).is_ok()),
+                TaskStatus::Queued => {
+                    let candidate = current_candidate(tx, &scope.task)?;
+                    candidate.author == *scope && candidate.commit == tip
+                }
+                _ => false,
+            };
+            if !current || integration_control_pending(tx, &scope.task)? {
+                return Ok(false);
+            }
+            let workspace = crate::check_runs::task_scope_workspace_on(tx, scope)?;
+            if !core::api::is_git_oid(tip) || workspace.repo_common_dir != target.common_dir
+                || workspace.requested_branch != scope.workspace_branch(core::AttemptRole::Executor) {
+                return Err(stale("Task backup requires its own registered branch"));
+            }
+            let task = task_summary(tx,&scope.task)?;
+            verify_publication_target(tx,&task.project_id,target)?;
+            let binding = core::task_revision_digest(encode_json(&(scope.execution_scope(),scope.rev,tip,target))?.as_bytes());
+            let saved: Option<String> = db!(tx.query_row(
+                "SELECT json_extract(counters,'$.branch_checkpoint.binding') FROM tasks WHERE id=?1",
+                [&scope.task],|row| row.get(0)));
+            if saved.as_deref() == Some(binding.as_str()) {
+                if confirmed {
+                    db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.branch_checkpoint.confirmed',1)
+                        WHERE id=?1 AND json_extract(counters,'$.branch_checkpoint.confirmed')=0",[&scope.task]));
+                }
+                return Ok(true);
+            }
+            if confirmed { return Ok(false); }
+            db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.branch_checkpoint',
+                json_object('binding',?2,'tip',?3,'since',?4,'confirmed',0,'registration',?5)) WHERE id=?1",
+                params![scope.task,binding,tip,now,target.registration_revision]));
+            Ok(true)
+        })
+    }
+
     pub fn plan_task_integration(
         &mut self,
         id: &str,

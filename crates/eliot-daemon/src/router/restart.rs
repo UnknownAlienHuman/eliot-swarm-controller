@@ -52,9 +52,20 @@ impl Router {
     }
 
     pub(crate) async fn request_force(&self) {
+        self.close_admission(MODE_FORCE).await;
+    }
+
+    pub(crate) async fn close_failed_daemon(&self) {
+        self.close_admission(MODE_DRAIN).await;
+    }
+
+    async fn close_admission(&self, mode: u8) {
         self.inner.plugin_host.close_discovery_admission();
         let _mode = self.inner.store.mode_change().await;
-        self.inner.mode.store(MODE_FORCE, Ordering::SeqCst);
+        if mode == MODE_DRAIN && (self.is_force_requested() || self.is_restart_requested()) {
+            return;
+        }
+        self.inner.mode.store(mode, Ordering::SeqCst);
         self.inner.workspaces.close_startup_admission();
         self.inner.plugin_host.close_startup_admission();
         self.inner.operation_cancellation.send_replace(true);

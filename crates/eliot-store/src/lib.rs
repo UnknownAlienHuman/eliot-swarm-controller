@@ -156,6 +156,7 @@ mod native_operation;
 use native_operation::NativeOperation;
 mod native_session_failure;
 mod observer;
+pub use coordination::PendingControllerWork;
 mod owner_decisions;
 mod owner_inbox;
 pub use owner_decisions::{

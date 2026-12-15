@@ -130,6 +130,7 @@ struct GitProcessContext {
         crate::git_integration::IntegrationLease,
         std::sync::Arc<eliot_core::SecretPolicy>,
     )>,
+    checkpoint_refspec: Option<String>,
     commit_date: Option<String>,
 }
 
@@ -1754,6 +1755,7 @@ async fn git_process_context(
         protocol: protocol.to_owned(),
         binding,
         integration_sender: None,
+        checkpoint_refspec: None,
         commit_date: None,
     })
 }
@@ -1975,7 +1977,14 @@ async fn run_owned_git(
     {
         let sending = args.first().is_some_and(|arg| arg == "push");
         let (effect, expected) = if sending {
-            if context.integration_sender.is_none() {
+            let checkpoint = context.checkpoint_refspec.as_ref().is_some_and(|refspec| {
+                args.last().and_then(|arg| arg.to_str()) == Some(refspec.as_str())
+                    && matches!(
+                        context.hardened_receipt.as_ref(),
+                        Some((task_publication::hardened::Effect::PullRequest, _))
+                    )
+            });
+            if context.integration_sender.is_none() && !checkpoint {
                 return Err(not_allowed(
                     "A hardened Git update requires journal ownership",
                 ));

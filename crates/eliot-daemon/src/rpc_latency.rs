@@ -829,7 +829,7 @@ mod writer {
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             begin_remote_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
-            arm_task_check(run: &TaskCheckRun) -> Result<()>;
+            arm_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
             begin_secret_scan(scope: &CommandScope, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<SecretScanWork>>;
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
@@ -1007,6 +1007,8 @@ mod writer {
             submit_task_verdict(scope: &CommandScope, credential_digest: &str, request: &TaskVerdictRequest, now: i64) -> Result<Change<TaskMutationResponse>>;
             submit_with_context(principal: &str, request: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<Admission>;
             supersede_stale_task_checks(task: &str, now: i64) -> Result<()>;
+            task_branch_checkpoint(scope: &CommandScope, target: &eliot_core::api::FrozenGitFetch, tip: &str, confirmed: bool, now: i64) -> Result<bool>;
+            sync_controller_stalls(work: &[eliot_store::PendingControllerWork], policy: &eliot_core::SecretPolicy, now: i64) -> Result<()>;
             sync_disk_reserve_wait(volume: u64, wait: Option<&eliot_core::api::OwnerWait>, now: i64) -> Result<()>;
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool, now: i64) -> Result<()>;
             tag_agents(principal: &str, request: &ChatTagRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
@@ -1064,7 +1066,6 @@ mod writer {
             integration_cleanup(id: &str;) -> Option<(IntegrationCustody, ScratchArtifact)>;
             retain_integration_cleanup(id: &str, cause: &Error;) -> ();
             complete_integration_cleanup(row: &ScratchArtifact;) -> ();
-            record_task_check_process(run: &TaskCheckRun, process: &ProcessIdentity) -> ();
             record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
             acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;

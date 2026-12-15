@@ -121,7 +121,7 @@ pub enum TaskDoneObservation {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct TaskCheckRun {
     pub id: String,
     pub check_id: String,
@@ -1095,7 +1095,9 @@ impl Store {
         )))
     }
 
-    pub fn arm_task_check(&mut self, run: &TaskCheckRun) -> Result<()> {
+    /// A detached worker cannot start the command until it receives its
+    /// private stdin bootstrap. Arm and pin its birth in one transaction.
+    pub fn arm_task_check(&mut self, run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()> {
         self.ensure_task_control_durable()?;
         if !self.task_check_is_current(run)? {
             return Err(Error::new(
@@ -1103,27 +1105,10 @@ impl Store {
                 "CheckRun authority changed before spawn",
             ));
         }
-        self.write_local_check_receipt(run, arm_check_receipt)
-    }
-
-    pub fn record_task_check_process(
-        &mut self,
-        run: &TaskCheckRun,
-        process: &ProcessIdentity,
-    ) -> Result<()> {
-        // On Windows the Job is still suspended. A Stop or revision that
-        // won the race with process creation must prevent its first instruction.
-        #[cfg(windows)]
-        {
-            self.ensure_task_control_durable()?;
-            if !self.task_check_is_current(run)? {
-                return Err(Error::new(
-                    ErrorCode::StaleSubject,
-                    "CheckRun authority changed before resume",
-                ));
-            }
-        }
-        self.write_local_check_receipt(run, |receipt| record_check_process(receipt, process))
+        self.write_local_check_receipt(run, |receipt| {
+            arm_check_receipt(receipt)?;
+            record_check_process(receipt, process)
+        })
     }
 
     pub fn record_local_check_outcome(
