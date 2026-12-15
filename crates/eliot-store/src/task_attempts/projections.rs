@@ -1,19 +1,9 @@
 use super::*;
 
-pub(crate) fn task_workspace_owner_wait(retry_at_ms: Option<i64>) -> core::api::OwnerWait {
-    core::api::OwnerWait {
-        reason: "task_workspace_base_unavailable".into(),
-        next_step: "Swarm will recheck the registered checkout and local Workspace base.".into(),
-        next_at_ms: retry_at_ms,
-        owner_action: Some(
-            "Restore the registered checkout or its exact local base commit.".into(),
-        ),
-    }
-}
-
 pub(crate) struct TaskStateWait {
     pub reason: String,
-    pub delivery_id: Option<String>,
+    pub saved: Option<String>,
+    pub manager: bool,
     pub since_ms: i64,
     pub hold_due_ms: Option<i64>,
     pub hold_probe_active: bool,
@@ -38,7 +28,7 @@ pub(crate) struct TaskOwnerWaitRow {
     pub intent_kind: Option<TaskIntentKind>,
     pub dispatch_state: Option<TaskDispatchState>,
     pub state_wait: Option<TaskStateWait>,
-    pub cloud_orphan_delivery_id: Option<String>,
+    pub cloud_orphan: Option<String>,
     pub cloud_orphan_admitted_at_ms: Option<i64>,
 }
 
@@ -62,28 +52,24 @@ pub(crate) fn owner_inbox_task_waits(
             AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
           attempt.attempt_id,attempt.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
-          CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+          CASE WHEN manager.value IS NOT NULL THEN json_extract(manager.value,'$.reason')
             WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
-              THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
+              THEN COALESCE(json_extract(t.counters,'$.wait.value.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN pending.seq IS NOT NULL THEN 'done_pending'
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
-            WHEN t.status='queued'
-              OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL)
-              THEN t.status END,
-          CASE WHEN pending.seq IS NULL THEN COALESCE(manager.delivery_id,m.delivery_id) END,
-          COALESCE(pending.ts,manager.admitted_at,m.admitted_at,t.updated_at),
+            WHEN t.status IN ('queued','review','integrating','checking')
+              THEN COALESCE(json_extract(t.counters,'$.wait.value.reason'),t.status) END,
+          CASE WHEN pending.seq IS NULL THEN COALESCE(manager.value,json_extract(t.counters,'$.wait.value')) END,
+          COALESCE(pending.ts,CASE WHEN manager.value IS NOT NULL THEN json_extract(t.counters,'$.manager_wait.since') END,
+                   json_extract(t.counters,'$.wait.since'),t.updated_at),
           COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
-          cloud_orphan.delivery_id,cloud_orphan.admitted_at
+          CASE WHEN cloud_orphan.op_id IS NOT NULL THEN json_extract(t.counters,'$.cloud_wait.value') END,
+          json_extract(t.counters,'$.cloud_wait.since'),manager.value IS NOT NULL
         FROM tasks t
-        LEFT JOIN messages m ON m.thread='task:' || t.id
-          AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
-        LEFT JOIN messages manager ON manager.thread='task-manager:' || t.id
-          AND manager.recipient=0 AND manager.owner_wait_closed_at IS NULL
-          AND t.status='held' AND t.held_reason='children'
-          AND (json_extract(t.counters,'$.aux_restarts')>=3
-            OR (t.plan_ready=0 AND json_extract(manager.text,'$.reason')='gate:manager_claim'
-                AND {TASK_MANAGER_CLAIM_OWNER}))
+        LEFT JOIN json_each(t.counters,'$.manager_wait') manager ON manager.key='value'
+          AND t.status='held' AND t.held_reason='children' AND t.plan_ready=0
+          AND (json_extract(manager.value,'$.reason')<>'gate:manager_claim' OR {TASK_MANAGER_CLAIM_OWNER})
         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
         LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
@@ -93,16 +79,12 @@ pub(crate) fn owner_inbox_task_waits(
         LEFT JOIN events pending ON pending.seq=CASE WHEN t.status='running' THEN (
           SELECT e.seq {} AND t.id=attempt.task_id ORDER BY e.seq DESC LIMIT 1
         ) END
-        LEFT JOIN messages cloud_orphan ON cloud_orphan.recipient=0
-          AND cloud_orphan.thread='task-cloud:' || t.id
-          AND cloud_orphan.owner_wait_closed_at IS NULL
-          AND CASE WHEN json_valid(cloud_orphan.text)
-              THEN json_extract(cloud_orphan.text,'$.reason') END='cloud_orphaned'
-          AND EXISTS (
-            SELECT 1 FROM task_remote_runtimes rr
-            WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=attempt.attempt_id
-              AND rr.orphan=1 AND rr.terminal_id IS NULL
-          )
+        LEFT JOIN task_remote_runtimes cloud_orphan ON cloud_orphan.op_id=(
+          SELECT rr.op_id FROM task_remote_runtimes rr
+          WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=attempt.attempt_id
+            AND rr.orphan=1 AND rr.terminal_id IS NULL
+            AND json_extract(t.counters,'$.cloud_wait.value.reason')='cloud_orphaned'
+          ORDER BY rr.rev DESC LIMIT 1)
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           SELECT ri.op_id FROM task_runtime_intents ri
           WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=attempt.attempt_id AND (
@@ -128,10 +110,10 @@ pub(crate) fn owner_inbox_task_waits(
           )
           ORDER BY ri.kind='stop' DESC,ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
-          AND (i.op_id IS NOT NULL OR cloud_orphan.delivery_id IS NOT NULL OR t.status='held'
+          AND (i.op_id IS NOT NULL OR cloud_orphan.op_id IS NOT NULL OR t.status='held'
                OR pending.seq IS NOT NULL OR (t.status='running' AND h.task_probe_op IS NOT NULL)
                OR t.status='queued'
-               OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
+               OR (t.status IN ('review','integrating','checking') AND json_extract(t.counters,'$.wait') IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
@@ -156,7 +138,8 @@ pub(crate) fn owner_inbox_task_waits(
                     .map(|reason| {
                         Ok::<_, rusqlite::Error>(TaskStateWait {
                             reason,
-                            delivery_id: row.get(13)?,
+                            saved: row.get(13)?,
+                            manager: row.get(19)?,
                             since_ms: row.get(14)?,
                             hold_due_ms: row.get(15)?,
                             hold_probe_active: row.get(16)?,
@@ -187,7 +170,7 @@ pub(crate) fn owner_inbox_task_waits(
                 changed_at_ms,
                 intent_reason,
                 state_wait,
-                cloud_orphan_delivery_id,
+                cloud_orphan,
                 cloud_orphan_admitted_at_ms,
             )| {
                 let outcome = receipt
@@ -262,7 +245,7 @@ pub(crate) fn owner_inbox_task_waits(
                         .transpose()
                         .map_err(sql_error!())?,
                     state_wait,
-                    cloud_orphan_delivery_id,
+                    cloud_orphan,
                     cloud_orphan_admitted_at_ms,
                 })
             },

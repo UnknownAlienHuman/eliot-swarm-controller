@@ -47,15 +47,14 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         self.task_write(|tx| {
-            crate::coordination::sync_owner_wait_tx(tx, &format!("task-dispatch:{task}"), wait, now)
+            crate::tasks::sync_task_notice_tx(tx, &format!("task-dispatch:{task}"), wait, now)
         })
     }
 
     pub fn task_dispatch_wait_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(
-            "SELECT substr(thread,length('task-dispatch:')+1) FROM messages
-             WHERE recipient=0 AND owner_wait_closed_at IS NULL AND thread GLOB 'task-dispatch:*'"
+            "SELECT id FROM tasks WHERE json_extract(counters,'$.waits.task-dispatch:' || id) IS NOT NULL"
         ));
         let rows = db!(statement.query_map([], |row| row.get(0)));
         rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())

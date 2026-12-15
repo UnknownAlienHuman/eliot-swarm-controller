@@ -215,25 +215,10 @@ pub(crate) fn sync_task_wait_tx(
     reason: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    sync_timed_task_wait_tx(tx, task, reason, None, now)
-}
-
-pub(crate) fn sync_timed_task_wait_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    reason: Option<&str>,
-    deadline: Option<i64>,
-    now: i64,
-) -> Result<()> {
     let wait = reason
-        .map(|reason| {
-            task_owner_wait_on(tx, task, reason).map(|mut wait| {
-                wait.next_at_ms = deadline.or(wait.next_at_ms);
-                wait
-            })
-        })
+        .map(|reason| task_owner_wait_on(tx, task, reason))
         .transpose()?;
-    crate::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
+    sync_task_notice_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
 }
 
 const PUBLICATION_RECHECK: &str =
@@ -271,13 +256,11 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "integration_target_access" => (
             "Swarm will retry the bounded read of the approved Git endpoint and ref.",
-            Some("Restore access for the approved Git credential source."),
+            None,
         ),
         "integration_sender_access" => (
             "Swarm will reconcile the original send against its recorded Git ref before authorizing another push.",
-            Some(
-                "Restore read access and check whether the approved credential may write the ref.",
-            ),
+            None,
         ),
         "integration_owner_gate" | "gate:merge" => (
             "Swarm will recheck the approved Candidate, current policy and target before sending.",
@@ -347,7 +330,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "integration_forge_unreadable" => (
             "Swarm will retry a bounded read of the recorded branch or pull request.",
-            Some("Restore access for the approved Git or GitHub credential source."),
+            None,
         ),
         "integration_ci_configuration" => (
             PUBLICATION_RECHECK,
@@ -365,10 +348,9 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will read the required CI results for the exact published OID at the next probe.",
             None,
         ),
-        "integration_ci_unreadable" => (
-            "Swarm will retry a bounded GitHub read for this OID.",
-            Some("Check read access and the approved GitHub repository configuration."),
-        ),
+        "integration_ci_unreadable" => {
+            ("Swarm will retry a bounded GitHub read for this OID.", None)
+        }
         "integration_ci_failed" | "integration_ci_producer" => (
             "Swarm will check for new CI evidence on the same published OID.",
             None,
@@ -384,8 +366,8 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             ),
         ),
         "gate" => (
-            "The saved report waits for its Owner acceptance gate. Report approval becomes available in Stage 4.",
-            None,
+            "Read the saved report to decide the acceptance Gate.",
+            Some("Approve or reject the saved report."),
         ),
         "provider" => ("Recheck this Task when its provider Hold is lifted.", None),
         "infra" => (
@@ -440,9 +422,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "retained_claim_gate_rejected" => (
             "The retained Attempt will not start; edit the Task to request a new Gate or wait for its original claim deadline.",
-            Some(
-                "Edit the Task to reopen approval, or let the original claim deadline expire safely.",
-            ),
+            None,
         ),
         "replacement_gate_rejected" => ("Swarm will wait for a changed replacement basis.", None),
         "replacement_route" => (
@@ -525,9 +505,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         reason: reason.to_owned(),
         next_step: next_step.to_owned(),
         next_at_ms: None,
-        owner_action: owner_action
-            .map(str::to_owned)
-            .or_else(|| Some("No action is needed now.".to_owned())),
+        owner_action: owner_action.map(str::to_owned),
     }
 }
 

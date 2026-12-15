@@ -111,10 +111,6 @@ pub(crate) fn task_owner_wait_on(
         }
         return Ok(wait);
     }
-    if reason == "integration_workflow_changed" {
-        wait.owner_action = None;
-        return Ok(wait);
-    }
     // The analyst can already be the current Attempt. Use its frozen Stop
     // instead of showing a finding from an earlier done submission.
     if reason == "analysis"
@@ -262,6 +258,7 @@ pub(crate) fn task_owner_wait_on(
         wait.owner_action = Some(infra_fixed_owner_action(task, rev));
         if let Some(deadline) = task_infra_probe_deadline_on(conn, task)? {
             wait.next_at_ms = Some(deadline);
+            wait.owner_action = None;
             wait.next_step =
                 "Swarm will recheck the approved origin/main base before another claim.".to_owned();
         } else if let Some(retry) = task_infra_retry_on(conn, task)?
@@ -289,9 +286,7 @@ pub(crate) fn task_owner_wait_on(
             InfraRetryKind::Integration => "Swarm will reset the exhausted auxiliary series after sender custody closes. Origin reconciliation continues on the recorded step.",
             InfraRetryKind::Launch | InfraRetryKind::Checking => return Ok(wait),
         }.to_owned();
-        if !reason.starts_with("integration_") {
-            wait.owner_action = Some(infra_fixed_owner_action(task, retry.rev));
-        }
+        wait.owner_action = None;
     }
     let result_evidence = match reason {
         "infra" => task_result_wait_on(

@@ -460,7 +460,7 @@ fn recover_aux_infra_tx(
     }
     persist_task_execution_transition_tx(tx, &transition, None, now)?;
     if kind == InfraRetryKind::Children {
-        coordination::sync_owner_wait_tx(tx, &format!("task-manager:{task}"), None, now)?;
+        crate::tasks::sync_task_notice_tx(tx, &format!("task-manager:{task}"), None, now)?;
     }
     task_infra_response(tx, request)
 }

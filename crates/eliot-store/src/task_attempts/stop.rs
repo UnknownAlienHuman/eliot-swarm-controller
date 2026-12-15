@@ -262,12 +262,7 @@ impl Store {
         let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
         settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
         events.extend(settle_parked_executor_budget_tx(tx, &stop, now)?);
-        super::super::coordination::sync_owner_wait_tx(
-            tx,
-            &task_custody_wait_thread(scope),
-            None,
-            now,
-        )?;
+        crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(scope), None, now)?;
         if stop_reason.reason.as_deref() == Some("analysis_verdict") {
             events.extend(super::analysis::resolve_analysis_stop_tx(tx, scope, now)?);
         }

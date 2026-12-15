@@ -418,12 +418,7 @@ impl Store {
             if !applied {
                 if authority_invalid {
                     cancel_invalid_cleanup_tx(tx, params![id, now])?;
-                    super::super::coordination::sync_owner_wait_tx(
-                        tx,
-                        &wait_key(scope),
-                        None,
-                        now,
-                    )?;
+                    crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
                     return Ok(vec![integration_event(
                         tx,
                         &scope.task,
@@ -440,7 +435,7 @@ impl Store {
                     settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
                 }
                 close_invalid_cleanup_tx(tx, params![id, tip, now])?;
-                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
+                crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
                 return Ok(vec![integration_event(
                     tx,
                     &scope.task,
@@ -478,7 +473,7 @@ impl Store {
                 tx,
                 params![id, state, encode_json(&step.admission)?, tip, now],
             )?;
-            super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
+            crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
             Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
         })
     }
@@ -592,12 +587,7 @@ pub(super) fn decide_cleanup_gate_tx(
         tx,
         params![id, state, outcome, encode_json(&step.admission)?, now],
     )?;
-    super::super::coordination::sync_owner_wait_tx(
-        tx,
-        &wait_key(&step.workspace.scope),
-        None,
-        now,
-    )?;
+    crate::tasks::sync_task_notice_tx(tx, &wait_key(&step.workspace.scope), None, now)?;
     Ok(true)
 }
 
@@ -832,7 +822,7 @@ fn cancel_unstarted_cleanup_tx(
     now: i64,
 ) -> Result<()> {
     invalidate_cleanup_tx(tx, params![id, now])?;
-    super::super::coordination::sync_owner_wait_tx(tx, &wait_key(scope), None, now)?;
+    crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
     Ok(())
 }
 
@@ -869,28 +859,24 @@ fn sync_cleanup_update_wait_tx(
     blocked: bool,
 ) -> Result<()> {
     let key = wait_key(scope);
-    let reason: Option<String> = db!(tx
-        .query_row(
-            "SELECT json_extract(text,'$.reason') FROM messages
-         WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
-            [&key],
-            |row| row.get(0),
-        )
-        .optional());
     if blocked {
-        super::super::coordination::sync_owner_wait_tx(
+        crate::tasks::sync_task_notice_tx(
             tx,
             &key,
             Some(&OwnerWait {
                 reason: "task_cleanup_update_acceptance".to_owned(),
                 next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
                 next_at_ms: Some(now.saturating_add(30000)),
-                owner_action: Some("If this wait persists, inspect the update health decision and retained rollback backup.".to_owned()),
+                owner_action: None,
             }),
             now,
         )?;
-    } else if reason.as_deref() == Some("task_cleanup_update_acceptance") {
-        super::super::coordination::sync_owner_wait_tx(tx, &key, None, now)?;
+    } else if db!(tx.query_row(
+        "SELECT json_extract(counters,?2) IS 'task_cleanup_update_acceptance' FROM tasks WHERE id=?1",
+        params![scope.task, format!("$.waits.\"{key}\".value.reason")],
+        |row| row.get::<_, bool>(0),
+    )) {
+        crate::tasks::sync_task_notice_tx(tx, &key, None, now)?;
     }
     Ok(())
 }
@@ -945,9 +931,7 @@ fn record_cleanup_wait_tx(
         ),
         "update_acceptance" => (
             "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
-            Some(
-                "If this wait persists, inspect the update health decision and retained rollback backup.",
-            ),
+            None,
         ),
         _ if reconciling => (
             "Swarm will read the Workspace and refs again before authorizing any further effect.",
@@ -958,13 +942,13 @@ fn record_cleanup_wait_tx(
             None,
         ),
     };
-    super::super::coordination::sync_owner_wait_tx(
+    crate::tasks::sync_task_notice_tx(
         tx,
         &wait_key(scope),
         Some(&OwnerWait {
             reason: format!("task_cleanup_{reason}"),
             next_step: next_step.to_owned(),
-            next_at_ms: Some(now.saturating_add(30000)),
+            next_at_ms: owner_action.is_none().then(|| now.saturating_add(30000)),
             owner_action: owner_action.map(str::to_owned),
         }),
         now,

@@ -729,17 +729,22 @@ impl Store {
                     params![scope.op_id, encode_runtime_json(&reason)?, now],
                 ));
                 if work == TaskIntentWork::RecoverStart || kind == "stop" {
-                    if super::super::coordination::owner_wait_delivery_on(tx, &task_custody_wait_thread(scope))?.is_some() {
+                    // A distinct custody failure may already require Owner intervention.
+                    if db!(tx.query_row(
+                        "SELECT json_extract(counters,?2) IS NOT NULL FROM tasks WHERE id=?1",
+                        params![scope.task, format!("$.waits.\"{}\".value.owner_action", task_custody_wait_thread(scope))],
+                        |row| row.get::<_,bool>(0),
+                    )) {
                         return Ok(events);
                     }
-                    super::super::coordination::sync_owner_wait_tx(
+                    crate::tasks::sync_task_notice_tx(
                         tx,
                         &task_custody_wait_thread(scope),
                         Some(&core::api::OwnerWait {
                             reason: "task_custody_unproven".into(),
                             next_step: "Swarm will recheck the exact Attempt, including retained native history when available. Its Workspace and capacity stay reserved until custody closes.".into(),
                             next_at_ms: Some(retry_at_ms),
-                            owner_action: Some(format!("{detail}. Preserve the Workspace, native session, and original Runtime journal for readback.")),
+                            owner_action: None,
                         }),
                         now,
                     )?;

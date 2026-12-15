@@ -508,22 +508,6 @@ pub(super) fn close_retired_workspace_resume_waits_tx(
     Ok(())
 }
 
-/// Reconcile route Envelopes left open by older analysis subject writers.
-pub(super) fn close_settled_analysis_route_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE messages SET owner_wait_closed_at=?1
-         WHERE recipient=0 AND owner_wait_closed_at IS NULL
-           AND thread GLOB 'task-analysis-route:*'
-           AND EXISTS (
-             SELECT 1 FROM task_analysis_subjects s
-              WHERE s.packet_digest=substr(messages.thread,length('task-analysis-route:')+1)
-                AND s.closed_at IS NOT NULL
-           )",
-        [now],
-    ));
-    Ok(())
-}
-
 macro_rules! self_completion_mail {
     () => {
         "m.sender = 'swarm' AND EXISTS (
@@ -1254,30 +1238,6 @@ impl Store {
         };
         commit_transaction(tx, &self.write_faulted)?;
         Ok(attached)
-    }
-
-    pub fn sync_runtime_custody_wait(
-        &mut self,
-        scope: &eliot_core::ExecutionScope,
-        wait: Option<&eliot_core::api::OwnerWait>,
-        now: i64,
-    ) -> Result<()> {
-        scope.validate()?;
-        let subject = match scope {
-            eliot_core::ExecutionScope::AgentGeneration {
-                agent_id,
-                generation,
-            } => format!("runtime-adoption:agent:{agent_id}:{generation}"),
-            eliot_core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
-                format!("task-custody:{attempt_id}")
-            }
-        };
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        sync_owner_wait_tx(&tx, &subject, wait, now)?;
-        commit_transaction(tx, &self.write_faulted)
     }
 
     /// The single Runtime sweep can skip an unchanged notice on its snapshot.

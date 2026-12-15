@@ -128,19 +128,6 @@ pub(crate) fn persist_task_execution_transition_tx(
         supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
     }
     corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
-    if transition
-        .state
-        .current_attempt
-        .as_ref()
-        .is_none_or(|attempt| attempt.status != AttemptStatus::Starting)
-    {
-        super::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("task-workspace:{}", transition.state.task_id),
-            None,
-            now,
-        )?;
-    }
     let attempt = transition.state.current_attempt.as_ref();
     let before = attempt
         .map(|a| capacity::attempt_account_tx(tx, &a.id))
@@ -282,26 +269,11 @@ fn record_manager_exit_tx(
     }
     let restarts = super::tasks::record_task_manager_failure_tx(tx, &state.task_id, &attempt.id)?;
     if restarts == Some(3) {
-        let next_at = infra::schedule_local_retry_tx(
+        infra::schedule_local_retry_tx(
             tx,
             &state.task_id,
             state.rev,
             super::tasks::InfraRetryKind::Children,
-            now,
-        )?;
-        let wait = core::api::OwnerWait {
-            reason: "The manager ended three times without submitting a plan".into(),
-            next_step: "Swarm will recheck manager admission after the retry interval.".into(),
-            next_at_ms: Some(next_at),
-            owner_action: Some(super::tasks::infra_fixed_owner_action(
-                &state.task_id,
-                state.rev,
-            )),
-        };
-        super::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("task-manager:{}", state.task_id),
-            Some(&wait),
             now,
         )?;
     }

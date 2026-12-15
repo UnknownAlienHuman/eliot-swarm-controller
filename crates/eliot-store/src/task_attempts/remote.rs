@@ -508,9 +508,9 @@ impl Store {
                     reason:"cloud_orphaned".to_owned(),
                     next_step:"Swarm will keep the Copilot Attempt reserved and poll its original provider task until terminal custody is known.".to_owned(),
                     next_at_ms:Some(next_poll_at_ms),
-                    owner_action:Some("Review the Task's current revision and remote provider receipt.".to_owned()),
+                    owner_action:None,
                 };
-                super::super::coordination::sync_owner_wait_tx(
+                crate::tasks::sync_task_notice_tx(
                     tx,&format!("task-cloud:{}",scope.task),Some(&wait),now,
                 )?;
             }
@@ -612,7 +612,7 @@ impl Store {
                 events.extend(settle_noncurrent_remote_attempt_tx(tx, scope, now)?);
             }
             if runtime.orphan {
-                super::super::coordination::sync_owner_wait_tx(
+                crate::tasks::sync_task_notice_tx(
                     tx,&format!("task-cloud:{}",scope.task),None,now,
                 )?;
             }

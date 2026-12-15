@@ -247,9 +247,6 @@ impl Store {
                 if copy_from.is_some() { core::WorkspacePhase::Ready } else { core::WorkspacePhase::Creating },
                 json!({"handoff":handoff,"worktree_identity":worktree_identity}),now)?;
             require_workspace_change(transitions::bind_workspace_tx(tx, scope, now))?;
-            super::super::coordination::sync_owner_wait_tx(
-                tx, &format!("task-workspace:{}", scope.task), None, now,
-            )?;
             read_workspace(tx, scope)
         })
     }

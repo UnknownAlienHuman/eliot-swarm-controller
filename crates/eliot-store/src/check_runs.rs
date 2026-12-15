@@ -1226,7 +1226,7 @@ impl Store {
             owner_action: None,
         };
         self.task_write(|tx| {
-            super::coordination::sync_owner_wait_tx(
+            crate::tasks::sync_task_notice_tx(
                 tx,
                 &format!("task-check:{}", run.id),
                 Some(&wait),
@@ -1603,7 +1603,7 @@ fn sync_check_custody_wait_tx(
         next_at_ms: None,
         owner_action: None,
     });
-    super::coordination::sync_owner_wait_tx(tx, &format!("task-check:{id}"), wait.as_ref(), now)
+    crate::tasks::sync_task_notice_tx(tx, &format!("task-check:{id}"), wait.as_ref(), now)
 }
 
 fn sync_check_stall_wait_tx(

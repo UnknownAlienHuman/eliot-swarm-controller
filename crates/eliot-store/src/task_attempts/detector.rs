@@ -13,13 +13,14 @@ const MISSING_REPORT_STOP: &str = "missing-report-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
 const OWNER_STEER: &str = "owner-steer-";
+const STEER_RECHECK_MS: i64 = 30_000;
 
 pub(super) fn task_detector_steer_dispatch_sql() -> String {
     format!(
         "SELECT s.*, CASE WHEN s.state='planned' AND NOT EXISTS (
-           SELECT 1 FROM messages m WHERE m.recipient=0 AND m.thread='task-steer:' || s.op_id
-             AND m.owner_wait_closed_at IS NULL
-         ) THEN s.updated_at ELSE s.updated_at+30000 END AS deadline
+           SELECT 1 FROM tasks t WHERE t.id=s.task_id
+             AND json_extract(t.counters,'$.waits.\"task-steer:' || s.op_id || '\"') IS NOT NULL
+         ) THEN s.updated_at ELSE s.updated_at+{STEER_RECHECK_MS} END AS deadline
          FROM task_detector_steers s WHERE s.state IN ('planned','sending','unknown')
            AND NOT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
                           AND t.id=s.task_id AND a.attempt_id=s.attempt_id)"
@@ -399,11 +400,11 @@ impl Store {
                     params![steer.op_id, now, scope_json],
                 ));
                 if changed == 1 {
-                    super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, Some(&core::api::OwnerWait {
+                    crate::tasks::sync_task_notice_tx(tx, &wait_thread, Some(&core::api::OwnerWait {
                         reason: "detector_steer_disk_reserve".into(),
-                        next_step: "Swarm will recheck disk space before retrying this steer.".into(),
-                        next_at_ms: None,
-                        owner_action: Some(format!("{detail} Free space or revise the accepted workflow disk reserve.")),
+                        next_step: format!("{detail} Swarm will recheck disk space before retrying this steer."),
+                        next_at_ms: Some(now.saturating_add(STEER_RECHECK_MS)),
+                        owner_action: None,
                     }), now)?;
                 }
                 return Ok(Change::without_events(None));
@@ -417,7 +418,7 @@ impl Store {
             if changed != 1 {
                 return Ok(Change::without_events(None));
             }
-            super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, None, now)?;
+            crate::tasks::sync_task_notice_tx(tx, &wait_thread, None, now)?;
             let input = corrections::freeze_task_corrections_tx(
                 tx,
                 &steer.scope,
@@ -499,10 +500,11 @@ fn settle_task_detector_steer_tx(
         } else {
             "Wait for the current Task Attempt to accept input again.".into()
         },
-        next_at_ms: None,
+        next_at_ms: (outcome == TaskDispatchState::Unknown)
+            .then(|| now.saturating_add(STEER_RECHECK_MS)),
         owner_action: None,
     });
-    super::super::coordination::sync_owner_wait_tx(
+    crate::tasks::sync_task_notice_tx(
         tx,
         &format!("task-steer:{}", steer.op_id),
         wait.as_ref(),

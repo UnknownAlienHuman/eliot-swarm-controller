@@ -597,7 +597,7 @@ fn sync_external_ci_wait(
     };
     let mut wait = task_owner_wait_on(tx, &step.candidate.author.task, reason)?;
     wait.next_at_ms = Some(progress.next_probe_at);
-    crate::coordination::sync_owner_wait_tx(
+    crate::tasks::sync_task_notice_tx(
         tx,
         &format!("task:{}", step.candidate.author.task),
         Some(&wait),

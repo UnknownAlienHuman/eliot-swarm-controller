@@ -171,7 +171,7 @@ pub(crate) fn sync_dependency_gate_closed_tx(
     task: &str,
     now: i64,
 ) -> Result<()> {
-    crate::coordination::sync_owner_wait_tx(tx, &format!("task-dependency:{task}"), None, now)
+    crate::tasks::sync_task_notice_tx(tx, &format!("task-dependency:{task}"), None, now)
 }
 
 pub(super) fn retire_dependency_gate_tx(

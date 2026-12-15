@@ -16,6 +16,131 @@ pub(crate) fn write_task_infra_retry_tx(
     Ok(())
 }
 
+/// Store the current wait independently of delivery. Cleanup, CheckRuns and
+/// custody can outlive the current Attempt and must not replace its wait.
+pub(crate) fn sync_task_notice_tx(
+    tx: &Transaction<'_>,
+    thread: &str,
+    wait: Option<&core::api::OwnerWait>,
+    now: i64,
+) -> Result<()> {
+    write_task_wait_tx(tx, thread, wait, now, None)
+}
+
+fn write_task_wait_tx(
+    tx: &Transaction<'_>,
+    thread: &str,
+    wait: Option<&core::api::OwnerWait>,
+    now: i64,
+    imported_at: Option<i64>,
+) -> Result<()> {
+    let (kind, key) = thread
+        .split_once(':')
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing Task wait key"))?;
+    let lookup = match kind {
+        "task-cleanup" | "task-custody" => {
+            Some("SELECT task_id FROM task_attempts WHERE attempt_id=?1")
+        }
+        "task-check" => Some("SELECT task_id FROM check_runs WHERE id=?1"),
+        "task-steer" => Some("SELECT task_id FROM task_detector_steers WHERE op_id=?1"),
+        _ => None,
+    };
+    let task = match lookup {
+        Some(sql) => db!(tx
+            .query_row(sql, [key], |row| row.get::<_, String>(0))
+            .optional()),
+        None => Some(key.to_owned()),
+    };
+    let path = match kind {
+        "task" => "$.wait".to_owned(),
+        "task-manager" => "$.manager_wait".to_owned(),
+        "task-cloud" => "$.cloud_wait".to_owned(),
+        _ => format!("$.waits.\"{thread}\""),
+    };
+    let mut wait = wait.cloned();
+    if let Some(wait) = &mut wait
+        && wait.next_at_ms.is_some()
+    {
+        wait.owner_action = None;
+    }
+    // A ready Task already carries its complete blocker in the claim receipt.
+    if kind != "task-claim" {
+        let body = wait.as_ref().map(encode_json).transpose()?;
+        db!(tx.execute(
+            "UPDATE tasks SET counters=CASE WHEN ?3 IS NULL THEN json_remove(counters,?2)
+             ELSE json_set(counters,?2,json_object('value',json(?3),'since',
+               CASE WHEN json_extract(counters,?2||'.value.reason')=json_extract(?3,'$.reason')
+                    THEN json_extract(counters,?2||'.since') ELSE ?4 END)) END
+             WHERE id=?1 AND json_extract(counters,?2||'.value') IS NOT ?3
+               AND (?5 OR json_extract(counters,?2) IS NULL)",
+            params![
+                task,
+                path,
+                body,
+                imported_at.unwrap_or(now),
+                imported_at.is_none()
+            ],
+        ));
+    }
+    crate::coordination::sync_owner_wait_tx(
+        tx,
+        thread,
+        wait.as_ref().filter(|wait| wait.owner_action.is_some()),
+        now,
+    )
+}
+
+/// Import open pre-split notices on restart. Retain the original delivery
+/// (including its acknowledgement) when the Owner still has a decision.
+pub(crate) fn recover_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    let mut stmt = db!(tx.prepare(
+        "SELECT thread,text,admitted_at FROM messages WHERE recipient=0 AND sender='swarm'
+         AND owner_wait_closed_at IS NULL AND (thread GLOB 'task:*' OR thread GLOB 'task-*')"
+    ));
+    let rows = db!(stmt.query_map([], |row| Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, i64>(2)?
+    ))));
+    let notices = db!(rows.collect::<rusqlite::Result<Vec<_>>>());
+    for (thread, raw, since) in notices {
+        match thread.split_once(':').map(|(kind, _)| kind) {
+            Some("task-review-route" | "task-analysis-route" | "task-workspace") => {
+                crate::coordination::sync_owner_wait_tx(tx, &thread, None, now)?;
+                continue;
+            }
+            Some(
+                "task" | "task-cleanup" | "task-manager" | "task-claim" | "task-cloud"
+                | "task-dependency" | "task-dispatch" | "task-custody" | "task-check"
+                | "task-steer",
+            ) => {}
+            _ => continue,
+        }
+        let mut wait: core::api::OwnerWait = decode(&raw)?;
+        if matches!(
+            wait.reason.as_str(),
+            "task_cleanup_gate" | "task_cleanup_dirty_workspace"
+        ) {
+            wait.next_at_ms = None;
+        } else if wait.owner_action.as_deref() == Some("No action is needed now.")
+            || matches!(
+                wait.reason.as_str(),
+                "integration_target_access"
+                    | "integration_sender_access"
+                    | "integration_forge_unreadable"
+                    | "integration_ci_unreadable"
+                    | "detector_steer_disk_reserve"
+                    | TASK_REPLACEMENT_DISK_WAIT
+                    | "retained_claim_gate_rejected"
+            )
+        {
+            wait.owner_action = None;
+        }
+        write_task_wait_tx(tx, &thread, Some(&wait), now, Some(since))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn reset_task_aux_restarts_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
     db!(tx.execute(
         "UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',0) WHERE id=?1",
@@ -164,12 +289,7 @@ impl Store {
                 wait.next_step = "Recheck the plan after the owner resumes the Task.".into();
                 wait.owner_action = Some("Resume the Task when replanning may continue.".into());
             }
-            crate::coordination::sync_owner_wait_tx(
-                tx,
-                &format!("task:{task_id}"),
-                Some(&wait),
-                now,
-            )?;
+            crate::tasks::sync_task_notice_tx(tx, &format!("task:{task_id}"), Some(&wait), now)?;
             Ok(vec![insert_task_event(
                 tx,
                 now,
@@ -219,7 +339,7 @@ pub(crate) fn settle_task_plan_admission_tx(
     {
         let mut wait = task_owner_wait("children");
         wait.reason = format!("Task plan {} was not applied. {reason}", plan_id);
-        crate::coordination::sync_owner_wait_tx(tx, &format!("task:{task_id}"), Some(&wait), now)?;
+        crate::tasks::sync_task_notice_tx(tx, &format!("task:{task_id}"), Some(&wait), now)?;
     }
     insert_task_event(
         tx,
@@ -445,7 +565,7 @@ pub(crate) fn bind_dependency_gate_tx(
         "Approve or reject dependency Gate {} with swarm task gate-decide.",
         view.id,
     ));
-    crate::coordination::sync_owner_wait_tx(
+    crate::tasks::sync_task_notice_tx(
         tx,
         &format!("task-dependency:{}", view.task_id),
         Some(&wait),
@@ -524,12 +644,7 @@ pub(crate) fn edit_task_definition_tx(
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
-    crate::coordination::sync_owner_wait_tx(
-        tx,
-        &format!("task-claim:{}", task.task_id),
-        None,
-        now,
-    )?;
+    crate::tasks::sync_task_notice_tx(tx, &format!("task-claim:{}", task.task_id), None, now)?;
     let response = TaskMutationResponse {
         id: request.id.clone(),
         task_id: task.task_id,
@@ -642,28 +757,8 @@ pub(crate) fn apply_task_execution_state_tx(
     if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
         retire_dependency_gate_tx(tx, &state.task_id, state.status, now)?;
     }
-    if state.current_attempt.as_ref().is_some_and(|attempt| {
-        attempt.role == eliot_core::AttemptRole::Reviewer
-            && (state.status != TaskStatus::Review
-                || !matches!(
-                    attempt.status,
-                    eliot_core::AttemptStatus::Starting | eliot_core::AttemptStatus::Running
-                ))
-    }) {
-        crate::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("task-review-route:{}", state.task_id),
-            None,
-            now,
-        )?;
-    }
     if state.status != TaskStatus::Ready {
-        crate::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("task-claim:{}", state.task_id),
-            None,
-            now,
-        )?;
+        crate::tasks::sync_task_notice_tx(tx, &format!("task-claim:{}", state.task_id), None, now)?;
     }
     if state.status == TaskStatus::Running {
         let trial: bool = db!(tx.query_row(
@@ -676,6 +771,31 @@ pub(crate) fn apply_task_execution_state_tx(
         }
     }
     let wait = match state.status {
+        TaskStatus::Held
+            if state.held_reason.as_deref() == Some("gate:replace_executor")
+                && !db!(tx.query_row(
+                    "SELECT json_extract(gate_wait,'$.state') IS 'open'
+                   AND json_extract(gate_wait,'$.subject.kind') IS 'replace_executor'
+                 FROM tasks WHERE id=?1",
+                    [&state.task_id],
+                    |row| row.get::<_, bool>(0)
+                )) =>
+        {
+            Some("replacement_route")
+        }
+        TaskStatus::Held
+            if matches!(
+                state.held_reason.as_deref(),
+                Some("gate" | "gate:accept_review" | "gate:analysis_verdict")
+            ) && state
+                .current_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.status == core::AttemptStatus::Stopping) =>
+        {
+            let mut wait = task_owner_wait(state.held_reason.as_deref().unwrap_or("gate"));
+            wait.owner_action = None;
+            return sync_task_notice_tx(tx, &format!("task:{}", state.task_id), Some(&wait), now);
+        }
         TaskStatus::Held if state.held_reason.as_deref() == Some("provider") => {
             task_cyber_policy_wait_on(tx, &state.task_id)?
                 .filter(|refusal| refusal.r#final)

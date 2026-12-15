@@ -798,6 +798,34 @@ impl Store {
         )
     }
 
+    pub fn sync_runtime_custody_wait(
+        &mut self,
+        scope: &eliot_core::ExecutionScope,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        scope.validate()?;
+        self.task_write(|tx| match scope {
+            eliot_core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => coordination::sync_owner_wait_tx(
+                tx,
+                &format!("runtime-adoption:agent:{agent_id}:{generation}"),
+                wait,
+                now,
+            ),
+            eliot_core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
+                crate::tasks::sync_task_notice_tx(
+                    tx,
+                    &format!("task-custody:{attempt_id}"),
+                    wait,
+                    now,
+                )
+            }
+        })
+    }
+
     fn recover_on_restart_inner(
         &mut self,
         runtime_readbacks: &[AgentRuntimeReadback],
@@ -808,8 +836,8 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
+        crate::tasks::recover_task_waits_tx(&tx, now)?;
         restart_queue::close_resolved_update_stop_waits_tx(&tx, None, now)?;
-        coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {

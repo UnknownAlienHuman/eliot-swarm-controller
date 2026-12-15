@@ -396,7 +396,6 @@ pub(crate) fn refresh_replacement_for_claim_tx(
     state.status = TaskStatus::Held;
     state.held_reason = Some(REPLACE_WAIT.to_owned());
     tasks::apply_task_execution_state_tx(tx, &state, now)?;
-    tasks::sync_task_wait_tx(tx, &task.task_id, Some("replacement_route"), now)?;
     Ok(None)
 }
 
@@ -566,10 +565,9 @@ impl Store {
     pub fn task_replacement_disk_wait_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(
-            "SELECT t.id FROM tasks t JOIN messages m ON m.thread='task:' || t.id
+            "SELECT t.id FROM tasks t
              WHERE t.status='held' AND t.held_reason=?1
-               AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
-               AND json_extract(m.text,'$.reason')=?2 ORDER BY t.id"
+               AND json_extract(t.counters,'$.wait.value.reason')=?2 ORDER BY t.id"
         ));
         let rows = db!(statement
             .query_map(params![REPLACE_WAIT, TASK_REPLACEMENT_DISK_WAIT], |row| row
@@ -592,9 +590,8 @@ impl Store {
             return Ok(None);
         };
         let retrying_disk = db!(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread=?1 AND recipient=0
-               AND owner_wait_closed_at IS NULL AND json_extract(text,'$.reason')=?2)",
-            params![format!("task:{task}"), TASK_REPLACEMENT_DISK_WAIT],
+            "SELECT json_extract(counters,'$.wait.value.reason') IS ?2 FROM tasks WHERE id=?1",
+            params![task, TASK_REPLACEMENT_DISK_WAIT],
             |row| row.get::<_, bool>(0),
         ));
         if !retrying_disk
@@ -649,11 +646,9 @@ impl Store {
                             .unwrap_or("The workspace or Store is below its disk reserve.")
                     ),
                     next_at_ms: None,
-                    owner_action: Some(
-                        "Free disk space or revise the accepted workflow disk reserve.".into(),
-                    ),
+                    owner_action: None,
                 };
-                super::super::coordination::sync_owner_wait_tx(
+                crate::tasks::sync_task_notice_tx(
                     tx,
                     &format!("task:{}", task.task_id),
                     Some(&wait),

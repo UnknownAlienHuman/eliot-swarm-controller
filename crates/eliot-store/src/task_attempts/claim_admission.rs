@@ -292,7 +292,7 @@ pub(super) fn sync_manager_admission_wait(
             owner_action: blocker_owner_action(blocker.reason),
         })
     };
-    crate::coordination::sync_owner_wait_tx(tx, &format!("task-manager:{task}"), wait.as_ref(), now)
+    crate::tasks::sync_task_notice_tx(tx, &format!("task-manager:{task}"), wait.as_ref(), now)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -848,7 +848,7 @@ impl Store {
                 }
             }
             let Some(choice) = selected else {
-                crate::coordination::sync_owner_wait_tx(
+                crate::tasks::sync_task_notice_tx(
                     tx,
                     &format!("task:{}", current.task_id),
                     Some(&core::api::OwnerWait {
@@ -892,19 +892,6 @@ impl Store {
             };
             let snapshot_id = crate::tasks::retain_task_aggregate_report_tx(tx, &result, now)?;
             analysis::record_review_assignment_tx(tx, &scope, &result_ref, now)?;
-            if choice.independence == core::RouteIndependence::SameModel {
-                crate::coordination::sync_owner_wait_tx(
-                    tx,
-                    &format!("task-review-route:{}", scope.task),
-                    Some(&core::api::OwnerWait {
-                        reason: "The same model is reviewing the report in a fresh session.".into(),
-                        next_step: "Wait for the aggregate review verdict.".into(),
-                        next_at_ms: None,
-                        owner_action: None,
-                    }),
-                    now,
-                )?;
-            }
             events.push(insert_task_event(
                 tx, now, "task.aggregate_review_admitted", &scope.task, json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
             )?);

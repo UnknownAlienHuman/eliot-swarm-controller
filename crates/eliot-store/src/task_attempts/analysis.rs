@@ -86,20 +86,6 @@ pub struct TaskAnalysisRoute {
     pub independence: RouteIndependence,
 }
 
-fn sync_analysis_route_wait_tx(
-    tx: &Transaction<'_>,
-    packet: &str,
-    wait: Option<&core::api::OwnerWait>,
-    now: i64,
-) -> Result<()> {
-    super::super::coordination::sync_owner_wait_tx(
-        tx,
-        &format!("task-analysis-route:{packet}"),
-        wait,
-        now,
-    )
-}
-
 pub fn verdict_assignment_unavailable() -> Error {
     Error::new(
         ErrorCode::BadState,
@@ -296,16 +282,10 @@ impl Store {
             let mut events = persist_task_execution_transition_tx(tx,&transition,None,now)?;
             let recorded = insert_task_event(tx,now,"task.verdict_recorded",&scope.task,json!({"scope":scope,"verdict":verdict}))?;
             events.push(recorded.clone());
-            if aggregate && request.kind == TaskVerdictKind::Review {
-                super::super::coordination::sync_owner_wait_tx(
-                    tx,
-                    &format!("task-review-route:{}", scope.task),
-                    None,
-                    now,
-                )?;
-                if transition.state.held_reason.as_deref() == Some("analysis") {
-                    events.extend(enter_task_analysis_tx(tx, scope, &recorded, now)?);
-                }
+            if aggregate && request.kind == TaskVerdictKind::Review
+                && transition.state.held_reason.as_deref() == Some("analysis")
+            {
+                events.extend(enter_task_analysis_tx(tx, scope, &recorded, now)?);
             }
             if transition.state.status == TaskStatus::Queued {
                 super::super::tasks::record_task_queue_ticket_tx(tx, &scope.task, recorded.seq)?;
@@ -380,17 +360,6 @@ impl Store {
                 ErrorCode::Conflict,
                 "analysis subject changed during admission",
             ));
-        }
-        if independence == RouteIndependence::SameModel {
-            let wait = core::api::OwnerWait {
-                reason: "analysis_same_model".to_owned(),
-                next_step:
-                    "Run the analyst in a fresh session. No different model is currently available."
-                        .to_owned(),
-                next_at_ms: None,
-                owner_action: None,
-            };
-            sync_analysis_route_wait_tx(tx, &subject.packet_digest, Some(&wait), now)?;
         }
         events.push(super::super::insert_task_event(
             tx,
@@ -1095,7 +1064,7 @@ pub(super) fn finish_split_plan_tx(
 ) -> Result<()> {
     match receipt.status {
         TaskPlanStatus::AppliedRevision | TaskPlanStatus::Superseded => {
-            let closed = db!(tx.execute(
+            db!(tx.execute(
                 "UPDATE task_analysis_subjects SET closed_at=?1
                  WHERE packet_digest=?2 AND analyst_attempt_id=?3
                    AND json_extract(verdict,'$.plan_pending_id')=?4 AND closed_at IS NULL",
@@ -1106,9 +1075,6 @@ pub(super) fn finish_split_plan_tx(
                     request.id
                 ],
             ));
-            if closed != 0 {
-                sync_analysis_route_wait_tx(tx, &split.subject.packet_digest, None, now)?;
-            }
         }
         TaskPlanStatus::Rejected => {
             let scope = CommandScope {
@@ -1233,15 +1199,12 @@ fn apply_analysis_proposal_tx(
         )?
     };
     let restart_clean = !aggregate && verdict.request.verdict == TaskVerdictDecision::RestartClean;
-    let closed = db!(tx.execute(
+    db!(tx.execute(
         "UPDATE task_analysis_subjects SET closed_at=?2,
              verdict=CASE WHEN ?3 THEN json_set(verdict,'$.restart_clean_applied',json('true')) ELSE verdict END
          WHERE packet_digest=?1 AND closed_at IS NULL",
         params![packet, now, restart_clean],
     ));
-    if closed != 0 {
-        sync_analysis_route_wait_tx(tx, &packet, None, now)?;
-    }
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
     events.push(insert_task_event(
         tx,
@@ -1336,19 +1299,11 @@ pub(super) fn supersede_task_analysis_tx(
     previous_rev: i64,
     now: i64,
 ) -> Result<()> {
-    // The partial unique index allows at most one open subject per Task.
-    let closed_packet: Option<String> = db!(tx
-        .query_row(
-            "UPDATE task_analysis_subjects SET closed_at=?3
-             WHERE task_id=?1 AND rev<=?2 AND closed_at IS NULL
-             RETURNING packet_digest",
-            params![task, previous_rev, now],
-            |row| row.get(0),
-        )
-        .optional());
-    if let Some(packet) = closed_packet {
-        sync_analysis_route_wait_tx(tx, &packet, None, now)?;
-    }
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET closed_at=?3
+         WHERE task_id=?1 AND rev<=?2 AND closed_at IS NULL",
+        params![task, previous_rev, now],
+    ));
     Ok(())
 }
 

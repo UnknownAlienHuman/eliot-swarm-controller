@@ -449,7 +449,7 @@ impl Store {
                 transitions::clear_recovered_process_tx(tx, start, now)?;
             }
             settle_task_stop_on(tx, &stop_scope, retained_wip, now)?;
-            super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(start), None, now)?;
+            crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(start), None, now)?;
             if intent.attempt.role == AttemptRole::Reviewer && stop_scope.op_id.starts_with("verdict-stop-") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, &stop_scope, now)?);
             }

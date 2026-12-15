@@ -458,9 +458,12 @@ impl Store {
             attempt: transition.state.current_attempt.clone(),
             claim_blocker: primary,
             claim_blockers: blockers,
-            new_blocker_notice: changed_blocker
-                .then(|| blocker_transition.clone())
-                .flatten(),
+            new_blocker_notice: blocker_transition
+                .as_ref()
+                .filter(|wait| {
+                    changed_blocker && wait.owner_action.is_some() && wait.retry_at_ms.is_none()
+                })
+                .cloned(),
             blocker_transition,
             facts: transition.facts.clone(),
             gate_authority,
@@ -512,7 +515,7 @@ impl Store {
                     &input.task_id,
                     json!(blocker),
                 )?);
-                coordination::sync_owner_wait_tx(tx, &key, None, now)?;
+                crate::tasks::sync_task_notice_tx(tx, &key, None, now)?;
             }
             let transition = value.blocker_transition.as_ref().ok_or_else(|| {
                 Error::new(
@@ -526,7 +529,7 @@ impl Store {
                 next_at_ms: transition.retry_at_ms,
                 owner_action: transition.owner_action.clone(),
             };
-            coordination::sync_owner_wait_tx(tx, &key, Some(&wait), now)?;
+            crate::tasks::sync_task_notice_tx(tx, &key, Some(&wait), now)?;
         }
         events.splice(0..0, gate_events);
         Ok(Change { value, events })

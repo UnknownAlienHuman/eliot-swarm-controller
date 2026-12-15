@@ -540,57 +540,46 @@ fn project_task_scoped_waits(
 ) -> eliot_core::Result<()> {
     let mut statement = db
         .prepare_cached(
-            "SELECT m.thread,m.delivery_id,m.admitted_at,
-                    COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id),
-                    m.thread GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
+            "SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
+                    w.key GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
                     EXISTS (
-             SELECT 1 FROM integration_steps s WHERE s.task_id=c.task_id AND s.gen=c.gen
-               AND s.kind='cleanup' AND s.state='unknown'
-               AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id)
-         FROM messages m
-         LEFT JOIN task_attempt_custody c
-           ON (m.thread GLOB 'task-cleanup:*' OR m.thread GLOB 'task-custody:*')
-           AND c.attempt_id=substr(m.thread,length('task-custody:')+1)
-         LEFT JOIN check_runs r ON m.thread GLOB 'task-check:*'
-           AND r.id=substr(m.thread,length('task-check:')+1)
-         LEFT JOIN task_detector_steers s ON m.thread GLOB 'task-steer:*'
-           AND s.op_id=substr(m.thread,length('task-steer:')+1)
-           AND s.state IN ('planned','refused','unknown')
-         LEFT JOIN task_analysis_subjects a ON m.thread GLOB 'task-analysis-route:*'
-           AND a.packet_digest=substr(m.thread,length('task-analysis-route:')+1)
-           AND a.closed_at IS NULL
-         LEFT JOIN tasks t ON (
-           m.thread='task-review-route:' || t.id AND t.status='review'
-           OR m.thread='task-dispatch:' || t.id
-           OR m.thread='task-dependency:' || t.id AND t.pending_edit_id IS NOT NULL
-         )
-         WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
-           AND (?1 IS NULL OR m.thread=?1)
-           -- The current Stop already projects the live cause and deadline
-           -- on its Task. Keep the custody notice for detached Attempts.
-           AND NOT (m.thread GLOB 'task-custody:*' AND EXISTS (
-               SELECT 1 FROM tasks current JOIN task_runtime_intents i
-                 ON i.task_id=current.id AND i.gen=current.gen AND i.attempt_id=current.current_attempt_id
-               WHERE current.id=c.task_id AND i.attempt_id=c.attempt_id AND i.kind='stop'
-                 AND i.state IN ('sending','unknown')))
-           AND COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id) IS NOT NULL
-           AND (?2 IS NULL OR COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id)=?2)
+             SELECT 1 FROM integration_steps step WHERE step.task_id=t.id
+               AND step.kind='cleanup' AND step.state='unknown'
+               AND 'task-cleanup:' || json_extract(step.input,'$.scope.attempt_id')=w.key)
+         FROM tasks t, json_each(t.counters,'$.waits') w
+         LEFT JOIN task_detector_steers s ON w.key GLOB 'task-steer:*'
+           AND s.op_id=substr(w.key,length('task-steer:')+1)
+         WHERE (?1 IS NULL OR w.key=?1) AND (?2 IS NULL OR t.id=?2)
+           AND (w.key NOT GLOB 'task-steer:*' OR s.state IN ('planned','refused','unknown'))
+           AND (w.key NOT GLOB 'task-dependency:*' OR t.pending_edit_id IS NOT NULL)
+           -- The current Stop already projects its live retry. Detached
+           -- Attempts and separate Owner decisions remain visible.
+           AND NOT (w.key='task-custody:' || t.current_attempt_id
+             AND json_extract(w.value,'$.value.owner_action') IS NULL
+             AND EXISTS (SELECT 1 FROM task_runtime_intents i
+               WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
+                 AND i.kind='stop' AND i.state IN ('sending','unknown')))
          LIMIT CASE WHEN ?2 IS NULL THEN -1 ELSE 32 END",
         )
         .map_err(sql_error!())?;
     let mut rows = statement.query([exact, task_id]).map_err(sql_error!())?;
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let subject: String = row.get(0).map_err(sql_error!())?;
-        let delivery: String = row.get(1).map_err(sql_error!())?;
+        let raw: String = row.get(1).map_err(sql_error!())?;
+        let wait: OwnerWait = super::tasks::decode(&raw)?;
         let changed_at: i64 = row.get(2).map_err(sql_error!())?;
         let task: String = row.get(3).map_err(sql_error!())?;
         let custody_unknown: bool = row.get(4).map_err(sql_error!())?;
-        let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
-        let check_custody = envelope.wait.reason == "check_custody_unproven";
+        let delivery = if wait.owner_action.is_some() {
+            super::coordination::owner_wait_delivery_on(db, &subject)?
+        } else {
+            None
+        };
+        let check_custody = wait.reason == "check_custody_unproven";
         let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
-        let mut binding = delivery;
+        let mut binding = delivery.clone().unwrap_or(raw);
         let mut detail = None;
-        if envelope.wait.reason == "task_cleanup_gate"
+        if wait.reason == "task_cleanup_gate"
             && let Some(workspace) = subject.strip_prefix("task-cleanup:")
             && let Some(gate) =
                 super::task_integration::task_cleanup_gate_on(db, &task, Some(workspace))?
@@ -615,7 +604,7 @@ fn project_task_scoped_waits(
             args["reject"] = json!("Keep the archived Workspace.");
             choices.push(action("keep_workspace", "task.gate.decide", args));
         }
-        if envelope.wait.reason == "gate:dependency"
+        if wait.reason == "gate:dependency"
             && let Some(gate) = super::tasks::dependency_task_gate_on(db, &task)?
         {
             choices.push(approve_task_gate(&gate));
@@ -626,12 +615,12 @@ fn project_task_scoped_waits(
             binding,
             now,
             changed_at,
-            &envelope.wait.reason,
+            &wait.reason,
             None,
             choices,
         );
         entry.detail = detail;
-        entry.envelope = Some(envelope);
+        apply_owner_wait(db, &mut entry, delivery, wait)?;
         entry.blocks_work = custody_unknown || check_custody;
         entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error!())?;
         items.push(entry);
@@ -3202,38 +3191,51 @@ fn project_task_owner_wait(
     now: i64,
     row: super::task_attempts::TaskOwnerWaitRow,
 ) -> eliot_core::Result<OwnerInboxItem> {
-    use super::coordination::{owner_wait_delivery_on, owner_wait_envelope_on};
+    use super::coordination::owner_wait_delivery_on;
     use eliot_core::api::TaskStatus;
 
     let kind = row.intent_kind.as_ref().and_then(task_wait_label);
     let state = row.dispatch_state.as_ref().and_then(task_wait_label);
-    let outcome_unknown =
-        state.as_deref() == Some("unknown") || row.cloud_orphan_delivery_id.is_some();
-    let (mut wait, delivery, since) = if let Some(id) = &row.cloud_orphan_delivery_id {
-        let wait = owner_wait_envelope_on(db, id.clone())?.wait;
+    let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
+    let (mut wait, delivery, since) = if let Some(raw) = &row.cloud_orphan {
         (
-            wait,
-            Some(id.clone()),
+            super::tasks::decode(raw)?,
+            None,
             row.cloud_orphan_admitted_at_ms.unwrap_or(row.changed_at_ms),
         )
     } else if let Some(ref current) = row.state_wait {
-        let mut wait = if (row.status == TaskStatus::Held && current.reason != "gate:claim")
-            || current.hold_probe_active
-        {
-            let mut wait = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
-            wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
-            wait
-        } else if let Some(id) = &current.delivery_id {
-            owner_wait_envelope_on(db, id.clone())?.wait
-        } else {
-            super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?
+        let saved = current
+            .saved
+            .as_deref()
+            .map(super::tasks::decode::<OwnerWait>)
+            .transpose()?;
+        // Held evidence (scanner, custody or probe) may change between
+        // transitions. Preserve a more specific wait recorded by its controller.
+        let mut wait = match saved {
+            Some(wait)
+                if !current.hold_probe_active
+                    && (current.manager
+                        || row.status != TaskStatus::Held
+                        || wait.reason != current.reason) =>
+            {
+                wait
+            }
+            saved => {
+                let mut live = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
+                live.next_at_ms = live
+                    .next_at_ms
+                    .or_else(|| saved.and_then(|wait| wait.next_at_ms));
+                live
+            }
         };
+        if wait.reason == "provider" {
+            wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
+        }
         if current.hold_probe_active {
             wait.next_step = "Read the result of the current provider probe.".to_owned();
             wait.owner_action = None;
         }
-        // The retained queued notice is written once on entry; its blocker
-        // changes without a new notice, so read the current queue fence.
+        // The queue fence can change without a Task transition.
         if row.status == TaskStatus::Queued
             && wait.reason == "queued"
             && let Some(blocker) =
@@ -3241,29 +3243,30 @@ fn project_task_owner_wait(
         {
             wait.next_step = blocker;
         }
-        (wait, current.delivery_id.clone(), current.since_ms)
-    } else if let Some(kind) = kind.as_deref() {
-        let delivery = if kind == "start" && state.as_deref() == Some("planned") {
-            owner_wait_delivery_on(db, &format!("task-workspace:{}", row.task_id))?
+        let delivery = if wait.owner_action.is_some() && wait.next_at_ms.is_none() {
+            let prefix = if current.manager {
+                "task-manager"
+            } else {
+                "task"
+            };
+            owner_wait_delivery_on(db, &format!("{prefix}:{}", row.task_id))?
         } else {
             None
         };
-        let wait = if delivery.is_some() {
-            super::task_attempts::task_workspace_owner_wait(row.retry_at_ms)
+        (wait, delivery, current.since_ms)
+    } else if let Some(kind) = kind.as_deref() {
+        let blocked = if outcome_unknown {
+            "unknown"
         } else {
-            let blocked = if outcome_unknown {
-                "unknown"
-            } else {
-                "blocked"
-            };
-            OwnerWait {
-                reason: format!("task_{kind}_{blocked}"),
-                next_step: row.next_step.clone(),
-                next_at_ms: row.retry_at_ms,
-                owner_action: row.owner_action.clone(),
-            }
+            "blocked"
         };
-        (wait, delivery, row.changed_at_ms)
+        let wait = OwnerWait {
+            reason: format!("task_{kind}_{blocked}"),
+            next_step: row.next_step.clone(),
+            next_at_ms: row.retry_at_ms,
+            owner_action: None,
+        };
+        (wait, None, row.changed_at_ms)
     } else {
         let reason = row
             .claim_reason
@@ -3275,7 +3278,11 @@ fn project_task_owner_wait(
                     "Invalid Task claim blocker reason",
                 )
             })?;
-        let delivery = owner_wait_delivery_on(db, &format!("task-claim:{}", row.task_id))?;
+        let delivery = if row.owner_action.is_some() && row.retry_at_ms.is_none() {
+            owner_wait_delivery_on(db, &format!("task-claim:{}", row.task_id))?
+        } else {
+            None
+        };
         let wait = OwnerWait {
             reason: format!("task_claim_blocked_{reason}"),
             next_step: if row.next_step.is_empty() {
@@ -3284,13 +3291,12 @@ fn project_task_owner_wait(
                 row.next_step.clone()
             },
             next_at_ms: row.retry_at_ms,
-            owner_action: row.owner_action.clone(),
+            owner_action: row.owner_action.filter(|_| row.retry_at_ms.is_none()),
         };
         (wait, delivery, row.changed_at_ms)
     };
 
-    // The retained notice is deduplicated by reason. Read the deadline
-    // from the live Step, even when another observation has the same cause.
+    // The Step can be rescheduled without a Task transition.
     if (row.status == TaskStatus::Integrating || wait.reason == "integration_unknown")
         && let Some((due, outcome)) = db
             .query_row(
@@ -3309,10 +3315,7 @@ fn project_task_owner_wait(
             wait.next_step = "The branch lease was rejected again. Swarm will read the branch tip before attempting a new push.".into();
         }
     }
-    if kind.as_deref() == Some("stop")
-        && row.state_wait.is_some()
-        && row.cloud_orphan_delivery_id.is_none()
-    {
+    if kind.as_deref() == Some("stop") && row.state_wait.is_some() && row.cloud_orphan.is_none() {
         wait.next_at_ms = row.retry_at_ms;
         wait.next_step = format!("{} {}", row.next_step, wait.next_step);
     }
@@ -3396,23 +3399,6 @@ fn project_task_owner_wait(
         }
         choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
         executor_gate_id = Some(gate.id);
-    }
-    if let Some(id) = &delivery
-        && row.status == TaskStatus::Held
-    {
-        let recorded = owner_wait_envelope_on(db, id.clone())?.wait;
-        if wait.reason == "gate:replace_executor"
-            && recorded.reason == super::tasks::TASK_REPLACEMENT_DISK_WAIT
-        {
-            wait = recorded;
-        } else if recorded.reason == wait.reason && wait.next_at_ms.is_none() {
-            wait.next_at_ms = recorded.next_at_ms;
-        } else if recorded.reason != wait.reason {
-            detail = Some(match detail {
-                Some(evidence) => format!("{}\n{evidence}", recorded.reason),
-                None => recorded.reason,
-            });
-        }
     }
     if !executor_can_approve && wait.reason == "gate:replace_executor" {
         crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;

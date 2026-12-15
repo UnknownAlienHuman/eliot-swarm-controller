@@ -67,7 +67,5 @@ pub(super) const TASK_MANAGER_CLAIM_OWNER: &str = "COALESCE((SELECT json_extract
 pub(super) const TASK_MANAGER_AUTO_DUE: &str = "COALESCE((
     SELECT COALESCE(json_extract(definition,'$.plan.manager'),'auto')='auto'
        AND (COALESCE(json_extract(definition,'$.gate.claim'),'auto')<>'owner'
-        OR NOT EXISTS(SELECT 1 FROM messages m
-            WHERE m.thread='task-manager:' || t.id AND m.recipient=0
-              AND m.owner_wait_closed_at IS NULL AND json_extract(m.text,'$.reason')='gate:manager_claim'))
+        OR json_extract(t.counters,'$.manager_wait.value.reason') IS NOT 'gate:manager_claim')
     FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),1)";
