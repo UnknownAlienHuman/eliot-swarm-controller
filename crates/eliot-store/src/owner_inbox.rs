@@ -194,7 +194,7 @@ pub(super) fn project_into(
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_trigger_waits(connection, now, items, &mut liveness, &[])?;
-    project_task_scoped_waits(connection, now, items, None, None)?;
+    project_task_scoped_waits(connection, now, items, None)?;
     project_supervisor_waits(connection, now, items, None)?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
@@ -269,8 +269,10 @@ pub(crate) fn project_item(
         let mut items = Vec::new();
         if let Some(task) = subject.strip_prefix("task:") {
             project_task_owner_waits(db, now, &mut items, Some(task))?;
-        } else {
-            project_task_scoped_waits(db, now, &mut items, Some(subject), None)?;
+        } else if let Some((kind, key)) = subject.split_once(':')
+            && let Some(task) = super::tasks::task_wait_owner_on(db, kind, key)?
+        {
+            project_task_scoped_waits(db, now, &mut items, Some((&task, Some(subject))))?;
         }
         return Ok(items.pop().filter(|item| item.subject == subject));
     }
@@ -420,7 +422,7 @@ impl crate::Store {
         let mut items = Vec::new();
         items.extend(project_task_controls(&self.connection, now, task_id)?);
         project_task_owner_waits(&self.connection, now, &mut items, Some(task_id))?;
-        project_task_scoped_waits(&self.connection, now, &mut items, None, Some(task_id))?;
+        project_task_scoped_waits(&self.connection, now, &mut items, Some((task_id, None)))?;
         Ok(items
             .into_iter()
             .filter_map(|item| {
@@ -535,22 +537,26 @@ fn project_task_scoped_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
-    exact: Option<&str>,
-    task_id: Option<&str>,
+    scope: Option<(&str, Option<&str>)>,
 ) -> eliot_core::Result<()> {
-    let mut statement = db
-        .prepare_cached(
-            "SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
-                    w.key GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
-                    EXISTS (
+    // Keep t.id an unconditional primary-key lookup before expanding waits.
+    let (predicate, bindings): (_, &[&dyn ToSql]) = match &scope {
+        Some((task, Some(subject))) => ("t.id=?1 AND w.key=?2 LIMIT 1", &[task, subject]),
+        Some((task, None)) => ("t.id=?1 LIMIT 32", &[task]),
+        None => ("", &[]),
+    };
+    let mut statement = projection_query(
+        db,
+        "SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
+                w.key GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
+                EXISTS (
              SELECT 1 FROM integration_steps step WHERE step.task_id=t.id
                AND step.kind='cleanup' AND step.state='unknown'
                AND 'task-cleanup:' || json_extract(step.input,'$.scope.attempt_id')=w.key)
          FROM tasks t, json_each(t.counters,'$.waits') w
          LEFT JOIN task_detector_steers s ON w.key GLOB 'task-steer:*'
            AND s.op_id=substr(w.key,length('task-steer:')+1)
-         WHERE (?1 IS NULL OR w.key=?1) AND (?2 IS NULL OR t.id=?2)
-           AND (w.key NOT GLOB 'task-steer:*' OR s.state IN ('planned','refused','unknown'))
+         WHERE (w.key NOT GLOB 'task-steer:*' OR s.state IN ('planned','refused','unknown'))
            AND (w.key NOT GLOB 'task-dependency:*' OR t.pending_edit_id IS NOT NULL)
            -- The current Stop already projects its live retry. Detached
            -- Attempts and separate Owner decisions remain visible.
@@ -558,11 +564,11 @@ fn project_task_scoped_waits(
              AND json_extract(w.value,'$.value.owner_action') IS NULL
              AND EXISTS (SELECT 1 FROM task_runtime_intents i
                WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
-                 AND i.kind='stop' AND i.state IN ('sending','unknown')))
-         LIMIT CASE WHEN ?2 IS NULL THEN -1 ELSE 32 END",
-        )
-        .map_err(sql_error!())?;
-    let mut rows = statement.query([exact, task_id]).map_err(sql_error!())?;
+                 AND i.kind='stop' AND i.state IN ('sending','unknown')))",
+        predicate,
+        bindings,
+    )?;
+    let mut rows = statement.query(bindings).map_err(sql_error!())?;
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let subject: String = row.get(0).map_err(sql_error!())?;
         let raw: String = row.get(1).map_err(sql_error!())?;

@@ -27,6 +27,22 @@ pub(crate) fn sync_task_notice_tx(
     write_task_wait_tx(tx, thread, wait, now, None)
 }
 
+pub(crate) fn task_wait_owner_on(
+    conn: &Connection,
+    kind: &str,
+    key: &str,
+) -> Result<Option<String>> {
+    let sql = match kind {
+        "task-cleanup" | "task-custody" => "SELECT task_id FROM task_attempts WHERE attempt_id=?1",
+        "task-check" => "SELECT task_id FROM check_runs WHERE id=?1",
+        "task-steer" => "SELECT task_id FROM task_detector_steers WHERE op_id=?1",
+        _ => return Ok(Some(key.to_owned())),
+    };
+    conn.query_row(sql, [key], |row| row.get(0))
+        .optional()
+        .map_err(sql_error!())
+}
+
 fn write_task_wait_tx(
     tx: &Transaction<'_>,
     thread: &str,
@@ -37,20 +53,7 @@ fn write_task_wait_tx(
     let (kind, key) = thread
         .split_once(':')
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing Task wait key"))?;
-    let lookup = match kind {
-        "task-cleanup" | "task-custody" => {
-            Some("SELECT task_id FROM task_attempts WHERE attempt_id=?1")
-        }
-        "task-check" => Some("SELECT task_id FROM check_runs WHERE id=?1"),
-        "task-steer" => Some("SELECT task_id FROM task_detector_steers WHERE op_id=?1"),
-        _ => None,
-    };
-    let task = match lookup {
-        Some(sql) => db!(tx
-            .query_row(sql, [key], |row| row.get::<_, String>(0))
-            .optional()),
-        None => Some(key.to_owned()),
-    };
+    let task = task_wait_owner_on(tx, kind, key)?;
     let path = match kind {
         "task" => "$.wait".to_owned(),
         "task-manager" => "$.manager_wait".to_owned(),
