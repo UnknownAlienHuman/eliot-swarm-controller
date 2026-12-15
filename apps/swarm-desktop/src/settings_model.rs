@@ -12,7 +12,7 @@
 
 use eliot_core::ErrorCode;
 use eliot_core::api::{SettingsHistoryEntry, SettingsHistoryStatus, SettingsSaveResponse};
-use eliot_core::{RouteQuotaStatus, RouteSkipReason, RoutingDecision};
+use eliot_core::{RouteSkipReason, RoutingDecision};
 use serde_json::{Map, Value, json};
 
 /// The routing roles every launch path knows, shown even when unset.
@@ -827,12 +827,7 @@ pub fn decision_lines(decision: &RoutingDecision) -> (String, Vec<String>) {
     };
     let headline = match &decision.profile {
         Some(profile) => {
-            let quota = match decision.quota_status {
-                RouteQuotaStatus::Supported => "",
-                RouteQuotaStatus::Unsupported => "; quota not reported",
-                RouteQuotaStatus::Unknown => "; quota unknown",
-            };
-            format!("Routing picks {profile}{role}: {}{quota}", decision.reason)
+            format!("Routing picks {profile}{role}: {}", decision.reason)
         }
         None if decision.skipped.is_empty() => {
             format!("No model is set{role}; add one in Settings › Routing")

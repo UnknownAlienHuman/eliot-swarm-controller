@@ -222,8 +222,7 @@ impl AcceptedRouteBinding {
 }
 
 /// The routing choice frozen at launch admission. `profile` is absent when
-/// policy had no available candidate; `quota_status` keeps unsupported or
-/// unavailable readback visible even when the selected candidate is usable.
+/// policy had no available candidate.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingDecision {
@@ -232,7 +231,16 @@ pub struct RoutingDecision {
     pub source: String,
     pub reason: String,
     pub skipped: Vec<RouteSkip>,
-    pub quota_status: RouteQuotaStatus,
+    /// Retired `quota_status` key, accepted when reading stored decisions.
+    #[serde(
+        default,
+        rename = "quota_status",
+        skip_serializing,
+        deserialize_with = "ignore_retired_quota_status"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_quota_status: (),
     /// Frozen, ordered tail of an Owner's opted-in role launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_failover: Option<Vec<String>>,
@@ -249,9 +257,6 @@ pub enum RouteSkipReason {
     MissingProfileCommand,
     ProviderHold,
     ProviderFailure,
-    QuotaExhausted,
-    QuotaReserve,
-    QuotaUnknown,
     CapacityFull,
     Unauthorized,
     /// The candidate's frozen authority is not provably equal or narrower.
@@ -276,9 +281,6 @@ impl RouteSkipReason {
             }
             Self::ProviderHold => "provider on hold",
             Self::ProviderFailure => "provider refused the previous attempt",
-            Self::QuotaExhausted => "quota used up",
-            Self::QuotaReserve => "owner quota reserve",
-            Self::QuotaUnknown => "quota unknown and profile requires a reading",
             Self::CapacityFull => "at capacity",
             Self::Unauthorized => "not allowed here",
             Self::WiderAuthority => "authority wider than the source",
@@ -304,7 +306,23 @@ pub enum RouteQuotaStatus {
 pub struct RouteSkip {
     pub profile: String,
     pub reason: RouteSkipReason,
-    pub quota_status: RouteQuotaStatus,
+    /// Retired `quota_status` key, accepted when reading stored decisions.
+    #[serde(
+        default,
+        rename = "quota_status",
+        skip_serializing,
+        deserialize_with = "ignore_retired_quota_status"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_quota_status: (),
+}
+
+// Accept the retired `quota_status` key when reading stored decisions.
+fn ignore_retired_quota_status<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
 }
 
 /// Explicit selectors belong to an ad-hoc launch or a saved role profile.

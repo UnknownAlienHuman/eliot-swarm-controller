@@ -632,7 +632,6 @@ pub(crate) use eliot_core::api::harness::QuotaMapping;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct QuotaHeadroom {
     pub max_used: Option<f64>,
-    pub weekly_used: Option<f64>,
 }
 
 /// Scoped native evidence and the time used to settle a retained quota hold.
@@ -758,9 +757,6 @@ fn quota_headroom<'a>(
             continue;
         };
         headroom.max_used = Some(headroom.max_used.map_or(used, |prior| prior.max(used)));
-        if window.weekly {
-            headroom.weekly_used = Some(headroom.weekly_used.map_or(used, |prior| prior.max(used)));
-        }
     }
     headroom
 }

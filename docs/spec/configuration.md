@@ -1613,9 +1613,8 @@ launch with input can claim a due probe for an unknown-reset hold.
 Unknown quota is reported as unknown rather than fabricated availability. Freeze the
 chosen profile and selection reason on the launch command/event before dispatch.
 The retained [`RoutingDecision` and `RouteSkip` DTOs](../../crates/eliot-core/src/routing.rs)
-carry the role, optional selected profile, source and reason, ordered typed skips and
-quota readback status (`supported`, `unsupported` or `unknown`). Exhaustion is a
-typed skip reason, separate from whether the provider supplied quota readback. A decision
+carry the role, optional selected profile, source and reason, and ordered typed
+skips. A decision
 with no selected profile lists the candidates that were skipped; an unconfigured
 Owner role or an explicit nondefault child role remains a routing miss. A child
 requesting an unconfigured default role uses its inherited profile as the sole candidate.
@@ -1634,29 +1633,11 @@ switch keeps the executable bound to the source generation.
 
 #### Owner quota reserve (#872)
 
-Set `quota_reserve_percent` on a named profile to an integer from 0 through 100.
-Omission reserves 20 percentage points for the Owner on named Claude profiles.
-The reserve uses confirmed subscription usage when it is available. Other
-profiles default to 0, including Codex and Muse. Set the key to 0 to turn off
-the reserve on a named profile. A new
-automatic launch skips the route with `quota_reserve` when current usage of any
-applicable window is strictly greater than `100 - quota_reserve_percent`.
-`quota_unknown = "admit"` is the default. Set it to `"hold"` to skip with
-`quota_unknown` when no current applicable numerical reading is available,
-including when all observed windows are unmapped or the reader is unsupported.
-`swarm quota` shows the route's reserve readback and unknown policy.
-The current profile settings apply even when
-a child inherits its manager's previously frozen native route.
-
-The reserve applies to new Agent children, automated assignments, and rule and
-timer launches, including explicit profile choices. Owner-initiated launches and
-messages and in-flight turns are exempt.
+`quota_reserve_percent` and `quota_unknown` are retired profile keys: the
+parser accepts and ignores them, settings save strips them, and routing
+produces no quota skip reason or quota status from them.
+`swarm quota` shows the route's reserve readback.
 Provider holds and real provider limits retain their existing force.
-An automatic role with an explicitly configured positive reserve or
-`quota_unknown = "hold"` ranks eligible candidates by lowest observed weekly
-usage, using the most-used applicable weekly window for a route. Candidates with a
-weekly reading precede those without one, and configured order breaks ties.
-The built-in reserve alone preserves configured order among eligible routes.
 Routing retains the
 automation class of waiting work. A waiting automatic role launch evaluates
 its configured candidates again on each attempt. A waiting explicit profile

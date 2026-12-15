@@ -36,36 +36,15 @@ impl LaunchRouting<'_> {
     }
 }
 
-/// A stale frozen profile must not apply quota policy after its registered
-/// harness has lost readback support. Unknown harnesses are not classified
-/// here; profile resolution rejects them separately.
-fn known_no_quota_readback(snapshot: &Value) -> bool {
-    snapshot
-        .get("harness")
-        .and_then(Value::as_str)
-        .and_then(eliot_core::api::HarnessCapabilities::for_harness)
-        .is_some_and(|capabilities| capabilities.quota_readback.is_none())
-}
-
 pub(super) struct CandidateQuota {
     pub(super) status: RouteQuotaStatus,
     pub(super) unmapped: bool,
-    headroom: Option<catalog::QuotaHeadroom>,
-}
-
-impl CandidateQuota {
-    fn weekly_used(&self) -> Option<f64> {
-        self.headroom
-            .as_ref()
-            .and_then(|headroom| headroom.weekly_used)
-    }
 }
 
 struct AvailableRoute {
     name: String,
     harness: String,
     snapshot: Value,
-    quota: CandidateQuota,
 }
 
 /// Who may succeed a source whose successor no Owner chose by hand.
@@ -380,7 +359,7 @@ impl Router {
             source: format!("settings.routing.{role}"),
             reason: "no available candidate".into(),
             skipped: Vec::new(),
-            quota_status: RouteQuotaStatus::Unknown,
+            legacy_quota_status: (),
             provider_failover: (provider_reactions
                 && routing.auto_handoff()
                 && routing.provider_failover()
@@ -465,9 +444,8 @@ impl Router {
         decision.skipped.push(RouteSkip {
             profile: source.profile.clone(),
             reason: RouteSkipReason::ProviderFailure,
-            quota_status: decision.quota_status,
+            legacy_quota_status: (),
         });
-        decision.quota_status = RouteQuotaStatus::Unknown;
         let routing = crate::config::load_routing_config(&self.inner.data_root)?;
         let candidates: Vec<_> = automatic_fallback(routing)?
             .into_iter()
@@ -743,7 +721,7 @@ impl Router {
                     HandoffReason::CyberPolicy => RouteSkipReason::CyberPolicy,
                     _ => RouteSkipReason::ProviderFailure,
                 },
-                quota_status: RouteQuotaStatus::Unknown,
+                legacy_quota_status: (),
             });
         }
         let reason = match route.reason {
@@ -775,7 +753,7 @@ impl Router {
             profile: None,
             reason,
             skipped,
-            quota_status: RouteQuotaStatus::Unknown,
+            legacy_quota_status: (),
             provider_failover: None,
             owner_automation: true,
         };
@@ -834,33 +812,19 @@ impl Router {
         let mut selected: Option<AvailableRoute> = None;
         let mut candidates = candidates.into_iter();
         for name in candidates.by_ref() {
-            let mut quota_status = RouteQuotaStatus::Unknown;
             let evaluated = self
-                .routing_candidate(
-                    principal,
-                    request,
-                    &name,
-                    parent,
-                    &mut quota_status,
-                    &mut preflight,
-                )
+                .routing_candidate(principal, request, &name, parent, &mut preflight)
                 .await?;
             match evaluated {
                 Ok(candidate) => {
-                    if selected.as_ref().is_none_or(|prior| {
-                        candidate.quota.weekly_used().is_some_and(|used| {
-                            prior.quota.weekly_used().is_none_or(|first| used < first)
-                        })
-                    }) {
-                        selected = Some(candidate);
-                    }
+                    selected = Some(candidate);
                     break;
                 }
                 Err(reason) => {
                     decision.skipped.push(RouteSkip {
                         profile: name,
                         reason,
-                        quota_status,
+                        legacy_quota_status: (),
                     });
                 }
             }
@@ -869,7 +833,6 @@ impl Router {
             name,
             harness,
             snapshot,
-            quota,
         }) = selected
         {
             decision.profile = Some(name.clone());
@@ -881,7 +844,6 @@ impl Router {
             if let Some(fallback) = &mut decision.provider_failover {
                 fallback.retain(|route| route != &name);
             }
-            decision.quota_status = quota.status;
             request.args["profile_choice"] = serde_json::to_value(decision)
                 .map_err(|_| Error::new(ErrorCode::Internal, "routing decision encoding failed"))?;
             return Ok((name, harness, snapshot));
@@ -914,7 +876,6 @@ impl Router {
         request: &SubmitCommand,
         name: &str,
         parent: Option<&Agent>,
-        quota_status: &mut RouteQuotaStatus,
         preflight: &mut RoutePreflight,
     ) -> Result<std::result::Result<AvailableRoute, RouteSkipReason>> {
         if let Some(parent) = parent
@@ -1078,11 +1039,7 @@ impl Router {
             self.resolve_launch_default(&harness, name, &mut snapshot, deadline)
                 .await?;
         }
-        let quota = self
-            .read_candidate_quota(name, &harness, &snapshot, deadline)
-            .await;
-        *quota_status = quota.status;
-        // Passive reads can take time. Recheck live state before freezing.
+        // Recheck live state before freezing.
         {
             if !preflight.preview {
                 self.refresh_model_hold(name, &snapshot).await;
@@ -1107,34 +1064,7 @@ impl Router {
             name: name.to_owned(),
             harness,
             snapshot,
-            quota,
         }))
-    }
-
-    async fn read_candidate_quota(
-        &self,
-        profile: &str,
-        harness: &str,
-        snapshot: &Value,
-        deadline: std::time::Instant,
-    ) -> CandidateQuota {
-        if known_no_quota_readback(snapshot) {
-            return CandidateQuota {
-                status: RouteQuotaStatus::Unsupported,
-                unmapped: false,
-                headroom: None,
-            };
-        }
-        let evidence = self
-            .quota_for_snapshot(
-                harness.to_owned(),
-                Some(snapshot.clone()),
-                profile.to_owned(),
-                deadline,
-            )
-            .await
-            .ok();
-        route_quota(evidence.as_ref(), snapshot, now_ms())
     }
 }
 
@@ -1195,7 +1125,6 @@ pub(super) fn route_quota(
             return CandidateQuota {
                 status: RouteQuotaStatus::Unknown,
                 unmapped: true,
-                headroom: None,
             };
         }
         return CandidateQuota {
@@ -1205,7 +1134,6 @@ pub(super) fn route_quota(
                 RouteQuotaStatus::Unknown
             },
             unmapped: false,
-            headroom: Some(projection.headroom),
         };
     }
     let status = if quota.is_some_and(|quota| quota.response.status == "unsupported") {
@@ -1216,6 +1144,5 @@ pub(super) fn route_quota(
     CandidateQuota {
         status,
         unmapped: false,
-        headroom: None,
     }
 }
