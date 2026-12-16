@@ -24,6 +24,11 @@ pub fn hex_digest(bytes: &[u8]) -> String {
     hex
 }
 
+/// Lowercase hexadecimal SHA-256, shared by every digest boundary.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
+}
+
 /// Whether the value is lowercase ASCII hex of exactly the requested length.
 pub fn is_lowercase_hex(value: &str, length: usize) -> bool {
     value.len() == length

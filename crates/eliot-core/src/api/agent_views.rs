@@ -2830,6 +2830,44 @@ pub fn diagnosis_reason(steps: &[DiagnoseStep]) -> Option<&DiagnoseStep> {
 }
 
 impl DiagnoseStep {
+    pub fn user_message(&self) -> String {
+        use crate::presentation::{agent_verdict, reason_message, reason_words};
+
+        if self.kind == "worktree.remove"
+            && let (Some(code), Some(message)) = (self.code.as_deref(), self.message.as_deref())
+        {
+            return format!("{code}: {message}");
+        }
+        if self.kind == "process" {
+            let words = reason_words(self.code.as_deref().unwrap_or("unknown"));
+            return match self
+                .message
+                .as_deref()
+                .filter(|reason| !reason.trim().is_empty())
+            {
+                Some(reason) => format!("{words}: {}", reason_words(reason)),
+                None => words,
+            };
+        }
+        if self.kind == "agent"
+            && self.message.is_none()
+            && let Some(code) = self.code.as_deref()
+        {
+            let state =
+                serde_json::from_value::<AgentState>(serde_json::Value::String(code.to_owned()));
+            // A bare busy or unknown agent step reads as its row label.
+            if let Ok(state) = state
+                && matches!(state, AgentState::Busy | AgentState::Unknown)
+            {
+                return agent_verdict(state, None).label.to_owned();
+            }
+        }
+        reason_message(
+            self.code.as_deref().unwrap_or("unknown"),
+            self.message.as_deref().unwrap_or_default(),
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.kind.chars().count() > 64
             || self
