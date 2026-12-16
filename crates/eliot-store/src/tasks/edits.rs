@@ -109,15 +109,14 @@ pub(crate) fn validate_task_edit_on(
             "existing Task mode",
         ));
     }
-    if request.definition.project_id != task.project_id {
-        if !task.project_id.is_empty() || task.status != TaskStatus::Ready {
-            return Err(Error::invalid_field(
-                "definition.project_id",
-                "immutable registered Project ID",
-            ));
-        }
+    let binds_project = request.definition.project_id != task.project_id;
+    if binds_project && (!task.project_id.is_empty() || task.status != TaskStatus::Ready) {
+        return Err(Error::invalid_field(
+            "definition.project_id",
+            "immutable registered Project ID",
+        ));
     }
-    if request.definition.project_id != task.project_id
+    if binds_project
         || (task.kind != TaskKind::Change && request.definition.kind == TaskKind::Change)
     {
         require_task_definition_project_on(tx, &request.definition)?;
