@@ -734,7 +734,35 @@ pub(crate) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn provider_attention_candidates(conn: &Connection, limit: i64) -> Result<Vec<(String, String)>> {
+    let mut query = conn
+        .prepare_cached(
+            "SELECT scope, kind FROM provider_holds
+         WHERE attention_notified = 0 AND state = 'held'
+           AND NOT EXISTS (
+             SELECT 1 FROM messages m WHERE m.recipient=0
+               AND m.thread='hold:' || provider_holds.scope
+               AND m.owner_wait_closed_at IS NULL
+           )
+           AND probe_outcome_unknown = 1
+         ORDER BY held_since, scope LIMIT ?1",
+        )
+        .map_err(sql_error!())?;
+    query
+        .query_map([limit], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())
+}
+
 impl Store {
+    pub fn has_provider_attention_notices(&self) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(!provider_attention_candidates(&self.connection, 1)?.is_empty())
+    }
+
     /// Bind the final owner notice to the live hold in the same transaction
     /// that admits its ordinary local notify command.
     pub fn admit_provider_attention_notices(
@@ -748,28 +776,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let due = {
-                let mut query = tx
-                    .prepare(
-                        "SELECT scope, kind FROM provider_holds
-                     WHERE attention_notified = 0 AND state = 'held'
-                       AND NOT EXISTS (
-                         SELECT 1 FROM messages m WHERE m.recipient=0
-                           AND m.thread='hold:' || provider_holds.scope
-                           AND m.owner_wait_closed_at IS NULL
-                       )
-                       AND probe_outcome_unknown = 1
-                     ORDER BY held_since, scope LIMIT 4",
-                    )
-                    .map_err(sql_error!())?;
-                query
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(sql_error!())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-            };
+            let due = provider_attention_candidates(&tx, 4)?;
             let mut admitted = Vec::with_capacity(due.len());
             for (scope, kind) in due {
                 let reason = "last probe is unresolved";

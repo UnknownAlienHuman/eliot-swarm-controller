@@ -159,6 +159,12 @@ impl Router {
     }
 
     pub(crate) async fn notify_provider_attention(&self) -> Result<()> {
+        if !self
+            .read_snapshot(|store| store.has_provider_attention_notices())
+            .await?
+        {
+            return Ok(());
+        }
         let policy = self.secret_policy_snapshot();
         let notices = {
             let mut store = self.inner.store.admission().await;
