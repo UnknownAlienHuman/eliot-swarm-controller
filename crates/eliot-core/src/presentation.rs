@@ -496,43 +496,6 @@ impl Error {
     }
 }
 
-impl crate::api::DiagnoseStep {
-    pub fn user_message(&self) -> String {
-        if self.kind == "worktree.remove"
-            && let (Some(code), Some(message)) = (self.code.as_deref(), self.message.as_deref())
-        {
-            return format!("{code}: {message}");
-        }
-        if self.kind == "process" {
-            let words = reason_words(self.code.as_deref().unwrap_or("unknown"));
-            return match self
-                .message
-                .as_deref()
-                .filter(|reason| !reason.trim().is_empty())
-            {
-                Some(reason) => format!("{words}: {}", reason_words(reason)),
-                None => words,
-            };
-        }
-        if self.kind == "agent"
-            && self.message.is_none()
-            && let Some(code) = self.code.as_deref()
-        {
-            let state =
-                serde_json::from_value::<AgentState>(serde_json::Value::String(code.to_owned()));
-            // A bare busy or unknown agent step reads as its row label.
-            if let Ok(state) = state
-                && matches!(state, AgentState::Busy | AgentState::Unknown)
-            {
-                return agent_verdict(state, None).label.to_owned();
-            }
-        }
-        reason_message(
-            self.code.as_deref().unwrap_or("unknown"),
-            self.message.as_deref().unwrap_or_default(),
-        )
-    }
-}
 /// Quote one external text body with a delimiter longer than every backtick run.
 /// Compose trusted labels and metadata outside the returned block.
 pub fn fence_untrusted_text(text: &str) -> String {
