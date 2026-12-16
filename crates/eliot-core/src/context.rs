@@ -60,13 +60,14 @@ pub enum ContextEditPath {
 
 impl ContextEditPath {
     pub fn outside(path: &str, display_path: &str, policy: &crate::SecretPolicy) -> Self {
-        let sha256 = crate::api::inference::sha256_hex(path.as_bytes());
+        let sha256 = crate::canonical::sha256_hex(path.as_bytes());
         let basename = path
             .rsplit(['/', '\\'])
             .find(|part| !part.is_empty())
             .filter(|name| !name.chars().any(char::is_control))
             .unwrap_or("unavailable");
-        let basename = policy.redact_text(basename);
+        let mut basename = policy.redact_text(basename);
+        basename.truncate(basename.floor_char_boundary(240));
         let redacted_path = policy.redact_text(display_path);
         let path_redacted = redacted_path != display_path;
         let path = (!display_path.chars().any(char::is_control))
@@ -78,7 +79,7 @@ impl ContextEditPath {
             });
         Self::OutsideOrUnverifiable {
             sha256,
-            basename: crate::api::truncate_bytes(&basename, 240).0.to_owned(),
+            basename,
             canonical_sha256: None,
             path,
             path_redacted,

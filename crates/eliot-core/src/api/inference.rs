@@ -1,17 +1,9 @@
 //! Closed Increment M1 wire contract. No provider or filesystem I/O.
 use crate::ErrorCode;
+pub use crate::canonical::sha256_hex;
 use crate::{Error, Result, is_lowercase_hex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-/// Lowercase hexadecimal SHA-256, shared by every digest boundary.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
 
 pub const INFERENCE_PROFILE: &str = "memory-text-v1";
 pub const MAX_INFERENCE_INPUT: usize = 32 * 1024;
