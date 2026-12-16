@@ -4,7 +4,7 @@ use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
     TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest, TaskGateState,
-    TaskGateSubject, TaskGateView, TaskListRequest, TaskListResponse, TaskMode,
+    TaskGateSubject, TaskGateView, TaskKind, TaskListRequest, TaskListResponse, TaskMode,
     TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskReportScope,
     TaskResult, TaskStatus, TaskSummary, WorkflowDefinition, is_git_oid,
 };

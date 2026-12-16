@@ -116,7 +116,11 @@ pub(crate) fn validate_task_edit_on(
                 "immutable registered Project ID",
             ));
         }
-        require_registered_task_project(tx, &request.definition.project_id)?;
+    }
+    if request.definition.project_id != task.project_id
+        || (task.kind != TaskKind::Change && request.definition.kind == TaskKind::Change)
+    {
+        require_task_definition_project_on(tx, &request.definition)?;
     }
     check_dependencies(tx, &task.task_id, &request.definition.depends)
 }
