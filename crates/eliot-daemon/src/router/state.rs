@@ -45,6 +45,10 @@ pub(super) struct RouterInner {
     pub(super) background_wake_max_wait_ms: i64,
     /// Ordinary live-loss handoff starts at this daemon's startup time.
     pub(super) started_at_ms: i64,
+    /// Task start operations whose sender is running in this daemon. A start
+    /// absent from this set has no sender left: this daemon's sender ended or
+    /// an earlier daemon, which held the data-directory lock, sent it.
+    pub(super) task_start_senders: Mutex<HashSet<String>>,
     pub(super) owner_token: String,
     pub(super) cloud_mcp_credential: OnceLock<String>,
     pub(super) secrets: SecretSet,
@@ -184,6 +188,7 @@ impl Router {
                 attention_threshold_cache: Mutex::default(),
                 background_wake_max_wait_ms: config.background_wake_max_wait_secs * 1_000,
                 started_at_ms: now_ms(),
+                task_start_senders: Mutex::default(),
                 owner_token,
                 cloud_mcp_credential: OnceLock::new(),
                 secrets,
