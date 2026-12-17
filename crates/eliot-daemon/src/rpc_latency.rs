@@ -1012,7 +1012,7 @@ mod writer {
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
             settle(id: &str, state: CommandState, outcome: Option<Value>, now: i64) -> Result<Change<Command>>;
             settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome, preserved_archive: Option<&str>) -> Result<()>;
-            settle_finished_task_manager(task_id: &str, stop_id: &str, now: i64) -> Result<Vec<Event>>;
+            settle_pending_aux_report(task_id: &str, now: i64) -> Result<Vec<Event>>;
             settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
             settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>, now: i64) -> Result<Vec<Event>>;
             settle_native_session_readback(observed: &ArtifactView, present: bool, now: i64) -> Result<()>;

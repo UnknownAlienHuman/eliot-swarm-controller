@@ -223,8 +223,7 @@ impl Router {
         } else {
             match action {
                 Some(
-                    action
-                    @ (Action::Plan | Action::Replan | Action::Infra | Action::FinishManager),
+                    action @ (Action::Plan | Action::Replan | Action::Infra | Action::AuxReport),
                 ) => {
                     let mut store = self.inner.store.admission().await;
                     store.ensure_task_control_durable()?;
@@ -234,11 +233,7 @@ impl Router {
                             store.replan_after_child_cancellation(task_id, now_ms())?
                         }
                         Action::Infra => store.advance_task_infra_retry(task_id, now_ms())?,
-                        Action::FinishManager => store.settle_finished_task_manager(
-                            task_id,
-                            &operation_id(),
-                            now_ms(),
-                        )?,
+                        Action::AuxReport => store.settle_pending_aux_report(task_id, now_ms())?,
                         _ => unreachable!(),
                     };
                     bus.publish(&events);
@@ -1991,6 +1986,7 @@ impl Router {
         }
         let request = TaskAttemptRuntime {
             scope: intent.scope,
+            role: intent.attempt.role,
             deadlines,
             qualification,
             executable,

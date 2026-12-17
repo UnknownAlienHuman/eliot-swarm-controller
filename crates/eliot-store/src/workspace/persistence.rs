@@ -173,6 +173,7 @@ pub(super) fn removal_marker(
     let previous = workspace.outcome.as_ref();
     let mut marker = json!({
         "stage": "removal", "command_id": command_id, "result": outcome,
+        "start_command_id": workspace.start_command_id, "generation": workspace.target_generation,
         "previous_phase": previous.and_then(|value| value.get("previous_phase"))
     });
     if matches!(outcome, WorkspaceRemovalOutcome::Unknown { code, .. }

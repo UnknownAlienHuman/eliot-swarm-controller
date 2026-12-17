@@ -31,6 +31,7 @@ const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report require
 pub(crate) struct TaskAttemptRuntime {
     /// Start/Resume operation id plus the frozen TaskAttempt fence.
     pub scope: CommandScope,
+    pub role: AttemptRole,
     pub deadlines: RuntimeDeadlines,
     pub qualification: RouteQualificationBinding,
     pub executable: RouteExecutableIdentity,
@@ -1100,6 +1101,7 @@ impl PluginHost {
         }
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
+            role: Some(request.role),
             deadlines: request.deadlines,
             profile: request.profile.clone(),
             workspace: request.workspace.to_string_lossy().into_owned(),

@@ -12,8 +12,9 @@ use crate::{
     scripts::process::GitProcess,
     setup,
     workspace_git::{
-        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch, WorkspaceGit,
-        WorktreeRetirement,
+        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch,
+        WORKTREE_FROZEN_REPOSITORY_ABSENT, WorkspaceGit, WorktreeRetirement,
+        confirm_worktree_absence, frozen_worktree_repository_absent, observe_worktree_absence,
     },
 };
 use eliot_core::ErrorCode;
@@ -1553,14 +1554,27 @@ impl WorkspaceManager {
                 message: *error.message,
             };
         }
+        let observe_missing =
+            command.args.get("observe_missing").and_then(Value::as_bool) == Some(true);
+        if observe_missing
+            && let Ok(Some(parent)) = observe_worktree_absence(path)
+            && matches!(frozen_worktree_repository_absent(preparation), Ok(true))
+        {
+            if let Err(error) = confirm_worktree_absence(path, &parent) {
+                return removal_preflight_error(&error, "missing_path");
+            }
+            return removal_refused(
+                WORKTREE_FROZEN_REPOSITORY_ABSENT,
+                "Both the original repository and its frozen Git common directory are absent. The branch and registration cannot be verified; the workspace remains unsettled.",
+                "missing_path",
+            );
+        }
         let expected_tip = command.args.get("expected_tip").and_then(Value::as_str);
         let mut outcome = match git
             .prepare_missing_remove(preparation, expected_tip, deadline)
             .await
         {
-            Ok(None)
-                if command.args.get("observe_missing").and_then(Value::as_bool) == Some(true) =>
-            {
+            Ok(None) if observe_missing => {
                 return removal_refused(
                     ErrorCode::WorktreePresent.as_str(),
                     "the managed worktree directory exists at reconciliation",

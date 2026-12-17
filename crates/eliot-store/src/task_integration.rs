@@ -1582,6 +1582,7 @@ pub struct FinishedTaskPrReadback {
     pub transport: FrozenGitFetch,
     pub github: ProjectGitHubCliView,
     pub receipt: TaskPrReceipt,
+    publication_since: i64,
     task_rev: i64,
     task_gen: i64,
     owner: CommandScope,
@@ -1656,7 +1657,8 @@ pub(crate) fn finished_task_pr_readback_on(
     if transport.canonical_checkout != row.repo || transport.common_dir != row.common {
         return Err(invalid());
     }
-    let publication = verify_publication_target(conn, &project, &transport)?;
+    let (publication, publication_since) =
+        verify_finished_pr_readback_target(conn, &project, &transport)?;
     if publication.task_publication != TaskPublicationMode::PullRequest {
         return Err(invalid());
     }
@@ -1665,6 +1667,7 @@ pub(crate) fn finished_task_pr_readback_on(
         transport,
         github,
         receipt,
+        publication_since,
         task_rev,
         task_gen,
         owner,

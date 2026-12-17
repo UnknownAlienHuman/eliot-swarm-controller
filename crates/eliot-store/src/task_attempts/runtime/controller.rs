@@ -11,7 +11,7 @@ pub enum TaskControllerAction {
     Plan,
     Replan,
     Infra,
-    FinishManager,
+    AuxReport,
     Retained(Box<TaskRuntimeIntent>),
     Replace(TaskClaimCandidate),
     Claim(TaskClaimCandidate),
@@ -113,10 +113,10 @@ impl Store {
             {
                 return Ok(Some(Action::Infra));
             }
-            if state.held_reason.as_deref() == Some("children")
-                && self.finished_task_manager(task)?.is_some()
+            if matches!(state.held_reason.as_deref(), Some("analysis" | "children"))
+                && detector::pending_aux_report_on(conn, task)?.is_some()
             {
-                return Ok(Some(Action::FinishManager));
+                return Ok(Some(Action::AuxReport));
             }
         }
         if !admit {
