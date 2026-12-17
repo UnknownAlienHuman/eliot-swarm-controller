@@ -270,7 +270,9 @@ fn no_update_backup_pending(root: &Path) -> Result<bool> {
 /// Every Task Runtime opens the journal for its original start before spawn.
 /// Restore and journal retirement preserve that evidence until a backup can
 /// account for the start, so an orphaned segment or marker also fences it.
-pub(crate) fn restored_task_start_has_journal(
+/// Whether any Runtime journal of this exact start exists. The Runtime writes
+/// it before the first native send, so its absence means no native work began.
+pub(crate) fn task_start_has_journal(
     root: &Path,
     start: &eliot_core::CommandScope,
 ) -> Result<bool> {
@@ -279,7 +281,7 @@ pub(crate) fn restored_task_start_has_journal(
     let name = journal
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| restore_gap("Restored Task start has no Runtime journal filename"))?;
+        .ok_or_else(|| restore_gap("Task start has no Runtime journal filename"))?;
     for path in [
         journal.clone(),
         plugins.join(format!("{name}.1")),

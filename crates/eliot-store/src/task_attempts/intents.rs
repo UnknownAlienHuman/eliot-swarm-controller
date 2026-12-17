@@ -156,6 +156,8 @@ pub struct TaskRuntimeIntent {
     pub revision_input_operation: Option<String>,
     pub continuation: Option<String>,
     pub recovery_deferred: bool,
+    /// The intent waits, with no timer, for an Owner action or a new fact.
+    pub owner_wait: bool,
     pub recovery_start: Option<CommandScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_exit: Option<TaskStopProof>,
@@ -250,6 +252,10 @@ pub enum TaskLaunchRefusal<'a> {
     Profile(&'a str),
     AdoptionProject,
     RestoredAdoption,
+    /// A start without a recorded process whose sender has ended, and for
+    /// which neither the Attempt's Runtime Job nor the start's Runtime journal
+    /// exists. Nothing can still run or begin native work for it.
+    UnspawnedStart,
     Other,
 }
 
@@ -261,6 +267,9 @@ pub enum TaskIntentWork {
     Readback,
     RecoverStart,
     ExpireClaim,
+    /// The cause cannot change by itself. Keep one Owner-visible reason and
+    /// no timer; an Owner action, a restart or a new fact re-evaluates it.
+    AwaitOwner,
 }
 pub(super) fn settle_remote_start_intent_tx(
     tx: &Transaction<'_>,
@@ -563,6 +572,9 @@ pub(super) struct TaskIntentWait {
     pub(super) infra_probe_failures: Option<u32>,
     #[serde(default)]
     expire_at_ms: Option<i64>,
+    /// No timer: the intent waits for an Owner action or a new fact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) owner_wait: bool,
 }
 
 impl TaskIntentReason {
@@ -684,19 +696,27 @@ impl Store {
                     return Ok(Vec::new());
                 }
                 let mut reason = TaskIntentReason::read(reason)?;
+                let owner_wait = work == TaskIntentWork::AwaitOwner;
+                if owner_wait
+                    && reason
+                        .wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.owner_wait && wait.detail == detail)
+                {
+                    // The same unprovable cause is already shown; nothing changed.
+                    return Ok(Vec::new());
+                }
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
                 let recover_start = work == TaskIntentWork::RecoverStart
                     || reason.wait.as_ref().is_some_and(|wait| wait.recover_start);
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
-                let retry_at_ms = now.saturating_add(if kind == "stop" {
-                    Self::TASK_RECHECK_MS
-                } else {
-                    (2_000_i64 << failures.min(4)).min(30_000)
-                });
+                // The same unproven cause waits longer each time; a new fact
+                // (process exit, restart, owner action) wakes the intent.
+                let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
-                    failures: if kind == "stop" { 0 } else { failures.saturating_add(1) },
+                    failures: failures.saturating_add(1),
                     retry_at_ms,
                     recover_start,
                     workspace_base: false,
@@ -706,6 +726,7 @@ impl Store {
                     } else {
                         previous_expiry
                     },
+                    owner_wait,
                 });
                 let readback = work == TaskIntentWork::Readback && state == "sending";
                 if readback && kind == "revision_changed" {
@@ -721,7 +742,7 @@ impl Store {
                         params![scope.op_id, encode_runtime_json(&reason)?, now],
                     ));
                 }
-                if work == TaskIntentWork::RecoverStart || kind == "stop" {
+                if owner_wait || work == TaskIntentWork::RecoverStart || kind == "stop" {
                     // A distinct custody failure may already require Owner intervention.
                     if db!(tx.query_row(
                         "SELECT json_extract(counters,?2) IS NOT NULL FROM tasks WHERE id=?1",
@@ -733,11 +754,20 @@ impl Store {
                     crate::tasks::sync_task_notice_tx(
                         tx,
                         &task_custody_wait_thread(scope),
-                        Some(&core::api::OwnerWait {
-                            reason: "task_custody_unproven".into(),
-                            next_step: "Swarm will recheck the exact Attempt, including retained native history when available. Its Workspace and capacity stay reserved until custody closes.".into(),
-                            next_at_ms: Some(retry_at_ms),
-                            owner_action: None,
+                        Some(&if owner_wait {
+                            core::api::OwnerWait {
+                                reason: "task_custody_unproven".into(),
+                                next_step: format!("{detail}. No evidence left can prove that this start did no native work, so Swarm does not recheck it by itself. It waits for an Owner decision on this exact Attempt or for a new fact. Its Workspace and capacity stay reserved until custody closes."),
+                                next_at_ms: None,
+                                owner_action: None,
+                            }
+                        } else {
+                            core::api::OwnerWait {
+                                reason: "task_custody_unproven".into(),
+                                next_step: "Swarm will recheck the exact Attempt, including retained native history when available. Its Workspace and capacity stay reserved until custody closes.".into(),
+                                next_at_ms: Some(retry_at_ms),
+                                owner_action: None,
+                            }
                         }),
                         now,
                     )?;

@@ -96,10 +96,21 @@ impl Store {
                 _ => None,
             };
             let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
+            let unspawned = refusal == TaskLaunchRefusal::UnspawnedStart;
             let permanent = restored || refusal == TaskLaunchRefusal::AdoptionProject;
             use CommandState::{Accepted, Applied, Cancelled, Dispatched, Unknown};
+            if unspawned && native_work != NativeWorkEvidence::ConfirmedAbsent {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "An unspawned Task start must prove its native work absent",
+                ));
+            }
             let allowed_states: &[CommandState] = if restored {
                 &[Unknown]
+            } else if unspawned {
+                // The sender has ended, so an uncertain send is as final as a
+                // dispatched one. The caller proved no Runtime Job or journal.
+                &[Dispatched, Unknown]
             } else if native_work == NativeWorkEvidence::ConfirmedAbsent {
                 &[Accepted, Dispatched, Cancelled]
             } else if matches!(refusal, TaskLaunchRefusal::Provider(_)) {
