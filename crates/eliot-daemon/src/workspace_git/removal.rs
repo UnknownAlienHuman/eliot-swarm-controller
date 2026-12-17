@@ -75,11 +75,6 @@ fn cleanup_head_reflog(worktree: &Repository) -> Result<BTreeSet<String>> {
 pub(crate) struct MissingWorktreeRemoval {
     pub(crate) parent: Directory,
     pub(crate) branch_tip: Option<String>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "The worktree owner dispatches the prepared exact Git removal command."
-    )]
-    pub(crate) command: Option<Command>,
 }
 
 pub(crate) enum RemovalBranch<'a> {
@@ -590,9 +585,9 @@ impl WorkspaceGit {
         }
     }
 
-    /// A hand-deleted directory has no contents left to guard. Only a unique,
-    /// unlocked, prunable registration of the frozen path and branch may be
-    /// passed to Git's non-force removal. Never prune unrelated worktrees.
+    /// Read back a hand-deleted checkout only after its Git registration is
+    /// already gone. Git's remove command can touch a newly present checkout;
+    /// the missing-path route must never dispatch it.
     pub(crate) async fn prepare_missing_remove(
         &self,
         preparation: &WorkspacePreparation,
@@ -630,11 +625,7 @@ impl WorkspaceGit {
         let Some(entry) = matches.next() else {
             confirm_missing_source(preparation, missing_source_parent.as_ref())?;
             confirm_worktree_absence(path, &parent)?;
-            return Ok(Some(MissingWorktreeRemoval {
-                parent,
-                branch_tip,
-                command: None,
-            }));
+            return Ok(Some(MissingWorktreeRemoval { parent, branch_tip }));
         };
         if entry.locked {
             return Err(problem(
@@ -659,27 +650,10 @@ impl WorkspaceGit {
                 "missing worktree registration and retained branch tip disagree",
             ));
         }
-        let target_arg = git_path_argument(&entry.path)?;
-        let command = self
-            .git
-            .prepare_workspace_command_with_config_roots(
-                &source.root,
-                &["worktree", "remove", "--", &target_arg],
-                GitBinding {
-                    git_dir: &source.git_dir,
-                    common_dir: &source.common_dir,
-                },
-                &[],
-                deadline,
-            )
-            .await?;
-        confirm_worktree_absence(path, &parent)?;
-        confirm_missing_source(preparation, missing_source_parent.as_ref())?;
-        Ok(Some(MissingWorktreeRemoval {
-            parent,
-            branch_tip,
-            command: Some(command),
-        }))
+        Err(problem(
+            ErrorCode::CustodyUnproven,
+            "missing worktree still has a Git registration; no checkout removal was attempted",
+        ))
     }
 
     /// Non-force worktree removal command for an offline private stand whose
