@@ -12,6 +12,8 @@ pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
 const MISSING_REPORT_STOP: &str = "missing-report-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
+const ANALYST_REQUEST: &str = "analyst-report-";
+const MANAGER_REQUEST: &str = "manager-report-";
 const OWNER_STEER: &str = "owner-steer-";
 const STEER_RECHECK_MS: i64 = 30_000;
 
@@ -69,9 +71,13 @@ pub struct TaskDetectorSteer {
 impl TaskDetectorSteer {
     pub fn instruction(&self) -> &'static str {
         if self.op_id.starts_with(REVIEW_REQUEST) {
-            "Your turn ended without a review verdict. Submit task.verdict now with kind=review, the exact assigned subject, accept or reject, and your evidence."
+            "Your turn ended without a review verdict. Submit task.verdict now with kind=review, the exact assigned subject, verdict=accept or reject, and evidence."
         } else if self.op_id.starts_with(EXECUTOR_REQUEST) {
             "Your turn ended without a Task result. Submit task.done with your result now, or task.blocked with the specific blocker."
+        } else if self.op_id.starts_with(ANALYST_REQUEST) {
+            "Your turn ended without an analysis verdict. Submit task.verdict now with kind=analysis, the exact assigned subject, verdict, and evidence. For verdict=split, include split_plan."
+        } else if self.op_id.starts_with(MANAGER_REQUEST) {
+            "Your turn ended without a plan. Submit task.plan now with the assigned task_id, rev, gen, attempt_id, and full_next_child_set."
         } else if self.op_id.starts_with(OWNER_STEER) {
             "Continue the Task using the Owner's correction in this input."
         } else {
@@ -351,8 +357,11 @@ impl Store {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
             let current = state.current_attempt.as_ref().filter(|attempt| {
                 attempt.role.matches_task(state.status, state.held_reason.as_deref())
-                    && (matches!(attempt.role, AttemptRole::Executor | AttemptRole::Reviewer)
-                        || steer.op_id.starts_with(OWNER_STEER))
+                    && (match attempt.role {
+                        AttemptRole::Executor | AttemptRole::Reviewer => true,
+                        AttemptRole::Analyst => steer.op_id.starts_with(ANALYST_REQUEST),
+                        AttemptRole::Manager => steer.op_id.starts_with(MANAGER_REQUEST),
+                    } || steer.op_id.starts_with(OWNER_STEER))
                     && state.rev == steer.scope.rev
                     && attempt.status == AttemptStatus::Running
                     && steer.scope.validate_for(attempt).is_ok()
@@ -948,7 +957,7 @@ fn observation_digest(
 }
 
 /// During a steer the custody row can still name the preceding turn.
-fn acknowledged_turn(tx: &Transaction<'_>, scope: &CommandScope) -> Result<Option<String>> {
+fn acknowledged_turn(tx: &Connection, scope: &CommandScope) -> Result<Option<String>> {
     Ok(db!(tx
         .query_row(
             "SELECT turn_id FROM task_attempt_custody c WHERE attempt_id=?1
@@ -1118,18 +1127,13 @@ pub(super) fn recover_report_tx(
     Ok(Vec::new())
 }
 
-/// Whichever commits last (native terminal or input receipt) owns the decision.
-/// The same outbox row fences replay and identifies a refused report request.
-pub(super) fn settle_observed_report_tx(
-    tx: &Transaction<'_>,
+fn observed_report_terminal_on(
+    conn: &Connection,
+    runtime: &CommandScope,
     scope: &CommandScope,
     turn_id: &str,
-    now: i64,
-) -> Result<Vec<Event>> {
-    let Some(runtime) = task_source_runtime_on(tx, scope)? else {
-        return Ok(Vec::new());
-    };
-    let terminal: Option<(i64, String)> = db!(tx
+) -> Result<Option<(i64, String)>> {
+    Ok(db!(conn
         .query_row(
             "SELECT o.source_seq,o.runtime_id FROM task_counter_observations o
          JOIN events e ON e.seq=o.source_seq
@@ -1144,10 +1148,75 @@ pub(super) fn settle_observed_report_tx(
            AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=?1
              AND i.kind IN ('revision_changed','stop') AND i.state IN ('planned','sending','unknown'))
          ORDER BY o.source_seq DESC LIMIT 1",
-            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev, scope == &runtime],
+            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev, scope == runtime],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .optional()))
+}
+
+/// A deployment can find an auxiliary Attempt whose exact terminal was
+/// recorded by the previous binary. Reuse the same report evidence instead
+/// of treating any historical Manager completion as the current turn.
+pub(super) fn pending_aux_report_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<(CommandScope, String)>> {
+    let start: Option<String> = db!(conn
+        .query_row(
+            "SELECT i.scope_json FROM tasks t
+             JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id AND a.gen=t.gen
+             JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id AND i.task_id=t.id AND i.gen=t.gen
+             WHERE t.id=?1 AND t.status='held' AND t.plan_pending_id IS NULL
+                AND a.status='running' AND a.authorized_rev=t.rev
+                AND ((a.role='manager' AND t.held_reason='children')
+                   OR (a.role='analyst' AND t.held_reason='analysis'))
+                AND i.kind='start' AND i.source_state='open'
+             ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1",
+            [task],
+            |row| row.get(0),
+        )
         .optional());
+    let Some(start) = start else { return Ok(None) };
+    let runtime = runtime::decode_runtime_json(&start)?;
+    if task_source_runtime_on(conn, &runtime)?.as_ref() != Some(&runtime) {
+        return Ok(None);
+    }
+    let Some(scope) = current_input_scope_on(conn, &runtime)? else {
+        return Ok(None);
+    };
+    let Some(turn) = acknowledged_turn(conn, &scope)? else {
+        return Ok(None);
+    };
+    if observed_report_terminal_on(conn, &runtime, &scope, &turn)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((scope, turn)))
+}
+
+impl Store {
+    pub fn settle_pending_aux_report(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some((scope, turn)) = pending_aux_report_on(tx, task)? else {
+                return Ok(Vec::new());
+            };
+            settle_observed_report_tx(tx, &scope, &turn, now)
+        })
+    }
+}
+
+/// Whichever commits last (native terminal or input receipt) owns the decision.
+/// The same outbox row fences replay and identifies a refused report request.
+pub(super) fn settle_observed_report_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn_id: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let Some(runtime) = task_source_runtime_on(tx, scope)? else {
+        return Ok(Vec::new());
+    };
+    let terminal = observed_report_terminal_on(tx, &runtime, scope, turn_id)?;
     let Some((source_seq, observed_runtime)) = terminal else {
         return Ok(Vec::new());
     };
@@ -1161,6 +1230,23 @@ pub(super) fn settle_observed_report_tx(
     };
     let (prefix, blocker) = match (state.status, attempt.role) {
         (TaskStatus::Review, AttemptRole::Reviewer) => (REVIEW_REQUEST, None),
+        (TaskStatus::Held, AttemptRole::Analyst)
+            if attempt
+                .role
+                .matches_task(state.status, state.held_reason.as_deref()) =>
+        {
+            (ANALYST_REQUEST, None)
+        }
+        (TaskStatus::Held, AttemptRole::Manager)
+            if attempt
+                .role
+                .matches_task(state.status, state.held_reason.as_deref()) =>
+        {
+            if super::claim_admission::pending_task_plan_on(tx, &scope.task)?.is_some() {
+                return Ok(Vec::new());
+            }
+            (MANAGER_REQUEST, None)
+        }
         (TaskStatus::Running, AttemptRole::Executor) => {
             let sql = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
             if db!(tx.query_row(&sql, [&scope.task], |row| row.get(0))) {

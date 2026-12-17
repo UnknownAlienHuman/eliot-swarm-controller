@@ -2,12 +2,31 @@ use super::*;
 
 pub(super) const TASK_RESTART_BUDGET: Duration = Duration::from_secs(55);
 
-const TASK_REPORTING_INSTRUCTIONS: &str = r#"Call the managed Swarm tool `swarm_run` with one of these arguments:
+const EXECUTOR_REPORTING: &str = r#"Call the managed Swarm tool `swarm_run` with one of these arguments:
 - Progress: `{"command":"task.note","args":{"text":"<progress>"}}`
 - Completion: `{"command":"task.done","args":{"text":"<summary>"}}`
 - Blocker: `{"command":"task.blocked","args":{"text":"<reason>"}}`
 
 The tool inherits this Attempt's authority. Keep the returned receipt and operation ID. If the shell can reach the daemon, `swarm task note "<progress>"`, `swarm task done "<summary>"`, and `swarm task blocked "<reason>"` also work."#;
+
+fn task_reporting_instructions(role: Option<eliot_core::AttemptRole>) -> &'static str {
+    use eliot_core::AttemptRole;
+    match role {
+        Some(AttemptRole::Executor) => EXECUTOR_REPORTING,
+        Some(AttemptRole::Reviewer) => {
+            "Before ending the turn, call swarm_run with command=task.verdict and args containing id, kind=review, the exact assigned subject, verdict=accept or reject, and evidence. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."
+        }
+        Some(AttemptRole::Analyst) => {
+            "Before ending the turn, call swarm_run with command=task.verdict and args containing id, kind=analysis, the exact assigned subject, verdict, and evidence. For verdict=split, include split_plan. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."
+        }
+        Some(AttemptRole::Manager) => {
+            "Before ending the turn, call swarm_run with command=task.plan and args containing id, the assigned task_id, rev, gen, attempt_id, and full_next_child_set. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."
+        }
+        None => {
+            "Use swarm_run to submit the result explicitly required by the Task assignment. The report method depends on your assigned role. Keep the returned receipt."
+        }
+    }
+}
 
 /// A TaskAttempt native session retains its original start fence across a
 /// revision change. The native source publishes under that Runtime identity.
@@ -568,7 +587,8 @@ impl CodexPlugin {
                 .flatten()
         };
         let developer_instructions = format!(
-            "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{TASK_REPORTING_INSTRUCTIONS}"
+            "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{}",
+            task_reporting_instructions(params.role)
         );
         let thread_method;
         let mut thread_params = if let Some(session) = &params.native_session {

@@ -239,49 +239,6 @@ impl Store {
         Ok(Some((candidate, needs_owner)))
     }
 
-    pub(super) fn finished_task_manager(&self, task_id: &str) -> Result<Option<String>> {
-        self.connection.query_row(
-                "SELECT i.scope_json FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-                 JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id AND i.rev=t.rev
-                 WHERE t.id=?1 AND t.status='held' AND t.held_reason='children'
-                   AND a.role='manager' AND a.status='running' AND i.kind='start'
-                 AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=i.task_id AND e.task_rev=i.rev
-                   AND e.task_gen=i.gen AND e.attempt_id=i.attempt_id AND e.runtime_id=i.source_runtime_id
-                   AND e.kind='turn.completed' AND e.source='runtime')
-                 ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
-                [task_id], |row| row.get(0),
-            ).optional().map_err(sql_error!())
-    }
-
-    pub fn settle_finished_task_manager(
-        &mut self,
-        task_id: &str,
-        stop_id: &str,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_committed_reads()?;
-        let Some(start) = self.finished_task_manager(task_id)? else {
-            return Ok(Vec::new());
-        };
-        let scope = serde_json::from_str(&start).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored manager scope is invalid",
-            )
-        })?;
-        self.task_write(|tx| {
-            let state = load_task_execution_state_on(tx, task_id)?;
-            let transition = reduce_task_execution(
-                &state,
-                &TaskExecutionEvent::ManagerFinished {
-                    scope,
-                    stop_op_id: stop_id.to_owned(),
-                },
-            )?;
-            persist_task_execution_transition_tx(tx, &transition, None, now)
-        })
-    }
-
     pub fn task_manager_start_receipt(
         &mut self,
         principal: &str,
