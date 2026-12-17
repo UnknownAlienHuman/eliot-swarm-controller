@@ -11,8 +11,8 @@ pub(super) struct Claim {
 
 /// A proven exit can settle the exact turn as interrupted, never as success.
 /// Only replay live outcomes behind the cursor. Cold readback never advances it.
-pub(super) fn readback(tx: &Transaction<'_>, after: &str) -> Result<Vec<Claim>> {
-    let mut stmt = tx.prepare_cached(
+pub(super) fn readback(conn: &Connection, after: &str) -> Result<Vec<Claim>> {
+    let mut stmt = conn.prepare_cached(
         "SELECT h.scope,i.op_id,i.scope_json,
             (i.state IN ('refused','confirmed_absent','superseded') AND c.turn_start_op_id IS NULL
                 AND c.process_identity_json IS NULL AND i.credential_digest IS NULL)
@@ -87,4 +87,25 @@ pub(super) fn readback(tx: &Transaction<'_>, after: &str) -> Result<Vec<Claim>> 
         })
         .map_err(sql_error!())?;
     rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+}
+
+// Read only indexed claims. Stop after the first page with a transition.
+pub(crate) fn has_actionable(conn: &Connection) -> Result<bool> {
+    let mut after = String::new();
+    loop {
+        let page = readback(conn, &after)?;
+        if page
+            .iter()
+            .any(|claim| claim.absent || claim.uncertain || claim.terminal.is_some())
+        {
+            return Ok(true);
+        }
+        if page.len() < PROVIDER_HOLD_RELEASE_BATCH {
+            return Ok(false);
+        }
+        let Some(last) = page.last() else {
+            return Ok(false);
+        };
+        after.clone_from(&last.op);
+    }
 }

@@ -89,6 +89,20 @@ impl Store {
 }
 
 impl Store {
+    pub fn task_provider_maintenance_pending(&self) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
+        if let Some((_, turn)) = turns.first()
+            && !provider_holds::task_turn_start_receipt_pending(&self.connection, turn)?
+        {
+            return Ok(true);
+        }
+        Ok(
+            !provider_holds::held_executors_on(&self.connection)?.is_empty()
+                || provider_holds::task_probe_work_pending(&self.connection)?,
+        )
+    }
+
     pub fn maintain_task_provider_holds(
         &mut self,
         now: i64,

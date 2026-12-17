@@ -661,6 +661,59 @@ impl PluginHost {
         decode_task_turn(&value, "Task detector steer readback").map(Some)
     }
 
+    /// Whether this Attempt's named Runtime Job exists. Every local Task
+    /// Runtime, detached or not, runs inside it, so on Windows its absence
+    /// means no Runtime process of this Attempt is alive. Other platforms
+    /// name no such Job and cannot prove absence this way.
+    pub(crate) fn task_runtime_job_exists(
+        &self,
+        intent: &eliot_store::TaskRuntimeIntent,
+    ) -> Result<bool> {
+        if intent.custody_namespace.trim().is_empty() {
+            // A start without a custody namespace is refused before spawn.
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            let name = platform::custody::agent_custody_name(
+                &intent.custody_namespace,
+                &task_scope_key(&intent.scope),
+                intent.scope.r#gen,
+            );
+            platform::windows::named_job_exists(&name)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "This platform cannot prove a Task Runtime absent without its recorded process",
+            ))
+        }
+    }
+
+    /// Prove from the start's own Runtime journal that it did no native work.
+    /// The daemon creates the journal with its scope binding before spawn, so
+    /// a binding-only journal is that proof. Anything else is not: recorded
+    /// native work, a retained or rotated journal, or no journal at all, which
+    /// cannot be told apart from evidence that was removed.
+    pub(crate) async fn prove_task_start_unsent(&self, scope: &CommandScope) -> Result<()> {
+        let unproven = |message: &str| Error::new(ErrorCode::ProcessCustodyUnproven, message);
+        match open_runtime_journal(&self.state.data_root, scope.into(), false).await? {
+            Some(journal) if journal.holds_only_binding().await? => Ok(()),
+            Some(_) => Err(unproven(
+                "Task start journal records native work without a recorded process",
+            )),
+            None if crate::update_backup::task_start_has_journal(&self.state.data_root, scope)? => {
+                Err(unproven(
+                    "Task start has only a retained Runtime journal; it cannot prove that no native work began",
+                ))
+            }
+            None => Err(unproven(
+                "Task start has no Runtime journal; Swarm cannot prove that no native work began",
+            )),
+        }
+    }
+
     /// Read the live native session for the original start scope. Lack of a
     /// retained client or native-session evidence is intentionally inconclusive;
     /// callers must not turn it into an absence proof.

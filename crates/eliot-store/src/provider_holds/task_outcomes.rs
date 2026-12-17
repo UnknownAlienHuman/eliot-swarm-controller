@@ -205,7 +205,7 @@ pub(crate) fn read_task_turn_outcomes(
 }
 
 pub(crate) fn task_turn_start_receipt_pending(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     turn: &TaskTurnOutcome,
 ) -> Result<bool> {
     tx.query_row(

@@ -383,7 +383,7 @@ impl Store {
 }
 
 pub(super) fn is_retired_text_quota_hold_attribution(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     expected_harness: &str,
     scope: &str,
     held_since: i64,
@@ -434,11 +434,7 @@ fn valid_hold_scope_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn retained_hold_sources(
-    tx: &Transaction<'_>,
-    scope: &str,
-    held_since: i64,
-) -> Result<Vec<String>> {
+fn retained_hold_sources(tx: &Connection, scope: &str, held_since: i64) -> Result<Vec<String>> {
     let mut statement = tx
         .prepare(
             "SELECT json_extract(data, '$.source.harness') FROM events

@@ -29,6 +29,14 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
           WHERE (?3 IS NULL OR i.task_id=?3)
            AND i.task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
+          -- A start parked for the Owner holds its whole Attempt: none of its
+          -- intents is dispatched, timed or woken until that start settles.
+          AND NOT EXISTS (SELECT 1 FROM task_runtime_intents parked
+            WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
+              AND parked.task_id=i.task_id AND parked.gen=i.gen AND parked.attempt_id=i.attempt_id
+              AND parked.kind='start'
+              AND (CASE WHEN json_valid(parked.reason)
+                        THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1)
           AND NOT EXISTS (
             SELECT 1 FROM tasks held_gate
             WHERE held_gate.id=i.task_id
@@ -140,7 +148,11 @@ pub(super) fn load_task_runtime_intent_on(
                                   ELSE i.reason END = 'revision_boundary_timeout'
                              OR (CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
                                       ELSE i.reason END = 'owner_stop'
-                                 AND si.state IN ('sending','unknown')))
+                                 AND si.state IN ('sending','unknown'))
+                             -- Any Stop owns an unresolved start that never
+                             -- recorded a process: its proof needs that start.
+                             OR (si.state IN ('sending','unknown')
+                                 AND c.process_identity_json IS NULL))
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
                     a.independence,
                     (i.kind='start' AND i.state IN ('planned','sending','refused')
@@ -386,6 +398,7 @@ pub(super) fn load_task_runtime_intent_on(
         } else {
             None
         },
+        owner_wait: reason.wait.as_ref().is_some_and(|wait| wait.owner_wait),
         recovery_deferred: reason.wait.is_some_and(|wait| wait.recover_start),
         recovery_start: recovery_start_scope_json
             .as_deref()
