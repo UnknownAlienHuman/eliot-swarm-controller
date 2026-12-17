@@ -9,7 +9,7 @@ use super::repository::{
 };
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
 use crate::platform::script_file::Directory;
-use eliot_core::api::is_git_oid;
+use eliot_core::api::{ArtifactKind, ArtifactView, CleanupGitBinding, is_git_oid};
 use eliot_core::{
     ErrorCode, Result, WorkspacePhase, WorkspacePreparation, WorkspaceRemovalOutcome,
 };
@@ -18,7 +18,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 #[expect(
@@ -70,6 +70,99 @@ fn cleanup_head_reflog(worktree: &Repository) -> Result<BTreeSet<String>> {
         }
     }
     Ok(commits)
+}
+
+pub(crate) fn check_worktree_binding<'a>(
+    artifact: &'a ArtifactView,
+    workspace: &WorkspacePreparation,
+) -> Result<&'a CleanupGitBinding> {
+    let git = artifact
+        .git
+        .as_ref()
+        .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "worktree Git binding absent"))?;
+    // The workspace row passed in is the live binding loaded by agent, so
+    // its paths and branch prove the current tree. Its target generation
+    // advances past the artifact's creation-time fence on resume,
+    // restart-resume and switch; that drift is stale metadata, not a
+    // changed binding.
+    if workspace.worktree_path != artifact.path
+        || workspace.worktree_path != git.worktree
+        || workspace.repo_path != git.repo
+        || workspace.repo_common_dir != git.common
+        || workspace.requested_branch != git.branch
+    {
+        return Err(problem(
+            ErrorCode::IdentityChanged,
+            "worktree binding changed",
+        ));
+    }
+    Ok(git)
+}
+
+/// A Git listing can omit damaged or unreadable admin entries. Reconciliation
+/// needs physical absence of the exact registration saved by the Store.
+pub(crate) struct AbsentWorktreeAdmin {
+    path: PathBuf,
+    ancestor: Directory,
+}
+
+impl AbsentWorktreeAdmin {
+    pub(crate) fn observe(
+        preparation: &WorkspacePreparation,
+        artifact: Option<&ArtifactView>,
+    ) -> Result<Self> {
+        let unproven = || {
+            problem(
+                ErrorCode::CustodyUnproven,
+                "saved Git worktree registration is missing or does not match the workspace",
+            )
+        };
+        let artifact = artifact
+            .filter(|artifact| {
+                artifact.kind == ArtifactKind::Worktree && artifact.agent == preparation.agent
+            })
+            .ok_or_else(unproven)?;
+        let binding = check_worktree_binding(artifact, preparation).map_err(|_| unproven())?;
+        let admin = Path::new(&binding.admin);
+        let worktrees = Path::new(&binding.common).join("worktrees");
+        if binding.admin_identity.trim().is_empty()
+            || !admin.is_absolute()
+            || admin
+                .components()
+                .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+            || !admin
+                .parent()
+                .is_some_and(|parent| git_path_matches(parent, &worktrees))
+        {
+            return Err(unproven());
+        }
+        let ancestor = observe_worktree_absence(admin)
+            .map_err(|_| {
+                problem(
+                    ErrorCode::CustodyUnproven,
+                    "saved Git worktree admin path is unavailable or unreadable",
+                )
+            })?
+            .ok_or_else(|| {
+                problem(
+                    ErrorCode::CustodyUnproven,
+                    "saved Git worktree admin entry still exists",
+                )
+            })?;
+        Ok(Self {
+            path: admin.to_owned(),
+            ancestor,
+        })
+    }
+
+    pub(crate) fn confirm(&self) -> Result<()> {
+        confirm_worktree_absence(&self.path, &self.ancestor).map_err(|_| {
+            problem(
+                ErrorCode::CustodyUnproven,
+                "saved Git worktree registration absence could not be rechecked",
+            )
+        })
+    }
 }
 
 pub(crate) struct MissingWorktreeRemoval {
@@ -755,6 +848,7 @@ impl WorkspaceGit {
     pub(crate) async fn verify_absent_removal(
         &self,
         preparation: &WorkspacePreparation,
+        artifact: Option<&ArtifactView>,
     ) -> Result<WorkspaceRemovalOutcome> {
         let path = Path::new(&preparation.worktree_path);
         let Some(parent) = observe_worktree_absence(path)? else {
@@ -763,11 +857,13 @@ impl WorkspaceGit {
                 "the managed worktree directory exists",
             ));
         };
+        let admin = AbsentWorktreeAdmin::observe(preparation, artifact)?;
         confirm_worktree_absence_after_grace(path, &parent, None).await?;
         let outcome = self
             .inspect_removed(preparation, RemovalBranch::Absent)
             .await?;
         confirm_worktree_absence(path, &parent)?;
+        admin.confirm()?;
         Ok(outcome)
     }
 
@@ -777,14 +873,17 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         expected_tip: Option<&str>,
+        artifact: Option<&ArtifactView>,
     ) -> Result<Option<eliot_store::RemovalEvidence>> {
         let path = Path::new(&preparation.worktree_path);
         if let Some(parent) = observe_worktree_absence(path)? {
+            let admin = AbsentWorktreeAdmin::observe(preparation, artifact)?;
             confirm_worktree_absence_after_grace(path, &parent, None).await?;
             let outcome = self
                 .inspect_removed(preparation, RemovalBranch::Observed(expected_tip))
                 .await?;
             confirm_worktree_absence(path, &parent)?;
+            admin.confirm()?;
             return Ok(Some(eliot_store::RemovalEvidence::Absent(outcome)));
         }
         let repository = self.repository(&preparation.worktree_path, None).await?;

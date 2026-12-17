@@ -181,7 +181,7 @@ scan used at Stop can preserve them. The planned Step records the additional
 `removal_wip` before creating `refs/swarm/wip/<commit>`. A retry carries that
 proof forward. The original archive and Stop receipt stay unchanged.
 
-A missing managed worktree can be proved from its first missing path component under a readable ancestor. If its exact Git registration is already gone, reconcile the observation after rechecking the ancestor and retained branch. If a registration remains, retain it with the custody reason. Never run Git worktree removal on a missing path: a checkout might reappear, and an unreadable path is not proof of absence.
+A missing managed worktree can be proved from its first missing path component under a readable ancestor. Reconcile the observation only after rechecking the ancestor, retained branch and physical absence of the exact Git admin path in the existing registration. A Git listing alone is not proof: a damaged entry can be missing from that listing. If a registration remains, retain it with the custody reason. Never run Git worktree removal on a missing path: a checkout might reappear, and an unreadable path is not proof of absence.
 
 Clean checkouts use normal Git removal. For covered edits, cleanup moves the
 checkout aside and verifies the staged copy again before forced removal.

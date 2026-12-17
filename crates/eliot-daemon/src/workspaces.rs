@@ -11,7 +11,10 @@ use crate::{
     redaction::SecretSet,
     scripts::process::GitProcess,
     setup,
-    workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
+    workspace_git::{
+        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch, WorkspaceGit,
+        WorktreeRetirement,
+    },
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::{AutomaticCleanupPolicy, CommandResolveRequest, CommandResolveResponse};
@@ -378,7 +381,10 @@ impl WorkspaceManager {
                     ));
                 }
                 let git = WorkspaceGit::new()?;
-                let outcome = git.verify_absent_removal(preparation).await?;
+                let artifact = self.worktree_artifact(preparation)?;
+                let outcome = git
+                    .verify_absent_removal(preparation, artifact.as_ref())
+                    .await?;
                 let mut store = self.inner.store.admission().await;
                 check_binding(&store)?;
                 let change = store.resolve_command_with_absent_removal(
@@ -453,6 +459,15 @@ impl WorkspaceManager {
         result
     }
 
+    fn worktree_artifact(
+        &self,
+        preparation: &WorkspacePreparation,
+    ) -> Result<Option<eliot_core::api::ArtifactView>> {
+        self.inner
+            .store
+            .read(|snapshot| snapshot.known_artifact_path(&preparation.worktree_path))
+    }
+
     pub(crate) async fn reconcile_no_write_removal(
         &self,
         command: &CoreCommand,
@@ -468,10 +483,16 @@ impl WorkspaceManager {
                 return Ok(false);
             }
             let expected_tip = command.args["expected_tip"].as_str();
-            let Some(proof) = WorkspaceGit::new()?
-                .reconcile_unwritten_removal(preparation, expected_tip)
-                .await?
-            else {
+            let artifact = self.worktree_artifact(preparation)?;
+            let proof = WorkspaceGit::new()?
+                .reconcile_unwritten_removal(preparation, expected_tip, artifact.as_ref())
+                .await;
+            let Some(proof) = (match proof {
+                // A retained registration needs a path/owner event, not a
+                // timed replay of the same no-write observation.
+                Err(error) if error.code == ErrorCode::CustodyUnproven => return Ok(false),
+                other => other?,
+            }) else {
                 return Ok(false);
             };
 
@@ -1552,11 +1573,19 @@ impl WorkspaceManager {
                     .await;
             }
             Ok(Some(MissingWorktreeRemoval { parent, branch_tip })) => {
+                let admin = match self.worktree_artifact(preparation).and_then(|artifact| {
+                    AbsentWorktreeAdmin::observe(preparation, artifact.as_ref())
+                }) {
+                    Ok(admin) => admin,
+                    Err(error) => return removal_preflight_error(&error, "missing_path"),
+                };
                 let branch = branch_tip
                     .as_deref()
                     .map_or(RemovalBranch::Absent, RemovalBranch::At);
                 let outcome = git.inspect_removal(preparation, branch).await;
-                if let Err(error) = crate::workspace_git::confirm_worktree_absence(path, &parent) {
+                if let Err(error) = crate::workspace_git::confirm_worktree_absence(path, &parent)
+                    .and_then(|()| admin.confirm())
+                {
                     return removal_preflight_error(&error, "missing_path");
                 }
                 outcome

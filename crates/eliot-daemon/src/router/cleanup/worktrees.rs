@@ -9,33 +9,6 @@ use crate::workspace_git::branch_retirement::read_local_branch_state;
 
 pub(super) const EARLY_RECLAIM: &str = "merged_into_remote_default";
 
-pub(super) fn check_worktree_binding<'a>(
-    artifact: &'a ArtifactView,
-    workspace: &eliot_core::WorkspacePreparation,
-) -> Result<&'a CleanupGitBinding> {
-    let git = artifact
-        .git
-        .as_ref()
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "worktree Git binding absent"))?;
-    // The workspace row passed in is the live binding loaded by agent, so
-    // its paths and branch prove the current tree. Its target generation
-    // advances past the artifact's creation-time fence on resume,
-    // restart-resume and switch; that drift is stale metadata, not a
-    // changed binding.
-    if workspace.worktree_path != artifact.path
-        || workspace.worktree_path != git.worktree
-        || workspace.repo_path != git.repo
-        || workspace.repo_common_dir != git.common
-        || workspace.requested_branch != git.branch
-    {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "worktree binding changed",
-        ));
-    }
-    Ok(git)
-}
-
 fn check_worktree_artifact(
     artifact: &ArtifactView,
     workspace: &eliot_core::WorkspacePreparation,
