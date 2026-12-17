@@ -203,10 +203,11 @@ pub use task_attempts::{
     TaskWorkspaceHandoff, verdict_assignment_unavailable,
 };
 pub use task_integration::{
-    IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,
-    TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent,
-    TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
-    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
+    FinishedTaskPrReadback, IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput,
+    PreparedIntegrationRebuild, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
+    TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
+    TaskPrReceipt, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
+    TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,

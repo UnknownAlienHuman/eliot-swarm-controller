@@ -537,10 +537,7 @@ pub(super) fn verify_publication_target(
     project_id: &str,
     transport: &FrozenGitFetch,
 ) -> Result<ProjectGitPublicationView> {
-    let project = crate::projects::project_registration_tx(conn, project_id)?.ok_or_else(|| {
-        stale("Publication project registration is unavailable")
-            .with_where("publication.target.registration")
-    })?;
+    let project = registered_publication_project(conn, project_id)?;
     if project.id == transport.repository
         && transport.registration_revision < project.revision
         && crate::projects::publication_revision(conn, project_id)?
@@ -551,6 +548,39 @@ pub(super) fn verify_publication_target(
                 .with_where("publication.admission.registration"),
         );
     }
+    verify_exact_publication_target(&project, transport)
+}
+
+// Observing completed publication is not authority to send or delete.
+pub(super) fn verify_finished_pr_readback_target(
+    conn: &Connection,
+    project_id: &str,
+    transport: &FrozenGitFetch,
+) -> Result<(ProjectGitPublicationView, i64)> {
+    let publication_since = crate::projects::publication_revision(conn, project_id)?
+        .ok_or_else(|| {
+            stale("Publication registration boundary is unavailable")
+                .with_where("publication.target.registration")
+        })?;
+    let project = registered_publication_project(conn, project_id)?;
+    let publication = verify_exact_publication_target(&project, transport)?;
+    Ok((publication, publication_since))
+}
+
+fn registered_publication_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<core::api::ProjectRegistrationView> {
+    crate::projects::project_registration_tx(conn, project_id)?.ok_or_else(|| {
+        stale("Publication project registration is unavailable")
+            .with_where("publication.target.registration")
+    })
+}
+
+fn verify_exact_publication_target(
+    project: &core::api::ProjectRegistrationView,
+    transport: &FrozenGitFetch,
+) -> Result<ProjectGitPublicationView> {
     let git = project.git.as_ref();
     let publication = git
         .and_then(|git| git.publication.as_ref())

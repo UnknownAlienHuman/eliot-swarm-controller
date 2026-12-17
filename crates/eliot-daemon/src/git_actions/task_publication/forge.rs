@@ -407,7 +407,7 @@ pub(crate) async fn read_cleanup_pr(
     remote: &FrozenGitFetch,
     head: &str,
     expected: &str,
-    closing: Option<(u64, u64)>,
+    closing: Option<(u64, u64, Option<u64>)>,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
 ) -> Result<Option<u64>> {
@@ -425,7 +425,7 @@ pub(crate) async fn read_cleanup_pr(
     )
     .await?;
     if gh.base_ref != "main"
-        || closing.is_some_and(|(_, repo)| repo != repository_id)
+        || closing.is_some_and(|(_, repo, _)| repo != repository_id)
         || remote
             .hardened
             .as_ref()
@@ -453,7 +453,7 @@ pub(crate) async fn read_cleanup_pr(
             .filter(|n| *n > 0)
             .ok_or_else(invalid)
     };
-    if let Some((number, _)) = closing {
+    if let Some((number, _, expected_id)) = closing {
         let path = format!("repos/{}/pulls/{number}", gh.repository);
         let args = [
             "api",
@@ -466,7 +466,7 @@ pub(crate) async fn read_cleanup_pr(
             &path,
         ];
         let row = task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation).await?;
-        if check(&row)? != number {
+        if check(&row)? != number || expected_id.is_some_and(|id| row["id"].as_u64() != Some(id)) {
             return Err(invalid());
         }
         return match row["state"].as_str() {
