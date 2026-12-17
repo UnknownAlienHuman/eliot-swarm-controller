@@ -3,8 +3,8 @@
 
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, RuntimeEffect, TaskPluginEntry, TaskPluginProcess,
-    build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
-    prepare_target_path, source_secret_snapshot,
+    TaskSourceReaderExit, build_process_environment, diagnose_error, mcp_sources,
+    open_runtime_journal, prepare_target_path, source_secret_snapshot,
 };
 use crate::common::{OrJsonError, now_ms};
 use crate::platform;
@@ -31,6 +31,7 @@ const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report require
 pub(crate) struct TaskAttemptRuntime {
     /// Start/Resume operation id plus the frozen TaskAttempt fence.
     pub scope: CommandScope,
+    pub role: AttemptRole,
     pub deadlines: RuntimeDeadlines,
     pub qualification: RouteQualificationBinding,
     pub executable: RouteExecutableIdentity,
@@ -1100,6 +1101,7 @@ impl PluginHost {
         }
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
+            role: Some(request.role),
             deadlines: request.deadlines,
             profile: request.profile.clone(),
             workspace: request.workspace.to_string_lossy().into_owned(),
@@ -1434,7 +1436,7 @@ impl PluginHost {
             stderr: capture.view(),
             source_credentials: Arc::clone(&attachment.source_credentials),
         };
-        let (drained, source_drained) = tokio::sync::watch::channel(false);
+        let (reader_exit, source_reader_exit) = tokio::sync::watch::channel(None);
         let process = Arc::new(Mutex::new(TaskPluginProcess {
             child: command,
             stderr: Some(capture),
@@ -1442,7 +1444,7 @@ impl PluginHost {
             shutdown_requested: false,
             exit: None,
             family_closed: false,
-            source_drained,
+            source_reader_exit,
         }));
         let owner = scope.execution_scope();
         {
@@ -1482,7 +1484,7 @@ impl PluginHost {
                 runtime: scope.clone(),
                 expected_credential: attachment.credential,
                 journal: endpoint.journal.clone(),
-                drained,
+                reader_exit,
             },
         ));
         let state = Arc::downgrade(&self.state);
@@ -1728,7 +1730,7 @@ impl PluginHost {
         exited: &ProcessIdentity,
     ) -> Result<Option<i32>> {
         let scope = &intent.scope;
-        let exit_code = self
+        let (exit_code, reader_exit) = self
             .prove_task_plugin_exit(
                 scope,
                 &intent.custody_namespace,
@@ -1739,30 +1741,38 @@ impl PluginHost {
                 }),
             )
             .await?;
+        let missing_journal = || {
+            Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task source recovery needs the original Runtime journal",
+            )
+        };
         let Some(runtime) = runtime else {
+            if reader_exit == Some(TaskSourceReaderExit::Unsettled) {
+                return Err(missing_journal());
+            }
             self.prove_task_terminal_or_readback(scope, None, exited)
                 .await?;
             return Ok(exit_code);
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
-        let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false).await?;
+        let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false)
+            .await?
+            .ok_or_else(missing_journal)?;
         // Family exit is already proven. A retained correction receipt can
         // settle the send and identify the exact turn for terminal proof.
-        if let Some(journal) = journal {
-            for (frame, digest, batch) in journal.pending().await? {
-                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task journal contains an unrelated source",
-                    ));
-                };
-                let prepared = eliot_store::PreparedTaskSourceBatch::new(runtime, batch, &secrets)?;
-                let change =
-                    super::source_intake::commit_task_source(&self.state.store, prepared, None)
-                        .await?;
-                self.state.bus.publish(&change.events);
-                journal.ack(frame, digest, &change.value).await?;
-            }
+        for (frame, digest, batch) in journal.pending().await? {
+            let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task journal contains an unrelated source",
+                ));
+            };
+            let prepared = eliot_store::PreparedTaskSourceBatch::new(runtime, batch, &secrets)?;
+            let change =
+                super::source_intake::commit_task_source(&self.state.store, prepared, None).await?;
+            self.state.bus.publish(&change.events);
+            journal.ack(frame, digest, &change.value).await?;
         }
         self.state
             .store
@@ -1873,7 +1883,7 @@ impl PluginHost {
         namespace: &str,
         identity: &ProcessIdentity,
         #[cfg(windows)] original_start: Option<&CommandScope>,
-    ) -> Result<Option<i32>> {
+    ) -> Result<(Option<i32>, Option<TaskSourceReaderExit>)> {
         #[cfg(windows)]
         self.require_local_task_custody(namespace).await?;
         let owner = scope.execution_scope();
@@ -1937,23 +1947,23 @@ impl PluginHost {
                 .as_ref()
                 .and_then(|exit| exit.exit_code)
                 .and_then(|code| i32::try_from(code).ok());
-            let drained = tokio::time::timeout(
+            let finished = tokio::time::timeout(
                 super::STOP_GRACE,
-                process.source_drained.wait_for(|drained| *drained),
+                process.source_reader_exit.wait_for(Option::is_some),
             )
             .await;
-            if !matches!(drained, Ok(Ok(_))) {
-                return Err(Error::new(
+            return match finished {
+                Ok(Ok(exit)) => Ok((exit_code, *exit)),
+                _ => Err(Error::new(
                     ErrorCode::ProcessCustodyUnproven,
-                    "Task source reader did not drain",
-                ));
-            }
-            return Ok(exit_code);
+                    "Task source reader exit was not observed",
+                )),
+            };
         }
 
         // The Linux detached path already checked its container namespace.
         if detached {
-            return Ok(None);
+            return Ok((None, None));
         }
         #[cfg(windows)]
         if let Some(original_start) = original_start {
@@ -1966,7 +1976,7 @@ impl PluginHost {
                 Some(original_start),
             )
             .await?;
-            return Ok(None);
+            return Ok((None, None));
         }
         let scope_key = task_scope_key(scope);
         let generation = scope.r#gen;
@@ -1979,7 +1989,7 @@ impl PluginHost {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unknown, "Task custody recovery task failed"))??;
-        Ok(None)
+        Ok((None, None))
     }
 
     #[cfg(windows)]

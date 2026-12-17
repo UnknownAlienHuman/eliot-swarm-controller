@@ -6,9 +6,10 @@
 //! ownership stay with super; actor lifecycle lives in actor.
 
 use super::{
-    AgentKey, Bus, EventSource, HostState, PluginConnection, RPC_GRACE, StoreHandle, deadline,
-    fence_runtime_generation, late_batch_error, record_source_gap, record_store_batch_rejection,
-    redact_native_error, redact_source_gap, safe_cause_code, signal_progress, source_state_binding,
+    AgentKey, Bus, EventSource, HostState, PluginConnection, RPC_GRACE, StoreHandle,
+    TaskSourceReaderExit, deadline, fence_runtime_generation, late_batch_error, record_source_gap,
+    record_store_batch_rejection, redact_native_error, redact_source_gap, safe_cause_code,
+    signal_progress, source_state_binding,
 };
 use super::{native_children, source_handoff};
 use crate::rpc_latency::StoreChecks as _;
@@ -250,7 +251,7 @@ pub(super) struct TaskEventSource {
     pub(super) runtime: CommandScope,
     pub(super) expected_credential: String,
     pub(super) journal: journal::Journal,
-    pub(super) drained: tokio::sync::watch::Sender<bool>,
+    pub(super) reader_exit: tokio::sync::watch::Sender<Option<TaskSourceReaderExit>>,
 }
 
 pub(super) enum IntakeSource {
@@ -284,6 +285,7 @@ where
     };
     let client = connection.client();
     let mut unsettled_source = false;
+    let mut reply_failed = false;
     while let Some(request) = connection.next_request().await {
         let request_id = request.id.clone();
         let reply_deadline = deadline();
@@ -302,6 +304,7 @@ where
         };
         let result = result.map_err(|error| redact_native_error(error, credentials));
         let replied = client.respond(request_id, result).await;
+        reply_failed |= replied.is_err();
         if unsettled || (replied.is_err() && !client.reader_closed()) {
             unsettled_source = true;
             let _ = client.close_input(Instant::now() + RPC_GRACE).await;
@@ -312,9 +315,12 @@ where
         if let Some(state) = source.state.upgrade() {
             state.monitoring.detach_task_progress(&source.runtime);
         }
-        source
-            .drained
-            .send_replace(!unsettled_source && client.reader_drained());
+        let exit = if !unsettled_source && !reply_failed && client.reader_drained() {
+            TaskSourceReaderExit::Drained
+        } else {
+            TaskSourceReaderExit::Unsettled
+        };
+        source.reader_exit.send_replace(Some(exit));
     }
     if let IntakeSource::Agent(source) = &source
         && let Some(state) = source.state.upgrade()

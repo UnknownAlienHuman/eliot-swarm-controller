@@ -806,10 +806,6 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         stop_op_id: String,
     },
-    ManagerFinished {
-        scope: CommandScope,
-        stop_op_id: String,
-    },
     Cancel {
         expected_rev: i64,
         stop_op_id: String,
@@ -2253,12 +2249,15 @@ pub fn reduce_task_execution(
                     "Report request requires a running Attempt",
                 ));
             }
-            let rule = match current.role {
-                AttemptRole::Executor => REPORT_RETRY,
-                AttemptRole::Reviewer => REVIEW_RETRY,
+            match current.role {
+                AttemptRole::Executor => REPORT_RETRY.apply_task(&mut state)?,
+                AttemptRole::Reviewer => REVIEW_RETRY.apply_task(&mut state)?,
+                AttemptRole::Analyst | AttemptRole::Manager
+                    if current
+                        .role
+                        .matches_task(state.status, state.held_reason.as_deref()) => {}
                 _ => return Err(invalid_transition("No report due from this Attempt")),
-            };
-            rule.apply_task(&mut state)?;
+            }
             let attempt = current_attempt_mut(&mut state, scope)?;
             ATTEMPT_STOP.apply(&mut attempt.status)?;
             intents.push(TaskExecutionIntent::Stop {
@@ -2485,8 +2484,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::ClaimTtl { .. } => {
             return Err(invalid_transition("Claims no longer expire by time"));
         }
-        TaskExecutionEvent::ManagerPlan { scope, stop_op_id }
-        | TaskExecutionEvent::ManagerFinished { scope, stop_op_id } => {
+        TaskExecutionEvent::ManagerPlan { scope, stop_op_id } => {
             if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")
             {
                 return Err(invalid_transition("Task is not waiting for a manager plan"));
@@ -2503,12 +2501,7 @@ pub fn reduce_task_execution(
             ATTEMPT_STOP.apply(&mut attempt.status)?;
             intents.push(TaskExecutionIntent::Stop {
                 scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: if matches!(event, TaskExecutionEvent::ManagerPlan { .. }) {
-                    "manager_plan"
-                } else {
-                    "manager_finished_without_plan"
-                }
-                .into(),
+                reason: "manager_plan".into(),
             });
         }
         TaskExecutionEvent::Cancel { expected_rev, .. } if defer(*expected_rev) && !publication => {
