@@ -143,9 +143,9 @@
 
 - [ ] **0.7 Run agents, checks and the daemon below normal priority**
   - **Факт.** В коде нет ни одного вызова, задающего приоритет процесса. Job агентов создаются только с `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`crates/eliot-plugin/src/native_cli.rs:95`); остальные создатели Job (`eliot-client`: `prepared_console.rs`, `background_job.rs`) тоже не задают приоритет. 15.12 сборки агентов и проверок заняли 100% CPU машины владельца.
-  - **Сделать.** Job агентов и проверок получают `JOB_OBJECT_LIMIT_PRIORITY_CLASS` с `BELOW_NORMAL_PRIORITY_CLASS`, сохраняя прежние флаги. Демон при старте вызывает `SetPriorityClass(BELOW_NORMAL_PRIORITY_CLASS)`. На Linux — `nice` 10 для группы процессов. Это не ограничение: на свободной машине работа идёт в полную силу, а на занятой уступает программам владельца.
-  - **Приёмка.** На production у харнесса, у `cargo` и `rustc` проверки и у демона `PriorityClass` — `BelowNormal`.
-  - **Файлы.** `crates/eliot-plugin/src/native_cli.rs`, `crates/eliot-daemon/src/platform/{windows,custody}.rs`, `crates/eliot-daemon/src/platform/windows/runtime.rs` (Job процесса Runtime), `crates/eliot-daemon/src/daemon.rs`.
+  - **Сделать.** На входе фонового демона, до запуска Tokio, снизить приоритет до `BelowNormal` на Windows и nice 10 на Linux. На Linux то же для контейнерного супервизора: он запускает detached Runtime напрямую. Рабочие процессы наследуют приоритет; не добавлять привилегию к Job и не менять их флаги владения. Не повышать уже более низкий приоритет; отказ ОС не должен мешать старту. Это приоритет CPU, не лимит и не настройка I/O.
+  - **Приёмка.** На Windows под обычной учёткой измерить `PriorityClass` демона, харнесса, `cargo` и дочернего `rustc`: `BelowNormal` при обычном старте; `Idle` сохраняется, если уже задан. Проверить обычный Stop и обновление на стенде, не меняя схему владения Job. На Linux проверить daemon, supervisor, detached Runtime и наследование nice дочерней проверкой; обычный CLI не снижает свой приоритет.
+  - **Файлы.** `crates/eliot/src/main.rs`, `crates/eliot/Cargo.toml`.
   - **После.** —
   - **Класс.** simple.
 
@@ -471,7 +471,7 @@
 | Подхват после рестарта | CCCC | discovery → takeover → снимок; неясную мутацию не повторять | 1a.2 |
 | Причина отказа в новый запуск | AutoCraft `followUp` | одна запись передачи из CheckRun и IntegrationStep | 1h.2 |
 | Поздние правки человека | AutoCraft `handLate` | перед сдачей хода перечитать новые правки владельца | 1i.1 |
-| Приоритет процессов | — | `JOB_OBJECT_LIMIT_PRIORITY_CLASS`, `SetPriorityClass` | 0.7 |
+| Приоритет процессов | `setpriority`, наследование при запуске | `SetPriorityClass`, наследование при запуске | 0.7 |
 
 Правила ADA: RUL-01 (результат наблюдаемый) — поле «Приёмка»; RUL-07 (сменить гипотезу после повторного провала) — 1c; RUL-08 (продолжать по состоянию, сверять неизвестное) — 0.1, 1a; RUL-10 (механизм — по измеренному эффекту) — волна 3; RUL-11 (расширять существующий путь) — колонка «Просто на Rust»; RUL-12 (принятый результат и полная цена) — «Как мерить». Карточки AOSK: [процессы](https://github.com/UnknownAlienHuman/agent-operation-system-knowledge/blob/main/cards/exec-process-lifecycle.md) — постоянная ошибка заканчивается понятным состоянием, а не бесконечным перезапуском (волна 0); [планирование](https://github.com/UnknownAlienHuman/agent-operation-system-knowledge/blob/main/cards/exec-scheduling.md) — допустить, выбрать, назначить (1j.1, 1g.2); [редкие отказы](https://github.com/UnknownAlienHuman/agent-operation-system-knowledge/blob/main/cards/eval-runtime-faults.md) — 0.0 и сквозная приёмка; [точность цели](https://github.com/UnknownAlienHuman/agent-operation-system-knowledge/blob/main/cards/ops-task-fidelity.md) — 1i.1.
 

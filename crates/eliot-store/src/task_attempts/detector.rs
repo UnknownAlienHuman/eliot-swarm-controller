@@ -1301,7 +1301,7 @@ pub(super) fn review_failures_on(
          JOIN task_admissions r ON r.task_id=a.task_id
            AND r.principal='attempt:' || a.attempt_id || ':' || i.rev
          WHERE a.task_id=?1 AND a.authorized_rev=?2 AND i.rev=?2 AND a.gen=?3
-           AND i.kind='stop' AND i.state='applied'
+           AND i.kind='stop' AND i.state='confirmed_absent'
            AND a.role='reviewer' AND a.status='stopped' AND r.digest=?4 AND r.method=?7
            AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
            AND a.attempt_id NOT IN (
