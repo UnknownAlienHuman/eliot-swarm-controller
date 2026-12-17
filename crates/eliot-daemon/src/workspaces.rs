@@ -11,7 +11,10 @@ use crate::{
     redaction::SecretSet,
     scripts::process::GitProcess,
     setup,
-    workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
+    workspace_git::{
+        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch, WorkspaceGit,
+        WorktreeRetirement,
+    },
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::{AutomaticCleanupPolicy, CommandResolveRequest, CommandResolveResponse};
@@ -169,7 +172,6 @@ enum WorkspaceRun<'a> {
     Removal {
         preparation: &'a WorkspacePreparation,
         launch_tip: &'a str,
-        present: bool,
     },
 }
 
@@ -379,7 +381,10 @@ impl WorkspaceManager {
                     ));
                 }
                 let git = WorkspaceGit::new()?;
-                let outcome = git.verify_absent_removal(preparation).await?;
+                let artifact = self.worktree_artifact(preparation)?;
+                let outcome = git
+                    .verify_absent_removal(preparation, artifact.as_ref())
+                    .await?;
                 let mut store = self.inner.store.admission().await;
                 check_binding(&store)?;
                 let change = store.resolve_command_with_absent_removal(
@@ -454,6 +459,15 @@ impl WorkspaceManager {
         result
     }
 
+    fn worktree_artifact(
+        &self,
+        preparation: &WorkspacePreparation,
+    ) -> Result<Option<eliot_core::api::ArtifactView>> {
+        self.inner
+            .store
+            .read(|snapshot| snapshot.known_artifact_path(&preparation.worktree_path))
+    }
+
     pub(crate) async fn reconcile_no_write_removal(
         &self,
         command: &CoreCommand,
@@ -469,10 +483,16 @@ impl WorkspaceManager {
                 return Ok(false);
             }
             let expected_tip = command.args["expected_tip"].as_str();
-            let Some(proof) = WorkspaceGit::new()?
-                .reconcile_unwritten_removal(preparation, expected_tip)
-                .await?
-            else {
+            let artifact = self.worktree_artifact(preparation)?;
+            let proof = WorkspaceGit::new()?
+                .reconcile_unwritten_removal(preparation, expected_tip, artifact.as_ref())
+                .await;
+            let Some(proof) = (match proof {
+                // A retained registration needs a path/owner event, not a
+                // timed replay of the same no-write observation.
+                Err(error) if error.code == ErrorCode::CustodyUnproven => return Ok(false),
+                other => other?,
+            }) else {
                 return Ok(false);
             };
 
@@ -1516,14 +1536,6 @@ impl WorkspaceManager {
             return removal_unknown("workspace_removal_may_have_begun");
         }
         let path = Path::new(&preparation.worktree_path);
-        let parent = path
-            .parent()
-            .ok_or_else(|| problem(ErrorCode::Invalid, "managed worktree has no parent"))
-            .and_then(crate::platform::script_file::Directory::open);
-        let _parent = match parent {
-            Ok(parent) => parent,
-            Err(error) => return removal_preflight_error(&error, "path_custody"),
-        };
         if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path) {
             return removal_preflight_error(&error, "path_custody");
         }
@@ -1560,31 +1572,22 @@ impl WorkspaceManager {
                     .remove_present(command, preparation, slot, git, deadline)
                     .await;
             }
-            Ok(Some(MissingWorktreeRemoval {
-                parent,
-                branch_tip,
-                command: mutator,
-            })) => {
+            Ok(Some(MissingWorktreeRemoval { parent, branch_tip })) => {
+                let admin = match self.worktree_artifact(preparation).and_then(|artifact| {
+                    AbsentWorktreeAdmin::observe(preparation, artifact.as_ref())
+                }) {
+                    Ok(admin) => admin,
+                    Err(error) => return removal_preflight_error(&error, "missing_path"),
+                };
                 let branch = branch_tip
                     .as_deref()
                     .map_or(RemovalBranch::Absent, RemovalBranch::At);
-                let outcome = if let Some(mutator) = mutator {
-                    let Some(tip) = branch_tip.as_deref() else {
-                        return removal_unknown("workspace_remove_branch_unconfirmed");
-                    };
-                    self.run_removal_mutator(
-                        command,
-                        preparation,
-                        slot,
-                        git,
-                        (Some(mutator), tip),
-                        deadline,
-                    )
-                    .await
-                } else {
-                    git.inspect_removal(preparation, branch).await
-                };
-                drop(parent);
+                let outcome = git.inspect_removal(preparation, branch).await;
+                if let Err(error) = crate::workspace_git::confirm_worktree_absence(path, &parent)
+                    .and_then(|()| admin.confirm())
+                {
+                    return removal_preflight_error(&error, "missing_path");
+                }
                 outcome
             }
             Err(error) => return removal_preflight_error(&error, "missing_path"),
@@ -1607,7 +1610,19 @@ impl WorkspaceManager {
         git: &WorkspaceGit,
         deadline: Instant,
     ) -> WorkspaceRemovalOutcome {
-        if let Err(error) = reject_links(Path::new(&preparation.worktree_path)) {
+        let path = Path::new(&preparation.worktree_path);
+        let parent = path
+            .parent()
+            .ok_or_else(|| problem(ErrorCode::Invalid, "managed worktree has no parent"))
+            .and_then(crate::platform::script_file::Directory::open);
+        let _parent = match parent {
+            Ok(parent) => parent,
+            Err(error) => return removal_preflight_error(&error, "path_custody"),
+        };
+        if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path) {
+            return removal_preflight_error(&error, "path_custody");
+        }
+        if let Err(error) = reject_links(path) {
             return removal_preflight_error(&error, "path");
         }
         if let Err(error) = require_worktree_removal_support() {
@@ -1674,28 +1689,17 @@ impl WorkspaceManager {
             }
             preflight.tip
         };
-        self.run_removal_mutator(
-            command,
-            preparation,
-            slot,
-            git,
-            (None, &verified_tip),
-            deadline,
-        )
-        .await
+        self.run_removal_mutator(command, preparation, slot, git, &verified_tip, deadline)
+            .await
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "Only a prepared Git worktree removal is handed to the process custody owner."
-    )]
     async fn run_removal_mutator(
         &self,
         command: &CoreCommand,
         preparation: &WorkspacePreparation,
         slot: &Arc<Slot>,
         git: &WorkspaceGit,
-        (missing_mutator, expected_tip): (Option<Command>, &str),
+        expected_tip: &str,
         deadline: Instant,
     ) -> WorkspaceRemovalOutcome {
         let mut gate = slot.gate.clone().lock_owned().await;
@@ -1710,13 +1714,6 @@ impl WorkspaceManager {
         let cleanup_mode = command.args["cleanup_mode"].as_str();
         let early_reclaim = cleanup_mode == Some("automatic_early");
         let automatic = matches!(cleanup_mode, Some("automatic" | "automatic_early"));
-        if automatic && missing_mutator.is_some() {
-            return removal_refused(
-                "worktree_missing",
-                "the planned automatic removal no longer has a checkout to verify",
-                "git_prepare",
-            );
-        }
         if early_reclaim {
             if let Err(error) = crate::git_actions::containment::require_early_reclaim_merge(
                 git,
@@ -1750,10 +1747,7 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "owner_read"),
             }
         }
-        let present = missing_mutator.is_none();
-        let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
-            (Some(mutator), expected_tip.to_owned())
-        } else if cleanup_plan_tip(command).is_some() {
+        let (mutator, launch_tip) = if cleanup_plan_tip(command).is_some() {
             let prepared = match git
                 .prepare_terminal_cleanup(preparation, expected_tip, deadline)
                 .await
@@ -1844,7 +1838,8 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "archive_ref"),
             }
         }
-        if present {
+        // Drop retirement evidence before starting the separate removal process.
+        {
             let WorktreeRetirement {
                 command: retire,
                 input,
@@ -1942,7 +1937,6 @@ impl WorkspaceManager {
                 WorkspaceRun::Removal {
                     preparation,
                     launch_tip: &launch_tip,
-                    present,
                 },
             )
             .await;
@@ -3077,16 +3071,11 @@ impl WorkspaceManager {
         if let WorkspaceRun::Removal {
             preparation,
             launch_tip,
-            present,
         } = run
         {
             let code = {
                 let mut store = self.inner.store.admission().await;
-                let identity = if present {
-                    require_present_worktree_identity(preparation)
-                } else {
-                    Ok(())
-                };
+                let identity = require_present_worktree_identity(preparation);
                 if let Err(error) = identity {
                     Some(if error.code == ErrorCode::IdentityChanged {
                         "workspace_remove_creation_identity_changed"

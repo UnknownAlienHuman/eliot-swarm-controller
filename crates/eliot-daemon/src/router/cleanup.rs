@@ -28,6 +28,7 @@ mod reconciliation;
 mod worktree_cache;
 mod worktrees;
 
+use crate::workspace_git::check_worktree_binding;
 use apply::{
     CLEANUP_ABSENCE_OBSERVATION_BUDGET, CleanupApplyMode, CleanupRemoval, cleanup_operation_failed,
     cleanup_reply, cleanup_tree_root, encoded,
@@ -52,6 +53,6 @@ use paths::{
 use plan::{
     PREFLIGHT_UNMEASURED, cleanup_plan_refusal, cleanup_plan_request_binding, empty_cleanup_plan,
 };
-use worktrees::{EARLY_RECLAIM, check_worktree_binding};
+use worktrees::EARLY_RECLAIM;
 #[cfg(windows)]
 use worktrees::{stopped_worktree_continuation, stopped_worktree_cursor};
