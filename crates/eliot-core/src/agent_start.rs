@@ -11,6 +11,9 @@ use crate::CommandScope;
 #[serde(deny_unknown_fields)]
 pub struct TaskAttemptStartParams {
     pub scope: CommandScope,
+    /// The frozen Attempt role. Older start envelopes do not carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::AttemptRole>,
     pub deadlines: RuntimeDeadlines,
     pub profile: Value,
     pub workspace: String,
