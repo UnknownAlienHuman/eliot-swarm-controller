@@ -384,6 +384,19 @@ impl Router {
         {
             return Ok(());
         }
+        if workspace.outcome.as_ref().is_some_and(|marker| {
+            marker["stage"] == "removal"
+                && marker["start_command_id"].as_str() == Some(workspace.start_command_id.as_str())
+                && marker["generation"].as_i64() == Some(workspace.target_generation)
+                && marker["result"]["state"] == "failed"
+                && marker["result"]["code"]
+                    == crate::workspace_git::WORKTREE_FROZEN_REPOSITORY_ABSENT
+        }) && matches!(
+            crate::workspace_git::frozen_worktree_repository_absent(&workspace),
+            Ok(true)
+        ) {
+            return Ok(());
+        }
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
         request.target = Some(workspace.agent.clone());
         request.expected_generation = Some(workspace.target_generation);
