@@ -1,6 +1,55 @@
 //! Probe selection, custody reconciliation and retired route recovery.
 use super::*;
 
+fn unresolved_launch_probes(conn: &Connection) -> Result<Vec<(String, String, i64, i64)>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT h.scope, c.id, c.target, c.generation
+         FROM provider_holds h
+         JOIN commands c ON c.id = h.probe_command
+         JOIN commands p ON p.id = c.parent_command AND p.target = c.target
+         JOIN agents a ON a.id = c.target
+         WHERE h.state = 'probing' AND c.verb = 'send' AND c.probe = 1
+           AND c.link_kind = 'send' AND c.ordinal = 0 AND c.generation = 1
+           AND p.verb = 'launch' AND p.generation = c.generation
+           AND json_type(p.args, '$._provider_probe') IS NULL
+           AND a.observe_only = 0
+           AND c.state IN ('dispatched','unknown','applied')
+           AND (
+               EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
+                 AND t.generation = c.generation AND t.turn_id = c.turn_id
+                 AND t.state = 'completed' AND t.resolution_source = 'owner')
+               OR (
+                   (a.generation > c.generation OR
+                    (a.generation = c.generation AND a.active_turn IS NULL
+                     AND a.state IN ('stopped','failed','lost')))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM processes o WHERE o.state IN ('running','unknown')
+                       AND o.owner IN ('agent:a'||a.id||'#'||c.generation,
+                                       'workspace:a'||a.id||'#'||c.generation))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM source_state s WHERE s.agent = a.id
+                       AND s.generation = c.generation AND s.state = 'open'
+                       AND s.source NOT IN ('daemon','os','git','workspace_process'))
+               )
+           )
+         ORDER BY h.scope LIMIT 64",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())
+}
+
 /// A snapshot can nominate retired scopes and compute qualified probe targets.
 /// Only the writer can release a Hold or decide that it still needs an Owner.
 pub struct ProviderHoldRecovery {
@@ -258,58 +307,16 @@ impl Store {
     /// Pause only the exact linked probe after its generation has ended and
     /// its native custody has drained, or after Owner-proven turn inactivity.
     /// A task-bearing Agent and its commands, turn and workspace stay intact.
+    pub fn has_unresolved_launch_probes(&self) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(!unresolved_launch_probes(&self.connection)?.is_empty())
+    }
+
     pub fn pause_unresolved_launch_probes(&mut self, now: i64) -> Result<Vec<core::Event>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
             let tx = self.connection.transaction().map_err(sql_error!())?;
-            let candidates = {
-                let mut statement = tx
-                    .prepare(
-                        "SELECT h.scope, c.id, c.target, c.generation
-                     FROM provider_holds h
-                     JOIN commands c ON c.id = h.probe_command
-                     JOIN commands p ON p.id = c.parent_command AND p.target = c.target
-                     JOIN agents a ON a.id = c.target
-                     WHERE h.state = 'probing' AND c.verb = 'send' AND c.probe = 1
-                       AND c.link_kind = 'send' AND c.ordinal = 0 AND c.generation = 1
-                       AND p.verb = 'launch' AND p.generation = c.generation
-                       AND json_type(p.args, '$._provider_probe') IS NULL
-                       AND a.observe_only = 0
-                       AND c.state IN ('dispatched','unknown','applied')
-                       AND (
-                           EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
-                             AND t.generation = c.generation AND t.turn_id = c.turn_id
-                             AND t.state = 'completed' AND t.resolution_source = 'owner')
-                           OR (
-                               (a.generation > c.generation OR
-                                (a.generation = c.generation AND a.active_turn IS NULL
-                                 AND a.state IN ('stopped','failed','lost')))
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM processes o WHERE o.state IN ('running','unknown')
-                                   AND o.owner IN ('agent:a'||a.id||'#'||c.generation,
-                                                   'workspace:a'||a.id||'#'||c.generation))
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM source_state s WHERE s.agent = a.id
-                                   AND s.generation = c.generation AND s.state = 'open'
-                                   AND s.source NOT IN ('daemon','os','git','workspace_process'))
-                           )
-                       )
-                     ORDER BY h.scope LIMIT 64",
-                    )
-                    .map_err(sql_error!())?;
-                let rows = statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(sql_error!())?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-            };
+            let candidates = unresolved_launch_probes(&tx)?;
             let mut events = Vec::with_capacity(candidates.len());
             for (scope, id, target, generation) in candidates {
                 let agent = crate::format_agent_id(target);

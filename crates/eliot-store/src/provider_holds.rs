@@ -47,6 +47,7 @@ pub use recovery::ProviderHoldRecovery;
 use recovery::{RESTORABLE_OUTAGES, UNUSED_ROUTE_HOLD, orphaned_holds, recovery_route_version};
 pub(super) use recovery::{recover_removed_route_holds_tx, release_removed_route_holds_tx};
 pub(super) use task_outcomes::*;
+pub(super) use task_probes::has_actionable as task_probe_work_pending;
 pub(super) use terminal::{command_terminal_tx, model_mismatch_tx, terminal_tx};
 use writes::{
     RestrictionEvidence, TaskHoldEvidence, clear_hold_after_route_success,
