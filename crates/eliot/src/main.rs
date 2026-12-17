@@ -191,6 +191,24 @@ fn main() -> ExitCode {
     {
         return report_failure(Failure::new(1, error.to_string()));
     }
+    let background_host = cli::foreground_daemon(cli.command.as_ref());
+    #[cfg(target_os = "linux")]
+    let background_host = background_host
+        || matches!(
+            &cli.command,
+            Some(CliCommand::Daemon(cli::args::DaemonArgs {
+                action: None,
+                container_supervisor: true,
+                ..
+            }))
+        );
+    if background_host && let Err(error) = lower_background_priority() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "Could not lower Swarm background priority: {error}"
+        );
+    }
     let is_plugin = matches!(&cli.command, Some(CliCommand::Plugin(_)));
     // One hook for both binaries: the daemon and every plugin share this
     // executable, so the code is mode-aware. A WMI-started daemon has no
@@ -233,6 +251,48 @@ fn main() -> ExitCode {
     } else {
         run(cli)
     }
+}
+
+/// Lower the daemon (and the Linux Runtime supervisor) before creating the
+/// Tokio workers. Their children inherit the priority without changing custody.
+#[cfg_attr(
+    any(windows, target_os = "linux"),
+    expect(
+        unsafe_code,
+        reason = "OS priority APIs for the current process or thread"
+    )
+)]
+fn lower_background_priority() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
+            SetPriorityClass,
+        };
+
+        // SAFETY: the current-process pseudo-handle is valid and needs no close.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: process is the current-process pseudo-handle.
+        let priority = unsafe { GetPriorityClass(process) };
+        // SAFETY: the pseudo-handle identifies this process and the class is valid.
+        if !matches!(priority, IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS)
+            && unsafe { SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PRIO_PROCESS with id 0 addresses only the calling thread.
+        let priority = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        // SAFETY: same thread, valid value; later workers inherit the nice value.
+        if priority < 10 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    Ok(())
 }
 
 /// Git invokes the named reference-transaction hook with its phase as argv[1].
