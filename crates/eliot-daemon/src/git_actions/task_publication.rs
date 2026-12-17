@@ -529,6 +529,27 @@ pub(crate) enum PushReply {
 }
 
 impl PublicationGit {
+    /// Read the exact historical PR head using the Manager approved now.
+    /// The proof keeps the original sender binding for Store settlement.
+    pub(crate) async fn finished_pr_branch_tip(
+        root: &Path,
+        id: &str,
+        proof: &eliot_store::FinishedTaskPrReadback,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Option<String>> {
+        let mut read = proof.transport.clone();
+        if read.credential_helper.is_some() {
+            read.credential_helper = Some(
+                resolve_publication_helper(&read.canonical_checkout, &read.common_dir)
+                    .await
+                    .map_err(|error| error.with_where("publication.target.helper"))?,
+            );
+        }
+        let git = Self::open_cleanup(root, id, &read, shutdown).await?;
+        let head = format!("refs/heads/{}", proof.receipt.head_ref);
+        git.branch_tip(&head).await
+    }
+
     pub(crate) async fn open_cleanup(
         root: &Path,
         id: &str,

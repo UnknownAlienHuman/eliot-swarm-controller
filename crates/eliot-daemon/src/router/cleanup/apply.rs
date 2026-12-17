@@ -303,8 +303,10 @@ impl Router {
             }
             // Check the head last, so a branch recreated while the forge
             // response was pending still keeps the record open.
-            let git = PublicationGit::open_cleanup(root, &id, &proof.transport, shutdown).await?;
-            if git.branch_tip(&row.reference).await?.is_some() {
+            if PublicationGit::finished_pr_branch_tip(root, &id, &proof, shutdown)
+                .await?
+                .is_some()
+            {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "Published branch still exists",
