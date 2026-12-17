@@ -3746,6 +3746,15 @@ edits = [{ stage = 5, what = "Serialize Task checks sharing a Cargo target.", re
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/task_checks/worker.rs"
+fate = "keep"
+stage = 5
+target = "plugins/checks.md"
+take = "On Windows, retain exact checking process custody and terminal readback across daemon restarts."
+why = "The worker owns only the process and evidence; the daemon commits the only Task transition."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/task_records.rs"
 fate = "rewrite"
 stage = 2

@@ -472,6 +472,7 @@ mod writer {
             launch_task_receipt(launch: &SubmitCommand) -> Result<Option<TaskMutationResponse>>;
             list_source_states(agent: &str, generation: i64) -> Result<Vec<Value>>;
             local_check_receipt(run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>>;
+            task_check_is_current(run: &TaskCheckRun) -> Result<bool>;
             local_secret_scan_retry(task: &str) -> Result<Option<LocalSecretScanRetry>>;
             matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
             native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
@@ -862,7 +863,10 @@ mod writer {
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             begin_remote_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
+            #[cfg(not(windows))]
             arm_task_check(run: &TaskCheckRun) -> Result<()>;
+            #[cfg(windows)]
+            arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
             begin_secret_scan(scope: &CommandScope, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<SecretScanWork>>;
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
@@ -1097,6 +1101,7 @@ mod writer {
             integration_cleanup(id: &str;) -> Option<(IntegrationCustody, ScratchArtifact)>;
             retain_integration_cleanup(id: &str, cause: &Error;) -> ();
             complete_integration_cleanup(row: &ScratchArtifact;) -> ();
+            #[cfg(target_os = "linux")]
             record_task_check_process(run: &TaskCheckRun, process: &ProcessIdentity) -> ();
             record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();

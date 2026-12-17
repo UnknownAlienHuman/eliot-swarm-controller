@@ -63,3 +63,5 @@ pub use platform::unix::{
 #[cfg(windows)]
 pub use platform::windows::runtime::run_detached_runtime;
 pub use router::settings_repair::{read_settings_for_repair, save_settings_for_repair};
+#[cfg(windows)]
+pub use router::task_checks::worker::{CHECK_WORKER_ARG, run_check_worker};

@@ -98,6 +98,7 @@ impl PreparedSecretScan {
             cargo_cache_key: None,
             cleanup_pending: false,
             armed: false,
+            detached_worker: false,
             process: None,
             completed: None,
         })
