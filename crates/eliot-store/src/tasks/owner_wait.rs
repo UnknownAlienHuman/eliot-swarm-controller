@@ -108,8 +108,8 @@ pub(crate) fn task_owner_wait_on(
     }
     // The analyst can already be the current Attempt. Use its frozen Stop
     // instead of showing a finding from an earlier done submission.
-    if reason == "analysis"
-        && let Some(text) = db!(conn
+    let cant = if reason == "analysis" {
+        db!(conn
             .query_row(
                 "SELECT json_extract(s.evidence,'$.stop.detail') FROM task_analysis_subjects s
              JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
@@ -119,11 +119,26 @@ pub(crate) fn task_owner_wait_on(
                 |row| row.get::<_, String>(0),
             )
             .optional())
-    {
+    } else {
+        None
+    };
+    let waiting_for_aux_repair = auxiliary_report_repair_required_on(conn, task, reason)?;
+    if waiting_for_aux_repair {
+        let rev = db!(
+            conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
+                .get(0))
+        );
+        wait.next_step = "The last attempt stopped without its required report. Waiting for confirmation that the cause was fixed.".into();
+        wait.owner_action = Some(infra_fixed_owner_action(task, rev));
+    }
+    if let Some(text) = cant {
         wait.next_step = format!(
             "The executor reported the same blocker again.\n\n{text}\n\n{}",
             wait.next_step
         );
+        return Ok(wait);
+    }
+    if waiting_for_aux_repair {
         return Ok(wait);
     }
     if core::TaskBlocker::is_hold(reason)

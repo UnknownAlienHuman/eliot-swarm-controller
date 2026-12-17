@@ -259,8 +259,21 @@ impl Store {
             attempt.authorized_rev = state.rev;
             authorize_edited_attempt_tx(tx, attempt, now)?;
         }
-        let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        let mut events = transitions::persist_task_execution_transition_with_stop_tx(
+            tx,
+            &transition,
+            None,
+            scope.rev == state.rev && stop_reason.reason.as_deref() == Some("missing_report"),
+            now,
+        )?;
         settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
+        if attempt.role == AttemptRole::Manager
+            && stop_reason.reason.as_deref() == Some("missing_report")
+            && transition.state.held_reason.as_deref() == Some("children")
+            && crate::tasks::auxiliary_report_repair_required_on(tx, &scope.task, "children")?
+        {
+            crate::tasks::sync_task_wait_tx(tx, &scope.task, Some("children"), now)?;
+        }
         events.extend(settle_parked_executor_budget_tx(tx, &stop, now)?);
         crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(scope), None, now)?;
         if stop_reason.reason.as_deref() == Some("analysis_verdict") {
