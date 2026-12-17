@@ -159,8 +159,8 @@ impl Router {
         }
         run.running = true;
         #[cfg(windows)]
-        return self
-            .execute_detached_check(
+        {
+            self.execute_detached_check(
                 phase,
                 run,
                 input,
@@ -168,10 +168,13 @@ impl Router {
                 cargo.as_ref(),
                 environment_digest,
             )
-            .await;
-        #[cfg(not(windows))]
-        self.execute_inline_check(phase, run, input, shutdown, cargo.as_ref(), environment)
             .await
+        }
+        #[cfg(not(windows))]
+        {
+            self.execute_inline_check(phase, run, input, shutdown, cargo.as_ref(), environment)
+                .await
+        }
     }
 
     #[cfg(not(windows))]
@@ -455,7 +458,7 @@ impl Router {
                 let worker_result = if receipt.detached_worker && receipt.armed {
                     match self.read_detached_check_result(run, &receipt) {
                         Ok(result) => result,
-                        Err(error) => Some(TaskCheckOutcome::Error(error.message)),
+                        Err(error) => Some(TaskCheckOutcome::Error(*error.message)),
                     }
                 } else {
                     None
