@@ -223,6 +223,12 @@ impl Router {
         let mut shutdown = self.operation_cancellation_receiver();
         let pinned = receipt.process.as_ref().and_then(pin_process);
         let mut stall_recorded = false;
+        let observation_period = Duration::from_secs(1);
+        let mut observe = tokio::time::interval_at(
+            tokio::time::Instant::now() + observation_period,
+            observation_period,
+        );
+        observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if *shutdown.borrow()
                 || !self
@@ -275,7 +281,7 @@ impl Router {
             }
             tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break,
-                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = observe.tick() => {}
             }
         }
         self.inner.store.clear_task_check_stall(&run.id).await?;
