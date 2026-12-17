@@ -1026,6 +1026,23 @@ pub(crate) async fn wait_for_absence_grace(deadline: Instant) -> Result<()> {
         })
 }
 
+pub(crate) const WORKTREE_FROZEN_REPOSITORY_ABSENT: &str = "worktree_frozen_repository_absent";
+
+/// Distinguish a missing frozen repository from a present or unreadable one.
+pub(crate) fn frozen_worktree_repository_absent(workspace: &WorkspacePreparation) -> Result<bool> {
+    let source = Path::new(&workspace.repo_path);
+    let common = Path::new(&workspace.repo_common_dir);
+    let Some(source_parent) = observe_worktree_absence(source)? else {
+        return Ok(false);
+    };
+    let Some(common_parent) = observe_worktree_absence(common)? else {
+        return Ok(false);
+    };
+    confirm_worktree_absence(source, &source_parent)?;
+    confirm_worktree_absence(common, &common_parent)?;
+    Ok(true)
+}
+
 pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>> {
     if !absent(path)? {
         return Ok(None);
