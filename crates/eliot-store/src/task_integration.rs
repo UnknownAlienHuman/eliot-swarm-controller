@@ -1575,6 +1575,102 @@ fn publication_removal_on(
     Ok((scope, transport, github))
 }
 
+/// Frozen proof target for observing a finished Task's retained PR, not a
+/// deletion permit. Keep the receipt binding through the final Store write.
+#[derive(PartialEq, Eq)]
+pub struct FinishedTaskPrReadback {
+    pub transport: FrozenGitFetch,
+    pub github: ProjectGitHubCliView,
+    pub receipt: TaskPrReceipt,
+    task_rev: i64,
+    task_gen: i64,
+    owner: CommandScope,
+}
+
+pub(crate) fn finished_task_pr_readback_on(
+    conn: &Connection,
+    row: &GitResource,
+) -> Result<Option<FinishedTaskPrReadback>> {
+    let (Some(task), Some(number), Some(repository)) =
+        (row.task.as_deref(), row.pr, row.repository_id)
+    else {
+        return Ok(None);
+    };
+    if row.kind != "pull_request" || row.state != "retained" {
+        return Ok(None);
+    }
+    let raw =
+        db!(conn.query_row(
+        "SELECT t.project_id,t.rev,t.gen,p.transport,json_extract(p.admissions,'$.pr_receipt'),
+                a.generation,CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author')
+                     ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END
+         FROM artifacts a
+         JOIN tasks t ON t.id=json_extract(a.body,'$.task')
+         LEFT JOIN integration_steps p ON p.id=json_extract(a.body,'$.op_id')
+           AND p.kind='pr' AND p.state='done' AND p.outcome='published'
+           AND p.new_oid=?4 AND p.observed_oid=p.new_oid
+           AND p.common_dir=?6 AND p.sender_armed=0 AND p.sender_process IS NULL
+         WHERE a.id=?1 AND a.agent IS NULL AND a.cleanup_state='retained'
+           AND t.id=?2 AND t.status IN ('done','cancelled')
+           AND json_extract(a.body,'$.op_id')=?3 AND json_extract(a.body,'$.oid')=?4
+           AND json_extract(a.body,'$.reference')=?5 AND json_extract(a.body,'$.common')=?6
+           AND json_extract(a.body,'$.repo')=?7 AND json_extract(a.body,'$.kind')='pull_request'
+           AND json_extract(a.body,'$.pr')=?8 AND json_extract(a.body,'$.repository_id')=?9
+           AND json_extract(a.body,'$.removal') IS ?10
+           AND COALESCE(json_extract(a.body,'$.armed'),0)=0",
+        params![row.id, task, row.op_id, row.oid, row.reference, row.common, row.repo,
+            i64::try_from(number).map_err(|_| stale("Invalid PR number"))?,
+            i64::try_from(repository).map_err(|_| stale("Invalid PR repository"))?, row.removal],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
+            r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,
+            r.get::<_,i64>(5)?,r.get::<_,Option<String>>(6)?))
+    ).optional());
+    let Some((project, task_rev, task_gen, transport, receipt, generation, owner)) = raw else {
+        return Ok(None);
+    };
+    let invalid = || stale("Original PR publication receipt is missing or no longer exact");
+    let owner: CommandScope = decode_step(&owner.ok_or_else(invalid)?)?;
+    owner.validate()?;
+    if owner.task != task
+        || owner.r#gen != generation
+        || (row.reference
+            != format!(
+                "refs/heads/{}",
+                owner.workspace_branch(core::AttemptRole::Executor)
+            )
+            && row.reference != format!("refs/heads/swarm/{task}"))
+    {
+        return Err(invalid());
+    }
+    let receipt: TaskPrReceipt = decode_step(&receipt.ok_or_else(invalid)?)?;
+    if receipt.id == 0
+        || receipt.number != number
+        || receipt.repository_id != repository
+        || row.reference != format!("refs/heads/{}", receipt.head_ref)
+        || receipt.head_oid != row.oid
+        || receipt.base_ref != "main"
+    {
+        return Err(invalid());
+    }
+    let transport: FrozenGitFetch = decode_step(&transport.ok_or_else(invalid)?)?;
+    if transport.canonical_checkout != row.repo || transport.common_dir != row.common {
+        return Err(invalid());
+    }
+    let publication = verify_publication_target(conn, &project, &transport)?;
+    if publication.task_publication != TaskPublicationMode::PullRequest {
+        return Err(invalid());
+    }
+    let github = publication.github_cli.ok_or_else(invalid)?;
+    Ok(Some(FinishedTaskPrReadback {
+        transport,
+        github,
+        receipt,
+        task_rev,
+        task_gen,
+        owner,
+    }))
+}
+
 pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> {
     // An old cleanup may have inferred ownership from a candidate alone.
     // Never promote that inference into permission to delete a ref or PR.
@@ -1639,6 +1735,25 @@ impl Store {
     ) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
         self.ensure_committed_reads()?;
         publication_removal_on(&self.connection, row)
+    }
+
+    pub fn finished_task_pr_readback(
+        &self,
+        row: &GitResource,
+    ) -> Result<Option<FinishedTaskPrReadback>> {
+        self.ensure_committed_reads()?;
+        finished_task_pr_readback_on(&self.connection, row)
+    }
+
+    pub fn settle_finished_task_pr(
+        &mut self,
+        row: &GitResource,
+        proof: &FinishedTaskPrReadback,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.settle_git_removal_when(row, &crate::GitRemovalOutcome::Removed, now, |tx| {
+            Ok(finished_task_pr_readback_on(tx, row)?.as_ref() == Some(proof))
+        })
     }
 
     pub fn claim_task(

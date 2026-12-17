@@ -1255,6 +1255,7 @@ mod writer {
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome, preserved_archive: Option<&str>) -> ();
             settle_git_removal(row: &GitResource, outcome: &GitRemovalOutcome;) -> Option<Event>;
+            settle_finished_task_pr(row: &GitResource, proof: &eliot_store::FinishedTaskPrReadback;) -> Option<Event>;
             rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;

@@ -183,6 +183,8 @@ proof forward. The original archive and Stop receipt stay unchanged.
 
 A missing managed worktree can be proved from its first missing path component under a readable ancestor. Reconcile the observation only after rechecking the ancestor, retained branch and physical absence of the exact Git admin path in the existing registration. A Git listing alone is not proof: a damaged entry can be missing from that listing. If a registration remains, retain it with the custody reason. Never run Git worktree removal on a missing path: a checkout might reappear, and an unreadable path is not proof of absence.
 
+A finished Task's retained PR with no current removal authority can settle from readback: the original publication receipt still matches the registered endpoint, Git advertises no exact head ref, and the forge confirms that exact PR is closed (including merged). Before closing the local ledger, Store rechecks the terminal Task, artifact and frozen receipt. This path mutates neither PR nor ref. Missing, contradictory or unreadable evidence keeps one Owner wait without a timer. The daemon rechecks it on boot, accepted Automation updates or restoration of open mode; there is no separate per-record retry command or polling of the forge.
+
 Clean checkouts use normal Git removal. For covered edits, cleanup moves the
 checkout aside and verifies the staged copy again before forced removal.
 Each index entry must match the parent or WIP, and the files must match the

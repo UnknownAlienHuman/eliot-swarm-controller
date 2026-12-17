@@ -1268,7 +1268,20 @@ impl Store {
         outcome: &GitRemovalOutcome,
         now: i64,
     ) -> Result<Option<Event>> {
+        self.settle_git_removal_when(row, outcome, now, |_| Ok(true))
+    }
+
+    pub(crate) fn settle_git_removal_when(
+        &mut self,
+        row: &GitResource,
+        outcome: &GitRemovalOutcome,
+        now: i64,
+        still_current: impl FnOnce(&Connection) -> Result<bool>,
+    ) -> Result<Option<Event>> {
         self.task_write(|tx| {
+            if !still_current(tx)? {
+                return Ok(None);
+            }
             // Terminal states leave the released set, which only admits
             // planned/live/removing/retained. A terminal row drops its due
             // instant, wait and park marker with the same write.

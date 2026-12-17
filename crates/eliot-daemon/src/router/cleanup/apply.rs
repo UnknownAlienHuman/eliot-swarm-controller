@@ -183,6 +183,28 @@ impl Router {
                 eliot_store::GitRemovalOutcome::Foreign
             }
             Err(GitRemovalFailure::Failed(error)) => {
+                let (error, observation_failed) = if error.code == ErrorCode::StaleSubject
+                    && row.kind == "pull_request"
+                    && row.state == "retained"
+                {
+                    match self.observe_finished_task_pr(&row).await {
+                        Ok(Some(proof)) => {
+                            if let Some(event) = self
+                                .inner
+                                .store
+                                .settle_finished_task_pr(&row, &proof)
+                                .await?
+                            {
+                                self.publish_locked(&[event]);
+                            }
+                            return Ok(());
+                        }
+                        Ok(None) => (error, false),
+                        Err(error) => (error, true),
+                    }
+                } else {
+                    (error, false)
+                };
                 let wait_for = |next_at_ms: Option<i64>| {
                     OwnerWait {
                     reason: format!(
@@ -191,14 +213,15 @@ impl Router {
                         row.reference,
                         error.code.as_str()
                     ),
-                    next_step: match error.code {
-                        ErrorCode::BranchAbsent => {
+                    next_step: match (observation_failed, &error.code) {
+                        (true, _) => "Verify the original PR is closed and its exact branch is absent. The daemon rechecks on restart.",
+                        (_, ErrorCode::BranchAbsent) => {
                             "Recheck for the missing pin at its recorded OID before authorizing cleanup."
                         }
-                        ErrorCode::MergeProofUnavailable => {
+                        (_, ErrorCode::MergeProofUnavailable) => {
                             "Recheck whether the retained commit is reachable from main."
                         }
-                        ErrorCode::IdentityChanged => {
+                        (_, ErrorCode::IdentityChanged) => {
                             "Recheck the published head and endpoint. Preserve foreign tips."
                         }
                         _ => "Recheck the frozen Git resource and its owner before removal.",
@@ -208,18 +231,22 @@ impl Router {
                     owner_action: None,
                 }
                 };
-                match error.code {
-                    ErrorCode::BranchAbsent if row.removal.is_none() => {
+                match (observation_failed, &error.code) {
+                    (true, _) | (_, ErrorCode::NotAllowed) => {
+                        eliot_store::GitRemovalOutcome::Retained {
+                            wait: wait_for(None),
+                            parked: Some(eliot_store::GitParkReason::NotAllowed),
+                        }
+                    }
+                    (_, ErrorCode::BranchAbsent) if row.removal.is_none() => {
                         eliot_store::GitRemovalOutcome::Lost
                     }
-                    ErrorCode::MergeProofUnavailable => eliot_store::GitRemovalOutcome::Retained {
-                        wait: wait_for(None),
-                        parked: Some(eliot_store::GitParkReason::MergeProof),
-                    },
-                    ErrorCode::NotAllowed => eliot_store::GitRemovalOutcome::Retained {
-                        wait: wait_for(None),
-                        parked: Some(eliot_store::GitParkReason::NotAllowed),
-                    },
+                    (_, ErrorCode::MergeProofUnavailable) => {
+                        eliot_store::GitRemovalOutcome::Retained {
+                            wait: wait_for(None),
+                            parked: Some(eliot_store::GitParkReason::MergeProof),
+                        }
+                    }
                     _ => eliot_store::GitRemovalOutcome::Retained {
                         wait: wait_for(Some(now_ms().saturating_add(60_000))),
                         parked: None,
@@ -231,6 +258,67 @@ impl Router {
             self.publish_locked(&[event]);
         }
         Ok(())
+    }
+
+    /// A retained PR can be settled from readback even if removing it is no
+    /// longer authorized. The receipt is a read target, never a write lease.
+    async fn observe_finished_task_pr(
+        &self,
+        row: &eliot_store::GitResource,
+    ) -> Result<Option<eliot_store::FinishedTaskPrReadback>> {
+        let Some(proof) = self
+            .inner
+            .store
+            .read(|store| store.finished_task_pr_readback(row))?
+        else {
+            return Ok(None);
+        };
+        self.check_cleanup_worker_shutdown()?;
+        let root = &self.inner.data_root;
+        let id = ulid::Ulid::generate().to_string();
+        let shutdown = self.operation_cancellation_receiver();
+        let result = async {
+            let policy = Arc::new(eliot_core::SecretPolicy::default());
+            let closing = Some((
+                proof.receipt.number,
+                proof.receipt.repository_id,
+                Some(proof.receipt.id),
+            ));
+            if task_publication::read_cleanup_pr(
+                &proof.github,
+                &proof.transport,
+                &proof.receipt.head_ref,
+                &proof.receipt.head_oid,
+                closing,
+                &policy,
+                shutdown.clone(),
+            )
+            .await?
+            .is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Original pull request is still open",
+                ));
+            }
+            // Check the head last, so a branch recreated while the forge
+            // response was pending still keeps the record open.
+            let git = PublicationGit::open_cleanup(root, &id, &proof.transport, shutdown).await?;
+            if git.branch_tip(&row.reference).await?.is_some() {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Published branch still exists",
+                ));
+            }
+            Ok(proof)
+        }
+        .await;
+        // This view holds no publication sender lease. Unknown local process
+        // custody still requires leaving the private view for reconciliation.
+        if !matches!(&result, Err(error) if error.code == ErrorCode::Unknown) {
+            task_publication::cleanup(root, &id);
+        }
+        result.map(Some)
     }
 
     async fn remove_git_resource(
@@ -303,7 +391,10 @@ impl Router {
             if observed.as_ref().is_some_and(|oid| oid != &row.oid) {
                 return Err(GitRemovalFailure::ForeignTip(changed()));
             }
-            let closing = row.pr.zip(row.repository_id);
+            let closing = row
+                .pr
+                .zip(row.repository_id)
+                .map(|(number, repo)| (number, repo, None));
             if row.kind == "pull_request" && closing.is_none() {
                 return Err(changed().into());
             }
