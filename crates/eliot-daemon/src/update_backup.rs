@@ -2816,10 +2816,13 @@ pub(crate) struct StaleBackupSweep {
 /// update-health decision (a held or retained rollback replays from those
 /// records) are always kept (`discard_update_backup` refuses pending ones as
 /// well). Orphaned manifests and config snapshots without a surviving `.tmp`
-/// are reclaimed the same way. Call after `resume_store_replacement` so a
-/// pending restore consumes its backup first.
-pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSweep> {
-    const STALE_UPDATE_BACKUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// are reclaimed the same way. Orphan WAL/SHM files are considered separately:
+/// sidecar age never authorizes deleting backup or rollback evidence. Call after
+/// `resume_store_replacement` so a pending restore consumes its backup first.
+pub(crate) fn discard_stale_update_backups<G>(
+    root: &Path,
+    mut try_sidecar_guard: impl FnMut(&str) -> Result<G>,
+) -> Result<StaleBackupSweep> {
     let replacement = read_store_replacement(root)?.map(|intent| intent.id);
     let conversion = DirectConversion::read(root)?.map(|binding| binding.id);
     let runtime_marker = root.join(RUNTIME_RESTORE);
@@ -2830,7 +2833,7 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
     };
     let candidate_attempt = read_update_candidate_attempt(root)?.map(|marker| marker.attempt_id);
     let health_retained = health_retained_backup_ids(root)?;
-    let mut candidates = BTreeSet::new();
+    let mut candidates = BTreeMap::new();
     let entries = fs::read_dir(root)
         .map_err(|error| io_error("list data root for stale update backups", error))?;
     for entry in entries {
@@ -2842,10 +2845,15 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
         let Some(name) = name.to_str() else {
             continue;
         };
-        let Some(id) = update_backup_id(name)
+        let bundle = update_backup_id(name)
             .or_else(|| update_backup_manifest_id(name))
-            .or_else(|| config_backup_id(name))
-        else {
+            .or_else(|| config_backup_id(name));
+        let Some(id) = bundle.or_else(|| {
+            update_backup_id(
+                name.strip_suffix("-wal")
+                    .or_else(|| name.strip_suffix("-shm"))?,
+            )
+        }) else {
             continue;
         };
         // Unknown names are never touched; only canonical update ids qualify.
@@ -2863,18 +2871,17 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
         let stale = fs::symlink_metadata(entry.path())
             .and_then(|metadata| metadata.modified())
             .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age >= STALE_UPDATE_BACKUP_AGE);
+            .is_some_and(stale_update_backup_file);
         if stale {
-            candidates.insert(id.to_owned());
+            let has_bundle = candidates.entry(id.to_owned()).or_insert(false);
+            *has_bundle |= bundle.is_some();
         }
     }
     let mut sweep = StaleBackupSweep {
         discarded: Vec::new(),
         failed: Vec::new(),
     };
-    for id in candidates {
-        let bytes = update_backup_bytes(root, &id);
+    for (id, has_bundle) in candidates {
         // The daemon lock keeps conversion/replacement/restore/candidate
         // markers stable. The existing operator transition lock serializes
         // this final check and unlink with update health publication.
@@ -2883,6 +2890,20 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
             Err(error) => {
                 sweep.failed.push((id, error.to_string()));
                 continue;
+            }
+        };
+        // Direct Owner restart RPCs need not hold the operator lock.
+        // For one orphan ID, take their read-side fence without waiting, in
+        // operator-lock order. Recheck all references under both guards.
+        let _sidecar_guard = if has_bundle {
+            None
+        } else {
+            match try_sidecar_guard(&id) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    sweep.failed.push((id, error.to_string()));
+                    continue;
+                }
             }
         };
         match stale_backup_is_referenced(root, &id) {
@@ -2898,12 +2919,79 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
                 continue;
             }
         }
-        match discard_update_backup(root, &id) {
-            Ok(()) => sweep.discarded.push(StaleBackupDiscard { id, bytes }),
+        let discarded = if has_bundle {
+            let bytes = update_backup_bytes(root, &id);
+            discard_update_backup(root, &id).map(|()| Some(bytes))
+        } else {
+            discard_orphan_update_sidecars(root, &id)
+        };
+        match discarded {
+            Ok(Some(bytes)) => sweep.discarded.push(StaleBackupDiscard { id, bytes }),
+            Ok(None) => {}
             Err(error) => sweep.failed.push((id, error.to_string())),
         }
     }
     Ok(sweep)
+}
+
+fn stale_update_backup_file(modified: SystemTime) -> bool {
+    const AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= AGE)
+}
+
+/// Sidecar-only discovery never authorizes whole-bundle deletion. The caller
+/// holds the same transition lock and rechecks the same retained references.
+fn discard_orphan_update_sidecars(root: &Path, id: &str) -> Result<Option<u64>> {
+    let directory = crate::platform::script_file::Directory::open(root)?;
+    let backup = update_backup_path(root, id)?;
+    let mut journal = backup.as_os_str().to_owned();
+    journal.push("-journal");
+    let evidence = [
+        backup,
+        root.join(backup_manifest_name(id)),
+        root.join(config_backup_name(id)),
+        PathBuf::from(journal),
+    ];
+    let mut bytes = None;
+    for kind in ["wal", "shm"] {
+        let name = format!(".eliot.db.update-{id}.tmp-{kind}");
+        if !existing_store_file(&root.join(&name))? {
+            continue;
+        }
+        let identity = file_identity(&directory.file(&name)?)
+            .map_err(|error| io_error("pin orphan update sidecar", error))?;
+        let mut size = 0;
+        if directory.remove_update_file_if(&name, |file| {
+            if file_identity(file).map_err(|error| io_error("identify update sidecar", error))?
+                != identity
+            {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "update sidecar changed before cleanup",
+                ));
+            }
+            // Do the last evidence check with this exact leaf pinned.
+            for path in &evidence {
+                if existing_store_file(path)? {
+                    return Ok(false);
+                }
+            }
+            let metadata = file
+                .metadata()
+                .map_err(|error| io_error("inspect pinned update sidecar", error))?;
+            let modified = metadata
+                .modified()
+                .map_err(|error| io_error("read pinned update sidecar age", error))?;
+            size = metadata.len();
+            Ok(stale_update_backup_file(modified))
+        })? {
+            *bytes.get_or_insert(0) += size;
+            sync_directory(root)?;
+        }
+    }
+    Ok(bytes)
 }
 
 fn stale_backup_is_referenced(root: &Path, id: &str) -> Result<bool> {
@@ -3001,6 +3089,100 @@ fn io_error(context: &str, error: std::io::Error) -> Error {
 #[cfg(test)]
 mod backup_config_tests {
     use super::*;
+
+    #[test]
+    fn stale_update_sweep_removes_only_unreferenced_orphan_sidecars() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                for entry in fs::read_dir(&self.0).into_iter().flatten().flatten() {
+                    let _ = fs::remove_file(entry.path());
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let root = Scratch(
+            std::env::temp_dir().join(format!("swarm-orphan-sidecars-{}", ulid::Ulid::generate())),
+        );
+        let data = DataDir::open(&root.0).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let write_sidecar = |id: &str, kind: &str, modified| {
+            let path = data
+                .path()
+                .join(format!(".eliot.db.update-{id}.tmp-{kind}"));
+            let mut file = create_new_private_file(&path).unwrap();
+            file.write_all(b"sidecar").unwrap();
+            file.set_modified(modified).unwrap();
+            path
+        };
+        let orphan = "0000000000000000000000000A";
+        let failed = "0000000000000000000000000B";
+        let young = "0000000000000000000000000C";
+        let with_main = "0000000000000000000000000D";
+        let linked = "0000000000000000000000000E";
+        let late_ref = "0000000000000000000000000H";
+        let wal = write_sidecar(orphan, "wal", old);
+        let shm = write_sidecar(orphan, "shm", old);
+        let retained = write_sidecar(failed, "wal", old);
+        let recent = write_sidecar(young, "shm", SystemTime::now());
+        let late_retained = write_sidecar(late_ref, "wal", old);
+        let unknown = write_sidecar("0000000000000000000000000f", "wal", old);
+        let sidecar = write_sidecar(with_main, "wal", old);
+        let main = update_backup_path(data.path(), with_main).unwrap();
+        let link = write_sidecar(linked, "wal", old);
+        let other = data.path().join("unrelated-file");
+        fs::hard_link(&link, &other).unwrap();
+        let retain_failed = |restart: &str, id: &str| {
+            let decision = serde_json::json!({
+                "state": "rollback_failed",
+                "backup": update_backup_path(data.path(), id).unwrap(),
+            });
+            replace_file_atomically(
+                data.path(),
+                &format!("update-health-{restart}.json"),
+                &serde_json::to_vec(&decision).unwrap(),
+                true,
+            )
+            .unwrap();
+        };
+        retain_failed("0000000000000000000000000G", failed);
+
+        // The selected sidecars exist before discovery. Restore a main file
+        // only after discovery, at the guard boundary before deletion.
+        let sweep = discard_stale_update_backups(data.path(), |id| {
+            if id == with_main {
+                create_new_private_file(&main)
+                    .unwrap()
+                    .write_all(b"restored main")
+                    .unwrap();
+            } else if id == late_ref {
+                retain_failed("0000000000000000000000000J", late_ref);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sweep.discarded.len(), 1);
+        assert_eq!(sweep.discarded[0].id, orphan);
+        assert_eq!(sweep.discarded[0].bytes, 14);
+        assert_eq!(sweep.failed.len(), 2);
+        assert_eq!(sweep.failed[0].0, linked);
+        assert_eq!(sweep.failed[1].0, late_ref);
+        assert!(!wal.exists() && !shm.exists());
+        for path in [
+            retained,
+            late_retained,
+            recent,
+            unknown,
+            sidecar,
+            link,
+            other,
+        ] {
+            assert_eq!(fs::read(path).unwrap(), b"sidecar");
+        }
+        assert_eq!(fs::read(main).unwrap(), b"restored main");
+        let repeat = discard_stale_update_backups(data.path(), |_| Ok(())).unwrap();
+        assert!(repeat.discarded.is_empty());
+    }
 
     #[test]
     fn config_backup_must_match_the_sealed_store_and_original_config() {
