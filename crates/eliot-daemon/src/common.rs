@@ -76,12 +76,20 @@ pub(crate) fn task_stop_secret(
     owner_token: &str,
     runtime: &eliot_core::CommandScope,
 ) -> eliot_core::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
     let scope = serde_json::to_vec(runtime).or_json_error(
         ErrorCode::Internal,
         "Task Runtime scope could not be encoded",
     )?;
+    Ok(scoped_mac(
+        owner_token,
+        b"eliot.task-stop-hook.v1\n",
+        &scope,
+    ))
+}
+
+pub(crate) fn scoped_mac(owner_token: &str, domain: &[u8], scope: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
     let mut key = [0_u8; 64];
     if owner_token.len() > key.len() {
         key[..32].copy_from_slice(&Sha256::digest(owner_token.as_bytes()));
@@ -90,8 +98,8 @@ pub(crate) fn task_stop_secret(
     }
     let mut inner = Sha256::new();
     inner.update(key.map(|byte| byte ^ 0x36));
-    inner.update(b"eliot.task-stop-hook.v1\n");
-    inner.update(&scope);
+    inner.update(domain);
+    inner.update(scope);
     let mut outer = Sha256::new();
     outer.update(key.map(|byte| byte ^ 0x5c));
     outer.update(inner.finalize());
@@ -99,7 +107,7 @@ pub(crate) fn task_stop_secret(
     for byte in outer.finalize() {
         let _ = write!(secret, "{byte:02x}");
     }
-    Ok(secret)
+    secret
 }
 
 /// Syntax only: trimming, bounds, reserved names and platform key policy belong

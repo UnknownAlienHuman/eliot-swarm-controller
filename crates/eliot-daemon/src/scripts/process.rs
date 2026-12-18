@@ -407,6 +407,10 @@ impl IntegrationLease {
 pub(crate) enum ProcessLease {
     Integration(IntegrationLease),
     Check(CheckProcessLease),
+    #[cfg(windows)]
+    DetachedCheck {
+        output_limit: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -419,6 +423,7 @@ pub(crate) struct CheckProcessLease {
 
 #[derive(Clone)]
 pub(crate) enum CheckProcessOwner {
+    #[cfg(not(windows))]
     Policy(Arc<eliot_store::TaskCheckRun>),
     LocalScan {
         launch: Arc<eliot_store::ScanLaunch>,
@@ -431,26 +436,22 @@ pub(crate) enum CheckProcessOwner {
 impl CheckProcessOwner {
     fn policy_output_limit(&self) -> Option<u64> {
         match self {
+            #[cfg(not(windows))]
             Self::Policy(run) => Some(run.output_limit),
             Self::LocalScan { .. } => None,
         }
     }
 
     #[cfg(windows)]
-    fn job_id(&self) -> &str {
+    fn scan_job_id(&self) -> &str {
         match self {
-            Self::Policy(run) => {
-                &run.local_receipt
-                    .as_ref()
-                    .expect("the runner has committed its CheckRun receipt")
-                    .job_id
-            }
             Self::LocalScan { receipt, .. } => &receipt.job_id,
         }
     }
 
     fn arm(&self, store: &mut crate::rpc_latency::StoreAdmission<'_>) -> eliot_core::Result<()> {
         match self {
+            #[cfg(not(windows))]
             Self::Policy(run) => store.arm_task_check(run),
             Self::LocalScan {
                 launch,
@@ -468,6 +469,7 @@ impl CheckProcessOwner {
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
         match self {
+            #[cfg(not(windows))]
             Self::Policy(run) => store.record_task_check_process(run, process).await,
             Self::LocalScan { launch, key, .. } => {
                 store
@@ -482,6 +484,8 @@ impl ProcessLease {
     fn policy_output_limit(&self) -> Option<u64> {
         match self {
             Self::Check(check) => check.owner.policy_output_limit(),
+            #[cfg(windows)]
+            Self::DetachedCheck { output_limit } => Some(*output_limit),
             Self::Integration(_) => None,
         }
     }
@@ -493,6 +497,8 @@ impl ProcessLease {
     async fn spawn(&self, command: Command) -> Result<OwnedChild, AgentSpawnError> {
         match self {
             Self::Integration(lease) => lease.spawn(command).await,
+            #[cfg(windows)]
+            Self::DetachedCheck { .. } => spawn_process(command),
             Self::Check(lease) => {
                 // Checkout preparation can outlive the previous control fence.
                 // Drain intervening journal writes before rechecking authority.
@@ -512,7 +518,7 @@ impl ProcessLease {
                 #[cfg(windows)]
                 return OwnedChild::spawn_integration(
                     command,
-                    lease.owner.job_id(),
+                    lease.owner.scan_job_id(),
                     async |identity| lease.owner.record_process(&lease.store, identity).await,
                 )
                 .await;
