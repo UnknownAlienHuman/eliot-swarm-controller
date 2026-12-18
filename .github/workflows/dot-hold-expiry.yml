@@ -1,0 +1,24 @@
+name: Provider expiry Windows batch
+on:
+  push:
+    branches: [stage/provider-hold-expiry-daemon]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and launch CLI
+        run: |
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/debug/swarm.exe --version
+      - name: Provider Hold and context expiry
+        run: |
+          cargo test --locked -p eliot-daemon --lib expired_hold_projection_releases_only_exact_due_scope
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p eliot-daemon --lib context_expiry_probe_only_observes_due_unclaimed_next_input
