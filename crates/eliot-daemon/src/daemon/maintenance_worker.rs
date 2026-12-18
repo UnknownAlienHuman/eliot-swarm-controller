@@ -460,10 +460,13 @@ fn record_maintenance_result(
 /// the async runtime threads that serve status and work.
 async fn run_stale_update_backup_sweep(
     data_root: PathBuf,
+    router: crate::router::Router,
     policy: Arc<SecretPolicy>,
 ) -> Result<()> {
     let result = tokio::task::spawn_blocking(move || {
-        crate::update_backup::discard_stale_update_backups(&data_root)
+        crate::update_backup::discard_stale_update_backups(&data_root, |_| {
+            router.try_update_sidecar_cleanup()
+        })
     })
     .await;
     match result {
@@ -746,9 +749,11 @@ async fn run_retention(
         // runtime threads and never overlaps the prior pass.
         if stale_backup_sweep.is_empty() {
             let data_root = data_root.clone();
+            let router = router.clone();
             let policy = Arc::clone(&policy);
-            stale_backup_sweep
-                .spawn(async move { run_stale_update_backup_sweep(data_root, policy).await });
+            stale_backup_sweep.spawn(async move {
+                run_stale_update_backup_sweep(data_root, router, policy).await
+            });
         }
         // Inventory once even with no receipts. A slow catalogue sweep must
         // neither overlap its retry nor delay unrelated custody recovery.
