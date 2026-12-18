@@ -44,26 +44,7 @@ fn catalogue_changed() -> Error {
 pub(crate) fn remove_model_catalogue_dir(row: &ModelCatalogueArtifact) -> Result<()> {
     let parent = catalogue_parent(row)?;
     #[cfg(windows)]
-    {
-        use std::time::Instant;
-        let path = Path::new(&row.path);
-        if absent(path) {
-            return Ok(());
-        }
-        let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        let tree = super::CleanupTree::open(std::sync::Arc::new(parent), path, deadline, false)?;
-        // A plain tree stores its pinned root last. Compare the same file ID
-        // and creation time that were bound at creation, without reopening it.
-        let Some(super::CleanupEntry::Plain(root, _)) = tree.entries.last() else {
-            return Err(refused());
-        };
-        if super::creation_identity(root, &tree.identity)? != row.identity
-            || tree.contains_daemon_lock
-        {
-            return Err(refused());
-        }
-        tree.remove(|| Instant::now() >= deadline)?;
-    }
+    remove_exact_directory(parent, Path::new(&row.path), &row.identity)?;
     #[cfg(target_os = "linux")]
     {
         let name = MODEL_READER_DIR.as_ref();
@@ -99,6 +80,80 @@ pub(crate) fn remove_model_catalogue_dir(row: &ModelCatalogueArtifact) -> Result
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = parent;
     Ok(())
+}
+
+#[cfg(windows)]
+fn remove_exact_directory(parent: Directory, path: &Path, identity: &str) -> Result<()> {
+    use std::time::Instant;
+    if absent(path) {
+        return Ok(());
+    }
+    let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let tree = super::CleanupTree::open(std::sync::Arc::new(parent), path, deadline, false)?;
+    // A plain tree stores its pinned root last. Use the same object identity
+    // and creation time as at creation, without reopening the root.
+    let Some(super::CleanupEntry::Plain(root, _)) = tree.entries.last() else {
+        return Err(refused());
+    };
+    if super::creation_identity(root, &tree.identity)? != identity || tree.contains_daemon_lock {
+        return Err(refused());
+    }
+    tree.remove(|| Instant::now() >= deadline)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_task_instance(
+    path: &Path,
+    parent_identity: &str,
+    instance_identity: &str,
+) -> Result<()> {
+    let parent = Directory::open(path.parent().ok_or_else(refused)?)?;
+    if parent.creation_identity()? != parent_identity {
+        return Err(refused());
+    }
+    let leaf = path.file_name().ok_or_else(refused)?;
+    let path = parent.path.join(leaf);
+    remove_exact_directory(parent, &path, instance_identity)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn task_instance_cleanup_requires_original_directories() {
+    let root = std::env::temp_dir().join(format!("swarm-instance-test-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let parent = Directory::open(&root).unwrap();
+    let parent_id = parent.creation_identity().unwrap();
+    let target = parent.create_private_child("target").unwrap();
+    let instance_id = target.creation_identity().unwrap();
+    let path = root.join("target");
+    drop(target);
+    drop(parent);
+    let original = root.join("original");
+    let sibling = root.join("sibling");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("keep"), b"neighbor").unwrap();
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("keep"), b"replacement").unwrap();
+
+    assert!(remove_task_instance(&path, &parent_id, &instance_id).is_err());
+    assert!(path.join("keep").exists());
+    assert!(remove_task_instance(&original, "other parent", &instance_id).is_err());
+    std::fs::write(original.join("daemon.lock"), b"keep").unwrap();
+    assert!(remove_task_instance(&original, &parent_id, &instance_id).is_err());
+    assert!(original.join("daemon.lock").exists());
+    std::fs::remove_file(original.join("daemon.lock")).unwrap();
+    std::fs::write(original.join("retired"), b"owned").unwrap();
+    remove_task_instance(&original, &parent_id, &instance_id).unwrap();
+    remove_task_instance(&original, &parent_id, &instance_id).unwrap();
+    assert!(!original.exists());
+    for dir in [sibling, path] {
+        assert!(dir.join("keep").exists());
+        std::fs::remove_file(dir.join("keep")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
 }
 
 fn absent(path: &Path) -> bool {
