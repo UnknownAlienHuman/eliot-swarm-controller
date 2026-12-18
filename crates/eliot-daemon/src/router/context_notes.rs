@@ -866,7 +866,7 @@ fn context_expiry_probe_only_observes_due_unclaimed_next_input() {
         "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
              native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
              control,created_at,updated_at,chat,project_scope)
-         VALUES (1,1,'fixture','muse','muse','{}','muse','fixture',
+         VALUES (1,1,'fixture','fixture','fixture','{}','fixture','fixture',
              'unknown','native',1,NULL,NULL,NULL,0,'self',10,10,0,'fixture')",
         [],
     )
