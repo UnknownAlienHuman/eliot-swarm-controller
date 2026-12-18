@@ -1,0 +1,19 @@
+name: Swarm idle and retirement batch
+on:
+  push:
+    branches: [stage/idle-retirement-check]
+    paths: [.github/workflows/swarm-idle-retirement-check.yml]
+permissions:
+  contents: read
+jobs:
+  basic:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p eliot --bin swarm
+      - run: cargo test --locked -p eliot-store --lib git_resource_wakes_preserves_deadline_and_page_order
+      - run: cargo test --locked -p eliot-daemon --lib task_instance_cleanup_requires_original_directories
+      - run: target/debug/swarm.exe --version
