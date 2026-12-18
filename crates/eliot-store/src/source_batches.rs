@@ -723,6 +723,94 @@ fn task_batch_ack(
     })
 }
 
+#[cfg(test)]
+#[test]
+fn retained_task_ack_replays_only_the_same_native_fact() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE task_runtime_intents(
+           op_id TEXT,task_id TEXT,rev INTEGER,gen INTEGER,attempt_id TEXT,kind TEXT,
+           scope_json TEXT,source_state TEXT,source_cursor TEXT,source_last_batch_id TEXT,
+           source_last_batch_digest BLOB,source_last_batch_first_seq INTEGER,
+           source_last_batch_last_seq INTEGER);
+         CREATE TABLE events(seq INTEGER,task_id TEXT,task_gen INTEGER,attempt_id TEXT,
+           runtime_id TEXT,native_id TEXT,kind TEXT,cursor TEXT,payload_digest BLOB,
+           task_rev INTEGER);",
+    )
+    .unwrap();
+    let runtime = core::CommandScope {
+        op_id: ulid::Ulid::generate().to_string(),
+        task: ulid::Ulid::generate().to_string(),
+        rev: 1,
+        r#gen: 1,
+        attempt_id: ulid::Ulid::generate().to_string(),
+    };
+    let batch = core::TaskSourceBatch {
+        scope: runtime.clone(),
+        batch_id: ulid::Ulid::generate().to_string(),
+        events: vec![NativeEvent {
+            kind: "turn.completed".into(),
+            native_id: "fixture-event".into(),
+            data: json!({"turn_id":"fixture-turn","outcome":"success"}),
+            ts: None,
+        }],
+        cursor: Some("fixture-cursor".into()),
+    };
+    let frozen = PreparedTaskSourceBatch::new(&runtime, batch.clone(), &[]).unwrap();
+    assert!(!frozen.progress_only());
+    db.execute(
+        "INSERT INTO task_runtime_intents VALUES(?1,?2,1,1,?3,'start',?4,'open',
+           ?5,?6,?7,41,41)",
+        params![
+            runtime.op_id,
+            runtime.task,
+            runtime.attempt_id,
+            encode_json(&runtime).unwrap(),
+            batch.cursor,
+            batch.batch_id,
+            frozen.batch_digest,
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events VALUES(41,?1,1,?2,?3,'fixture-event','turn.completed',?4,?5,1)",
+        params![
+            runtime.task,
+            runtime.attempt_id,
+            runtime.op_id,
+            batch.cursor,
+            frozen.event_payload_digests[0],
+        ],
+    )
+    .unwrap();
+
+    let ack = frozen.replay(&db).unwrap().unwrap();
+    assert_eq!((ack.first_seq, ack.last_seq, ack.cursor), (41, 41, batch.cursor.clone()));
+
+    // When a later batch owns the current receipt, replay still finds the
+    // original event under the same runtime, native ID, digest and cursor.
+    db.execute(
+        "UPDATE task_runtime_intents SET source_last_batch_id='later'",
+        [],
+    )
+    .unwrap();
+    let ack = frozen.replay(&db).unwrap().unwrap();
+    assert_eq!((ack.first_seq, ack.last_seq, ack.cursor), (41, 41, batch.cursor.clone()));
+
+    let mut changed = batch.clone();
+    changed.events[0].data["outcome"] = json!("failure");
+    let changed = PreparedTaskSourceBatch::new(&runtime, changed, &[]).unwrap();
+    assert!(matches!(changed.replay(&db), Err(error) if error.code == ErrorCode::SourceIntegrity));
+
+    let mut foreign = runtime.clone();
+    foreign.op_id = ulid::Ulid::generate().to_string();
+    let mut foreign_batch = batch;
+    foreign_batch.scope = foreign.clone();
+    let foreign = PreparedTaskSourceBatch::new(&foreign, foreign_batch, &[]).unwrap();
+    assert!(matches!(foreign.replay(&db), Err(error) if error.code == ErrorCode::NotFound));
+    assert_eq!(db.query_row("SELECT count(*) FROM events", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+}
+
 fn prepare_task_source(
     runtime: &core::CommandScope,
     batch: core::TaskSourceBatch,
