@@ -1,0 +1,16 @@
+name: Historical turn SQLite query diagnostic
+on:
+  push:
+    branches: [stage/historical-turn-query-diagnostic]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare query plans and VM steps
+        run: cargo test --locked -p eliot-daemon --lib historical_turn_key_scan_diagnostic -- --nocapture
