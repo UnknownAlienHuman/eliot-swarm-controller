@@ -303,7 +303,7 @@ impl Router {
         planning: bool,
     ) -> Result<Option<(String, Error)>> {
         let subject = agent.clone();
-        let (workspace, worktree_recorded) = self
+        let (workspace, worktree_recorded, session) = self
             .read_snapshot(move |store| {
                 let agent = &subject;
                 let workspace = store.get_workspace(&agent.id)?;
@@ -329,7 +329,16 @@ impl Router {
                 } else {
                     false
                 };
-                Ok((workspace, worktree_recorded))
+                let mut session = native_session_artifact(agent);
+                if planning
+                    && let Some(expected) = &session
+                    && store
+                        .native_session_inventory_registered(expected)
+                        .unwrap_or(false)
+                {
+                    session = None;
+                }
+                Ok((workspace, worktree_recorded, session))
             })
             .await?;
         let mut known = Vec::new();
@@ -433,7 +442,7 @@ impl Router {
                 });
             }
         }
-        if let Some(session) = native_session_artifact(agent) {
+        if let Some(session) = session {
             known.push(session);
         }
         // Branches outlive their worktree: re-resolve every retained tip

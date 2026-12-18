@@ -1782,6 +1782,14 @@ impl Store {
         self.record_known_artifact(artifact)
     }
 
+    /// A positive exact registration skips duplicate automatic inventory work.
+    /// Leave new, changed, and retired bindings to the normal writer path.
+    pub fn native_session_inventory_registered(&self, expected: &ArtifactView) -> Result<bool> {
+        Ok(self
+            .known_artifact_path(&expected.path)?
+            .is_some_and(|existing| same_registered_native_session_custody(&existing, expected)))
+    }
+
     /// Record the scope without rebinding a previously registered artifact.
     pub fn record_known_artifact(&mut self, mut artifact: ArtifactView) -> Result<()> {
         self.ensure_writer_healthy()?;
@@ -2580,6 +2588,60 @@ pub(super) fn transition_native_cascade_artifact(
         return Err(native_cascade_custody_changed());
     }
     Ok(())
+}
+
+fn same_registered_native_session_custody(existing: &ArtifactView, expected: &ArtifactView) -> bool {
+    existing.kind == ArtifactKind::NativeSession
+        && existing.state == "registered"
+        && expected.state == "registered"
+        && existing.project == expected.project
+        && same_known_custody(existing, expected)
+}
+
+#[cfg(test)]
+#[test]
+fn native_inventory_skip_requires_same_registered_custody() {
+    let existing = ArtifactView {
+        reconciliation: None,
+        id: "original".to_owned(),
+        agent: "a1".to_owned(),
+        generation: 1,
+        project: "project".to_owned(),
+        tree: vec!["a1:1".to_owned()],
+        path: "native:test-scope:session".to_owned(),
+        kind: ArtifactKind::NativeSession,
+        purpose: "test-harness".to_owned(),
+        identity: "test-scope".to_owned(),
+        created_at: 1,
+        expires_at: None,
+        state: "registered".to_owned(),
+        git: None,
+    };
+    let candidate = ArtifactView {
+        id: "rediscovered".to_owned(),
+        created_at: 2,
+        tree: Vec::new(),
+        ..existing.clone()
+    };
+    assert!(same_registered_native_session_custody(
+        &existing, &candidate
+    ));
+
+    let changes: [fn(&mut ArtifactView); 7] = [
+        |row| row.agent = "a2".to_owned(),
+        |row| row.generation += 1,
+        |row| row.project = "other".to_owned(),
+        |row| row.path = "native:test-scope:other".to_owned(),
+        |row| row.state = "unknown".to_owned(),
+        |row| row.purpose = "other".to_owned(),
+        |row| row.identity = "other".to_owned(),
+    ];
+    for change in changes {
+        let mut other = candidate.clone();
+        change(&mut other);
+        assert!(!same_registered_native_session_custody(&existing, &other));
+        assert!(!same_registered_native_session_custody(&other, &candidate));
+    }
 }
 
 fn same_known_custody(existing: &ArtifactView, artifact: &ArtifactView) -> bool {
