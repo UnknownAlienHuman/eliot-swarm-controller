@@ -689,7 +689,8 @@ impl Router {
         if proven && let Some(identity) = &intent.process_identity {
             self.inner
                 .plugin_host
-                .retire_task_plugin(&intent.scope, identity);
+                .retire_task_plugin(&intent.scope, identity, false)
+                .await;
         }
         if unproven {
             return Err(readback_error.unwrap_or_else(|| {
@@ -979,9 +980,23 @@ impl Router {
         let change = self.inner.store.apply(stop).await?;
         self.publish_locked(&change.events);
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
+            // A stopped process is not necessarily finished work. Preserve
+            // the instance for a parked executor or a later continuation.
+            #[cfg(windows)]
+            let retire_directory = {
+                let task_id = scope.task.clone();
+                self.read_snapshot(move |store| {
+                    let (task, _) = store.task_definition(&task_id)?;
+                    Ok(matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled))
+                })
+                .await
+                .unwrap_or(false)
+            };
+            #[cfg(not(windows))]
+            let retire_directory = false;
             self.inner
                 .plugin_host
-                .retire_task_plugin(scope, identity, true)
+                .retire_task_plugin(scope, identity, retire_directory)
                 .await;
         }
         Ok(())
