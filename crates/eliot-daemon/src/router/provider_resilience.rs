@@ -934,12 +934,12 @@ fn expired_hold_projection_releases_only_exact_due_scope() {
     assert!(!reader.has_expired_provider_holds(100).unwrap());
     for (scope, reset) in [(due, 100), (future, 101)] {
         db.execute(
-                "INSERT INTO provider_holds
-                 (scope,kind,retry_after,state,updated_at,held_since,source)
-                 VALUES (?1,'rate_limit',?2,'held',10,10,'{}')",
-                rusqlite::params![scope, reset],
-            )
-            .unwrap();
+            "INSERT INTO provider_holds
+             (scope,kind,retry_after,state,updated_at,held_since,source)
+             VALUES (?1,'rate_limit',?2,'held',10,10,'{}')",
+            rusqlite::params![scope, reset],
+        )
+        .unwrap();
     }
 
     assert!(!reader.has_expired_provider_holds(99).unwrap());
