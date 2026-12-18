@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - name: Build CLI
         run: cargo build --locked -p eliot --bin swarm
-      - name: Check foreground and supervisor priority
+      - name: Check foreground priority
         run: |
           python3 - <<'PY'
           import os, pathlib, signal, subprocess, tempfile, time
@@ -78,5 +78,33 @@ jobs:
                               proc.wait()
           check('foreground', ['--foreground'], 10)
           check('already-niced foreground', ['--foreground'], 15, inherited=15)
-          check('container supervisor', ['--container-supervisor'], 10, supervisor=True)
           PY
+      - name: Check supervisor inside its normal container PID namespace
+        shell: bash
+        run: |
+          docker pull ubuntu:24.04
+          cid=$(docker run -d --init --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --mount "type=bind,source=$(realpath target/debug/swarm),target=/usr/local/bin/swarm,readonly" \
+            -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp/config -e XDG_DATA_HOME=/tmp/data \
+            ubuntu:24.04 /usr/local/bin/swarm --data-dir /tmp/instance daemon --container-supervisor)
+          trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 150); do
+            top=$(docker top "$cid" -eo pid,ppid,ni,args)
+            if awk '
+              $4=="/usr/local/bin/swarm" && / --container-supervisor$/ {parent=$1; pn=$3}
+              $4=="/usr/local/bin/swarm" && / --foreground( |$)/ {child_parent=$2; cn=$3}
+              END { if (parent!="" && child_parent==parent) {
+                print "container supervisor nice",pn,"foreground child nice",cn
+                if (pn==10 && cn==10) exit 0; exit 2
+              }; exit 1 }
+            ' <<<"$top"; then
+              exit 0
+            else
+              if [ "$?" = 2 ]; then printf '%s\n' "$top"; exit 1; fi
+            fi
+            sleep 0.2
+          done
+          printf '%s\n' "$top"
+          exit 1
