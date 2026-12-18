@@ -1782,6 +1782,21 @@ impl Store {
         self.record_known_artifact(artifact)
     }
 
+    /// A positive exact registration skips duplicate automatic inventory work.
+    /// Leave new, changed, and retired bindings to the normal writer path.
+    pub fn native_session_inventory_registered(&self, expected: &ArtifactView) -> Result<bool> {
+        if expected.kind != ArtifactKind::NativeSession || expected.state != "registered" {
+            return Ok(false);
+        }
+        Ok(self
+            .known_artifact_path(&expected.path)?
+            .is_some_and(|existing| {
+                existing.state == "registered"
+                    && existing.project == expected.project
+                    && same_known_custody(&existing, expected)
+            }))
+    }
+
     /// Record the scope without rebinding a previously registered artifact.
     pub fn record_known_artifact(&mut self, mut artifact: ArtifactView) -> Result<()> {
         self.ensure_writer_healthy()?;
