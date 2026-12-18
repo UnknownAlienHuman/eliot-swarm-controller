@@ -306,6 +306,14 @@ fn has_context_note_subject(event: &Event) -> bool {
 
 impl Router {
     pub(crate) async fn expire_next_input_contexts(&self) -> Result<()> {
+        let now = now_ms();
+        if !self
+            .read_snapshot(move |store| store.has_due_next_input_contexts(now))
+            .await?
+        {
+            return Ok(());
+        }
+        // A concurrent claim can win before admission; expiry rechecks under the writer.
         let events = self.inner.store.expire_next_input_contexts().await?;
         if !events.is_empty() {
             self.publish_locked(&events);
