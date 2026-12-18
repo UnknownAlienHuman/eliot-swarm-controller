@@ -410,3 +410,34 @@ async fn run_prepared_check(
         .await?;
     retain_check_output(&request.root, receipt, &request.run, capture, policy).map(Some)
 }
+
+#[cfg(test)]
+#[test]
+fn detached_check_rejects_cross_job_and_partial_receipts() {
+    let root = std::env::temp_dir().join(format!("swarm-check-{}", ulid::Ulid::generate()));
+    let root = crate::platform::data_dir::ensure_private_data_dir(root).unwrap();
+    let exact_key = scoped_mac("fixture-owner", b"eliot.check-worker.v1\n", b"run\0subject\0job");
+    let other_key = scoped_mac("fixture-owner", b"eliot.check-worker.v1\n", b"run\0subject\0other");
+    assert!(read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key)
+        .unwrap()
+        .is_none());
+    write_evidence(&root, RESULT, RESULT_DOMAIN, &exact_key, &7_u32).unwrap();
+    assert_eq!(
+        read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key).unwrap(),
+        Some(7)
+    );
+    for (domain, key) in [(RESULT_DOMAIN, &other_key), (STALL_DOMAIN, &exact_key)] {
+        assert_eq!(
+            read_evidence::<u32>(&root, RESULT, domain, key).unwrap_err().code,
+            ErrorCode::SourceIntegrity
+        );
+    }
+    replace_private_file(&root, RESULT, b"partial").unwrap();
+    assert_eq!(
+        read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key)
+            .unwrap_err()
+            .code,
+        ErrorCode::SourceIntegrity
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
