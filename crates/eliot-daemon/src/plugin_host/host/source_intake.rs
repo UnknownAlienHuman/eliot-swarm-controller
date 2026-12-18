@@ -1686,3 +1686,154 @@ async fn persist_rejected_batch_gap(
     }
     false
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
+    use rusqlite::{Connection, params};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::watch;
+
+    crate::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-task-ack-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let runtime = CommandScope {
+        op_id: ulid::Ulid::generate().to_string(),
+        task: ulid::Ulid::generate().to_string(),
+        rev: 1,
+        r#gen: 1,
+        attempt_id: ulid::Ulid::generate().to_string(),
+    };
+    let at = now_ms();
+    let store = eliot_store::Store::open(&path).unwrap();
+    {
+        // Seed only the frozen owner tuple; let the production Store admit
+        // and commit the incoming native event, not the fixture.
+        let db = Connection::open(&path).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                 project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                 counters,created_at,updated_at,current_attempt_id)
+             VALUES (?1,1,1,'running','fixture','[]','report','direct',0,'[]',
+                 'fixture-project',?1,1,0,0,'{}',?2,?2,?3)",
+            params![runtime.task, at, runtime.attempt_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                 budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+             VALUES (?1,1,?2,1,'executor',1,'running','spent','observed',?3,'{}',?3,?3)",
+            params![runtime.task, runtime.attempt_id, at],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
+                 state,scope_json,created_at,updated_at,source_state)
+             VALUES (?1,?2,1,1,?3,'start','applied',?4,?5,?5,'open')",
+            params![
+                runtime.op_id,
+                runtime.task,
+                runtime.attempt_id,
+                serde_json::to_string(&runtime).unwrap(),
+                at,
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let store = Arc::new(crate::rpc_latency::StoreLock::new(
+        store,
+        eliot_store::ProjectionReaders::new(path.clone()),
+    ));
+    let batch = TaskSourceBatch {
+        scope: runtime.clone(),
+        batch_id: ulid::Ulid::generate().to_string(),
+        events: vec![eliot_core::NativeEvent {
+            kind: "turn.notice".into(),
+            native_id: "fixture-native-event".into(),
+            data: serde_json::json!({"turn_id":"fixture-turn","code":"fixture"}),
+            ts: None,
+        }],
+        cursor: Some("fixture-cursor".into()),
+    };
+    let binding = journal::Binding::from(&runtime);
+    let journal_path = binding.path(&root).unwrap();
+    let journal = journal::Journal::open(journal_path.clone(), binding.clone(), true)
+        .await.unwrap().unwrap();
+    let mut params = serde_json::to_value(&batch).unwrap();
+    let digest = journal::digest(&params).unwrap();
+    journal.source(journal::Batch::Task(batch), digest).await.unwrap();
+    params["credential"] = serde_json::json!("fixture-credential");
+
+    // Drop only the reply pipe. The inbound request and source reader still
+    // go through PluginConnection, dispatch_task_request and events.put.
+    let (mut sender, input) = tokio::io::duplex(16 * 1024);
+    let (output, receiver) = tokio::io::duplex(16 * 1024);
+    drop(receiver);
+    let connection = PluginConnection::new(input, output);
+    let (reader_exit, observed_exit) = watch::channel(None);
+    let bus = Bus::new(8);
+    let mut published = bus.subscribe();
+    let task = tokio::spawn(serve_plugin_requests(connection, TaskEventSource {
+        store: Arc::clone(&store),
+        bus,
+        source_credentials: Arc::from(Vec::<String>::new()),
+        state: Weak::new(),
+        runtime: runtime.clone(),
+        expected_credential: "fixture-credential".into(),
+        journal: journal.clone(),
+        reader_exit,
+    }));
+    let request = serde_json::json!({
+        "jsonrpc":"2.0", "id":1, "method":"events.put", "params":params,
+    });
+    sender.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    sender.shutdown().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await.unwrap().unwrap();
+    assert!(*observed_exit.borrow() == Some(TaskSourceReaderExit::Unsettled));
+    let event = published.try_recv().expect("receipt follows a committed event");
+    assert_eq!(event.kind, "turn.notice");
+    assert_eq!(event.data["scope"]["op_id"], runtime.op_id);
+    assert!(published.try_recv().is_err());
+    drop(journal);
+    drop(store);
+
+    let reopened = journal::Journal::open(journal_path, binding, false)
+        .await.unwrap().unwrap();
+    let pending = reopened.pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let (frame, retained_digest, journal::Batch::Task(batch)) =
+        pending.into_iter().next().unwrap()
+    else {
+        panic!("expected the original Task journal frame");
+    };
+    assert_eq!(retained_digest, digest);
+    let reopened_store = Arc::new(crate::rpc_latency::StoreLock::new(
+        eliot_store::Store::open(&path).unwrap(),
+        eliot_store::ProjectionReaders::new(path.clone()),
+    ));
+    let prepared = PreparedTaskSourceBatch::new(&runtime, batch, &[]).unwrap();
+    let replay = commit_task_source(&reopened_store, prepared, None).await.unwrap();
+    assert!(replay.events.is_empty());
+    assert_eq!((replay.value.first_seq, replay.value.last_seq), (event.seq, event.seq));
+    reopened.ack(frame, digest, &replay.value).await.unwrap();
+    assert!(reopened.pending().await.unwrap().is_empty());
+    let db = Connection::open(&path).unwrap();
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE task_id=?1 AND native_id='fixture-native-event'",
+        [&runtime.task],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    drop(db);
+    drop(reopened);
+    drop(reopened_store);
+    let _ = std::fs::remove_file(root.join("eliot.db"));
+    let _ = std::fs::remove_file(root.join("eliot.db-shm"));
+    let _ = std::fs::remove_file(root.join("eliot.db-wal"));
+    let _ = std::fs::remove_file(journal::Binding::from(&runtime).path(&root).unwrap());
+    let _ = std::fs::remove_dir(&root);
+}
