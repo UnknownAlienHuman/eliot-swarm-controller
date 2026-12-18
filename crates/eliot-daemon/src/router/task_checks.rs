@@ -842,3 +842,47 @@ fn cargo_tests_passed(stdout: &str) -> Option<NonZeroU64> {
         passed.parse().ok()
     })
 }
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+#[ignore = "requires the built CLI in SWARM_CHECK_WORKER_TEST_EXE"]
+async fn detached_check_stop_before_bootstrap_eof() {
+    use std::process::Stdio;
+
+    let exe = std::env::var_os("SWARM_CHECK_WORKER_TEST_EXE").expect("exact built swarm.exe");
+    let boot = boot_id().unwrap();
+    let mut command = crate::scripts::process::local_process_command(exe).unwrap();
+    command
+        .arg(worker::CHECK_WORKER_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (mut child, identity) = crate::platform::windows::runtime::spawn_detached(command, &boot)
+        .map_err(crate::platform::custody::AgentSpawnError::into_error)
+        .unwrap();
+    let bootstrap = child.stdin.take().expect("open bootstrap, no EOF");
+    let receipt = TaskCheckReceipt {
+        job_id: ulid::Ulid::generate().to_string(),
+        boot_id: boot,
+        deadline_at: now_ms() + 10_000,
+        cargo_cache_key: None,
+        cleanup_pending: false,
+        armed: true,
+        detached_worker: true,
+        process: Some(identity),
+        completed: None,
+    };
+
+    // Keep stdin open so the real worker cannot join its Job or start a check.
+    // Exercise the same process-exit path used for Stop and forced shutdown.
+    let before = child.try_wait();
+    let stopped = check_writer_stopped_now(&receipt);
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    if !matches!(exit, Ok(Ok(_))) {
+        let _ = child.kill().await;
+    }
+    drop(bootstrap);
+    assert!(before.unwrap().is_none(), "worker exited before Stop");
+    assert!(stopped.unwrap(), "exact recorded worker was not closed");
+    assert!(!exit.unwrap().unwrap().success(), "worker exited without Stop");
+}
