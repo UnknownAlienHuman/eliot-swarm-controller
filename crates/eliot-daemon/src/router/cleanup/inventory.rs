@@ -332,7 +332,9 @@ impl Router {
                 let mut session = native_session_artifact(agent);
                 if planning
                     && let Some(expected) = &session
-                    && store.native_session_inventory_registered(expected)?
+                    && store
+                        .native_session_inventory_registered(expected)
+                        .unwrap_or(false)
                 {
                     session = None;
                 }
