@@ -515,3 +515,53 @@ impl Router {
         turn_inactive_proof(&snapshot, &agent.id, agent.generation, turn_id)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn historical_turn_key_scan_diagnostic() {
+    crate::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-turn-plan-{}.db", ulid::Ulid::generate()));
+    drop(eliot_store::Store::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+             native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
+             control,created_at,updated_at,chat,project_scope)
+         VALUES (1,1,'fixture','fixture','fixture','{}','fixture','fixture',
+             'unknown','native',1,NULL,NULL,NULL,0,'self',10,10,0,'fixture');
+         WITH RECURSIVE sequence(n) AS
+             (SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<20000)
+         INSERT INTO turns(agent,generation,turn_id,state,insertion_seq)
+             SELECT 1,1,printf('turn-%06d',n),
+                 CASE WHEN n=10000 THEN 'unknown' ELSE 'completed' END,n FROM sequence;",
+    )
+    .unwrap();
+    let sql = "SELECT agent,generation,turn_id FROM turns
+             WHERE state='unknown' AND (agent,generation,turn_id) > (?1,?2,?3)
+             ORDER BY agent,generation,turn_id LIMIT ?4";
+    let measure = |label| {
+        let args = rusqlite::params![0, 0, "", 64];
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let plan = plan
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let mut stmt = db.prepare(sql).unwrap();
+        let keys = stmt
+            .query_map(args, |row| row.get::<_, String>(2))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        println!("{label}: {steps} SQLite VM steps, plan {plan:?}");
+        assert_eq!(keys, ["turn-010000"]);
+    };
+    measure("as shipped");
+    db.execute_batch("CREATE INDEX diagnostic_unknown_turn_keys
+        ON turns(agent,generation,turn_id) WHERE state='unknown'")
+        .unwrap();
+    measure("with partial index");
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
