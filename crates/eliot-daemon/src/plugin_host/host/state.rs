@@ -70,6 +70,13 @@ pub(super) struct TaskPluginEntry {
     pub(super) retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
 }
 
+/// Source reader completion, independent of process-family exit.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum TaskSourceReaderExit {
+    Drained,
+    Unsettled,
+}
+
 pub(super) struct TaskPluginProcess {
     pub(super) child: OwnedChild,
     pub(super) stderr: Option<StderrCapture>,
@@ -77,7 +84,8 @@ pub(super) struct TaskPluginProcess {
     pub(super) shutdown_requested: bool,
     pub(super) exit: Option<ProcessExit>,
     pub(super) family_closed: bool,
-    pub(super) source_drained: watch::Receiver<bool>,
+    /// None until the authenticated reader finishes.
+    pub(super) source_reader_exit: watch::Receiver<Option<TaskSourceReaderExit>>,
 }
 
 pub(super) enum RunningPlugin {
