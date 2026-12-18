@@ -1076,9 +1076,7 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::Internal, "resource exclusion cannot encode"))?;
         let now = now_ms();
         let discovered = self.inner.store.read(|snapshot| {
-            let heads = snapshot.due_git_resource_heads(now, &exclude, RESOURCE_DISCOVERY_PAGE)?;
-            let git_next = snapshot.git_resource_deadline_excluding(&exclude)?;
-            Ok((heads, git_next))
+            snapshot.git_resource_wakes(now, &exclude, RESOURCE_DISCOVERY_PAGE)
         });
         let (heads, git_next) = match discovered {
             Ok(found) => found,
