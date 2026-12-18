@@ -46,6 +46,18 @@ impl RestartLease {
 }
 
 impl Router {
+    /// A direct Owner restart can begin a backup without the CLI's operator
+    /// lock. Let the maintenance worker defer orphan cleanup instead of
+    /// racing that backup or waiting behind it.
+    pub(crate) fn try_update_sidecar_cleanup(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.inner
+            .restart_writes
+            .try_read()
+            .map_err(|_| Error::new(ErrorCode::RestartBusy, RESTART_WRITES_BUSY))
+    }
+
     pub(super) async fn rpc_restart_status(
         &self,
         params: RpcParams<'_, eliot_core::api::DaemonRestartStatusRequest>,
