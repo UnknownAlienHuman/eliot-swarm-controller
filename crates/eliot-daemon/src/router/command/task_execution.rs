@@ -669,23 +669,24 @@ impl Router {
         };
         let resume_id = operation_id();
         let stop_id = operation_id();
-        let mut store = self.inner.store.admission().await;
-        if prepared.is_none()
-            && let Some(scope) = readback_scope
         {
-            let events =
-                store.mark_task_custody_unknown(&scope, TaskIntentKind::Readback, now_ms())?;
-            self.publish_locked(&events);
+            let mut store = self.inner.store.admission().await;
+            if prepared.is_none()
+                && let Some(scope) = readback_scope
+            {
+                let events =
+                    store.mark_task_custody_unknown(&scope, TaskIntentKind::Readback, now_ms())?;
+                self.publish_locked(&events);
+            }
+            let change = store.settle_task_start_recovery(
+                &intent.scope,
+                prepared,
+                &resume_id,
+                &stop_id,
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
         }
-        let change = store.settle_task_start_recovery(
-            &intent.scope,
-            prepared,
-            &resume_id,
-            &stop_id,
-            now_ms(),
-        )?;
-        self.publish_locked(&change.events);
-        drop(store);
         if proven && let Some(identity) = &intent.process_identity {
             self.inner
                 .plugin_host
