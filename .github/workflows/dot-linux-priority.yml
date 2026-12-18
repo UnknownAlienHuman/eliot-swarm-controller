@@ -1,0 +1,82 @@
+name: Linux daemon priority acceptance
+on:
+  push:
+    branches: [stage/linux-priority-07]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build CLI
+        run: cargo build --locked -p eliot --bin swarm
+      - name: Check foreground and supervisor priority
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, signal, subprocess, tempfile, time
+          binary = pathlib.Path('target/debug/swarm').resolve()
+          subprocess.run([binary, '--version'], check=True)
+          baseline = os.getpriority(os.PRIO_PROCESS, 0)
+          assert baseline < 10, baseline
+
+          def children(pid):
+              found = set()
+              for thread in (pathlib.Path('/proc') / str(pid) / 'task').glob('*'):
+                  try:
+                      found.update(map(int, (thread / 'children').read_text().split()))
+                  except FileNotFoundError:
+                      pass
+              return found
+
+          def check(name, arguments, expected, inherited=None, supervisor=False):
+              with tempfile.TemporaryDirectory(prefix='swarm-nice-') as directory:
+                  root = pathlib.Path(directory)
+                  env = {key: value for key, value in os.environ.items()
+                         if key in ('PATH', 'LANG', 'LC_ALL')}
+                  env.update(HOME=directory, XDG_CONFIG_HOME=str(root / 'config'),
+                             XDG_DATA_HOME=str(root / 'data'),
+                             XDG_RUNTIME_DIR=directory)
+                  cmd = [binary, '--data-dir', root / 'instance', 'daemon', *arguments]
+                  if inherited is not None:
+                      cmd = ['nice', '-n', str(inherited - baseline), *cmd]
+                  with (root / 'log').open('w') as log:
+                      proc = subprocess.Popen(cmd, env=env, start_new_session=True,
+                                              stdout=log, stderr=subprocess.STDOUT)
+                      try:
+                          deadline = time.monotonic() + 25
+                          while time.monotonic() < deadline and proc.poll() is None:
+                              leader = os.getpriority(os.PRIO_PROCESS, proc.pid)
+                              workers = []
+                              if supervisor:
+                                  for pid in children(proc.pid):
+                                      try:
+                                          raw = (pathlib.Path('/proc') / str(pid) / 'cmdline').read_bytes()
+                                          if b'--foreground' in raw.split(bytes([0])):
+                                              workers.append(os.getpriority(os.PRIO_PROCESS, pid))
+                                      except (FileNotFoundError, ProcessLookupError):
+                                          continue
+                              if (leader == expected and
+                                  ((supervisor and workers == [expected]) or
+                                   (not supervisor and (root / 'instance' / 'eliot.db').is_file()))):
+                                  print(name, 'leader nice', leader, 'daemon child nice', workers)
+                                  return
+                              time.sleep(0.1)
+                          raise AssertionError((name, proc.poll(), (root / 'log').read_text()[-4000:]))
+                      finally:
+                          try:
+                              os.killpg(proc.pid, signal.SIGTERM)
+                          except ProcessLookupError:
+                              pass
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              os.killpg(proc.pid, signal.SIGKILL)
+                              proc.wait()
+          check('foreground', ['--foreground'], 10)
+          check('already-niced foreground', ['--foreground'], 15, inherited=15)
+          check('container supervisor', ['--container-supervisor'], 10, supervisor=True)
+          PY
