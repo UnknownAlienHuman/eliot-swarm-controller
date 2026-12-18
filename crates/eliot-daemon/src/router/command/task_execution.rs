@@ -979,7 +979,10 @@ impl Router {
         let change = self.inner.store.apply(stop).await?;
         self.publish_locked(&change.events);
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            self.inner.plugin_host.retire_task_plugin(scope, identity);
+            self.inner
+                .plugin_host
+                .retire_task_plugin(scope, identity, true)
+                .await;
         }
         Ok(())
     }
