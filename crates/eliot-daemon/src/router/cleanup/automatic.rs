@@ -51,6 +51,7 @@ struct AutomaticCleanupProgress {
     summary: eliot_core::api::AutomaticCleanupSweep,
     owner_decision_worktrees: usize,
     owner_decisions: Vec<(String, i64, String)>,
+    removed_now: usize,
 }
 const MAX_SWEEP_OWNER_DECISIONS: usize = 256;
 
@@ -100,7 +101,7 @@ impl Router {
         applied: Option<&CleanupApplyResponse>,
         enabled: bool,
         plan_only: bool,
-    ) -> Result<AutomaticCleanupSweep> {
+    ) -> Result<(AutomaticCleanupSweep, usize)> {
         let now = now_ms();
         let mut sweep = eliot_core::api::AutomaticCleanupSweep {
             finished_at: now,
@@ -111,6 +112,7 @@ impl Router {
         let mut disk_usage = CleanupDiskUsage::default();
         let policy = self.secret_policy_snapshot();
         let mut effects = Vec::new();
+        let mut removed_now = 0;
         for item in &plan.items {
             if matches!(
                 item.artifact.kind,
@@ -200,6 +202,9 @@ impl Router {
             }) else {
                 continue;
             };
+            if effect.outcome == "removed" {
+                removed_now += 1;
+            }
             let mut data = json!({
                 "artifact_id": item.artifact.id,
                 "agent": item.artifact.agent,
@@ -225,7 +230,7 @@ impl Router {
             )?;
             self.publish_locked(&[event]);
         }
-        Ok(sweep)
+        Ok((sweep, removed_now))
     }
 
     fn cleanup_directory_bytes(&self, artifact: &ArtifactView) -> Option<u64> {
@@ -337,6 +342,7 @@ impl Router {
     fn accumulate_automatic_cleanup_page(
         &self,
         page: AutomaticCleanupSweep,
+        removed_now: usize,
         first_page: bool,
         complete: bool,
         owner_decisions: Vec<(String, i64, String)>,
@@ -362,6 +368,7 @@ impl Router {
         progress.summary.planned += page.planned;
         progress.summary.would_remove += page.would_remove;
         progress.summary.removed += page.removed;
+        progress.removed_now += removed_now;
         progress.summary.kept += page.kept;
         progress.summary.unknown += page.unknown;
         for (class, bytes) in page.bytes_by_class {
@@ -406,15 +413,21 @@ impl Router {
         state.active_sweep.take()
     }
 
-    async fn notify_automatic_cleanup_sweep(&self, sweep: &AutomaticCleanupSweep) -> Result<()> {
-        let enablement = match (sweep.enabled, sweep.plan_only) {
+    async fn notify_automatic_cleanup_sweep(&self, sweep: &AutomaticCleanupProgress) -> Result<()> {
+        let summary = &sweep.summary;
+        let enablement = match (summary.enabled, summary.plan_only) {
             (true, true) => "Automatic cleanup is enabled. This first sweep was plan-only.",
             (true, false) => "Automatic cleanup is enabled.",
             (false, _) => "Set automation.auto_cleanup = true to apply.",
         };
         let message = format!(
-            "{} worktrees/artifacts planned for removal. Would remove {}, removed {}, kept {}, unknown {}. {enablement}",
-            sweep.planned, sweep.would_remove, sweep.removed, sweep.kept, sweep.unknown
+            "{} worktrees/artifacts planned for removal. Would remove {}, removed {}, kept {}, unknown {}; {} need an Owner decision. {enablement}",
+            summary.planned,
+            summary.would_remove,
+            sweep.removed_now,
+            summary.kept,
+            summary.unknown,
+            sweep.owner_decision_worktrees,
         );
         let id = ulid::Ulid::generate().to_string();
         let mut progress = self.progress_receiver();
@@ -712,18 +725,28 @@ impl Router {
             .await;
             applied
         };
-        let page = self
+        let (page, removed_now) = self
             .record_automatic_cleanup(&plan, applied.as_ref(), enabled, plan_only)
             .await?;
         let owner_decisions = Self::owner_decision_worktree_page(&plan, applied.as_ref());
         *after = plan.continuation.clone();
         if let Some(sweep) = self.accumulate_automatic_cleanup_page(
             page,
+            removed_now,
             first_page,
             plan.continuation.is_none(),
             owner_decisions,
         ) {
-            {
+            // Read committed decisions first so an unchanged sweep does not
+            // acquire the Store writer. The writer rechecks before publishing.
+            let decisions_changed = self.inner.store.read(|store| {
+                store.cleanup_sweep_decisions_changed(
+                    sweep.owner_decision_worktrees,
+                    &sweep.owner_decisions,
+                )
+            })?;
+            let mut new_owner_action = false;
+            if decisions_changed {
                 let mut store = self.inner.store.admission().await;
                 if let Some(event) = store.record_cleanup_sweep_decisions(
                     sweep.owner_decision_worktrees,
@@ -731,13 +754,18 @@ impl Router {
                     sweep.summary.finished_at,
                 )? {
                     self.publish_locked(&[event]);
+                    new_owner_action = sweep.owner_decision_worktrees != 0;
                 }
+            }
+            {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
                 state.owner_decision_worktrees = sweep.owner_decision_worktrees;
                 state.last_sweep = Some(sweep.summary.clone());
                 state.first_sweep_complete = true;
             }
-            self.notify_automatic_cleanup_sweep(&sweep.summary).await?;
+            if sweep.removed_now != 0 || new_owner_action {
+                self.notify_automatic_cleanup_sweep(&sweep).await?;
+            }
             // Startup must publish a complete dry run before any apply.
             // Removing descendants can make a previously held root eligible.
             return Ok(

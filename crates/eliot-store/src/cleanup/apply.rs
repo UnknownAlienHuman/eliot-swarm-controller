@@ -25,6 +25,10 @@ pub(crate) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(
         .transpose()
 }
 
+fn cleanup_sweep_payload_changed(previous: Option<&Value>, next: &Value) -> bool {
+    previous.map_or_else(|| next["total"].as_u64() != Some(0), |data| data != next)
+}
+
 pub enum CleanupJobReceipt {
     Apply(CleanupApplyResponse),
     Bulk(CleanupJobStatus),
@@ -69,16 +73,30 @@ impl Store {
         )
     }
 
+    pub fn cleanup_sweep_decisions_changed(
+        &self,
+        total: usize,
+        entries: &[(String, i64, String)],
+    ) -> Result<bool> {
+        self.cleanup_sweep_payload_needs_record(&json!({"total": total, "worktrees": entries}))
+    }
+
+    fn cleanup_sweep_payload_needs_record(&self, next: &Value) -> Result<bool> {
+        let previous = latest_cleanup_sweep_decisions(&self.connection)?;
+        Ok(cleanup_sweep_payload_changed(
+            previous.as_ref().map(|(_, _, data)| data),
+            next,
+        ))
+    }
+
     pub fn record_cleanup_sweep_decisions(
         &mut self,
         total: usize,
         entries: &[(String, i64, String)],
         now: i64,
     ) -> Result<Option<Event>> {
-        if total == 0
-            && latest_cleanup_sweep_decisions(&self.connection)?
-                .is_none_or(|(_, _, data)| data["total"].as_u64() == Some(0))
-        {
+        let data = json!({"total": total, "worktrees": entries});
+        if !self.cleanup_sweep_payload_needs_record(&data)? {
             return Ok(None);
         }
         self.ensure_writer_healthy()?;
@@ -93,7 +111,7 @@ impl Store {
             "cleanup",
             None,
             None,
-            json!({"total": total, "worktrees": entries}),
+            data,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Some(event))
@@ -676,4 +694,175 @@ pub(crate) fn require_manager_cleanup_dispatch(
         return Err(manager_cleanup_refused());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_sweep_decisions_change_only_with_the_visible_payload() {
+        let empty = json!({"total": 0, "worktrees": []});
+        let dirty = json!({"total": 1, "worktrees": [["a1", 2, "dirty"]]});
+        let unmerged = json!({"total": 1, "worktrees": [["a1", 2, "unmerged"]]});
+        let other = json!({"total": 1, "worktrees": [["a2", 2, "dirty"]]});
+        let more = json!({"total": 2, "worktrees": [["a1", 2, "dirty"]]});
+
+        assert!(!cleanup_sweep_payload_changed(None, &empty));
+        assert!(cleanup_sweep_payload_changed(None, &dirty));
+        assert!(!cleanup_sweep_payload_changed(Some(&dirty), &dirty));
+        assert!(cleanup_sweep_payload_changed(Some(&dirty), &unmerged));
+        assert!(cleanup_sweep_payload_changed(Some(&dirty), &other));
+        assert!(cleanup_sweep_payload_changed(Some(&dirty), &more));
+        assert!(cleanup_sweep_payload_changed(Some(&dirty), &empty));
+        assert!(!cleanup_sweep_payload_changed(Some(&empty), &empty));
+    }
+
+    #[test]
+    fn unchanged_cleanup_sweep_preserves_owner_revision_and_snooze() {
+        use eliot_core::api::{
+            OwnerDecideRequest, OwnerInboxItemRef, OwnerInboxKind,
+            harness::{HarnessCapabilities, ProfileCapabilities, SUPPORTED_HARNESSES},
+            instructions::InstructionInventoryPath,
+            native_profile::NativeSubagentsPolicy,
+        };
+
+        // Store requires adapter metadata at startup even though this test
+        // neither launches nor exercises a harness.
+        const INVENTORY: &[InstructionInventoryPath] = &[InstructionInventoryPath {
+            path: "AGENTS.md",
+            inventory_rank: 0,
+            primary_rank: 0,
+        }];
+        eliot_core::api::register_harness_capabilities(SUPPORTED_HARNESSES.iter().enumerate().map(
+            |(index, &name)| {
+                (
+                    name,
+                    HarnessCapabilities {
+                        documentation_section: Some("cleanup regression"),
+                        instruction_inventory: if index == 0 { INVENTORY } else { &[] },
+                        profile: ProfileCapabilities {
+                            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            },
+        ))
+        .unwrap();
+
+        struct TempStore(std::path::PathBuf);
+        impl Drop for TempStore {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("eliot-cleanup-sweep-{}", Ulid::generate()));
+        std::fs::create_dir(&path).unwrap();
+        let temp = TempStore(path);
+        let path = temp.0.join("eliot.db");
+        let mut store = Store::open(&path).unwrap();
+        let confirmed = Default::default();
+        let dirty = [("a1".to_owned(), 2, "dirty".to_owned())];
+        let unmerged = [("a1".to_owned(), 2, "unmerged".to_owned())];
+        let now = i64::try_from(Ulid::generate().timestamp_ms()).unwrap();
+        let decision = |at| {
+            Store::open_read_only(&path)
+                .unwrap()
+                .owner_projection_from_snapshot(
+                    at,
+                    &confirmed,
+                    Some(crate::OwnerInboxPage {
+                        after: None,
+                        aged_only: false,
+                        limit: 50,
+                    }),
+                )
+                .unwrap()
+                .items
+                .into_iter()
+                .find(|item| item.kind == OwnerInboxKind::CleanupWorktrees)
+        };
+
+        assert!(!store.cleanup_sweep_decisions_changed(0, &[]).unwrap());
+        assert!(
+            store
+                .record_cleanup_sweep_decisions(0, &[], now)
+                .unwrap()
+                .is_none()
+        );
+
+        let first = store
+            .record_cleanup_sweep_decisions(1, &dirty, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.data,
+            json!({"total": 1, "worktrees": [["a1", 2, "dirty"]]})
+        );
+        let initial = decision(now + 10).unwrap();
+        assert_eq!(initial.age_ms, 10);
+
+        assert!(!store.cleanup_sweep_decisions_changed(1, &dirty).unwrap());
+        assert!(
+            store
+                .record_cleanup_sweep_decisions(1, &dirty, now + 20)
+                .unwrap()
+                .is_none()
+        );
+        let repeated = decision(now + 30).unwrap();
+        assert_eq!(repeated.revision, initial.revision);
+        assert_eq!(repeated.age_ms, 30);
+
+        let request = OwnerDecideRequest {
+            id: Ulid::generate().to_string(),
+            item: OwnerInboxItemRef {
+                kind: initial.kind,
+                subject: initial.subject,
+                revision: initial.revision,
+            },
+            choice: "snooze".to_owned(),
+            args: None,
+        };
+        store
+            .admit_owner_decision(&request, Ulid::generate().to_string(), now + 40, &confirmed)
+            .unwrap();
+        assert!(decision(now + 50).is_none());
+        assert!(
+            store
+                .record_cleanup_sweep_decisions(1, &dirty, now + 60)
+                .unwrap()
+                .is_none()
+        );
+        assert!(decision(now + 70).is_none());
+
+        assert!(store.cleanup_sweep_decisions_changed(1, &unmerged).unwrap());
+        let changed = store
+            .record_cleanup_sweep_decisions(1, &unmerged, now + 80)
+            .unwrap()
+            .unwrap();
+        let visible = decision(now + 90).unwrap();
+        assert!(changed.seq > first.seq);
+        assert_ne!(visible.revision, repeated.revision);
+        assert_eq!(visible.age_ms, 10);
+        assert!(visible.instructions.unwrap().contains("(unmerged)"));
+
+        assert!(store.cleanup_sweep_decisions_changed(0, &[]).unwrap());
+        assert!(
+            store
+                .record_cleanup_sweep_decisions(0, &[], now + 100)
+                .unwrap()
+                .is_some()
+        );
+        assert!(decision(now + 110).is_none());
+        assert!(!store.cleanup_sweep_decisions_changed(0, &[]).unwrap());
+        assert!(
+            store
+                .record_cleanup_sweep_decisions(0, &[], now + 120)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
