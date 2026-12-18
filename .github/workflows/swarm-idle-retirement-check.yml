@@ -1,4 +1,4 @@
-name: Swarm idle and terminal retirement batch
+name: Swarm idle and terminal retirement check
 on:
   push:
     branches: [stage/idle-retirement-check]
@@ -14,6 +14,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo build --locked -p eliot --bin swarm
-      - run: cargo test --locked -p eliot-store --lib git_resource_wakes_preserves_deadline_and_page_order
+      - if: success() || failure()
+        run: cargo test --locked -p eliot-store --lib git_resource_wakes_preserves_deadline_and_page_order
       - run: cargo test --locked -p eliot-daemon --lib task_instance_cleanup_requires_original_directories
       - run: target/debug/swarm.exe --version
