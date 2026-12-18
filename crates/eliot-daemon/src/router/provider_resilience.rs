@@ -920,3 +920,47 @@ impl Router {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn expired_hold_projection_releases_only_exact_due_scope() {
+    crate::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-hold-{}.db", ulid::Ulid::generate()));
+    let mut writer = eliot_store::Store::open(&path).unwrap();
+    let reader = eliot_store::Store::open_read_only(&path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let due = "route:expiry-fixture-due";
+    let future = "route:expiry-fixture-future";
+    assert!(!reader.has_expired_provider_holds(100).unwrap());
+    for (scope, reset) in [(due, 100), (future, 101)] {
+        db.execute(
+            "INSERT INTO provider_holds
+             (scope,kind,retry_after,state,updated_at,held_since,source)
+             VALUES (?1,'rate_limit',?2,'held',10,10,'{}')",
+            rusqlite::params![scope, reset],
+        )
+        .unwrap();
+    }
+
+    assert!(!reader.has_expired_provider_holds(99).unwrap());
+    assert!(reader.has_expired_provider_holds(100).unwrap());
+    let events = writer.release_expired_provider_holds(100, 64).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "provider.hold_cleared");
+    assert_eq!(events[0].data["scope"], due);
+    assert_eq!(events[0].data["reason"], "provider_reset_elapsed");
+
+    let holds = db
+        .query_row("SELECT scope, retry_after FROM provider_holds", [], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    assert_eq!(holds, (future.to_owned(), 101));
+    assert!(!reader.has_expired_provider_holds(100).unwrap());
+    assert!(writer.release_expired_provider_holds(100, 64).unwrap().is_empty());
+    assert!(reader.has_expired_provider_holds(101).unwrap());
+    drop(db);
+    drop(reader);
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
+}
