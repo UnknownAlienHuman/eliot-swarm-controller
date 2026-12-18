@@ -120,6 +120,37 @@ pub(crate) fn remove_task_instance(
 #[cfg(all(test, windows))]
 #[test]
 fn task_instance_cleanup_requires_original_directories() {
+    use eliot_core::api::{
+        harness::{HarnessCapabilities, ProfileCapabilities, SUPPORTED_HARNESSES},
+        instructions::InstructionInventoryPath,
+        native_profile::NativeSubagentsPolicy,
+    };
+
+    // The daemon binary registers adapter metadata at entry. The library
+    // fixture needs declarations for the existing protected-name checks.
+    const INVENTORY: &[InstructionInventoryPath] = &[InstructionInventoryPath {
+        path: "AGENTS.md",
+        inventory_rank: 0,
+        primary_rank: 0,
+    }];
+    eliot_core::api::register_harness_capabilities(SUPPORTED_HARNESSES.iter().enumerate().map(
+        |(index, &name)| {
+            (
+                name,
+                HarnessCapabilities {
+                    documentation_section: Some("cleanup regression"),
+                    instruction_inventory: if index == 0 { INVENTORY } else { &[] },
+                    profile: ProfileCapabilities {
+                        native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        },
+    ))
+    .unwrap();
+
     let root = std::env::temp_dir().join(format!("swarm-instance-test-{}", ulid::Ulid::generate()));
     std::fs::create_dir(&root).unwrap();
     let parent = Directory::open(&root).unwrap();
