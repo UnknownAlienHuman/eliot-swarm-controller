@@ -1,0 +1,25 @@
+name: CheckRun Windows process boundary
+on:
+  push:
+    branches: [stage/checkrun-process-boundary]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build exact CLI
+        run: |
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/debug/swarm.exe --version
+      - name: Process boundary and worker evidence
+        run: |
+          $env:SWARM_CHECK_WORKER_TEST_EXE = (Resolve-Path target/debug/swarm.exe).Path
+          cargo test --locked -p eliot-daemon detached_check_stop_before_bootstrap_eof -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p eliot-daemon detached_check_rejects_cross_job_and_partial_receipts
