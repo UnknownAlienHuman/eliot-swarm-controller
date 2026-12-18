@@ -1,0 +1,18 @@
+name: Swarm Task intake durability
+on:
+  push:
+    branches: [stage/task-ack-intake]
+    paths: [.github/workflows/swarm-task-ack-intake.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p eliot-daemon --lib task_intake_keeps_committed_receipt_when_reply_write_fails
+      - if: success() || failure()
+        run: cargo test --locked -p eliot-daemon --lib task_instance_cleanup_requires_original_directories
