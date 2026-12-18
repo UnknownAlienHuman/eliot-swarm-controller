@@ -1,4 +1,4 @@
-name: Swarm idle and retirement batch
+name: Swarm idle and terminal retirement batch
 on:
   push:
     branches: [stage/idle-retirement-check]
