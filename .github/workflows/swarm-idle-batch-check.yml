@@ -1,0 +1,30 @@
+name: Swarm idle batch check
+
+on:
+  push:
+    branches: [stage/idle-inventory-update-warning]
+    paths: [.github/workflows/swarm-idle-batch-check.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swarm-idle-batch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-basic:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile Swarm CLI
+        run: cargo build --locked -p eliot --bin swarm
+      - name: Check native-session custody predicate
+        run: cargo test --locked -p eliot-store --lib native_inventory_skip_requires_same_registered_custody
+      - name: Check Windows updater error details
+        run: cargo test --locked -p eliot-daemon --lib updater_cleanup_preserves_windows_failure_details
+      - name: Smoke the compiled executable
+        run: target/debug/swarm.exe --version
