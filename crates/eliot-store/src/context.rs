@@ -26,6 +26,15 @@ pub fn observe_context_digest_warnings(observer: ContextDigestWarning) {
 
 const CONTEXT_ITEMS_ARG: &str = "context_items";
 
+const DUE_NEXT_INPUT_CONTEXTS: &str = "SELECT id, target, generation
+            FROM commands INDEXED BY commands_next_input_context_expiry
+            WHERE verb='inject' AND state IN ('accepted','queued')
+              AND target IS NOT NULL AND generation IS NOT NULL AND turn_id IS NULL
+              AND json_extract(args, '$.point')='next_input'
+              AND json_type(args, '$.expires_at_ms')='integer'
+              AND json_extract(args, '$.expires_at_ms') <= ?1
+            ORDER BY json_extract(args, '$.expires_at_ms'), rowid LIMIT ?2";
+
 const MAX_CONTEXT_QUERY_ROWS: usize = 32;
 const MAX_CONTEXT_QUERY_BYTES: usize = MAX_FRAME_BYTES;
 const OUTSIDE_WORKTREE_NOTE_KIND: &str = "outside_worktree";
@@ -193,27 +202,24 @@ impl Store {
         outcome
     }
 
+    /// Check the same indexed predicate as expiry, without admitting a writer.
+    pub fn has_due_next_input_contexts(&self, now: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(self
+            .connection
+            .prepare_cached(DUE_NEXT_INPUT_CONTEXTS)
+            .map_err(sql_error!())?
+            .exists(params![now, 1])
+            .map_err(sql_error!())?)
+    }
+
     /// Expire a bounded slice of unclaimed next-input items without a SEND.
     pub fn expire_next_input_contexts(&mut self, now: i64) -> Result<Vec<Event>> {
-        const DUE: &str = "SELECT id, target, generation
-            FROM commands INDEXED BY commands_next_input_context_expiry
-            WHERE verb='inject' AND state IN ('accepted','queued')
-              AND target IS NOT NULL AND generation IS NOT NULL AND turn_id IS NULL
-              AND json_extract(args, '$.point')='next_input'
-              AND json_type(args, '$.expires_at_ms')='integer'
-              AND json_extract(args, '$.expires_at_ms') <= ?1
-            ORDER BY json_extract(args, '$.expires_at_ms'), rowid LIMIT ?2";
         const BATCH: i64 = 32;
 
         self.ensure_writer_healthy()?;
         let result = (|| {
-            if !self
-                .connection
-                .prepare_cached(DUE)
-                .map_err(sql_error!())?
-                .exists(params![now, 1])
-                .map_err(sql_error!())?
-            {
+            if !self.has_due_next_input_contexts(now)? {
                 return Ok(Vec::new());
             }
             let tx = self
@@ -221,7 +227,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let due = tx
-                .prepare_cached(DUE)
+                .prepare_cached(DUE_NEXT_INPUT_CONTEXTS)
                 .map_err(sql_error!())?
                 .query_map(params![now, BATCH], |row| {
                     Ok((
