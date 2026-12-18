@@ -1,5 +1,7 @@
 name: Swarm idle batch check
 
+# Retry the whole batch after correcting the harness-neutral test fixture.
+
 on:
   push:
     branches: [stage/idle-inventory-update-warning]
