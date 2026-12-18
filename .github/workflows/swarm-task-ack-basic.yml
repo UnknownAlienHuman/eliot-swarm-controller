@@ -1,0 +1,21 @@
+name: Swarm Task source recovery
+on:
+  push:
+    branches: [stage/task-ack-basic]
+    paths: [.github/workflows/swarm-task-ack-basic.yml]
+permissions:
+  contents: read
+jobs:
+  basic:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p eliot --bin swarm
+      - run: target/debug/swarm.exe --version
+      - if: success() || failure()
+        run: cargo test --locked -p eliot-plugin --lib task_lost_ack_preserves_the_original_frame_across_reopen
+      - if: success() || failure()
+        run: cargo test --locked -p eliot-store --lib retained_task_ack_replays_only_the_same_native_fact
