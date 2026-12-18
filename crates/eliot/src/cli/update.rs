@@ -81,6 +81,12 @@ fn print_update_value(value: &Value, json_output: bool) {
                 }
             }
         }
+        if value["state"].as_str() == Some("partial")
+            && let Some(error) = value["staged_image_cleanup_error"].as_str()
+        {
+            outln!("Replacement installed and startup health verified.");
+            outln!("Warning: could not remove an old staged image: {error}");
+        }
         if let Some(backup) = value.get("backup") {
             outln!("Store backup retained: {}", backup.as_str().unwrap_or("no"));
         }
