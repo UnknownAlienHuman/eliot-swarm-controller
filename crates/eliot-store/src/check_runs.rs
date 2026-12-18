@@ -115,7 +115,7 @@ pub enum TaskDoneObservation {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct TaskCheckRun {
     pub id: String,
     pub check_id: String,
@@ -141,6 +141,8 @@ pub struct TaskCheckReceipt {
     pub cleanup_pending: bool,
     #[serde(default)]
     pub armed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached_worker: bool,
     #[serde(default)]
     pub process: Option<ProcessIdentity>,
     #[serde(default)]
@@ -231,16 +233,37 @@ pub enum SecretScanWork {
 }
 
 impl super::tasks::TaskControlReader<'_> {
-    /// Older binaries decode local writer receipts as policy checks, not scanners.
-    pub fn pending_local_scanner_task(&self, reader: u8) -> Result<Option<String>> {
+    fn has_local_check_receipts(&self) -> Result<bool> {
         // Pre-upgrade rollback snapshots are read without migrations. Before
         // this column existed, the image could not retain a scanner receipt.
-        let has_receipts = db!(self.0.query_row(
+        Ok(db!(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('check_runs') WHERE name='local_receipt')",
             [],
             |row| row.get::<_, bool>(0),
-        ));
-        if !has_receipts {
+        )))
+    }
+
+    pub fn pending_detached_check_task(&self) -> Result<Option<String>> {
+        if !self.has_local_check_receipts()? {
+            return Ok(None);
+        }
+        self.0
+            .query_row(
+                "SELECT task_id FROM check_runs WHERE status IN ('running','superseded')
+               AND json_extract(local_receipt,'$.detached_worker')=1
+               AND json_extract(local_receipt,'$.armed')=1
+               AND json_extract(local_receipt,'$.completed') IS NULL
+             LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+
+    /// Older binaries decode local writer receipts as policy checks, not scanners.
+    pub fn pending_local_scanner_task(&self, reader: u8) -> Result<Option<String>> {
+        if !self.has_local_check_receipts()? {
             return Ok(None);
         }
         self.0
@@ -1100,6 +1123,30 @@ impl Store {
         self.write_local_check_receipt(run, arm_check_receipt)
     }
 
+    pub fn arm_detached_task_check(
+        &mut self,
+        run: &TaskCheckRun,
+        process: &ProcessIdentity,
+    ) -> Result<()> {
+        self.ensure_task_control_durable()?;
+        if !self.task_check_is_current(run)? {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "CheckRun authority changed before worker release",
+            ));
+        }
+        self.write_local_check_receipt(run, |receipt| {
+            if !receipt.detached_worker {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "CheckRun has no detached worker",
+                ));
+            }
+            arm_check_receipt(receipt)?;
+            record_check_process(receipt, process)
+        })
+    }
+
     pub fn record_task_check_process(
         &mut self,
         run: &TaskCheckRun,
@@ -1143,6 +1190,30 @@ impl Store {
             |row| row.get(0),
         ));
         raw.as_deref().map(decode).transpose()
+    }
+
+    #[cfg(windows)]
+    pub fn detached_check_shutdown_receipts(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<(String, TaskCheckReceipt)>> {
+        self.ensure_committed_reads()?;
+        let mut stmt = db!(self.connection.prepare(
+            "SELECT id, local_receipt FROM check_runs WHERE id>?1 AND status IN ('running','superseded')
+               AND json_extract(local_receipt,'$.detached_worker')=1
+               AND json_extract(local_receipt,'$.armed')=1
+               AND json_extract(local_receipt,'$.completed') IS NULL
+             ORDER BY id LIMIT ?2",
+        ));
+        let rows = db!(stmt.query_map(params![after, limit], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }));
+        rows.map(|row| {
+            let (id, receipt) = db!(row);
+            Ok((id, decode(&receipt)?))
+        })
+        .collect()
     }
 
     pub fn cargo_check_target_has_writer(&self, cache_key: &str) -> Result<bool> {

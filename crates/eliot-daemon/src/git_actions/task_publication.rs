@@ -776,6 +776,45 @@ impl PublicationGit {
         Ok(checkout)
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn open_prepared_check(
+        job: &Path,
+        repository: (&str, &str),
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        validate_private_root(job)?;
+        let view = job.join("checkout");
+        ensure_no_reparse_path(&view)?;
+        let dir = view.join(".git");
+        ensure_no_reparse_path(&dir)?;
+        let repo = repository_binding(repository.0, repository.1).await?;
+        let mut process = git_process_context(
+            &GitProbe::new()?,
+            &repo,
+            &transport_environment(job),
+            None,
+            "file",
+            None,
+        )
+        .await?;
+        process.binding = Some(GitProcessBinding {
+            git_dir: dir.clone(),
+            common_dir: dir,
+            work_tree: Some(view.clone()),
+            object_directory: None,
+        });
+        Ok(Self {
+            view,
+            shutdown,
+            process,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn check_directory(root: &Path, job_id: &str) -> Result<PathBuf> {
+        private_view_path(root, job_id)
+    }
+
     pub(crate) fn check_process_environment(
         root: &Path,
         job_id: &str,
