@@ -1552,6 +1552,115 @@ mod runtime_receipt_tests {
         }
     }
 
+    // Exercise the actual publisher and disk journal with a deterministic
+    // wire boundary. The synthetic host is not a Store or Stop proof.
+    #[tokio::test]
+    async fn task_lost_ack_preserves_the_original_frame_across_reopen() {
+        let scope = eliot_core::CommandScope {
+            op_id: ulid::Ulid::generate().to_string(),
+            task: ulid::Ulid::generate().to_string(),
+            rev: 1,
+            r#gen: 1,
+            attempt_id: ulid::Ulid::generate().to_string(),
+        };
+        let binding = journal::Binding::from(&scope);
+        let path = JournalFile(binding.path(&std::env::temp_dir()).unwrap());
+        let retained = journal::Journal::open(path.0.clone(), binding.clone(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let batch = eliot_core::TaskSourceBatch {
+            scope,
+            batch_id: ulid::Ulid::generate().to_string(),
+            events: vec![NativeEvent {
+                kind: "turn.completed".to_owned(),
+                native_id: "fixture-native-event".to_owned(),
+                data: json!({"turn_id":"fixture-turn","outcome":"success"}),
+                ts: None,
+            }],
+            cursor: Some("fixture-cursor".to_owned()),
+        };
+        let digest = journal::digest(&batch_params(&batch).unwrap()).unwrap();
+        let mut wire_id = None;
+        let mut frame_id = None;
+        let mut retained = retained;
+        for acknowledge in [false, true] {
+            let (plugin_io, host_io) = tokio::io::duplex(64 * 1024);
+            let (read, write) = tokio::io::split(plugin_io);
+            let mut peer = Peer::from_io(read, write);
+            let sink = CommitSink::new(peer.client(), "fixture-credential");
+            if !acknowledge {
+                sink.retain_task(batch.clone(), &retained).await.unwrap();
+            }
+            let pending = retained.pending().await.unwrap();
+            assert_eq!(pending.len(), 1);
+            let (frame, frozen_digest, journal::Batch::Task(original)) =
+                pending.into_iter().next().unwrap()
+            else {
+                panic!("expected the retained Task frame");
+            };
+            assert_eq!(frozen_digest, digest);
+            assert_eq!(batch_params(&original).unwrap(), batch_params(&batch).unwrap());
+            assert_eq!(*frame_id.get_or_insert(frame), frame);
+
+            let reader = tokio::spawn(async move { peer.next_request().await });
+            let host = tokio::spawn(async move {
+                let mut io = BufReader::new(host_io);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let request: RpcRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(request.method, "events.put");
+                let mut payload = request.params;
+                assert_eq!(
+                    payload.as_object_mut().unwrap().remove("credential").unwrap(),
+                    "fixture-credential"
+                );
+                assert_eq!(journal::digest(&payload).unwrap(), digest);
+                if acknowledge {
+                    let receipt = json!({
+                        "first_seq": 41, "last_seq": 41,
+                        "cursor": "fixture-cursor", "batch_digest": digest,
+                    });
+                    let response =
+                        serde_json::to_string(&RpcResponse::success(request.id, receipt)).unwrap();
+                    io.get_mut()
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                // Dropping the first connection after receipt of the request
+                // loses precisely that reply, not the source frame on disk.
+                payload
+            });
+            let outcome = sink
+                .publish_retained_task(
+                    original,
+                    frame,
+                    digest,
+                    &retained,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            let payload = host.await.unwrap();
+            reader.await.unwrap();
+            if acknowledge {
+                assert_eq!(wire_id.take(), Some(payload));
+                let ack = outcome.unwrap();
+                assert_eq!((ack.first_seq, ack.last_seq), (41, 41));
+                assert!(retained.pending().await.unwrap().is_empty());
+            } else {
+                assert!(outcome.is_err(), "a missing reply must not acknowledge a frame");
+                assert_eq!(retained.pending().await.unwrap().len(), 1);
+                wire_id = Some(payload);
+                drop(retained);
+                retained = journal::Journal::open(path.0.clone(), binding.clone(), false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum Receipt {
         Exact,
