@@ -365,10 +365,14 @@ async fn run_provider_maintenance(
                 }
             }
             _ = provider_ticker.tick() => {
-                let (recovered, writer_faulted) = {
+                // Each writer lease publishes its final fault state before
+                // release. A fault racing this check is picked up next tick.
+                let (recovered, writer_faulted) = if store.last_write_faulted() {
                     let mut store = store.admission().await;
                     let recovered = matches!(store.recover_writer(now_ms()), Ok(true));
                     (recovered, store.is_write_faulted())
+                } else {
+                    (false, false)
                 };
                 if writer_faulted {
                     continue;
