@@ -862,6 +862,15 @@ fn context_expiry_probe_only_observes_due_unclaimed_next_input() {
     // Only exercise the indexed candidate predicate on committed rows. No
     // Task or external effect is needed to establish the read/write boundary.
     let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+             native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
+             control,created_at,updated_at,chat,project_scope)
+         VALUES (1,1,'fixture','muse','muse','{}','muse','fixture',
+             'unknown','native',1,NULL,NULL,NULL,0,'self',10,10,0,'fixture')",
+        [],
+    )
+    .unwrap();
     let insert = |id: &str, state: &str, point: &str, turn: Option<&str>, deadline: i64| {
         db.execute(
             "INSERT INTO commands
