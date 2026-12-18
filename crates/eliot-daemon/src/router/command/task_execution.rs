@@ -669,27 +669,29 @@ impl Router {
         };
         let resume_id = operation_id();
         let stop_id = operation_id();
-        let mut store = self.inner.store.admission().await;
-        if prepared.is_none()
-            && let Some(scope) = readback_scope
         {
-            let events =
-                store.mark_task_custody_unknown(&scope, TaskIntentKind::Readback, now_ms())?;
-            self.publish_locked(&events);
+            let mut store = self.inner.store.admission().await;
+            if prepared.is_none()
+                && let Some(scope) = readback_scope
+            {
+                let events =
+                    store.mark_task_custody_unknown(&scope, TaskIntentKind::Readback, now_ms())?;
+                self.publish_locked(&events);
+            }
+            let change = store.settle_task_start_recovery(
+                &intent.scope,
+                prepared,
+                &resume_id,
+                &stop_id,
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
         }
-        let change = store.settle_task_start_recovery(
-            &intent.scope,
-            prepared,
-            &resume_id,
-            &stop_id,
-            now_ms(),
-        )?;
-        self.publish_locked(&change.events);
-        drop(store);
         if proven && let Some(identity) = &intent.process_identity {
             self.inner
                 .plugin_host
-                .retire_task_plugin(&intent.scope, identity);
+                .retire_task_plugin(&intent.scope, identity, false)
+                .await;
         }
         if unproven {
             return Err(readback_error.unwrap_or_else(|| {
@@ -979,7 +981,24 @@ impl Router {
         let change = self.inner.store.apply(stop).await?;
         self.publish_locked(&change.events);
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            self.inner.plugin_host.retire_task_plugin(scope, identity);
+            // A stopped process is not necessarily finished work. Preserve
+            // the instance for a parked executor or a later continuation.
+            #[cfg(windows)]
+            let retire_directory = {
+                let task_id = scope.task.clone();
+                self.read_snapshot(move |store| {
+                    let (task, _) = store.task_definition(&task_id)?;
+                    Ok(matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled))
+                })
+                .await
+                .unwrap_or(false)
+            };
+            #[cfg(not(windows))]
+            let retire_directory = false;
+            self.inner
+                .plugin_host
+                .retire_task_plugin(scope, identity, retire_directory)
+                .await;
         }
         Ok(())
     }

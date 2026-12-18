@@ -886,6 +886,14 @@ impl Directory {
         }))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn create_private_child(&self, name: &str) -> Result<Self> {
+        plain(name)?;
+        let file = native::open_chat_stage(self.handle(), name.as_ref(), true).map_err(io)?;
+        check(&file, true)?;
+        self.with_child_directory(name, file)
+    }
+
     fn with_child_directory(&self, name: &str, file: File) -> Result<Self> {
         let mut chain = self
             .chain

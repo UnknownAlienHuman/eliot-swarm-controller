@@ -86,6 +86,8 @@ struct TaskPluginAttachment {
     capture: eliot_plugin::StderrCapture,
     identity: eliot_core::ProcessIdentity,
     instance_dir: std::path::PathBuf,
+    #[cfg(windows)]
+    instance_binding: Option<(String, String)>,
     retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
     journal: eliot_plugin::peer::journal::Journal,
     source_credentials: Arc<[String]>,
@@ -869,7 +871,8 @@ impl PluginHost {
                     .await;
                     match auth_exit {
                         Ok((exit_code, observed_at_ms)) => {
-                            self.retire_task_plugin(&request.scope, &identity);
+                            self.retire_task_plugin(&request.scope, &identity, false)
+                                .await;
                             receipt.process = None;
                             receipt.pre_native_auth_exit =
                                 Some((identity, observed_at_ms, harness.to_owned()));
@@ -932,6 +935,9 @@ impl PluginHost {
             id: scope_key.clone(),
             generation,
         };
+        #[cfg(windows)]
+        let (instance_dir, credential, instance_binding) = self.create_task_instance_dir(&key)?;
+        #[cfg(not(windows))]
         let (instance_dir, credential) = self.create_instance_dir(&key)?;
         let journal = open_runtime_journal(&self.state.data_root, (&request.scope).into(), true)
             .await?
@@ -1070,6 +1076,8 @@ impl PluginHost {
                 capture,
                 identity,
                 instance_dir: instance_dir.clone(),
+                #[cfg(windows)]
+                instance_binding,
                 retired_file: None,
                 journal,
                 source_credentials,
@@ -1461,6 +1469,8 @@ impl PluginHost {
                 process: Arc::clone(&process),
                 identity: attachment.identity.clone(),
                 instance_dir: attachment.instance_dir,
+                #[cfg(windows)]
+                instance_binding: attachment.instance_binding,
                 retired_file: attachment.retired_file,
             }));
         }
@@ -1661,6 +1671,8 @@ impl PluginHost {
                 connection,
                 capture,
                 identity,
+                #[cfg(windows)]
+                instance_binding: None,
                 retired_file: super::HarnessCapabilities::of(harness)
                     .retired_instance_file
                     .and_then(|file| {
@@ -2015,7 +2027,12 @@ impl PluginHost {
         Ok(true)
     }
 
-    pub(crate) fn retire_task_plugin(&self, scope: &CommandScope, identity: &ProcessIdentity) {
+    pub(crate) async fn retire_task_plugin(
+        &self,
+        scope: &CommandScope,
+        identity: &ProcessIdentity,
+        #[cfg_attr(not(windows), allow(unused_variables))] stop_committed: bool,
+    ) {
         let owner = scope.execution_scope();
         let retired = {
             let mut running = self.state.running.lock_recover();
@@ -2026,6 +2043,42 @@ impl PluginHost {
         };
         if let Some(RunningPlugin::Task(entry)) = retired {
             self.state.monitoring.detach_task_progress(scope);
+            #[cfg(windows)]
+            if stop_committed
+                && let Some((parent_id, instance_id)) = entry.instance_binding
+            {
+                let drained = {
+                    let process = entry.process.lock().await;
+                    let source_drained = *process.source_drained.borrow();
+                    process.family_closed && source_drained
+                };
+                if !drained {
+                    return;
+                }
+                let path = entry.instance_dir;
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::platform::script_file::cleanup::remove_task_instance(
+                        &path,
+                        &parent_id,
+                        &instance_id,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))
+                });
+                if let Err(error) = result {
+                    super::instance_dir::record_plugin_instance_cleanup_error(
+                        &self.state,
+                        &super::AgentKey {
+                            id: task_scope_key(scope),
+                            generation: scope.r#gen,
+                        },
+                        &error,
+                    );
+                }
+                return;
+            }
             #[cfg(any(windows, target_os = "linux"))]
             if let Some((file, identity)) = entry.retired_file {
                 let key = super::AgentKey {
