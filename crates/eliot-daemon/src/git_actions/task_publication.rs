@@ -300,9 +300,11 @@ async fn freeze_origin(
     registration: &ProjectRegistrationView,
     base: &str,
 ) -> Result<FrozenGitFetch> {
+    let endpoint = registration
+        .require_task_publication_origin()
+        .map_err(|error| error.with_where("publication.target.configuration"))?;
     let git = registration.git.as_ref().ok_or_else(missing_target)?;
     let publication = git.publication.as_ref().ok_or_else(missing_target)?;
-    let endpoint = origin_endpoint(registration).ok_or_else(missing_target)?;
     validate_approved_endpoint(endpoint)
         .map_err(|error| error.with_where("publication.target.configuration"))?;
     let hardened = publication
@@ -360,13 +362,7 @@ async fn freeze_origin(
 }
 
 pub(crate) fn origin_endpoint(registration: &ProjectRegistrationView) -> Option<&String> {
-    registration
-        .git
-        .as_ref()?
-        .publication
-        .as_ref()?
-        .remotes
-        .get("origin")
+    registration.approved_publication_origin()
 }
 
 /// Fetch one immutable provider result branch through the registered Project

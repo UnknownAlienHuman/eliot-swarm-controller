@@ -1390,7 +1390,7 @@ fn list_project_registrations_tx(
     Ok(registrations)
 }
 
-fn load_project_registration(
+pub(crate) fn load_project_registration(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<core::api::ProjectRegistrationView>> {
