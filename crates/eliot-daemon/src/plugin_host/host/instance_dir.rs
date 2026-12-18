@@ -8,6 +8,29 @@ impl PluginHost {
         Ok((path, format!("{}{}", Ulid::generate(), Ulid::generate())))
     }
 
+    #[cfg(windows)]
+    pub(super) fn create_task_instance_dir(
+        &self,
+        key: &AgentKey,
+    ) -> Result<(PathBuf, String, Option<(String, String)>)> {
+        let instance = self.instance_path(key, Ulid::generate());
+        crate::platform::windows::create_private_directory(&self.state.data_root.join("plugins"))?;
+        let parent = Directory::open(&self.plugin_instance_root()?)?;
+        let leaf = instance.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "invalid Task plugin instance name")
+        })?;
+        let child = parent.create_private_child(leaf)?;
+        let binding = parent
+            .creation_identity()
+            .ok()
+            .zip(child.creation_identity().ok());
+        Ok((
+            instance,
+            format!("{}{}", Ulid::generate(), Ulid::generate()),
+            binding,
+        ))
+    }
+
     pub(super) async fn register_plugin_instance_dir(
         &self,
         agent: &Agent,
