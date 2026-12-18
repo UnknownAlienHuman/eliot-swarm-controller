@@ -1067,6 +1067,86 @@ const RELEASED_GIT: &str = "FROM artifacts a WHERE a.agent IS NULL AND json_vali
           AND NOT EXISTS (SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.state IN ('planned','sending','unknown')))
       ELSE 0 END";
 
+fn git_resource_wakes_on(
+    connection: &Connection,
+    now: i64,
+    exclude: &str,
+    limit: i64,
+) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
+    const DUE: &str = "COALESCE(json_extract(a.body,'$.due_at'),0)";
+    let mut stmt = db!(connection.prepare_cached(&format!(
+        "SELECT a.id,{GIT_COMMON_SQL},{DUE},MIN({DUE}) OVER (),{DUE}<=?1 AS due
+           {RELEASED_GIT}
+            AND json_extract(a.body,'$.parked') IS NULL
+            AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
+          ORDER BY due DESC,json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
+    )));
+    let mut rows = db!(stmt.query(params![now, exclude, limit.max(1)]));
+    let mut next = None;
+    let mut heads = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if next.is_none() {
+            next = db!(row.get(3));
+        }
+        if !db!(row.get::<_, bool>(4)) || limit <= 0 {
+            break;
+        }
+        heads.push(DueGitResourceHead {
+            id: db!(row.get(0)),
+            common: db!(row.get(1)),
+            due_at: db!(row.get(2)),
+        });
+    }
+    Ok((heads, next))
+}
+
+#[cfg(test)]
+#[test]
+fn git_resource_wakes_preserves_deadline_and_page_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE artifacts(seq INTEGER PRIMARY KEY,id TEXT,agent INTEGER,
+            generation INTEGER,cleanup_state TEXT,body TEXT);
+         CREATE TABLE tasks(id TEXT,gen INTEGER,status TEXT,held_reason TEXT);
+         CREATE TABLE integration_steps(id TEXT,task_id TEXT,kind TEXT,state TEXT,outcome TEXT);
+         CREATE TABLE workspaces(worktree_path TEXT,phase TEXT);",
+    )
+    .unwrap();
+    for (id, common, due, parked) in [
+        ("null", json!("site"), None, None),
+        ("negative", json!("site"), Some(-7), None),
+        ("parked", json!("site"), Some(-99), Some("waiting")),
+        ("busy", json!("busy"), Some(-100), None),
+        ("future", json!(42), Some(10), None),
+    ] {
+        let mut body = json!({"kind":"archive_ref","branch":{},"reference":id,"common":common});
+        if let Some(due) = due {
+            body["due_at"] = json!(due);
+        }
+        if let Some(parked) = parked {
+            body["parked"] = json!(parked);
+        }
+        db.execute(
+            "INSERT INTO artifacts(id,generation,cleanup_state,body) VALUES(?1,1,'live',?2)",
+            params![id, body.to_string()],
+        )
+        .unwrap();
+    }
+    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 1).unwrap();
+    assert_eq!(
+        heads.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["null"]
+    );
+    assert_eq!(next, Some(-7));
+    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy","site"]"#, 8).unwrap();
+    assert!(heads.is_empty());
+    assert_eq!(next, Some(10));
+    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 0).unwrap();
+    assert!(heads.is_empty());
+    assert_eq!(next, Some(-7));
+}
+
+
 impl Store {
     /// A crash can leave the local ref transaction committed and its apply
     /// receipt open. Only the exact frozen branch/plan pair can release it.
@@ -1109,44 +1189,15 @@ impl Store {
         )
     }
 
-    /// Earliest due instant over released rows outside the excluded
-    /// repositories. Busy repositories keep their own worker slot; their
-    /// dues must not mask an idle repository's deadline.
-    pub fn git_resource_deadline_excluding(&self, exclude: &str) -> Result<Option<i64>> {
-        let mut stmt = db!(self.connection.prepare_cached(&format!(
-            "SELECT MIN(CASE WHEN json_extract(a.body,'$.parked') IS NULL
-                THEN COALESCE(json_extract(a.body,'$.due_at'),0) END) {RELEASED_GIT}
-               AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?1))"
-        )));
-        Ok(db!(stmt.query_row([exclude], |r| r.get(0))))
-    }
-
-    /// Oldest due rows as scalar heads, without decoding. A row whose body
-    /// no longer decodes still reports its id and repository so the daemon
-    /// can fence exactly that row instead of failing discovery.
-    pub fn due_git_resource_heads(
+    /// Find the next released Git deadline and due heads in one inventory read.
+    /// Keep the old due-head order and leave actual effect selection to the worker.
+    pub fn git_resource_wakes(
         &self,
         now: i64,
         exclude: &str,
         limit: i64,
-    ) -> Result<Vec<DueGitResourceHead>> {
-        let mut stmt = db!(self.connection.prepare_cached(&format!(
-            "SELECT a.id,{GIT_COMMON_SQL},COALESCE(json_extract(a.body,'$.due_at'),0) {RELEASED_GIT}
-               AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
-               AND json_extract(a.body,'$.parked') IS NULL
-               AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
-             ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
-        )));
-        let mut rows = db!(stmt.query(params![now, exclude, limit]));
-        let mut heads = Vec::new();
-        while let Some(row) = db!(rows.next()) {
-            heads.push(DueGitResourceHead {
-                id: db!(row.get(0)),
-                common: db!(row.get(1)),
-                due_at: db!(row.get(2)),
-            });
-        }
-        Ok(heads)
+    ) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
+        git_resource_wakes_on(&self.connection, now, exclude, limit)
     }
 
     /// Oldest due row in one repository, undecided until the worker decodes
