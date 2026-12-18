@@ -1187,6 +1187,18 @@ impl Directory {
         name: &str,
         expected_digest: Option<&str>,
     ) -> Result<bool> {
+        self.remove_update_file_if(name, |file| match expected_digest {
+            Some(expected) => Ok(super::binary_reader_sha256(file)? == expected),
+            None => Ok(true),
+        })
+    }
+
+    /// Delete only the verified regular leaf opened under the updater's directory pin.
+    pub(crate) fn remove_update_file_if(
+        &self,
+        name: &str,
+        verify: impl FnOnce(&mut File) -> Result<bool>,
+    ) -> Result<bool> {
         plain(name)?;
         #[cfg(windows)]
         let mut file = {
@@ -1203,9 +1215,7 @@ impl Directory {
                 "staged image has another link",
             ));
         }
-        if let Some(expected) = expected_digest
-            && super::binary_reader_sha256(&mut file)? != expected
-        {
+        if !verify(&mut file)? {
             return Ok(false);
         }
         #[cfg(windows)]
