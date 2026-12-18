@@ -1203,7 +1203,7 @@ impl Directory {
         #[cfg(windows)]
         let mut file = {
             let file = native::open_cleanup(self.handle(), name.as_ref(), false)
-                .map_err(cleanup_open_error)?;
+                .map_err(|error| update_cleanup_error("open updater file for removal", error))?;
             cleanup_file_size(&file)?;
             file
         };
@@ -1221,7 +1221,9 @@ impl Directory {
         #[cfg(windows)]
         {
             require_single_cleanup_link(&file)?;
-            native::delete_cleanup_entry(&file).map_err(cleanup_open_error)?;
+            native::delete_cleanup_entry(&file).map_err(|error| {
+                update_cleanup_error("set updater file deletion disposition", error)
+            })?;
         }
         #[cfg(unix)]
         {
@@ -2009,6 +2011,33 @@ fn cleanup_open_error(error: std::io::Error) -> Error {
     } else {
         refused()
     }
+}
+
+#[cfg(windows)]
+fn update_cleanup_error(phase: &str, error: std::io::Error) -> Error {
+    let detail = error.raw_os_error().map_or_else(
+        || error.to_string(),
+        |code| format!("Windows error {code}"),
+    );
+    cleanup_open_error(error).with_message(format!("{phase}: {detail}"))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn updater_cleanup_preserves_windows_failure_details() {
+    for (os_code, expected) in [(32, ErrorCode::Busy), (5, ErrorCode::NotAllowed)] {
+        let error = update_cleanup_error("open", std::io::Error::from_raw_os_error(os_code));
+        assert_eq!(error.code, expected);
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("open: Windows error {os_code}"))
+        );
+    }
+    let error =
+        update_cleanup_error("open", std::io::Error::other("NtCreateFile status 0xc0000022"));
+    assert_eq!(error.code, ErrorCode::NotAllowed);
+    assert!(error.to_string().ends_with("open: NtCreateFile status 0xc0000022"));
 }
 
 /// Existing directory identity with every ancestor pinned and no links followed.
