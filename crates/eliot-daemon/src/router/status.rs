@@ -1014,3 +1014,77 @@ fn owner_inbox_projects_only_live_task_stall_envelopes() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn first_start_index_preserves_runtime_history() {
+    use eliot_store::{ProjectRegistrationInput, Store};
+    use rusqlite::{Connection, params};
+
+    crate::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-start-index-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut store = Store::open(&path).unwrap();
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &ProjectRegistrationInput {
+        id: "fixture-project".into(),
+        checkout: checkout.clone(),
+        repo_common_dir: checkout,
+        git: None,
+        profiles: vec![],
+        actions: vec![],
+    }, 10).unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    // Recreate the previous schema on this isolated copy; 227 only adds the index.
+    db.execute_batch("BEGIN; DROP INDEX task_runtime_intents_first_start;
+        DELETE FROM schema_migrations WHERE version=227; COMMIT;").unwrap();
+    let task = ulid::Ulid::generate().to_string();
+    let attempt = ulid::Ulid::generate().to_string();
+    db.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+        project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+        counters,created_at,updated_at,current_attempt_id)
+        VALUES (?1,2,1,'done','fixture','[]','change','direct',0,'[]',
+            'fixture-project',?1,1,0,0,'{}',10,10,?2)", params![task, attempt]).unwrap();
+    db.execute("INSERT INTO export_pending(task_id,rev,parent_rev,definition)
+        VALUES (?1,1,NULL,'{}'),(?1,2,1,'{}')", [&task]).unwrap();
+    db.execute("INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+        budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+        VALUES (?1,1,?2,2,'executor',1,'stopped','spent','observed',10,'{}',10,10)",
+        params![task, attempt]).unwrap();
+    for (op, rev, at, kind) in [
+        ("a-later-rev", 2, 10, "start"),
+        ("z-later-id", 1, 10, "start"),
+        ("b-first", 1, 10, "start"),
+        ("a-later-time", 1, 11, "start"),
+        ("a-earlier-stop", 1, 9, "stop"),
+    ] {
+        db.execute("INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
+            state,scope_json,created_at,updated_at)
+            VALUES (?1,?2,?3,1,?4,?5,'applied','{}',?6,?6)",
+            params![op, task, rev, attempt, kind, at]).unwrap();
+    }
+    let lookup = "SELECT op_id FROM task_runtime_intents WHERE task_id=?1 AND gen=1
+        AND attempt_id=?2 AND kind='start' ORDER BY created_at,rev,op_id LIMIT 1";
+    let first = |db: &Connection| {
+        db.query_row(lookup, params![task, attempt], |row| row.get::<_, String>(0)).unwrap()
+    };
+    assert_eq!(first(&db), "b-first");
+    drop(db);
+    drop(Store::open(&path).unwrap());
+
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(first(&db), "b-first");
+    let version: i64 = db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 227);
+    {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {lookup}")).unwrap();
+        let plan = stmt.query_map(params![task, attempt], |r| r.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(plan.iter().any(|line| line.contains("task_runtime_intents_first_start")), "{plan:?}");
+        assert!(!plan.iter().any(|line| line.contains("USE TEMP B-TREE")), "{plan:?}");
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
