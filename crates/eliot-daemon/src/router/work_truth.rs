@@ -133,6 +133,14 @@ impl Router {
     /// Return whether the current pass is waiting for the journal to be acknowledged.
     async fn drain_task_exports(&self, after: &mut String, retry_blocked: bool) -> Result<bool> {
         loop {
+            let store = &self.inner.store;
+            if !store.last_write_faulted()
+                && store
+                    .read(|snapshot| snapshot.task_exports_exhausted(after, retry_blocked))
+                    .is_ok_and(|exhausted| exhausted)
+            {
+                break;
+            }
             let selection = self
                 .inner
                 .store
