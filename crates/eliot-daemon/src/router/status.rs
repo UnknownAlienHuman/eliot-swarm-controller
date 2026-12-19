@@ -684,7 +684,7 @@ fn owner_inbox_keeps_other_tasks_during_routing_publication() {
         AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES, SettingsSection,
         TaskGateDecisionRequest, WorkflowDefinition,
     };
-    use eliot_store::{OwnerInboxPage, ProjectRegistrationInput, SettingsRouteUpdate, Store};
+    use eliot_store::{OwnerInboxPage, ProjectRegistrationInput, ProjectionReaders, SettingsRouteUpdate, Store};
     use rusqlite::{Connection, params};
     use serde_json::json;
 
@@ -774,18 +774,22 @@ fn owner_inbox_keeps_other_tasks_during_routing_publication() {
             ).unwrap();
         }
     }
-    let read = |store: &Store| {
-        store.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
-            after: None,
-            aged_only: false,
-            limit: 20,
-        })).unwrap().items
+    let readers = ProjectionReaders::new(path);
+    readers.bind_task_routing(&store, Ok(Default::default())).unwrap();
+    let read = || {
+        readers.read_with_task_routing(|snapshot| {
+            snapshot.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
+                after: None,
+                aged_only: false,
+                limit: 20,
+            }))
+        }).unwrap().items
     };
-    let before = read(&store);
+    let before = read();
     let revision = store.prepare_settings_history(
         None, &"a".repeat(64), &[SettingsSection::Routing], "owner", at, None,
     ).unwrap();
-    let during = read(&store);
+    let during = read();
     let select = |items: Vec<eliot_core::api::OwnerInboxItem>, task: &str| {
         items.into_iter().find(|item| item.subject == format!("task:{task}")).unwrap()
     };
@@ -805,6 +809,7 @@ fn owner_inbox_keeps_other_tasks_during_routing_publication() {
     assert_eq!(error.code, eliot_core::ErrorCode::Conflict, "{error:?}");
     assert_eq!(error.failure_where.as_deref(), Some("settings.task_routing.input"));
     assert!(revision > 0);
+    drop(readers);
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
