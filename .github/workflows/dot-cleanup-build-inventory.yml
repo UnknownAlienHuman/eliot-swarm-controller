@@ -1,0 +1,23 @@
+name: Cleanup inventory batch
+on:
+  push:
+    branches: [stage/cleanup-known-build-inventory]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and run CLI
+        run: |
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/debug/swarm.exe --version
+      - name: Exact artifact inventory custody
+        run: cargo test --locked -p eliot-store --lib automatic_inventory_skip_requires_same_registered_custody
+      - name: Daemon regressions
+        run: cargo test --locked -p eliot-daemon --lib
