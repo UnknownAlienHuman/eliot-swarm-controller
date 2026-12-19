@@ -758,7 +758,7 @@ fn task_stall_thread(subject: &str) -> bool {
 }
 
 fn active_task_stall_owner(db: &Connection, subject: &str) -> eliot_core::Result<Option<String>> {
-    let (sql, key) = if let Some((runtime, turn)) = subject
+    let (sql, key) = if let Some((runtime, _)) = subject
         .strip_prefix("turn-stall:task:")
         .and_then(|rest| rest.split_once(':'))
         .filter(|(runtime, turn)| !runtime.is_empty() && !turn.is_empty())
