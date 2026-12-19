@@ -949,8 +949,11 @@ fn owner_inbox_projects_only_live_task_stall_envelopes() {
              ?2,?1,1,0,0,'{}',?3,?3,?4)",
         params![task, project, at, attempt],
     ).unwrap();
-    db.execute("INSERT INTO export_pending(task_id,rev,definition) VALUES (?1,2,'{}')",
-        [&task]).unwrap();
+    db.execute(
+        "INSERT INTO export_pending(task_id,rev,parent_rev,definition)
+         VALUES (?1,1,NULL,'{}'),(?1,2,1,'{}')",
+        [&task],
+    ).unwrap();
     db.execute(
         "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
