@@ -495,7 +495,6 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "reqwest",
- "rusqlite",
  "schemars",
  "serde",
  "serde_ignored",
