@@ -2604,7 +2604,9 @@ impl DiskUsageView {
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonHealthSummary {
-    pub goals_without_progress: usize,
+    /// Distinct Tasks with visible native-turn or CheckRun stall evidence.
+    #[serde(rename = "goals_without_progress")]
+    pub tasks_without_progress: usize,
     /// Kept on the wire for clients whose status decoder requires this field.
     #[serde(default)]
     pub active_repeat_windows: usize,

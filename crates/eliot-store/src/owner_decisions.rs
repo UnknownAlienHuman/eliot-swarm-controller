@@ -101,7 +101,7 @@ pub struct OwnerProjection {
     pub waiting_over_24h: usize,
     pub liveness: SwarmLiveness,
     pub command_without_dispatcher: CommandWithoutDispatcherStatus,
-    pub goals_without_progress: usize,
+    pub tasks_without_progress: usize,
 }
 
 pub struct OwnerInboxPage {
@@ -124,7 +124,7 @@ struct OwnerProjectionSink<'s, 'c> {
     unreportable_reasons: HashMap<String, usize>,
     command_without_dispatcher_count: usize,
     oldest_command_without_dispatcher: Option<(i64, String)>,
-    goals_without_progress: usize,
+    stalled_tasks: HashSet<String>,
 }
 
 impl OwnerProjectionSink<'_, '_> {
@@ -199,6 +199,16 @@ fn is_snoozed(item: &OwnerInboxItem, snoozed: &HashSet<(OwnerInboxKind, &str, &s
 
 impl OwnerInboxItemSink for OwnerProjectionSink<'_, '_> {
     fn push(&mut self, item: OwnerInboxItem) {
+        self.record(item, None);
+    }
+
+    fn push_task_stall(&mut self, item: OwnerInboxItem, task_id: String) {
+        self.record(item, Some(task_id));
+    }
+}
+
+impl OwnerProjectionSink<'_, '_> {
+    fn record(&mut self, item: OwnerInboxItem, stalled_task: Option<String>) {
         if !is_reportable(&item, self.now, self.confirmed) {
             self.unreportable_stuck += 1;
             *self.unreportable_reasons.entry(item.reason).or_default() += 1;
@@ -225,8 +235,8 @@ impl OwnerInboxItemSink for OwnerProjectionSink<'_, '_> {
             return;
         }
         count_inbox_item(&mut self.owner_inbox, &mut self.counted_groups, &item);
-        if item.kind == OwnerInboxKind::Stuck && item.subject.starts_with("goal:") {
-            self.goals_without_progress += 1;
+        if let Some(task_id) = stalled_task {
+            self.stalled_tasks.insert(task_id);
         }
         self.collect_page_item(item);
     }
@@ -392,7 +402,7 @@ impl Store {
             unreportable_reasons: HashMap::new(),
             command_without_dispatcher_count: 0,
             oldest_command_without_dispatcher: None,
-            goals_without_progress: 0,
+            stalled_tasks: HashSet::new(),
         };
         let mut liveness = super::owner_inbox::project_into(connection, now, &mut sink)?;
         for item in std::mem::take(&mut sink.page_groups).into_values() {
@@ -427,7 +437,7 @@ impl Store {
             waiting_over_24h: sink.waiting_over_24h,
             liveness,
             command_without_dispatcher,
-            goals_without_progress: sink.goals_without_progress,
+            tasks_without_progress: sink.stalled_tasks.len(),
         })
     }
 

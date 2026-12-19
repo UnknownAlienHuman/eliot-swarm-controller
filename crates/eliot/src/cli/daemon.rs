@@ -713,8 +713,8 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     );
     if let Some(health) = &response.health {
         outln!(
-            "Health: {} Goals without progress",
-            health.goals_without_progress
+            "Health: {} Tasks without progress",
+            health.tasks_without_progress
         );
     }
     match response.command_without_dispatcher.as_ref() {
