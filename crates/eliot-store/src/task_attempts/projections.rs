@@ -108,6 +108,15 @@ pub(crate) fn owner_inbox_task_waits(
                          THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
                      ))
           )
+          -- A parked start is already shown by its durable, unscheduled
+          -- custody item. Its stored retry timestamp is not an active timer.
+          AND NOT (ri.kind='start'
+            AND CASE WHEN json_valid(ri.reason)
+                THEN json_extract(ri.reason,'$.wait.owner_wait') IS 1 ELSE 0 END
+            AND json_extract(t.counters,'$.waits.task-custody:' || ri.attempt_id || '.value.reason')
+                IS 'task_custody_unproven'
+            AND json_extract(t.counters,'$.waits.task-custody:' || ri.attempt_id || '.value.next_at_ms')
+                IS NULL)
           ORDER BY ri.kind='stop' DESC,ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
           AND (i.op_id IS NOT NULL OR cloud_orphan.op_id IS NOT NULL OR t.status='held'
