@@ -1014,3 +1014,200 @@ fn owner_inbox_projects_only_live_task_stall_envelopes() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn task_cleanup_query_cost_diagnostic() {
+    use rusqlite::{Connection, params};
+    crate::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-cleanup-plan-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut store = eliot_store::Store::open(&path).unwrap();
+    let project = "fixture-project";
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &eliot_store::ProjectRegistrationInput {
+        id: project.into(), checkout: checkout.clone(), repo_common_dir: checkout,
+        git: None, profiles: vec![], actions: vec![],
+    }, 10).unwrap();
+    drop(store);
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    let seed = |db: &mut Connection, count: usize| {
+        let tx = db.transaction().unwrap();
+        for i in 0..count {
+            let task = ulid::Ulid::generate().to_string();
+            let attempt = ulid::Ulid::generate().to_string();
+            let op = ulid::Ulid::generate().to_string();
+            let workspace = format!("task:{attempt}");
+            let phase = if i % 10 == 0 {"ready"} else {"removed"};
+            tx.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                counters,created_at,updated_at,current_attempt_id)
+                VALUES (?1,1,1,?2,'fixture','[]','change','direct',0,'[]',
+                ?3,?1,1,0,0,'{}',10,10,?4)",
+                params![task, if i == 0 && count == 1 {"done"} else {"cancelled"}, project, attempt]).unwrap();
+            tx.execute("INSERT INTO export_pending(task_id,rev,parent_rev,definition)
+                VALUES (?1,1,NULL,'{}')", [&task]).unwrap();
+            tx.execute("INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                VALUES (?1,1,?2,1,'executor',1,'stopped','spent','observed',10,'{}',10,10)",
+                params![task, attempt]).unwrap();
+            tx.execute("INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+                requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+                VALUES (?1,1,?2,'fixture-repo','fixture-repo',?3,'fixture-base',?1,'[]',?4,10)",
+                params![workspace, project, attempt, phase]).unwrap();
+            tx.execute("INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+                workspace_id,updated_at) VALUES (?1,1,?2,?2,?3,10)",
+                params![task, attempt, workspace]).unwrap();
+            tx.execute("INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
+                state,scope_json,created_at,updated_at)
+                VALUES (?1,?2,1,1,?3,'start','applied',json_object('op_id',?1),10,10)",
+                params![op, task, attempt]).unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    seed(&mut db, 1);
+    let key: String = db.query_row("SELECT id FROM tasks WHERE status='done'", [], |r|r.get(0)).unwrap();
+    // Literal expansion of TASK_WORKSPACE_CLEANUPS at the base SHA. Stage only.
+    let cleanup = r###"
+    SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
+           CASE WHEN j.id IS NULL THEN c.updated_at
+                WHEN j.state='planned' AND (
+                    j.outcome IS NULL
+                    OR (j.outcome='gate' AND (c.gen<t.gen OR
+                        json_extract(j.admissions,'$.effect')='remove_worktree'))
+                    OR (j.outcome='update_acceptance' AND ((t.status IN ('done','cancelled') OR
+            (c.gen<t.gen AND (a.role<>'executor' OR EXISTS (
+                SELECT 1 FROM task_attempts newer
+                JOIN task_attempt_custody nc USING(task_id,gen,attempt_id)
+                JOIN workspaces nw ON nw.id=nc.workspace_id
+                WHERE newer.task_id=c.task_id AND newer.gen>c.gen AND newer.gen<=t.gen
+                  AND newer.role='executor' AND nw.phase='ready'
+                  AND nw.agent IS NULL AND nw.target_generation=newer.gen))))
+          AND NOT EXISTS (SELECT 1 FROM integration_steps pending
+            WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.kind<>'cleanup'
+              AND pending.state IN ('planned','sending','unknown'))
+          AND NOT EXISTS (SELECT 1 FROM check_runs r
+            WHERE r.task_id=c.task_id AND r.gen=c.gen AND r.attempt_id=c.attempt_id
+              AND r.status IN ('queued','running'))
+          AND NOT EXISTS (SELECT 1 FROM task_analysis_subjects s
+            WHERE s.task_id=c.task_id AND s.closed_at IS NULL
+              AND c.attempt_id IN (s.executor_attempt_id,s.analyst_attempt_id))))
+                ) THEN j.updated_at
+                WHEN j.state='planned' AND j.outcome='agent_not_quiescent'
+                     AND c.updated_at>j.updated_at THEN c.updated_at
+                ELSE j.updated_at+30000 END AS deadline
+    FROM task_custody_with_workspace c
+    JOIN tasks t ON t.id=c.task_id
+    JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
+    JOIN task_runtime_intents i ON i.op_id=(
+        SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
+          AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
+    LEFT JOIN integration_steps j ON j.id=(
+        SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
+          AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
+          AND NOT (s.state='cancelled' AND s.outcome IS 'restart_clean_authority_invalid')
+          AND json_extract(s.admissions,'$.effect') IS NOT 'remove_remote_branch'
+        ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
+    WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+      AND (((t.status IN ('done','cancelled') OR
+            (c.gen<t.gen AND (a.role<>'executor' OR EXISTS (
+                SELECT 1 FROM task_attempts newer
+                JOIN task_attempt_custody nc USING(task_id,gen,attempt_id)
+                JOIN workspaces nw ON nw.id=nc.workspace_id
+                WHERE newer.task_id=c.task_id AND newer.gen>c.gen AND newer.gen<=t.gen
+                  AND newer.role='executor' AND nw.phase='ready'
+                  AND nw.agent IS NULL AND nw.target_generation=newer.gen))))
+          AND NOT EXISTS (SELECT 1 FROM integration_steps pending
+            WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.kind<>'cleanup'
+              AND pending.state IN ('planned','sending','unknown'))
+          AND NOT EXISTS (SELECT 1 FROM check_runs r
+            WHERE r.task_id=c.task_id AND r.gen=c.gen AND r.attempt_id=c.attempt_id
+              AND r.status IN ('queued','running'))
+          AND NOT EXISTS (SELECT 1 FROM task_analysis_subjects s
+            WHERE s.task_id=c.task_id AND s.closed_at IS NULL
+              AND c.attempt_id IN (s.executor_attempt_id,s.analyst_attempt_id))) OR EXISTS (
+        SELECT 1 FROM integration_steps retained
+        WHERE retained.id=j.id AND retained.kind='cleanup'
+          AND retained.state IN ('planned','sending','unknown','failed')
+          AND json_extract(retained.admissions,'$.restart_clean_release') IS NOT NULL
+      ) OR EXISTS (
+        SELECT 1 FROM task_attempts successor
+        JOIN task_runtime_intents next_start ON next_start.task_id=successor.task_id
+          AND next_start.gen=successor.gen AND next_start.attempt_id=successor.attempt_id
+          AND next_start.kind='start' AND next_start.state='planned' AND next_start.rev=t.rev
+        JOIN task_custody_with_workspace successor_c ON successor_c.task_id=successor.task_id
+          AND successor_c.gen=successor.gen AND successor_c.attempt_id=successor.attempt_id
+        JOIN task_admissions launch ON launch.id=t.id AND launch.task_id=t.id
+          AND launch.method='task.create_from_bound_launch'
+        WHERE successor.task_id=t.id AND successor.gen=t.gen
+          AND successor.attempt_id=t.current_attempt_id AND successor.role='executor'
+          AND successor.status='starting' AND successor.authorized_rev=t.rev
+          AND successor_c.workspace_json IS NULL
+          AND t.status IN ('claimed','running')
+          AND c.gen<successor.gen AND c.workspace_ready=1 AND c.workspace_state='ready'
+          AND json_extract(launch.receipt,'$.binding.branch') IS NOT NULL
+          AND json_extract(launch.receipt,'$.binding.base_oid') IS NOT NULL
+          AND json_extract(c.workspace_json,'$.requested_branch')=
+              json_extract(launch.receipt,'$.binding.branch')
+          AND json_extract(c.workspace_json,'$.base_oid')=
+              json_extract(launch.receipt,'$.binding.base_oid')
+          AND (a.status IN ('stopped','parked') OR
+               (a.status='lost' AND a.native_work='confirmed_absent'
+                AND json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'))
+          AND c.stop_proof_json IS NOT NULL
+          AND ((json_extract(c.stop_proof_json,'$.kind')='process_exited'
+                AND json_extract(c.stop_proof_json,'$.identity.host_boot_id')=json_extract(c.process_identity_json,'$.host_boot_id')
+                AND json_extract(c.stop_proof_json,'$.identity.pid')=json_extract(c.process_identity_json,'$.pid')
+                AND json_extract(c.stop_proof_json,'$.identity.start_time')=json_extract(c.process_identity_json,'$.start_time'))
+            OR (json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'
+                AND c.process_identity_json IS NULL))
+          AND EXISTS (SELECT 1 FROM task_analysis_subjects s
+            WHERE s.task_id=t.id AND s.gen>=c.gen AND s.gen<successor.gen
+              AND s.executor_attempt_id=c.attempt_id
+              AND s.closed_at IS NOT NULL
+              AND json_extract(s.verdict,'$.request.verdict')='restart_clean'
+              AND (json_extract(s.verdict,'$.restart_clean_applied')=1 OR EXISTS (
+                SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+                  AND json_extract(e.data,'$.scope.task')=s.task_id
+                  AND json_extract(e.data,'$.scope.gen')=s.gen
+                  AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+                  AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+                  AND json_extract(e.data,'$.status')='ready')))
+          AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+            WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
+              AND pending.kind IN ('start','stop','readback','revision_changed')
+              AND pending.state IN ('planned','sending','unknown'))
+      ))
+      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))"###;
+    let measure = |db: &Connection, label, sql: &str, bindings: &[&dyn rusqlite::ToSql]| {
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let plan = plan.query_map(bindings, |row|row.get::<_,String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map(bindings, |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        println!("{label}: vm_steps={} rows={} plan={plan:?}",
+            stmt.get_status(rusqlite::StatementStatus::VmStep), rows.len());
+        rows
+    };
+    for history in [0, 2000] {
+        if history != 0 { seed(&mut db, history); }
+        let outer = format!("SELECT task_id,deadline FROM ({cleanup}) WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json");
+        let filtered = cleanup.replacen("WHERE c.workspace_json IS NOT NULL",
+            "WHERE t.id=?1 AND c.workspace_json IS NOT NULL", 1);
+        assert_ne!(filtered, cleanup);
+        let explicit = format!("SELECT task_id,deadline FROM ({filtered}) WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json");
+        println!("history={history}");
+        let old = measure(&db, "scoped as shipped", &outer, &[&key,&20_i64]);
+        let new = measure(&db, "scoped explicit predicate", &explicit, &[&key,&20_i64]);
+        assert_eq!(old, vec![(key.clone(),10)]);
+        assert_eq!(new, old);
+        let global = format!("SELECT task_id, MIN(deadline) FROM ({cleanup}) GROUP BY task_id");
+        let expected = 1 + history / 10;
+        assert_eq!(measure(&db, "global cleanup branch only", &global, &[]).len(), expected);
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
