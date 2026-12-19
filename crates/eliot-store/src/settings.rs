@@ -142,6 +142,8 @@ pub(crate) fn prepare_routing_reader(conn: &Connection, path: &std::path::Path) 
     input.bind(conn)
 }
 
+pub(crate) const TASK_ROUTING_INPUT: &str = "settings.task_routing.input";
+
 pub(crate) fn task_profiles_on(
     conn: &Connection,
     role: &str,
@@ -159,12 +161,14 @@ pub(crate) fn task_profiles_on(
             ErrorCode::Conflict,
             "Task routing settings changed during admission",
         )
+        .with_where(TASK_ROUTING_INPUT)
     })?;
     serde_json::from_str(&profiles).map_err(|_| {
         Error::new(
             ErrorCode::ProfileError,
             "Task routing settings are unavailable",
         )
+        .with_where(TASK_ROUTING_INPUT)
     })
 }
 
