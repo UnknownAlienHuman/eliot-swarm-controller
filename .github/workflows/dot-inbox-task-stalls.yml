@@ -1,0 +1,16 @@
+name: Task stall Inbox batch
+on:
+  push:
+    branches: [stage/inbox-native-task-stalls-lineage]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Inbox and daemon regressions
+        run: cargo test --locked -p eliot-daemon --lib
