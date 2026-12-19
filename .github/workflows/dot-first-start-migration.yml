@@ -1,0 +1,20 @@
+name: Task Runtime first Start index migration
+on:
+  push:
+    branches: [stage/task-first-start-migration]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build CLI
+        run: cargo build --locked -p eliot --bin swarm
+      - name: Check CLI
+        run: target/debug/swarm.exe --version
+      - name: Run daemon library tests including historical migration
+        run: cargo test --locked -p eliot-daemon --lib
