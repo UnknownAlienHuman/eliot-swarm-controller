@@ -2298,3 +2298,62 @@ pub(crate) fn refresh_turn_power(active: bool, seen: u64) -> Result<()> {
     }
     Ok(())
 }
+
+
+/// A scheduled child may delegate watchdog restart only to its live, exact
+/// launch owner. The inherited identity alone is not sufficient.
+pub(crate) fn scheduled_supervisor_owns(root: &Path) -> bool {
+    let Some(identity) = std::env::var_os("ELIOT_WINDOWS_SCHEDULED_SUPERVISOR") else {
+        return false;
+    };
+    verify_scheduled_supervisor(root, &identity).is_some()
+}
+
+fn verify_scheduled_supervisor(root: &Path, identity: &std::ffi::OsStr) -> Option<()> {
+    use eliot_client::platform::windows::{filetime_ticks, observed_process_state, open_observed_process};
+
+    let (pid, birth) = identity.to_str()?.split_once(':')?;
+    let pid: u32 = pid.parse().ok()?;
+    let birth: u64 = birth.parse().ok()?;
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle for this process.
+    let current = unsafe { GetCurrentProcess() };
+    if process_parent_pid(current)? != pid {
+        return None;
+    }
+    let (parent, created, _, _) = open_observed_process(pid).ok()?;
+    if filetime_ticks(created) != birth {
+        return None;
+    }
+    let parent_image = process_image_path(parent.raw())?;
+    let child_image = process_image_path(current)?;
+    let (argv, _) = query_argv_and_parent(parent.raw())?;
+    if std::fs::canonicalize(parent_image).ok()? != std::fs::canonicalize(child_image).ok()?
+        || !scheduled_supervisor_matches_root(&argv, root)
+        || observed_process_state(&parent).ok()? != eliot_core::ProcessState::Running
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn scheduled_supervisor_matches_root(argv: &[String], root: &Path) -> bool {
+    let [_, data_dir, parent_root, daemon, action] = argv else { return false };
+    data_dir == "--data-dir" && daemon == "daemon" && action == "run-scheduled-daemon"
+        && std::fs::canonicalize(parent_root).ok().as_deref() == Some(root)
+}
+
+#[cfg(test)]
+#[test]
+fn scheduled_watchdog_owner_rejects_wrong_action_root_and_identity() {
+    let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let words = |data: &Path, action: &str| {
+        ["swarm.exe".into(), "--data-dir".into(), data.to_string_lossy().into_owned(),
+         "daemon".into(), action.into()]
+    };
+    assert!(scheduled_supervisor_matches_root(&words(&root, "run-scheduled-daemon"), &root));
+    assert!(!scheduled_supervisor_matches_root(&words(&root, "--foreground"), &root));
+    assert!(!scheduled_supervisor_matches_root(&words(&root, "run-scheduled-daemon"), &root.join("different-root")));
+    assert!(verify_scheduled_supervisor(&root, std::ffi::OsStr::new("bad-marker")).is_none());
+    let self_marker = format!("{}:1", std::process::id());
+    assert!(verify_scheduled_supervisor(&root, std::ffi::OsStr::new(&self_marker)).is_none());
+}

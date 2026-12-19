@@ -557,6 +557,11 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
 }
 
 fn restart_after_stall(root: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if crate::platform::windows::scheduled_supervisor_owns(root) {
+        // WRITER_STALL is already durable; exit lets our existing parent restart us.
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
         || std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string())

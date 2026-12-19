@@ -43,6 +43,14 @@ pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, 
         ));
     }
 
+    let pid = std::process::id();
+    let supervisor_identity = eliot_client::platform::windows::open_observed_process(pid)
+        .ok()
+        .map(|(_, created, _, _)| {
+            let birth = eliot_client::platform::windows::filetime_ticks(created);
+            format!("{pid}:{birth}")
+        });
+
     let owner_stop_before = owner_stop_stamp(&root)?;
     let mut budget = DaemonRestartBudget::default();
     loop {
@@ -62,6 +70,12 @@ pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, 
         // Task Scheduler can place this supervisor in a Job. The daemon's
         // pre-Store membership check refuses a child that cannot break away.
         command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+        const SUPERVISOR_IDENTITY: &str = "ELIOT_WINDOWS_SCHEDULED_SUPERVISOR";
+        if let Some(identity) = &supervisor_identity {
+            command.env(SUPERVISOR_IDENTITY, identity);
+        } else {
+            command.env_remove(SUPERVISOR_IDENTITY);
+        }
         let child = command
             .arg("--data-dir")
             .arg(&root)
