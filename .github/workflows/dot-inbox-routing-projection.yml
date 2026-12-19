@@ -1,0 +1,23 @@
+name: Inbox routing projection acceptance
+on:
+  push:
+    branches: [stage/inbox-routing-projection]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and run CLI
+        run: |
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/debug/swarm.exe --version
+      - name: Test routing classification
+        run: cargo test --locked -p eliot-store --lib task_routing_input_marks_unavailable_snapshot_but_not_sql_failure
+      - name: Test migrated Inbox and daemon regressions
+        run: cargo test --locked -p eliot-daemon --lib
