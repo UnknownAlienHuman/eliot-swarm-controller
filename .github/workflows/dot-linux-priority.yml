@@ -1,0 +1,119 @@
+name: Linux daemon priority acceptance
+on:
+  push:
+    branches: [stage/linux-priority-ordinary-cli]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build CLI
+        run: cargo build --locked -p eliot --bin swarm
+      - name: Verify ordinary CLI does not call setpriority
+        run: |
+          command -v strace || sudo apt-get install -y strace
+          trace=$(mktemp)
+          trap 'rm -f "$trace"' EXIT
+          strace -f -e trace=setpriority -qq -o "$trace" target/debug/swarm --version
+          if grep -q 'setpriority(' "$trace"; then cat "$trace"; exit 1; fi
+          echo "ordinary --version did not change niceness"
+      - name: Check foreground priority
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, signal, subprocess, tempfile, time
+          binary = pathlib.Path('target/debug/swarm').resolve()
+          subprocess.run([binary, '--version'], check=True)
+          baseline = os.getpriority(os.PRIO_PROCESS, 0)
+          assert baseline < 10, baseline
+
+          def children(pid):
+              found = set()
+              for thread in (pathlib.Path('/proc') / str(pid) / 'task').glob('*'):
+                  try:
+                      found.update(map(int, (thread / 'children').read_text().split()))
+                  except FileNotFoundError:
+                      pass
+              return found
+
+          def check(name, arguments, expected, inherited=None, supervisor=False):
+              with tempfile.TemporaryDirectory(prefix='swarm-nice-') as directory:
+                  root = pathlib.Path(directory)
+                  env = {key: value for key, value in os.environ.items()
+                         if key in ('PATH', 'LANG', 'LC_ALL')}
+                  env.update(HOME=directory, XDG_CONFIG_HOME=str(root / 'config'),
+                             XDG_DATA_HOME=str(root / 'data'),
+                             XDG_RUNTIME_DIR=directory)
+                  cmd = [binary, '--data-dir', root / 'instance', 'daemon', *arguments]
+                  if inherited is not None:
+                      cmd = ['nice', '-n', str(inherited - baseline), *cmd]
+                  with (root / 'log').open('w') as log:
+                      proc = subprocess.Popen(cmd, env=env, start_new_session=True,
+                                              stdout=log, stderr=subprocess.STDOUT)
+                      try:
+                          deadline = time.monotonic() + 25
+                          while time.monotonic() < deadline and proc.poll() is None:
+                              leader = os.getpriority(os.PRIO_PROCESS, proc.pid)
+                              workers = []
+                              if supervisor:
+                                  for pid in children(proc.pid):
+                                      try:
+                                          raw = (pathlib.Path('/proc') / str(pid) / 'cmdline').read_bytes()
+                                          if b'--foreground' in raw.split(bytes([0])):
+                                              workers.append(os.getpriority(os.PRIO_PROCESS, pid))
+                                      except (FileNotFoundError, ProcessLookupError):
+                                          continue
+                              if (leader == expected and
+                                  ((supervisor and workers == [expected]) or
+                                   (not supervisor and (root / 'instance' / 'eliot.db').is_file()))):
+                                  print(name, 'leader nice', leader, 'daemon child nice', workers)
+                                  return
+                              time.sleep(0.1)
+                          raise AssertionError((name, proc.poll(), (root / 'log').read_text()[-4000:]))
+                      finally:
+                          try:
+                              os.killpg(proc.pid, signal.SIGTERM)
+                          except ProcessLookupError:
+                              pass
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              os.killpg(proc.pid, signal.SIGKILL)
+                              proc.wait()
+          check('foreground', ['--foreground'], 10)
+          check('already-niced foreground', ['--foreground'], 15, inherited=15)
+          PY
+      - name: Check supervisor inside its normal container PID namespace
+        shell: bash
+        run: |
+          image=ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+          docker pull "$image"
+          cid=$(docker run -d --init --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --mount "type=bind,source=$(realpath target/debug/swarm),target=/usr/local/bin/swarm,readonly" \
+            -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp/config -e XDG_DATA_HOME=/tmp/data \
+            "$image" /bin/sh -ec 'umask 077; mkdir /tmp/instance; exec /usr/local/bin/swarm --data-dir /tmp/instance daemon --container-supervisor')
+          trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 150); do
+            top=$(docker top "$cid" -eo pid,ppid,ni,args)
+            if awk '
+              $4=="/usr/local/bin/swarm" && / --container-supervisor$/ {parent=$1; pn=$3}
+              $4=="/usr/local/bin/swarm" && / --foreground( |$)/ {child_parent=$2; cn=$3}
+              END { if (parent!="" && child_parent==parent) {
+                print "container supervisor nice",pn,"foreground child nice",cn
+                if (pn==10 && cn==10) exit 0; exit 2
+              }; exit 1 }
+            ' <<<"$top"; then
+              exit 0
+            else
+              if [ "$?" = 2 ]; then printf '%s\n' "$top"; exit 1; fi
+            fi
+            sleep 0.2
+          done
+          printf '%s\n' "$top"
+          exit 1
