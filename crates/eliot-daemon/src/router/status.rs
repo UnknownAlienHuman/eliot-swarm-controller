@@ -680,7 +680,10 @@ fn retention_view_of(
 #[cfg(test)]
 #[test]
 fn owner_inbox_keeps_other_tasks_during_routing_publication() {
-    use eliot_core::api::{RoutesDefinition, SettingsSection, TaskGateDecisionRequest, WorkflowDefinition};
+    use eliot_core::api::{
+        AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES, SettingsSection,
+        TaskGateDecisionRequest, WorkflowDefinition,
+    };
     use eliot_store::{OwnerInboxPage, ProjectRegistrationInput, SettingsRouteUpdate, Store};
     use rusqlite::{Connection, params};
     use serde_json::json;
@@ -694,12 +697,31 @@ fn owner_inbox_keeps_other_tasks_during_routing_publication() {
     let mut store = Store::open(&path).unwrap();
     let mut workflow = WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
-    store.bootstrap_definitions(
-        Some(&workflow),
-        Some(SettingsRouteUpdate { expected_rev: 0, definition: RoutesDefinition::default() }),
-        false,
-        None,
-    ).unwrap();
+    let harness = SUPPORTED_HARNESSES[0];
+    let routes = RoutesDefinition {
+        account: [("fixture".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+        route: vec![RouteDefinition {
+            id: "fixture".into(),
+            harness: harness.into(),
+            model: "fixture".into(),
+            family: "fixture".into(),
+            account: "fixture".into(),
+            priority: 0,
+            fallback: vec![],
+            price: json!("unknown"),
+            verified_version: "1".into(),
+            legacy_profile: None,
+        }],
+        ..RoutesDefinition::default()
+    };
+    store
+        .bootstrap_definitions(
+            Some(&workflow),
+            Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
+            false,
+            None,
+        )
+        .unwrap();
     let project = "fixture-project";
     let checkout = root.to_string_lossy().into_owned();
     store.upsert_project_registration("owner", &ProjectRegistrationInput {
@@ -718,13 +740,13 @@ fn owner_inbox_keeps_other_tasks_during_routing_publication() {
         "id": gate_id, "task_id": affected, "rev": 1, "gen": 0,
         "workflow_rev": 1, "policy_rev": 0, "state": "open",
         "subject": {"kind":"claim","route_binding":{
-            "route_id":"fixture","routes_rev":1,"harness":"fixture","verified_version":"1",
+            "route_id":"fixture","routes_rev":1,"harness":harness,"verified_version":"1",
             "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
             "process_profile_rev":"fixture"
         }},
         "basis":"fixture",
         "qualification":{"version":"1","target":{
-            "route_id":"fixture","harness":"fixture","model":"fixture","account_id":"fixture",
+            "route_id":"fixture","harness":harness,"model":"fixture","account_id":"fixture",
             "process_profile_id":"fixture","process_profile_rev":"fixture",
             "credential_selector":null,"executable":null
         }},
