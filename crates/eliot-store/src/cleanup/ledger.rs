@@ -1074,23 +1074,26 @@ fn git_resource_wakes_on(
     limit: i64,
 ) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
     const DUE: &str = "COALESCE(json_extract(a.body,'$.due_at'),0)";
-    let mut stmt = db!(connection.prepare_cached(&format!(
-        "SELECT a.id,{GIT_COMMON_SQL},{DUE},MIN({DUE}) OVER (),{DUE}<=?1 AS due
-           {RELEASED_GIT}
-            AND json_extract(a.body,'$.parked') IS NULL
-            AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
-          ORDER BY due DESC,json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
+    let mut deadline = db!(connection.prepare_cached(&format!(
+        "SELECT MIN({DUE}) {RELEASED_GIT}
+           AND json_extract(a.body,'$.parked') IS NULL
+           AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?1))"
     )));
-    let mut rows = db!(stmt.query(params![now, exclude, limit.max(1)]));
-    let mut next = None;
+    let next: Option<i64> = db!(deadline.query_row([exclude], |row| row.get(0)));
+    // A future deadline has no head to dispatch. Do not sort or spool
+    // the future inventory into a window just to find that deadline.
+    if limit <= 0 || next.is_none_or(|at| at > now) {
+        return Ok((Vec::new(), next));
+    }
+    let mut stmt = db!(connection.prepare_cached(&format!(
+        "SELECT a.id,{GIT_COMMON_SQL},{DUE} {RELEASED_GIT}
+           AND {DUE}<=?1 AND json_extract(a.body,'$.parked') IS NULL
+           AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
+         ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
+    )));
+    let mut rows = db!(stmt.query(params![now, exclude, limit]));
     let mut heads = Vec::new();
     while let Some(row) = db!(rows.next()) {
-        if next.is_none() {
-            next = db!(row.get(3));
-        }
-        if !db!(row.get::<_, bool>(4)) || limit <= 0 {
-            break;
-        }
         heads.push(DueGitResourceHead {
             id: db!(row.get(0)),
             common: db!(row.get(1)),
@@ -1103,47 +1106,68 @@ fn git_resource_wakes_on(
 #[cfg(test)]
 #[test]
 fn git_resource_wakes_preserves_deadline_and_page_order() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE artifacts(seq INTEGER PRIMARY KEY,id TEXT,agent INTEGER,
-            generation INTEGER,cleanup_state TEXT,body TEXT);
-         CREATE TABLE tasks(id TEXT,gen INTEGER,status TEXT,held_reason TEXT);
-         CREATE TABLE integration_steps(id TEXT,task_id TEXT,kind TEXT,state TEXT,outcome TEXT);
-         CREATE TABLE workspaces(worktree_path TEXT,phase TEXT);",
-    )
-    .unwrap();
+    crate::store_regression_tests::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-git-deadline-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("eliot.db");
+    let writer = Store::open(&path).unwrap();
     for (id, common, due, parked) in [
         ("null", json!("site"), None, None),
         ("negative", json!("site"), Some(-7), None),
         ("parked", json!("site"), Some(-99), Some("waiting")),
         ("busy", json!("busy"), Some(-100), None),
-        ("future", json!(42), Some(10), None),
+        ("future", json!("future-repo"), Some(10), None),
+        ("same-due", json!("site"), Some(-7), None),
     ] {
-        let mut body = json!({"kind":"archive_ref","branch":{},"reference":id,"common":common});
+        let mut body = json!({
+            "kind": "archive_ref", "state": "live", "gen": 1,
+            "branch": {}, "reference": id, "common": common,
+        });
         if let Some(due) = due {
             body["due_at"] = json!(due);
         }
         if let Some(parked) = parked {
             body["parked"] = json!(parked);
         }
-        db.execute(
-            "INSERT INTO artifacts(id,generation,cleanup_state,body) VALUES(?1,1,'live',?2)",
-            params![id, body.to_string()],
-        )
-        .unwrap();
+        record_git_tx(&writer.connection, id, id, body).unwrap();
     }
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 1).unwrap();
+    let readers = crate::ProjectionReaders::new(path.clone());
+    let wakes = |now, exclude, limit| {
+        readers
+            .read(|store| store.git_resource_wakes(now, exclude, limit))
+            .unwrap()
+    };
+    let (heads, next) = wakes(0, r#"["busy"]"#, 1);
     assert_eq!(
         heads.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         ["null"]
     );
     assert_eq!(next, Some(-7));
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy","site"]"#, 8).unwrap();
+    let (heads, next) = wakes(0, r#"["busy"]"#, 8);
+    assert_eq!(
+        heads.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["null", "negative", "same-due"]
+    );
+    assert_eq!(next, Some(-7));
+    let (heads, next) = wakes(0, r#"["busy","site"]"#, 8);
     assert!(heads.is_empty());
     assert_eq!(next, Some(10));
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 0).unwrap();
+    let (heads, next) = wakes(10, r#"["busy","site"]"#, 8);
+    assert_eq!(heads[0].id, "future");
+    assert_eq!(next, Some(10));
+    let (heads, next) = wakes(0, r#"["busy"]"#, 0);
     assert!(heads.is_empty());
     assert_eq!(next, Some(-7));
+    // The same public entry also pins a standalone read when not called
+    // from an existing ProjectionReaders transaction.
+    let standalone = Store::open_read_only(&path).unwrap();
+    let (heads, next) = standalone.git_resource_wakes(0, r#"["busy"]"#, 1).unwrap();
+    assert_eq!(heads[0].id, "null");
+    assert_eq!(next, Some(-7));
+    drop(standalone);
+    drop(readers);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 
@@ -1189,14 +1213,15 @@ impl Store {
         )
     }
 
-    /// Find the next released Git deadline and due heads in one inventory read.
-    /// Keep the old due-head order and leave actual effect selection to the worker.
+    /// Read the deadline and due heads from one committed snapshot.
+    /// A due head identifies work; it does not authorize a filesystem effect.
     pub fn git_resource_wakes(
         &self,
         now: i64,
         exclude: &str,
         limit: i64,
     ) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
+        let _snapshot = self.begin_projection()?;
         git_resource_wakes_on(&self.connection, now, exclude, limit)
     }
 
