@@ -676,3 +676,113 @@ fn retention_view_of(
         config_error,
     }
 }
+
+#[cfg(test)]
+#[test]
+fn owner_inbox_keeps_other_tasks_during_routing_publication() {
+    use eliot_core::api::{RoutesDefinition, SettingsSection, TaskGateDecisionRequest, WorkflowDefinition};
+    use eliot_store::{OwnerInboxPage, ProjectRegistrationInput, SettingsRouteUpdate, Store};
+    use rusqlite::{Connection, params};
+    use serde_json::json;
+
+    crate::register_test_harness_metadata();
+    let id = || ulid::Ulid::generate().to_string();
+    let root = std::env::temp_dir().join(format!("swarm-routing-read-{}", id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let at = super::now_ms();
+    let mut store = Store::open(&path).unwrap();
+    let mut workflow = WorkflowDefinition::default();
+    workflow.gate.claim = "owner".into();
+    store.bootstrap_definitions(
+        Some(&workflow),
+        Some(SettingsRouteUpdate { expected_rev: 0, definition: RoutesDefinition::default() }),
+        false,
+        None,
+    ).unwrap();
+    let project = "fixture-project";
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &ProjectRegistrationInput {
+        id: project.into(),
+        checkout: checkout.clone(),
+        repo_common_dir: checkout,
+        git: None,
+        profiles: vec!["fixture".into()],
+        actions: vec![],
+    }, at).unwrap();
+
+    let affected = id();
+    let neighbor = id();
+    let gate_id = id();
+    let gate = json!({
+        "id": gate_id, "task_id": affected, "rev": 1, "gen": 0,
+        "workflow_rev": 1, "policy_rev": 0, "state": "open",
+        "subject": {"kind":"claim","route_binding":{
+            "route_id":"fixture","routes_rev":1,"harness":"fixture","verified_version":"1",
+            "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
+            "process_profile_rev":"fixture"
+        }},
+        "basis":"fixture",
+        "qualification":{"version":"1","target":{
+            "route_id":"fixture","harness":"fixture","model":"fixture","account_id":"fixture",
+            "process_profile_id":"fixture","process_profile_rev":"fixture",
+            "credential_selector":null,"executable":null
+        }},
+        "decision_id":null
+    });
+    {
+        // Retain only the ordinary claim wait and an unrelated Owner-held Task.
+        // The route status and Inbox result are computed by the production Store.
+        let db = Connection::open(&path).unwrap();
+        for (task, reason, gate) in [
+            (&affected, "gate:claim", Some(gate.to_string())),
+            (&neighbor, "blocked:input", None),
+        ] {
+            db.execute(
+                "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                     project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                     counters,created_at,updated_at,held_reason,gate_wait)
+                 VALUES (?1,1,0,'held','fixture','[]','report','direct',0,'[]',
+                     ?2,?1,1,0,0,'{}',?3,?3,?4,?5)",
+                params![task, project, at, reason, gate],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO export_pending(task_id,rev,definition) VALUES (?1,1,'{}')",
+                [task],
+            ).unwrap();
+        }
+    }
+    let read = |store: &Store| {
+        store.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
+            after: None,
+            aged_only: false,
+            limit: 20,
+        })).unwrap().items
+    };
+    let before = read(&store);
+    let revision = store.prepare_settings_history(
+        None, &"a".repeat(64), &[SettingsSection::Routing], "owner", at, None,
+    ).unwrap();
+    let during = read(&store);
+    let select = |items: Vec<eliot_core::api::OwnerInboxItem>, task: &str| {
+        items.into_iter().find(|item| item.subject == format!("task:{task}")).unwrap()
+    };
+    assert_eq!(select(before.clone(), &neighbor), select(during.clone(), &neighbor));
+    assert_ne!(select(before, &affected).detail.as_deref(), Some("Executor route could not be verified."));
+    let item = select(during, &affected);
+    assert_eq!(item.detail.as_deref(), Some("Executor route could not be verified."));
+    assert!(item.choices.iter().any(|choice| choice.method == "task.get"));
+    assert!(!item.choices.iter().any(|choice| choice.method == "task.gate.decide"));
+    let error = store.decide_task_gate("owner", &TaskGateDecisionRequest {
+        id: id(),
+        task_id: affected,
+        expected_rev: 1,
+        gate_id,
+        reject: None,
+    }, &Default::default(), at).err().expect("writer must reject while routing is pending");
+    assert_eq!(error.code, eliot_core::ErrorCode::Conflict, "{error:?}");
+    assert_eq!(error.failure_where.as_deref(), Some("settings.task_routing.input"));
+    assert!(revision > 0);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
