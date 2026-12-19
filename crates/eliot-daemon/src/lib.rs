@@ -67,4 +67,36 @@ pub use router::settings_repair::{read_settings_for_repair, save_settings_for_re
 pub use router::task_checks::worker::{CHECK_WORKER_ARG, run_check_worker};
 
 #[cfg(test)]
-use eliot_store::test_support::register_test_harness_metadata;
+fn register_test_harness_metadata() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        use eliot_core::api::{
+            harness::{HarnessCapabilities, ProfileCapabilities, SUPPORTED_HARNESSES},
+            instructions::InstructionInventoryPath,
+            native_profile::NativeSubagentsPolicy,
+        };
+
+        const INVENTORY: &[InstructionInventoryPath] = &[InstructionInventoryPath {
+            path: "AGENTS.md",
+            inventory_rank: 0,
+            primary_rank: 0,
+        }];
+        eliot_core::api::register_harness_capabilities(SUPPORTED_HARNESSES.iter().enumerate().map(
+            |(index, &name)| {
+                (
+                    name,
+                    HarnessCapabilities {
+                        documentation_section: Some("cleanup regression"),
+                        instruction_inventory: if index == 0 { INVENTORY } else { &[] },
+                        profile: ProfileCapabilities {
+                            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            },
+        ))
+        .unwrap();
+    });
+}

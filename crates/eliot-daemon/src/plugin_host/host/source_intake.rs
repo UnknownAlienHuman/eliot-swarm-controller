@@ -1697,16 +1697,104 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     let root = std::env::temp_dir().join(format!("swarm-task-ack-{}", ulid::Ulid::generate()));
     std::fs::create_dir(&root).unwrap();
     let path = root.join("eliot.db");
-    let runtime = CommandScope {
-        op_id: ulid::Ulid::generate().to_string(),
-        task: ulid::Ulid::generate().to_string(),
-        rev: 1,
-        r#gen: 1,
-        attempt_id: ulid::Ulid::generate().to_string(),
+    use eliot_core::api::{
+        AccountDefinition, CredentialRouteSelector, RouteDefinition, RouteExecutableIdentity,
+        RouteQualification, RouteQualificationBinding, RouteQualificationTarget, RouteQualifyRequest,
+        RoutesDefinition, SUPPORTED_HARNESSES, TaskCreateRequest, TaskDefinition, WorkflowDefinition,
+        process_profile_revision,
     };
+    use eliot_core::{AttemptRole, ProcessIdentity, WorkspacePreparationInput};
+    use eliot_store::{ProjectRegistrationInput, SettingsRouteUpdate, TaskClaimInput};
+    use serde_json::json;
+
+    let id = || ulid::Ulid::generate().to_string();
     let at = now_ms();
-    let store = eliot_store::Store::open(&path).unwrap();
-    eliot_store::test_support::seed_task_source_intake(&path, &runtime, at);
+    let mut store = eliot_store::Store::open(&path).unwrap();
+    let mut workflow = WorkflowDefinition::default();
+    workflow.gate.claim = "auto".into();
+    let harness = SUPPORTED_HARNESSES[0];
+    let routes = RoutesDefinition {
+        account: [("fixture".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+        route: vec![RouteDefinition {
+            id: "fixture".into(),
+            harness: harness.into(),
+            model: "fixture".into(),
+            family: "fixture".into(),
+            account: "fixture".into(),
+            priority: 0,
+            fallback: vec![],
+            price: json!("unknown"),
+            verified_version: "1".into(),
+            legacy_profile: None,
+        }],
+        ..RoutesDefinition::default()
+    };
+    store.bootstrap_definitions(Some(&workflow),
+        Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }), false, None).unwrap();
+    let project = "fixture-project";
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &ProjectRegistrationInput {
+        id: project.into(),
+        checkout: checkout.clone(),
+        repo_common_dir: checkout.clone(),
+        git: None,
+        profiles: vec!["fixture".into()],
+        actions: vec![],
+    }, at).unwrap();
+    let profile = json!({});
+    let executable = RouteExecutableIdentity {
+        path: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+        size: 1, modified: (1, 0), linux_file_revision: None, sha256: None,
+    };
+    let qualification = RouteQualificationBinding {
+        target: RouteQualificationTarget {
+            route_id: "fixture".into(), harness: harness.into(), model: "fixture".into(),
+            account_id: "fixture".into(), process_profile_id: "fixture".into(),
+            process_profile_rev: Some(process_profile_revision(&profile, None).unwrap()),
+            credential_selector: Some(CredentialRouteSelector { identity: "fixture".into(), applicable: true }),
+            executable: Some(executable.clone()), restrictions: Default::default(),
+        },
+        version: Some("1".into()),
+        task_hook_config: None,
+    };
+    let qualify = RouteQualifyRequest { id: id(), route_id: "fixture".into() };
+    store.request_route_qualification(&qualify, None, &qualification.target, at).unwrap();
+    store.finish_route_qualification(&qualify, None, RouteQualification {
+        binding: qualification.clone(), checked_at_ms: at, refusal: None,
+        process_profile: None, launch_capabilities: None, task_hook_surface: None,
+    }).unwrap();
+    let create = TaskCreateRequest {
+        id: id(),
+        definition: TaskDefinition {
+            project_id: project.into(), source_request: "fixture".into(), goal: "fixture".into(),
+            criteria: vec!["fixture: record one event".into()], scope: vec![],
+            constraints: vec![], required_sources: vec![], checks: vec![],
+            kind: serde_json::from_value(json!("report")).unwrap(),
+            mode: Default::default(), class: None, review: Some(false), depends: vec![],
+        },
+    };
+    store.create_task("owner", &create, Ok(()), &Default::default(), at).unwrap();
+    let claim = store.claim_task(&TaskClaimInput {
+        task_id: create.id.clone(), expected_rev: 1, op_id: id(), attempt_id: id(),
+        route_binding: qualification.accepted_route(1),
+        qualification_binding: Some(qualification.clone()), external_blockers: vec![],
+    }, at).unwrap().value;
+    assert!(claim.attempt.is_some(), "{claim:?}");
+    let (runtime, _) = store.next_task_runtime_intent(&create.id, at).unwrap().unwrap();
+    let prep = WorkspacePreparationInput {
+        project: project.into(), repo_path: checkout.clone(), repo_common_dir: checkout,
+        requested_branch: runtime.workspace_branch(AttemptRole::Executor),
+        base_ref: None, base_oid: "a".repeat(40), worktree_path: root.join("task").to_string_lossy().into_owned(),
+        frozen_setup: vec![], generated: None,
+    };
+    store.reserve_task_workspace(&runtime, &prep, None, at).unwrap();
+    store.confirm_task_workspace(&runtime, Some("fixture-worktree"), at).unwrap();
+    assert!(store.begin_task_start(&runtime, &qualification, &executable, &profile, at).unwrap());
+    store.record_task_runtime_process(&runtime, &ProcessIdentity {
+        host_boot_id: "fixture-boot".into(), pid: std::process::id(), start_time: 1,
+    }, at).unwrap();
+    store.open_task_source(&runtime).unwrap();
+    let scan_after = store.high_water().unwrap();
     let store = Arc::new(crate::rpc_latency::StoreLock::new(
         store,
         eliot_store::ProjectionReaders::new(path.clone()),
@@ -1785,7 +1873,14 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     assert_eq!((replay.value.first_seq, replay.value.last_seq), (event.seq, event.seq));
     reopened.ack(frame, digest, &replay.value).await.unwrap();
     assert!(reopened.pending().await.unwrap().is_empty());
-    assert_eq!(eliot_store::test_support::count_task_source_events(&path, &runtime, "fixture-native-event"), 1);
+    let reader = eliot_store::Store::open_read_only(&path).unwrap();
+    let events = reader.read_retained_events(scan_after, 64, None).unwrap();
+    let count = events.iter().filter(|row| {
+        row.native_id.as_deref() == Some("fixture-native-event")
+            && row.data["scope"]["task"] == runtime.task
+    }).count();
+    assert_eq!(count, 1);
+    drop(reader);
     drop(reopened);
     drop(reopened_store);
     let _ = std::fs::remove_file(root.join("eliot.db"));

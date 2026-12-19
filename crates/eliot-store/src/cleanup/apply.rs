@@ -720,37 +720,7 @@ mod tests {
 
     #[test]
     fn unchanged_cleanup_sweep_preserves_owner_revision_and_snooze() {
-        use eliot_core::api::{
-            OwnerDecideRequest, OwnerInboxItemRef, OwnerInboxKind,
-            harness::{HarnessCapabilities, ProfileCapabilities, SUPPORTED_HARNESSES},
-            instructions::InstructionInventoryPath,
-            native_profile::NativeSubagentsPolicy,
-        };
-
-        // Store requires adapter metadata at startup even though this test
-        // neither launches nor exercises a harness.
-        const INVENTORY: &[InstructionInventoryPath] = &[InstructionInventoryPath {
-            path: "AGENTS.md",
-            inventory_rank: 0,
-            primary_rank: 0,
-        }];
-        eliot_core::api::register_harness_capabilities(SUPPORTED_HARNESSES.iter().enumerate().map(
-            |(index, &name)| {
-                (
-                    name,
-                    HarnessCapabilities {
-                        documentation_section: Some("cleanup regression"),
-                        instruction_inventory: if index == 0 { INVENTORY } else { &[] },
-                        profile: ProfileCapabilities {
-                            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                )
-            },
-        ))
-        .unwrap();
+        crate::store_regression_tests::register_test_harness_metadata();
 
         struct TempStore(std::path::PathBuf);
         impl Drop for TempStore {
