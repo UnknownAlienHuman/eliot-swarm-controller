@@ -169,6 +169,7 @@ pub(crate) async fn run_epochs(
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<RetentionReport> {
     let mut total = RetentionReport::default();
+    let mut reclaimed = false;
     let mut cursor = match retention.commands_days {
         Some(days) => Some(store.begin_command_retention(days, now).await?),
         None => None,
@@ -181,7 +182,25 @@ pub(crate) async fn run_epochs(
             return Ok(total);
         }
         let epoch_start = std::time::Instant::now();
-        let mut report = match run_once(store, readers, retention, &mut cursor, policy, now).await {
+        let epoch = async {
+            let mut report = run_once(store, readers, retention, &mut cursor, policy, now).await?;
+            if !reclaimed {
+                // Reclaim advances a physical freelist, not the logical
+                // retention scan. It must not rerun that scan or itself.
+                let (space, _, _) = store.apply_timed(eliot_store::RetentionBatch::reclaim_space()).await;
+                let space = space?;
+                report.pages_reclaimed = space.pages_reclaimed;
+                report.freelist_pages = space.freelist_pages;
+                report.auto_vacuum_mode = space.auto_vacuum_mode;
+                reclaimed = true;
+            } else {
+                report.freelist_pages = total.freelist_pages;
+                report.auto_vacuum_mode = total.auto_vacuum_mode;
+            }
+            Ok::<_, Error>(report)
+        }
+        .await;
+        let mut report = match epoch {
             Ok(report) => report,
             Err(error) => {
                 logging::record(
@@ -268,11 +287,10 @@ pub(crate) async fn run_epochs(
                 None,
             );
         }
-        let exhausted = report.work_count() >= RETENTION_TICK_ROW_BUDGET
+        let exhausted = report.work_count() - report.pages_reclaimed >= RETENTION_TICK_ROW_BUDGET
             || epoch_start.elapsed() >= RETENTION_TICK_TIME_BUDGET;
         if !exhausted
             || (rows == 0
-                && report.pages_reclaimed == 0
                 && !report.process_scan_more
                 && !report.command_scan_more)
         {
@@ -343,7 +361,6 @@ async fn run_once(
             *cursor = None;
         }
         if pass.rows_deleted() == 0
-            && pass.pages_reclaimed == 0
             && !pass.process_scan_more
             && !pass.command_scan_more
         {
@@ -370,4 +387,39 @@ fn accumulate_retention_pass(total: &mut RetentionReport, batch: RetentionReport
     total.pruned_through = pruned_through;
     total.command_scan_more = command_scan_more;
     total.process_scan_more = process_scan_more;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retention_bounds_reclaim_without_stopping_logical_batches() {
+    crate::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-retention-bound-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut writer = Store::open(&path).unwrap();
+    writer.compact_to_incremental().unwrap();
+    // More than one logical pass and far more than four pages of live events.
+    for _ in 0..64 {
+        writer.commit_observe_event(
+            None, None, "agent.restart_resume_blocked",
+            serde_json::json!({"fixture": "x".repeat(16 * 1024)}), 10,
+        ).unwrap();
+    }
+    let store = crate::rpc_latency::StoreLock::new(writer, ProjectionReaders::new(path));
+    let policy = Arc::new(SecretPolicy::default());
+    let retention = RetentionConfig { events_seconds: Some(1), ..Default::default() };
+    let logical = run_epochs(
+        &store, store.readers(), &root, &retention, &policy, 100_000, || false,
+    ).await.unwrap();
+    assert_eq!(logical.events_deleted, 64);
+    assert!(logical.freelist_pages > 4, "{logical:?}");
+    assert!((1..=4).contains(&logical.pages_reclaimed), "{logical:?}");
+    let idle = run_epochs(
+        &store, store.readers(), &root, &retention, &policy, 100_000, || false,
+    ).await.unwrap();
+    assert_eq!(idle.rows_deleted(), 0);
+    assert!((1..=4).contains(&idle.pages_reclaimed), "{idle:?}");
+    assert!(idle.freelist_pages > 0, "{idle:?}");
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
