@@ -995,6 +995,22 @@ async fn spawn_workers(
         )?
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
+    #[cfg(windows)]
+    if std::env::var_os("SWARM_STAGE_WATCHDOG_ARMABLE").is_some_and(|value| value == "1") {
+        let root = data_dir.path().to_owned();
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            // Scratch stage only. The replacement never sees the consumed trigger.
+            for _ in 0..600 {
+                if std::fs::rename(root.join("stage-arm"), root.join("stage-fired")).is_ok() {
+                    let mut writer = store.admission().await;
+                    writer.stage_hold_writer_for_watchdog().expect("hold scratch Store writer");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
     if let Some(binding) = conversion_backup
         && let Err(error) = binding.published(data_dir.path())
     {

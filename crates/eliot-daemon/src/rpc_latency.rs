@@ -1351,6 +1351,15 @@ mod writer {
     }
 
     impl StoreAdmission<'_> {
+        #[cfg(windows)]
+        pub(crate) fn stage_hold_writer_for_watchdog(&mut self) -> eliot_core::Result<()> {
+            self.change(|_| {
+                // Do not write SQLite; hold the same monitored lease as an actual operation.
+                std::thread::sleep(Duration::from_secs(120));
+                Ok(())
+            })
+        }
+
         fn snapshot(&self) -> eliot_core::Result<&Store> {
             self.snapshot
                 .get_or_init(|| self.store.readers.snapshot())
