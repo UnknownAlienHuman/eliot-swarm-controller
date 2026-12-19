@@ -1106,15 +1106,11 @@ fn git_resource_wakes_on(
 #[cfg(test)]
 #[test]
 fn git_resource_wakes_preserves_deadline_and_page_order() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE artifacts(seq INTEGER PRIMARY KEY,id TEXT,agent INTEGER,
-            generation INTEGER,cleanup_state TEXT,body TEXT);
-         CREATE TABLE tasks(id TEXT,gen INTEGER,status TEXT,held_reason TEXT);
-         CREATE TABLE integration_steps(id TEXT,task_id TEXT,kind TEXT,state TEXT,outcome TEXT);
-         CREATE TABLE workspaces(worktree_path TEXT,phase TEXT);",
-    )
-    .unwrap();
+    crate::store_regression_tests::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-git-deadline-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("eliot.db");
+    let writer = Store::open(&path).unwrap();
     for (id, common, due, parked) in [
         ("null", json!("site"), None, None),
         ("negative", json!("site"), Some(-7), None),
@@ -1123,40 +1119,55 @@ fn git_resource_wakes_preserves_deadline_and_page_order() {
         ("future", json!(42), Some(10), None),
         ("same-due", json!("site"), Some(-7), None),
     ] {
-        let mut body = json!({"kind":"archive_ref","branch":{},"reference":id,"common":common});
+        let mut body = json!({
+            "kind": "archive_ref", "state": "live", "gen": 1,
+            "branch": {}, "reference": id, "common": common,
+        });
         if let Some(due) = due {
             body["due_at"] = json!(due);
         }
         if let Some(parked) = parked {
             body["parked"] = json!(parked);
         }
-        db.execute(
-            "INSERT INTO artifacts(id,generation,cleanup_state,body) VALUES(?1,1,'live',?2)",
-            params![id, body.to_string()],
-        )
-        .unwrap();
+        record_git_tx(&writer.connection, id, id, body).unwrap();
     }
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 1).unwrap();
+    let readers = crate::ProjectionReaders::new(path.clone());
+    let wakes = |now, exclude, limit| {
+        readers
+            .read(|store| store.git_resource_wakes(now, exclude, limit))
+            .unwrap()
+    };
+    let (heads, next) = wakes(0, r#"["busy"]"#, 1);
     assert_eq!(
         heads.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         ["null"]
     );
     assert_eq!(next, Some(-7));
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 8).unwrap();
+    let (heads, next) = wakes(0, r#"["busy"]"#, 8);
     assert_eq!(
         heads.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         ["null", "negative", "same-due"]
     );
     assert_eq!(next, Some(-7));
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy","site"]"#, 8).unwrap();
+    let (heads, next) = wakes(0, r#"["busy","site"]"#, 8);
     assert!(heads.is_empty());
     assert_eq!(next, Some(10));
-    let (heads, next) = git_resource_wakes_on(&db, 10, r#"["busy","site"]"#, 8).unwrap();
+    let (heads, next) = wakes(10, r#"["busy","site"]"#, 8);
     assert_eq!(heads[0].id, "future");
     assert_eq!(next, Some(10));
-    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 0).unwrap();
+    let (heads, next) = wakes(0, r#"["busy"]"#, 0);
     assert!(heads.is_empty());
     assert_eq!(next, Some(-7));
+    // The same public entry also pins a standalone read when not called
+    // from an existing ProjectionReaders transaction.
+    let standalone = Store::open_read_only(&path).unwrap();
+    let (heads, next) = standalone.git_resource_wakes(0, r#"["busy"]"#, 1).unwrap();
+    assert_eq!(heads[0].id, "null");
+    assert_eq!(next, Some(-7));
+    drop(standalone);
+    drop(readers);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 
