@@ -1116,7 +1116,7 @@ fn git_resource_wakes_preserves_deadline_and_page_order() {
         ("negative", json!("site"), Some(-7), None),
         ("parked", json!("site"), Some(-99), Some("waiting")),
         ("busy", json!("busy"), Some(-100), None),
-        ("future", json!(42), Some(10), None),
+        ("future", json!("future-repo"), Some(10), None),
         ("same-due", json!("site"), Some(-7), None),
     ] {
         let mut body = json!({
