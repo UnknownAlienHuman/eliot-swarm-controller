@@ -226,7 +226,7 @@ impl Store {
         if !writes.is_empty() {
             batches.push(Writes(writes));
         }
-        let acknowledged = db!(conn.query_row(
+        let acknowledged: String = db!(conn.query_row(
             &format!(
                 "SELECT json_group_array(delivery_id) FROM ({})",
                 coordination::prune_acknowledged_mail_select()
@@ -236,7 +236,7 @@ impl Store {
         ));
         // Most wakes can still have live mail. LIMIT after NOT EXISTS alone
         // would let the writer walk the whole wake table looking for one.
-        let orphan_wakes = db!(conn.query_row(
+        let orphan_wakes: String = db!(conn.query_row(
             &format!(
                 "SELECT json_group_array(rowid) FROM ({} LIMIT ?1)",
                 coordination::orphan_attention_wake_select("messages")
@@ -244,13 +244,17 @@ impl Store {
             [limit],
             |row| row.get(0),
         ));
-        batches.extend([
-            Mail {
+        // Without a legacy scan, the writer can only act on these exact
+        // materialized IDs. An empty read needs no transaction.
+        if cutoffs.mail.is_some() || acknowledged != "[]" || orphan_wakes != "[]" {
+            batches.push(Mail {
                 delivery_cutoff: cutoffs.deliveries,
                 mail_cutoff: cutoffs.mail,
                 acknowledged,
                 orphan_wakes,
-            },
+            });
+        }
+        batches.extend([
             cutoffs
                 .processes
                 .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
@@ -1573,4 +1577,38 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
            )
          ORDER BY created_at, id LIMIT :write_limit"
     )
+}
+
+#[cfg(test)]
+#[test]
+fn retention_mail_skips_empty_ids_but_preserves_orphan_and_legacy() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-retention-mail-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut writer = Store::open(&path).unwrap();
+    let readers = ProjectionReaders::new(path);
+    let read = |legacy| readers.read(|store| store.retention_batches(60, None, legacy, 10, 16)).unwrap();
+    let mail = |b: &RetentionBatch<'_>| matches!(&b.0, RetentionOperation::Mail { .. });
+    let empty = read(None);
+    assert!(!empty.iter().any(mail));
+    assert!(read(Some(1)).iter().any(mail));
+    writer.connection.execute(
+        "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+             native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
+             control,created_at,updated_at,chat,project_scope)
+         VALUES(1,1,'fixture','fixture','fixture','{}','fixture','fixture',
+             'stopped','native',1,NULL,NULL,NULL,0,'self',10,10,0,'fixture')",
+        [],
+    ).unwrap();
+    writer.connection.execute(
+        "INSERT INTO attention_wakes(recipient,thread,woken_at) VALUES (1,'fixture',10)",
+        [],
+    ).unwrap();
+    let due = read(None).into_iter().find(mail).expect("orphan needs retention");
+    due.apply(&mut writer).unwrap();
+    assert!(!read(None).iter().any(mail));
+    drop(readers);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
