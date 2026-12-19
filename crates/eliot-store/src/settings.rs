@@ -469,3 +469,47 @@ fn parse_history_status(status: &str) -> Result<SettingsHistoryStatus> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_routing_input_marks_unavailable_snapshot_but_not_sql_failure() {
+        let conn = Connection::open_in_memory().unwrap();
+        // This unit fixture models only the settings revision read. Binding,
+        // publication and classification of the SQL result are production code.
+        conn.execute_batch(
+            "CREATE TABLE settings_history (revision INTEGER PRIMARY KEY, status TEXT NOT NULL);",
+        )
+        .unwrap();
+        let routing = std::sync::Arc::new(TaskRouting::default());
+        routing.bind(&conn).unwrap();
+        routing.publish(0, 0, Ok(core::RoutingConfig::default()));
+        assert!(task_profiles_on(&conn, "default", None).unwrap().is_empty());
+
+        conn.execute_batch("INSERT INTO settings_history VALUES (1,'pending');")
+            .unwrap();
+        let pending = task_profiles_on(&conn, "default", None).unwrap_err();
+        assert_eq!(pending.code, ErrorCode::Conflict);
+        assert_eq!(pending.failure_where.as_deref(), Some(TASK_ROUTING_INPUT));
+
+        conn.execute_batch("UPDATE settings_history SET status='accepted';")
+            .unwrap();
+        let unpublished = task_profiles_on(&conn, "default", None).unwrap_err();
+        assert_eq!(unpublished.code, ErrorCode::Conflict);
+        assert_eq!(unpublished.failure_where.as_deref(), Some(TASK_ROUTING_INPUT));
+
+        routing.publish(1, 1, Ok(core::RoutingConfig::default()));
+        assert!(task_profiles_on(&conn, "default", None).unwrap().is_empty());
+
+        routing.publish(2, 1, Err(Error::new(ErrorCode::ProfileError, "fixture")));
+        let invalid = task_profiles_on(&conn, "default", None).unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::ProfileError);
+        assert_eq!(invalid.failure_where.as_deref(), Some(TASK_ROUTING_INPUT));
+
+        conn.execute_batch("DROP TABLE settings_history;").unwrap();
+        let sql = task_profiles_on(&conn, "default", None).unwrap_err();
+        assert_ne!(sql.failure_where.as_deref(), Some(TASK_ROUTING_INPUT));
+    }
+}
