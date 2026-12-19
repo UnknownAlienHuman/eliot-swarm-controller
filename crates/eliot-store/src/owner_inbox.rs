@@ -215,6 +215,11 @@ pub(crate) fn project_item(
         return Ok(items.into_iter().find(|item| item.subject == subject));
     }
     if kind == OwnerInboxKind::TaskWait {
+        if task_stall_thread(subject) {
+            let mut items = Vec::new();
+            project_supervisor_waits(db, now, &mut items, Some(subject))?;
+            return Ok(items.pop());
+        }
         if let Some(task) = subject.strip_prefix("task-control:") {
             return project_task_controls(db, now, task);
         }
@@ -594,6 +599,8 @@ fn project_supervisor_waits(
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*' OR thread GLOB 'git:retention:*'
+                OR thread GLOB 'turn-stall:task:*'
+                OR thread GLOB 'task-check-stall:*'
                 -- An older daemon can finish cleanup without closing this Envelope.
                 OR (thread GLOB 'git-integration:*' AND EXISTS (
                     SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
@@ -610,6 +617,29 @@ fn project_supervisor_waits(
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
+        if task_stall_thread(&subject) {
+            if wait.reason != eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON {
+                continue;
+            }
+            let Some(task_id) = active_task_stall_owner(db, &subject)? else {
+                continue;
+            };
+            let mut entry = item(
+                OwnerInboxKind::TaskWait,
+                subject,
+                delivery.clone(),
+                now,
+                admitted,
+                &wait.reason,
+                None,
+                vec![action("inspect", "task.get", json!({"task_id": task_id}))],
+            );
+            apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
+            // Quiet is not a confirmed failure or a permission to interrupt.
+            entry.blocks_work = false;
+            items.push(entry);
+            continue;
+        }
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
             ["git-integration", ..] => {
                 let id = &subject["git-integration:".len()..];
@@ -721,6 +751,39 @@ fn project_supervisor_waits(
         items.push(entry);
     }
     Ok(())
+}
+
+fn task_stall_thread(subject: &str) -> bool {
+    subject.starts_with("turn-stall:task:") || subject.starts_with("task-check-stall:")
+}
+
+fn active_task_stall_owner(db: &Connection, subject: &str) -> eliot_core::Result<Option<String>> {
+    let (sql, key) = if let Some((runtime, _)) = subject
+        .strip_prefix("turn-stall:task:")
+        .and_then(|rest| rest.split_once(':'))
+        .filter(|(runtime, turn)| !runtime.is_empty() && !turn.is_empty())
+    {
+        (
+            "SELECT i.task_id FROM task_runtime_intents i
+             JOIN task_attempts a USING(task_id,gen,attempt_id)
+             JOIN tasks t ON t.id=i.task_id AND t.gen=i.gen
+             WHERE i.op_id=?1 AND i.kind='start' AND i.source_state='open'
+               AND a.status='running' AND t.status NOT IN ('done','cancelled')",
+            runtime,
+        )
+    } else if let Some(check) = subject.strip_prefix("task-check-stall:").filter(|id| !id.is_empty()) {
+        (
+            "SELECT r.task_id FROM check_runs r
+             JOIN tasks t ON t.id=r.task_id AND t.rev=r.rev AND t.gen=r.gen
+             WHERE r.id=?1 AND r.status='running' AND t.status NOT IN ('done','cancelled')",
+            check,
+        )
+    } else {
+        return Ok(None);
+    };
+    db.query_row(sql, [key], |row| row.get(0))
+        .optional()
+        .map_err(sql_error!())
 }
 
 fn apply_owner_wait(

@@ -906,3 +906,105 @@ fn owner_inbox_does_not_schedule_parked_start() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn owner_inbox_projects_only_live_task_stall_envelopes() {
+    use eliot_core::{api::OwnerInboxKind, limits::NATIVE_PROGRESS_STALLED_REASON};
+    use eliot_store::{OwnerInboxPage, ProjectRegistrationInput, Store};
+    use rusqlite::{Connection, params};
+    use serde_json::json;
+
+    crate::register_test_harness_metadata();
+    let id = || ulid::Ulid::generate().to_string();
+    let root = std::env::temp_dir().join(format!("swarm-task-stalls-{}", id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let at = super::now_ms();
+    let mut store = Store::open(&path).unwrap();
+    let project = "fixture-project";
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &ProjectRegistrationInput {
+        id: project.into(),
+        checkout: checkout.clone(),
+        repo_common_dir: checkout,
+        git: None,
+        profiles: vec![],
+        actions: vec![],
+    }, at).unwrap();
+
+    let task = id();
+    let attempt = id();
+    let runtime = id();
+    let turn_subject = format!("turn-stall:task:{runtime}:turn:1");
+    let check = id();
+    let stale = id();
+    let check_subject = format!("task-check-stall:{check}");
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+             project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+             counters,created_at,updated_at,current_attempt_id)
+         VALUES (?1,2,1,'running','fixture','[]','report','direct',0,'[]',
+             ?2,?1,1,0,0,'{}',?3,?3,?4)",
+        params![task, project, at, attempt],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO export_pending(task_id,rev,parent_rev,definition)
+         VALUES (?1,1,NULL,'{}'),(?1,2,1,'{}')",
+        [&task],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES (?1,1,?2,2,'executor',1,'running','spent','observed',?3,'{}',?3,?3)",
+        params![task, attempt, at],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
+             state,scope_json,created_at,updated_at,source_state)
+         VALUES (?1,?2,2,1,?3,'start','applied','{}',?4,?4,'open')",
+        params![runtime, task, attempt, at],
+    ).unwrap();
+    for (check_run, rev) in [(&check, 2), (&stale, 1)] {
+        db.execute(
+            "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,
+                 attempt_n,status,command,started_at)
+             VALUES (?1,?2,?3,1,?4,'fixture','probe',1,'running','{}',?5)",
+            params![check_run, task, rev, attempt, at],
+        ).unwrap();
+        store.record_task_check_stall(check_run, "probe", 60_000, 0, 0, 0, 0, at).unwrap();
+    }
+    // Seed a retained turn Envelope; the check Envelopes above use the real writer.
+    let evidence = json!({"reason":NATIVE_PROGRESS_STALLED_REASON,
+        "next_step":"No native activity for 60 seconds.", "next_at_ms":null,"owner_action":null});
+    db.execute(
+        "INSERT INTO messages(delivery_id,sender,recipient,recipient_generation,
+             thread,mode,text,content_digest,admitted_at,wake)
+         VALUES (?1,'swarm',0,0,?2,'queue',?3,zeroblob(32),?4,0)",
+        params![format!("{}/owner", id()), turn_subject, evidence.to_string(), at],
+    ).unwrap();
+
+    let read = |store: &Store| store.owner_projection_from_snapshot(at, &Default::default(),
+        Some(OwnerInboxPage { after: None, aged_only: false, limit: 20 })).unwrap().items;
+    let items = read(&store);
+    let mut stalls: Vec<_> = items.iter()
+        .filter(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON).collect();
+    stalls.sort_by(|left, right| left.subject.cmp(&right.subject));
+    assert_eq!(stalls.iter().map(|item| item.subject.as_str()).collect::<Vec<_>>(),
+        vec![check_subject.as_str(), turn_subject.as_str()]);
+    for item in stalls {
+        assert_eq!(item.kind, OwnerInboxKind::TaskWait);
+        assert!(!item.blocks_work);
+        assert_eq!(item.choices.len(), 1);
+        assert_eq!(item.choices[0].method, "task.get");
+        assert_eq!(item.choices[0].args["task_id"], json!(task));
+    }
+    store.clear_task_check_stall(&check, at + 1).unwrap();
+    db.execute("UPDATE task_runtime_intents SET source_state='closed' WHERE op_id=?1",
+        [&runtime]).unwrap();
+    assert!(!read(&store).iter().any(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON));
+    drop(db);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
