@@ -22,9 +22,30 @@ pub(super) fn prune_update_images(
         .map_err(|error| error.to_string())?;
     let entries = std::fs::read_dir(directory.path())
         .map_err(|error| format!("inspect staged image directory: {error}"))?;
+    prune_update_image_paths(
+        &directory,
+        entries.map(|entry| entry.map(|entry| entry.path())),
+        retained_sha256,
+        keep_desktop_images,
+    )
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn prune_update_image_paths(
+    directory: &eliot_daemon::operator::UpdateImagesDirectory,
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    retained_sha256: &[&str],
+    keep_desktop_images: bool,
+) -> Result<(), String> {
+    let mut first_error = None;
     for entry in entries {
-        let entry = entry.map_err(|error| format!("read staged image directory: {error}"))?;
-        let path = entry.path();
+        let path = match entry {
+            Ok(path) => path,
+            Err(error) => {
+                return Err(first_error
+                    .unwrap_or_else(|| format!("read staged image directory: {error}")));
+            }
+        };
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
@@ -44,11 +65,60 @@ pub(super) fn prune_update_images(
         if eliot_daemon::operator::validate_update_image(&path).is_err() {
             continue;
         }
-        directory
-            .remove_image(&path, Some(digest))
-            .map_err(|error| format!("remove inactive staged image {}: {error}", path.display()))?;
+        if let Err(error) = directory.remove_image(&path, Some(digest)) {
+            first_error.get_or_insert_with(|| {
+                format!("remove inactive staged image {}: {error}", path.display())
+            });
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn busy_staged_image_does_not_block_other_images() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = std::env::temp_dir().join(format!("swarm-staged-images-{}", ulid::Ulid::generate()));
+    eliot_daemon::operator::create_stand_root(&root).unwrap();
+    let directory = eliot_daemon::operator::update_images_directory(&root).unwrap();
+    let image = |bytes: &[u8]| {
+        let digest = eliot_core::api::inference::sha256_hex(bytes);
+        let path = directory.path().join(format!(".swarm-release-{digest}.exe"));
+        std::fs::write(&path, bytes).unwrap();
+        (path, digest)
+    };
+    let (blocked, _) = image(b"busy image");
+    let (removable, _) = image(b"independent inactive image");
+    let (retained, digest) = image(b"retained release");
+    // Read and write are shared, deletion is not.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&blocked)
+        .unwrap();
+    let error = prune_update_image_paths(
+        &directory,
+        [
+            Ok(blocked.clone()),
+            Ok(removable.clone()),
+            Ok(retained.clone()),
+        ],
+        &[digest.as_str()],
+        false,
+    )
+    .unwrap_err();
+    assert!(error.contains(blocked.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"busy image");
+    assert!(!removable.exists());
+    assert_eq!(std::fs::read(&retained).unwrap(), b"retained release");
+    drop(lock);
+    std::fs::remove_file(blocked).unwrap();
+    std::fs::remove_file(retained).unwrap();
+    let staged = directory.path().to_path_buf();
+    drop(directory);
+    std::fs::remove_dir(staged).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 pub(crate) async fn run_cleanup(
