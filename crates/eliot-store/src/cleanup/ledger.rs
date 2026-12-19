@@ -1835,10 +1835,10 @@ impl Store {
 
     /// A positive exact registration skips duplicate automatic inventory work.
     /// Leave new, changed, and retired bindings to the normal writer path.
-    pub fn native_session_inventory_registered(&self, expected: &ArtifactView) -> Result<bool> {
+    pub fn automatic_inventory_registered(&self, expected: &ArtifactView) -> Result<bool> {
         Ok(self
             .known_artifact_path(&expected.path)?
-            .is_some_and(|existing| same_registered_native_session_custody(&existing, expected)))
+            .is_some_and(|existing| same_automatic_inventory_custody(&existing, expected)))
     }
 
     /// Record the scope without rebinding a previously registered artifact.
@@ -2641,8 +2641,8 @@ pub(super) fn transition_native_cascade_artifact(
     Ok(())
 }
 
-fn same_registered_native_session_custody(existing: &ArtifactView, expected: &ArtifactView) -> bool {
-    existing.kind == ArtifactKind::NativeSession
+fn same_automatic_inventory_custody(existing: &ArtifactView, expected: &ArtifactView) -> bool {
+    matches!(existing.kind, ArtifactKind::NativeSession | ArtifactKind::Build)
         && existing.state == "registered"
         && expected.state == "registered"
         && existing.project == expected.project
@@ -2651,7 +2651,7 @@ fn same_registered_native_session_custody(existing: &ArtifactView, expected: &Ar
 
 #[cfg(test)]
 #[test]
-fn native_inventory_skip_requires_same_registered_custody() {
+fn automatic_inventory_skip_requires_same_registered_custody() {
     let existing = ArtifactView {
         reconciliation: None,
         id: "original".to_owned(),
@@ -2674,7 +2674,7 @@ fn native_inventory_skip_requires_same_registered_custody() {
         tree: Vec::new(),
         ..existing.clone()
     };
-    assert!(same_registered_native_session_custody(
+    assert!(same_automatic_inventory_custody(
         &existing, &candidate
     ));
 
@@ -2690,9 +2690,30 @@ fn native_inventory_skip_requires_same_registered_custody() {
     for change in changes {
         let mut other = candidate.clone();
         change(&mut other);
-        assert!(!same_registered_native_session_custody(&existing, &other));
-        assert!(!same_registered_native_session_custody(&other, &candidate));
+        assert!(!same_automatic_inventory_custody(&existing, &other));
+        assert!(!same_automatic_inventory_custody(&other, &candidate));
     }
+    let build = ArtifactView {
+        kind: ArtifactKind::Build,
+        path: "fixture/target".to_owned(),
+        purpose: core::api::SWARM_CARGO_TARGET_ARTIFACT_PURPOSE.to_owned(),
+        ..existing
+    };
+    let discovered = ArtifactView {
+        purpose: "frozen CARGO_TARGET_DIR".to_owned(),
+        ..build.clone()
+    };
+    assert!(same_automatic_inventory_custody(&build, &discovered));
+    let replaced = ArtifactView {
+        identity: "replacement directory".to_owned(),
+        ..discovered.clone()
+    };
+    assert!(!same_automatic_inventory_custody(&build, &replaced));
+    let retired = ArtifactView {
+        state: "removed".to_owned(),
+        ..build.clone()
+    };
+    assert!(!same_automatic_inventory_custody(&retired, &discovered));
 }
 
 fn same_known_custody(existing: &ArtifactView, artifact: &ArtifactView) -> bool {
