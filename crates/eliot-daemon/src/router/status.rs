@@ -987,7 +987,7 @@ fn owner_inbox_projects_only_live_task_stall_envelopes() {
     let items = read(&store);
     let mut stalls: Vec<_> = items.iter()
         .filter(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON).collect();
-    stalls.sort_by_key(|item| item.subject.as_str());
+    stalls.sort_by(|left, right| left.subject.cmp(&right.subject));
     assert_eq!(stalls.iter().map(|item| item.subject.as_str()).collect::<Vec<_>>(),
         vec![check_subject.as_str(), turn_subject.as_str()]);
     for item in stalls {
