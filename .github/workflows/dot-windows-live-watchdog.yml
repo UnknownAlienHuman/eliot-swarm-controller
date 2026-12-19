@@ -1,7 +1,7 @@
 name: Windows live watchdog handoff
 on:
   push:
-    branches: [stage/windows-watchdog-live-parent]
+    branches: [stage/windows-watchdog-live-parent-diagnostics]
 permissions:
   contents: read
 jobs:
