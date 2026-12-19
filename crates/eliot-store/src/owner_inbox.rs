@@ -3206,9 +3206,33 @@ fn project_task_owner_wait(
     let mut detail = row.detail;
     let mut executor_gate_id = None;
     let mut executor_can_approve = false;
-    if row.status == TaskStatus::Held
+    let mut executor_route_unavailable = false;
+    let executor_gate = if row.status == TaskStatus::Held
         && matches!(wait.reason.as_str(), "gate:claim" | "gate:replace_executor")
-        && let Some(gate) = crate::Store::claim_task_gate_on(db, &row.task_id)?
+    {
+        match crate::Store::claim_task_gate_on(db, &row.task_id) {
+            Ok(gate) => gate,
+            Err(error)
+                if error.failure_where.as_deref() == Some(crate::settings::TASK_ROUTING_INPUT)
+                    && matches!(error.code, ErrorCode::Conflict | ErrorCode::ProfileError) =>
+            {
+                executor_route_unavailable = true;
+                wait.owner_action = None;
+                wait.next_step = if error.code == ErrorCode::Conflict {
+                    "Check this Task's gate again after routing settings finish saving."
+                } else {
+                    "Check routing settings, then inspect this Task's gate again."
+                }
+                .to_owned();
+                detail = Some("Executor route could not be verified.".to_owned());
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    if let Some(gate) = executor_gate
         && gate.state == TaskGateState::Open
     {
         let (route, evidence) = match &gate.subject {
@@ -3242,7 +3266,7 @@ fn project_task_owner_wait(
         choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
         executor_gate_id = Some(gate.id);
     }
-    if !executor_can_approve && wait.reason == "gate:replace_executor" {
+    if !executor_route_unavailable && !executor_can_approve && wait.reason == "gate:replace_executor" {
         crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;
     }
     if !row.blocking_ids.is_empty() {
