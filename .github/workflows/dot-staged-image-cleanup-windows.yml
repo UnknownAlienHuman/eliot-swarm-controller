@@ -1,0 +1,14 @@
+name: Windows staged image cleanup
+on:
+  push:
+    branches: [stage/staged-image-cleanup-refusal]
+permissions:
+  contents: read
+jobs:
+  basic:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p eliot --bin swarm busy_staged_image_does_not_block_other_images
