@@ -36,17 +36,62 @@ pub(crate) const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
         OR EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
             AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned')))))";
 
-pub(crate) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
+// Start at the exact role Attempt, then use the observation PK prefix and
+// deterministic Stop operation PK. Analyst exit restores the executor pointer.
+macro_rules! auxiliary_report_missing {
+    () => {
+        "EXISTS (SELECT 1 FROM task_counter_observations o
+          JOIN task_runtime_intents i ON i.op_id='missing-report-stop-' || o.source_seq
+          JOIN task_attempt_custody c ON c.attempt_id=o.attempt_id
+          WHERE o.attempt_id=(SELECT a.attempt_id FROM task_attempts a
+            WHERE a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+              AND a.role=CASE t.held_reason WHEN 'analysis' THEN 'analyst' WHEN 'children' THEN 'manager' END
+            ORDER BY a.n DESC LIMIT 1)
+            AND o.task_id=t.id AND o.gen=t.gen AND o.rev=t.rev
+            AND i.attempt_id=o.attempt_id AND i.task_id=t.id AND i.gen=t.gen AND i.rev=t.rev
+            AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
+            AND c.task_id=t.id AND c.gen=t.gen AND c.stop_proof_json IS NOT NULL
+            AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END
+              ='missing_report')"
+    };
+}
+
+pub(crate) const TASK_AUXILIARY_REPORT_MISSING: &str = auxiliary_report_missing!();
+
+pub(crate) fn auxiliary_report_missing_on(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        concat!(
+            "SELECT ",
+            auxiliary_report_missing!(),
+            " FROM tasks t WHERE t.id=?1"
+        ),
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+pub(crate) fn auxiliary_report_repair_required_on(
+    conn: &Connection,
+    task: &str,
+    reason: &str,
+) -> Result<bool> {
+    Ok(matches!(reason, "analysis" | "children")
+        && task_aux_restarts_on(conn, task)? >= 3
+        && auxiliary_report_missing_on(conn, task)?)
+}
+
+pub(crate) const TASK_LOCAL_INFRA_RETRIES: &str = concat!("SELECT t.id AS task_id,
        json_extract(t.counters,'$.infra_retry.next_at') AS deadline
     FROM tasks t WHERE t.status='held' AND json_extract(t.counters,'$.infra_retry.rev')=t.rev
       AND json_extract(t.counters,'$.infra_retry.next_at') IS NOT NULL
       AND CASE json_extract(t.counters,'$.infra_retry.kind')
         WHEN 'launch' THEN t.held_reason='infra'
         WHEN 'checking' THEN t.held_reason='infra'
-        WHEN 'analysis' THEN t.held_reason='analysis'
+        WHEN 'analysis' THEN t.held_reason='analysis' AND NOT ", auxiliary_report_missing!(), "
         WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+          AND NOT ", auxiliary_report_missing!(), "
         WHEN 'integration' THEN t.held_reason='infra' OR t.held_reason GLOB 'integration_*'
-        ELSE 0 END";
+        ELSE 0 END");
 
 // An unsent publication has closed its step. Auxiliary restart recovery
 // instead needs the original step to remain open for reconciliation.
@@ -59,15 +104,17 @@ pub(crate) const TASK_INTEGRATION_RETRY_READY: &str = "CASE WHEN t.held_reason='
     ) AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.task_id=t.id
       AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned')) END";
 
-pub(crate) const LEGACY_LOCAL_INFRA_KIND: &str = "CASE
+pub(crate) const LEGACY_LOCAL_INFRA_KIND: &str = concat!("CASE
     WHEN t.held_reason='infra' AND t.prev_status='checking' AND t.result IS NOT NULL THEN 'checking'
     WHEN t.held_reason='infra' AND json_extract(t.counters,'$.launch_failures')>=3
       AND COALESCE(t.prev_status,'ready') IN ('claimed','ready','running') THEN 'launch'
-    WHEN t.held_reason='analysis' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'analysis'
+    WHEN t.held_reason='analysis' AND json_extract(t.counters,'$.aux_restarts')>=3
+      AND NOT ", auxiliary_report_missing!(), " THEN 'analysis'
     WHEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
-      AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'children'
+      AND json_extract(t.counters,'$.aux_restarts')>=3
+      AND NOT ", auxiliary_report_missing!(), " THEN 'children'
     WHEN t.held_reason GLOB 'integration_*' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'integration'
-    ELSE NULL END";
+    ELSE NULL END");
 
 pub(crate) fn task_infra_retry_on(conn: &Connection, task: &str) -> Result<Option<InfraRetry>> {
     let raw: Option<String> = db!(conn

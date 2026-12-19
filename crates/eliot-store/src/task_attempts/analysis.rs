@@ -454,13 +454,15 @@ pub(super) fn record_analyst_exit_tx(
         &author,
     )?;
     if restarts == 3 {
-        super::infra::schedule_local_retry_tx(
-            tx,
-            &state.task_id,
-            state.rev,
-            super::super::tasks::InfraRetryKind::Analysis,
-            now,
-        )?;
+        if !tasks::auxiliary_report_missing_on(tx, &state.task_id)? {
+            super::infra::schedule_local_retry_tx(
+                tx,
+                &state.task_id,
+                state.rev,
+                tasks::InfraRetryKind::Analysis,
+                now,
+            )?;
+        }
         super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
     }
     Ok(Some(insert_task_event(
