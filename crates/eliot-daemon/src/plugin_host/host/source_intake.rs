@@ -1788,6 +1788,9 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
         frozen_setup: vec![], generated: None,
     };
     store.reserve_task_workspace(&runtime, &prep, None, at).unwrap();
+    store.record_task_workspace_process(&runtime, &ProcessIdentity {
+        host_boot_id: "fixture-boot".into(), pid: std::process::id(), start_time: 2,
+    }, at).unwrap();
     store.confirm_task_workspace(&runtime, Some("fixture-worktree"), at).unwrap();
     assert!(store.begin_task_start(&runtime, &qualification, &executable, &profile, at).unwrap());
     store.record_task_runtime_process(&runtime, &ProcessIdentity {
