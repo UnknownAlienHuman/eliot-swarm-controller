@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = CONTROLLER_FACTS_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TASK_RUNTIME_FIRST_START_INDEX_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -121,6 +121,7 @@ const DROP_CHILD_WAITS_VERSION: i64 = 223;
 const PROBE_COUNT_CAP_REMOVAL_VERSION: i64 = 224;
 const TASK_WAITS_VERSION: i64 = 225;
 const CONTROLLER_FACTS_VERSION: i64 = 226;
+const TASK_RUNTIME_FIRST_START_INDEX_VERSION: i64 = 227;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -847,6 +848,11 @@ impl Store {
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         migrate!(CONTROLLER_FACTS_VERSION => include_str!("../../migrations/controller_facts.sql"));
+        // Cleanup reads closed Starts, not just pending or credentialed intents.
+        migrate!(TASK_RUNTIME_FIRST_START_INDEX_VERSION =>
+            "CREATE INDEX task_runtime_intents_first_start
+             ON task_runtime_intents(task_id,gen,attempt_id,created_at,rev,op_id)
+             WHERE kind='start';");
         Ok(())
     }
 
