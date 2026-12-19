@@ -277,7 +277,7 @@ mod store_regression_tests {
         let root = std::env::temp_dir().join(format!("swarm-routing-read-{}", id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("eliot.db");
-        let at = 100_i64;
+        let at = ulid::Ulid::generate().timestamp_ms() as i64;
         let mut store = Store::open(&path).unwrap();
         let mut workflow = WorkflowDefinition::default();
         workflow.gate.claim = "owner".into();
@@ -410,7 +410,7 @@ mod store_regression_tests {
         let root = std::env::temp_dir().join(format!("swarm-parked-start-{}", id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("eliot.db");
-        let at = 100_i64;
+        let at = ulid::Ulid::generate().timestamp_ms() as i64;
         let due = at + 2_000;
         let mut store = Store::open(&path).unwrap();
         let project = "fixture-project";
@@ -504,7 +504,7 @@ mod store_regression_tests {
         let root = std::env::temp_dir().join(format!("swarm-task-stalls-{}", id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("eliot.db");
-        let at = 100_i64;
+        let at = ulid::Ulid::generate().timestamp_ms() as i64;
         let mut store = Store::open(&path).unwrap();
         let project = "fixture-project";
         let checkout = root.to_string_lossy().into_owned();
