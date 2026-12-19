@@ -87,6 +87,7 @@ fn register_test_harness_metadata() {
                     name,
                     HarnessCapabilities {
                         documentation_section: Some("cleanup regression"),
+                        task_route_minimum: (index == 0).then_some([1, 0, 0]),
                         instruction_inventory: if index == 0 { INVENTORY } else { &[] },
                         profile: ProfileCapabilities {
                             native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),

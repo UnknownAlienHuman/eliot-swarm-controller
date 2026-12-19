@@ -1724,7 +1724,7 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
             priority: 0,
             fallback: vec![],
             price: json!("unknown"),
-            verified_version: "1".into(),
+            verified_version: "1.0.0".into(),
             legacy_profile: None,
         }],
         ..RoutesDefinition::default()
@@ -1754,9 +1754,11 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
             credential_selector: Some(CredentialRouteSelector { identity: "fixture".into(), applicable: true }),
             executable: Some(executable.clone()), restrictions: Default::default(),
         },
-        version: Some("1".into()),
+        version: Some("1.0.0".into()),
         task_hook_config: None,
     };
+    let readers = eliot_store::ProjectionReaders::new(path.clone());
+    readers.bind_task_routing(&store, Ok(serde_json::from_value(json!({"default":["fixture"]})).unwrap())).unwrap();
     let qualify = RouteQualifyRequest { id: id(), route_id: "fixture".into() };
     store.request_route_qualification(&qualify, None, &qualification.target, at).unwrap();
     store.finish_route_qualification(&qualify, None, RouteQualification {
@@ -1800,7 +1802,7 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     let scan_after = store.high_water().unwrap();
     let store = Arc::new(crate::rpc_latency::StoreLock::new(
         store,
-        eliot_store::ProjectionReaders::new(path.clone()),
+        readers,
     ));
     let batch = TaskSourceBatch {
         scope: runtime.clone(),
