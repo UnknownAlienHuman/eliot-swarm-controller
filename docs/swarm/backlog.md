@@ -260,10 +260,10 @@
   - **После.** 1b.1 (общий `plugins/codex`).
   - **Класс.** default.
 
-- [ ] **1g.1 Make the architecture check green again** (#2539)
+- [x] **1g.1 Make the architecture check green again** (#2539)
   - **Факт.** Workflow «Architecture ratchet» красный на `main` с 05:23 15.12 (`110065c4a`): цикл модулей `eliot-core`, состав SCC, пороги desktop. Проверка, которая всегда красная, ничего не сообщает.
   - **Сделать.** Разорвать цикл `api → presentation → context → api` без второго расчёта вердикта. Исправить настоящие нарушения, а не расширять baseline.
-  - **Приёмка.** Workflow зелёный на `main`.
+  - **Приёмка.** Workflow зелёный на `main`. [#2555](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2555) разорвал цикл `eliot-core`, [#2599](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2599) убрал лишнюю dev-зависимость, а [проверка main `0208b27e`](https://github.com/UnknownAlienHuman/eliot-swarm-controller/actions/runs/50508807544) прошла. Более широкая проверка отображения CLI и Desktop остаётся в #2539.
   - **Файлы.** `crates/eliot-core/src/`, `docs/swarm/tools/ratchet.toml`.
   - **После.** —
   - **Класс.** default.
