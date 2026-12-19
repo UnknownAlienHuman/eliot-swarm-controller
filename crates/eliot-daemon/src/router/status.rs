@@ -1206,7 +1206,18 @@ fn task_cleanup_query_cost_diagnostic() {
         assert_eq!(new, old);
         let global = format!("SELECT task_id, MIN(deadline) FROM ({cleanup}) GROUP BY task_id");
         let expected = 1 + history / 10;
-        assert_eq!(measure(&db, "global cleanup branch only", &global, &[]).len(), expected);
+        let global_before = measure(&db, "global cleanup branch only", &global, &[]);
+        assert_eq!(global_before.len(), expected);
+        if history != 0 {
+            // Scratch database only. Preserve exact first-Start ordering including ties.
+            db.execute_batch("CREATE INDEX diagnostic_task_first_start
+                ON task_runtime_intents(task_id,gen,attempt_id,created_at,rev,op_id)
+                WHERE kind='start';").unwrap();
+            let indexed = measure(&db, "scoped with first-start index", &outer, &[&key,&20_i64]);
+            assert_eq!(indexed, old);
+            let indexed_global = measure(&db, "global with first-start index", &global, &[]);
+            assert_eq!(indexed_global, global_before);
+        }
     }
     drop(db);
     std::fs::remove_dir_all(root).unwrap();

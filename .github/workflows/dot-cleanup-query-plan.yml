@@ -1,7 +1,7 @@
-name: Task cleanup SQLite query diagnostic
+name: Task cleanup first Start index diagnostic
 on:
   push:
-    branches: [stage/task-cleanup-query-cost]
+    branches: [stage/task-cleanup-first-start-index]
 permissions:
   contents: read
 jobs:
@@ -12,5 +12,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Measure SQLite plans and VM steps on a migrated scratch Store
+      - name: Measure the same query and results with one scratch index
         run: cargo test --locked -p eliot-daemon --lib task_cleanup_query_cost_diagnostic -- --nocapture
