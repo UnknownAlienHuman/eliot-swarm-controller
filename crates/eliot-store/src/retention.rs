@@ -254,12 +254,18 @@ impl Store {
             cutoffs
                 .processes
                 .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
-            ReclaimSpace,
         ]);
         Ok(batches
             .into_iter()
             .map(|op| RetentionBatch(op, limit))
             .collect())
+    }
+}
+
+impl RetentionBatch<'static> {
+    /// The maintenance owner schedules one bounded reclaim per invocation.
+    pub fn reclaim_space() -> Self {
+        Self(RetentionOperation::ReclaimSpace, 0)
     }
 }
 
