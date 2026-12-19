@@ -39,7 +39,13 @@ fn prune_update_image_paths(
 ) -> Result<(), String> {
     let mut first_error = None;
     for entry in entries {
-        let path = entry.map_err(|error| format!("read staged image directory: {error}"))?;
+        let path = match entry {
+            Ok(path) => path,
+            Err(error) => {
+                return Err(first_error
+                    .unwrap_or_else(|| format!("read staged image directory: {error}")));
+            }
+        };
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
@@ -93,7 +99,11 @@ fn busy_staged_image_does_not_block_other_images() {
         .unwrap();
     let error = prune_update_image_paths(
         &directory,
-        [Ok(blocked.clone()), Ok(removable.clone()), Ok(retained.clone())],
+        [
+            Ok(blocked.clone()),
+            Ok(removable.clone()),
+            Ok(retained.clone()),
+        ],
         &[digest.as_str()],
         false,
     )
