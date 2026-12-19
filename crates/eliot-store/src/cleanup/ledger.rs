@@ -1074,23 +1074,26 @@ fn git_resource_wakes_on(
     limit: i64,
 ) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
     const DUE: &str = "COALESCE(json_extract(a.body,'$.due_at'),0)";
-    let mut stmt = db!(connection.prepare_cached(&format!(
-        "SELECT a.id,{GIT_COMMON_SQL},{DUE},MIN({DUE}) OVER (),{DUE}<=?1 AS due
-           {RELEASED_GIT}
-            AND json_extract(a.body,'$.parked') IS NULL
-            AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
-          ORDER BY due DESC,json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
+    let mut deadline = db!(connection.prepare_cached(&format!(
+        "SELECT MIN({DUE}) {RELEASED_GIT}
+           AND json_extract(a.body,'$.parked') IS NULL
+           AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?1))"
     )));
-    let mut rows = db!(stmt.query(params![now, exclude, limit.max(1)]));
-    let mut next = None;
+    let next: Option<i64> = db!(deadline.query_row([exclude], |row| row.get(0)));
+    // A future deadline has no head to dispatch. Do not sort or spool
+    // the future inventory into a window just to find that deadline.
+    if limit <= 0 || next.is_none_or(|at| at > now) {
+        return Ok((Vec::new(), next));
+    }
+    let mut stmt = db!(connection.prepare_cached(&format!(
+        "SELECT a.id,{GIT_COMMON_SQL},{DUE} {RELEASED_GIT}
+           AND {DUE}<=?1 AND json_extract(a.body,'$.parked') IS NULL
+           AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
+         ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
+    )));
+    let mut rows = db!(stmt.query(params![now, exclude, limit]));
     let mut heads = Vec::new();
     while let Some(row) = db!(rows.next()) {
-        if next.is_none() {
-            next = db!(row.get(3));
-        }
-        if !db!(row.get::<_, bool>(4)) || limit <= 0 {
-            break;
-        }
         heads.push(DueGitResourceHead {
             id: db!(row.get(0)),
             common: db!(row.get(1)),
@@ -1118,6 +1121,7 @@ fn git_resource_wakes_preserves_deadline_and_page_order() {
         ("parked", json!("site"), Some(-99), Some("waiting")),
         ("busy", json!("busy"), Some(-100), None),
         ("future", json!(42), Some(10), None),
+        ("same-due", json!("site"), Some(-7), None),
     ] {
         let mut body = json!({"kind":"archive_ref","branch":{},"reference":id,"common":common});
         if let Some(due) = due {
@@ -1138,8 +1142,17 @@ fn git_resource_wakes_preserves_deadline_and_page_order() {
         ["null"]
     );
     assert_eq!(next, Some(-7));
+    let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 8).unwrap();
+    assert_eq!(
+        heads.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["null", "negative", "same-due"]
+    );
+    assert_eq!(next, Some(-7));
     let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy","site"]"#, 8).unwrap();
     assert!(heads.is_empty());
+    assert_eq!(next, Some(10));
+    let (heads, next) = git_resource_wakes_on(&db, 10, r#"["busy","site"]"#, 8).unwrap();
+    assert_eq!(heads[0].id, "future");
     assert_eq!(next, Some(10));
     let (heads, next) = git_resource_wakes_on(&db, 0, r#"["busy"]"#, 0).unwrap();
     assert!(heads.is_empty());
@@ -1189,14 +1202,15 @@ impl Store {
         )
     }
 
-    /// Find the next released Git deadline and due heads in one inventory read.
-    /// Keep the old due-head order and leave actual effect selection to the worker.
+    /// Read the deadline and due heads from one committed snapshot.
+    /// A due head identifies work; it does not authorize a filesystem effect.
     pub fn git_resource_wakes(
         &self,
         now: i64,
         exclude: &str,
         limit: i64,
     ) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
+        let _snapshot = self.begin_projection()?;
         git_resource_wakes_on(&self.connection, now, exclude, limit)
     }
 
