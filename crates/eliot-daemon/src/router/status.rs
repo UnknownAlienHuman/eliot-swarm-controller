@@ -142,7 +142,7 @@ impl Router {
             owner_inbox,
             liveness,
             command_without_dispatcher,
-            goals_without_progress,
+            tasks_without_progress,
             ..
         } = projection;
         let DaemonSidebarResponse {
@@ -224,7 +224,7 @@ impl Router {
             harness_checks,
             liveness,
             health: Some(DaemonHealthSummary {
-                goals_without_progress,
+                tasks_without_progress,
                 active_repeat_windows: 0,
             }),
             command_without_dispatcher: Some(command_without_dispatcher),
@@ -986,8 +986,12 @@ fn owner_inbox_projects_only_live_task_stall_envelopes() {
     ).unwrap();
 
     let read = |store: &Store| store.owner_projection_from_snapshot(at, &Default::default(),
-        Some(OwnerInboxPage { after: None, aged_only: false, limit: 20 })).unwrap().items;
-    let items = read(&store);
+        Some(OwnerInboxPage { after: None, aged_only: false, limit: 20 })).unwrap();
+    let projection = read(&store);
+    assert_eq!(projection.tasks_without_progress, 1);
+    assert_eq!(store.owner_projection_from_snapshot(at, &Default::default(), None)
+        .unwrap().tasks_without_progress, 1);
+    let items = projection.items;
     let mut stalls: Vec<_> = items.iter()
         .filter(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON).collect();
     stalls.sort_by(|left, right| left.subject.cmp(&right.subject));
@@ -1003,7 +1007,9 @@ fn owner_inbox_projects_only_live_task_stall_envelopes() {
     store.clear_task_check_stall(&check, at + 1).unwrap();
     db.execute("UPDATE task_runtime_intents SET source_state='closed' WHERE op_id=?1",
         [&runtime]).unwrap();
-    assert!(!read(&store).iter().any(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON));
+    let projection = read(&store);
+    assert_eq!(projection.tasks_without_progress, 0);
+    assert!(!projection.items.iter().any(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON));
     drop(db);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();

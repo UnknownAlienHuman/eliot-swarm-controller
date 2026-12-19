@@ -16,6 +16,10 @@ use legacy_restore::project_legacy_restores;
 
 pub(super) trait OwnerInboxItemSink {
     fn push(&mut self, item: OwnerInboxItem);
+
+    fn push_task_stall(&mut self, item: OwnerInboxItem, _task_id: String) {
+        self.push(item);
+    }
 }
 
 impl OwnerInboxItemSink for Vec<OwnerInboxItem> {
@@ -637,7 +641,7 @@ fn project_supervisor_waits(
             apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
             // Quiet is not a confirmed failure or a permission to interrupt.
             entry.blocks_work = false;
-            items.push(entry);
+            items.push_task_stall(entry, task_id);
             continue;
         }
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {

@@ -1457,7 +1457,9 @@ An Agent diagnosis can include a historical Goal's last status, pause or block
 reason, generation binding and bounded check observation. If a legacy round
 has no proven outcome, history reports it as unknown. No check is scheduled.
 
-`daemon.status.health` reports Goals without progress.
+`daemon.status.health` counts distinct Tasks with visible native-turn or
+CheckRun stall evidence. Ordinary held Tasks do not count. The JSON key
+`goals_without_progress` is retained for older status decoders.
 `active_repeat_windows` stays on the wire for older clients and is always
 zero: repeat windows and the repeated-failure inbox items they fed no
 longer exist.
