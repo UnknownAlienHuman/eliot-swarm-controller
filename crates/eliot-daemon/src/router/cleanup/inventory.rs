@@ -333,7 +333,7 @@ impl Router {
                 if planning
                     && let Some(expected) = &session
                     && store
-                        .native_session_inventory_registered(expected)
+                        .automatic_inventory_registered(expected)
                         .unwrap_or(false)
                 {
                     session = None;
@@ -513,6 +513,17 @@ impl Router {
                 continue;
             }
             branch_updates.push((row, tip));
+        }
+        if planning && known.iter().any(|row| row.kind == ArtifactKind::Build) {
+            known = self
+                .read_snapshot(move |store| {
+                    known.retain(|artifact| {
+                        artifact.kind != ArtifactKind::Build
+                            || !store.automatic_inventory_registered(artifact).unwrap_or(false)
+                    });
+                    Ok(known)
+                })
+                .await?;
         }
         for artifact in known {
             self.inner.store.record_known_artifact(artifact).await?;
