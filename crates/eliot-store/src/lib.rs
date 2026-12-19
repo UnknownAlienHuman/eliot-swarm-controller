@@ -224,3 +224,7 @@ pub use background_wakes::{
     BackgroundWakeToolWindow,
 };
 mod workspace;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;

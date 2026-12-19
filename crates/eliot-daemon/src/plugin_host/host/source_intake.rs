@@ -1690,7 +1690,6 @@ async fn persist_rejected_batch_gap(
 #[cfg(test)]
 #[tokio::test]
 async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
-    use rusqlite::{Connection, params};
     use tokio::io::AsyncWriteExt;
     use tokio::sync::watch;
 
@@ -1707,42 +1706,7 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     };
     let at = now_ms();
     let store = eliot_store::Store::open(&path).unwrap();
-    {
-        // Seed only the frozen owner tuple; let the production Store admit
-        // and commit the incoming native event, not the fixture.
-        let db = Connection::open(&path).unwrap();
-        let tx = db.unchecked_transaction().unwrap();
-        tx.execute(
-            "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
-                 project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
-                 counters,created_at,updated_at,current_attempt_id)
-             VALUES (?1,1,1,'running','fixture','[]','report','direct',0,'[]',
-                 'fixture-project',?1,1,0,0,'{}',?2,?2,?3)",
-            params![runtime.task, at, runtime.attempt_id],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
-                 budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-             VALUES (?1,1,?2,1,'executor',1,'running','spent','observed',?3,'{}',?3,?3)",
-            params![runtime.task, runtime.attempt_id, at],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
-                 state,scope_json,created_at,updated_at,source_state)
-             VALUES (?1,?2,1,1,?3,'start','applied',?4,?5,?5,'open')",
-            params![
-                runtime.op_id,
-                runtime.task,
-                runtime.attempt_id,
-                serde_json::to_string(&runtime).unwrap(),
-                at,
-            ],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    }
+    eliot_store::test_support::seed_task_source_intake(&path, &runtime, at);
     let store = Arc::new(crate::rpc_latency::StoreLock::new(
         store,
         eliot_store::ProjectionReaders::new(path.clone()),
@@ -1821,14 +1785,7 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     assert_eq!((replay.value.first_seq, replay.value.last_seq), (event.seq, event.seq));
     reopened.ack(frame, digest, &replay.value).await.unwrap();
     assert!(reopened.pending().await.unwrap().is_empty());
-    let db = Connection::open(&path).unwrap();
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM events WHERE task_id=?1 AND native_id='fixture-native-event'",
-        [&runtime.task],
-        |row| row.get(0),
-    ).unwrap();
-    assert_eq!(count, 1);
-    drop(db);
+    assert_eq!(eliot_store::test_support::count_task_source_events(&path, &runtime, "fixture-native-event"), 1);
     drop(reopened);
     drop(reopened_store);
     let _ = std::fs::remove_file(root.join("eliot.db"));

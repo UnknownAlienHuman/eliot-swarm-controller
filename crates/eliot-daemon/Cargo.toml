@@ -69,4 +69,4 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-rusqlite.workspace = true
+eliot-store = { workspace = true, features = ["test-support"] }
