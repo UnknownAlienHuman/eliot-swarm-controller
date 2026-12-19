@@ -813,3 +813,96 @@ fn owner_inbox_keeps_other_tasks_during_routing_publication() {
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(test)]
+#[test]
+fn owner_inbox_does_not_schedule_parked_start() {
+    use eliot_store::{OwnerInboxPage, ProjectRegistrationInput, Store};
+    use rusqlite::{Connection, params};
+    use serde_json::json;
+
+    crate::register_test_harness_metadata();
+    let id = || ulid::Ulid::generate().to_string();
+    let root = std::env::temp_dir().join(format!("swarm-parked-start-{}", id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let at = super::now_ms();
+    let due = at + 2_000;
+    let mut store = Store::open(&path).unwrap();
+    let project = "fixture-project";
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &ProjectRegistrationInput {
+        id: project.into(),
+        checkout: checkout.clone(),
+        repo_common_dir: checkout,
+        git: None,
+        profiles: vec![],
+        actions: vec![],
+    }, at).unwrap();
+
+    let parked = id();
+    let parked_attempt = id();
+    let stopping = id();
+    let stopping_attempt = id();
+    let custody = format!("task-custody:{parked_attempt}");
+    let detail = "Runtime journal frame format or sequence is invalid";
+    let parked_counters = json!({"waits": {(custody.clone()): {
+        "value": {
+            "reason": "task_custody_unproven", "next_at_ms": null,
+            "next_step": detail, "owner_action": null
+        },
+        "since": at
+    }}});
+    {
+        let db = Connection::open(&path).unwrap();
+        for (task, attempt, kind, attempt_status, diagnosis, parked_wait, counters) in [
+            (&parked, &parked_attempt, "start", "starting", detail, true, parked_counters),
+            (&stopping, &stopping_attempt, "stop", "stopping", "Runtime is still draining", false, json!({})),
+        ] {
+            let op = id();
+            db.execute(
+                "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                     project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                     counters,created_at,updated_at,current_attempt_id)
+                 VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
+                     ?2,?1,1,0,0,?3,?4,?4,?5)",
+                params![task, project, counters.to_string(), at, attempt],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO export_pending(task_id,rev,definition) VALUES (?1,1,'{}')",
+                [task],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                     budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                 VALUES (?1,1,?2,1,'executor',1,?3,'reserved','unknown',?4,'{}',?5,?5)",
+                params![task, attempt, attempt_status, due, at],
+            ).unwrap();
+            let reason = json!({"reason": null, "wait": {
+                "detail": diagnosis, "failures": 1, "retry_at_ms": due, "owner_wait": parked_wait
+            }});
+            let scope = json!({"task": task, "rev": 1, "gen": 1, "op_id": op, "attempt_id": attempt});
+            db.execute(
+                "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,
+                     state,scope_json,created_at,updated_at)
+                 VALUES (?1,?2,1,1,?3,?4,?5,'unknown',?6,?7,?7)",
+                params![op, task, attempt, kind, reason.to_string(), scope.to_string(), at],
+            ).unwrap();
+        }
+    }
+    let result = store.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
+        after: None,
+        aged_only: false,
+        limit: 20,
+    })).unwrap();
+    let custody = result.items.iter().find(|item| item.subject == custody).unwrap();
+    let custody_wait = custody.wait.as_ref().unwrap();
+    assert_eq!(custody_wait.next_at_ms, None);
+    assert_eq!(custody_wait.next_step, detail);
+    assert!(!result.items.iter().any(|item| item.subject == format!("task:{parked}")));
+    let live_stop = result.items.iter().find(|item| item.subject == format!("task:{stopping}")).unwrap();
+    assert_eq!(live_stop.detail.as_deref(), Some("Runtime is still draining"));
+    assert_eq!(live_stop.wait.as_ref().unwrap().next_at_ms, Some(due));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
