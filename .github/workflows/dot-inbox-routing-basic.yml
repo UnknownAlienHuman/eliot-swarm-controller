@@ -1,0 +1,23 @@
+name: Inbox routing basic acceptance
+on:
+  push:
+    branches: [stage/inbox-routing-basic]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and run CLI
+        run: |
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/debug/swarm.exe --version
+      - name: Test the real routing input classifier on SQLite
+        run: cargo test --locked -p eliot-store --lib task_routing_input_marks_unavailable_snapshot_but_not_sql_failure -- --nocapture
+      - name: Check existing daemon Store regressions
+        run: cargo test --locked -p eliot-daemon --lib
