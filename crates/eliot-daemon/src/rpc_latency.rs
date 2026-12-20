@@ -869,7 +869,7 @@ mod writer {
             arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
             begin_secret_scan(scope: &CommandScope, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<SecretScanWork>>;
-            begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
+            begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
             begin_task_detector_steer(steer: &TaskDetectorSteer, text: Result<String>, disk_blocker: Option<String>, now: i64) -> Result<Change<Option<eliot_core::TaskAttemptInitialSendParams>>>;
             begin_task_initial_turn(scope: &CommandScope, turn_op_id: &str, text: Result<String>, now: i64) -> Result<Option<(String, eliot_core::TaskAttemptInitialSendParams)>>;
             begin_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, executable: &RouteExecutableIdentity, profile: &Value, now: i64) -> Result<bool>;

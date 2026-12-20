@@ -96,6 +96,7 @@ impl PreparedSecretScan {
             boot_id: boot_id()?,
             deadline_at: i64::MAX,
             cargo_cache_key: None,
+            failure_series: None,
             cleanup_pending: false,
             armed: false,
             detached_worker: false,
