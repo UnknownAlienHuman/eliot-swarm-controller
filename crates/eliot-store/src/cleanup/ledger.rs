@@ -1632,7 +1632,7 @@ pub(crate) enum CleanupPrune {
 }
 
 impl CleanupPrune {
-    pub(crate) fn prepare(db: &Connection, now: i64, limit: i64) -> Result<Vec<Self>> {
+    pub(crate) fn prepare_plans(db: &Connection, now: i64, limit: i64) -> Result<Option<Self>> {
         let cutoff = cleanup_metadata_cutoff(now);
         let select = |sql: String| {
             db.query_row(
@@ -1644,14 +1644,14 @@ impl CleanupPrune {
         };
         let settled = select(settled_cleanup_plan_select())?;
         let stale = select(stale_cleanup_plan_select())?;
-        let mut batches = Vec::new();
-        if settled != "[]" || stale != "[]" {
-            batches.push(Self::Plans {
-                cutoff,
-                settled,
-                stale,
-            });
-        }
+        Ok((settled != "[]" || stale != "[]").then_some(Self::Plans {
+            cutoff,
+            settled,
+            stale,
+        }))
+    }
+
+    pub(crate) fn prepare_tombstones(db: &Connection, limit: i64) -> Result<Option<Self>> {
         let ids = db
             .query_row(
                 &format!(
@@ -1662,10 +1662,7 @@ impl CleanupPrune {
                 |row| row.get::<_, String>(0),
             )
             .map_err(sql_error!())?;
-        if ids != "[]" {
-            batches.push(Self::Tombstones(ids));
-        }
-        Ok(batches)
+        Ok((ids != "[]").then_some(Self::Tombstones(ids)))
     }
 }
 
