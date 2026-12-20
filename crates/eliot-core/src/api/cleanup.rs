@@ -735,6 +735,7 @@ impl CleanupApplyAllRequest {
             scope: self.scope,
             project: self.project.clone(),
             older_than: self.older_than,
+            refresh_inventory: false,
             stopped_worktree_holds: false,
             stopped_older_than: None,
             retire_native_store: None,
