@@ -93,6 +93,9 @@ impl Router {
     ) -> Result<RpcReply<DaemonStatusResponse>> {
         let request = params.decode()?;
         request.validate()?;
+        if request.rpc_latency {
+            crate::maintenance::stage_snapshot(&self.secret_policy_snapshot());
+        }
         let mut unknown_commands = self.inner.bus.unknown_ids();
         let readers = self.inner.projection_readers.clone();
         let router = self.clone();
