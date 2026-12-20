@@ -1652,7 +1652,7 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     let mut store = Store::open(&path).unwrap();
     let scope = CommandScope {
         op_id: "manager-runtime".into(),
-        task: "fixture".into(),
+        task: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
         rev: 1,
         r#gen: 1,
         attempt_id: "manager".into(),
@@ -1669,21 +1669,21 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         "INSERT INTO tasks(id,rev,status,gen,request,scope,kind,mode,review,depends,
             budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,
             created_at,updated_at,current_attempt_id)
-         VALUES ('fixture',1,'held',1,'{}','[]','report','aggregate',0,'[]',
-            'fixture',1,1,0,'{}',1,1,'manager');
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'held',1,'{}','[]','report','aggregate',0,'[]',
+            '01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,0,'{}',1,1,'manager');
          INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-         VALUES ('fixture',1,'manager',1,'manager',1,'running','spent','observed',0,'{}',1,1);
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'manager',1,'manager',1,'running','spent','observed',0,'{}',1,1);
          INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
             task_id,rev,gen,source_seq,digest,applied,outcome)
-         VALUES ('manager','manager-runtime','original','fixture',1,1,101,x'00',0,'null'),
-                ('manager','manager-runtime','follow-up','fixture',1,1,102,x'00',0,'null');
+         VALUES ('manager','manager-runtime','original','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,101,x'00',0,'null'),
+                ('manager','manager-runtime','follow-up','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,102,x'00',0,'null');
          INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
-         VALUES ('legacy','fixture','manager',102,'{}','applied',1);",
+         VALUES ('legacy','01ARZ3NDEKTSV4RRFFQ69G5FAV','manager',102,'{}','applied',1);",
     ).unwrap();
     tx.execute(
         "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
-         VALUES (?1,'fixture','manager',101,?2,'sending',1)",
+         VALUES (?1,'01ARZ3NDEKTSV4RRFFQ69G5FAV','manager',101,?2,'sending',1)",
         params![steer.op_id, encode_json(&steer.scope).unwrap()],
     ).unwrap();
     let mut wrong = steer.scope.clone();
@@ -1701,27 +1701,27 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 4,
     ).unwrap(), 0);
     tx.execute_batch(
-        "UPDATE tasks SET held_reason='children' WHERE id='fixture';
+        "UPDATE tasks SET held_reason='children' WHERE id='01ARZ3NDEKTSV4RRFFQ69G5FAV';
          UPDATE task_attempts SET n=2,status='stopped' WHERE attempt_id='manager';
          INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-         VALUES ('fixture',1,'prior',1,'manager',1,'stopped','spent','observed',0,'{}',1,1);
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'prior',1,'manager',1,'stopped','spent','observed',0,'{}',1,1);
          INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
             stop_proof_json,qualification_binding_json,updated_at)
-         VALUES ('fixture',1,'manager','task','{}','{}',1),
-                ('fixture',1,'prior','task','{}','{}',1);
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'manager','task','{}','{}',1),
+                ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'prior','task','{}','{}',1);
          INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
             task_id,rev,gen,source_seq,digest,applied,outcome)
-         VALUES ('prior','prior-runtime','first','fixture',1,1,99,x'00',0,'null'),
-                ('prior','prior-runtime','expected','fixture',1,1,100,x'00',0,'null');
+         VALUES ('prior','prior-runtime','first','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,99,x'00',0,'null'),
+                ('prior','prior-runtime','expected','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,100,x'00',0,'null');
          INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,
             updated_at,applied_turn_id)
-         VALUES ('manager-report-99','fixture','prior',99,'{}','applied',1,'wrong');
+         VALUES ('manager-report-99','01ARZ3NDEKTSV4RRFFQ69G5FAV','prior',99,'{}','applied',1,'wrong');
          INSERT INTO task_runtime_intents (op_id,task_id,rev,gen,attempt_id,kind,reason,
             state,source_state,scope_json,created_at,updated_at)
-         VALUES ('missing-report-stop-100','fixture',1,1,'prior','stop','missing_report',
+         VALUES ('missing-report-stop-100','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,'prior','stop','missing_report',
                  'confirmed_absent','closed','{}',1,1),
-                ('missing-report-stop-102','fixture',1,1,'manager','stop','missing_report',
+                ('missing-report-stop-102','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,'manager','stop','missing_report',
                  'confirmed_absent','closed','{}',1,1);"
     ).unwrap();
     let stop = CommandScope { op_id: "missing-report-stop-102".into(), ..steer.scope.clone() };
@@ -1734,16 +1734,16 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     let stale = CommandScope { rev: 2, ..stop.clone() };
     assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
     tx.execute(
-        "UPDATE tasks SET counters=?1 WHERE id='fixture'",
+        "UPDATE tasks SET counters=?1 WHERE id='01ARZ3NDEKTSV4RRFFQ69G5FAV'",
         [crate::tasks::initial_task_counters().unwrap()],
     ).unwrap();
     let binding = serde_json::json!({
-        "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1",
-        "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
-        "process_profile_rev":"fixture"
+        "route_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1",
+        "model":"01ARZ3NDEKTSV4RRFFQ69G5FAV","account_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","process_profile_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "process_profile_rev":"01ARZ3NDEKTSV4RRFFQ69G5FAV"
     });
     tx.execute(
-        "UPDATE task_attempts SET route_binding_json=?1 WHERE task_id='fixture'",
+        "UPDATE task_attempts SET route_binding_json=?1 WHERE task_id='01ARZ3NDEKTSV4RRFFQ69G5FAV'",
         [binding.to_string()],
     ).unwrap();
     let proof = insert_task_event(
@@ -1768,7 +1768,7 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     store.connection.execute(
         "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
           requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
-         VALUES ('task:manager',1,'fixture',?1,?1,'fixture',
+         VALUES ('task:manager',1,'01ARZ3NDEKTSV4RRFFQ69G5FAV',?1,?1,'01ARZ3NDEKTSV4RRFFQ69G5FAV',
             '0123456789012345678901234567890123456789',?1,'[]','ready',7)",
         [root_path.as_ref()],
     ).unwrap();
@@ -1798,66 +1798,82 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         store.connection.execute(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
                budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-             VALUES ('fixture',1,?1,1,'analyst',?2,'stopped','spent','observed',0,?3,10,10)",
+             VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,?1,1,'analyst',?2,'stopped','spent','observed',0,?3,10,10)",
             params![id,n,binding.to_string()],
         ).unwrap();
         store.connection.execute(
             "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
                stop_proof_json,qualification_binding_json,updated_at)
-             VALUES ('fixture',1,?1,'task','{}','{}',10)", [id],
+             VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,?1,'task','{}','{}',10)", [id],
         ).unwrap();
         store.connection.execute(
             "INSERT INTO task_counter_observations(attempt_id,runtime_id,native_turn_id,task_id,
                rev,gen,source_seq,digest,applied,outcome)
-             VALUES (?1,?1,'first','fixture',1,1,?2,x'00',0,'null'),
-                    (?1,?1,'second','fixture',1,1,?3,x'00',0,'null')",
+             VALUES (?1,?1,'first','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,?2,x'00',0,'null'),
+                    (?1,?1,'second','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,?3,x'00',0,'null')",
             params![id,first,second],
         ).unwrap();
         store.connection.execute(
             "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,
-               updated_at,applied_turn_id) VALUES (?1,'fixture',?2,?3,'{}','applied',10,'second')",
+               updated_at,applied_turn_id) VALUES (?1,'01ARZ3NDEKTSV4RRFFQ69G5FAV',?2,?3,'{}','applied',10,'second')",
             params![format!("analyst-report-{first}"),id,first],
         ).unwrap();
         let start = serde_json::json!({"analysis_packet_digest":packet}).to_string();
         store.connection.execute(
             "INSERT INTO task_runtime_intents (op_id,task_id,rev,gen,attempt_id,kind,reason,
               state,source_state,scope_json,created_at,updated_at)
-             VALUES (?1,'fixture',1,1,?1,'start',?3,'applied','closed','{}',9,10),
-                    (?2,'fixture',1,1,?1,'stop','missing_report','confirmed_absent','closed','{}',9,10)",
+             VALUES (?1,'01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,?1,'start',?3,'applied','closed','{}',9,10),
+                    (?2,'01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,?1,'stop','missing_report','confirmed_absent','closed','{}',9,10)",
             params![id,format!("missing-report-stop-{second}"),start],
         ).unwrap();
     }
     store.connection.execute_batch(
-        "UPDATE tasks SET current_attempt_id='analyst-b' WHERE id='fixture';
-         UPDATE task_analysis_subjects SET analyst_attempt_id='analyst-b' WHERE task_id='fixture';
+        "UPDATE tasks SET current_attempt_id='analyst-b' WHERE id='01ARZ3NDEKTSV4RRFFQ69G5FAV';
+         UPDATE task_analysis_subjects SET analyst_attempt_id='analyst-b' WHERE task_id='01ARZ3NDEKTSV4RRFFQ69G5FAV';
          UPDATE task_runtime_intents SET reason='{}' WHERE op_id='analyst-a';"
     ).unwrap();
     assert_eq!(repeated_analyst_omission_on(
-        &store.connection, "fixture", 1, 1, "analyst-b", &subject.packet_digest,
+        &store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1, 1, "analyst-b", &subject.packet_digest,
     ).unwrap(), None);
     store.connection.execute(
         "UPDATE task_runtime_intents SET reason=?1 WHERE op_id='analyst-a'",
         [serde_json::json!({"analysis_packet_digest":subject.packet_digest}).to_string()],
     ).unwrap();
     let tx = store.connection.transaction().unwrap();
-    let state = load_task_execution_state_on(&tx, "fixture").unwrap();
+    let state = load_task_execution_state_on(&tx, "01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
     let event = super::analysis::record_analyst_exit_tx(&tx, &state, 11).unwrap().unwrap();
     assert_eq!(event.kind, "task.analyst_repair_required");
     tx.commit().unwrap();
-    assert!(store.task_analysis_subject("fixture").unwrap().is_none());
+    assert!(store.task_analysis_subject("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap().is_none());
     assert!(store.task_analysis_admission(&subject).unwrap().is_none());
-    let wait = crate::tasks::task_owner_wait_on(&store.connection, "fixture", "analysis").unwrap();
+    let wait = crate::tasks::task_owner_wait_on(&store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "analysis").unwrap();
     assert_eq!(wait.next_at_ms, None);
     assert!(wait.owner_action.is_some());
     let repair = core::api::TaskInfraFixedRequest {
-        id: ulid::Ulid::generate().to_string(), task_id: "fixture".into(), expected_rev: 1,
+        id: ulid::Ulid::generate().to_string(), task_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(), expected_rev: 1,
     };
     let secrets = core::SecretPolicy::default();
-    store.mark_task_infra_fixed("owner", &repair, &secrets, 12).unwrap();
-    assert_eq!(store.task_analysis_subject("fixture").unwrap().unwrap(), subject);
+    let stale_repair = core::api::TaskInfraFixedRequest {
+        id: ulid::Ulid::generate().to_string(), expected_rev: 2, ..repair.clone()
+    };
+    assert_eq!(
+        store.mark_task_infra_fixed("owner", &stale_repair, &secrets, 12).unwrap_err().code,
+        ErrorCode::StaleRevision,
+    );
+    assert_eq!(
+        store.mark_task_infra_fixed("analyst", &repair, &secrets, 12).unwrap_err().code,
+        ErrorCode::NotAllowed,
+    );
+    assert!(store.task_analysis_admission(&subject).unwrap().is_none());
+    let applied = store.mark_task_infra_fixed("owner", &repair, &secrets, 13).unwrap();
+    assert!(applied.events.iter().any(|event| event.kind == "task.infra_fixed"));
+    let replay = store.mark_task_infra_fixed("owner", &repair, &secrets, 14).unwrap();
+    assert_eq!(replay.value, applied.value);
+    assert!(replay.events.is_empty());
+    assert_eq!(store.task_analysis_subject("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap().unwrap(), subject);
     assert!(store.task_analysis_admission(&subject).unwrap().is_some());
     assert_eq!(repeated_analyst_omission_on(
-        &store.connection, "fixture", 1, 1, "analyst-b", &subject.packet_digest,
+        &store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1, 1, "analyst-b", &subject.packet_digest,
     ).unwrap(), None);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
