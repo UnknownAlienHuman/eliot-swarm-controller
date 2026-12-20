@@ -328,6 +328,12 @@ pub(crate) fn record_slow_writer(
     );
 }
 
+pub(crate) fn record_retention_stage(policy: &SecretPolicy, detail: Value) {
+    if let Value::Object(detail) = detail {
+        write_record(policy, "daemon.retention_stage_snapshot", &[], None, Some(detail), None);
+    }
+}
+
 pub(crate) fn record_writer_holds(
     policy: &SecretPolicy,
     sites: &[eliot_core::api::RpcStoreWriterHold],
