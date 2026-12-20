@@ -1441,11 +1441,14 @@ impl Store {
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
                 scope: scope.clone(), outcome: disposition, continuation,
             })?;
-            let event = insert_task_event(tx, now, event_kind, &scope.task, json!({
+            let mut data = json!({
                 "scope":scope,"check_run_id":run.as_ref().map(|run| &run.id),"check_run_ids":check_run_ids,
                 "exit_code":exit_code,"reason":reason,"detail":findings,"false_done":transition.state.false_done,
-                "prior_check_run_id":prior_check,
-            }))?;
+            });
+            if let Some(prior) = prior_check {
+                data["prior_check_run_id"] = json!(prior);
+            }
+            let event = insert_task_event(tx, now, event_kind, &scope.task, data)?;
             let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
@@ -3545,6 +3548,9 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     let root = std::env::temp_dir().join(format!("swarm-check-series-{}", ulid::Ulid::generate()));
     std::fs::create_dir(&root).unwrap();
     let mut store = Store::open(&root.join("eliot.db")).unwrap();
+    let mut workflow = core::api::WorkflowDefinition::default();
+    workflow.gate.claim = "owner".into();
+    store.bootstrap_definitions(Some(&workflow), None, false, None).unwrap();
     let tx = store.connection.transaction().unwrap();
     let binding = serde_json::json!({
         "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],
@@ -3566,6 +3572,12 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
          VALUES ('fixture',1,'executor',1,'executor',1,'parked','spent','observed',0,?1,1,1)",
         [binding.to_string()],
     ).unwrap();
+    tx.execute(
+        "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+           native_scope,native_ref,stop_proof_json,updated_at)
+         VALUES ('fixture',1,'executor','task','fixture','fixture','{}',1)", [],
+    ).unwrap();
+    tx.commit().unwrap();
     let receipt = TaskCheckReceipt {
         job_id: "fixture".into(), boot_id: "fixture".into(), deadline_at: i64::MAX,
         cargo_cache_key: None, failure_series: None, cleanup_pending: false, armed: false,
@@ -3578,9 +3590,19 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     let mut selected = Vec::new();
     for (n, submission, commit, env) in [
         (1, "done-a", "a", "f"),
-        (2, "done-b", "b", "f"),
+        (2, "done-b", "b", "e"),
         (3, "done-c", "c", "e"),
     ] {
+        // Native continuation and the next submission are fixtures. Each
+        // check still freezes and settles through the production Store paths.
+        let tx = store.connection.transaction().unwrap();
+        tx.execute_batch(
+            "UPDATE tasks SET status='checking',held_reason=NULL WHERE id='fixture';
+             UPDATE task_attempts SET status='parked' WHERE attempt_id='executor';
+             UPDATE task_attempt_custody SET stop_proof_json='{}' WHERE attempt_id='executor';
+             UPDATE task_runtime_intents SET state='applied',source_state='closed'
+               WHERE attempt_id='executor' AND kind='start' AND state='planned';",
+        ).unwrap();
         let scope = CommandScope {
             task: "fixture".into(), rev: 1, r#gen: 1,
             attempt_id: "executor".into(), op_id: submission.into(),
@@ -3608,32 +3630,40 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
         run.local_receipt = Some(Box::new(decode(&stored).unwrap()));
         let digest = "d".repeat(64);
         let prior = prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap();
-        assert_eq!(prior.as_deref(), (n == 2).then_some("done-a-verify"));
-        if n == 2 {
+        assert_eq!(prior.as_deref(), (n == 3).then_some("done-b-verify"));
+        if n == 3 {
             let original = run.local_receipt.as_mut().unwrap().failure_series.as_mut().unwrap();
-            original.submission_id = "done-a".into();
+            original.submission_id = "done-b".into();
             assert_eq!(prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap(), None);
             run.local_receipt.as_mut().unwrap().failure_series.as_mut().unwrap().submission_id = submission.into();
         }
         assert_eq!(prior_matching_check_failure_on(&tx, &run, 8, Some(&digest)).unwrap(), None);
         assert_eq!(prior_matching_check_failure_on(&tx, &run, 7, Some(&"c".repeat(64))).unwrap(), None);
-        let state = load_task_execution_state_on(&tx, "fixture").unwrap();
-        let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
-            scope, outcome: if prior.is_some() { TaskCheckTransition::RepeatedVerifiedRed }
-                else { TaskCheckTransition::VerifiedRed },
-            continuation: Some(core::TaskCheckContinuation { op_id: "continue".into(), text: "rework".into() }),
-        }).unwrap();
-        assert_eq!(transition.state.status, if n == 2 { TaskStatus::Held } else { TaskStatus::Running });
-        assert_eq!(transition.state.current_attempt.unwrap().id, "executor");
-        assert_eq!(transition.state.false_done, 0);
-        tx.execute(
-            "UPDATE check_runs SET status='failed',exit_code=7,output_digest=?2,finished_at=?3 WHERE id=?1",
-            params![run.id,digest,n*10+1],
-        ).unwrap();
+        tx.commit().unwrap();
+        let outcome = TaskCheckOutcome::Failed {
+            exit_code: 7, findings: "same required verification failure".into(),
+            output_digest: Some(digest),
+        };
+        let events = store.settle_task_check("fixture", Some((&run, outcome.clone())), None, n * 10 + 1)
+            .unwrap();
+        let red = events.iter().find(|event| event.kind == "task.checks_red").unwrap();
+        let state = load_task_execution_state_on(&store.connection, "fixture").unwrap();
+        assert_eq!(state.status, if n == 3 { TaskStatus::Held } else { TaskStatus::Running });
+        assert_eq!(state.current_attempt.unwrap().id, "executor");
+        assert_eq!(state.false_done, 0);
+        if n == 3 {
+            assert_eq!(red.data["prior_check_run_id"], "done-b-verify");
+            assert_eq!(events.iter().filter(|event| event.kind == "task.analysis_requested").count(), 1);
+            assert!(store.task_analysis_subject("fixture").unwrap().is_some());
+        } else {
+            assert!(red.data.get("prior_check_run_id").is_none());
+            assert!(store.task_analysis_subject("fixture").unwrap().is_none());
+        }
+        assert!(store.settle_task_check("fixture", Some((&run, outcome)), None, n * 10 + 2)
+            .unwrap().is_empty());
         selected.push(run.subject_key);
     }
-    assert_ne!(selected[0], selected[1]);
-    drop(tx);
+    assert_ne!(selected[1], selected[2]);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
