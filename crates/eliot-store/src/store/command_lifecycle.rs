@@ -577,7 +577,7 @@ fn harness_upgrade_resume_requires_latest_proven_unconsumed_stop() {
         store.connection.execute(
             "INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,
                  args,state,outcome,created_at,updated_at,config_revision)
-             VALUES (?1,?2,'stop','fixture',?3,1,'stop',?4,'applied',?5,10,10,0)",
+             VALUES (?1,?2,'command.submit',zeroblob(32),?3,1,'stop',?4,'applied',?5,10,10,0)",
             params![id, dispatch::HARNESS_UPGRADE_PRINCIPAL, target,
                 json!({"resume_id": resume}).to_string(), proof.to_string()],
         ).unwrap();
@@ -592,16 +592,22 @@ fn harness_upgrade_resume_requires_latest_proven_unconsumed_stop() {
     ).unwrap();
     let snapshot = readers.snapshot().unwrap();
     let agent = snapshot.get_agent("a1").unwrap().unwrap();
-    assert_eq!(snapshot.pending_harness_upgrade_resume(&agent).unwrap().as_deref(), Some("resume1"));
+    assert_eq!(
+        snapshot.pending_harness_upgrade_resume(&agent).unwrap().as_deref(),
+        Some("resume1"),
+    );
     store.connection.execute_batch(
         "INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,
              args,state,created_at,updated_at,config_revision)
-         VALUES ('owner-stop','owner','stop','fixture',1,1,'stop','{}','accepted',10,10,0),
-                ('resume2','owner','resume','fixture',2,1,'resume','{}','accepted',10,10,0);",
+         VALUES ('owner-stop','owner','command.submit',zeroblob(32),1,1,'stop','{}','accepted',10,10,0),
+                ('resume2','owner','command.submit',zeroblob(32),2,1,'resume','{}','accepted',10,10,0);",
     ).unwrap();
     // The committed projection can be stale. The exact selector used again
     // under admission rejects the newer Owner Stop and the consumed Resume.
-    assert_eq!(snapshot.pending_harness_upgrade_resume(&agent).unwrap().as_deref(), Some("resume1"));
+    assert_eq!(
+        snapshot.pending_harness_upgrade_resume(&agent).unwrap().as_deref(),
+        Some("resume1"),
+    );
     assert_eq!(store.pending_harness_upgrade_resume(&agent).unwrap(), None);
     assert_eq!(candidates(), vec![("a1".to_owned(), None), ("a2".to_owned(), None)]);
     drop(snapshot);

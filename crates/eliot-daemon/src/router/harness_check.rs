@@ -81,19 +81,36 @@ impl Router {
     /// The PluginHost owns live generations; the retained Stop and Resume
     /// receipts own interrupted handoffs.
     async fn maintain_harness_upgrades(&self) -> Result<()> {
-        for (id, generation) in self.inner.plugin_host.live_source_generations() {
+        let owned = self.inner.plugin_host.live_source_generations();
+        for keys in owned.chunks(CLEANUP_CANDIDATE_PAGE) {
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
-            let key = id.clone();
-            let result = match self.read_snapshot(move |store| store.get_agent(&key)).await {
-                Ok(Some(agent)) if agent.generation == generation => {
-                    self.advance_harness_upgrade(&agent, None).await
+            let keys = keys.to_vec();
+            let live = self
+                .read_snapshot(move |store| {
+                    Ok(keys
+                        .into_iter()
+                        .filter_map(|(id, generation)| match store.get_agent(&id) {
+                            Ok(Some(agent)) if agent.generation == generation => {
+                                Some((id, Ok(agent)))
+                            }
+                            Ok(_) => None,
+                            Err(error) => Some((id, Err(error))),
+                        })
+                        .collect::<Vec<_>>())
+                })
+                .await?;
+            for (id, agent) in live {
+                if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                    return Ok(());
                 }
-                Ok(_) => Ok(()),
-                Err(error) => Err(error),
-            };
-            self.report_harness_upgrade_error(&id, result);
+                let result = match agent {
+                    Ok(agent) => self.advance_harness_upgrade(&agent, None).await,
+                    Err(error) => Err(error),
+                };
+                self.report_harness_upgrade_error(&id, result);
+            }
         }
 
         let mut after = None;
