@@ -1685,7 +1685,7 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     let stale = CommandScope { rev: 2, ..stop.clone() };
     assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
     let binding = serde_json::json!({
-        "route_id":"fixture","routes_rev":1,"harness":"muse","verified_version":"1",
+        "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1",
         "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
         "process_profile_rev":"fixture"
     });
