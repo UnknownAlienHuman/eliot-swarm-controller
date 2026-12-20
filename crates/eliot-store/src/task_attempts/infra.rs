@@ -241,7 +241,7 @@ impl Store {
                 // Owner journal replay hashes the complete outcome, including
                 // events. Freeze the exact Stop in that hash without changing
                 // the public request or historical repair frame shape.
-                let analyst_stop = super::analysis::analyst_report_repair_on(tx, &request.task_id)?;
+                let analyst_stop = crate::tasks::analyst_report_repair_on(tx, &request.task_id)?;
                 let response = if scan_retry {
                     let state = load_task_execution_state_on(tx, &request.task_id)?;
                     if state.held_reason.as_deref() == Some("infra:secret_scan") {
@@ -343,7 +343,7 @@ impl Store {
             if let Some(event) = super::analysis::record_analyst_exit_tx(tx, &state, now)? {
                 return Ok(vec![event]);
             }
-            if super::analysis::analyst_report_repair_on(tx, task)?.is_some() {
+            if crate::tasks::analyst_report_repair_on(tx, task)?.is_some() {
                 return Ok(Vec::new());
             }
             let mut retry = match task_infra_retry_on(tx, task)? {
@@ -464,7 +464,7 @@ fn recover_aux_infra_tx(
         ));
     }
     if kind == InfraRetryKind::Analysis
-        && let Some(stop) = super::analysis::analyst_report_repair_on(tx, task)?
+        && let Some(stop) = crate::tasks::analyst_report_repair_on(tx, task)?
     {
         if probe.is_some() {
             return Err(Error::new(ErrorCode::StaleSubject, "Analyst repair requires an Owner action"));

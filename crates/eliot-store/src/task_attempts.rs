@@ -13,7 +13,6 @@ pub use runtime::TaskControllerAction;
 mod admission_gate;
 mod adoption;
 mod analysis;
-pub(crate) use analysis::analyst_report_repair_on;
 mod claim;
 mod claim_admission;
 mod corrections;

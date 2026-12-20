@@ -488,24 +488,6 @@ pub(super) fn record_analyst_exit_tx(
     )?))
 }
 
-/// The pending action belongs to the exact settled Stop and active packet.
-pub(crate) fn analyst_report_repair_on(conn: &Connection, task: &str) -> Result<Option<String>> {
-    Ok(db!(conn.query_row(
-        "SELECT i.op_id FROM tasks t
-         JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-         JOIN task_runtime_intents i ON i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
-         WHERE t.id=?1 AND t.status='held' AND t.held_reason='analysis'
-           AND s.closed_at IS NULL AND s.verdict IS NULL AND s.analyst_attempt_id IS NULL
-           AND s.executor_attempt_id=t.current_attempt_id
-           AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
-           AND CASE WHEN json_valid(i.reason) THEN
-             json_extract(i.reason,'$.analysis_packet_digest')=s.packet_digest
-             AND json_type(i.reason,'$.analysis_repair_pending')='true' ELSE 0 END
-         ORDER BY i.updated_at DESC,i.op_id DESC LIMIT 1",
-        [task], |row| row.get(0),
-    ).optional()))
-}
-
 fn active_analyst_subject(
     tx: &Transaction<'_>,
     scope: &CommandScope,

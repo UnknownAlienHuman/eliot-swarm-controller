@@ -16,7 +16,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional());
-        if raw.is_some() && analyst_report_repair_on(&self.connection, task)?.is_some() {
+        if raw.is_some() && tasks::analyst_report_repair_on(&self.connection, task)?.is_some() {
             return Ok(None);
         }
         raw.as_deref().map(decode_analysis_subject).transpose()
@@ -61,7 +61,7 @@ pub(super) fn analysis_admission_on(
         || state.held_reason.as_deref() != Some("analysis")
         || state.rev != subject.rev
         || state.r#gen != subject.r#gen
-        || analyst_report_repair_on(conn, &state.task_id)?.is_some()
+        || tasks::analyst_report_repair_on(conn, &state.task_id)?.is_some()
         || tasks::task_aux_restarts_on(conn, &state.task_id)? >= 3
     {
         return Ok(None);
