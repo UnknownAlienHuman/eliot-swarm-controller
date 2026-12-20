@@ -1277,14 +1277,15 @@ restart history discovery; tombstones and receipts are visited after their
 potential releasing families drain. A candidate that becomes eligible after
 its family has drained is reconsidered on the next maintenance wake.
 The owner-requested pass still visits all families within the existing
-manual bounds. Each sweep checkpoints the WAL once outside the Store writer
-lock, even when no rows expire.
+manual bounds. A finished pass checkpoints the WAL once outside the Store
+writer lock, even when no rows expire. An orderly shutdown can report partial
+deletion counts without starting a checkpoint.
 A passive checkpoint that copies all frames is followed by a truncate
 attempt when the WAL exceeds 4 MiB. Both checkpoints use a zero busy timeout.
 If a reader or writer keeps the WAL in use, maintenance reports the busy
-checkpoint and retries on a later epoch. Pinned snapshots may hold the WAL
+checkpoint and retries on a later sweep. Pinned snapshots may hold the WAL
 past the journal size limit. New Stores use
-incremental auto-vacuum to return up to 32 free pages per pass. Existing Stores with
+incremental auto-vacuum to return up to four free pages per sweep. Existing Stores with
 auto-vacuum disabled reuse freed pages during live retention. An explicit [startup
 conversion](configuration.md#daemon-and-automation-settings) rebuilds an older file before
 serving and allows future incremental reclamation.

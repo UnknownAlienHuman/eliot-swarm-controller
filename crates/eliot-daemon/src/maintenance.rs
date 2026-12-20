@@ -158,6 +158,7 @@ pub(crate) async fn run_sweep(
     manual: bool,
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<RetentionReport> {
+    let mut incomplete = true;
     let result = async {
         let mut total = RetentionReport::default();
         if stop_requested() {
@@ -177,29 +178,36 @@ pub(crate) async fn run_sweep(
             Some(days) => Some(store.begin_command_retention(days, now).await?),
             None => None,
         };
-        loop {
+        let mut first_visit = true;
+        let remaining = loop {
             if stop_requested() {
                 return Ok(total);
             }
-            plans.step(store, readers, policy, now, &mut total).await?;
-            if stop_requested() {
-                return Ok(total);
+            // Always give manual maintenance its first ordinary-history pass.
+            // Once closing, do not start another producer batch.
+            if first_visit || !manual_limit_reached(&total) {
+                plans.step(store, readers, policy, now, &mut total).await?;
+                if stop_requested() {
+                    return Ok(total);
+                }
+                if history {
+                    let pass = run_history_pass(
+                        store, readers, retention, &mut cursor, policy, now, &mut history_limit,
+                    )
+                    .await?;
+                    history = pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
+                    total.pruned_through = total.pruned_through.max(pass.pruned_through);
+                    total.command_scan_more = pass.command_scan_more;
+                    total.process_scan_more = pass.process_scan_more;
+                    total.events_deleted += pass.events_deleted;
+                    total.commands_deleted += pass.commands_deleted;
+                    total.mail_deleted += pass.mail_deleted;
+                    total.processes_deleted += pass.processes_deleted;
+                    total.processes_examined += pass.processes_examined;
+                }
             }
-            if history {
-                let pass = run_history_pass(
-                    store, readers, retention, &mut cursor, policy, now, &mut history_limit,
-                )
-                .await?;
-                history = pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
-                total.pruned_through = total.pruned_through.max(pass.pruned_through);
-                total.command_scan_more = pass.command_scan_more;
-                total.process_scan_more = pass.process_scan_more;
-                total.events_deleted += pass.events_deleted;
-                total.commands_deleted += pass.commands_deleted;
-                total.mail_deleted += pass.mail_deleted;
-                total.processes_deleted += pass.processes_deleted;
-                total.processes_examined += pass.processes_examined;
-            }
+            first_visit = false;
+            let closing = manual_limit_reached(&total);
             if stop_requested() {
                 return Ok(total);
             }
@@ -207,7 +215,7 @@ pub(crate) async fn run_sweep(
             // tombstones after that drain, not on every productive plan page.
             // On a bounded owner request, give downstream families one
             // opportunity before returning even if the releaser has more.
-            if !plans.pending || manual_limit_reached(&total) {
+            if !plans.pending || closing {
                 tombstones.step(store, readers, policy, now, &mut total).await?;
             }
             if stop_requested() {
@@ -215,19 +223,19 @@ pub(crate) async fn run_sweep(
             }
             // Plan, command, and mail retirement can release receipt pins.
             // The receipt owner visits its due rows after these producers.
-            if !(plans.pending || history) || manual_limit_reached(&total) {
+            if !(plans.pending || history) || closing {
                 writes.step(store, readers, policy, now, &mut total).await?;
             }
-            if !(plans.pending || history || tombstones.pending || writes.pending)
-                || manual_limit_reached(&total)
-            {
-                break;
+            let pending = plans.pending || history || tombstones.pending || writes.pending;
+            if !pending || closing {
+                break pending;
             }
             tokio::task::yield_now().await;
-        }
+        };
         if stop_requested() {
             return Ok(total);
         }
+        incomplete = remaining;
         let (space, _, _) = store.apply_timed(RetentionBatch::reclaim_space()).await;
         let space = space?;
         total.pages_reclaimed = space.pages_reclaimed;
@@ -236,8 +244,9 @@ pub(crate) async fn run_sweep(
         Ok(finish_sweep(data_root, policy, total).await)
     }
     .await;
-    if let Err(error) = &result {
-        logging::record(
+    match &result {
+        Ok(report) => record_sweep(policy, report, incomplete),
+        Err(error) => logging::record(
             policy,
             "daemon.retention_failed",
             &[
@@ -245,7 +254,7 @@ pub(crate) async fn run_sweep(
                 ("method", "retention.run"),
             ],
             Some(error),
-        );
+        ),
     }
     result
 }
@@ -304,6 +313,10 @@ async fn finish_sweep(
             );
         }
     }
+    report
+}
+
+fn record_sweep(policy: &SecretPolicy, report: &RetentionReport, incomplete: bool) {
     if report.rows_deleted() > 0 || report.pages_reclaimed > 0 || report.checkpoint_busy {
         logging::record_counts(
             policy,
@@ -317,6 +330,7 @@ async fn finish_sweep(
                 processes: report.processes_deleted.max(0) as u64,
                 cleanup_plans_deleted: report.cleanup_plans_deleted.max(0) as u64,
                 artifact_tombstones_deleted: report.artifact_tombstones_deleted.max(0) as u64,
+                sweep_incomplete: u64::from(incomplete),
                 pages_reclaimed: report.pages_reclaimed.max(0) as u64,
                 freelist_pages: report.freelist_pages.max(0) as u64,
                 auto_vacuum_mode: report.auto_vacuum_mode.max(0) as u64,
@@ -327,7 +341,6 @@ async fn finish_sweep(
             None,
         );
     }
-    report
 }
 
 struct RetentionDrain {
@@ -362,6 +375,8 @@ impl RetentionDrain {
             return Ok(());
         };
         let report = apply_retention_batch(store, policy, batch, &mut self.limit).await?;
+        // Another sweep can invalidate all prepared keys. Later keys
+        // remain durable and are reconsidered on the next wake.
         self.pending = report.rows_deleted() > 0;
         total.cleanup_plans_deleted += report.cleanup_plans_deleted;
         total.artifact_tombstones_deleted += report.artifact_tombstones_deleted;
