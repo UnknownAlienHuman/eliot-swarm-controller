@@ -1,0 +1,21 @@
+name: Windows publication admission batch
+on:
+  push:
+    branches: [stage/publication-origin-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Store and daemon tests
+        run: cargo test --locked -p eliot-store -p eliot-daemon --lib
+      - name: Windows CLI check
+        run: cargo check --locked -p eliot --bin swarm
+      - name: Rustfmt report
+        continue-on-error: true
+        run: cargo fmt --all -- --check
