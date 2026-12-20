@@ -725,6 +725,9 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         stop_op_id: String,
     },
+    ManagerOmissionRepeated {
+        scope: CommandScope,
+    },
     AnalysisVerdictAccepted {
         scope: CommandScope,
         stop_op_id: String,
@@ -2104,6 +2107,16 @@ pub fn reduce_task_execution(
                 }
             }
             state.status = TaskStatus::Held;
+            state.held_reason = Some("analysis".into());
+        }
+        TaskExecutionEvent::ManagerOmissionRepeated { scope } => {
+            let manager = validate_current_attempt(&state, scope)?;
+            if manager.role != AttemptRole::Manager
+                || manager.status != AttemptStatus::Stopped
+                || !manager.role.matches_task(state.status, state.held_reason.as_deref())
+            {
+                return Err(invalid_transition("analysis lacks settled Manager custody"));
+            }
             state.held_reason = Some("analysis".into());
         }
         TaskExecutionEvent::AnalysisVerdictAccepted {

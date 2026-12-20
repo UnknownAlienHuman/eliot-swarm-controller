@@ -261,6 +261,19 @@ impl Store {
         }
         let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
         settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
+        if scope.rev == state.rev
+            && stop_reason.reason.as_deref() == Some("missing_report")
+            && attempt.role == AttemptRole::Manager
+            && provider_holds::task_route_hold_on(tx, &attempt.route_binding, None)?.is_none()
+            && let Some(previous) = detector::previous_manager_omission_on(tx, scope)?
+        {
+            let confirmed = events.iter().find(|event| event.kind == "task.stop_confirmed")
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing Manager stop confirmation"))?;
+            let analysis = super::analysis::enter_manager_omission_analysis_tx(
+                tx, scope, confirmed, &previous, now,
+            )?;
+            events.extend(analysis);
+        }
         events.extend(settle_parked_executor_budget_tx(tx, &stop, now)?);
         crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(scope), None, now)?;
         if stop_reason.reason.as_deref() == Some("analysis_verdict") {

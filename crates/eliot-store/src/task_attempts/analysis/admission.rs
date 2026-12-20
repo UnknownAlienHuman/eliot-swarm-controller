@@ -105,7 +105,14 @@ pub(super) fn analysis_admission_on(
         review_author_route(conn, &author)?
     };
     let executor_family = analysis_author_family_on(conn, &executor)?;
-    let workspace = check_runs::task_scope_workspace_on(conn, &author)?;
+    let workspace = match check_runs::task_scope_workspace_on(conn, &author) {
+        Ok(workspace) => workspace,
+        Err(error) if source_role == AttemptRole::Manager && error.code == ErrorCode::Unavailable => {
+            // This is a parked diagnosis, not authorization for another Manager.
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let frozen_range = if prior.role == AttemptRole::Reviewer {
         match tasks::task_result_on(conn, &subject.task_id)? {
             Some(TaskResult::Change {

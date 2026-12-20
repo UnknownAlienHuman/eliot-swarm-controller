@@ -1379,6 +1379,64 @@ pub(super) fn settle_observed_report_tx(
     Ok(events)
 }
 
+/// The caller has just closed the current Stop in this transaction. Only
+/// the preceding Manager assignment can establish recurrence; an older
+/// failure may belong to an already diagnosed series.
+pub(super) fn previous_manager_omission_on(
+    conn: &Connection,
+    current: &CommandScope,
+) -> Result<Option<String>> {
+    Ok(db!(conn.query_row(
+        "WITH assignment AS (
+           SELECT a.* FROM task_attempts a JOIN tasks t
+             ON t.id=a.task_id AND t.rev=a.authorized_rev AND t.gen=a.gen
+            AND t.current_attempt_id=a.attempt_id
+           WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.attempt_id=?4
+             AND a.role='manager' AND a.status='stopped' AND t.status='held'
+             AND t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+         ), pair AS (
+           SELECT attempt_id FROM assignment
+           UNION ALL SELECT p.attempt_id FROM task_attempts p
+             WHERE p.attempt_id=(SELECT a.attempt_id FROM task_attempts a, assignment c
+               WHERE a.task_id=c.task_id AND a.gen=c.gen AND a.authorized_rev=c.authorized_rev
+                 AND a.role='manager' AND a.n<c.n ORDER BY a.n DESC LIMIT 1)
+               AND p.status='stopped'
+         ), proved AS (
+           SELECT p.attempt_id,i.op_id FROM pair p
+           JOIN task_attempt_custody c ON c.attempt_id=p.attempt_id AND c.task_id=?1 AND c.gen=?3
+           JOIN task_detector_steers s ON s.attempt_id=p.attempt_id AND s.task_id=?1
+           JOIN task_counter_observations reminder ON reminder.source_seq=s.source_seq
+           JOIN task_counter_observations terminal ON terminal.attempt_id=p.attempt_id
+             AND terminal.task_id=?1 AND terminal.rev=?2 AND terminal.gen=?3
+             AND terminal.runtime_id=reminder.runtime_id AND terminal.native_turn_id=s.applied_turn_id
+             AND terminal.native_turn_id<>reminder.native_turn_id AND terminal.source_seq>reminder.source_seq
+           JOIN task_runtime_intents i ON i.op_id=?7 || terminal.source_seq
+             AND i.task_id=?1 AND i.rev=?2 AND i.gen=?3 AND i.attempt_id=p.attempt_id
+           WHERE s.state='applied' AND s.op_id=?6 || reminder.source_seq
+             AND reminder.task_id=?1 AND reminder.attempt_id=p.attempt_id
+             AND reminder.rev=?2 AND reminder.gen=?3
+             AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
+             AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END
+               ='missing_report'
+             AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM task_analysis_subjects seen
+               WHERE seen.task_id=?1 AND seen.rev=?2 AND seen.gen=?3
+                 AND seen.executor_attempt_id=p.attempt_id
+             )
+         )
+         SELECT prior.op_id FROM proved prior
+         WHERE prior.attempt_id<>?4 AND EXISTS (
+           SELECT 1 FROM proved latest WHERE latest.attempt_id=?4 AND latest.op_id=?5
+         )",
+        params![
+            current.task, current.rev, current.r#gen, current.attempt_id, current.op_id,
+            MANAGER_REQUEST, MISSING_REPORT_STOP,
+        ],
+        |row| row.get(0),
+    ).optional()))
+}
+
 pub(super) struct ReviewFailure {
     pub qualification: RouteQualificationBinding,
     pub outcome: String,
@@ -1593,6 +1651,39 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     assert_eq!(settle_detector_steer_receipt_tx(
         &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 4,
     ).unwrap(), 0);
+    tx.execute_batch(
+        "UPDATE tasks SET held_reason='children' WHERE id='fixture';
+         UPDATE task_attempts SET n=2,status='stopped' WHERE attempt_id='manager';
+         INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+            budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES ('fixture',1,'prior',1,'manager',1,'stopped','spent','observed',0,'{}',1,1);
+         INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+            stop_proof_json,qualification_binding_json)
+         VALUES ('fixture',1,'manager','task','{}','{}'),
+                ('fixture',1,'prior','task','{}','{}');
+         INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
+            task_id,rev,gen,source_seq,digest,applied,outcome)
+         VALUES ('prior','prior-runtime','first','fixture',1,1,99,x'00',0,'null'),
+                ('prior','prior-runtime','expected','fixture',1,1,100,x'00',0,'null');
+         INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,
+            updated_at,applied_turn_id)
+         VALUES ('manager-report-99','fixture','prior',99,'{}','applied',1,'wrong');
+         INSERT INTO task_runtime_intents (op_id,task_id,rev,gen,attempt_id,kind,reason,
+            state,source_state,scope_json,created_at,updated_at)
+         VALUES ('missing-report-stop-100','fixture',1,1,'prior','stop','missing_report',
+                 'confirmed_absent','closed','{}',1,1),
+                ('missing-report-stop-102','fixture',1,1,'manager','stop','missing_report',
+                 'confirmed_absent','closed','{}',1,1);"
+    ).unwrap();
+    let stop = CommandScope { op_id: "missing-report-stop-102".into(), ..steer.scope.clone() };
+    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), None);
+    tx.execute(
+        "UPDATE task_detector_steers SET applied_turn_id='expected' WHERE op_id='manager-report-99'",
+        [],
+    ).unwrap();
+    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), Some("missing-report-stop-100".into()));
+    let stale = CommandScope { rev: 2, ..stop };
+    assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
     tx.commit().unwrap();
     drop(store);
 
