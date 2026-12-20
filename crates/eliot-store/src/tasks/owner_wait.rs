@@ -110,11 +110,13 @@ pub(crate) fn task_owner_wait_on(
         && db!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks t
              JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-             JOIN task_custody_with_workspace c ON c.task_id=t.id AND c.gen=t.gen
-                AND c.attempt_id=s.executor_attempt_id
              WHERE t.id=?1 AND s.closed_at IS NULL
                AND json_type(s.evidence,'$.previous_manager_stop')='text'
-               AND (c.workspace_state<>'ready' OR c.workspace_json IS NULL))",
+               AND NOT EXISTS (
+                 SELECT 1 FROM task_custody_with_workspace c
+                 WHERE c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=s.executor_attempt_id
+                   AND c.workspace_state='ready' AND c.workspace_json IS NOT NULL
+               ))",
             [task], |row| row.get::<_, bool>(0),
         ))
     {

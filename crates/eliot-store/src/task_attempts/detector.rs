@@ -1658,9 +1658,9 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
          VALUES ('fixture',1,'prior',1,'manager',1,'stopped','spent','observed',0,'{}',1,1);
          INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
-            stop_proof_json,qualification_binding_json)
-         VALUES ('fixture',1,'manager','task','{}','{}'),
-                ('fixture',1,'prior','task','{}','{}');
+            stop_proof_json,qualification_binding_json,updated_at)
+         VALUES ('fixture',1,'manager','task','{}','{}',1),
+                ('fixture',1,'prior','task','{}','{}',1);
          INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
             task_id,rev,gen,source_seq,digest,applied,outcome)
          VALUES ('prior','prior-runtime','first','fixture',1,1,99,x'00',0,'null'),
@@ -1682,9 +1682,50 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         [],
     ).unwrap();
     assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), Some("missing-report-stop-100".into()));
-    let stale = CommandScope { rev: 2, ..stop };
+    let stale = CommandScope { rev: 2, ..stop.clone() };
     assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
+    let binding = serde_json::json!({
+        "route_id":"fixture","routes_rev":1,"harness":"muse","verified_version":"1",
+        "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
+        "process_profile_rev":"fixture"
+    });
+    tx.execute(
+        "UPDATE task_attempts SET route_binding_json=?1 WHERE task_id='fixture'",
+        [binding.to_string()],
+    ).unwrap();
+    let proof = insert_task_event(
+        &tx, 6, "task.stop_confirmed", &stop.task,
+        serde_json::to_value(TaskExecutionFact::StopConfirmed { scope: stop.clone() }).unwrap(),
+    ).unwrap();
+    let previous = previous_manager_omission_on(&tx, &stop).unwrap().unwrap();
+    let events = super::analysis::enter_manager_omission_analysis_tx(
+        &tx, &stop, &proof, &previous, 6,
+    ).unwrap();
+    assert_eq!(events.iter().filter(|event| event.kind == "task.analysis_requested").count(), 1);
+    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), None);
     tx.commit().unwrap();
+    assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
+    let subject = store.task_analysis_subject(&stop.task).unwrap().unwrap();
+    assert!(store.task_analysis_admission(&subject).unwrap().is_none());
+    let wait = crate::tasks::task_owner_wait_on(&store.connection, &stop.task, "analysis").unwrap();
+    assert!(wait.next_step.contains("retained Manager Workspace"));
+    assert_eq!(wait.next_at_ms, None);
+
+    let root_path = root.to_string_lossy();
+    store.connection.execute(
+        "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+          requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+         VALUES ('task:manager',1,'fixture',?1,?1,'fixture',
+            '0123456789012345678901234567890123456789',?1,'[]','ready',7)",
+        [root_path.as_ref()],
+    ).unwrap();
+    store.connection.execute(
+        "UPDATE task_attempt_custody SET workspace_id='task:manager' WHERE attempt_id='manager'", [],
+    ).unwrap();
+    let admission = store.task_analysis_admission(&subject).unwrap().unwrap();
+    assert_eq!(admission.source_role, AttemptRole::Manager);
+    assert_eq!(admission.source_scope.attempt_id, stop.attempt_id);
+    assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
     drop(store);
 
     let store = Store::open(&path).unwrap();
