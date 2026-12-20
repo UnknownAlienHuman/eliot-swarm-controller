@@ -1437,6 +1437,55 @@ pub(super) fn previous_manager_omission_on(
     ).optional()))
 }
 
+/// Retain only adjacent omissions of the current immutable analysis packet.
+pub(super) fn repeated_analyst_omission_on(
+    conn: &Connection,
+    task: &str,
+    rev: i64,
+    generation: i64,
+    attempt: &str,
+    packet: &str,
+) -> Result<Option<String>> {
+    Ok(db!(conn.query_row(
+        "WITH assigned AS (
+           SELECT a.attempt_id,a.n,a.status FROM task_attempts a
+           WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.role='analyst'
+             AND EXISTS (SELECT 1 FROM task_runtime_intents start
+               WHERE start.task_id=?1 AND start.rev=?2 AND start.gen=?3
+                 AND start.attempt_id=a.attempt_id AND start.kind='start'
+                 AND json_valid(start.reason) AND json_extract(start.reason,'$.analysis_packet_digest')=?5)
+         ), pair AS (
+           SELECT attempt_id FROM assigned WHERE attempt_id=?4 AND status='stopped'
+           UNION ALL SELECT p.attempt_id FROM assigned p
+             WHERE p.attempt_id=(SELECT a.attempt_id FROM assigned a,assigned current
+               WHERE current.attempt_id=?4 AND a.n<current.n ORDER BY a.n DESC LIMIT 1)
+               AND p.status='stopped'
+         ), proved AS (
+           SELECT p.attempt_id,i.op_id FROM pair p
+           JOIN task_attempt_custody c ON c.attempt_id=p.attempt_id AND c.task_id=?1 AND c.gen=?3
+           JOIN task_detector_steers s ON s.attempt_id=p.attempt_id AND s.task_id=?1
+           JOIN task_counter_observations reminder ON reminder.source_seq=s.source_seq
+           JOIN task_counter_observations terminal ON terminal.attempt_id=p.attempt_id
+             AND terminal.task_id=?1 AND terminal.rev=?2 AND terminal.gen=?3
+             AND terminal.runtime_id=reminder.runtime_id AND terminal.native_turn_id=s.applied_turn_id
+             AND terminal.native_turn_id<>reminder.native_turn_id AND terminal.source_seq>reminder.source_seq
+           JOIN task_runtime_intents i ON i.op_id=?7 || terminal.source_seq
+             AND i.task_id=?1 AND i.rev=?2 AND i.gen=?3 AND i.attempt_id=p.attempt_id
+           WHERE s.state='applied' AND s.op_id=?6 || reminder.source_seq
+             AND reminder.task_id=?1 AND reminder.attempt_id=p.attempt_id
+             AND reminder.rev=?2 AND reminder.gen=?3
+             AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
+             AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END='missing_report'
+             AND CASE WHEN json_valid(i.reason) THEN json_type(i.reason,'$.analysis_repair_pending') IS NULL ELSE 1 END
+             AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+         )
+         SELECT latest.op_id FROM proved latest WHERE latest.attempt_id=?4
+         AND EXISTS (SELECT 1 FROM proved prior WHERE prior.attempt_id<>?4)",
+        params![task,rev,generation,attempt,packet,ANALYST_REQUEST,MISSING_REPORT_STOP],
+        |row| row.get(0),
+    ).optional()))
+}
+
 pub(super) struct ReviewFailure {
     pub qualification: RouteQualificationBinding,
     pub outcome: String,
@@ -1732,7 +1781,7 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
     drop(store);
 
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
     let bindings: (Option<String>, Option<String>) = store.connection.query_row(
         "SELECT
            (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='manager-report-101'),
@@ -1740,6 +1789,76 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         [], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
     assert_eq!(bindings, (Some("follow-up".into()), None));
+    // The original analysis packet stays immutable across two failed Analysts
+    // and the Owner's acknowledgement of the exact closed Stop.
+    for (id, n, first, second, packet) in [
+        ("analyst-a", 1, 201, 202, subject.packet_digest.as_str()),
+        ("analyst-b", 2, 203, 204, subject.packet_digest.as_str()),
+    ] {
+        store.connection.execute(
+            "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+               budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+             VALUES ('fixture',1,?1,1,'analyst',?2,'stopped','spent','observed',0,?3,10,10)",
+            params![id,n,binding.to_string()],
+        ).unwrap();
+        store.connection.execute(
+            "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+               stop_proof_json,qualification_binding_json,updated_at)
+             VALUES ('fixture',1,?1,'task','{}','{}',10)", [id],
+        ).unwrap();
+        store.connection.execute(
+            "INSERT INTO task_counter_observations(attempt_id,runtime_id,native_turn_id,task_id,
+               rev,gen,source_seq,digest,applied,outcome)
+             VALUES (?1,?1,'first','fixture',1,1,?2,x'00',0,'null'),
+                    (?1,?1,'second','fixture',1,1,?3,x'00',0,'null')",
+            params![id,first,second],
+        ).unwrap();
+        store.connection.execute(
+            "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,
+               updated_at,applied_turn_id) VALUES (?1,'fixture',?2,?3,'{}','applied',10,'second')",
+            params![format!("analyst-report-{first}"),id,first],
+        ).unwrap();
+        let start = serde_json::json!({"analysis_packet_digest":packet}).to_string();
+        store.connection.execute(
+            "INSERT INTO task_runtime_intents (op_id,task_id,rev,gen,attempt_id,kind,reason,
+              state,source_state,scope_json,created_at,updated_at)
+             VALUES (?1,'fixture',1,1,?1,'start',?3,'applied','closed','{}',9,10),
+                    (?2,'fixture',1,1,?1,'stop','missing_report','confirmed_absent','closed','{}',9,10)",
+            params![id,format!("missing-report-stop-{second}"),start],
+        ).unwrap();
+    }
+    store.connection.execute_batch(
+        "UPDATE tasks SET current_attempt_id='analyst-b' WHERE id='fixture';
+         UPDATE task_analysis_subjects SET analyst_attempt_id='analyst-b' WHERE task_id='fixture';
+         UPDATE task_runtime_intents SET reason='{}' WHERE op_id='analyst-a';"
+    ).unwrap();
+    assert_eq!(repeated_analyst_omission_on(
+        &store.connection, "fixture", 1, 1, "analyst-b", &subject.packet_digest,
+    ).unwrap(), None);
+    store.connection.execute(
+        "UPDATE task_runtime_intents SET reason=?1 WHERE op_id='analyst-a'",
+        [serde_json::json!({"analysis_packet_digest":subject.packet_digest}).to_string()],
+    ).unwrap();
+    let tx = store.connection.transaction().unwrap();
+    let state = load_task_execution_state_on(&tx, "fixture").unwrap();
+    let event = super::analysis::record_analyst_exit_tx(&tx, &state, 11).unwrap().unwrap();
+    assert_eq!(event.kind, "task.analyst_repair_required");
+    tx.commit().unwrap();
+    assert!(store.task_analysis_subject("fixture").unwrap().is_none());
+    assert!(store.task_analysis_admission(&subject).unwrap().is_none());
+    let wait = crate::tasks::task_owner_wait_on(&store.connection, "fixture", "analysis").unwrap();
+    assert_eq!(wait.next_at_ms, None);
+    assert!(wait.owner_action.is_some());
+    let repair = core::api::TaskInfraFixedRequest {
+        id: ulid::Ulid::generate().to_string(), task_id: "fixture".into(), expected_rev: 1,
+    };
+    let secrets = core::SecretPolicy::default();
+    store.mark_task_infra_fixed("owner", &repair, &secrets, 12).unwrap();
+    assert_eq!(store.task_analysis_subject("fixture").unwrap().unwrap(), subject);
+    assert!(store.task_analysis_admission(&subject).unwrap().is_some());
+    assert_eq!(repeated_analyst_omission_on(
+        &store.connection, "fixture", 1, 1, "analyst-b", &subject.packet_digest,
+    ).unwrap(), None);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }

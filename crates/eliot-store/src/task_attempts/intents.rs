@@ -497,6 +497,10 @@ pub(super) struct TaskIntentReason {
     previous_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) recovery_exit: Option<TaskStopProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) analysis_packet_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) analysis_repair_pending: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) corrections: Vec<corrections::CorrectionDelivery>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

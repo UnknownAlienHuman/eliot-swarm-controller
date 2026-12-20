@@ -349,6 +349,9 @@ impl Store {
             return Ok(Change::without_events(false));
         };
         let mut events = admission.events;
+        let mut start = intents::task_intent_reason_on(tx, start_op_id)?;
+        start.analysis_packet_digest = Some(subject.packet_digest.clone());
+        intents::write_task_intent_reason_tx(tx, start_op_id, &start)?;
         let changed = db!(tx.execute(
             "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
              WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
@@ -434,18 +437,31 @@ pub(super) fn record_analyst_exit_tx(
     {
         return Ok(None);
     }
-    let author: Option<String> = db!(tx.query_row(
+    let assigned: Option<(String, String)> = db!(tx.query_row(
         "UPDATE task_analysis_subjects SET analyst_attempt_id=NULL WHERE task_id=?1 AND rev=?2 AND gen=?3
-           AND analyst_attempt_id=?4 AND verdict IS NULL AND closed_at IS NULL RETURNING executor_attempt_id",
-        params![state.task_id,state.rev,state.r#gen,analyst.id], |row| row.get(0),
+           AND analyst_attempt_id=?4 AND verdict IS NULL AND closed_at IS NULL RETURNING executor_attempt_id,packet_digest",
+        params![state.task_id,state.rev,state.r#gen,analyst.id], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional());
-    let Some(author) = author else {
+    let Some((author, packet)) = assigned else {
         return Ok(None);
     };
     if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
     {
         super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
         return Ok(None);
+    }
+    if let Some(stop) = detector::repeated_analyst_omission_on(tx, &state.task_id, state.rev, state.r#gen, &analyst.id, &packet)? {
+        let mut reason = intents::task_intent_reason_on(tx, &stop)?;
+        reason.analysis_packet_digest = Some(packet.clone());
+        reason.analysis_repair_pending = Some(true);
+        intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
+        super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
+        super::super::tasks::write_task_infra_retry_tx(tx, &state.task_id, None)?;
+        super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
+        return Ok(Some(insert_task_event(
+            tx, now, "task.analyst_repair_required", &state.task_id,
+            json!({"task_id":state.task_id,"attempt_id":analyst.id,"packet_digest":packet,"stop_id":stop}),
+        )?));
     }
     let restarts = super::super::tasks::record_task_analyst_failure_tx(
         tx,
@@ -470,6 +486,24 @@ pub(super) fn record_analyst_exit_tx(
         &state.task_id,
         json!({"task_id":state.task_id,"attempt_id":analyst.id,"aux_restarts":restarts}),
     )?))
+}
+
+/// The pending action belongs to the exact settled Stop and active packet.
+pub(crate) fn analyst_report_repair_on(conn: &Connection, task: &str) -> Result<Option<String>> {
+    Ok(db!(conn.query_row(
+        "SELECT i.op_id FROM tasks t
+         JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+         JOIN task_runtime_intents i ON i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
+         WHERE t.id=?1 AND t.status='held' AND t.held_reason='analysis'
+           AND s.closed_at IS NULL AND s.verdict IS NULL AND s.analyst_attempt_id IS NULL
+           AND s.executor_attempt_id=t.current_attempt_id
+           AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
+           AND CASE WHEN json_valid(i.reason) THEN
+             json_extract(i.reason,'$.analysis_packet_digest')=s.packet_digest
+             AND json_type(i.reason,'$.analysis_repair_pending')='true' ELSE 0 END
+         ORDER BY i.updated_at DESC,i.op_id DESC LIMIT 1",
+        [task], |row| row.get(0),
+    ).optional()))
 }
 
 fn active_analyst_subject(

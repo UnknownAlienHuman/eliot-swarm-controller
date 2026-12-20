@@ -123,6 +123,15 @@ pub(crate) fn task_owner_wait_on(
         wait.next_step = "The Manager twice stopped without a plan. Analysis is waiting for the retained Manager Workspace; no replacement Manager has been launched.".into();
         return Ok(wait);
     }
+    if reason == "analysis"
+        && crate::task_attempts::analyst_report_repair_on(conn, task)?.is_some()
+    {
+        let rev: i64 = db!(conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row.get(0)));
+        wait.next_step = "Two Analysts stopped without a verdict for this packet. Fix the cause, then confirm the repair before analysis resumes.".into();
+        wait.owner_action = Some(infra_fixed_owner_action(task, rev));
+        wait.next_at_ms = None;
+        return Ok(wait);
+    }
     // The analyst can already be the current Attempt. Use its frozen Stop
     // instead of showing a finding from an earlier done submission.
     if reason == "analysis"

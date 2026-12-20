@@ -274,6 +274,13 @@ impl Store {
             )?;
             events.extend(analysis);
         }
+        if scope.rev == state.rev
+            && stop_reason.reason.as_deref() == Some("missing_report")
+            && attempt.role == AttemptRole::Analyst
+            && let Some(event) = super::analysis::record_analyst_exit_tx(tx, &transition.state, now)?
+        {
+            events.push(event);
+        }
         events.extend(settle_parked_executor_budget_tx(tx, &stop, now)?);
         crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(scope), None, now)?;
         if stop_reason.reason.as_deref() == Some("analysis_verdict") {

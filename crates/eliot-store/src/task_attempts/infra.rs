@@ -331,6 +331,9 @@ impl Store {
             if let Some(event) = super::analysis::record_analyst_exit_tx(tx, &state, now)? {
                 return Ok(vec![event]);
             }
+            if super::analysis::analyst_report_repair_on(tx, task)?.is_some() {
+                return Ok(Vec::new());
+            }
             let mut retry = match task_infra_retry_on(tx, task)? {
                 Some(retry) => retry,
                 None => {
@@ -447,6 +450,20 @@ fn recover_aux_infra_tx(
             ErrorCode::StaleSubject,
             "Infrastructure retry subject or custody changed",
         ));
+    }
+    if kind == InfraRetryKind::Analysis
+        && let Some(stop) = super::analysis::analyst_report_repair_on(tx, task)?
+    {
+        if probe.is_some() {
+            return Err(Error::new(ErrorCode::StaleSubject, "Analyst repair requires an Owner action"));
+        }
+        let mut reason = intents::task_intent_reason_on(tx, &stop)?;
+        reason.analysis_repair_pending = Some(false);
+        intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
+        reset_task_aux_restarts_tx(tx, task)?;
+        write_task_infra_retry_tx(tx, task, None)?;
+        crate::tasks::sync_task_wait_tx(tx, task, Some("analysis"), now)?;
+        return task_infra_response(tx, request);
     }
     let transition = reduce_task_execution(
         state,
