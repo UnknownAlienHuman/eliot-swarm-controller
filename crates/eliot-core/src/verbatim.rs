@@ -61,7 +61,11 @@ fn task_cleanup_root_is_component_bounded() {
     assert!(!task_checkout_outside_root("", &foreign));
     assert!(!task_checkout_outside_root(root, "relative/worktree"));
     #[cfg(windows)]
-    assert!(!task_checkout_outside_root(root, r"\\?\C:\DATA\worktrees\swarm\task-g1"));
+    {
+        assert!(!task_checkout_outside_root(root, r"\\?\C:\DATA\worktrees\swarm\task-g1"));
+        let unc = workspace_path_key(r"\\SERVER\Share\worktrees");
+        assert!(!task_checkout_outside_root(&unc, r"\\?\UNC\SERVER\Share\Worktrees\swarm\task-g1"));
+    }
 }
 
 /// Verbatim-prefixed form of `path` for raw Win32 file opens.
