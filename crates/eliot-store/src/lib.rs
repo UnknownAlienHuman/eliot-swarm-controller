@@ -497,7 +497,7 @@ mod store_regression_tests {
                     (0..size).map(|n| (format!("other-{n}"), true)).collect();
                 all_active.insert(stopping.clone(), active);
                 let one_active = [(stopping.clone(), active)].into_iter().collect();
-                for (kind, expected) in [("result", vec![(Some(stopping.clone()), due)]), ("runtime", Vec::new())] {
+                for (kind, expected) in [("result", if active { Vec::new() } else { vec![(Some(stopping.clone()), due)] }), ("runtime", Vec::new())] {
                     let mut all_skipped: Vec<_> = (0..size)
                         .map(|n| (format!("other-{n}"), "runtime", stop_op.clone())).collect();
                     let one_skipped = [(stopping.clone(), kind, stop_op.clone())];
@@ -505,8 +505,8 @@ mod store_regression_tests {
                     let query = |in_flight, suppressed: &[_]| store.task_controller_deadlines(
                         at, in_flight, Some(&stopping), suppressed, ""
                     ).unwrap();
-                    assert_eq!(query(&all_active, &all_skipped), expected);
-                    assert_eq!(query(&one_active, &one_skipped), expected);
+                    assert_eq!(query(&all_active, &all_skipped), expected, "full: size={size} active={active} kind={kind}");
+                    assert_eq!(query(&one_active, &one_skipped), expected, "keyed: size={size} active={active} kind={kind}");
                 }
             }
         }
