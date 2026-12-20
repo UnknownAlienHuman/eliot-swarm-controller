@@ -1,0 +1,16 @@
+name: Windows review findings
+on:
+  push:
+    branches: [stage/review-rework-full-findings-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Store tests
+        run: cargo test --locked -p eliot-store --lib
