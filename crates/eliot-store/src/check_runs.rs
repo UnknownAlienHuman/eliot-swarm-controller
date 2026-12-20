@@ -3551,6 +3551,10 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     let mut store = Store::open(&root.join("eliot.db")).unwrap();
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
+    workflow.checks.insert("verify".into(), core::api::CheckDefinition {
+        run: "check".into(), gate: "merge".into(), artifact: "subject.commit".into(),
+        exclusive: None, evidence: None,
+    });
     store.bootstrap_definitions(Some(&workflow), None, false, None).unwrap();
     let tx = store.connection.transaction().unwrap();
     let binding = serde_json::json!({
