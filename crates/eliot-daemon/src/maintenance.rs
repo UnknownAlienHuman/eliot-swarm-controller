@@ -126,6 +126,119 @@ pub(crate) fn store_file_sizes(data_root: &Path) -> (u64, u64) {
     (db_bytes, wal_bytes)
 }
 
+// Temporary stand counters. One small lock per operation boundary, never
+// held across SQL, await or logging. These are wall times, not CPU or I/O.
+#[derive(Clone, Copy)]
+enum Sample {
+    Sweep,
+    Plans,
+    Tombstones,
+    Writes,
+    CommandDiscovery,
+    HistoryDiscovery,
+    HistoryApply,
+    Reclaim,
+}
+
+const STAGE_GROUPS: [&str; 8] = [
+    "sweep", "plans", "tombstones", "writes", "command_discovery",
+    "history_discovery", "history_apply", "reclaim",
+];
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct StageCount {
+    started: u64,
+    completed: u64,
+    apply_started: u64,
+    apply_completed: u64,
+    errors: u64,
+    empty_discoveries: u64,
+    zero_delete_applies: u64,
+    deleted: u64,
+    elapsed_us: u64,
+    apply_elapsed_us: u64,
+    writer_wait_us: u64,
+    writer_hold_us: u64,
+    slow_holds: u64,
+    full_sweeps: u64,
+}
+
+impl StageCount {
+    const ZERO: Self = Self {
+        started: 0, completed: 0, apply_started: 0, apply_completed: 0,
+        errors: 0, empty_discoveries: 0,
+        zero_delete_applies: 0, deleted: 0, elapsed_us: 0,
+        apply_elapsed_us: 0, writer_wait_us: 0,
+        writer_hold_us: 0, slow_holds: 0, full_sweeps: 0,
+    };
+}
+
+static STAGE: std::sync::Mutex<[StageCount; STAGE_GROUPS.len()]> =
+    std::sync::Mutex::new([StageCount::ZERO; STAGE_GROUPS.len()]);
+static STAGE_CLOCK: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+fn sample_update(group: Sample, apply: impl FnOnce(&mut StageCount)) {
+    let mut counters = STAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    apply(&mut counters[group as usize]);
+}
+
+fn sample_start(group: Sample) -> std::time::Instant {
+    let _ = *STAGE_CLOCK;
+    sample_update(group, |row| row.started += 1);
+    std::time::Instant::now()
+}
+
+fn sample_done(group: Sample, start: std::time::Instant, ok: bool, empty: bool) {
+    let elapsed = start.elapsed();
+    sample_update(group, |row| {
+        row.completed += 1;
+        row.errors += u64::from(!ok);
+        row.empty_discoveries += u64::from(empty);
+        row.elapsed_us += elapsed.as_micros() as u64;
+    });
+}
+
+fn apply_start(group: Sample) -> std::time::Instant {
+    let _ = *STAGE_CLOCK;
+    sample_update(group, |row| row.apply_started += 1);
+    std::time::Instant::now()
+}
+
+fn record_apply(
+    group: Sample,
+    start: std::time::Instant,
+    report: &Result<RetentionReport>,
+    wait: Duration,
+    hold: Duration,
+) {
+    let elapsed = start.elapsed();
+    sample_update(group, |row| {
+        row.apply_completed += 1;
+        row.errors += u64::from(report.is_err());
+        row.apply_elapsed_us += elapsed.as_micros() as u64;
+        row.writer_wait_us += wait.as_micros() as u64;
+        row.writer_hold_us += hold.as_micros() as u64;
+        row.slow_holds += u64::from(hold >= Duration::from_millis(5));
+        if let Ok(report) = report {
+            let deleted = report.rows_deleted().max(0) as u64;
+            row.zero_delete_applies += u64::from(deleted == 0);
+            row.deleted += deleted;
+        }
+    });
+}
+
+pub(crate) fn stage_snapshot(policy: &SecretPolicy) {
+    let (mono_us, counts) = {
+        let counts = STAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (STAGE_CLOCK.elapsed().as_micros() as u64, *counts)
+    };
+    let groups: std::collections::BTreeMap<_, _> = STAGE_GROUPS.into_iter().zip(counts).collect();
+    logging::record_retention_stage(policy, serde_json::json!({
+        "pid": std::process::id(), "mono_us": mono_us, "groups": groups,
+    }));
+}
+
 /// Run one bounded epoch using the freshly loaded retention settings for
 /// `maintenance.run`. A larger backlog continues on the configured tick.
 pub(crate) async fn run_now(
@@ -158,6 +271,7 @@ pub(crate) async fn run_sweep(
     manual: bool,
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<RetentionReport> {
+    let sweep_start = sample_start(Sample::Sweep);
     let mut incomplete = true;
     let result = async {
         let mut total = RetentionReport::default();
@@ -236,7 +350,9 @@ pub(crate) async fn run_sweep(
             return Ok(total);
         }
         incomplete = remaining;
-        let (space, _, _) = store.apply_timed(RetentionBatch::reclaim_space()).await;
+        let sample = apply_start(Sample::Reclaim);
+        let (space, wait, hold) = store.apply_timed(RetentionBatch::reclaim_space()).await;
+        record_apply(Sample::Reclaim, sample, &space, wait, hold);
         let space = space?;
         total.pages_reclaimed = space.pages_reclaimed;
         total.freelist_pages = space.freelist_pages;
@@ -244,6 +360,13 @@ pub(crate) async fn run_sweep(
         Ok(finish_sweep(data_root, policy, total).await)
     }
     .await;
+    let elapsed = sweep_start.elapsed();
+    sample_update(Sample::Sweep, |row| {
+        row.completed += 1;
+        row.errors += u64::from(result.is_err());
+        row.elapsed_us += elapsed.as_micros() as u64;
+        row.full_sweeps += u64::from(result.is_ok() && !incomplete);
+    });
     match &result {
         Ok(report) => record_sweep(policy, report, incomplete),
         Err(error) => logging::record(
@@ -366,15 +489,22 @@ impl RetentionDrain {
             return Ok(());
         }
         let (family, limit) = (self.family, self.limit);
+        let group = match family {
+            RetentionFamily::CleanupPlans => Sample::Plans,
+            RetentionFamily::ArtifactTombstones => Sample::Tombstones,
+            RetentionFamily::Writes => Sample::Writes,
+        };
+        let sample = sample_start(group);
         let batch = crate::common::read_snapshot(readers, move |reader| {
             reader.retention_family_batch(family, now, limit)
         })
-        .await?;
-        let Some(batch) = batch else {
+        .await;
+        sample_done(group, sample, batch.is_ok(), matches!(&batch, Ok(None)));
+        let Some(batch) = batch? else {
             self.pending = false;
             return Ok(());
         };
-        let report = apply_retention_batch(store, policy, batch, &mut self.limit).await?;
+        let report = apply_retention_batch(store, policy, batch, &mut self.limit, group).await?;
         // Another sweep can invalidate all prepared keys. Later keys
         // remain durable and are reconsidered on the next wake.
         self.pending = report.rows_deleted() > 0;
@@ -391,10 +521,13 @@ fn apply_retention_batch<'a>(
     policy: &'a SecretPolicy,
     batch: RetentionBatch<'a>,
     limit: &'a mut i64,
+    group: Sample,
 ) -> impl Future<Output = Result<RetentionReport>> + 'a {
+    let sample = apply_start(group);
     let result = store.apply_timed(batch);
     async move {
         let (report, wait, hold) = result.await;
+        record_apply(group, sample, &report, wait, hold);
         logging::record_debug(
             policy,
             "store.retention_pass",
@@ -426,26 +559,36 @@ async fn run_history_pass(
     let batch_limit = *limit;
     if let Some(mut plan) = cursor.take() {
         let readers = Arc::clone(readers);
-        *cursor = Some(
-            tokio::task::spawn_blocking(move || {
-                plan.discover(&readers, batch_limit)?;
-                Ok::<_, Error>(plan)
-            })
-            .await
-            .map_err(|error| maintenance_join_error("command retention", &error))??,
-        );
+        let sample = sample_start(Sample::CommandDiscovery);
+        let discovered = tokio::task::spawn_blocking(move || {
+            plan.discover(&readers, batch_limit)?;
+            Ok::<_, Error>(plan)
+        })
+        .await
+        .map_err(|error| maintenance_join_error("command retention", &error))
+        .and_then(|result| result);
+        sample_done(Sample::CommandDiscovery, sample, discovered.is_ok(), false);
+        *cursor = Some(discovered?);
     }
     let events = retention.events_retention_seconds();
     let processes = retention.processes_seconds;
     let mail = retention.mail_days;
-    let (pruned_through, batches) = crate::common::read_snapshot(readers, move |reader| {
+    let sample = sample_start(Sample::HistoryDiscovery);
+    let discovered = crate::common::read_snapshot(readers, move |reader| {
         reader.retention_batches(events, processes, mail, now, batch_limit)
     })
-    .await?;
+    .await;
+    sample_done(
+        Sample::HistoryDiscovery,
+        sample,
+        discovered.is_ok(),
+        discovered.as_ref().is_ok_and(|(_, batches)| batches.is_empty()),
+    );
+    let (pruned_through, batches) = discovered?;
     let mut pass = RetentionReport { pruned_through, ..Default::default() };
     let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
     for batch in commands.into_iter().chain(batches) {
-        let report = apply_retention_batch(store, policy, batch, limit).await?;
+        let report = apply_retention_batch(store, policy, batch, limit, Sample::HistoryApply).await?;
         accumulate_retention_pass(&mut pass, report);
     }
     if !pass.command_scan_more {
