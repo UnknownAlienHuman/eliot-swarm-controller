@@ -643,7 +643,9 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
             .map(|hold| (hold.site, hold.hold_us.count))
             .collect::<std::collections::BTreeMap<_, _>>()
     };
+    let counts = || *STAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let before_idle = holds();
+    let idle_stage_before = counts();
     let idle = run_sweep(
         &store, store.readers(), &root, &retention, &policy, 100_000, false, || false,
     ).await.unwrap();
@@ -658,6 +660,19 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         .map(|(site, count)| count - before_idle.get(site).unwrap_or(&0))
         .sum();
     assert_eq!(idle_acquisitions, 3, "{idle_holds:?}");
+    let idle_stage = counts();
+    let i = Sample::Plans as usize;
+    assert_eq!(idle_stage[i].empty_discoveries - idle_stage_before[i].empty_discoveries, 1);
+    assert_eq!(idle_stage[i].apply_started, idle_stage_before[i].apply_started);
+    let i = Sample::HistoryApply as usize;
+    let j = Sample::Reclaim as usize;
+    assert_eq!(
+        idle_stage[i].apply_completed - idle_stage_before[i].apply_completed
+            + idle_stage[j].apply_completed - idle_stage_before[j].apply_completed,
+        idle_acquisitions,
+    );
+    let i = Sample::Sweep as usize;
+    assert_eq!(idle_stage[i].full_sweeps - idle_stage_before[i].full_sweeps, 1);
 
     // Exercise the real Store owner and writer from an idle history with
     // several cleanup pages. More plan pages must not multiply history work.
@@ -676,10 +691,15 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         store.admission().await.retain_cleanup_plan("owner", &plan).unwrap();
     }
     let before_drain = holds();
+    let drain_stage_before = counts();
     let drained = run_sweep(
         &store, store.readers(), &root, &retention, &policy, 100_000_000, false, || false,
     ).await.unwrap();
     assert_eq!(drained.cleanup_plans_deleted, 13);
+    let drain_stage = counts();
+    let i = Sample::Plans as usize;
+    assert_eq!(drain_stage[i].deleted - drain_stage_before[i].deleted, 13);
+    assert!(drain_stage[i].apply_completed > drain_stage_before[i].apply_completed);
     assert_eq!(drained.rows_deleted(), 13);
     let after = holds();
     for (site, idle_count) in &idle_holds {
