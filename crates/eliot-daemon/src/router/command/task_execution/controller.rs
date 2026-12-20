@@ -919,14 +919,36 @@ impl Router {
         for task in &wakes.refresh {
             queue.disarm(task);
         }
-        let suppressed: Vec<_> = queue
-            .suppressed
-            .iter()
-            .flat_map(|(task, rows)| {
-                rows.keys()
-                    .map(|(kind, id)| (task.clone(), *kind, id.clone()))
-            })
-            .collect();
+        let deadline_bindings = |task: &String| {
+            let active: HashMap<_, _> = in_flight
+                .get(task)
+                .map(|value| (task.clone(), *value))
+                .into_iter()
+                .collect();
+            let skipped: Vec<_> = queue
+                .suppressed
+                .get(task)
+                .into_iter()
+                .flat_map(|rows| rows.keys().map(|(kind, id)| (task.clone(), *kind, id.clone())))
+                .collect();
+            (active, skipped)
+        };
+        let scoped_deadlines: Vec<_> = if rebuild {
+            Vec::new()
+        } else {
+            wakes.refresh.iter().map(|task| (task.clone(), deadline_bindings(task))).collect()
+        };
+        let suppressed: Vec<_> = if rebuild {
+            queue
+                .suppressed
+                .iter()
+                .flat_map(|(task, rows)| {
+                    rows.keys().map(|(kind, id)| (task.clone(), *kind, id.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let (keys, parents, deadlines, in_flight, through, worktrees) = self
             .read_snapshot(move |store| {
@@ -981,12 +1003,12 @@ impl Router {
                     store.task_controller_deadlines(now, &in_flight, None, &suppressed, &cleanup_root)?
                 } else {
                     let mut deadlines = Vec::new();
-                    for task in wakes.refresh {
+                    for (task, (active, skipped)) in scoped_deadlines {
                         deadlines.extend(store.task_controller_deadlines(
                             now,
-                            &in_flight,
+                            &active,
                             Some(&task),
-                            &suppressed,
+                            &skipped,
                             &cleanup_root,
                         )?);
                     }

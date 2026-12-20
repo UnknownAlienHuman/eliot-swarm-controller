@@ -429,6 +429,7 @@ mod store_regression_tests {
         let parked_attempt = id();
         let stopping = id();
         let stopping_attempt = id();
+        let stop_op = id();
         let custody = format!("task-custody:{parked_attempt}");
         let detail = "Runtime journal frame format or sequence is invalid";
         let parked_counters = json!({"waits": {(custody.clone()): {
@@ -444,7 +445,7 @@ mod store_regression_tests {
                 (&parked, &parked_attempt, "start", "starting", detail, true, parked_counters),
                 (&stopping, &stopping_attempt, "stop", "stopping", "Runtime is still draining", false, json!({})),
             ] {
-                let op = id();
+                let op = if task == &stopping { stop_op.clone() } else { id() };
                 db.execute(
                     "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
                          project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
@@ -462,6 +463,11 @@ mod store_regression_tests {
                          budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
                      VALUES (?1,1,?2,1,'executor',1,?3,'reserved','unknown',?4,'{}',?5,?5)",
                     params![task, attempt, attempt_status, due, at],
+                ).unwrap();
+                db.execute(
+                    "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
+                     VALUES (?1,1,?2,'task',?3)",
+                    params![task, attempt, at],
                 ).unwrap();
                 let reason = json!({"reason": null, "wait": {
                     "detail": diagnosis, "failures": 1, "retry_at_ms": due, "owner_wait": parked_wait
@@ -488,6 +494,27 @@ mod store_regression_tests {
         let live_stop = result.items.iter().find(|item| item.subject == format!("task:{stopping}")).unwrap();
         assert_eq!(live_stop.detail.as_deref(), Some("Runtime is still draining"));
         assert_eq!(live_stop.wait.as_ref().unwrap().next_at_ms, Some(due));
+        // Run the production deadline projection with both the old full
+        // inputs and the exact inputs a keyed refresh now builds.
+        for size in [0, 1000] {
+            for active in [false, true] {
+                let mut all_active: std::collections::HashMap<_, _> =
+                    (0..size).map(|n| (format!("other-{n}"), true)).collect();
+                all_active.insert(stopping.clone(), active);
+                let one_active = [(stopping.clone(), active)].into_iter().collect();
+                for (kind, expected) in [("result", if active { Vec::new() } else { vec![(Some(stopping.clone()), due)] }), ("runtime", Vec::new())] {
+                    let mut all_skipped: Vec<_> = (0..size)
+                        .map(|n| (format!("other-{n}"), "runtime", stop_op.clone())).collect();
+                    let one_skipped = [(stopping.clone(), kind, stop_op.clone())];
+                    all_skipped.extend(one_skipped.iter().cloned());
+                    let query = |in_flight, suppressed: &[_]| store.task_controller_deadlines(
+                        at, in_flight, Some(&stopping), suppressed, ""
+                    ).unwrap();
+                    assert_eq!(query(&all_active, &all_skipped), expected, "full: size={size} active={active} kind={kind}");
+                    assert_eq!(query(&one_active, &one_skipped), expected, "keyed: size={size} active={active} kind={kind}");
+                }
+            }
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
