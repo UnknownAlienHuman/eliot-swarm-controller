@@ -147,6 +147,20 @@ pub(crate) fn require_registered_task_project(conn: &Connection, project_id: &st
     Ok(())
 }
 
+pub(crate) fn require_task_definition_project_on(
+    conn: &Connection,
+    definition: &TaskDefinition,
+) -> Result<()> {
+    if definition.kind != TaskKind::Change || task_control_replay_active(conn)? {
+        return require_registered_task_project(conn, &definition.project_id);
+    }
+    require_nonempty(&definition.project_id, "Task Project ID")?;
+    let project = crate::projects::load_project_registration(conn, &definition.project_id)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project ID is not registered"))?;
+    project.require_task_publication_origin()?;
+    Ok(())
+}
+
 /// Read just the current revision's selector inside claim and gate checks.
 pub(crate) fn task_class_on(conn: &Connection, task: &str) -> Result<core::api::TaskClass> {
     let class: Option<String> = db!(conn.query_row(

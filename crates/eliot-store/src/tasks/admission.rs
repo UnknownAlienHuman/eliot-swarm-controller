@@ -1443,3 +1443,162 @@ pub(crate) fn record_review_owner_approval_tx(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn change_admission_requires_registered_origin_but_preserves_report_replay() {
+    use crate::{ProjectRegistrationInput, SettingsRouteUpdate};
+    use eliot_core::api::{
+        AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES,
+    };
+    use serde_json::json;
+
+    crate::store_regression_tests::register_test_harness_metadata();
+    let id = || ulid::Ulid::generate().to_string();
+    let root = std::env::temp_dir().join(format!("swarm-publish-admission-{}", id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let at = ulid::Ulid::generate().timestamp_ms() as i64;
+    let mut store = Store::open(&path).unwrap();
+    let mut workflow = WorkflowDefinition::default();
+    workflow.gate.claim = "owner".into();
+    let harness = SUPPORTED_HARNESSES[0];
+    let routes = RoutesDefinition {
+        account: [("fixture".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+        route: vec![RouteDefinition {
+            id: "fixture".into(),
+            harness: harness.into(),
+            model: "fixture".into(),
+            family: "fixture".into(),
+            account: "fixture".into(),
+            priority: 0,
+            fallback: vec![],
+            price: json!("unknown"),
+            verified_version: "1".into(),
+            legacy_profile: None,
+        }],
+        ..RoutesDefinition::default()
+    };
+    store
+        .bootstrap_definitions(
+            Some(&workflow),
+            Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
+            false,
+            None,
+        )
+        .unwrap();
+    let project = "fixture-project";
+    let checkout = root.to_string_lossy().into_owned();
+    store.upsert_project_registration("owner", &ProjectRegistrationInput {
+        id: project.into(),
+        checkout: checkout.clone(),
+        repo_common_dir: checkout,
+        git: None,
+        profiles: vec!["fixture".into()],
+        actions: vec![],
+    }, at).unwrap();
+
+    let report = TaskCreateRequest {
+        id: id(),
+        definition: serde_json::from_value(json!({
+            "project_id": project, "source_request": "fixture", "goal": "fixture",
+            "criteria": ["C1: fixture"], "scope": [], "kind": "report"
+        }))
+        .unwrap(),
+    };
+    let mut change = report.clone();
+    change.id = id();
+    change.definition.kind = core::api::TaskKind::Change;
+    let secrets = core::SecretPolicy::default();
+    let refusal = store
+        .create_task("owner", &change, Ok(()), &secrets, at)
+        .unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::Invalid);
+    assert_eq!(
+        refusal.failure_where.as_deref(),
+        Some("missing_publish_target")
+    );
+    let stored: i64 = store
+        .connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM tasks WHERE id=?1) +
+                    (SELECT count(*) FROM task_attempts WHERE task_id=?1) +
+                    (SELECT count(*) FROM task_admissions WHERE task_id=?1)",
+            [&change.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    let accepted = store
+        .create_task("owner", &report, Ok(()), &secrets, at)
+        .unwrap();
+    report.validate_response(&accepted.value).unwrap();
+    let replay = store
+        .create_task(
+            "owner",
+            &report,
+            Err(Error::new(ErrorCode::Internal, "replay must not recheck scope")),
+            &secrets,
+            at + 1,
+        )
+        .unwrap();
+    assert_eq!(replay.value, accepted.value);
+    assert!(replay.events.is_empty());
+
+    let edit = TaskEditRequest {
+        id: id(),
+        task_id: report.id.clone(),
+        expected_rev: 1,
+        definition: change.definition.clone(),
+        field_intent: None,
+    };
+    let refusal = store
+        .edit_task("owner", &edit, Ok(()), &secrets, at + 2)
+        .unwrap_err();
+    assert_eq!(
+        refusal.failure_where.as_deref(),
+        Some("missing_publish_target")
+    );
+    let (summary, definition) = store.task_definition(&report.id).unwrap();
+    assert_eq!(summary.rev, 1);
+    assert_eq!(definition.kind, core::api::TaskKind::Report);
+
+    // Save the pre-receipt Store. Model a legacy admitted Change under the
+    // old registration contract, then run real journal recovery on the copy.
+    let busy: i64 = store
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    drop(store);
+    let restored_dir = root.join("restored");
+    std::fs::create_dir(&restored_dir).unwrap();
+    let restored_path = restored_dir.join("eliot.db");
+    std::fs::copy(&path, &restored_path).unwrap();
+    let mut legacy = Store::open(&path).unwrap();
+    legacy.connection.execute_batch(&format!(
+        "CREATE TEMP TRIGGER {CONTROL_REPLAY_GUARD}
+         BEFORE UPDATE OF control_hash ON main.task_admissions WHEN 0 BEGIN
+             SELECT RAISE(ABORT, 'legacy fixture');
+         END;"
+    )).unwrap();
+    let old = legacy
+        .create_task("owner", &change, Ok(()), &secrets, at + 3)
+        .unwrap();
+    let seq = legacy.pending_task_control(Some(&change.id)).unwrap().unwrap();
+    let (_, _, frame) = legacy.next_task_control(seq - 1).unwrap().unwrap();
+
+    let mut restored = Store::open(&restored_path).unwrap();
+    let (prior, _) = restored.task_definition(&report.id).unwrap();
+    assert_eq!(prior.rev, accepted.value.rev);
+    assert!(restored.pending_task_control(Some(&change.id)).unwrap().is_none());
+    restored.replay_task_control(&frame, &secrets).unwrap();
+    let (summary, _) = restored.task_definition(&change.id).unwrap();
+    assert_eq!(summary.rev, old.value.rev);
+    assert_eq!(summary.status, old.value.status);
+    assert!(!task_control_replay_active(&restored.connection).unwrap());
+    drop(restored);
+    drop(legacy);
+    std::fs::remove_dir_all(root).unwrap();
+}

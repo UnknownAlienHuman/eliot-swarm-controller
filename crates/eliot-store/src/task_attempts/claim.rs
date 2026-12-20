@@ -194,14 +194,32 @@ impl Store {
                 None,
             );
         }
-        if definition.project_id.is_empty()
-            || super::tasks::require_registered_task_project(tx, &definition.project_id).is_err()
-        {
+        // Replay already returned above. For a new executor, recheck the
+        // current Project in the same transaction that commits the first claim.
+        let first_change = state.r#gen == 0 && definition.kind == core::api::TaskKind::Change;
+        let project = if first_change {
+            super::tasks::require_task_definition_project_on(tx, &definition)
+        } else {
+            super::tasks::require_registered_task_project(tx, &definition.project_id)
+        };
+        if let Err(error) = project {
+            let (id, detail) = if error.failure_where.as_deref() == Some("missing_publish_target") {
+                (&definition.project_id, error.message.as_str())
+            } else if first_change
+                && !matches!(error.code, ErrorCode::Invalid | ErrorCode::NotFound)
+            {
+                return Err(error);
+            } else {
+                (
+                    &input.task_id,
+                    "Task Project is unbound or no longer registered",
+                )
+            };
             push_blocker(
                 &mut blockers,
                 ClaimBlockerReason::Definition,
-                vec![input.task_id.clone()],
-                "Task Project is unbound or no longer registered",
+                vec![id.clone()],
+                detail,
                 None,
             );
         }
