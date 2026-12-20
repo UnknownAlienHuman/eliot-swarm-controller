@@ -3,7 +3,7 @@
 use crate::logging;
 use eliot_core as core;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
-use eliot_store::{ProjectionReaders, RetentionReport, Store};
+use eliot_store::{ProjectionReaders, RetentionBatch, RetentionFamily, RetentionReport, Store};
 use serde::Deserialize;
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -99,8 +99,8 @@ impl RetentionConfig {
     }
 }
 
-/// One retention epoch loops bounded passes until a pass deletes nothing
-/// or a budget runs out.
+/// Bound an explicitly requested maintenance pass. The scheduled sweep
+/// processes due batches without restarting exhausted families.
 pub(crate) const RETENTION_TICK_ROW_BUDGET: i64 = 10_000;
 pub(crate) const RETENTION_TICK_TIME_BUDGET: Duration = Duration::from_secs(30);
 
@@ -136,249 +136,307 @@ pub(crate) async fn run_now(
     policy: &Arc<SecretPolicy>,
     now: i64,
 ) -> Result<RetentionReport> {
-    let mut epochs = 0;
-    let report = run_epochs(
-        store,
-        readers,
-        data_root,
-        retention,
-        policy,
-        now,
-        move || {
-            epochs += 1;
-            epochs > 1
-        },
+    let report = run_sweep(
+        store, readers, data_root, retention, policy, now, true, || false,
     )
     .await?;
     crate::work_truth_repo::collect_garbage(data_root).await?;
     Ok(report)
 }
 
-/// Run bounded retention epochs until an epoch drains or a budget runs out:
-/// the shared body of the periodic tick and the owner-triggered pass. Totals
-/// sum every epoch; `pruned_through` is the last epoch's watermark.
-/// `stop_requested` is checked at the top of every epoch; the tick wires it
-/// to daemon shutdown, the RPC path stops after its first epoch.
-pub(crate) async fn run_epochs(
+/// Drain the existing Store owners without reopening an exhausted family.
+/// Age is frozen once per wake. Scheduled work yields between transactions;
+/// only an owner's explicit maintenance request uses the one-pass budget.
+#[allow(clippy::too_many_arguments, reason = "The explicit maintenance bound and shutdown have different semantics.")]
+pub(crate) async fn run_sweep(
     store: &crate::rpc_latency::StoreLock,
     readers: &Arc<ProjectionReaders>,
     data_root: &Path,
     retention: &RetentionConfig,
     policy: &Arc<SecretPolicy>,
     now: i64,
+    manual: bool,
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<RetentionReport> {
-    let mut total = RetentionReport::default();
-    let mut reclaimed = false;
-    let mut cursor = match retention.commands_days {
-        Some(days) => Some(store.begin_command_retention(days, now).await?),
-        None => None,
-    };
-    loop {
-        // Shutdown is checked at the top of every epoch, so a signal
-        // arriving during the inter-epoch yield below still stops the
-        // wake before another deletion epoch runs.
+    let result = async {
+        let mut total = RetentionReport::default();
         if stop_requested() {
             return Ok(total);
         }
-        let epoch_start = std::time::Instant::now();
-        let epoch = async {
-            let mut report = run_once(store, readers, retention, &mut cursor, policy, now).await?;
-            if !reclaimed {
-                // Reclaim advances a physical freelist, not the logical
-                // retention scan. It must not rerun that scan or itself.
-                let (space, _, _) = store.apply_timed(eliot_store::RetentionBatch::reclaim_space()).await;
-                let space = space?;
-                report.pages_reclaimed = space.pages_reclaimed;
-                report.freelist_pages = space.freelist_pages;
-                report.auto_vacuum_mode = space.auto_vacuum_mode;
-                reclaimed = true;
-            } else {
-                report.freelist_pages = total.freelist_pages;
-                report.auto_vacuum_mode = total.auto_vacuum_mode;
-            }
-            Ok::<_, Error>(report)
-        }
-        .await;
-        let mut report = match epoch {
-            Ok(report) => report,
-            Err(error) => {
-                logging::record(
-                    policy,
-                    "daemon.retention_failed",
-                    &[
-                        ("producer", "daemon.retention"),
-                        ("method", "retention.run"),
-                    ],
-                    Some(&error),
-                );
-                return Err(error);
-            }
+        let start = std::time::Instant::now();
+        let mut history = true;
+        let mut history_limit = 16;
+        let mut plans = RetentionDrain::new(RetentionFamily::CleanupPlans);
+        let mut tombstones = RetentionDrain::new(RetentionFamily::ArtifactTombstones);
+        let mut writes = RetentionDrain::new(RetentionFamily::Writes);
+        let mut cursor = match retention.commands_days {
+            Some(days) => Some(store.begin_command_retention(days, now).await?),
+            None => None,
         };
-        let rows = report.rows_deleted();
-        let path = data_root.join("eliot.db");
-        let queued_at = std::time::Instant::now();
-        let result = tokio::task::spawn_blocking(move || {
-            let started_at = std::time::Instant::now();
-            Store::checkpoint_retention(&path).map(|stats| (stats, started_at.elapsed()))
-        })
-        .await;
-        match result {
-            Ok(Ok(((frames, checkpointed, busy), duration))) => {
-                report.wal_frames = frames;
-                report.checkpointed_frames = checkpointed;
-                report.checkpoint_busy = busy;
-                logging::record_debug(
-                    policy,
-                    "daemon.wal_checkpoint",
-                    &[("method", "retention.checkpoint")],
-                    &[
-                        ("frames", frames as u64),
-                        ("checkpointed", checkpointed as u64),
-                        ("busy", u64::from(busy)),
-                        ("duration_us", duration.as_micros() as u64),
-                        ("elapsed_us", queued_at.elapsed().as_micros() as u64),
-                    ],
-                );
+        loop {
+            if stop_requested() {
+                return Ok(total);
             }
-            Ok(Err(error)) => {
-                logging::record(
-                    policy,
-                    "daemon.retention_checkpoint_failed",
-                    &[
-                        ("producer", "daemon.retention"),
-                        ("method", "retention.checkpoint"),
-                    ],
-                    Some(&error),
-                );
+            plans.step(store, readers, policy, now, &mut total).await?;
+            if stop_requested() {
+                return Ok(total);
             }
-            Err(error) => {
-                let error = maintenance_join_error("retention checkpoint", &error);
-                logging::record(
-                    policy,
-                    "daemon.retention_checkpoint_failed",
-                    &[
-                        ("producer", "daemon.retention"),
-                        ("method", "retention.checkpoint.join"),
-                    ],
-                    Some(&error),
-                );
+            if history {
+                let pass = run_history_pass(
+                    store, readers, retention, &mut cursor, policy, now, &mut history_limit,
+                )
+                .await?;
+                history = pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
+                total.pruned_through = total.pruned_through.max(pass.pruned_through);
+                total.command_scan_more = pass.command_scan_more;
+                total.process_scan_more = pass.process_scan_more;
+                total.events_deleted += pass.events_deleted;
+                total.commands_deleted += pass.commands_deleted;
+                total.mail_deleted += pass.mail_deleted;
+                total.processes_deleted += pass.processes_deleted;
+                total.processes_examined += pass.processes_examined;
             }
+            if stop_requested() {
+                return Ok(total);
+            }
+            // Retiring a plan releases only its plan/item protections. Visit
+            // tombstones after that drain, not on every productive plan page.
+            if manual || !plans.pending {
+                tombstones.step(store, readers, policy, now, &mut total).await?;
+            }
+            if stop_requested() {
+                return Ok(total);
+            }
+            // Plan, command, and mail retirement can release receipt pins.
+            // The receipt owner visits its due rows after these producers.
+            if manual || !plans.pending && !history {
+                writes.step(store, readers, policy, now, &mut total).await?;
+            }
+            if !(plans.pending || history || tombstones.pending || writes.pending)
+                || manual && (total.work_count() >= RETENTION_TICK_ROW_BUDGET
+                    || start.elapsed() >= RETENTION_TICK_TIME_BUDGET)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-        total.accumulate(report);
-        if rows > 0 || report.pages_reclaimed > 0 || report.checkpoint_busy {
-            logging::record_counts(
-                policy,
-                "daemon.retention_pruned",
-                logging::Counts {
-                    events: report.events_deleted.max(0) as u64,
-                    pruned_through: report.pruned_through.max(0) as u64,
-                    commands: report.commands_deleted.max(0) as u64,
-                    writes: report.writes_deleted.max(0) as u64,
-                    mail: report.mail_deleted.max(0) as u64,
-                    processes: report.processes_deleted.max(0) as u64,
-                    pages_reclaimed: report.pages_reclaimed.max(0) as u64,
-                    freelist_pages: report.freelist_pages.max(0) as u64,
-                    auto_vacuum_mode: report.auto_vacuum_mode.max(0) as u64,
-                    wal_frames: report.wal_frames.max(0) as u64,
-                    checkpointed_frames: report.checkpointed_frames.max(0) as u64,
-                    checkpoint_busy: if report.checkpoint_busy { 1 } else { 0 },
-                },
-                None,
-            );
+        if stop_requested() {
+            return Ok(total);
         }
-        let exhausted = report.work_count() - report.pages_reclaimed >= RETENTION_TICK_ROW_BUDGET
-            || epoch_start.elapsed() >= RETENTION_TICK_TIME_BUDGET;
-        if !exhausted
-            || (rows == 0
-                && !report.process_scan_more
-                && !report.command_scan_more)
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
+        let (space, _, _) = store.apply_timed(RetentionBatch::reclaim_space()).await;
+        let space = space?;
+        total.pages_reclaimed = space.pages_reclaimed;
+        total.freelist_pages = space.freelist_pages;
+        total.auto_vacuum_mode = space.auto_vacuum_mode;
+        Ok(finish_sweep(data_root, policy, total).await)
     }
-    Ok(total)
+    .await;
+    if let Err(error) = &result {
+        logging::record(
+            policy,
+            "daemon.retention_failed",
+            &[
+                ("producer", "daemon.retention"),
+                ("method", "retention.run"),
+            ],
+            Some(error),
+        );
+    }
+    result
 }
 
-/// Run one retention epoch now: bounded passes under the tick row and
-/// time budgets.
-async fn run_once(
+async fn finish_sweep(
+    data_root: &Path,
+    policy: &SecretPolicy,
+    mut report: RetentionReport,
+) -> RetentionReport {
+    let path = data_root.join("eliot.db");
+    let queued_at = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        let started_at = std::time::Instant::now();
+        Store::checkpoint_retention(&path).map(|stats| (stats, started_at.elapsed()))
+    })
+    .await;
+    match result {
+        Ok(Ok(((frames, checkpointed, busy), duration))) => {
+            report.wal_frames = frames;
+            report.checkpointed_frames = checkpointed;
+            report.checkpoint_busy = busy;
+            logging::record_debug(
+                policy,
+                "daemon.wal_checkpoint",
+                &[("method", "retention.checkpoint")],
+                &[
+                    ("frames", frames as u64),
+                    ("checkpointed", checkpointed as u64),
+                    ("busy", u64::from(busy)),
+                    ("duration_us", duration.as_micros() as u64),
+                    ("elapsed_us", queued_at.elapsed().as_micros() as u64),
+                ],
+            );
+        }
+        Ok(Err(error)) => {
+            logging::record(
+                policy,
+                "daemon.retention_checkpoint_failed",
+                &[
+                    ("producer", "daemon.retention"),
+                    ("method", "retention.checkpoint"),
+                ],
+                Some(&error),
+            );
+        }
+        Err(error) => {
+            let error = maintenance_join_error("retention checkpoint", &error);
+            logging::record(
+                policy,
+                "daemon.retention_checkpoint_failed",
+                &[
+                    ("producer", "daemon.retention"),
+                    ("method", "retention.checkpoint.join"),
+                ],
+                Some(&error),
+            );
+        }
+    }
+    if report.rows_deleted() > 0 || report.pages_reclaimed > 0 || report.checkpoint_busy {
+        logging::record_counts(
+            policy,
+            "daemon.retention_pruned",
+            logging::Counts {
+                events: report.events_deleted.max(0) as u64,
+                pruned_through: report.pruned_through.max(0) as u64,
+                commands: report.commands_deleted.max(0) as u64,
+                writes: report.writes_deleted.max(0) as u64,
+                mail: report.mail_deleted.max(0) as u64,
+                processes: report.processes_deleted.max(0) as u64,
+                cleanup_plans_deleted: report.cleanup_plans_deleted.max(0) as u64,
+                artifact_tombstones_deleted: report.artifact_tombstones_deleted.max(0) as u64,
+                pages_reclaimed: report.pages_reclaimed.max(0) as u64,
+                freelist_pages: report.freelist_pages.max(0) as u64,
+                auto_vacuum_mode: report.auto_vacuum_mode.max(0) as u64,
+                wal_frames: report.wal_frames.max(0) as u64,
+                checkpointed_frames: report.checkpointed_frames.max(0) as u64,
+                checkpoint_busy: if report.checkpoint_busy { 1 } else { 0 },
+            },
+            None,
+        );
+    }
+    report
+}
+
+struct RetentionDrain {
+    family: RetentionFamily,
+    pending: bool,
+    limit: i64,
+}
+
+impl RetentionDrain {
+    fn new(family: RetentionFamily) -> Self {
+        Self { family, pending: true, limit: 16 }
+    }
+
+    async fn step(
+        &mut self,
+        store: &crate::rpc_latency::StoreLock,
+        readers: &Arc<ProjectionReaders>,
+        policy: &SecretPolicy,
+        now: i64,
+        total: &mut RetentionReport,
+    ) -> Result<()> {
+        if !self.pending {
+            return Ok(());
+        }
+        let (family, limit) = (self.family, self.limit);
+        let batch = crate::common::read_snapshot(readers, move |reader| {
+            reader.retention_family_batch(family, now, limit)
+        })
+        .await?;
+        let Some(batch) = batch else {
+            self.pending = false;
+            return Ok(());
+        };
+        let report = apply_retention_batch(store, policy, batch, &mut self.limit).await?;
+        self.pending = report.rows_deleted() > 0;
+        total.cleanup_plans_deleted += report.cleanup_plans_deleted;
+        total.artifact_tombstones_deleted += report.artifact_tombstones_deleted;
+        total.writes_deleted += report.writes_deleted;
+        Ok(())
+    }
+}
+
+#[track_caller]
+fn apply_retention_batch<'a>(
+    store: &'a crate::rpc_latency::StoreLock,
+    policy: &'a SecretPolicy,
+    batch: RetentionBatch<'a>,
+    limit: &'a mut i64,
+) -> impl Future<Output = Result<RetentionReport>> + 'a {
+    let result = store.apply_timed(batch);
+    async move {
+        let (report, wait, hold) = result.await;
+        logging::record_debug(
+            policy,
+            "store.retention_pass",
+            &[],
+            &[
+                ("lock_wait_us", wait.as_micros() as u64),
+                ("lock_hold_us", hold.as_micros() as u64),
+            ],
+        );
+        // Preserve the existing writer quantum; never hold across discovery
+        // or shrink another family's batch because this lease was slow.
+        if hold >= Duration::from_millis(5) {
+            *limit = (*limit / 2).max(1);
+            tokio::task::yield_now().await;
+        }
+        report
+    }
+}
+
+async fn run_history_pass(
     store: &crate::rpc_latency::StoreLock,
     readers: &Arc<ProjectionReaders>,
     retention: &RetentionConfig,
     cursor: &mut Option<eliot_store::CommandRetention>,
     policy: &SecretPolicy,
     now: i64,
+    limit: &mut i64,
 ) -> Result<RetentionReport> {
-    use std::time::Instant;
-
-    let start = Instant::now();
-    let mut total = RetentionReport::default();
-    let mut limit = 16_i64;
-    loop {
-        if let Some(mut plan) = cursor.take() {
-            let readers = Arc::clone(readers);
-            *cursor = Some(
-                tokio::task::spawn_blocking(move || {
-                    plan.discover(&readers, limit)?;
-                    Ok::<_, Error>(plan)
-                })
-                .await
-                .map_err(|error| maintenance_join_error("command retention", &error))??,
-            );
-        }
-        let events = retention.events_retention_seconds();
-        let processes = retention.processes_seconds;
-        let mail = retention.mail_days;
-        let batches = crate::common::read_snapshot(readers, move |reader| {
-            reader.retention_batches(events, processes, mail, now, limit)
-        })
-        .await?;
-        let mut pass = RetentionReport::default();
-        let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
-        for batch in commands.into_iter().chain(batches) {
-            let (partial, wait, hold) = store.apply_timed(batch).await;
-            logging::record_debug(
-                policy,
-                "store.retention_pass",
-                &[],
-                &[
-                    ("lock_wait_us", wait.as_micros() as u64),
-                    ("lock_hold_us", hold.as_micros() as u64),
-                ],
-            );
-            accumulate_retention_pass(&mut pass, partial?);
-            // Back off before reaching the 10 ms slow-writer threshold.
-            // Never interrupt a COMMIT or split a command tree to meet it.
-            if hold >= Duration::from_millis(5) {
-                limit = (limit / 2).max(1);
-                tokio::task::yield_now().await;
-            }
-        }
-        total.accumulate(pass);
-        if !pass.command_scan_more {
-            *cursor = None;
-        }
-        if pass.rows_deleted() == 0
-            && !pass.process_scan_more
-            && !pass.command_scan_more
-        {
-            break;
-        }
-        if total.work_count() >= RETENTION_TICK_ROW_BUDGET
-            || start.elapsed() >= RETENTION_TICK_TIME_BUDGET
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
+    let batch_limit = *limit;
+    if let Some(mut plan) = cursor.take() {
+        let readers = Arc::clone(readers);
+        *cursor = Some(
+            tokio::task::spawn_blocking(move || {
+                plan.discover(&readers, batch_limit)?;
+                Ok::<_, Error>(plan)
+            })
+            .await
+            .map_err(|error| maintenance_join_error("command retention", &error))??,
+        );
     }
-    Ok(total)
+    let events = retention.events_retention_seconds();
+    let processes = retention.processes_seconds;
+    let mail = retention.mail_days;
+    let batches = crate::common::read_snapshot(readers, move |reader| {
+        reader.retention_batches(events, processes, mail, now, batch_limit)
+    })
+    .await?;
+    let mut pass = RetentionReport::default();
+    let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
+    for batch in commands.into_iter().chain(batches) {
+        let report = apply_retention_batch(store, policy, batch, limit).await?;
+        accumulate_retention_pass(&mut pass, report);
+    }
+    if !pass.command_scan_more {
+        *cursor = None;
+    }
+    Ok(pass)
 }
 
 /// Merge one operation into the current pass without losing a watermark or a
 /// continuation signal contributed by an earlier operation in that pass.
-/// Epoch totals continue to use `RetentionReport::accumulate` unchanged.
+/// The sweep keeps completed families separate.
 fn accumulate_retention_pass(total: &mut RetentionReport, batch: RetentionReport) {
     let pruned_through = total.pruned_through.max(batch.pruned_through);
     let command_scan_more = total.command_scan_more || batch.command_scan_more;
@@ -408,18 +466,63 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     let store = crate::rpc_latency::StoreLock::new(writer, ProjectionReaders::new(path));
     let policy = Arc::new(SecretPolicy::default());
     let retention = RetentionConfig { events_seconds: Some(1), ..Default::default() };
-    let logical = run_epochs(
-        &store, store.readers(), &root, &retention, &policy, 100_000, || false,
+    let logical = run_sweep(
+        &store, store.readers(), &root, &retention, &policy, 100_000, false, || false,
     ).await.unwrap();
     assert_eq!(logical.events_deleted, 64);
     assert!(logical.freelist_pages > 4, "{logical:?}");
     assert!((1..=4).contains(&logical.pages_reclaimed), "{logical:?}");
-    let idle = run_epochs(
-        &store, store.readers(), &root, &retention, &policy, 100_000, || false,
+    let holds = || {
+        crate::rpc_latency::RpcLatencies::default()
+            .report(&store)
+            .store_writer_holds
+            .into_iter()
+            .filter(|hold| hold.method.ends_with("::RetentionBatch"))
+            .map(|hold| (hold.site, hold.hold_us.count))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before_idle = holds();
+    let idle = run_sweep(
+        &store, store.readers(), &root, &retention, &policy, 100_000, false, || false,
     ).await.unwrap();
     assert_eq!(idle.rows_deleted(), 0);
     assert!((1..=4).contains(&idle.pages_reclaimed), "{idle:?}");
     assert!(idle.freelist_pages > 0, "{idle:?}");
+    let idle_holds = holds();
+
+    // Exercise the real Store owner and writer from an idle history with
+    // several cleanup pages. More plan pages must not multiply history work.
+    for _ in 0..13 {
+        let plan = eliot_core::api::CleanupPlan {
+            plan_id: ulid::Ulid::generate().to_string(),
+            created_at: 10,
+            items: Vec::new(),
+            worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
+            inventory_issues: Vec::new(),
+            truncated: false,
+            continuation: None,
+        };
+        store.admission().await.retain_cleanup_plan("owner", &plan).unwrap();
+    }
+    let drained = run_sweep(
+        &store, store.readers(), &root, &retention, &policy, 100_000_000, false, || false,
+    ).await.unwrap();
+    assert_eq!(drained.cleanup_plans_deleted, 13);
+    assert_eq!(drained.rows_deleted(), 13);
+    let after = holds();
+    for (site, idle_count) in &idle_holds {
+        assert_eq!(
+            after[site] - idle_count,
+            idle_count - before_idle.get(site).unwrap_or(&0),
+            "{site}",
+        );
+    }
+    let cleanup_holds: u64 = after.iter()
+        .filter(|(site, _)| !idle_holds.contains_key(*site))
+        .map(|(_, count)| *count)
+        .sum();
+    assert!(cleanup_holds > 1, "{after:?}");
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }

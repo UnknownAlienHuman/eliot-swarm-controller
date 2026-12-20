@@ -1271,8 +1271,14 @@ auto-checkpoint runs a passive pass at 1,000 frames and can do that work
 before the writer returns from commit. When a pinned snapshot keeps the WAL
 above the threshold, SQLite can attempt another pass on a later commit.
 The journal size limit applies to the reusable file after recycling.
-Each maintenance epoch checkpoints the WAL outside the Store writer lock,
-even when no rows expire.
+Scheduled maintenance drains expired cleanup plans, artifact tombstones,
+ordinary history and write receipts independently. Plan retirement does not
+restart history discovery; tombstones and receipts are visited after their
+potential releasing families drain. A candidate that becomes eligible after
+its family has drained is reconsidered on the next maintenance wake.
+The owner-requested pass still visits all families within the existing
+manual bounds. Each sweep checkpoints the WAL once outside the Store writer
+lock, even when no rows expire.
 A passive checkpoint that copies all frames is followed by a truncate
 attempt when the WAL exceeds 4 MiB. Both checkpoints use a zero busy timeout.
 If a reader or writer keeps the WAL in use, maintenance reports the busy

@@ -146,6 +146,14 @@ impl RetentionReport {
 /// a projection snapshot before this value reaches the writer.
 pub struct RetentionBatch<'a>(RetentionOperation<'a>, i64);
 
+/// Independent Store-owned retention families between history passes.
+#[derive(Clone, Copy)]
+pub enum RetentionFamily {
+    CleanupPlans,
+    ArtifactTombstones,
+    Writes,
+}
+
 enum RetentionOperation<'a> {
     Events {
         cutoff: i64,
@@ -210,22 +218,11 @@ impl Store {
             params![floor, event_limit],
             |row| row.get(0),
         ));
-        let mut batches = vec![Events {
+        let event_batch = Events {
             cutoff,
             end,
             released,
-        }];
-        batches.extend(
-            cleanup::CleanupPrune::prepare(conn, now, limit)?
-                .into_iter()
-                .map(CleanupMetadata),
-        );
-        // Discover beyond arbitrarily long runs of pinned receipts and mail
-        // on the snapshot. Only recheck these exact keys under the writer.
-        let writes = WriteRetentionBatch::prepare(conn, cutoffs.writes, limit)?;
-        if !writes.is_empty() {
-            batches.push(Writes(writes));
-        }
+        };
         let acknowledged = db!(conn.query_row(
             &format!(
                 "SELECT json_group_array(delivery_id) FROM ({})",
@@ -244,7 +241,8 @@ impl Store {
             [limit],
             |row| row.get(0),
         ));
-        batches.extend([
+        let batches = [
+            event_batch,
             Mail {
                 delivery_cutoff: cutoffs.deliveries,
                 mail_cutoff: cutoffs.mail,
@@ -254,11 +252,37 @@ impl Store {
             cutoffs
                 .processes
                 .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
-        ]);
+        ];
         Ok(batches
             .into_iter()
             .map(|op| RetentionBatch(op, limit))
             .collect())
+    }
+
+    /// Read only the active family's candidates. No writer is needed when its
+    /// committed snapshot contains no eligible keys.
+    pub fn retention_family_batch(
+        &self,
+        family: RetentionFamily,
+        now: i64,
+        limit: i64,
+    ) -> Result<Option<RetentionBatch<'static>>> {
+        use RetentionFamily::*;
+        let limit = limit.clamp(1, RETENTION_BATCH_ENTRIES);
+        let _snapshot = self.begin_projection()?;
+        let conn = &self.connection;
+        let op = match family {
+            CleanupPlans => cleanup::CleanupPrune::prepare_plans(conn, now, limit)?
+                .map(RetentionOperation::CleanupMetadata),
+            ArtifactTombstones => cleanup::CleanupPrune::prepare_tombstones(conn, limit)?
+                .map(RetentionOperation::CleanupMetadata),
+            Writes => {
+                let cutoff = now.saturating_sub(EXTERNAL_CALL_RETENTION_MS);
+                let writes = WriteRetentionBatch::prepare(conn, cutoff, limit)?;
+                (!writes.is_empty()).then_some(RetentionOperation::Writes(writes))
+            }
+        };
+        Ok(op.map(|op| RetentionBatch(op, limit)))
     }
 }
 

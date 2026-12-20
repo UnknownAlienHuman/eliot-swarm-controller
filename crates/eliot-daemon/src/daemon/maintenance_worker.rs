@@ -4,7 +4,7 @@ use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::now_ms,
     config, logging,
-    maintenance::{maintenance_join_error, run_epochs},
+    maintenance::{maintenance_join_error, run_sweep},
 };
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
@@ -814,16 +814,16 @@ async fn run_retention(
                 );
             }
         }
-        // Retention catch-up: while an epoch spends a budget, run another
-        // instead of leaving eligible backlog until the next configured wake.
-        // Epoch failures are already logged inside; the next wake retries.
-        run_epochs(
+        // The sweep drains due work and keeps exhausted families asleep.
+        // Failures and newly eligible keys are reconsidered on the next wake.
+        run_sweep(
             &store,
             router.projection_readers(),
             &data_root,
             &config.retention,
             &policy,
             now_ms(),
+            false,
             || shutdown.has_changed().is_err() || *shutdown.borrow(),
         )
         .await

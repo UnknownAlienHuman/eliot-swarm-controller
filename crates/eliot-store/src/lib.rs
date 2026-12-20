@@ -71,7 +71,8 @@ pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };
 pub use retention::{
-    CommandRetention, RetentionBatch, RetentionReport, RetentionSpaceStatus, StoreCompactionReport,
+    CommandRetention, RetentionBatch, RetentionFamily, RetentionReport, RetentionSpaceStatus,
+    StoreCompactionReport,
 };
 pub use turn_recovery::{
     ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
