@@ -315,6 +315,9 @@ pub(crate) enum CleanupCommand {
         /// Read stopped worktree cache holds and measured bytes. Owner only.
         #[arg(long)]
         stopped_worktree_holds: bool,
+        /// Refresh legacy ownership before previewing, without applying cleanup.
+        #[arg(long)]
+        refresh_inventory: bool,
         /// Plan retirement of stopped worktrees older than this exclusive cutoff. Owner only.
         #[arg(long, value_name = "UNIX_MS")]
         stopped_older_than: Option<i64>,

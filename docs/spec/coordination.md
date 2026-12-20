@@ -392,7 +392,12 @@ has no Owner per-Agent scope, so there is no per-task cleanup entry.
 
 The daemon's automatic sweep pages through recorded owned directories of finished
 Agent generations and uses the same guarded cleanup path.
-Manual previews can backfill older ownership records. The [Owner settings]
+Legacy inventory is discovered once at startup. To pick up a later unregistered
+legacy artifact, the local Owner can explicitly run `swarm cleanup plan
+--refresh-inventory --scope all` (or use `--scope project --project <id>`).
+Continue a paged refresh with the same options and `--after`. Refresh checks
+resources and updates the inventory before the preview freezes; it never applies
+cleanup. Ordinary previews use the recorded inventory. The [Owner settings]
 (configuration.md#daemon-and-automation-settings) control the age and enablement.
 Both the directory record and its exact finished generation must be older than
 the configured window, except for verified Cargo caches and early worktree

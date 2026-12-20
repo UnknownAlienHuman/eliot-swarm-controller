@@ -125,21 +125,16 @@ async fn run_cleanup_inventory_discovery(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut cursor = eliot_core::api::PlanContinuation::default();
-    let mut report_initial_discovery = true;
     while !*shutdown.borrow() {
         let delay = match router
-            .refresh_cleanup_inventory_slice(&mut cursor, report_initial_discovery)
+            .refresh_cleanup_inventory_slice(&mut cursor)
             .await
         {
             Ok(false) => {
                 tokio::task::yield_now().await;
                 continue;
             }
-            Ok(true) => {
-                report_initial_discovery = false;
-                cursor = eliot_core::api::PlanContinuation::default();
-                Duration::from_secs(300)
-            }
+            Ok(true) => return Ok(()),
             Err(error) => {
                 logging::record(
                     &policy,

@@ -244,7 +244,6 @@ impl Router {
     pub(crate) async fn refresh_cleanup_inventory_slice(
         &self,
         cursor: &mut PlanContinuation,
-        report_initial_discovery: bool,
     ) -> Result<bool> {
         self.check_cleanup_worker_shutdown()?;
         let mut issues = Vec::new();
@@ -257,6 +256,7 @@ impl Router {
                 scope: CleanupScope::All,
                 project: None,
                 older_than: None,
+                refresh_inventory: false,
                 stopped_worktree_holds: false,
                 stopped_older_than: None,
                 retire_native_store: None,
@@ -288,16 +288,11 @@ impl Router {
                 None,
             );
         }
-        // After a complete pass the Store already froze its initial listing
-        // coverage. Later discovery still runs and logs issues, but reporting
-        // those slices to the writer would be a no-op.
-        if report_initial_discovery {
-            let complete = matches!(result, Ok(true));
-            self.inner
-                .store
-                .record_cleanup_discovery_slice(issues, complete)
-                .await?;
-        }
+        let complete = matches!(result, Ok(true));
+        self.inner
+            .store
+            .record_cleanup_discovery_slice(issues, complete)
+            .await?;
         result
     }
 

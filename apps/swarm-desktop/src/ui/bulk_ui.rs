@@ -448,6 +448,7 @@ fn plan_missing_project(
             scope: CleanupScope::Project,
             project: Some(project.to_owned()),
             older_than: None,
+            refresh_inventory: false,
             stopped_worktree_holds: false,
             stopped_older_than: None,
             retire_native_store: None,

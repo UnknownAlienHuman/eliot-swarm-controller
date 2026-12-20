@@ -201,6 +201,9 @@ pub struct CleanupPlanRequest {
     /// Unix epoch milliseconds, exclusive creation cutoff.
     #[serde(default)]
     pub older_than: Option<i64>,
+    /// Refresh legacy ownership before the first page; Owner and preview only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_inventory: bool,
     /// Owner-only custody and cache measurements for stopped managed worktrees.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped_worktree_holds: bool,
@@ -227,6 +230,15 @@ pub struct CleanupPlanRequest {
 }
 impl CleanupPlanRequest {
     pub fn validate(&self) -> Result<()> {
+        if self.refresh_inventory
+            && (self.scope == CleanupScope::SelfTree
+                || self.stopped_worktree_holds
+                || self.stopped_older_than.is_some()
+                || self.retire_native_store.is_some()
+                || self.worktree_cache_boot.is_some())
+        {
+            return Err(Error::invalid_field("refresh_inventory", "ordinary all or project preview"));
+        }
         if let Some(agent) = &self.retire_native_store {
             crate::parse_agent_id(agent)?;
             if self.scope != CleanupScope::All
