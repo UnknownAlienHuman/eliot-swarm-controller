@@ -102,21 +102,21 @@ impl Store {
         if scope.r#gen <= 1 {
             return Ok(None);
         }
-        let row: Option<String> = db!(self
+        let row: Option<(Option<String>, Option<String>)> = db!(self
             .connection
             .query_row(
-                "SELECT COALESCE(json_extract(receipt,'$.verdict.request.note'),
-                             json_extract(receipt,'$.verdict.request.evidence'))
+                "SELECT json_extract(receipt,'$.verdict.request.note'),
+                        json_extract(receipt,'$.verdict.request.evidence')
              FROM task_admissions WHERE task_id=?1 AND method='task.verdict'
                AND json_extract(receipt,'$.verdict.request.verdict')='reject'
                AND json_extract(receipt,'$.verdict.request.subject.rev')=?2
                AND json_extract(receipt,'$.verdict.request.subject.gen')=?3
              ORDER BY created_at DESC,id DESC LIMIT 1",
                 params![scope.task, scope.rev, scope.r#gen - 1],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional());
-        Ok(row)
+        Ok(row.and_then(|(note, evidence)| review_findings(note.as_deref(), evidence.as_deref())))
     }
 }
 
@@ -660,12 +660,11 @@ pub(crate) fn resolve_review_stop_tx(
         |row| Ok((row.get(0)?, row.get(1)?)),
     ));
     let original = load_result_author_runtime(tx, &review.author)?;
-    let findings = verdict
-        .request
-        .note
-        .as_deref()
-        .or(verdict.request.evidence.as_deref())
-        .unwrap_or_default();
+    let findings = review_findings(
+        verdict.request.note.as_deref(),
+        verdict.request.evidence.as_deref(),
+    )
+    .unwrap_or_default();
     let resume = original
         .filter(|runtime| {
             rejects < 3
@@ -747,4 +746,26 @@ fn load_result_author_runtime(
         )
     })?;
     runtime::load_task_runtime_intent_on(conn, &scope)
+}
+
+fn review_findings(note: Option<&str>, evidence: Option<&str>) -> Option<String> {
+    match (note, evidence) {
+        (Some(note), Some(evidence)) if note != evidence => {
+            Some(format!("Note:\n{note}\n\nEvidence:\n{evidence}"))
+        }
+        (Some(text), _) | (_, Some(text)) => Some(text.to_owned()),
+        (None, None) => None,
+    }
+}
+
+#[test]
+fn review_findings_keeps_both_accepted_fields_in_full() {
+    let note = "n".repeat(eliot_core::api::MAX_TASK_REASON_BYTES);
+    let evidence = "e".repeat(eliot_core::api::MAX_TASK_REASON_BYTES);
+    assert_eq!(review_findings(Some(&note), Some(&evidence)),
+        Some(format!("Note:\n{note}\n\nEvidence:\n{evidence}")));
+    assert_eq!(review_findings(Some(&note), None), Some(note.clone()));
+    assert_eq!(review_findings(None, Some(&evidence)), Some(evidence));
+    assert_eq!(review_findings(Some(&note), Some(&note)), Some(note));
+    assert_eq!(review_findings(None, None), None);
 }
