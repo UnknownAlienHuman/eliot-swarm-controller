@@ -35,7 +35,7 @@ pub(super) use authority::*;
 pub use edits::*;
 pub use export::*;
 pub use launch::*;
-pub(super) use owner_wait::{blocker_text_on, task_owner_wait_on, unresolved_scanner_on};
+pub(super) use owner_wait::{analyst_report_repair_on, blocker_text_on, task_owner_wait_on, unresolved_scanner_on};
 pub(super) use queries::*;
 pub(super) use review::*;
 pub(super) use transitions::*;

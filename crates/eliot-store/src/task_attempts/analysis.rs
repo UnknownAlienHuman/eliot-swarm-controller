@@ -349,6 +349,9 @@ impl Store {
             return Ok(Change::without_events(false));
         };
         let mut events = admission.events;
+        let mut start = intents::task_intent_reason_on(tx, start_op_id)?;
+        start.analysis_packet_digest = Some(subject.packet_digest.clone());
+        intents::write_task_intent_reason_tx(tx, start_op_id, &start)?;
         let changed = db!(tx.execute(
             "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
              WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
@@ -434,18 +437,31 @@ pub(super) fn record_analyst_exit_tx(
     {
         return Ok(None);
     }
-    let author: Option<String> = db!(tx.query_row(
+    let assigned: Option<(String, String)> = db!(tx.query_row(
         "UPDATE task_analysis_subjects SET analyst_attempt_id=NULL WHERE task_id=?1 AND rev=?2 AND gen=?3
-           AND analyst_attempt_id=?4 AND verdict IS NULL AND closed_at IS NULL RETURNING executor_attempt_id",
-        params![state.task_id,state.rev,state.r#gen,analyst.id], |row| row.get(0),
+           AND analyst_attempt_id=?4 AND verdict IS NULL AND closed_at IS NULL RETURNING executor_attempt_id,packet_digest",
+        params![state.task_id,state.rev,state.r#gen,analyst.id], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional());
-    let Some(author) = author else {
+    let Some((author, packet)) = assigned else {
         return Ok(None);
     };
     if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
     {
         super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
         return Ok(None);
+    }
+    if let Some(stop) = detector::repeated_analyst_omission_on(tx, &state.task_id, state.rev, state.r#gen, &analyst.id, &packet)? {
+        let mut reason = intents::task_intent_reason_on(tx, &stop)?;
+        reason.analysis_packet_digest = Some(packet.clone());
+        reason.analysis_repair_pending = Some(true);
+        intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
+        super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
+        super::super::tasks::write_task_infra_retry_tx(tx, &state.task_id, None)?;
+        super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
+        return Ok(Some(insert_task_event(
+            tx, now, "task.analyst_repair_required", &state.task_id,
+            json!({"task_id":state.task_id,"attempt_id":analyst.id,"packet_digest":packet,"stop_id":stop}),
+        )?));
     }
     let restarts = super::super::tasks::record_task_analyst_failure_tx(
         tx,

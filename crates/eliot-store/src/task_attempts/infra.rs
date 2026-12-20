@@ -238,6 +238,10 @@ impl Store {
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let mut event_kind = TASK_INFRA_FIXED_METHOD;
+                // Owner journal replay hashes the complete outcome, including
+                // events. Freeze the exact Stop in that hash without changing
+                // the public request or historical repair frame shape.
+                let analyst_stop = crate::tasks::analyst_report_repair_on(tx, &request.task_id)?;
                 let response = if scan_retry {
                     let state = load_task_execution_state_on(tx, &request.task_id)?;
                     if state.held_reason.as_deref() == Some("infra:secret_scan") {
@@ -261,13 +265,21 @@ impl Store {
                 } else {
                     recover_task_infra_tx(tx, request, None, now)?
                 };
+                let mut events = Vec::new();
+                if let Some(stop_id) = analyst_stop {
+                    events.push(insert_task_event(
+                        tx, now, "task.analyst_repair_acknowledged", &request.task_id,
+                        json!({"task_id":request.task_id, "rev":request.expected_rev,
+                            "repair_id":request.id,"stop_id":stop_id}),
+                    )?);
+                }
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
                     receipt: admission_response(&response)?,
                     requeue: response.status == TaskStatus::Queued,
                     response,
                     event_kind,
-                    events: Vec::new(),
+                    events,
                 })
             })
         })
@@ -330,6 +342,9 @@ impl Store {
             let state = load_task_execution_state_on(tx, task)?;
             if let Some(event) = super::analysis::record_analyst_exit_tx(tx, &state, now)? {
                 return Ok(vec![event]);
+            }
+            if crate::tasks::analyst_report_repair_on(tx, task)?.is_some() {
+                return Ok(Vec::new());
             }
             let mut retry = match task_infra_retry_on(tx, task)? {
                 Some(retry) => retry,
@@ -447,6 +462,20 @@ fn recover_aux_infra_tx(
             ErrorCode::StaleSubject,
             "Infrastructure retry subject or custody changed",
         ));
+    }
+    if kind == InfraRetryKind::Analysis
+        && let Some(stop) = crate::tasks::analyst_report_repair_on(tx, task)?
+    {
+        if probe.is_some() {
+            return Err(Error::new(ErrorCode::StaleSubject, "Analyst repair requires an Owner action"));
+        }
+        let mut reason = intents::task_intent_reason_on(tx, &stop)?;
+        reason.analysis_repair_pending = Some(false);
+        intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
+        reset_task_aux_restarts_tx(tx, task)?;
+        write_task_infra_retry_tx(tx, task, None)?;
+        crate::tasks::sync_task_wait_tx(tx, task, Some("analysis"), now)?;
+        return task_infra_response(tx, request);
     }
     let transition = reduce_task_execution(
         state,
