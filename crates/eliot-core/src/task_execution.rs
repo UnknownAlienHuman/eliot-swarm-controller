@@ -859,6 +859,8 @@ pub enum TaskCheckTransition {
     GreenQueue,
     GreenReview,
     Red,
+    VerifiedRed,
+    RepeatedVerifiedRed,
     InfraRework,
     Error,
     SecretFound,
@@ -1559,6 +1561,9 @@ pub fn reduce_task_execution(
                 // charging a false completion to the submitted result.
                 TaskCheckTransition::InfraRework if continuation.is_some() => CHECK_RED_RESUME,
                 TaskCheckTransition::InfraRework => CHECK_RED_READY,
+                TaskCheckTransition::VerifiedRed if continuation.is_some() => CHECK_RED_RESUME,
+                TaskCheckTransition::VerifiedRed => CHECK_RED_READY,
+                TaskCheckTransition::RepeatedVerifiedRed => CHECK_RED_ANALYSIS,
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done >= 2 {

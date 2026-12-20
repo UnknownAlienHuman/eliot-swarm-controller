@@ -137,6 +137,8 @@ pub struct TaskCheckReceipt {
     pub deadline_at: i64,
     #[serde(default)]
     pub cargo_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_series: Option<TaskCheckFailureSeries>,
     #[serde(default)]
     pub cleanup_pending: bool,
     #[serde(default)]
@@ -147,6 +149,13 @@ pub struct TaskCheckReceipt {
     pub process: Option<ProcessIdentity>,
     #[serde(default)]
     pub completed: Option<TaskCheckOutcome>,
+}
+
+/// Candidate-independent diagnostic comparison, never a reusable check result.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct TaskCheckFailureSeries {
+    key: String,
+    submission_id: String,
 }
 
 pub enum TaskCheckStep {
@@ -1344,7 +1353,7 @@ impl Store {
                 ),
                 TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
                     "failed", Some(exit_code), Some(findings), None, output_digest,
-                    TaskCheckTransition::Red, "task.checks_red",
+                    TaskCheckTransition::VerifiedRed, "task.checks_red",
                 ),
                 // A missing build product can be temporary. Only a repeated
                 // pre-spawn refusal on the same frozen check warrants rework.
@@ -1408,6 +1417,16 @@ impl Store {
                     params![task, now, encode_json(ids)?],
                 ));
             }
+            let prior_check = if disposition == TaskCheckTransition::VerifiedRed
+                && let (Some(run), Some(exit)) = (run.as_ref(), exit_code)
+            {
+                prior_matching_check_failure_on(tx, run, exit, output_digest.as_deref())?
+            } else {
+                None
+            };
+            if prior_check.is_some() {
+                disposition = TaskCheckTransition::RepeatedVerifiedRed;
+            }
             let continuation = findings.as_ref().filter(|_| state.current_attempt.as_ref().is_some_and(
                 |attempt| attempt.status == AttemptStatus::Parked
             )).map(|findings| task_check_continuation_on(
@@ -1425,12 +1444,15 @@ impl Store {
             let event = insert_task_event(tx, now, event_kind, &scope.task, json!({
                 "scope":scope,"check_run_id":run.as_ref().map(|run| &run.id),"check_run_ids":check_run_ids,
                 "exit_code":exit_code,"reason":reason,"detail":findings,"false_done":transition.state.false_done,
+                "prior_check_run_id":prior_check,
             }))?;
             let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
-            if disposition == TaskCheckTransition::Red && transition.state.false_done >= 2 {
+            if disposition == TaskCheckTransition::RepeatedVerifiedRed
+                || disposition == TaskCheckTransition::Red && transition.state.false_done >= 2
+            {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
@@ -2510,6 +2532,76 @@ pub(super) fn integration_check_work_on(
     Ok(work)
 }
 
+fn check_failure_series_on(
+    conn: &Connection,
+    run: &TaskCheckRun,
+    environment_digest: &str,
+) -> Result<Option<TaskCheckFailureSeries>> {
+    if !valid_output_digest(environment_digest) {
+        return Ok(None);
+    }
+    let raw: Option<String> = db!(conn.query_row(
+        "SELECT t.result FROM check_runs c JOIN tasks t
+           ON t.id=c.task_id AND t.rev=c.rev AND t.gen=c.gen AND t.current_attempt_id=c.attempt_id
+         WHERE c.id=?1 AND c.subject_key=?2 AND t.status='checking'",
+        params![run.id, run.subject_key], |row| row.get(0),
+    ).optional()).flatten();
+    let Some(result) = raw.as_deref().map(decode).transpose()? else {
+        return Ok(None);
+    };
+    let (scope, base, workflow_rev, ids) = match &result {
+        TaskResult::Change { scope, base, workflow_rev, check_run_ids, .. } =>
+            (scope, base, *workflow_rev, check_run_ids),
+        TaskResult::NoChange { scope, base_oid, workflow_rev, check_run_ids, .. } =>
+            (scope, base_oid, *workflow_rev, check_run_ids),
+        TaskResult::Report { .. } => return Ok(None),
+    };
+    if !ids.as_ref().is_some_and(|ids| ids.contains(&run.id)) {
+        return Ok(None);
+    }
+    let inputs = super::tasks::task_launch_check_binding_on(conn, &scope.task)?
+        .filter(|binding| binding.check_id == run.check_id)
+        .map(|binding| binding.check_inputs);
+    let key = core::task_revision_digest(encode_json(&json!({
+        "base":base,"workflow_rev":workflow_rev,"check_id":run.check_id,
+        "command":run.command,"inputs":inputs,"environment":environment_digest,
+    }))?.as_bytes());
+    Ok(Some(TaskCheckFailureSeries { key, submission_id: scope.op_id.clone() }))
+}
+
+fn prior_matching_check_failure_on(
+    conn: &Connection,
+    run: &TaskCheckRun,
+    exit_code: i32,
+    output_digest: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(digest) = output_digest.filter(|digest| valid_output_digest(digest)) else {
+        return Ok(None);
+    };
+    let Some(series) = run.local_receipt.as_ref().and_then(|receipt| receipt.failure_series.as_ref()) else {
+        return Ok(None);
+    };
+    Ok(db!(conn.query_row(
+        "SELECT p.id,p.status,p.exit_code,p.output_digest,p.local_receipt FROM check_runs p
+          JOIN check_runs c ON p.task_id=c.task_id AND p.rev=c.rev AND p.gen=c.gen
+             AND p.attempt_id=c.attempt_id AND p.check_id=c.check_id
+          WHERE c.id=?1 AND p.id<>c.id AND p.finished_at<=c.started_at
+            AND p.status IN ('passed','failed','error')
+          ORDER BY p.finished_at DESC,p.started_at DESC,p.id DESC LIMIT 1",
+        [&run.id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, Option<i32>>(2)?,row.get::<_, Option<String>>(3)?,row.get::<_, Option<String>>(4)?)),
+    ).optional()).map(|(id,status,exit,output,raw)| -> Result<Option<String>> {
+        if status != "failed" || exit != Some(exit_code) || output.as_deref() != Some(digest) {
+            return Ok(None);
+        }
+        let receipt: Option<TaskCheckReceipt> = raw.as_deref().map(decode).transpose()?;
+        Ok(receipt.and_then(|r| r.failure_series).filter(|prior| {
+            prior.key == series.key && prior.submission_id != series.submission_id
+        }).map(|_| id))
+    }).transpose()?.flatten())
+}
+
 pub(super) fn begin_frozen_check_tx(
     tx: &Transaction<'_>,
     run: &TaskCheckRun,
@@ -2519,13 +2611,15 @@ pub(super) fn begin_frozen_check_tx(
 ) -> Result<Option<String>> {
     let key =
         core::task_revision_digest(format!("{}:{environment_digest}", run.subject_key).as_bytes());
+    let mut receipt = receipt.clone();
+    receipt.failure_series = check_failure_series_on(tx, run, environment_digest)?;
     let changed = db!(tx.execute(
         "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,local_receipt=?5,
               attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
                  WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
                    AND prior.subject_key=?4 AND prior.check_id=run.check_id)
          WHERE id=?1 AND subject_key=?2 AND status='queued'",
-        params![run.id, run.subject_key, now, key, encode_json(receipt)?],
+        params![run.id, run.subject_key, now, key, encode_json(&receipt)?],
     ));
     Ok((changed == 1).then_some(key))
 }
@@ -3443,4 +3537,103 @@ fn ci_finding(
 
 pub(super) fn ci_stale(message: &str) -> Error {
     Error::new(ErrorCode::BadState, message).with_where("publication.admission.external_ci")
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence() {
+    let root = std::env::temp_dir().join(format!("swarm-check-series-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let mut store = Store::open(&root.join("eliot.db")).unwrap();
+    let tx = store.connection.transaction().unwrap();
+    let binding = serde_json::json!({
+        "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],
+        "verified_version":"1","model":"fixture","account_id":"fixture",
+        "process_profile_id":"fixture","process_profile_rev":"fixture",
+    });
+    tx.execute_batch(
+        "INSERT INTO tasks(id,rev,status,gen,request,scope,kind,mode,review,depends,
+             budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,
+             created_at,updated_at,current_attempt_id)
+         VALUES ('fixture',1,'checking',1,'{}','[]','change','direct',0,'[]',
+             'fixture',1,1,0,'{}',1,1,'executor');",
+    ).unwrap();
+    tx.execute("UPDATE tasks SET counters=?1 WHERE id='fixture'",
+        [super::tasks::initial_task_counters().unwrap()]).unwrap();
+    tx.execute(
+        "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES ('fixture',1,'executor',1,'executor',1,'parked','spent','observed',0,?1,1,1)",
+        [binding.to_string()],
+    ).unwrap();
+    let receipt = TaskCheckReceipt {
+        job_id: "fixture".into(), boot_id: "fixture".into(), deadline_at: i64::MAX,
+        cargo_cache_key: None, failure_series: None, cleanup_pending: false, armed: false,
+        detached_worker: false, process: None, completed: None,
+    };
+    let command = ProjectPolicyCheck {
+        argv: vec!["check".into()], deadline_ms: None, check_timeout_retry_safe: false,
+        at_turn_end: None,
+    };
+    let mut selected = Vec::new();
+    for (n, submission, commit, env) in [
+        (1, "done-a", "a", "f"),
+        (2, "done-b", "b", "f"),
+        (3, "done-c", "c", "e"),
+    ] {
+        let scope = CommandScope {
+            task: "fixture".into(), rev: 1, r#gen: 1,
+            attempt_id: "executor".into(), op_id: submission.into(),
+        };
+        let id = format!("{submission}-verify");
+        let result = TaskResult::Change {
+            scope: scope.clone(), base: "0".repeat(40), tree: commit.repeat(40), commit: commit.repeat(40),
+            workflow_rev: 1, check_run_ids: Some(vec![id.clone()]), check_run_id: None, secret_scan: None,
+        };
+        tx.execute("UPDATE tasks SET result=?1 WHERE id='fixture'", [encode_json(&result).unwrap()]).unwrap();
+        tx.execute(
+            "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command)
+             VALUES (?1,'fixture',1,1,'executor',?2,'verify',1,'queued',?3)",
+            params![id,commit,encode_json(&command).unwrap()],
+        ).unwrap();
+        let mut run = TaskCheckRun {
+            id, check_id: "verify".into(), subject_key: commit.into(), command: command.clone(),
+            running: false, local_receipt: None, output_limit: 1024, shared_cargo: false,
+            evidence: None, last: true,
+        };
+        run.subject_key = begin_frozen_check_tx(&tx, &run, &env.repeat(64), &receipt, n * 10)
+            .unwrap().unwrap();
+        let stored: String = tx.query_row("SELECT local_receipt FROM check_runs WHERE id=?1",
+            [&run.id], |row| row.get(0)).unwrap();
+        run.local_receipt = Some(Box::new(decode(&stored).unwrap()));
+        let digest = "d".repeat(64);
+        let prior = prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap();
+        assert_eq!(prior.as_deref(), (n == 2).then_some("done-a-verify"));
+        if n == 2 {
+            let original = run.local_receipt.as_mut().unwrap().failure_series.as_mut().unwrap();
+            original.submission_id = "done-a".into();
+            assert_eq!(prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap(), None);
+            run.local_receipt.as_mut().unwrap().failure_series.as_mut().unwrap().submission_id = submission.into();
+        }
+        assert_eq!(prior_matching_check_failure_on(&tx, &run, 8, Some(&digest)).unwrap(), None);
+        assert_eq!(prior_matching_check_failure_on(&tx, &run, 7, Some(&"c".repeat(64))).unwrap(), None);
+        let state = load_task_execution_state_on(&tx, "fixture").unwrap();
+        let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
+            scope, outcome: if prior.is_some() { TaskCheckTransition::RepeatedVerifiedRed }
+                else { TaskCheckTransition::VerifiedRed },
+            continuation: Some(core::TaskCheckContinuation { op_id: "continue".into(), text: "rework".into() }),
+        }).unwrap();
+        assert_eq!(transition.state.status, if n == 2 { TaskStatus::Held } else { TaskStatus::Running });
+        assert_eq!(transition.state.current_attempt.unwrap().id, "executor");
+        assert_eq!(transition.state.false_done, 0);
+        tx.execute(
+            "UPDATE check_runs SET status='failed',exit_code=7,output_digest=?2,finished_at=?3 WHERE id=?1",
+            params![run.id,digest,n*10+1],
+        ).unwrap();
+        selected.push(run.subject_key);
+    }
+    assert_ne!(selected[0], selected[1]);
+    drop(tx);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }

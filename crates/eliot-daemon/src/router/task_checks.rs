@@ -120,6 +120,7 @@ impl Router {
             boot_id: boot_id()?,
             deadline_at: i64::MAX,
             cargo_cache_key: cargo.as_ref().map(|target| target.key.clone()),
+            failure_series: None,
             cleanup_pending: true,
             armed: false,
             detached_worker: cfg!(windows),
