@@ -1850,11 +1850,11 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     assert_eq!(wait.next_at_ms, None);
     assert!(wait.owner_action.is_some());
     let repair = core::api::TaskInfraFixedRequest {
-        id: ulid::Ulid::generate().to_string(), task_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(), expected_rev: 1,
+        id: ulid::Ulid::from_parts(12, 1).to_string(), task_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(), expected_rev: 1,
     };
     let secrets = core::SecretPolicy::default();
     let stale_repair = core::api::TaskInfraFixedRequest {
-        id: ulid::Ulid::generate().to_string(), expected_rev: 2, ..repair.clone()
+        id: ulid::Ulid::from_parts(12, 2).to_string(), expected_rev: 2, ..repair.clone()
     };
     assert_eq!(
         store.mark_task_infra_fixed("owner", &stale_repair, &secrets, 12).unwrap_err().code,
