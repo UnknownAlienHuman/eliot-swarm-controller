@@ -186,7 +186,7 @@ impl Store {
         mail_days: Option<i64>,
         now: i64,
         limit: i64,
-    ) -> Result<Vec<RetentionBatch<'static>>> {
+    ) -> Result<(i64, Vec<RetentionBatch<'static>>)> {
         use RetentionOperation::*;
         let limit = limit.clamp(1, RETENTION_BATCH_ENTRIES);
         let event_limit = limit.min(RETENTION_EVENT_BATCH_ENTRIES);
@@ -218,11 +218,13 @@ impl Store {
             params![floor, event_limit],
             |row| row.get(0),
         ));
-        let event_batch = Events {
+        // The writer rechecks only the frozen prefix bound and release IDs.
+        // With neither, it cannot delete or advance coverage.
+        let event_batch = (end.is_some() || released != "[]").then_some(Events {
             cutoff,
             end,
             released,
-        };
+        });
         let acknowledged = db!(conn.query_row(
             &format!(
                 "SELECT json_group_array(delivery_id) FROM ({})",
@@ -243,20 +245,21 @@ impl Store {
         ));
         let batches = [
             event_batch,
-            Mail {
+            Some(Mail {
                 delivery_cutoff: cutoffs.deliveries,
                 mail_cutoff: cutoffs.mail,
                 acknowledged,
                 orphan_wakes,
-            },
-            cutoffs
+            }),
+            Some(cutoffs
                 .processes
-                .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
+                .map_or(ProcessesDisabled, |cutoff| Processes { cutoff })),
         ];
-        Ok(batches
+        Ok((floor, batches
             .into_iter()
+            .flatten()
             .map(|op| RetentionBatch(op, limit))
-            .collect())
+            .collect()))
     }
 
     /// Read only the active family's candidates. No writer is needed when its
@@ -1603,4 +1606,42 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
            )
          ORDER BY created_at, id LIMIT :write_limit"
     )
+}
+
+
+#[cfg(test)]
+#[test]
+fn released_event_below_snapshot_floor_still_prepares_writer_work() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-retention-event-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut writer = Store::open(&path).unwrap();
+    let event = writer.commit_observe_event(
+        None, None, "agent.restart_resume_blocked", serde_json::json!({}), 10,
+    ).unwrap();
+    // Seed a released control event below the existing floor, as can happen
+    // after a prior command pin is dropped. There is no newer prefix.
+    writer.connection.execute(
+        "UPDATE events SET kind='command.interrupt_acknowledged',source='daemon' WHERE seq=?1",
+        [event.seq],
+    ).unwrap();
+    writer.connection.execute(
+        "UPDATE rule_history_coverage SET pruned_through=?1 WHERE singleton=1",
+        [event.seq],
+    ).unwrap();
+    let readers = ProjectionReaders::new(path);
+    let (floor, batches) = readers.read(|reader| reader.retention_batches(1, None, None, 5_000, 16)).unwrap();
+    assert_eq!(floor, event.seq);
+    let event_batch = batches.into_iter().find(|batch| matches!(&batch.0,
+        RetentionOperation::Events { end: None, released, .. } if released != "[]"
+    )).expect("released-only event must reach the writer");
+    let applied = event_batch.apply(&mut writer).unwrap();
+    assert_eq!(applied.events_deleted, 1);
+    assert_eq!(applied.pruned_through, floor);
+    let (_, batches) = readers.read(|reader| reader.retention_batches(1, None, None, 5_000, 16)).unwrap();
+    assert!(batches.into_iter().all(|batch| !matches!(batch.0, RetentionOperation::Events { .. })));
+    drop(readers);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -438,11 +438,11 @@ async fn run_history_pass(
     let events = retention.events_retention_seconds();
     let processes = retention.processes_seconds;
     let mail = retention.mail_days;
-    let batches = crate::common::read_snapshot(readers, move |reader| {
+    let (pruned_through, batches) = crate::common::read_snapshot(readers, move |reader| {
         reader.retention_batches(events, processes, mail, now, batch_limit)
     })
     .await?;
-    let mut pass = RetentionReport::default();
+    let mut pass = RetentionReport { pruned_through, ..Default::default() };
     let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
     for batch in commands.into_iter().chain(batches) {
         let report = apply_retention_batch(store, policy, batch, limit).await?;
@@ -508,6 +508,13 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     assert!((1..=4).contains(&idle.pages_reclaimed), "{idle:?}");
     assert!(idle.freelist_pages > 0, "{idle:?}");
     let idle_holds = holds();
+    assert_eq!(idle.pruned_through, logical.pruned_through);
+    assert!(idle.pruned_through > 0);
+    // An empty sweep acquires Mail, ProcessesDisabled, and Reclaim only.
+    let idle_acquisitions: u64 = idle_holds.iter()
+        .map(|(site, count)| count - before_idle.get(site).unwrap_or(&0))
+        .sum();
+    assert_eq!(idle_acquisitions, 3, "{idle_holds:?}");
 
     // Exercise the real Store owner and writer from an idle history with
     // several cleanup pages. More plan pages must not multiply history work.
