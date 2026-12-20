@@ -3545,6 +3545,7 @@ pub(super) fn ci_stale(message: &str) -> Error {
 #[cfg(test)]
 #[test]
 fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence() {
+    crate::store_regression_tests::register_test_harness_metadata();
     let root = std::env::temp_dir().join(format!("swarm-check-series-{}", ulid::Ulid::generate()));
     std::fs::create_dir(&root).unwrap();
     let mut store = Store::open(&root.join("eliot.db")).unwrap();
