@@ -39,6 +39,31 @@ pub fn workspace_path_key(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Lexical test for a frozen checkout that cannot belong to this worktree
+/// root. An empty/unrepresentable root is not proof of an outside checkout.
+pub fn task_checkout_outside_root(root_key: &str, path: &str) -> bool {
+    if root_key.is_empty() || !std::path::Path::new(path).is_absolute() {
+        return false;
+    }
+    let key = workspace_path_key(path);
+    key != root_key
+        && !key.strip_prefix(root_key).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+#[test]
+fn task_cleanup_root_is_component_bounded() {
+    let root = if cfg!(windows) { "c:/data/worktrees" } else { "/data/worktrees" };
+    let local = format!("{root}/swarm/task-g1");
+    let foreign = format!("{root}-other/swarm/task-g1");
+    assert!(!task_checkout_outside_root(root, &local));
+    assert!(task_checkout_outside_root(root, &foreign));
+    assert!(!task_checkout_outside_root("", &foreign));
+    assert!(!task_checkout_outside_root(root, "relative/worktree"));
+    #[cfg(windows)]
+    assert!(!task_checkout_outside_root(root, r"\\?\C:\DATA\worktrees\swarm\task-g1"));
+}
+
 /// Verbatim-prefixed form of `path` for raw Win32 file opens.
 ///
 /// Local disk-absolute paths gain the `\\?\` prefix after `absolute`

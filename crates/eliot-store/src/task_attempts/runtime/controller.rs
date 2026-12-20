@@ -155,7 +155,7 @@ impl Store {
 
     /// Rebuild the controller's queue from committed facts, including pending
     /// work with a future deadline.
-    pub fn task_controller_keys(&self, now: i64) -> Result<Vec<String>> {
+    pub fn task_controller_keys(&self, now: i64, cleanup_root: &str) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let ready = format!(
             "SELECT id AS task_id FROM tasks WHERE mode='direct' AND (status='ready' OR held_reason='gate:claim')
@@ -187,9 +187,10 @@ impl Store {
                         AND a.status IN ('stopped','lost')
                  ORDER BY task_id"
             );
-        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
+        let mut statement = self.connection
+            .prepare_cached(&sql.replace(":cleanup_root", "?4")).map_err(sql_error!())?;
         let mut rows = statement
-            .query(params![now, "{}", Option::<&str>::None])
+            .query(params![now, "{}", Option::<&str>::None, cleanup_root])
             .map_err(sql_error!())?;
         let mut keys = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error!())? {
@@ -433,6 +434,7 @@ impl Store {
         in_flight: &std::collections::HashMap<String, bool>,
         task: Option<&str>,
         suppressed: &[(String, &str, String)],
+        cleanup_root: &str,
     ) -> Result<Vec<(Option<String>, i64)>> {
         self.ensure_committed_reads()?;
         // Use equality (rather than an optional OR) so SQLite seeks the Task
@@ -507,13 +509,15 @@ impl Store {
                 GROUP BY task_id
                 UNION ALL SELECT NULL,MIN(deadline) FROM ({}) {key_filter} HAVING COUNT(*)>0",
                 detector::task_detector_steer_dispatch_sql(), Self::publication_deadlines())
+            .replace(":cleanup_root", "?5")
         ).map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
                 now,
                 encode_runtime_json(in_flight)?,
                 task,
-                encode_runtime_json(&suppressed)?
+                encode_runtime_json(&suppressed)?,
+                cleanup_root,
             ])
             .map_err(sql_error!())?;
         let mut deadlines = Vec::new();

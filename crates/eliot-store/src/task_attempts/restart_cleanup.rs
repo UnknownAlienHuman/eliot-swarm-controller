@@ -27,6 +27,19 @@ macro_rules! released_task_workspace {
 
 pub(crate) const RELEASED_TASK_WORKSPACE: &str = released_task_workspace!();
 
+// A parked row has no deadline; exclude it before MIN(deadline) and keep
+// all recovery and restart-clean ownership in the original projection.
+macro_rules! cleanup_outside_root_filter {
+    () => {
+        " AND NOT (j.state IS 'planned' AND j.outcome IS 'workspace_outside_root'
+           AND json_extract(j.admissions,'$.restart_clean_release') IS NULL
+           AND json_extract(j.admissions,'$.gate') IS NULL
+           AND json_extract(j.admissions,'$.outside_root.root') IS :cleanup_root
+           AND json_extract(j.admissions,'$.outside_root.path')
+               IS json_extract(c.workspace_json,'$.worktree_path'))"
+    };
+}
+
 // Discovery finds the original Start in Runtime history. Admission binds
 // that exact receipt by key and rechecks the same live cleanup predicates.
 macro_rules! task_workspace_cleanups {
@@ -107,7 +120,8 @@ macro_rules! task_workspace_cleanups {
               AND pending.kind IN ('start','stop','readback','revision_changed')
               AND pending.state IN ('planned','sending','unknown'))
       ))
-      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))")
+      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
+", cleanup_outside_root_filter!())
     };
 }
 
@@ -439,4 +453,36 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
         |row| row.get(0),
     ));
     Ok(verdict_is_exact_and_applied && !open_effect)
+}
+
+#[cfg(test)]
+#[test]
+fn outside_root_filter_does_not_park_recovery_or_restart_clean() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let sql = concat!(
+        "WITH j(state,outcome,admissions) AS (VALUES (?1,'workspace_outside_root',?2)),
+              c(workspace_json) AS (VALUES (json_object('worktree_path',?3)))
+         SELECT EXISTS(SELECT 1 FROM j,c WHERE true",
+        cleanup_outside_root_filter!(), ")"
+    );
+    let evaluate = |state: &str, authority: Option<&str>, new_path: &str, root: &str| {
+        let mut admissions = serde_json::json!({
+            "outside_root":{"root":"/old/worktrees","path":"/current/w"}
+        });
+        if let Some(authority) = authority {
+            admissions[authority] = serde_json::json!({"proof":"retained"});
+        }
+        db.query_row(
+            sql,
+            rusqlite::params![state, admissions.to_string(), new_path, root],
+            |row| row.get::<_, bool>(0),
+        ).unwrap()
+    };
+    assert!(!evaluate("planned", None, "/current/w", "/old/worktrees"));
+    assert!(evaluate("planned", None, "/current/w", "/current/worktrees"));
+    assert!(evaluate("planned", None, "/new/path", "/old/worktrees"));
+    assert!(evaluate("unknown", None, "/current/w", "/old/worktrees"));
+    assert!(evaluate("sending", None, "/current/w", "/old/worktrees"));
+    assert!(evaluate("planned", Some("restart_clean_release"), "/current/w", "/old/worktrees"));
+    assert!(evaluate("planned", Some("gate"), "/current/w", "/old/worktrees"));
 }
