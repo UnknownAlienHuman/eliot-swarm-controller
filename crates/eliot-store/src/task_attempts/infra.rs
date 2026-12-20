@@ -238,6 +238,10 @@ impl Store {
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let mut event_kind = TASK_INFRA_FIXED_METHOD;
+                // Owner journal replay hashes the complete outcome, including
+                // events. Freeze the exact Stop in that hash without changing
+                // the public request or historical repair frame shape.
+                let analyst_stop = super::analysis::analyst_report_repair_on(tx, &request.task_id)?;
                 let response = if scan_retry {
                     let state = load_task_execution_state_on(tx, &request.task_id)?;
                     if state.held_reason.as_deref() == Some("infra:secret_scan") {
@@ -261,13 +265,21 @@ impl Store {
                 } else {
                     recover_task_infra_tx(tx, request, None, now)?
                 };
+                let mut events = Vec::new();
+                if let Some(stop_id) = analyst_stop {
+                    events.push(insert_task_event(
+                        tx, now, "task.analyst_repair_acknowledged", &request.task_id,
+                        json!({"task_id":request.task_id, "rev":request.expected_rev,
+                            "repair_id":request.id,"stop_id":stop_id}),
+                    )?);
+                }
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
                     receipt: admission_response(&response)?,
                     requeue: response.status == TaskStatus::Queued,
                     response,
                     event_kind,
-                    events: Vec::new(),
+                    events,
                 })
             })
         })
