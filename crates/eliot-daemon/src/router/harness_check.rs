@@ -78,42 +78,93 @@ impl HarnessCheckCleanupScan {
 }
 
 impl Router {
-    /// Use the same maintenance wake as harness checks. The Stop and Resume
-    /// receipts, rather than the maintenance pass, own handoff progress.
+    /// The PluginHost owns live generations; the retained Stop and Resume
+    /// receipts own interrupted handoffs.
     async fn maintain_harness_upgrades(&self) -> Result<()> {
+        for (id, generation) in self.inner.plugin_host.live_source_generations() {
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                return Ok(());
+            }
+            let key = id.clone();
+            let result = match self.read_snapshot(move |store| store.get_agent(&key)).await {
+                Ok(Some(agent)) if agent.generation == generation => {
+                    self.advance_harness_upgrade(&agent, None).await
+                }
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            };
+            self.report_harness_upgrade_error(&id, result);
+        }
+
         let mut after = None;
         loop {
-            let (page, truncated) = self
+            let (next, exhausted, candidates) = self
                 .read_snapshot(move |store| {
-                    store.list_agents(after.as_deref(), CLEANUP_CANDIDATE_PAGE)
+                    let (page, truncated) = store.list_harness_upgrade_resume_agents(
+                        after.as_deref(),
+                        CLEANUP_CANDIDATE_PAGE,
+                    )?;
+                    let next = page.last().map(|agent| agent.id.clone());
+                    let exhausted = page.len() < CLEANUP_CANDIDATE_PAGE && !truncated;
+                    let candidates = page
+                        .into_iter()
+                        .filter_map(|agent| match store.pending_harness_upgrade_resume(&agent) {
+                            Ok(None) => None,
+                            Ok(Some(resume)) => Some((agent, Ok(resume))),
+                            Err(error) => Some((agent, Err(error))),
+                        })
+                        .collect::<Vec<_>>();
+                    Ok((next, exhausted, candidates))
                 })
                 .await?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            let exhausted = page.len() < CLEANUP_CANDIDATE_PAGE && !truncated;
-            after = Some(last.id.clone());
-            for agent in page {
+            after = next;
+            for (agent, resume) in candidates {
                 if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                     return Ok(());
                 }
-                if let Err(error) = self.advance_harness_upgrade(&agent).await {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "harness.upgrade_deferred",
-                        &[("agent", &agent.id)],
-                        Some(&error),
-                    );
-                }
+                let result = match resume {
+                    Ok(resume) => self.advance_harness_upgrade(&agent, Some(&resume)).await,
+                    Err(error) => Err(error),
+                };
+                self.report_harness_upgrade_error(&agent.id, result);
             }
-            if exhausted {
+            if exhausted || after.is_none() {
                 return Ok(());
             }
         }
     }
 
-    async fn advance_harness_upgrade(&self, agent: &Agent) -> Result<()> {
-        let admission = if agent.state == AgentState::Idle
+    fn report_harness_upgrade_error(&self, agent: &str, result: Result<()>) {
+        if let Err(error) = result {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "harness.upgrade_deferred",
+                &[("agent", agent)],
+                Some(&error),
+            );
+        }
+    }
+
+    async fn advance_harness_upgrade(&self, agent: &Agent, resume: Option<&str>) -> Result<()> {
+        let admission = if let Some(resume_id) = resume {
+            let mut store = self.inner.store.admission().await;
+            self.check_command_admission_mode("resume")?;
+            let Some(current) = store.get_agent(&agent.id)? else {
+                return Ok(());
+            };
+            if current.generation != agent.generation
+                || store.pending_harness_upgrade_resume(&current)?.as_deref() != Some(resume_id)
+            {
+                return Ok(());
+            }
+            let mut request = SubmitCommand::new(resume_id.to_owned(), "resume");
+            request.target = Some(current.id);
+            request.expected_generation = Some(current.generation);
+            let admission =
+                store.submit(eliot_store::HARNESS_UPGRADE_PRINCIPAL, request, now_ms())?;
+            self.publish_locked(&admission.events);
+            Some(admission)
+        } else if agent.state == AgentState::Idle
             && agent.active_turn.is_none()
             && !agent.archived
             && self
@@ -131,22 +182,6 @@ impl Router {
                 self.publish_locked(&admission.events);
             }
             admission
-        } else if agent.state == AgentState::Stopped {
-            let mut store = self.inner.store.admission().await;
-            self.check_command_admission_mode("resume")?;
-            let Some(resume_id) = store.pending_harness_upgrade_resume(agent)? else {
-                return Ok(());
-            };
-            if store.get_command(&resume_id)?.is_some() {
-                return Ok(());
-            }
-            let mut request = SubmitCommand::new(resume_id, "resume");
-            request.target = Some(agent.id.clone());
-            request.expected_generation = Some(agent.generation);
-            let admission =
-                store.submit(eliot_store::HARNESS_UPGRADE_PRINCIPAL, request, now_ms())?;
-            self.publish_locked(&admission.events);
-            Some(admission)
         } else {
             None
         };

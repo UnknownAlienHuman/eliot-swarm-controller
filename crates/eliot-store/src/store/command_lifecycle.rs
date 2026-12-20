@@ -158,7 +158,13 @@ impl Store {
         {
             return Ok(None);
         }
-        Ok(stop.args["resume_id"].as_str().map(str::to_owned))
+        let Some(resume_id) = stop.args["resume_id"].as_str() else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_command(resume_id)?
+            .is_none()
+            .then(|| resume_id.to_owned()))
     }
 
     /// Settle a known command result. `unknown` is durable and does not authorize
@@ -525,4 +531,81 @@ pub(crate) fn terminalize_generation_commands(
         update_command_state(tx, &id, CommandState::Cancelled, Some(&outcome), None, now)?;
     }
     Ok(context_events)
+}
+
+#[cfg(test)]
+#[test]
+fn harness_upgrade_resume_requires_latest_proven_unconsumed_stop() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!("swarm-harness-upgrade-{}", Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let store = Store::open(&path).unwrap();
+    let readers = crate::ProjectionReaders::new(path);
+    store.connection.execute_batch(
+        "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+             native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
+             control,created_at,updated_at,chat,project_scope)
+         VALUES (1,1,'fixture','fixture','fixture','{}','fixture','fixture',
+             'stopped','native',0,NULL,NULL,NULL,0,'self',10,10,0,'fixture'),
+                (2,1,'fixture','fixture','fixture','{}','fixture','fixture2',
+             'stopped','native',0,NULL,NULL,NULL,0,'self',10,10,0,'fixture');",
+    ).unwrap();
+    let candidates = || {
+        readers.read(|reader| {
+            let (page, _) = reader.list_harness_upgrade_resume_agents(None, 16)?;
+            let mut ids = Vec::new();
+            for agent in page {
+                ids.push((agent.id.clone(), reader.pending_harness_upgrade_resume(&agent)?));
+            }
+            Ok(ids)
+        }).unwrap()
+    };
+    assert!(candidates().is_empty());
+    let applied = json!({
+        "process_custody_exit_proven": true,
+        "native_source_drain_proven": true
+    });
+    let incomplete = json!({
+        "process_custody_exit_proven": true,
+        "native_source_drain_proven": false
+    });
+    for (target, id, resume, proof) in [
+        (1, "stop1", "resume1", &incomplete),
+        (2, "stop2", "resume2", &applied),
+    ] {
+        store.connection.execute(
+            "INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,
+                 args,state,outcome,created_at,updated_at,config_revision)
+             VALUES (?1,?2,'stop','fixture',?3,1,'stop',?4,'applied',?5,10,10,0)",
+            params![id, dispatch::HARNESS_UPGRADE_PRINCIPAL, target,
+                json!({"resume_id": resume}).to_string(), proof.to_string()],
+        ).unwrap();
+    }
+    assert_eq!(candidates(), vec![
+        ("a1".to_owned(), None),
+        ("a2".to_owned(), Some("resume2".to_owned())),
+    ]);
+    store.connection.execute(
+        "UPDATE commands SET outcome=?1 WHERE id='stop1'",
+        [applied.to_string()],
+    ).unwrap();
+    let snapshot = readers.snapshot().unwrap();
+    let agent = snapshot.get_agent("a1").unwrap().unwrap();
+    assert_eq!(snapshot.pending_harness_upgrade_resume(&agent).unwrap().as_deref(), Some("resume1"));
+    store.connection.execute_batch(
+        "INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,
+             args,state,created_at,updated_at,config_revision)
+         VALUES ('owner-stop','owner','stop','fixture',1,1,'stop','{}','accepted',10,10,0),
+                ('resume2','owner','resume','fixture',2,1,'resume','{}','accepted',10,10,0);",
+    ).unwrap();
+    // The committed projection can be stale. The exact selector used again
+    // under admission rejects the newer Owner Stop and the consumed Resume.
+    assert_eq!(snapshot.pending_harness_upgrade_resume(&agent).unwrap().as_deref(), Some("resume1"));
+    assert_eq!(store.pending_harness_upgrade_resume(&agent).unwrap(), None);
+    assert_eq!(candidates(), vec![("a1".to_owned(), None), ("a2".to_owned(), None)]);
+    drop(snapshot);
+    drop(readers);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
