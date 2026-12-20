@@ -3131,9 +3131,15 @@ fn project_task_owner_wait(
             }
             saved => {
                 let mut live = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
-                live.next_at_ms = live
-                    .next_at_ms
-                    .or_else(|| saved.and_then(|wait| wait.next_at_ms));
+                if !super::tasks::auxiliary_report_repair_required_on(
+                    db,
+                    &row.task_id,
+                    &current.reason,
+                )? {
+                    live.next_at_ms = live
+                        .next_at_ms
+                        .or_else(|| saved.and_then(|wait| wait.next_at_ms));
+                }
                 live
             }
         };

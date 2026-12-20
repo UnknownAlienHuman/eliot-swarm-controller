@@ -69,6 +69,8 @@ pub(crate) fn owner_inbox_task_waits(
         FROM tasks t
         LEFT JOIN json_each(t.counters,'$.manager_wait') manager ON manager.key='value'
           AND t.status='held' AND t.held_reason='children' AND t.plan_ready=0
+          AND NOT (COALESCE(json_extract(t.counters,'$.aux_restarts'),0)>=3
+            AND {auxiliary_report_missing})
           AND (json_extract(manager.value,'$.reason')<>'gate:manager_claim' OR {TASK_MANAGER_CLAIM_OWNER})
         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
         LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
@@ -126,7 +128,7 @@ pub(crate) fn owner_inbox_task_waits(
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
-        ORDER BY t.id LIMIT ?3", crate::tasks::PENDING_TASK_DONE);
+        ORDER BY t.id LIMIT ?3", crate::tasks::PENDING_TASK_DONE, auxiliary_report_missing=crate::tasks::TASK_AUXILIARY_REPORT_MISSING);
     let mut statement = conn.prepare_cached(&sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![after, task_id, limit as i64], |row| {

@@ -353,7 +353,11 @@ impl Store {
                     return Ok(Vec::new());
                 }
             };
-            if retry.next_at.is_none_or(|at| at > now)
+            if (matches!(
+                retry.kind,
+                InfraRetryKind::Analysis | InfraRetryKind::Children
+            ) && super::tasks::auxiliary_report_missing_on(tx, task)?)
+                || retry.next_at.is_none_or(|at| at > now)
                 || !local_retry_matches(&state, retry.kind)
                 || task_infra_custody_open_on(tx, task)?
                 || (retry.kind == InfraRetryKind::Integration

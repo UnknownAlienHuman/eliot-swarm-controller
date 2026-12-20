@@ -121,8 +121,18 @@ pub(crate) fn persist_task_execution_transition_tx(
     qualification: Option<&RouteQualificationBinding>,
     now: i64,
 ) -> Result<Vec<Event>> {
+    persist_task_execution_transition_with_stop_tx(tx, transition, qualification, false, now)
+}
+
+pub(super) fn persist_task_execution_transition_with_stop_tx(
+    tx: &Transaction<'_>,
+    transition: &eliot_core::TaskExecutionTransition,
+    qualification: Option<&RouteQualificationBinding>,
+    missing_report: bool,
+    now: i64,
+) -> Result<Vec<Event>> {
     infra::observe_local_transition_tx(tx, transition, now)?;
-    let manager_failed = record_manager_exit_tx(tx, transition, now)?;
+    let manager_failed = record_manager_exit_tx(tx, transition, missing_report, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
     if transition.state.status == TaskStatus::Cancelled {
         supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
@@ -250,6 +260,7 @@ pub(crate) fn persist_task_execution_transition_tx(
 fn record_manager_exit_tx(
     tx: &Transaction<'_>,
     transition: &eliot_core::TaskExecutionTransition,
+    missing_report: bool,
     now: i64,
 ) -> Result<Option<Event>> {
     let state = &transition.state;
@@ -268,7 +279,10 @@ fn record_manager_exit_tx(
         return Ok(None);
     }
     let restarts = super::tasks::record_task_manager_failure_tx(tx, &state.task_id, &attempt.id)?;
-    if restarts == Some(3) {
+    if restarts == Some(3)
+        && !missing_report
+        && !super::tasks::auxiliary_report_missing_on(tx, &state.task_id)?
+    {
         infra::schedule_local_retry_tx(
             tx,
             &state.task_id,
