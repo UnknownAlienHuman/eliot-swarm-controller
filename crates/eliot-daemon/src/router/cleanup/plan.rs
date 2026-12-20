@@ -30,6 +30,9 @@ impl Router {
                 CleanupPlanRequest::validate,
             )
         })?;
+        if request.refresh_inventory {
+            require_owner(principal)?;
+        }
         if let Some(cutoff) = request.stopped_older_than {
             require_owner(principal)?;
             return cleanup_reply(self.stopped_retirement_plan(&request, cutoff).await?);
@@ -98,6 +101,7 @@ impl Router {
         let auto_cleanup = auto_cleanup_after_ms.is_some();
         let manual_listing = !auto_cleanup && !bulk;
         let owner = matches!(principal, Principal::Owner);
+        let refresh = manual_listing && owner && request.refresh_inventory;
         let call_deadline = Instant::now() + Duration::from_secs(25);
         request.validate()?;
         if request.scope == CleanupScope::Default {
@@ -161,7 +165,7 @@ impl Router {
                 "cleanup inventory exceeded its lookup budget",
             )
         };
-        if !manual_listing
+        if (!manual_listing || refresh)
             && page.snapshot_seq.is_none()
             && (page.owned_backfill_after != Some(0) || page.owned_root_scan.is_some())
             && self
@@ -178,7 +182,7 @@ impl Router {
             plan.continuation = Some(page.encode()?);
             return Ok(plan);
         }
-        if bulk && page.snapshot_seq.is_none() {
+        if (bulk || refresh) && page.snapshot_seq.is_none() {
             // Backfill within one slice, then freeze the inventory on the
             // first candidate page. Large or slow fleets resume the backfill.
             page.backfill_after = match self
@@ -212,7 +216,7 @@ impl Router {
                 .map_err(|_| lookup_timeout())?
                 .cleanup_listing_snapshot(page.snapshot_seq, owner)?;
             page.snapshot_seq = Some(snapshot);
-            plan.inventory_issues = issues;
+            plan.inventory_issues.extend(issues);
         }
         let (safe_projects, kept_projects, regs_revision): (Vec<_>, Vec<_>, Option<String>) =
             if auto_cleanup || bulk {
@@ -760,6 +764,8 @@ pub(super) fn cleanup_plan_request_binding(
         #[serde(skip_serializing_if = "Option::is_none")]
         worktree_cache_boot: Option<&'a str>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
+        refresh_inventory: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         stopped_worktree_holds: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         stopped_older_than: Option<i64>,
@@ -772,6 +778,7 @@ pub(super) fn cleanup_plan_request_binding(
         bulk,
         age_order,
         worktree_cache_boot: request.worktree_cache_boot.as_deref(),
+        refresh_inventory: request.refresh_inventory,
         stopped_worktree_holds: request.stopped_worktree_holds,
         stopped_older_than: request.stopped_older_than,
     })
@@ -857,4 +864,21 @@ pub(super) fn cleanup_plan_refusal(candidate: &mut CleanupCandidate, bulk: bool,
         candidate.verdict = "failed".to_owned();
     }
     candidate.reason = error.code.as_str().to_owned();
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_refresh_binds_to_the_preview_continuation() {
+    let mut request: CleanupPlanRequest =
+        serde_json::from_value(serde_json::json!({"scope": "all"})).unwrap();
+    assert!(!request.refresh_inventory);
+    let ordinary = cleanup_plan_request_binding("owner", &request, false, false).unwrap();
+    request.refresh_inventory = true;
+    request.validate().unwrap();
+    assert_ne!(
+        ordinary,
+        cleanup_plan_request_binding("owner", &request, false, false).unwrap()
+    );
+    request.scope = CleanupScope::SelfTree;
+    assert!(request.validate().is_err());
 }
