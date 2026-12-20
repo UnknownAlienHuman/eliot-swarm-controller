@@ -356,12 +356,12 @@ async fn run_prepared_check(
         .local_receipt
         .as_deref()
         .ok_or_else(missing_receipt)?;
-    let mut environment = PublicationGit::check_process_environment(
+    let (environment, _) = PublicationGit::check_process_environment(
         &request.root,
         &receipt.job_id,
         request.cargo_target.as_deref(),
+        input.base,
     )?;
-    environment.set(TASK_BASE_ENV, input.base);
     if environment.digest() != request.environment {
         return Err(invalid_evidence());
     }

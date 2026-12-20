@@ -18,7 +18,7 @@ use crate::platform::script_file::{
     cleanup::remove_check_cache, measurement::check_cache_directory_bytes,
 };
 use crate::scripts::process::{
-    LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
+    LocalProcessEnvironment, ProcessFailure, ProcessOutcome, TASK_BASE_ENV, local_process_command,
     run_check_process, run_integration_process_with_input,
 };
 use eliot_core::{
@@ -815,7 +815,8 @@ impl PublicationGit {
         root: &Path,
         job_id: &str,
         cargo_target: Option<&Path>,
-    ) -> Result<LocalProcessEnvironment> {
+        base: &str,
+    ) -> Result<(LocalProcessEnvironment, String)> {
         let job = private_view_path(root, job_id)?;
         let mut environment = LocalProcessEnvironment::capture()?;
         environment.set(
@@ -832,7 +833,20 @@ impl PublicationGit {
         let target = git_path_argument(cargo_target.unwrap_or(&isolated_target))?;
         environment.set("CARGO_TARGET_DIR", &target);
         environment.set("CARGO_BUILD_BUILD_DIR", &target);
-        Ok(environment)
+        environment.set(TASK_BASE_ENV, base);
+
+        // Compare independent launches by the roles of paths we generated, not their
+        // job IDs. The exact environment still owns process and recovery binding.
+        let mut diagnostic = environment.clone();
+        diagnostic.set("GIT_CONFIG_GLOBAL", "<check-job-git-config>");
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            diagnostic.set(name, "<check-job-temporary>");
+        }
+        if cargo_target.is_none() {
+            diagnostic.set("CARGO_TARGET_DIR", "<check-job-cargo-target>");
+            diagnostic.set("CARGO_BUILD_BUILD_DIR", "<check-job-cargo-target>");
+        }
+        Ok((environment, diagnostic.digest()))
     }
 
     pub(crate) fn check_worktree(&self) -> Result<String> {
@@ -1479,6 +1493,36 @@ pub(crate) enum TaskPrRead {
     Absent,
     Prior,
     Conflict,
+}
+
+#[cfg(test)]
+#[test]
+fn check_diagnosis_distinguishes_real_environment_changes_not_job_paths() {
+    let root = std::env::temp_dir();
+    let first = ulid::Ulid::from(1_u128).to_string();
+    let second = ulid::Ulid::from(2_u128).to_string();
+    let (launch_a, diagnosis_a) =
+        PublicationGit::check_process_environment(&root, &first, None, "base").unwrap();
+    let (launch_b, diagnosis_b) =
+        PublicationGit::check_process_environment(&root, &second, None, "base").unwrap();
+    assert_ne!(launch_a.digest(), launch_b.digest());
+    assert_eq!(diagnosis_a, diagnosis_b);
+
+    let (_, different_base) =
+        PublicationGit::check_process_environment(&root, &second, None, "new-base").unwrap();
+    assert_ne!(diagnosis_a, different_base);
+    let target = root.join("shared-check-target");
+    let (_, shared_a) =
+        PublicationGit::check_process_environment(&root, &first, Some(&target), "base").unwrap();
+    let (_, shared_b) =
+        PublicationGit::check_process_environment(&root, &second, Some(&target), "base").unwrap();
+    assert_eq!(shared_a, shared_b);
+    assert_ne!(diagnosis_a, shared_b);
+    let alternate = root.join("another-shared-check-target");
+    let (_, different_cargo) =
+        PublicationGit::check_process_environment(&root, &second, Some(&alternate), "base")
+            .unwrap();
+    assert_ne!(shared_b, different_cargo);
 }
 
 /// Resolve the native repository id through the Owner-selected GitHub CLI.

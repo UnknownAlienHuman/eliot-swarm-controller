@@ -9,7 +9,7 @@ pub(crate) mod worker;
 use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
     CheckProcessLease, CheckProcessOwner, ProcessCapture, ProcessFailure, ProcessLease,
-    ProcessOutcome, TASK_BASE_ENV, run_check_process,
+    ProcessOutcome, run_check_process,
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
@@ -108,12 +108,12 @@ impl Router {
             None
         };
         let job_id = ulid::Ulid::generate().to_string();
-        let mut environment = PublicationGit::check_process_environment(
+        let (environment, diagnostic_digest) = PublicationGit::check_process_environment(
             root,
             &job_id,
             cargo.as_ref().map(|target| target.path.as_path()),
+            input.base,
         )?;
-        environment.set(TASK_BASE_ENV, input.base);
         let now = now_ms();
         let receipt = TaskCheckReceipt {
             job_id,
@@ -136,6 +136,7 @@ impl Router {
                         task,
                         run,
                         &environment_digest,
+                        &diagnostic_digest,
                         receipt.clone(),
                         now,
                     )? {

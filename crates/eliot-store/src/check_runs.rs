@@ -1076,7 +1076,8 @@ impl Store {
         task: &str,
         run: &mut TaskCheckRun,
         environment_digest: &str,
-        receipt: TaskCheckReceipt,
+        diagnostic_digest: &str,
+        mut receipt: TaskCheckReceipt,
         now: i64,
     ) -> Result<bool> {
         self.ensure_task_control_durable()?;
@@ -1091,6 +1092,7 @@ impl Store {
             if !same_check(&current, run) {
                 return Ok(None);
             }
+            receipt.failure_series = check_failure_series_on(tx, run, diagnostic_digest)?;
             begin_frozen_check_tx(tx, run, environment_digest, &receipt, now)
         })?;
         if let Some(key) = binding {
@@ -2538,9 +2540,9 @@ pub(super) fn integration_check_work_on(
 fn check_failure_series_on(
     conn: &Connection,
     run: &TaskCheckRun,
-    environment_digest: &str,
+    diagnostic_digest: &str,
 ) -> Result<Option<TaskCheckFailureSeries>> {
-    if !valid_output_digest(environment_digest) {
+    if !valid_output_digest(diagnostic_digest) {
         return Ok(None);
     }
     let raw: Option<String> = db!(conn.query_row(
@@ -2567,7 +2569,7 @@ fn check_failure_series_on(
         .map(|binding| binding.check_inputs);
     let key = core::task_revision_digest(encode_json(&json!({
         "base":base,"workflow_rev":workflow_rev,"check_id":run.check_id,
-        "command":run.command,"inputs":inputs,"environment":environment_digest,
+        "command":run.command,"inputs":inputs,"environment":diagnostic_digest,
     }))?.as_bytes());
     Ok(Some(TaskCheckFailureSeries { key, submission_id: scope.op_id.clone() }))
 }
@@ -2614,15 +2616,13 @@ pub(super) fn begin_frozen_check_tx(
 ) -> Result<Option<String>> {
     let key =
         core::task_revision_digest(format!("{}:{environment_digest}", run.subject_key).as_bytes());
-    let mut receipt = receipt.clone();
-    receipt.failure_series = check_failure_series_on(tx, run, environment_digest)?;
     let changed = db!(tx.execute(
         "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,local_receipt=?5,
               attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
                  WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
                    AND prior.subject_key=?4 AND prior.check_id=run.check_id)
          WHERE id=?1 AND subject_key=?2 AND status='queued'",
-        params![run.id, run.subject_key, now, key, encode_json(&receipt)?],
+        params![run.id, run.subject_key, now, key, encode_json(receipt)?],
     ));
     Ok((changed == 1).then_some(key))
 }
@@ -3628,11 +3628,11 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
             running: false, local_receipt: None, output_limit: 1024, shared_cargo: false,
             evidence: None, last: true,
         };
-        run.subject_key = begin_frozen_check_tx(&tx, &run, &env.repeat(64), &receipt, n * 10)
-            .unwrap().unwrap();
-        let stored: String = tx.query_row("SELECT local_receipt FROM check_runs WHERE id=?1",
-            [&run.id], |row| row.get(0)).unwrap();
-        run.local_receipt = Some(Box::new(decode(&stored).unwrap()));
+        tx.commit().unwrap();
+        assert!(store.begin_task_check(
+            "fixture", &mut run, &commit.repeat(64), &env.repeat(64), receipt.clone(), n * 10,
+        ).unwrap());
+        let tx = store.connection.transaction().unwrap();
         let digest = "d".repeat(64);
         let prior = prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap();
         assert_eq!(prior.as_deref(), (n == 3).then_some("done-b-verify"));
