@@ -2128,6 +2128,9 @@ impl Router {
                         "The selected Project is not registered",
                     )
                 })?;
+            if request.definition.kind == eliot_core::api::TaskKind::Change {
+                project.require_task_publication_origin()?;
+            }
             let (revision, route) = store
                 .select_initial_task_executor_route(&request.definition)?
                 .filter(|(_, route)| route.id == request.route_id)

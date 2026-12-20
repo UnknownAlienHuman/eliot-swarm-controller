@@ -565,6 +565,7 @@ impl Router {
                 check_inputs: goal.check_inputs.clone(),
             });
         let registration = self.verify_folder_task_project(&project).await?;
+        registration.require_task_publication_origin()?;
         let workspace =
             LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;
         let requested_checkout = std::fs::canonicalize(workspace).map_err(|_| {

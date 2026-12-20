@@ -1979,6 +1979,29 @@ pub struct ProjectDiscoverResponse {
 }
 
 impl ProjectRegistrationView {
+    /// Publication authority comes from the accepted registration, not the observed Git remote.
+    pub fn approved_publication_origin(&self) -> Option<&String> {
+        self.git
+            .as_ref()?
+            .publication
+            .as_ref()?
+            .remotes
+            .get("origin")
+    }
+
+    pub fn require_task_publication_origin(&self) -> Result<&String> {
+        self.approved_publication_origin().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!(
+                    "Change Task requires an approved origin in projects.{}.git.publication.remotes.origin",
+                    self.id
+                ),
+            )
+            .with_where("missing_publish_target")
+        })
+    }
+
     /// Pure readback grammar. Store/daemon own canonical repository identity and
     /// the authority checks for the explicit profile/action allowsets.
     pub fn validate(&self) -> Result<()> {

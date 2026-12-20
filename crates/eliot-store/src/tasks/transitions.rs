@@ -251,7 +251,7 @@ pub(crate) fn create_task_definition_tx(
     now: i64,
 ) -> Result<TaskMutationResponse> {
     request.validate()?;
-    require_registered_task_project(tx, &request.definition.project_id)?;
+    require_task_definition_project_on(tx, &request.definition)?;
     scope_admission?;
     let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
     check_dependencies(tx, &request.id, &request.definition.depends)?;
@@ -542,6 +542,9 @@ fn insert_task_plan_child_tx(
     slot: usize,
     now: i64,
 ) -> Result<Event> {
+    if definition.kind == TaskKind::Change {
+        require_task_definition_project_on(tx, definition)?;
+    }
     check_dependencies(tx, child_id, &definition.depends)?;
     let mut definition = definition.clone();
     let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
